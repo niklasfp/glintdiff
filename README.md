@@ -15,7 +15,7 @@ Two apps share one engine and one review state, kept in `.git/glintdiff.db`:
 
 ## Install
 
-There is no release yet, so build from source for now. The first release will carry prebuilt archives for macOS, Linux and Windows; [Installing and starting](docs/install.md#release-archives) describes what each platform gets.
+Prebuilt archives for macOS, Linux and Windows are on the [latest release](https://github.com/niklasfp/glintdiff/releases/latest); [Installing and starting](docs/install.md#release-archives) describes what each platform gets. To build from source, see [below](#install-from-source).
 
 ### Install from source
 
