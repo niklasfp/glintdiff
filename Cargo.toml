@@ -27,7 +27,7 @@ agent-client-protocol = "5.6.1"
 # in the tree (installed at runtime) so no second crypto backend has to be built.
 async-openai = { version = "0.43", default-features = false, features = ["chat-completion", "responses", "rustls-no-provider"] }
 # Payload encoding for terminal graphics protocols (already in the tree through reqwest).
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 # Benchmark harness for `glintdiff-bench` only. Plotting and rayon are off: the saved baselines
