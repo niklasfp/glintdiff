@@ -16,8 +16,10 @@ name: CI
 #   release archive per platform its jobs cover, held as a workflow artifact for seven days.
 #   A pull request and a push build no release binary and upload nothing.
 # The root workspace has no Windows job on any trigger.
-# Docs, Markdown, the license, static image assets and the optional non-Rust tooling in tools/
-# start no run on a push or a pull request.
+# Every pull request starts the workflow, so the branch ruleset's required `CI` check always
+# exists: a docs-only pull request runs only `changes` and that gate, and the workspace jobs it
+# does not need are skipped. A push that changes only docs, Markdown, the license, static image
+# assets or the optional non-Rust tooling starts no run.
 run-name: ${{ (github.event_name == 'schedule' || inputs.nightly) && format('Nightly on {0}', github.ref_name) || '' }}
 
 on:
@@ -31,12 +33,6 @@ on:
       - "LICENSE"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - "assets/**"
-      - "tools/**"
-      - "LICENSE"
   schedule:
     # 02:17 UTC is night in Europe all year (03:17 CET, 04:17 CEST), and off the full hour,
     # when scheduled runs start latest.
@@ -593,3 +589,32 @@ jobs:
             gh issue create --repo "${REPO}" --title "${TITLE}" --body-file report.md --label bug --label ci \
               || gh issue create --repo "${REPO}" --title "${TITLE}" --body-file report.md
           fi
+
+  required:
+    name: CI
+    # The one check the `main` ruleset requires. A workspace job that was skipped because the
+    # pull request did not touch it is fine; one that failed or was cancelled is not. The job
+    # runs even when `changes` found no workspace to build, and every pull request starts the
+    # workflow, so the required check exists for a docs-only pull request too.
+    needs: [changes, check, desktop]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every needed job succeeded or was skipped
+        shell: bash
+        run: |
+          for result in \
+            "${{ needs.changes.result }}" \
+            "${{ needs.check.result }}" \
+            "${{ needs.desktop.result }}"; do
+            case "${result}" in
+              success|skipped) ;;
+              *)
+                echo "::error::A needed job ended as '${result}'."
+                exit 1
+                ;;
+            esac
+          done
+          echo "Every needed job succeeded or was skipped."
