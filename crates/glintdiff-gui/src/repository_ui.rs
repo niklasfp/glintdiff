@@ -1,0 +1,1121 @@
+//! Opening, replacing and closing the repository of a running window: Open Repository (the
+//! folder picker, a folder dropped on the window, a repository of the recent list), Close
+//! Repository, the question asked before unsaved text is given up, and the File menu.
+//!
+//! **A switch starts over.** The state of the window after a switch is built by the code a
+//! start uses ([`AppState::successor`], on `AppState::shell` and `AppState::attach`), so
+//! everything that belongs to a review is as new as after a start, without a list of fields
+//! to reset. What outlives a review is carried over by name there. The repository left
+//! behind loses its worker (and with it the channel a late answer would arrive on), its file
+//! watcher, a pull request fetch, a pattern import and an assistant turn: each ends when the
+//! state that owned it is dropped.
+//!
+//! **Nothing is given up without asking.** A switch first checks that the folder is a
+//! repository, which reads and writes nothing in it. Then, when there is text that is not
+//! saved, it asks; the review is only opened (which creates its database) once the answer is
+//! to go on. A switch that fails leaves the window as it was.
+//!
+//! **A handler of the repository left behind writes nothing.** Rune runs the input of a
+//! frame against what the frame before built, so a click can reach a row of the previous
+//! repository after the switch. Comment and proposal ids are only unique in one review
+//! database: [`AppState::acts_on_drawn_repository`] refuses such a handler until a frame of
+//! the new repository was built.
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use chrono::Utc;
+use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::assistant::runner::AssistantRunner;
+use glintdiff_core::git::{DiffTarget, GitRepository};
+use glintdiff_core::pull_request::PullRequestRef;
+use glintdiff_core::recent::{RecentRepositories, repository_name};
+use glintdiff_core::watch::DirtyWatcher;
+use glintdiff_core::worker::WorkerNotify;
+use rune::{
+    El, FileDialogOptions, FileDialogResult, Key, KeyEvent, MenuItem, Tx, col, el, row, text,
+};
+use rune_kit::Kit;
+
+use crate::focus_ui::MAIN_PANE_EMPTY_KEY;
+use crate::pull_request_ui::repository_label;
+use crate::start_ui::START_PAGE_KEY;
+use crate::theme::GuiTheme;
+use crate::{AppState, COMPOSER_INPUT_KEY, GuiConfig, PUBLISH_INPUT_KEY};
+
+/// Rune key of the dialog that asks before unsaved text is given up. It takes the keyboard
+/// while it is open.
+pub const SWITCH_DIALOG_KEY: &str = "switch-repository-dialog";
+/// Rune key of the button that goes back to the text.
+pub const SWITCH_KEEP_KEY: &str = "switch-repository-keep";
+/// Rune key of the button that gives the text up and goes on.
+pub const SWITCH_DISCARD_KEY: &str = "switch-repository-discard";
+
+/// Everything opened on a background thread for a repository switch, ready to attach on the
+/// UI thread without blocking.
+pub(crate) struct OpenedRepository {
+    pub(crate) config: GuiConfig,
+    pub(crate) workspace: ReviewWorkspace,
+    pub(crate) watcher: Option<DirtyWatcher>,
+    pub(crate) assistant_runner: AssistantRunner,
+    pub(crate) recent: Option<Result<RecentRepositories, String>>,
+}
+
+/// Outcome of probing a folder off the UI thread (strictly read-only; writes no database).
+enum ProbeOutcome {
+    AlreadyOpen {
+        root: PathBuf,
+        pull_request: Option<PullRequestRef>,
+    },
+    Ready {
+        root: PathBuf,
+        pull_request: Option<PullRequestRef>,
+    },
+    Error(String),
+}
+
+/// A background job validating or opening a repository for a switch.
+enum RepoJob {
+    Probe(mpsc::Receiver<ProbeOutcome>),
+    Open {
+        rx: mpsc::Receiver<Result<OpenedRepository, String>>,
+        /// The reviewer already confirmed discarding unsaved drafts before starting this open.
+        confirmed: bool,
+    },
+}
+
+/// What a switch does to the repository of the window.
+pub(crate) enum Switch {
+    /// Opens the repository whose working tree is `path`, and then the pull request, when
+    /// one was handed along.
+    Open {
+        path: PathBuf,
+        pull_request: Option<PullRequestRef>,
+    },
+    /// Applies a repository that already finished opening off the UI thread while a draft
+    /// appeared.
+    Apply(Box<OpenedRepository>),
+    /// Closes the repository: the window shows the start page.
+    Close,
+}
+
+/// A switch that waits for the answer to "give up what is not saved?".
+pub(crate) struct PendingSwitch {
+    switch: Switch,
+    /// What would be lost, each as a line of the dialog.
+    drafts: Vec<&'static str>,
+    /// The button `Enter` presses. It starts on the one that loses nothing.
+    discard_selected: bool,
+}
+
+impl PendingSwitch {
+    /// The dialog's heading.
+    pub(crate) fn title(&self) -> &'static str {
+        match self.switch {
+            Switch::Open { .. } | Switch::Apply(_) => "Open another repository?",
+            Switch::Close => "Close the repository?",
+        }
+    }
+
+    /// The label of the button that goes on.
+    pub(crate) fn discard_label(&self) -> &'static str {
+        match self.switch {
+            Switch::Open { .. } | Switch::Apply(_) => "Discard and open",
+            Switch::Close => "Discard and close",
+        }
+    }
+
+    pub(crate) fn drafts(&self) -> &[&'static str] {
+        &self.drafts
+    }
+}
+
+/// What the File menu shows: which items can act, and the repositories of Open Recent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileMenu {
+    /// Close Repository can act: a repository is open, or one that failed to open is shown.
+    pub can_close: bool,
+    /// The repositories of Open Recent, the most recent first: path and label.
+    pub recent: Vec<(PathBuf, String)>,
+}
+
+impl FileMenu {
+    /// Open Recent and Clear Recent can act.
+    pub fn has_recent(&self) -> bool {
+        !self.recent.is_empty()
+    }
+}
+
+/// Puts a new set of menu items in the menu bar.
+pub type MenuHook = Box<dyn Fn(Vec<MenuItem<AppState>>)>;
+
+/// What opens, replaces and closes the repository of the window. It outlives the review on
+/// screen.
+#[derive(Default)]
+pub(crate) struct RepositoryUi {
+    /// A repository that is opened gets a file watcher (a window does, a headless state
+    /// does not).
+    pub(crate) watch: bool,
+    /// Counts the repositories this window has shown: every open and every close is one more.
+    epoch: u64,
+    /// The epoch the last frame was built for.
+    drawn_epoch: Cell<u64>,
+    /// Wakes the window. Kept for the worker of a repository that is opened later.
+    waker: Option<WorkerNotify>,
+    /// The folder picker is to be shown by the next poll, which has what it takes to show
+    /// it. With a pull request: the one to open in the chosen repository.
+    pick: Option<Option<PullRequestRef>>,
+    /// The switch that waits for an answer about unsaved text.
+    pub(crate) confirm: Option<PendingSwitch>,
+    /// Background probe or open in progress for a repository switch. Dropping it cancels
+    /// applying its result.
+    job: Option<RepoJob>,
+    /// Replaces the items of the menu bar, where there is one.
+    menu_hook: Option<MenuHook>,
+    /// The menu the menu bar shows now.
+    menu_shown: Option<FileMenu>,
+}
+
+impl RepositoryUi {
+    pub(crate) fn waker(&self) -> Option<WorkerNotify> {
+        self.waker.clone()
+    }
+
+    pub(crate) fn set_waker(&mut self, waker: WorkerNotify) {
+        self.waker = Some(waker);
+    }
+}
+
+/// The working tree of the repository `folder` is, or lies in, as an absolute path; or why
+/// there is none, as a sentence for the reviewer. Reads the folder and the repository's own
+/// files, and writes nothing.
+///
+/// When `exact_workdir` is true (an entry from the recent list), `folder` itself must be the
+/// repository's working tree: a subfolder whose own `.git` was removed must not silently open
+/// a parent repository.
+fn repository_root(folder: &Path, exact_workdir: bool) -> Result<PathBuf, String> {
+    let shown = folder.display();
+    let Ok(folder) = std::path::absolute(folder) else {
+        return Err(format!("{shown} is not a folder that can be opened."));
+    };
+    if !folder.is_dir() {
+        if exact_workdir {
+            return Err(format!(
+                "{shown} cannot be opened. Missing: the folder is not there any more. Remove \
+                 it from the list with x."
+            ));
+        }
+        return Err(format!(
+            "{shown} is not a folder. Choose the folder of a Git repository."
+        ));
+    }
+    let git = GitRepository::discover(&folder).map_err(|_| {
+        if exact_workdir {
+            format!(
+                "{shown} cannot be opened. Missing: the folder is no Git repository any more. \
+                 Remove it from the list with x."
+            )
+        } else {
+            format!(
+                "{shown} is not a Git repository, and no folder above it is one. Choose the \
+                 folder of a clone."
+            )
+        }
+    })?;
+    let workdir =
+        std::path::absolute(git.workdir()).unwrap_or_else(|_| git.workdir().to_path_buf());
+    if exact_workdir && !same_folder(&folder, &workdir) {
+        return Err(format!(
+            "{shown} cannot be opened. Missing: the folder is no Git repository any more. \
+             Remove it from the list with x."
+        ));
+    }
+    Ok(workdir)
+}
+
+/// Whether two paths name the same folder, through links and other spellings.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Validates `folder` off the UI thread and checks whether it is already the open repository.
+/// Strictly read-only: writes no database.
+fn probe_folder(
+    folder: &Path,
+    pull_request: Option<PullRequestRef>,
+    exact_workdir: bool,
+    current_open: Option<&Path>,
+) -> ProbeOutcome {
+    let root = match repository_root(folder, exact_workdir) {
+        Ok(root) => root,
+        Err(why) => return ProbeOutcome::Error(why),
+    };
+    if current_open.is_some_and(|open| same_folder(open, &root)) {
+        ProbeOutcome::AlreadyOpen { root, pull_request }
+    } else {
+        ProbeOutcome::Ready { root, pull_request }
+    }
+}
+
+/// Opens a repository, its file watcher, its assistant history and updates `recent.json` on a
+/// background thread, so switching repositories never blocks the UI thread.
+fn open_repository_off_thread(
+    config: GuiConfig,
+    watch: bool,
+    assistant_config: &glintdiff_core::config::AssistantConfig,
+    recent_file: Option<&Path>,
+    display_path: &str,
+) -> Result<OpenedRepository, String> {
+    let workspace = ReviewWorkspace::open(&config.repo_path, None, config.target.clone())
+        .map_err(|e| format!("{display_path} could not be opened: {e}"))?;
+    let watcher = if watch {
+        DirtyWatcher::start(
+            workspace.git.workdir(),
+            workspace.git.git_dir(),
+            Duration::from_millis(300),
+        )
+        .ok()
+    } else {
+        None
+    };
+    let assistant_runner = AssistantRunner::load(&workspace, assistant_config);
+    let recent = recent_file.and_then(|file| {
+        let path = std::path::absolute(workspace.git.workdir()).ok()?;
+        Some(RecentRepositories::record(file, &path, Utc::now()).map_err(|e| e.to_string()))
+    });
+    Ok(OpenedRepository {
+        config,
+        workspace,
+        watcher,
+        assistant_runner,
+        recent,
+    })
+}
+
+impl AppState {
+    // ----- Asking for a switch ------------------------------------------------------------
+
+    /// Open Repository: shows the system's folder picker. The chosen folder is opened.
+    pub fn choose_repository(&mut self) {
+        self.repository.pick = Some(None);
+    }
+
+    /// The folder picker, for the repository to open `reference` in.
+    pub(crate) fn choose_repository_for(&mut self, reference: PullRequestRef) {
+        self.repository.pick = Some(Some(reference));
+    }
+
+    /// Opens the repository `folder` is, or lies in, in place of what the window shows. The
+    /// reviewer is asked first when text would be lost.
+    pub fn open_repository(&mut self, folder: impl Into<PathBuf>) {
+        self.start_probe(folder.into(), None, false);
+    }
+
+    /// Opens a repository from the recent list: the folder itself must still be the working
+    /// tree of its repository (never walking up into a parent repository).
+    pub(crate) fn open_recent_repository(&mut self, folder: PathBuf) {
+        self.start_probe(folder, None, true);
+    }
+
+    /// [`Self::open_repository`], and then `reference` is opened in it.
+    pub(crate) fn open_repository_for(&mut self, folder: PathBuf, reference: PullRequestRef) {
+        self.start_probe(folder, Some(reference), false);
+    }
+
+    /// [`Self::open_recent_repository`], and then `reference` is opened in it.
+    pub(crate) fn open_recent_repository_for(
+        &mut self,
+        folder: PathBuf,
+        reference: PullRequestRef,
+    ) {
+        self.start_probe(folder, Some(reference), true);
+    }
+
+    /// Close Repository: the window goes back to the start page. The reviewer is asked first
+    /// when text would be lost.
+    pub fn close_repository(&mut self) {
+        self.request_close();
+    }
+
+    /// Whether Close Repository can act.
+    pub fn can_close_repository(&self) -> bool {
+        self.workspace.is_some() || (self.startup_error.is_some() && !self.no_repository)
+    }
+
+    /// Whether a repository probe or open is running on a background thread.
+    pub fn is_opening_repository(&self) -> bool {
+        self.repository.job.is_some()
+    }
+
+    /// Folders dropped on the window: the first one is opened. Files are not repositories.
+    pub fn open_dropped(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.repository.confirm.is_some() {
+            return;
+        }
+        if self.is_publishing() {
+            self.status_message = Some(
+                "A review is being published to the pull request. Wait until this line says \
+                 it was published, then open the repository."
+                    .to_string(),
+            );
+            return;
+        }
+        let paths = paths.to_vec();
+        let current = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.git.workdir().to_path_buf());
+        let waker = self.repository.waker();
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("glintdiff-probe-repo".to_string())
+            .spawn(move || {
+                let outcome = match paths.iter().find(|p| p.is_dir()) {
+                    Some(folder) => probe_folder(folder, None, false, current.as_deref()),
+                    None => ProbeOutcome::Error(
+                        "Drop the folder of a Git repository to open it.".to_string(),
+                    ),
+                };
+                let _ = tx.send(outcome);
+                if let Some(notify) = waker {
+                    notify();
+                }
+            });
+        if self.background.waits() {
+            if let Ok(outcome) = rx.recv() {
+                self.finish_probe(outcome);
+            }
+        } else {
+            self.repository.job = Some(RepoJob::Probe(rx));
+        }
+    }
+
+    fn start_probe(
+        &mut self,
+        path: PathBuf,
+        pull_request: Option<PullRequestRef>,
+        exact_workdir: bool,
+    ) {
+        if self.repository.confirm.is_some() {
+            // One question at a time: the one on screen is answered first.
+            return;
+        }
+        if self.is_publishing() {
+            self.status_message = Some(
+                "A review is being published to the pull request. Wait until this line says \
+                 it was published, then open the repository."
+                    .to_string(),
+            );
+            return;
+        }
+        let current = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.git.workdir().to_path_buf());
+        let name = repository_name(&path);
+        let waker = self.repository.waker();
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("glintdiff-probe-repo".to_string())
+            .spawn(move || {
+                let outcome = probe_folder(&path, pull_request, exact_workdir, current.as_deref());
+                let _ = tx.send(outcome);
+                if let Some(notify) = waker {
+                    notify();
+                }
+            });
+        if self.background.waits() {
+            if let Ok(outcome) = rx.recv() {
+                self.finish_probe(outcome);
+            }
+        } else {
+            self.status_message = Some(format!("Opening {name}…"));
+            self.repository.job = Some(RepoJob::Probe(rx));
+        }
+    }
+
+    fn finish_probe(&mut self, outcome: ProbeOutcome) {
+        if self.repository.confirm.is_some() {
+            return;
+        }
+        if self.is_publishing() {
+            self.status_message = Some(
+                "A review is being published to the pull request. Wait until this line says \
+                 it was published, then open the repository."
+                    .to_string(),
+            );
+            return;
+        }
+        match outcome {
+            ProbeOutcome::Error(why) => {
+                self.status_message = Some(why);
+            }
+            ProbeOutcome::AlreadyOpen { root, pull_request } => match pull_request {
+                Some(reference) => self.fetch_pull_request_here(reference),
+                None => {
+                    self.status_message =
+                        Some(format!("{} is already open.", repository_name(&root)));
+                }
+            },
+            ProbeOutcome::Ready { root, pull_request } => {
+                let switch = Switch::Open {
+                    path: root,
+                    pull_request,
+                };
+                let drafts = self.unsaved_drafts();
+                if drafts.is_empty() {
+                    self.switch_now(switch, false);
+                } else {
+                    self.palette_open = false;
+                    self.repository.confirm = Some(PendingSwitch {
+                        switch,
+                        drafts,
+                        discard_selected: false,
+                    });
+                    self.pending_focus = Some(SWITCH_DIALOG_KEY);
+                }
+            }
+        }
+    }
+
+    fn request_close(&mut self) {
+        if self.repository.confirm.is_some() {
+            return;
+        }
+        if self.is_publishing() {
+            self.status_message = Some(
+                "A review is being published to the pull request. Wait until this line says \
+                 it was published, then close the repository."
+                    .to_string(),
+            );
+            return;
+        }
+        if !self.can_close_repository() {
+            return;
+        }
+        let drafts = self.unsaved_drafts();
+        if drafts.is_empty() {
+            self.switch_now(Switch::Close, false);
+        } else {
+            self.palette_open = false;
+            self.repository.confirm = Some(PendingSwitch {
+                switch: Switch::Close,
+                drafts,
+                discard_selected: false,
+            });
+            self.pending_focus = Some(SWITCH_DIALOG_KEY);
+        }
+    }
+
+    /// What a switch would lose: text the reviewer typed and has not saved or sent, and an
+    /// answer that is still being written. One line each, as the dialog lists them.
+    ///
+    /// Looks at the text buffers directly rather than the modal-open flags, so text that was
+    /// hidden without being explicitly cancelled is never silently lost.
+    pub(crate) fn unsaved_drafts(&self) -> Vec<&'static str> {
+        let typed = |edit: &rune::TextEdit| !edit.text.trim().is_empty();
+        let mut drafts = Vec::new();
+        if typed(&self.composer_body) {
+            drafts.push("The comment you are writing");
+        }
+        if typed(&self.publish_summary) {
+            drafts.push("The review summary you are writing");
+        }
+        if typed(&self.assistant_input) {
+            drafts.push("The question to the assistant you have not sent");
+        }
+        if self.assistant_runner.is_busy() {
+            drafts.push("The answer the assistant is still writing");
+        }
+        if self.settings.open && self.settings.is_dirty() {
+            drafts.push("The settings you changed and have not saved");
+        }
+        if !self.patterns_ui.form.draft.is_blank() {
+            drafts.push("The issue tracker pattern you are adding");
+        }
+        drafts
+    }
+
+    // ----- The question -------------------------------------------------------------------
+
+    /// "Keep editing": the switch is dropped and nothing changes.
+    pub fn cancel_switch(&mut self) {
+        if self.repository.confirm.take().is_none() {
+            return;
+        }
+        // Back to the text, when it is in a dialog of its own.
+        if self.composer_open {
+            self.pending_focus = Some(COMPOSER_INPUT_KEY);
+        } else if self.publish_open {
+            self.pending_focus = Some(PUBLISH_INPUT_KEY);
+        }
+    }
+
+    /// "Discard and open" / "Discard and close": the switch goes on.
+    pub fn confirm_switch(&mut self) {
+        if let Some(pending) = self.repository.confirm.take() {
+            self.switch_now(pending.switch, true);
+        }
+    }
+
+    /// Whether the question about unsaved text is on screen.
+    pub fn switch_awaits_answer(&self) -> bool {
+        self.repository.confirm.is_some()
+    }
+
+    // ----- The switch ---------------------------------------------------------------------
+
+    fn switch_now(&mut self, switch: Switch, confirmed: bool) {
+        match switch {
+            Switch::Close => {
+                // Dropping any in-flight open cancels it.
+                self.repository.job = None;
+                let stopped_fetch = self.open_pr.fetching.is_some();
+                let name = self
+                    .workspace
+                    .as_ref()
+                    .map(|ws| repository_name(ws.git.workdir()));
+                let config = GuiConfig {
+                    cli_base: None,
+                    target: DiffTarget::BranchAndWorkingTree,
+                    open_pr: None,
+                    ..self.config.clone()
+                };
+                let mut next = self.successor(config);
+                next.no_repository = true;
+                next.status_message = match (name, stopped_fetch) {
+                    (Some(name), true) => Some(format!(
+                        "Closed {name} and stopped fetching the pull request."
+                    )),
+                    (Some(name), false) => Some(format!("Closed {name}.")),
+                    (None, true) => Some("Stopped fetching the pull request.".to_string()),
+                    (None, false) => None,
+                };
+                next.pending_focus = Some(START_PAGE_KEY);
+                *self = next;
+                self.show_start_page();
+            }
+            Switch::Apply(opened) => {
+                self.apply_opened(*opened);
+            }
+            Switch::Open { path, pull_request } => {
+                let config = GuiConfig {
+                    repo_path: path.clone(),
+                    // `--base` and `--mode` were given for the repository of the start.
+                    cli_base: None,
+                    target: DiffTarget::BranchAndWorkingTree,
+                    cli_theme: self.config.cli_theme.clone(),
+                    open_pr: pull_request,
+                };
+                let watch = self.repository.watch;
+                let assistant_cfg = self.app_config.assistant.clone();
+                let recent_file = self.recent_file_path();
+                let display_path = self.config_paths.display(&config.repo_path);
+                let name = repository_name(&path);
+                let waker = self.repository.waker();
+                let (tx, rx) = mpsc::channel();
+                let _ = thread::Builder::new()
+                    .name("glintdiff-open-repo".to_string())
+                    .spawn(move || {
+                        let outcome = open_repository_off_thread(
+                            config,
+                            watch,
+                            &assistant_cfg,
+                            recent_file.as_deref(),
+                            &display_path,
+                        );
+                        let _ = tx.send(outcome);
+                        if let Some(notify) = waker {
+                            notify();
+                        }
+                    });
+                if self.background.waits() {
+                    if let Ok(outcome) = rx.recv() {
+                        self.finish_open(outcome, confirmed);
+                    }
+                } else {
+                    self.status_message = Some(format!("Opening {name}…"));
+                    self.repository.job = Some(RepoJob::Open { rx, confirmed });
+                }
+            }
+        }
+    }
+
+    fn finish_open(&mut self, outcome: Result<OpenedRepository, String>, confirmed: bool) {
+        match outcome {
+            Ok(opened) => {
+                if self.is_publishing() {
+                    self.status_message = Some(
+                        "A review is being published to the pull request. Wait until this line \
+                         says it was published, then open the repository."
+                            .to_string(),
+                    );
+                    return;
+                }
+                if confirmed {
+                    self.apply_opened(opened);
+                    return;
+                }
+                let drafts = self.unsaved_drafts();
+                if drafts.is_empty() {
+                    self.apply_opened(opened);
+                } else {
+                    self.palette_open = false;
+                    self.repository.confirm = Some(PendingSwitch {
+                        switch: Switch::Apply(Box::new(opened)),
+                        drafts,
+                        discard_selected: false,
+                    });
+                    self.pending_focus = Some(SWITCH_DIALOG_KEY);
+                }
+            }
+            Err(why) => {
+                self.status_message = Some(why);
+            }
+        }
+    }
+
+    fn apply_opened(&mut self, opened: OpenedRepository) {
+        let stopped_fetch = self.open_pr.fetching.is_some();
+        let mut next = self.successor(opened.config.clone());
+        next.attach_opened(opened);
+        next.pending_focus = Some(MAIN_PANE_EMPTY_KEY);
+        if let Some(reference) = &next.config.open_pr {
+            // The reviewer named the pull request, not the repository:
+            // which one was opened for it is said.
+            let opened_label = repository_label(&next, &next.config.repo_path);
+            next.status_message = Some(format!(
+                "Opened {opened_label} for pull request {reference}."
+            ));
+            next.open_pr.opened_in = Some(opened_label);
+        } else if stopped_fetch && next.status_message.is_none() {
+            next.status_message = Some("Stopped fetching the previous pull request.".to_string());
+        }
+        next.open_pull_request_of_config();
+        *self = next;
+    }
+
+    /// The state of the window for another repository (or none): everything that belongs to
+    /// a review as a start has it, and what belongs to the window carried over from `self`.
+    ///
+    /// `self` is dropped by the caller right after, which ends what its review had running.
+    fn successor(&mut self, config: GuiConfig) -> Self {
+        // Settings and the theme picker show drafts live: close them as Cancel does so an
+        // unsaved preview never leaks into the next review.
+        if self.settings.open {
+            self.cancel_settings();
+        }
+        if self.theme_picker_open {
+            self.cancel_theme_picker();
+        }
+        let mut next = Self::shell(config, self.app_config.clone(), self.theme_registry.clone());
+        // A warning of the start (a theme that could not be loaded) was said then.
+        next.status_message = None;
+        next.config_paths = self.config_paths.clone();
+        next.theme_spec = self.theme_spec.clone();
+        next.fonts_ui = std::mem::take(&mut self.fonts_ui);
+        next.settings.config_path_override = self.settings.config_path_override.clone();
+        next.patterns_ui.fetcher = self.patterns_ui.fetcher;
+        next.open_pr.starter = self.open_pr.starter;
+        // How the window is laid out is the reviewer's, not the review's.
+        next.nav_open = self.nav_open;
+        next.nav_width = self.nav_width;
+        next.inspector_open = self.inspector_open;
+        next.inspector_width = self.inspector_width;
+        next.inspector_tab = self.inspector_tab;
+        next.diff_layout = self.diff_layout;
+        next.diff_opts.ignore_whitespace = self.diff_opts.ignore_whitespace;
+        next.nav_modifier_held = self.nav_modifier_held;
+        next.background.set_wait(self.background.waits());
+        // Stamps and keys of rows go on counting, so none of the repository left behind
+        // names a row of the new one.
+        next.rows = self.rows.continued();
+        next.start = std::mem::take(&mut self.start);
+        // The notice about an earlier crash is about the app, not the review: it stays, and so
+        // does a check that has not answered yet.
+        next.crash = std::mem::take(&mut self.crash);
+        next.repository = std::mem::take(&mut self.repository);
+        next.repository.epoch += 1;
+        next.repository.confirm = None;
+        next.repository.job = None;
+        if let Some(waker) = next.repository.waker() {
+            next.preview.set_waker(waker);
+        }
+        next
+    }
+
+    /// Whether a handler that writes by an id may act: the frame its element was built in
+    /// showed the repository that is open now. When it did not, nothing happens and the
+    /// status bar says why (see the module documentation).
+    pub(crate) fn acts_on_drawn_repository(&mut self) -> bool {
+        if self.repository.epoch == self.repository.drawn_epoch.get() {
+            return true;
+        }
+        self.status_message = Some("Another repository was opened. Try again.".to_string());
+        false
+    }
+
+    /// The view is being built for the repository that is open now.
+    pub(crate) fn repository_drawn(&self) {
+        self.repository.drawn_epoch.set(self.repository.epoch);
+    }
+
+    // ----- The folder picker --------------------------------------------------------------
+
+    /// Waits for any background probe/open job to finish and applies it. For tests that drive
+    /// an async `AppState` directly without a `Runtime`.
+    #[cfg(test)]
+    pub(crate) fn wait_for_repository_open(&mut self) {
+        while let Some(job) = self.repository.job.take() {
+            match job {
+                RepoJob::Probe(rx) => {
+                    if let Ok(outcome) = rx.recv() {
+                        self.finish_probe(outcome);
+                    }
+                }
+                RepoJob::Open { rx, confirmed } => {
+                    if let Ok(outcome) = rx.recv() {
+                        self.finish_open(outcome, confirmed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Polls any background repository probe/open and shows the folder picker when asked for.
+    /// Returns whether anything changed.
+    pub(crate) fn poll_repository(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if let Some(job) = self.repository.job.take() {
+            match job {
+                RepoJob::Probe(rx) => match rx.try_recv() {
+                    Ok(outcome) => {
+                        self.finish_probe(outcome);
+                        changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        self.repository.job = Some(RepoJob::Probe(rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        changed = true;
+                    }
+                },
+                RepoJob::Open { rx, confirmed } => match rx.try_recv() {
+                    Ok(outcome) => {
+                        self.finish_open(outcome, confirmed);
+                        changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        self.repository.job = Some(RepoJob::Open { rx, confirmed });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        changed = true;
+                    }
+                },
+            }
+        }
+        let Some(pull_request) = self.repository.pick.take() else {
+            return changed;
+        };
+        let options = FileDialogOptions {
+            title: "Open Repository".to_string(),
+            // Next to the repository that is open, where the next one often is.
+            directory: self
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.git.workdir().parent())
+                .map(Path::to_path_buf),
+            ..FileDialogOptions::default()
+        };
+        tx.open_folder(
+            options,
+            move |s: &mut AppState, answer: FileDialogResult, _: &mut Tx| {
+                s.folder_chosen(answer, pull_request.clone());
+            },
+        );
+        true
+    }
+
+    fn folder_chosen(&mut self, answer: FileDialogResult, pull_request: Option<PullRequestRef>) {
+        match answer {
+            Ok(Some(folder)) => match pull_request {
+                Some(reference) => self.open_repository_for(folder, reference),
+                None => self.open_repository(folder),
+            },
+            // Cancelled: nothing was asked for.
+            Ok(None) => {}
+            Err(e) => {
+                self.status_message = Some(format!(
+                    "The folder picker could not be shown ({e}). Drop the repository's \
+                     folder on the window instead."
+                ));
+            }
+        }
+    }
+
+    // ----- The File menu ------------------------------------------------------------------
+
+    /// What the File menu shows now.
+    pub fn file_menu(&self) -> FileMenu {
+        FileMenu {
+            can_close: self.can_close_repository(),
+            recent: self
+                .recent_repositories()
+                .iter()
+                .map(|r| (r.path.clone(), self.config_paths.display(&r.path)))
+                .collect(),
+        }
+    }
+
+    /// Has `hook` put the menu items in the menu bar, now and whenever the File menu changes.
+    pub fn set_menu_hook(&mut self, hook: MenuHook) {
+        self.repository.menu_hook = Some(hook);
+        self.repository.menu_shown = None;
+    }
+
+    /// Brings the menu bar up to date when the File menu changed. Cheap when it did not.
+    pub(crate) fn sync_menu(&mut self) {
+        if self.repository.menu_hook.is_none() {
+            return;
+        }
+        let menu = self.file_menu();
+        if self.repository.menu_shown.as_ref() == Some(&menu) {
+            return;
+        }
+        if let Some(hook) = &self.repository.menu_hook {
+            hook(menu_items(&menu));
+        }
+        self.repository.menu_shown = Some(menu);
+    }
+}
+
+/// The key that opens a repository, as a menu shows it and Rune reads it: `⌘O` on macOS,
+/// `Ctrl+Shift+O` elsewhere, where `Ctrl+O` is "jump back".
+pub const OPEN_REPOSITORY_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "mod+o"
+} else {
+    "mod+shift+o"
+};
+
+/// The same key as the app's own text names it.
+pub const OPEN_REPOSITORY_KEY_LABEL: &str = if cfg!(target_os = "macos") {
+    "⌘O"
+} else {
+    "Ctrl+Shift+O"
+};
+
+/// Command palette shortcut label for the current platform.
+pub const PALETTE_KEY_LABEL: &str = if cfg!(target_os = "macos") {
+    "⌘K"
+} else {
+    "Ctrl+K"
+};
+
+/// Settings shortcut label for the current platform.
+pub const SETTINGS_KEY_LABEL: &str = if cfg!(target_os = "macos") {
+    "⌘,"
+} else {
+    "Ctrl+,"
+};
+
+/// The custom items of the menu bar for `menu`: About GlintDiff, and the File menu with Open
+/// Repository, Open Pull Request, Open Recent (with Clear Recent) and Close Repository. An
+/// item that cannot act is disabled.
+pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
+    let mut open = MenuItem::new("Open Repository…", |s: &mut AppState, _| {
+        s.choose_repository();
+    })
+    .id("file-open-repository")
+    .menu("File");
+    if let Ok(shortcut) = OPEN_REPOSITORY_SHORTCUT.parse() {
+        // The window sees the key first, so a dialog that is open keeps its keys.
+        open = open.key_equivalent(shortcut).keys_first();
+    }
+
+    let mut recent: Vec<MenuItem<AppState>> = menu
+        .recent
+        .iter()
+        .enumerate()
+        .map(|(index, (path, label))| {
+            let path = path.clone();
+            MenuItem::with_action(label.clone(), move |s: &mut AppState, _: &mut Tx| {
+                s.open_recent(&path);
+            })
+            .id(format!("file-open-recent-{index}"))
+        })
+        .collect();
+    if !recent.is_empty() {
+        recent.push(MenuItem::separator());
+    }
+    recent.push(
+        MenuItem::new("Clear Recent", |s: &mut AppState, _| s.clear_recents())
+            .id("file-clear-recent")
+            .enabled(menu.has_recent()),
+    );
+
+    vec![
+        MenuItem::about("About GlintDiff", |s: &mut AppState, _| {
+            s.open_about_modal();
+        }),
+        open,
+        MenuItem::new("Open Pull Request…", |s: &mut AppState, _| {
+            s.open_pull_request_prompt();
+        })
+        .id("file-open-pull-request")
+        .menu("File"),
+        MenuItem::submenu("Open Recent", recent)
+            .id("file-open-recent")
+            .menu("File")
+            .enabled(menu.has_recent()),
+        MenuItem::separator().menu("File"),
+        MenuItem::new("Close Repository", |s: &mut AppState, _| {
+            s.close_repository();
+        })
+        .id("file-close-repository")
+        .menu("File")
+        .enabled(menu.can_close),
+    ]
+}
+
+/// Keys of the question about unsaved text: `Esc` keeps editing, `Tab` and the arrows move
+/// between the two buttons, `Enter` presses the one that is selected, which is "Keep
+/// editing" until it is moved.
+pub fn switch_confirm_key(s: &mut AppState, e: &KeyEvent) -> bool {
+    let Some(pending) = &mut s.repository.confirm else {
+        return false;
+    };
+    match e.key {
+        Key::Escape => s.cancel_switch(),
+        Key::Tab | Key::Left | Key::Right => pending.discard_selected = !pending.discard_selected,
+        Key::Enter => {
+            if pending.discard_selected {
+                s.confirm_switch();
+            } else {
+                s.cancel_switch();
+            }
+        }
+        // Nothing else reaches what is under the dialog.
+        _ => {}
+    }
+    true
+}
+
+/// Mounts the question about unsaved text when a switch waits for its answer.
+pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
+    let Some(pending) = &s.repository.confirm else {
+        return;
+    };
+
+    let scrim = el()
+        .key("switch-repository-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(theme.scrim)
+        // A click beside the dialog is no answer.
+        .on_press(|_: &mut AppState| {});
+
+    let mut lost = col().key("switch-repository-drafts").w_full().gap(3.0);
+    for draft in pending.drafts() {
+        lost = lost.child(
+            text(format!("• {draft}"))
+                .wrap()
+                .font(theme.ui(kit))
+                .color(theme.ink),
+        );
+    }
+
+    let button = |key: &'static str, label: &'static str, selected: bool, danger: bool| {
+        let ink = if danger { theme.crit } else { theme.ink };
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .checked(selected)
+            .px(12.0)
+            .py(5.0)
+            .radius(5.0)
+            .fill(theme.panel)
+            .border(
+                if selected { 2.0 } else { 1.0 },
+                if selected {
+                    theme.border_focus
+                } else {
+                    theme.border
+                },
+            )
+            .child(text(label).font(theme.small(kit)).color(ink))
+    };
+
+    let dialog = col()
+        .key(SWITCH_DIALOG_KEY)
+        .role("dialog")
+        .label(pending.title())
+        .focusable(true)
+        .no_focus_ring()
+        .on_key(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| switch_confirm_key(st, e))
+        .w(520.0)
+        .radius(9.0)
+        .padding(16.0)
+        .gap(10.0)
+        .fill(theme.bg)
+        .border(1.0, theme.warn)
+        .on_press(|_: &mut AppState| {})
+        .child(
+            text(pending.title())
+                .font(theme.ui_semibold(kit))
+                .color(theme.ink),
+        )
+        .child(
+            text("This is not saved and will be lost:")
+                .font(theme.ui(kit))
+                .color(theme.muted),
+        )
+        .child(lost)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .pt(4.0)
+                .child(el().grow(1.0))
+                .child(
+                    button(
+                        SWITCH_DISCARD_KEY,
+                        pending.discard_label(),
+                        pending.discard_selected,
+                        true,
+                    )
+                    .on_press(|st: &mut AppState| st.confirm_switch()),
+                )
+                .child(
+                    button(
+                        SWITCH_KEEP_KEY,
+                        "Keep editing",
+                        !pending.discard_selected,
+                        false,
+                    )
+                    .on_press(|st: &mut AppState| st.cancel_switch()),
+                ),
+        );
+
+    let layer = col()
+        .key("switch-repository-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pt(120.0)
+        .items_center()
+        .child(dialog);
+
+    overlays.push(scrim);
+    overlays.push(layer);
+}

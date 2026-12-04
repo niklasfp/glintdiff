@@ -1,0 +1,76 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/glintdiff-core",
+    "crates/glintdiff-tui",
+    "crates/glintdiff-mcp",
+    "crates/glintdiff-cli",
+    "crates/glintdiff-bench",
+]
+# `glintdiff-gui` pins the pre-release Anomaly Rune toolkit from Git along with its
+# `[patch.crates-io]` table; keeping it in its own workspace keeps the core crates
+# publishable to crates.io and avoids pulling GPU UI crates into `glintdiff`.
+exclude = ["crates/glintdiff-gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/niklasfp/glintdiff"
+authors = ["GlintDiff Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+# Official Agent Client Protocol SDK for the ACP assistant backend (agy, opencode, Gemini CLI, ...).
+agent-client-protocol = "5.6.1"
+# OpenAI-compatible API client for the review assistant. TLS uses the `ring` provider already
+# in the tree (installed at runtime) so no second crypto backend has to be built.
+async-openai = { version = "0.43", default-features = false, features = ["chat-completion", "responses", "rustls-no-provider"] }
+# Payload encoding for terminal graphics protocols (already in the tree through reqwest).
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+# Benchmark harness for `glintdiff-bench` only. Plotting and rayon are off: the saved baselines
+# and the terminal report are what the benchmarks are compared with.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+crossterm = "0.29"
+dirs = "7"
+# Compiles the Windows icon and version resources for `glintdiff.exe`; built on Windows hosts only.
+embed-resource = "3.0"
+futures-util = { version = "0.3", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+gix = { version = "0.91", default-features = false, features = ["sha1", "max-performance", "revision", "blob-diff", "index", "status", "mailmap", "attributes"] }
+gix-imara-diff = "0.3"
+globset = "0.4"
+hex = "0.4"
+# Bounded image decoding for file previews. Pure-Rust codecs only, no rayon: one image is
+# decoded at a time, off the UI thread.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+notify = "9"
+# Markdown parsing for the rendered file preview (no HTML renderer, no CLI).
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+rayon = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+rusqlite = { version = "=0.43.0", features = ["bundled", "functions", "limits"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tempfile = "3.20"
+thiserror = "2.0"
+tokio = { version = "1", default-features = false, features = ["rt", "time", "macros"] }
+toml = "1.2"
+tree-sitter = "0.27"
+tree-sitter-bash = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-c-sharp = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-ruby = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+unicode-width = "0.2"

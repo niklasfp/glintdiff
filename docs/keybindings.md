@@ -1,0 +1,134 @@
+# Keybindings
+
+The keys of the terminal UI (`glintdiff`), and of the desktop app (`glintdiff-gui`) where it
+has them. `?` shows the key map inside the terminal UI.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` (`↓` / `↑`) | Move the cursor of the pane that has the keyboard: the selection in the file navigator, the cursor line in the diff or the Source view, the row in the side panel |
+| `h` / `l` (`←` / `→`) | Collapse / expand a group or directory, move focus between panes |
+| `gg` / `G` (`Home` / `End`), `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp` | Jump to the top / bottom, move half a page, move a page, in the pane that has the keyboard |
+| `n` / `p` | Next / previous diff hunk, from any pane |
+| `gd` / `Ctrl-]` (`⌘+Click` / `Ctrl+Click` in GUI) | Go to definition of the identifier under the cursor |
+| `K` | Peek definition in a popup |
+| `Ctrl-o` / `Ctrl-i` | Jump back / forward in navigation history |
+| `Tab` / `Shift-Tab` | Cycle focus (`Files` → `Diff` → side panel), skipping a pane that is hidden. In `glintdiff-gui` a click in a pane gives it the keyboard too, and the pane that has it is drawn with a ring |
+| `Enter` / `Space` | Activate the selected row: open a file, toggle a group or directory, jump to a symbol or comment; in the diff of `glintdiff`, show 20 more lines of the gap under the cursor (`E` in `glintdiff-gui`, where the cursor rests on lines only) |
+| `v` / `V` | Toggle file `Reviewed` / cycle status (`Unreviewed` / `Reviewed` / `Flagged` / `Question`) |
+| `x` / `X` | Toggle the hunk under the cursor `Reviewed` / flag it |
+| `c` | Open the inline review comment composer on the cursor line (`Tab` cycles tag). On a file that shows no lines (binary, over the size cap, a submodule pointer) the comment is about the file |
+| `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view) |
+| `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`) |
+| `w` / `W` | Toggle ignore whitespace / soft-wrap |
+| `E` / `F` | Expand `+20` context lines around the hunk under the cursor / toggle full file |
+| `L` | Load a file above the size cap anyway |
+| `O` (`o` in GUI) | Toggle the focused file between Diff and read-only Source view |
+| `M` | Toggle a previewable file (Markdown, images, SVG in the GUI) between source and rendered preview; a changed Markdown or SVG file needs full-file context (`F`) first |
+| `+` / `-` / `0` / `1` (image preview, `glintdiff-gui`) | Zoom in / zoom out / fit to the pane / actual size (a click on the image also switches between fit and actual size) |
+| `I` (preview of a changed image) | Compare the old and the new picture in the next way: 2-up, Swipe, Onion Skin, Difference in `glintdiff-gui`; Side by side, Flip, Difference in `glintdiff` (see [Features](features.md#comparing-a-changed-image)) |
+| `<` / `>` (preview of a changed image) | `glintdiff-gui`: move the Swipe divider left / right, or make the new picture less / more opaque in Onion Skin, 5% at a time. `glintdiff`: show the old / the new picture in Flip |
+| `t` | Cycle navigator view (`Triage Groups` → `Directory Tree` → `Flat`) |
+| `a` | Toggle navigator scope (`Changed` ↔ `All Files`) |
+| `u` / `f` | Filter `Unreviewed only` / `Flagged or Stale only` |
+| `b` (or `[` in `glintdiff`) | Toggle the file navigator on the left. In `glintdiff-gui` the icon at the left end of the title bar does the same |
+| `i` / `]` | Toggle the side panel on the right (`AST Symbols` / `Comments` / `PR & Jira` / `AI`) / switch tab. In `glintdiff-gui` the icon at the right end of the title bar toggles it too (also "Toggle Side Panel" in the command palette) |
+| `Enter` / `Space` in the `AST Symbols` tab | Jump to the symbol under the cursor: its first line in Source view; in Diff view its line on the new side, or on the old side for a removed symbol. `Ctrl-o` returns to where you were. The symbol you are reading is marked in the list. In `glintdiff-gui` a click on a row does the same, and the list takes the keyboard when you click in it or `Tab` to it |
+| `/` in the `AST Symbols` tab | Filter the symbol list as you type: fuzzy and case-insensitive on the name, and a kind label with a colon keeps that kind (`fn:`, `struct:parse`). `↓` / `↑` move through the matches, `Enter` jumps to the first match, `Esc` clears the filter. Everywhere else `/` is the fuzzy jump |
+| `A` | Ask the review assistant (`Tab` cycles quick actions; `Esc` stops an answer, `C` clears the conversation) |
+| `Enter` / `x` in the `AI` tab | Accept a proposed draft comment or jump to a cited line / dismiss the draft |
+| `T` | Open live theme picker (`glintdiff`) / cycle theme (`glintdiff-gui`) |
+| `,` (`⌘,` / `Ctrl+,` in GUI) | Open the Settings panel |
+| `d` / `u` / `D` / `R` (in Settings, `glintdiff`) | Reset the focused setting to its default / revert it to its saved value / reset the section / reset everything (`↺` and `↶` on a row, `Reset Section` and `Reset to Defaults` in `glintdiff-gui`) |
+| `Enter` / `←` `→` / `d` (in Settings → Issue Tracker Patterns, `glintdiff`) | Edit the pattern under the cursor, or add one or import from GitHub on the two rows below the patterns / make it numeric or alphanumeric / remove it, after `Enter` on the question (`Edit`, the `Numeric` / `Alphanumeric` control and `Remove…` on a row in `glintdiff-gui`) |
+| `m` | Open diff mode switcher (including individual branch commits; in a pull request review it offers the pull request and the way back to the checked-out branch) |
+| `/` (`⌘K` / `Ctrl-K` in GUI) | Fuzzy jump across files, changed AST symbols, and commands. Type to filter; `↓` / `↑`, `Tab` / `Shift+Tab` or `Ctrl+N` / `Ctrl+P` move the selection while the search field keeps the keyboard, `Enter` runs the selected row, `Esc` closes |
+| `S` / `P` | Sync GitHub PR & Jira context / open the Publish PR Review confirmation |
+| `#` | Open a pull request by number or URL and review it without checking it out (`Enter` opens, `Esc` cancels or stops the fetch; also "Open Pull Request…" in the `glintdiff-gui` command palette) |
+| `j` / `k`, `Ctrl-d` / `Ctrl-u`, `gg` / `G` in the `PR & Jira` tab (`glintdiff`) | Go to the next / previous row the cursor rests on (the pull request, its threads, the issues) while it is in view, and scroll one row otherwise, which is how a long description is read; scroll half a page; jump to the top / bottom (in `glintdiff-gui`: scroll the panel) |
+| `j` / `k` in the `Comments` tab | Go to the next / previous comment. In `glintdiff`, scroll one row first while the comment under the cursor goes on below / above the panel, which is how a comment taller than the panel is read; in `glintdiff-gui` the panel scrolls the comment into view |
+| `Enter` / `Space` in the `Comments` tab | Go to the comment under the cursor: the diff of its file, the cursor on its line (the first line of a range, the first changed line of a hunk) and the comment in view; a comment on a file as a whole shows at the top of its diff. `Ctrl-o` returns. When the file is not among the changes, or the line or hunk is not in the file any more, the status line says so and the cursor does not move. In `glintdiff-gui` a click on a card does the same; its Resolve / Reopen button, its links and a selection of its text do not |
+| `Enter` on a thread in the `PR & Jira` tab | Go to the thread's line on its side of the diff (in `glintdiff-gui`: click the thread). A thread on a file that is not among the changes, or on a line the file does not have, is not guessed at: the status line says so |
+| `Enter` / `y` in the `PR & Jira` tab (`glintdiff`) | Open the pull request or issue under the cursor in the browser / copy its link (in `glintdiff-gui`: click a link, secondary-click for Copy Link) |
+| `*` / `-` in the `PR & Jira` tab (`glintdiff`) | Pin the issue under the cursor as the review's primary issue (again: deduce it) / say the review has no primary issue (`Pin` and `No primary issue` buttons in `glintdiff-gui`) |
+| `e` | Open focused file at exact line in `$VISUAL` / `$EDITOR` (not in a pull request review, where the file on disk is another version) |
+| `r` | Reload Git refs & working tree (clears `"Changes detected — press r"` banner) |
+| `⌘O` (macOS) / `Ctrl+Shift+O` (`glintdiff-gui`) | Open a repository via the folder picker (`File → Open Repository…` on macOS, or the command palette everywhere) |
+| `⌘+` / `⌘-` / `⌘0` (`Ctrl` on Linux/Windows) | Enlarge / shrink / reset the code font size (`glintdiff-gui`; save in Settings to keep) |
+| `⌘C` / `⌘A` (`Ctrl` on Linux/Windows) | Copy the selected text / select all of the text a click went into (`glintdiff-gui`). With nothing selected, `⌘C` in the main pane copies the code of the cursor line. In `glintdiff` the terminal selects and copies (see [Features](features.md#selecting-and-copying-text)) |
+| `!` (`glintdiff`) | Show the crash report of the last run, while the banner under the header offers one. In the report: `j` / `k`, `PageDown` / `PageUp`, `gg` / `G` scroll, `y` copies it, `o` opens a new GitHub issue with it, `d` dismisses the notice, `Esc` closes the report (in `glintdiff-gui`: the notice's buttons, and `Esc` closes the report) |
+| `?` / `q` | Toggle help overlay / quit |
+
+The table follows the `glintdiff` key map. A row marked (`glintdiff`) is a key of the terminal
+UI only.
+
+## In the desktop app
+
+`glintdiff-gui` is driven with the mouse as well. Outside its dialogs it binds these keys from
+the keyboard:
+
+- `Tab` / `Shift-Tab` give the keyboard to the next / previous pane that shows, and a click in
+  a pane gives it to that pane. The pane that has the keyboard is drawn with a ring. Moving
+  the focus scrolls nothing. Inside a dialog `Tab` moves between its controls as before.
+- `j` / `k` and `↓` / `↑`, `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp`, `gg` / `G` and `Home` /
+  `End` move in the pane that has the keyboard:
+  - **Files:** the cursor goes over every row. A file is selected as the cursor reaches it;
+    on a group heading or a folder `h` / `←` collapses it, `l` / `→` expands it, and `Enter` /
+    `Space` do either. `l`, `→`, `Enter` or `Space` on a file hand the keyboard to the main
+    pane.
+  - **Diff and Source view:** the cursor line moves, and the view scrolls only as far as it
+    takes to keep that line in view. The cursor line is marked across its whole row, at half
+    strength while another pane has the keyboard. In the Split layout a key puts the cursor
+    on the new side of a row that has one; a click, or the Unified layout, reaches the old
+    side of a changed line. A rendered Markdown preview is scrolled instead, and so is a
+    file that shows no lines (binary, over the size cap, a submodule pointer), whose notice
+    and comments have no cursor. `h` / `←` and `l` / `→` go to the pane beside. `Enter` and
+    `Space` do nothing here.
+  - **Side panel:** `AST Symbols` moves its list cursor (`Enter` / `Space` jump to the
+    symbol); `Comments` moves its comment cursor (`Enter` / `Space` go to the comment, `R` /
+    `o` resolve / reopen it); the other tabs scroll. `h` / `←` goes back to the main pane.
+- `n` / `p` go to the next / previous hunk from any pane.
+- `x` / `X` mark / flag the hunk the cursor is in, `E` shows 20 more lines of the context
+  hidden around it, `F` toggles the whole file, and `c` comments on the cursor line, on the
+  side of the diff the cursor is on.
+- `gd` / `Ctrl-]` (or `⌘]` on macOS), `K`, `Ctrl-o` / `Ctrl-i` (and `⌘I` on macOS; `⌘O` opens a
+  repository) navigate code from the cursor line, which the keys above, a click or a jump set;
+  `⌘+Click` / `Ctrl+Click` on an identifier goes to its definition directly. Definitions are
+  looked up from the files the review changes: in the Source view of another file the status bar
+  says so.
+- `e` opens the file at the cursor line. From a deleted line, which the file on disk no longer
+  has, the editor opens at the line that follows it there.
+- `v`, `s`, `w`, `o`, `M`, `t`, `a`, `b`, `i`, `]`, `A`, `T`, `S`, `P`, `#`, `r` and `/` do
+  what the table says.
+- `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
+  `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘+` / `⌘-` / `⌘0`
+  (code font size), and `+` (or `=`) / `-` / `0` / `1` while an image preview shows.
+- `I`, `<` and `>` while the preview of a changed image shows, from any pane. Everywhere else
+  they do nothing.
+- `⌘C` / `Ctrl+C` copies the text selected with the mouse: in the diff and the Source view the
+  code of the selected lines, elsewhere the text as it is drawn. With nothing selected it copies
+  the code of the cursor line while the main pane has the keyboard, and does nothing in the
+  other panes. `⌘A` / `Ctrl+A` after a click in a text selects all of it: the code of the
+  whole diff, a Markdown document, a description or a comment, never the whole window.
+- **On the start page** (when no repository is open): `j` / `k`, `↓` / `↑`, `Tab` / `Shift-Tab`,
+  `Home` / `End` and `PageUp` / `PageDown` move between **Open Repository…**, **Open Pull
+  Request…**, and the recent repositories; `Enter` / `Space` opens the focused row; `x`, `Delete`
+  or `Backspace` removes the focused recent repository from the list; `o` opens the folder
+  picker; `#` opens the pull request prompt; `/` or `⌘K` / `Ctrl+K` opens the command palette;
+  `T` cycles the theme; `⌘,` / `Ctrl+,` opens Settings.
+
+A key that acts on the cursor line or its hunk does nothing, and the status bar says why, while
+the file in the pane is not the selected one or another version of it has just arrived. `x`,
+`X` and `E` also wait when the wheel or the scroll bar has taken the cursor line out of view:
+the first press shows the line, the second acts. They do nothing while a rendered preview
+covers the diff.
+
+While a text field has the keyboard (the filter of the `AST Symbols` tab, a dialog, the
+assistant's input) these keys are text.
+
+These keys of the table are keys of `glintdiff` only: `V`, `W`, `L`, `u` / `f`, `m`, `y`, `*`
+and `-` in the `PR & Jira` tab, `C`, `[`, `?`, `q`, and the
+keys of Settings. The desktop app has a button, a menu or a command palette entry for most of
+them.
+
+What a terminal needs to draw image previews is described in
+[Features](features.md#images-in-the-terminal).

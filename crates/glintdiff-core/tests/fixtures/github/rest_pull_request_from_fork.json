@@ -1,0 +1,59 @@
+{
+  "url": "https://api.github.com/repos/acme/app/pulls/7",
+  "id": 1,
+  "number": 7,
+  "state": "open",
+  "locked": false,
+  "title": "fix(flags): handle special flags in config files",
+  "user": {
+    "login": "contributor",
+    "type": "User"
+  },
+  "body": "Handle special flags when they are given in a configuration file.",
+  "created_at": "2026-11-25T17:16:36Z",
+  "updated_at": "2026-11-25T17:31:23Z",
+  "closed_at": null,
+  "merged_at": null,
+  "merge_commit_sha": null,
+  "draft": false,
+  "head": {
+    "label": "contributor:fix/special-flag-in-config",
+    "ref": "fix/special-flag-in-config",
+    "sha": "4dc248f80bd58f0c269bde1a11211fb9383a54ba",
+    "user": {
+      "login": "contributor"
+    },
+    "repo": {
+      "name": "app",
+      "full_name": "contributor/app",
+      "private": false,
+      "fork": true,
+      "default_branch": "master"
+    }
+  },
+  "base": {
+    "label": "acme:master",
+    "ref": "master",
+    "sha": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "user": {
+      "login": "acme"
+    },
+    "repo": {
+      "name": "app",
+      "full_name": "acme/app",
+      "private": false,
+      "fork": false,
+      "default_branch": "master"
+    }
+  },
+  "author_association": "NONE",
+  "merged": false,
+  "mergeable_state": "clean",
+  "comments": 1,
+  "review_comments": 0,
+  "commits": 1,
+  "additions": 16,
+  "deletions": 0,
+  "changed_files": 2,
+  "html_url": "https://github.com/acme/app/pull/7"
+}

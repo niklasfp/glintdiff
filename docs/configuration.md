@@ -1,0 +1,206 @@
+# Configuration
+
+GlintDiff keeps its configuration in one folder: the settings file `config.toml` and the
+custom themes folder `themes/`.
+
+| Platform | Configuration folder |
+| --- | --- |
+| macOS, Linux | `$XDG_CONFIG_HOME/glintdiff/` when `XDG_CONFIG_HOME` is set to an absolute path, otherwise `~/.config/glintdiff/` |
+| Windows | `%APPDATA%\glintdiff\` |
+
+So the settings file is `~/.config/glintdiff/config.toml` on macOS and Linux, and
+`%APPDATA%\glintdiff\config.toml` on Windows. A relative `XDG_CONFIG_HOME` is ignored, and
+Windows does not read that variable. `GLINTDIFF_CONFIG` names another settings file on every
+platform; the themes folder stays where the table says. Settings shows the file it writes in
+its footer.
+
+Every key is optional, and both apps edit the same file under **Settings** (`,` in the terminal,
+`⌘,` / `Ctrl+,` in the desktop app).
+
+- [macOS: settings saved by an earlier version](#macos-settings-saved-by-an-earlier-version)
+- [`config.toml`](#configtoml)
+- [Recent repositories state](#recent-repositories-state)
+- [Issue tracker patterns in Settings](#issue-tracker-patterns-in-settings)
+- [Environment variables](#environment-variables)
+
+The `[assistant]` section is described in [Review assistant](assistant.md#setting-it-up).
+
+## macOS: settings saved by an earlier version
+
+Earlier versions kept the folder in `~/Library/Application Support/glintdiff/` on macOS. What
+you saved there keeps working, and GlintDiff never deletes, moves or changes anything in it:
+
+- **`config.toml`:** while the configuration folder has no `config.toml`, the old file is the
+  one read. Each start then says where the settings live now: in the status line of the apps,
+  and as one `note:` line on stderr for a command that reads the settings (stdout, `--json`
+  output included, is unchanged).
+- **Saving moves them:** **Settings → Save** writes `config.toml` in the configuration folder and
+  leaves the old file in place; the status line names both files that one time. From then on
+  only the new file is read, and nothing more is said.
+- **A file in both places:** the one in the configuration folder is read and the old one is
+  ignored.
+- **`themes/`:** theme files are loaded from both folders. With a file of the same name in
+  both, the one in the configuration folder is used. Put new themes in the configuration
+  folder.
+- **`GLINTDIFF_CONFIG`:** when it is set, the old `config.toml` is never read.
+- **A save that fails** (the folder cannot be created, the home directory is read-only) says
+  which file could not be written and leaves no settings file behind; the old file stays the one
+  in effect.
+
+To move by hand instead, quit the apps and move the files (`-n` keeps a file that is already
+in the new folder):
+
+```bash
+mkdir -p ~/.config/glintdiff/themes
+mv -n ~/Library/Application\ Support/glintdiff/config.toml ~/.config/glintdiff/
+mv -n ~/Library/Application\ Support/glintdiff/themes/*.toml ~/.config/glintdiff/themes/   # if you have themes
+```
+
+Started from Finder or the Dock, the desktop app resolves the folder after it has taken on
+your [shell environment](install.md#shell-environment), so an `XDG_CONFIG_HOME` set in your
+shell's startup files applies there too.
+
+## `config.toml`
+
+Optional user configuration (secrets are referenced by environment variable name and never written to `.git/glintdiff.db`):
+
+```toml
+[editor]
+command = "code --goto {path}:{line}"
+
+[diff]
+context_lines = 3
+ignore_whitespace = false
+soft_wrap = false
+side_by_side_min_cols = 120
+
+# How each kind of previewable file opens: "source" or "preview". `M` switches per file and
+# is remembered for the rest of the session; these are the defaults a session starts with.
+[diff.preview]
+image = "preview"
+svg = "source"       # rendered in glintdiff-gui only
+markdown = "source"  # a changed Markdown file always opens as its text diff
+
+[ui]
+# Built-in presets: "auto", "dark", "light", "high-contrast-dark", "high-contrast-light",
+# "colorblind-dark", "colorblind-light", "catppuccin-mocha", "catppuccin-latte",
+# "tokyo-night", "nord", "gruvbox-dark", "dracula", "solarized-dark", "solarized-light",
+# or a custom theme: themes/<name>.toml in the configuration folder
+theme = "dark"
+inspector_open = false              # whether the side panel (`i`) is open at start
+remember_recent_repositories = true # desktop app: remember opened repositories on the start page and Open Recent
+
+# Optional inline overrides applied on top of the active theme:
+# [ui.theme_overrides.chrome]
+# accent = "#88c0d0"
+
+# Desktop app fonts (Settings → Fonts). Omit a key, or the whole section, to keep the built-in look.
+[ui.fonts.code]            # diffs, source view, line numbers
+family = ""                # empty = system monospace; otherwise a family name or list, e.g. "JetBrains Mono, Menlo"
+size = 12.0                # points, 8.0..=32.0
+line_height = 1.42         # multiplier of size, 1.0..=2.5 (rendered as whole pixels)
+letter_spacing = 0.0       # points, -1.0..=3.0
+bold_weight = 650          # emphasised code such as Markdown headings, 400..=900
+
+[ui.fonts.interface]       # labels, file navigator, comments
+family = ""                # empty = Inter; otherwise a family name or list
+size = 12.5                # points, 9.0..=24.0
+line_height = 1.36         # multiplier of size, 1.0..=2.0
+letter_spacing = 0.0       # points, -1.0..=3.0
+```
+
+Fonts apply to `glintdiff-gui` only: a terminal chooses its own font, size and ligatures, so the TUI shows and edits `[ui.fonts]` under Settings → Fonts but draws with your terminal emulator's font. A family that is not installed falls back to the default without an error, and out-of-range numbers are clamped. Code is always drawn without ligatures.
+
+## Recent repositories state
+
+The desktop app remembers up to 12 recently opened repositories for its start page, **File → Open Recent**, and command palette. Because this is per-user state rather than configuration, it is kept outside `config.toml` and never inside any repository:
+
+| Platform | State file |
+| --- | --- |
+| macOS, Linux | `$XDG_STATE_HOME/glintdiff/recent.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/recent.json` |
+| Windows | `%LOCALAPPDATA%\glintdiff\recent.json` |
+
+`GLINTDIFF_CONFIG` does not move this file. It stores only absolute working-tree paths and last-opened timestamps (no review content, tokens, or branch names), is written atomically with owner-only permissions on Unix, and is deleted when `[ui] remember_recent_repositories` is turned off under **Settings → Appearance** (the TUI also shows and saves the setting, as both apps share `config.toml`).
+
+## Crash reports
+
+When the terminal UI or the desktop app panics, it writes a crash report into `crashes/` next to `recent.json` in the same state folder (`$XDG_STATE_HOME/glintdiff/crashes/` or `~/.local/state/glintdiff/crashes/` on macOS and Linux, `%LOCALAPPDATA%\glintdiff\crashes\` on Windows). `GLINTDIFF_CONFIG` does not move it. The folder and each report are readable by their owner only on Unix, a report is at most 64 KiB, and only the 10 newest are kept. A report that was seen is renamed to end in `.read.txt` and is not offered again. When no state folder can be found (no home folder), no report is written. There is no setting: nothing is ever sent, and deleting the folder is always safe. What a report holds is in [Features](features.md#crash-reports).
+
+## Issue tracker patterns in Settings
+
+**Settings → Issue Tracker Patterns** lists the repository's patterns in both apps: add one (key prefix, URL template, numeric or alphanumeric references), edit or remove one, and import the autolink references of the GitHub repository. A pattern that fails validation is refused with the reason and nothing is stored; a stored one that fails it (edited by hand in the database) is listed as ignored and never links.
+
+This is the one Settings section that is not part of `config.toml`. Patterns belong to the repository and are stored in `.git/glintdiff.db`, shared by its worktrees, the CLI and both apps, so:
+
+- **A change applies at once**, and the review's links and primary issue follow without a restart. Rows carry no change markers and are never counted as modified or unsaved.
+- **Save** writes `config.toml` only. **Cancel** closes Settings and reverts the unsaved settings; pattern changes already made stay, and the status line says so.
+- **Reset Section** and **Reset to Defaults** leave patterns alone (the desktop app hides `Reset Section` there; in the TUI `D` and `u` say why they do nothing).
+- **Removing** asks first, because Cancel does not bring a pattern back. The message names the removed prefix and template in full, and the removed pattern is kept in the add form, so adding it again undoes the removal.
+- **Import from GitHub** is the only action that uses the network. It runs only when you activate it, in the background, and merges: stored patterns with other prefixes are kept. GitHub shows autolink references to repository admins only; a failure (remote not on GitHub, no admin access, not signed in) is said in the section.
+- The patterns are read again when Settings opens, when the section is opened, and after each change, so a change made elsewhere (`glintdiff autolink add` in a terminal) shows up.
+
+## MCP servers of the providers
+
+The GitHub and Atlassian providers can read pull requests and issues through an MCP server instead of `gh` or REST. **Settings → Providers** writes these entries for you; by hand they look like this:
+
+```toml
+[github]
+backend = "mcp"
+mcp_server = "github"            # the name under [mcp_servers]
+
+[atlassian]
+backend = "mcp"
+mcp_server = "atlassian"
+
+[mcp_servers.github]
+transport = "stdio"
+command = "npx"                  # a program's name or an absolute path
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }   # ${VAR} is read from your environment
+
+[mcp_servers.atlassian]
+transport = "streamable_http"
+url = "https://mcp.atlassian.com/v1/mcp"
+bearer_token_env = "ATLASSIAN_MCP_TOKEN"
+```
+
+### Where a stdio server runs
+
+A stdio server is often started through a launcher such as `npx`, `bunx` or `uvx`, and launchers read the directory they run in. In the repository under review, npm 11.21.3 takes its registry from the repository's `.npmrc`, runs code that `.npmrc` names under `node-options`, and runs a program from the repository's `node_modules` instead of the package it was asked for; bun 1.4.5 runs the `preload` of the repository's `bunfig.toml` and loads its `.env`. uvx 0.13.12 reads nothing from it. Other launchers' project files (`.yarnrc`, `.tool-versions`, `.envrc`) have not been tried; they are not in the directory a server starts in either. Those files belong to the branch you are reviewing, so a server is never started there.
+
+- **A directory of its own.** Each connection to a server gets a new, empty directory (`glintdiff-mcp-…`), made the same way as the [assistant's](assistant.md#where-the-agent-runs): created new every time, for your user only on macOS and Linux, holding an empty Git repository and an empty `package.json`, and removed when the connection ends, after the server has been stopped. On macOS and Linux the server leads a process group of its own and the whole group is stopped, so a server that `npx` started as its child goes too; on Windows only the started process is stopped, and the directory can stay behind while something it started still runs in it. If GlintDiff is killed, the directory stays behind; it is safe to delete.
+- **An empty `package.json`.** npm does not stop at a Git repository: it takes the nearest directory above with a `package.json` or a `node_modules` as its project and reads that project's `.npmrc`. The empty file makes the server's own directory the project, which has no `.npmrc`.
+- **Where the directory is made.** In the system's temporary directory when nobody else can write to it or to any directory above it, which is the case on macOS. Otherwise, as with `/tmp` on Linux, in `$XDG_RUNTIME_DIR` (`/run/user/<uid>`) when that is closed in the same way, because `npx <name>` runs a `node_modules/.bin/<name>` it finds in any directory above the one it runs in, and anyone can create one in `/tmp`. When neither is closed, the temporary directory is used all the same. On Windows it is your temporary directory, which is your own; its owner and permissions are not checked.
+- **Never inside the repository.** When that directory lies inside the repository under review (a `TMPDIR` an `.envrc` points into the project), the server is not started and the error says so.
+- **Git's way back is removed.** `GIT_DIR`, `GIT_WORK_TREE` and the other variables that point `git` at a repository are removed for the server, also when the server's `env` sets them; `PWD` names the new directory and `OLDPWD` is dropped. The rest of your environment is passed on, with the server's `env` on top.
+
+What this changes for you:
+
+- **The command is a program's name or an absolute path.** A relative path such as `./bin/server` is refused, since there is no repository around it to be relative to. Relative paths in `args` are relative to the server's empty directory, so give files a server needs as absolute paths.
+- **A server that needs the repository as its working directory does not work as a provider.** The GitHub and Atlassian servers talk to the hosted services and need nothing from it, and there is no setting that starts a server in the repository.
+
+What this does not cover:
+
+- **Your environment.** It is passed on as it is: your `npm_config_*` and other launcher variables apply, and a search path with entries inside the repository decides which programs run. If GlintDiff itself is started by `npm run` in the repository, npm has already put that repository's `.npmrc` settings into the environment as `npm_config_*`.
+- **Your own launcher configuration**, such as `~/.npmrc` or `~/.config/uv/uv.toml`, applies as always.
+- **A shared temporary directory without a closed alternative.** When GlintDiff falls back to a `/tmp` others can write to, another user's `/tmp/node_modules/.bin` or `/tmp/package.json` can still reach a server started through `npx`. Set `TMPDIR` to a directory of your own to rule that out.
+- **What the server is.** The server runs as you, with whatever access its own configuration and tokens give it.
+
+`glintdiff mcp` is not one of these servers: it is the server other programs start, and where it runs is up to them. Servers reached over HTTP (`transport = "streamable_http"`) are not started by GlintDiff at all.
+
+## Environment variables
+
+These change how GlintDiff behaves. Credentials are not listed: the provider and assistant
+settings name the environment variable or Keychain entry that holds each one.
+
+| Variable | Effect |
+| --- | --- |
+| `GLINTDIFF_CONFIG` | Use a settings file at another path, on every platform. The themes folder does not move with it |
+| `XDG_CONFIG_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for configuration, when it is an absolute path (default `~/.config`) |
+| `XDG_STATE_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for state (`recent.json`, `crashes/`), when it is an absolute path (default `~/.local/state`) |
+| `GLINTDIFF_IMAGE_PROTOCOL` | Choose the terminal graphics protocol for image previews, or `none`: see [Images in the terminal](features.md#images-in-the-terminal) |
+| `GLINTDIFF_LOGIN_ENV` | `0` stops the desktop app from asking the login shell for its environment: see [Shell environment](install.md#shell-environment) |
+| `VISUAL`, `EDITOR` | The editor `e` opens the focused file in when `[editor] command` is not set: `$VISUAL`, then `$EDITOR`, then `vi` |
+| `TMPDIR` (`TMP` on Windows) | Where the assistant's agents and the providers' stdio MCP servers get their private directories: see [Where a stdio server runs](#where-a-stdio-server-runs) |
+| `XDG_RUNTIME_DIR` | Linux: used for those directories instead when the temporary directory is one others can write to |
+| `NO_COLOR` | Set to anything but an empty value, the terminal UI draws without colour |

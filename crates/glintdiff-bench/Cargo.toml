@@ -1,0 +1,70 @@
+[package]
+name = "glintdiff-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Benchmark fixtures, measurement helpers, criterion targets, and the end-to-end benchmark runner for GlintDiff"
+publish = false
+
+[lib]
+bench = false
+
+[[bin]]
+name = "glintdiff-bench"
+path = "src/main.rs"
+bench = false
+
+# Keep this list to crates both workspaces already build, with the features they already
+# build them with. `glintdiff-gui` dev-depends on this crate, so anything added here joins the
+# desktop workspace's dependency graph: a new crate that switches on a feature of a shared one
+# (`nix` did that to `libc`) makes that workspace rebuild every crate above it, and its CI job
+# has no disk to spare for that. Check with
+# `cargo tree --manifest-path crates/glintdiff-gui/Cargo.toml -e features` before and after.
+[dependencies]
+glintdiff-core = { path = "../glintdiff-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "diff"
+harness = false
+
+[[bench]]
+name = "ast"
+harness = false
+
+[[bench]]
+name = "nav"
+harness = false
+
+[[bench]]
+name = "classify"
+harness = false
+
+[[bench]]
+name = "description"
+harness = false
+
+[[bench]]
+name = "front_matter"
+harness = false
+
+[[bench]]
+name = "image_diff"
+harness = false
+
+[[bench]]
+name = "markdown"
+harness = false
+
+[[bench]]
+name = "store"
+harness = false
+
+[[bench]]
+name = "workspace"
+harness = false

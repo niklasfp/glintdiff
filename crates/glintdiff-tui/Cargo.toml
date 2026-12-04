@@ -1,0 +1,27 @@
+[package]
+name = "glintdiff-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Terminal UI for GlintDiff built with ratatui"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+crossterm.workspace = true
+glintdiff-core = { path = "../glintdiff-core" }
+ratatui.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+# Shared fixtures, measurement and result model for `benches/bench_tui.rs`.
+glintdiff-bench = { path = "../glintdiff-bench" }
+tempfile.workspace = true
+
+# End-to-end scenario process started by `glintdiff-bench run` (see docs/benchmarks/README.md).
+# It is a bench target so that `cargo test` does not build and link it; it is neither a libtest
+# nor a criterion benchmark.
+[[bench]]
+name = "bench_tui"
+harness = false

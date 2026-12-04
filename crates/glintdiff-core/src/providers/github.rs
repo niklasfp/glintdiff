@@ -1,0 +1,2122 @@
+//! GitHub Pull Request provider implementations:
+//! - [`GitHubRestProvider`]: default backend using `gh auth token` (with `GITHUB_TOKEN` /
+//!   config `token_env` / macOS Keychain fallback) against GitHub.com and GitHub Enterprise Server.
+//! - [`GitHubMcpProvider`]: opt-in backend talking to a configured GitHub MCP server via
+//!   [`crate::mcp_client::McpClient`].
+//!
+//! Enforces `AGENTS.md` Core Invariant #7: write methods (`publish_review`, `reply_to_thread`)
+//! are only invoked after explicit human confirmation in the UI/CLI.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use reqwest::blocking::Client;
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
+use serde_json::{Value, json};
+
+use crate::autolinks::{self, Autolink};
+use crate::config::{GitHubConfig, McpServerConfig, resolve_secret_spec};
+use crate::error::{CoreError, Result};
+use crate::mcp_client::{McpClient, McpToolInfo};
+use crate::providers::{
+    CiCheck, IssueInfo, IssueTrackerProvider, PrReviewThread, PrThreadComment,
+    PublishReviewRequest, PullRequestInfo, PullRequestLookup, PullRequestProvider, ReviewVerdict,
+};
+use crate::references::{clip_at_word, github_issue_number};
+use crate::store::DiffSide;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Parsed GitHub host + owner + repository tuple from a Git remote URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHubRepoRef {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+}
+
+impl GitHubRepoRef {
+    /// Returns the REST API base URL for this GitHub host (GitHub.com or GHES).
+    pub fn rest_api_base(&self) -> String {
+        if self.host.eq_ignore_ascii_case("github.com") {
+            "https://api.github.com".to_string()
+        } else {
+            format!("https://{}/api/v3", self.host)
+        }
+    }
+
+    /// Returns the GraphQL endpoint URL for this GitHub host (GitHub.com or GHES).
+    pub fn graphql_url(&self) -> String {
+        if self.host.eq_ignore_ascii_case("github.com") {
+            "https://api.github.com/graphql".to_string()
+        } else {
+            format!("https://{}/api/graphql", self.host)
+        }
+    }
+}
+
+/// Parses an SSH (`git@host:owner/repo.git`, `ssh://git@host/owner/repo.git`) or HTTPS
+/// (`https://host/owner/repo.git`) Git remote URL into a [`GitHubRepoRef`].
+pub fn parse_github_remote(url: &str) -> Option<GitHubRepoRef> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (host_part, path_part) = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+    {
+        let (authority, path) = rest.split_once('/')?;
+        let host_with_port = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        let host = host_with_port
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_with_port);
+        (host, path)
+    } else if let Some((left, path)) = trimmed.split_once(':') {
+        // SCP-like SSH syntax: git@github.com:owner/repo.git
+        let host = left.rsplit_once('@').map(|(_, h)| h).unwrap_or(left);
+        (host, path)
+    } else {
+        return None;
+    };
+
+    if host_part.is_empty() || !host_part.contains('.') {
+        return None;
+    }
+
+    let clean_path = path_part.trim_start_matches('/').trim_end_matches(".git");
+    let mut segs = clean_path.split('/').filter(|s| !s.is_empty());
+    let owner = segs.next()?.to_string();
+    let repo = segs.next()?.to_string();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+
+    Some(GitHubRepoRef {
+        host: host_part.to_ascii_lowercase(),
+        owner,
+        repo,
+    })
+}
+
+/// Default GitHub provider backed by `gh auth token` / `GITHUB_TOKEN` + GitHub REST/GraphQL API.
+pub struct GitHubRestProvider {
+    client: Client,
+    repo: GitHubRepoRef,
+    api_base_url: String,
+    graphql_url: String,
+    token: Option<String>,
+}
+
+impl GitHubRestProvider {
+    /// Creates a provider from the discovered remote repo and user [`GitHubConfig`].
+    pub fn from_config(mut repo: GitHubRepoRef, cfg: &GitHubConfig) -> Result<Self> {
+        if let Some(ref host_override) = cfg.host
+            && !host_override.trim().is_empty()
+        {
+            repo.host = host_override.trim().to_ascii_lowercase();
+        }
+        let token = resolve_github_token(&repo.host, cfg);
+        let api_base_url = repo.rest_api_base();
+        let graphql_url = repo.graphql_url();
+        Self::with_endpoints(repo, api_base_url, graphql_url, token)
+    }
+
+    /// Creates a provider targeting explicit REST and GraphQL endpoints (useful for tests/GHES).
+    pub fn with_endpoints(
+        repo: GitHubRepoRef,
+        api_base_url: String,
+        graphql_url: String,
+        token: Option<String>,
+    ) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(DEFAULT_TIMEOUT)
+            .user_agent(format!("glintdiff/{}", crate::APP_VERSION))
+            .build()
+            .map_err(|e| CoreError::Http(format!("build GitHub HTTP client: {e}")))?;
+        Ok(Self {
+            client,
+            repo,
+            api_base_url: api_base_url.trim_end_matches('/').to_string(),
+            graphql_url,
+            token,
+        })
+    }
+
+    fn headers(&self) -> Result<HeaderMap> {
+        let mut map = HeaderMap::new();
+        map.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/vnd.github+json"),
+        );
+        map.insert(
+            "X-GitHub-Api-Version",
+            HeaderValue::from_static("2022-11-28"),
+        );
+        if let Some(ref tok) = self.token {
+            let val = HeaderValue::from_str(&format!("Bearer {tok}"))
+                .map_err(|e| CoreError::Config(format!("invalid GitHub token header: {e}")))?;
+            map.insert(AUTHORIZATION, val);
+        }
+        Ok(map)
+    }
+
+    fn get_json(&self, url: &str) -> Result<Value> {
+        let resp = self
+            .client
+            .get(url)
+            .headers(self.headers()?)
+            .send()
+            .map_err(|e| CoreError::Http(format!("GitHub GET {url}: {e}")))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .map_err(|e| CoreError::Http(format!("GitHub read body {url}: {e}")))?;
+        if !status.is_success() {
+            return Err(CoreError::Provider(format!(
+                "GitHub API GET {url} returned {}: {}",
+                status.as_u16(),
+                truncate_error(&text)
+            )));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| CoreError::Provider(format!("invalid JSON from {url}: {e}")))
+    }
+
+    /// GETs `url` and returns the HTTP status with the body, for callers that tell a missing
+    /// resource from a refused request.
+    fn get_with_status(&self, url: &str) -> Result<(u16, String)> {
+        let resp = self
+            .client
+            .get(url)
+            .headers(self.headers()?)
+            .send()
+            .map_err(|e| CoreError::Http(format!("GitHub GET {url}: {e}")))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .map_err(|e| CoreError::Http(format!("GitHub read body {url}: {e}")))?;
+        Ok((status, text))
+    }
+
+    fn post_json(&self, url: &str, body: &Value) -> Result<Value> {
+        if self.token.is_none() {
+            return Err(CoreError::Provider(
+                "GitHub authentication required: run `gh auth login` or set GITHUB_TOKEN"
+                    .to_string(),
+            ));
+        }
+        let resp = self
+            .client
+            .post(url)
+            .headers(self.headers()?)
+            .json(body)
+            .send()
+            .map_err(|e| CoreError::Http(format!("GitHub POST {url}: {e}")))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .map_err(|e| CoreError::Http(format!("GitHub read body {url}: {e}")))?;
+        if !status.is_success() {
+            return Err(CoreError::Provider(format!(
+                "GitHub API POST {url} returned {}: {}",
+                status.as_u16(),
+                truncate_error(&text)
+            )));
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| CoreError::Provider(format!("invalid JSON from {url}: {e}")))
+    }
+
+    /// GETs `url` and returns the status with the body, whatever the status is.
+    fn get_text(&self, url: &str) -> Result<(u16, String)> {
+        let resp = self
+            .client
+            .get(url)
+            .headers(self.headers()?)
+            .send()
+            .map_err(|e| CoreError::Http(format!("GitHub GET {url}: {e}")))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .map_err(|e| CoreError::Http(format!("GitHub read body {url}: {e}")))?;
+        Ok((status, text))
+    }
+
+    /// Reads the repository's autolink references (its "Autolink references" setting). GitHub
+    /// only shows them to someone with admin access to the repository.
+    pub fn fetch_autolinks(&self) -> Result<Vec<Autolink>> {
+        let slug = format!("{}/{}", self.repo.owner, self.repo.repo);
+        let url = format!("{}/repos/{slug}/autolinks?per_page=100", self.api_base_url);
+        let (status, text) = self.get_text(&url)?;
+        match status {
+            200..=299 => autolinks::parse_github_json(&text),
+            401 => Err(CoreError::Provider(
+                "GitHub authentication required: run `gh auth login` or set GITHUB_TOKEN"
+                    .to_string(),
+            )),
+            403 | 404 => Err(CoreError::AutolinkImport {
+                reason: format!("reading autolinks needs admin access to {slug} on GitHub"),
+                cli_hint: format!(
+                    "ask an admin to run `gh api repos/{slug}/autolinks > autolinks.json` and \
+                     import that file with `glintdiff autolink import autolinks.json`, or add \
+                     them with `glintdiff autolink add`"
+                ),
+            }),
+            _ => Err(CoreError::Provider(format!(
+                "GitHub API GET {url} returned {status}: {}",
+                truncate_error(&text)
+            ))),
+        }
+    }
+
+    /// Reads issue or pull request `number` of the repository. GitHub answers for both under
+    /// `/issues/N`; `None` when there is no such number.
+    pub fn fetch_issue_or_pull_request(&self, number: u64) -> Result<Option<IssueInfo>> {
+        let url = format!(
+            "{}/repos/{}/{}/issues/{number}",
+            self.api_base_url, self.repo.owner, self.repo.repo
+        );
+        let (status, text) = self.get_text(&url)?;
+        match status {
+            200..=299 => {
+                let val: Value = serde_json::from_str(&text)
+                    .map_err(|e| CoreError::Provider(format!("invalid JSON from {url}: {e}")))?;
+                Ok(Some(normalize_github_issue(&val, number)))
+            }
+            404 | 410 => Ok(None),
+            _ => Err(CoreError::Provider(format!(
+                "GitHub API GET {url} returned {status}: {}",
+                truncate_error(&text)
+            ))),
+        }
+    }
+
+    fn fetch_checks(&self, head_sha: &str) -> Vec<CiCheck> {
+        let mut checks = Vec::new();
+
+        let check_runs_url = format!(
+            "{}/repos/{}/{}/commits/{head_sha}/check-runs?per_page=100",
+            self.api_base_url, self.repo.owner, self.repo.repo
+        );
+        if let Ok(val) = self.get_json(&check_runs_url) {
+            checks.extend(parse_check_runs(&val));
+        }
+
+        let status_url = format!(
+            "{}/repos/{}/{}/commits/{head_sha}/status",
+            self.api_base_url, self.repo.owner, self.repo.repo
+        );
+        if let Ok(val) = self.get_json(&status_url) {
+            checks.extend(parse_commit_statuses(&val));
+        }
+
+        checks
+    }
+
+    fn fetch_threads(&self, pr_number: u64) -> Vec<PrReviewThread> {
+        // Prefer GraphQL when authenticated because it exposes exact `isResolved` status & thread IDs.
+        if self.token.is_some()
+            && let Ok(threads) = self.fetch_threads_graphql(pr_number)
+        {
+            return threads;
+        }
+        let comments_url = format!(
+            "{}/repos/{}/{}/pulls/{pr_number}/comments?per_page=100",
+            self.api_base_url, self.repo.owner, self.repo.repo
+        );
+        match self.get_json(&comments_url) {
+            Ok(val) => group_rest_pr_comments(&val),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn fetch_threads_graphql(&self, pr_number: u64) -> Result<Vec<PrReviewThread>> {
+        let query = r#"
+            query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                        reviewThreads(first: 100) {
+                            nodes {
+                                id
+                                isResolved
+                                path
+                                line
+                                originalLine
+                                diffSide
+                                comments(first: 50) {
+                                    nodes {
+                                        id
+                                        body
+                                        createdAt
+                                        author { login }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        "#;
+
+        let payload = json!({
+            "query": query,
+            "variables": {
+                "owner": self.repo.owner,
+                "repo": self.repo.repo,
+                "number": pr_number,
+            }
+        });
+        let resp = self.post_json(&self.graphql_url, &payload)?;
+        if resp.get("errors").is_some() {
+            return Err(CoreError::Provider(
+                "GitHub GraphQL reviewThreads query returned errors".to_string(),
+            ));
+        }
+        let nodes = resp
+            .pointer("/data/repository/pullRequest/reviewThreads/nodes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                CoreError::Provider("missing reviewThreads nodes in GraphQL response".to_string())
+            })?;
+
+        let mut threads = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let id = node
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let path = node
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let line = node
+                .get("line")
+                .or_else(|| node.get("originalLine"))
+                .and_then(Value::as_u64)
+                .map(|n| n as u32);
+            let side = match node.get("diffSide").and_then(Value::as_str) {
+                Some("LEFT") => DiffSide::Old,
+                _ => DiffSide::New,
+            };
+            let is_resolved = node
+                .get("isResolved")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let mut comments = Vec::new();
+            if let Some(c_nodes) = node.pointer("/comments/nodes").and_then(Value::as_array) {
+                for c in c_nodes {
+                    comments.push(PrThreadComment {
+                        id: c
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        author: c
+                            .pointer("/author/login")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ghost")
+                            .to_string(),
+                        body: c
+                            .get("body")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        created_at: parse_rfc3339_or_now(
+                            c.get("createdAt").and_then(Value::as_str),
+                        ),
+                    });
+                }
+            }
+            threads.push(PrReviewThread {
+                id,
+                path,
+                line,
+                side,
+                is_resolved,
+                comments,
+            });
+        }
+
+        Ok(threads)
+    }
+}
+
+impl PullRequestProvider for GitHubRestProvider {
+    fn provider_name(&self) -> &'static str {
+        "github"
+    }
+
+    fn fetch_for_branch(&self, branch_name: &str) -> Result<Option<PullRequestInfo>> {
+        let head_filter = format!("{}:{branch_name}", self.repo.owner);
+        let open_url = format!(
+            "{}/repos/{}/{}/pulls?head={}&state=open&per_page=1",
+            self.api_base_url,
+            self.repo.owner,
+            self.repo.repo,
+            url_encode_component(&head_filter)
+        );
+        let mut list = self.get_json(&open_url)?;
+        let pr_val = match list.as_array().and_then(|a| a.first()).cloned() {
+            Some(v) => v,
+            None => {
+                let all_url = format!(
+                    "{}/repos/{}/{}/pulls?head={}&state=all&sort=updated&direction=desc&per_page=1",
+                    self.api_base_url,
+                    self.repo.owner,
+                    self.repo.repo,
+                    url_encode_component(&head_filter)
+                );
+                list = self.get_json(&all_url)?;
+                match list.as_array().and_then(|a| a.first()).cloned() {
+                    Some(v) => v,
+                    None => return Ok(None),
+                }
+            }
+        };
+
+        let mut pr = normalize_github_pr(&pr_val, self.provider_name())?;
+        if let Some(sha) = pr_val.pointer("/head/sha").and_then(Value::as_str) {
+            pr.checks = self.fetch_checks(sha);
+        }
+        pr.threads = self.fetch_threads(pr.number);
+        Ok(Some(pr))
+    }
+
+    fn fetch_by_number(&self, number: u64) -> Result<Option<PullRequestLookup>> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{number}",
+            self.api_base_url, self.repo.owner, self.repo.repo
+        );
+        let (status, text) = self.get_with_status(&url)?;
+        match status {
+            200..=299 => {}
+            // GitHub also answers 404 for a private repository the token cannot read.
+            404 => return Ok(None),
+            401 | 403 => {
+                let signed_in = if self.token.is_some() {
+                    "The GitHub token in use is not allowed to read it"
+                } else {
+                    "No GitHub login was found"
+                };
+                return Err(CoreError::Provider(format!(
+                    "GitHub refused the request for PR #{number} of {}/{} (HTTP {status}: {}). \
+                     {signed_in}: run `gh auth login`, or set GITHUB_TOKEN to a token that can \
+                     read the repository.",
+                    self.repo.owner,
+                    self.repo.repo,
+                    github_error_message(&text)
+                )));
+            }
+            _ => {
+                return Err(CoreError::Provider(format!(
+                    "GitHub answered HTTP {status} for PR #{number} of {}/{}: {}",
+                    self.repo.owner,
+                    self.repo.repo,
+                    github_error_message(&text)
+                )));
+            }
+        }
+        let pr_val: Value = serde_json::from_str(&text)
+            .map_err(|e| CoreError::Provider(format!("invalid JSON from {url}: {e}")))?;
+        let mut lookup = lookup_from_payload(&pr_val, self.provider_name())?;
+        if let Some(sha) = lookup.head_sha.as_deref() {
+            lookup.info.checks = self.fetch_checks(sha);
+        }
+        lookup.info.threads = self.fetch_threads(number);
+        Ok(Some(lookup))
+    }
+
+    fn publish_review(&self, request: &PublishReviewRequest) -> Result<String> {
+        let event = match request.verdict {
+            ReviewVerdict::Comment => "COMMENT",
+            ReviewVerdict::Approve => "APPROVE",
+            ReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+        };
+        let mut payload = json!({
+            "event": event,
+            "body": request.summary_body,
+        });
+        if let Some(commit) = &request.commit_id {
+            payload["commit_id"] = json!(commit);
+        }
+        if !request.comments.is_empty() {
+            let comments: Vec<Value> = request
+                .comments
+                .iter()
+                .map(|c| {
+                    json!({
+                        "path": c.path,
+                        "line": c.line,
+                        "side": match c.side {
+                            DiffSide::Old => "LEFT",
+                            DiffSide::New => "RIGHT",
+                        },
+                        "body": c.body,
+                    })
+                })
+                .collect();
+            payload["comments"] = Value::Array(comments);
+        }
+
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{}/reviews",
+            self.api_base_url, self.repo.owner, self.repo.repo, request.pr_number
+        );
+        let resp = self.post_json(&url, &payload)?;
+        let out = resp
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| {
+                resp.get("id")
+                    .and_then(Value::as_u64)
+                    .map(|id| format!("review #{id}"))
+            })
+            .unwrap_or_else(|| format!("published review on PR #{}", request.pr_number));
+        Ok(out)
+    }
+
+    fn reply_to_thread(&self, pr_number: u64, thread_id: &str, body: &str) -> Result<String> {
+        if thread_id.parse::<u64>().is_ok() {
+            let url = format!(
+                "{}/repos/{}/{}/pulls/{pr_number}/comments/{thread_id}/replies",
+                self.api_base_url, self.repo.owner, self.repo.repo
+            );
+            let resp = self.post_json(&url, &json!({ "body": body }))?;
+            return Ok(resp
+                .get("html_url")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("replied to thread {thread_id}")));
+        }
+
+        let mutation = r#"
+            mutation($threadId: ID!, $body: String!) {
+                addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+                    comment { id url }
+                }
+            }
+        "#;
+        let resp = self.post_json(
+            &self.graphql_url,
+            &json!({
+                "query": mutation,
+                "variables": { "threadId": thread_id, "body": body }
+            }),
+        )?;
+        if let Some(errs) = resp.get("errors") {
+            return Err(CoreError::Provider(format!(
+                "GitHub GraphQL reply failed: {errs}"
+            )));
+        }
+        Ok(resp
+            .pointer("/data/addPullRequestReviewThreadReply/comment/url")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("replied to thread {thread_id}")))
+    }
+}
+
+/// Issue details for `#N` references of the repository's own GitHub remote, read through the
+/// REST provider and its credentials.
+pub struct GitHubIssueProvider(pub GitHubRestProvider);
+
+impl IssueTrackerProvider for GitHubIssueProvider {
+    fn provider_name(&self) -> &'static str {
+        "github"
+    }
+
+    /// `issue_key` is a `#N` reference; any other key is not GitHub's to answer.
+    fn fetch_issue(&self, issue_key: &str) -> Result<Option<IssueInfo>> {
+        match github_issue_number(issue_key) {
+            Some(number) => self.0.fetch_issue_or_pull_request(number),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Opt-in GitHub provider communicating with a configured GitHub MCP server.
+pub struct GitHubMcpProvider {
+    repo: GitHubRepoRef,
+    server_config: McpServerConfig,
+    /// The repository under review, which a stdio server is never started in.
+    repository: PathBuf,
+}
+
+impl GitHubMcpProvider {
+    pub fn new(repo: GitHubRepoRef, server_config: McpServerConfig, repository: &Path) -> Self {
+        Self {
+            repo,
+            server_config,
+            repository: repository.to_path_buf(),
+        }
+    }
+
+    /// The arguments every pull request tool takes, in both spellings servers use.
+    fn pull_request_args(&self, number: u64, method: &str) -> Value {
+        json!({
+            "owner": self.repo.owner,
+            "repo": self.repo.repo,
+            "pullNumber": number,
+            "pull_number": number,
+            "method": method,
+            "perPage": 100
+        })
+    }
+
+    /// Adds a pull request's checks and review threads, as far as the server offers them.
+    ///
+    /// Current GitHub MCP servers have one `pull_request_read` tool with a `method` argument;
+    /// older ones have a tool per method. A call that fails leaves that part empty.
+    fn add_checks_and_threads(
+        &self,
+        client: &mut McpClient,
+        tools: &[McpToolInfo],
+        pr: &mut PullRequestInfo,
+    ) {
+        let number = pr.number;
+        if let Some(read) = Self::find_tool(tools, &["pull_request_read"]) {
+            for method in ["get_check_runs", "get_status"] {
+                if let Ok(res) = client.call_tool(read, self.pull_request_args(number, method))
+                    && let Ok(val) = res.parse_json_value()
+                {
+                    pr.checks.extend(parse_check_runs(&val));
+                    pr.checks.extend(parse_commit_statuses(&val));
+                }
+            }
+            if let Ok(res) =
+                client.call_tool(read, self.pull_request_args(number, "get_review_comments"))
+                && let Ok(val) = res.parse_json_value()
+            {
+                pr.threads = parse_mcp_review_threads(&val);
+            }
+            return;
+        }
+
+        if let Some(status_tool) =
+            Self::find_tool(tools, &["get_pull_request_status", "get_commit_status"])
+            && let Ok(res) = client.call_tool(status_tool, self.pull_request_args(number, "get"))
+            && let Ok(val) = res.parse_json_value()
+        {
+            pr.checks.extend(parse_check_runs(&val));
+            pr.checks.extend(parse_commit_statuses(&val));
+        }
+        if let Some(comments_tool) = Self::find_tool(
+            tools,
+            &[
+                "get_pull_request_comments",
+                "list_pull_request_comments",
+                "get_pull_request_review_comments",
+            ],
+        ) && let Ok(res) = client.call_tool(comments_tool, self.pull_request_args(number, "get"))
+            && let Ok(val) = res.parse_json_value()
+        {
+            pr.threads = group_rest_pr_comments(&val);
+        }
+    }
+
+    fn find_tool<'a>(tools: &'a [McpToolInfo], candidates: &[&str]) -> Option<&'a str> {
+        for cand in candidates {
+            if let Some(found) = tools.iter().find(|t| t.name == *cand) {
+                return Some(found.name.as_str());
+            }
+        }
+        None
+    }
+}
+
+impl PullRequestProvider for GitHubMcpProvider {
+    fn provider_name(&self) -> &'static str {
+        "github-mcp"
+    }
+
+    fn fetch_for_branch(&self, branch_name: &str) -> Result<Option<PullRequestInfo>> {
+        let mut client = McpClient::connect(&self.server_config, &self.repository)?;
+        let tools = client.list_tools()?;
+
+        let list_tool = Self::find_tool(&tools, &["list_pull_requests", "pull_request_list"])
+            .ok_or_else(|| {
+                CoreError::Mcp("GitHub MCP server does not expose 'list_pull_requests'".to_string())
+            })?
+            .to_string();
+
+        let head = format!("{}:{branch_name}", self.repo.owner);
+        let res = client.call_tool(
+            &list_tool,
+            json!({
+                "owner": self.repo.owner,
+                "repo": self.repo.repo,
+                "head": head,
+                "state": "open",
+                "perPage": 1
+            }),
+        )?;
+        let val = res.parse_json_value()?;
+        let arr = val
+            .as_array()
+            .or_else(|| val.get("pull_requests").and_then(Value::as_array))
+            .or_else(|| val.get("items").and_then(Value::as_array));
+        let Some(pr_val) = arr.and_then(|a| a.first()).cloned() else {
+            return Ok(None);
+        };
+
+        let mut pr = normalize_github_pr(&pr_val, self.provider_name())?;
+
+        self.add_checks_and_threads(&mut client, &tools, &mut pr);
+
+        Ok(Some(pr))
+    }
+
+    fn fetch_by_number(&self, number: u64) -> Result<Option<PullRequestLookup>> {
+        let mut client = McpClient::connect(&self.server_config, &self.repository)?;
+        let tools = client.list_tools()?;
+
+        // Current GitHub MCP servers have one `pull_request_read` tool with a `method`; older
+        // ones have a tool per method.
+        let get_tool = Self::find_tool(&tools, &["pull_request_read", "get_pull_request"])
+            .ok_or_else(|| {
+                CoreError::Mcp(
+                    "the GitHub MCP server has no tool to read a pull request by number \
+                     ('pull_request_read' or 'get_pull_request')"
+                        .to_string(),
+                )
+            })?
+            .to_string();
+        let res = match client.call_tool(&get_tool, self.pull_request_args(number, "get")) {
+            Ok(res) => res,
+            Err(CoreError::Mcp(message)) if is_not_found_message(&message) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let pr_val = res.parse_json_value()?;
+        let mut lookup = lookup_from_payload(&pr_val, self.provider_name())?;
+
+        self.add_checks_and_threads(&mut client, &tools, &mut lookup.info);
+
+        Ok(Some(lookup))
+    }
+
+    fn publish_review(&self, request: &PublishReviewRequest) -> Result<String> {
+        let mut client = McpClient::connect(&self.server_config, &self.repository)?;
+        let tools = client.list_tools()?;
+
+        let tool = Self::find_tool(
+            &tools,
+            &[
+                "create_pull_request_review",
+                "pull_request_review_write",
+                "submit_pull_request_review",
+            ],
+        )
+        .ok_or_else(|| {
+            CoreError::Mcp(
+                "GitHub MCP server does not expose 'create_pull_request_review'".to_string(),
+            )
+        })?
+        .to_string();
+
+        let event = match request.verdict {
+            ReviewVerdict::Comment => "COMMENT",
+            ReviewVerdict::Approve => "APPROVE",
+            ReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+        };
+        let comments: Vec<Value> = request
+            .comments
+            .iter()
+            .map(|c| {
+                json!({
+                    "path": c.path,
+                    "line": c.line,
+                    "side": match c.side {
+                        DiffSide::Old => "LEFT",
+                        DiffSide::New => "RIGHT",
+                    },
+                    "body": c.body,
+                })
+            })
+            .collect();
+
+        let mut args = json!({
+            "owner": self.repo.owner,
+            "repo": self.repo.repo,
+            "pullNumber": request.pr_number,
+            "pull_number": request.pr_number,
+            "event": event,
+            "body": request.summary_body,
+            "comments": comments
+        });
+        if let Some(commit) = &request.commit_id {
+            // Both spellings servers use for the commit a review is made against.
+            args["commitID"] = json!(commit);
+            args["commit_id"] = json!(commit);
+        }
+        let res = client.call_tool(&tool, args)?;
+        if let Ok(val) = res.parse_json_value()
+            && let Some(url) = val.get("html_url").and_then(Value::as_str)
+        {
+            return Ok(url.to_string());
+        }
+        let text = res.text_content();
+        if text.trim().is_empty() {
+            Ok(format!("published review on PR #{}", request.pr_number))
+        } else {
+            Ok(text)
+        }
+    }
+
+    fn reply_to_thread(&self, pr_number: u64, thread_id: &str, body: &str) -> Result<String> {
+        let mut client = McpClient::connect(&self.server_config, &self.repository)?;
+        let tools = client.list_tools()?;
+
+        let tool = Self::find_tool(
+            &tools,
+            &[
+                "add_pull_request_review_comment_reply",
+                "create_pull_request_review_comment_reply",
+                "add_pull_request_review_comment",
+            ],
+        )
+        .ok_or_else(|| {
+            CoreError::Mcp(
+                "GitHub MCP server does not expose a PR review thread reply tool".to_string(),
+            )
+        })?
+        .to_string();
+
+        let res = client.call_tool(
+            &tool,
+            json!({
+                "owner": self.repo.owner,
+                "repo": self.repo.repo,
+                "pullNumber": pr_number,
+                "pull_number": pr_number,
+                "in_reply_to": thread_id.parse::<u64>().ok(),
+                "thread_id": thread_id,
+                "body": body
+            }),
+        )?;
+        let text = res.text_content();
+        if text.trim().is_empty() {
+            Ok(format!("replied to thread {thread_id}"))
+        } else {
+            Ok(text)
+        }
+    }
+}
+
+/// Resolves a GitHub token via configured `token_env` (env/keychain), `gh auth token`,
+/// or `GITHUB_TOKEN` / `GH_TOKEN`.
+pub fn resolve_github_token(host: &str, cfg: &GitHubConfig) -> Option<String> {
+    if let Some(spec) = cfg.token_env.as_deref()
+        && let Some(tok) = resolve_secret_spec(spec)
+    {
+        return Some(tok);
+    }
+    if let Some(tok) = gh_cli_auth_token(host) {
+        return Some(tok);
+    }
+    resolve_secret_spec("GITHUB_TOKEN").or_else(|| resolve_secret_spec("GH_TOKEN"))
+}
+
+fn gh_cli_auth_token(host: &str) -> Option<String> {
+    let out = Command::new("gh")
+        .args(["auth", "token", "--hostname", host])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn normalize_github_pr(val: &Value, provider: &str) -> Result<PullRequestInfo> {
+    let number = val
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| CoreError::Provider("GitHub PR payload missing 'number'".to_string()))?;
+    let url = val
+        .get("html_url")
+        .or_else(|| val.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let title = val
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let body = val
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let base_ref = val
+        .pointer("/base/ref")
+        .or_else(|| val.get("base_ref"))
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .to_string();
+    let head_ref = val
+        .pointer("/head/ref")
+        .or_else(|| val.get("head_ref"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let raw_state = val
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("open")
+        .to_ascii_lowercase();
+    // REST reports a merge as `merged_at`; the GitHub MCP server as `merged: true`.
+    let merged = val.get("merged_at").is_some_and(|v| !v.is_null())
+        || val.get("merged").and_then(Value::as_bool) == Some(true);
+    let state = if merged {
+        "merged".to_string()
+    } else if val.get("draft").and_then(Value::as_bool) == Some(true) && raw_state == "open" {
+        "draft".to_string()
+    } else {
+        raw_state
+    };
+
+    Ok(PullRequestInfo {
+        provider: provider.to_string(),
+        number,
+        url,
+        title,
+        body,
+        base_ref,
+        head_ref,
+        state,
+        checks: Vec::new(),
+        threads: Vec::new(),
+        fetched_at: Utc::now(),
+    })
+}
+
+/// Most of an issue description kept in the cache.
+const MAX_ISSUE_BODY_BYTES: usize = 16 * 1024;
+
+/// Normalizes GitHub's issue payload, which also describes a pull request (it then carries a
+/// `pull_request` object and an `html_url` under `/pull/`).
+fn normalize_github_issue(val: &Value, number: u64) -> IssueInfo {
+    let text = |key: &str| {
+        val.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let merged = val
+        .pointer("/pull_request/merged_at")
+        .is_some_and(|v| !v.is_null());
+    let status = if merged {
+        "merged".to_string()
+    } else {
+        text("state").to_ascii_lowercase()
+    };
+    // Cut on a word boundary: the description is shown with its references linked, and half
+    // a key would link another issue.
+    let body = text("body");
+    let description_md = match clip_at_word(&body, MAX_ISSUE_BODY_BYTES) {
+        cut if cut.len() < body.len() => format!("{cut} …"),
+        _ => body,
+    };
+    IssueInfo {
+        key: format!("#{number}"),
+        provider: "github".to_string(),
+        url: text("html_url"),
+        title: text("title"),
+        status,
+        description_md,
+        acceptance_criteria_md: None,
+        linked_docs: Vec::new(),
+        fetched_at: Utc::now(),
+    }
+}
+
+/// Builds a [`PullRequestLookup`] from a pull request payload (REST, or the GitHub MCP server's
+/// shorter form of it).
+fn lookup_from_payload(val: &Value, provider: &str) -> Result<PullRequestLookup> {
+    let info = normalize_github_pr(val, provider)?;
+    let text_at = |pointer: &str| {
+        val.pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let head_repo = text_at("/head/repo/full_name");
+    let base_repo = text_at("/base/repo/full_name");
+    let head_in_fork = match (&head_repo, &base_repo) {
+        (Some(head), Some(base)) => !head.eq_ignore_ascii_case(base),
+        // The head repository is gone: only a fork can be deleted while its pull request stays.
+        _ if val.pointer("/head/repo").is_some_and(Value::is_null) => true,
+        _ => val.pointer("/head/repo/fork").and_then(Value::as_bool) == Some(true),
+    };
+    Ok(PullRequestLookup {
+        info,
+        head_sha: text_at("/head/sha"),
+        base_sha: text_at("/base/sha"),
+        head_in_fork,
+    })
+}
+
+/// The `message` of a GitHub error body, or the start of the body when it has none.
+fn github_error_message(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| truncate_error(body))
+}
+
+/// Whether an MCP tool error says the pull request does not exist.
+fn is_not_found_message(message: &str) -> bool {
+    // The words, not the digits: a pull request can be number 404.
+    message.to_ascii_lowercase().contains("not found")
+}
+
+/// Review threads as the GitHub MCP server's `pull_request_read` (`get_review_comments`)
+/// returns them. They carry no thread ID or line; the ID of the first comment, taken from its
+/// URL, identifies the thread.
+fn parse_mcp_review_threads(val: &Value) -> Vec<PrReviewThread> {
+    let Some(threads) = val.get("review_threads").and_then(Value::as_array) else {
+        return group_rest_pr_comments(val);
+    };
+    threads
+        .iter()
+        .filter_map(|thread| {
+            let comments: Vec<PrThreadComment> = thread
+                .get("comments")
+                .and_then(Value::as_array)?
+                .iter()
+                .map(|c| PrThreadComment {
+                    id: c
+                        .get("html_url")
+                        .and_then(Value::as_str)
+                        .and_then(|url| url.rsplit_once("discussion_r"))
+                        .map(|(_, id)| id.to_string())
+                        .unwrap_or_default(),
+                    author: c
+                        .get("author")
+                        .and_then(Value::as_str)
+                        .or_else(|| c.pointer("/user/login").and_then(Value::as_str))
+                        .unwrap_or("ghost")
+                        .to_string(),
+                    body: c
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    created_at: parse_rfc3339_or_now(c.get("created_at").and_then(Value::as_str)),
+                })
+                .collect();
+            let first = thread.pointer("/comments/0")?;
+            Some(PrReviewThread {
+                id: comments.first().map(|c| c.id.clone()).unwrap_or_default(),
+                path: first
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                line: first.get("line").and_then(Value::as_u64).map(|n| n as u32),
+                side: DiffSide::New,
+                is_resolved: thread
+                    .get("is_resolved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                comments,
+            })
+        })
+        .collect()
+}
+
+fn parse_check_runs(val: &Value) -> Vec<CiCheck> {
+    let Some(arr) = val
+        .get("check_runs")
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+    else {
+        return Vec::new();
+    };
+
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.to_string();
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let conclusion = item
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let details_url = item
+                .get("html_url")
+                .or_else(|| item.get("details_url"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            Some(CiCheck {
+                name,
+                status,
+                conclusion,
+                details_url,
+            })
+        })
+        .collect()
+}
+
+fn parse_commit_statuses(val: &Value) -> Vec<CiCheck> {
+    let Some(arr) = val.get("statuses").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("context").and_then(Value::as_str)?.to_string();
+            let state = item
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("pending");
+            let (status, conclusion) = match state {
+                "pending" => ("in_progress".to_string(), None),
+                other => ("completed".to_string(), Some(other.to_string())),
+            };
+            let details_url = item
+                .get("target_url")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            Some(CiCheck {
+                name,
+                status,
+                conclusion,
+                details_url,
+            })
+        })
+        .collect()
+}
+
+fn group_rest_pr_comments(val: &Value) -> Vec<PrReviewThread> {
+    let Some(arr) = val
+        .as_array()
+        .or_else(|| val.get("comments").and_then(Value::as_array))
+    else {
+        return Vec::new();
+    };
+
+    let mut threads: BTreeMap<u64, PrReviewThread> = BTreeMap::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let root_id = item
+            .get("in_reply_to_id")
+            .and_then(Value::as_u64)
+            .unwrap_or(id);
+
+        let comment = PrThreadComment {
+            id: id.to_string(),
+            author: item
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .unwrap_or("ghost")
+                .to_string(),
+            body: item
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            created_at: parse_rfc3339_or_now(item.get("created_at").and_then(Value::as_str)),
+        };
+
+        let entry = threads.entry(root_id).or_insert_with(|| {
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let line = item
+                .get("line")
+                .or_else(|| item.get("original_line"))
+                .and_then(Value::as_u64)
+                .map(|n| n as u32);
+            let side = match item.get("side").and_then(Value::as_str) {
+                Some("LEFT") => DiffSide::Old,
+                _ => DiffSide::New,
+            };
+            PrReviewThread {
+                id: root_id.to_string(),
+                path,
+                line,
+                side,
+                is_resolved: false,
+                comments: Vec::new(),
+            }
+        });
+        entry.comments.push(comment);
+    }
+
+    threads.into_values().collect()
+}
+
+fn parse_rfc3339_or_now(raw: Option<&str>) -> DateTime<Utc> {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now)
+}
+
+fn url_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn truncate_error(s: &str) -> String {
+    let trimmed = s.trim();
+    let mut out: String = trimmed.chars().take(200).collect();
+    if trimmed.chars().count() > 200 {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use crate::providers::DraftPrComment;
+
+    use super::*;
+
+    #[test]
+    fn parses_github_and_ghes_remote_urls() {
+        let ssh = parse_github_remote("git@github.com:niklasfp/glintdiff.git").unwrap();
+        assert_eq!(ssh.host, "github.com");
+        assert_eq!(ssh.owner, "niklasfp");
+        assert_eq!(ssh.repo, "glintdiff");
+        assert_eq!(ssh.rest_api_base(), "https://api.github.com");
+
+        let https = parse_github_remote("https://github.com/niklasfp/glintdiff").unwrap();
+        assert_eq!(https, ssh);
+
+        let ghes =
+            parse_github_remote("ssh://git@github.corp.example.com/platform/billing.git").unwrap();
+        assert_eq!(ghes.host, "github.corp.example.com");
+        assert_eq!(ghes.owner, "platform");
+        assert_eq!(ghes.repo, "billing");
+        assert_eq!(
+            ghes.rest_api_base(),
+            "https://github.corp.example.com/api/v3"
+        );
+        assert_eq!(
+            ghes.graphql_url(),
+            "https://github.corp.example.com/api/graphql"
+        );
+    }
+
+    #[test]
+    fn github_rest_provider_fetches_pr_checks_threads_and_publishes_review() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let server = thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+
+                let body = if first_line.starts_with("GET /repos/acme/app/pulls?") {
+                    json!([{
+                        "number": 42,
+                        "html_url": "https://github.com/acme/app/pull/42",
+                        "title": "PROJ-123: Harden auth flow",
+                        "body": "Implements session hardening.",
+                        "state": "open",
+                        "draft": false,
+                        "base": { "ref": "main" },
+                        "head": { "ref": "feat/PROJ-123-auth", "sha": "deadbeef" }
+                    }])
+                    .to_string()
+                } else if first_line.contains("/commits/deadbeef/check-runs") {
+                    json!({
+                        "check_runs": [{
+                            "name": "cargo test",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "html_url": "https://github.com/acme/app/runs/1"
+                        }]
+                    })
+                    .to_string()
+                } else if first_line.contains("/commits/deadbeef/status") {
+                    json!({
+                        "statuses": [{
+                            "context": "ci/lint",
+                            "state": "success",
+                            "target_url": "https://ci.example/1"
+                        }]
+                    })
+                    .to_string()
+                } else if first_line.starts_with("POST /graphql") {
+                    json!({
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "reviewThreads": {
+                                        "nodes": [{
+                                            "id": "PRRT_abc",
+                                            "isResolved": false,
+                                            "path": "src/auth.rs",
+                                            "line": 18,
+                                            "diffSide": "RIGHT",
+                                            "comments": {
+                                                "nodes": [{
+                                                    "id": "PRRC_1",
+                                                    "body": "Check expiry edge case.",
+                                                    "createdAt": "2026-01-01T10:00:00Z",
+                                                    "author": { "login": "alice" }
+                                                }]
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .to_string()
+                } else if first_line.starts_with("POST /repos/acme/app/pulls/42/reviews") {
+                    assert!(raw.contains("\"event\":\"REQUEST_CHANGES\""));
+                    assert!(raw.contains("\"path\":\"src/auth.rs\""));
+                    json!({
+                        "id": 999,
+                        "html_url": "https://github.com/acme/app/pull/42#pullrequestreview-999"
+                    })
+                    .to_string()
+                } else if first_line
+                    .starts_with("POST /repos/acme/app/pulls/42/comments/55/replies")
+                {
+                    json!({
+                        "id": 56,
+                        "html_url": "https://github.com/acme/app/pull/42#discussion_r56"
+                    })
+                    .to_string()
+                } else {
+                    "{}".to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let repo = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            repo: "app".into(),
+        };
+        let provider = GitHubRestProvider::with_endpoints(
+            repo,
+            base_url.clone(),
+            format!("{base_url}/graphql"),
+            Some("test-token".into()),
+        )
+        .unwrap();
+
+        let pr = provider
+            .fetch_for_branch("feat/PROJ-123-auth")
+            .unwrap()
+            .expect("PR found");
+        assert_eq!(pr.number, 42);
+        assert_eq!(pr.base_ref, "main");
+        assert_eq!(pr.checks.len(), 2);
+        assert_eq!(pr.threads.len(), 1);
+        assert_eq!(pr.threads[0].path, "src/auth.rs");
+        assert_eq!(pr.threads[0].comments[0].author, "alice");
+
+        let review_url = provider
+            .publish_review(&PublishReviewRequest {
+                pr_number: 42,
+                verdict: ReviewVerdict::RequestChanges,
+                commit_id: None,
+                summary_body: "Please tighten token TTL.".into(),
+                comments: vec![DraftPrComment {
+                    path: "src/auth.rs".into(),
+                    line: 18,
+                    side: DiffSide::New,
+                    body: "Use strict `<` check.".into(),
+                }],
+            })
+            .unwrap();
+        assert!(review_url.contains("pullrequestreview-999"));
+
+        let reply_url = provider.reply_to_thread(42, "55", "Fixed!").unwrap();
+        assert!(reply_url.contains("discussion_r56"));
+
+        server.join().unwrap();
+    }
+
+    /// Serves one canned response per request, in order, and returns the request lines seen.
+    fn serve(responses: Vec<(u16, String)>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                seen.push(raw.lines().next().unwrap_or("").to_string());
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            seen
+        });
+        (base_url, server)
+    }
+
+    fn provider_at(base_url: &str) -> GitHubRestProvider {
+        GitHubRestProvider::with_endpoints(
+            GitHubRepoRef {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                repo: "app".into(),
+            },
+            base_url.to_string(),
+            format!("{base_url}/graphql"),
+            Some("test-token".into()),
+        )
+        .unwrap()
+    }
+
+    /// The body GitHub's list-autolinks endpoint returns, as recorded from the API.
+    const AUTOLINKS_RESPONSE: &str = r#"[
+      {"id": 5501, "key_prefix": "PROJ-", "url_template": "https://jira.example.com/browse/PROJ-<num>", "is_alphanumeric": false},
+      {"id": 5502, "key_prefix": "TICKET-", "url_template": "https://tickets.example.com/t/<num>", "is_alphanumeric": true}
+    ]"#;
+
+    #[test]
+    fn autolinks_are_read_from_the_repository_settings() {
+        let (base_url, server) = serve(vec![(200, AUTOLINKS_RESPONSE.to_string())]);
+        let links = provider_at(&base_url).fetch_autolinks().unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].key_prefix, "PROJ-");
+        assert!(!links[0].is_alphanumeric);
+        assert_eq!(links[1].url_template, "https://tickets.example.com/t/<num>");
+        assert_eq!(
+            server.join().unwrap(),
+            ["GET /repos/acme/app/autolinks?per_page=100 HTTP/1.1"]
+        );
+    }
+
+    #[test]
+    fn autolink_failures_say_what_to_do() {
+        let not_found = r#"{"message":"Not Found","status":"404"}"#.to_string();
+        let forbidden = r#"{"message":"Must have admin rights to Repository."}"#.to_string();
+        let (base_url, server) = serve(vec![
+            (404, not_found),
+            (403, forbidden),
+            (401, r#"{"message":"Bad credentials"}"#.to_string()),
+            (500, "boom".to_string()),
+            (200, "<html>".to_string()),
+        ]);
+        let provider = provider_at(&base_url);
+        let fail = || provider.fetch_autolinks().unwrap_err().to_string();
+        for _ in 0..2 {
+            let admin = fail();
+            assert!(admin.contains("admin access to acme/app"), "{admin}");
+            assert!(admin.contains("glintdiff autolink import"), "{admin}");
+        }
+        assert!(fail().contains("gh auth login"));
+        assert!(fail().contains("returned 500: boom"));
+        assert!(fail().contains("not a JSON array of autolinks"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_github_number_is_fetched_as_an_issue_or_a_pull_request() {
+        let issue = json!({
+            "number": 37,
+            "html_url": "https://github.com/acme/app/issues/37",
+            "title": "Render images",
+            "state": "open",
+            "body": "Show pictures in the diff."
+        });
+        let pull = json!({
+            "number": 38,
+            "html_url": "https://github.com/acme/app/pull/38",
+            "title": "Add image preview",
+            "state": "closed",
+            "body": null,
+            "pull_request": { "merged_at": "2026-01-02T03:04:05Z" }
+        });
+        let (base_url, server) = serve(vec![
+            (200, issue.to_string()),
+            (200, pull.to_string()),
+            (404, r#"{"message":"Not Found"}"#.to_string()),
+        ]);
+        let provider = GitHubIssueProvider(provider_at(&base_url));
+
+        let issue = provider.fetch_issue("#37").unwrap().unwrap();
+        assert_eq!(issue.key, "#37");
+        assert_eq!(issue.provider, "github");
+        assert_eq!(issue.status, "open");
+        assert_eq!(issue.description_md, "Show pictures in the diff.");
+        assert!(!issue.is_pull_request());
+
+        let pull = provider.fetch_issue("#38").unwrap().unwrap();
+        assert_eq!(pull.status, "merged");
+        assert_eq!(pull.title, "Add image preview");
+        assert!(pull.is_pull_request());
+
+        assert_eq!(provider.fetch_issue("#39").unwrap(), None);
+        // Not a number of this repository: nothing is asked.
+        assert_eq!(provider.fetch_issue("PROJ-1").unwrap(), None);
+        assert_eq!(provider.fetch_issue("other/repo#4").unwrap(), None);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "GET /repos/acme/app/issues/37 HTTP/1.1",
+                "GET /repos/acme/app/issues/38 HTTP/1.1",
+                "GET /repos/acme/app/issues/39 HTTP/1.1",
+            ]
+        );
+    }
+
+    /// Serves canned HTTP responses on a local port: `respond` maps a request (its first line
+    /// and its whole text) to a status and a JSON body. The thread ends with the test process.
+    fn serve_http(
+        respond: impl Fn(&str, &str) -> (u16, String) + Send + 'static,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = raw.lines().next().unwrap_or("").to_string();
+                let (status, body) = respond(&first_line, &raw);
+                let reason = if status == 200 { "OK" } else { "Error" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        addr
+    }
+
+    fn rest_provider(addr: std::net::SocketAddr, token: Option<&str>) -> GitHubRestProvider {
+        let base_url = format!("http://{addr}");
+        GitHubRestProvider::with_endpoints(
+            GitHubRepoRef {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                repo: "app".into(),
+            },
+            base_url.clone(),
+            format!("{base_url}/graphql"),
+            token.map(str::to_string),
+        )
+        .unwrap()
+    }
+
+    const REST_FROM_FORK: &str =
+        include_str!("../../tests/fixtures/github/rest_pull_request_from_fork.json");
+    const REST_MERGED: &str =
+        include_str!("../../tests/fixtures/github/rest_pull_request_merged.json");
+    const REST_NOT_FOUND: &str =
+        include_str!("../../tests/fixtures/github/rest_pull_request_not_found.json");
+    const MCP_GET: &str =
+        include_str!("../../tests/fixtures/github/mcp_pull_request_read_get.json");
+    const MCP_LIST: &str = include_str!("../../tests/fixtures/github/mcp_list_pull_requests.json");
+    const MCP_CHECK_RUNS: &str =
+        include_str!("../../tests/fixtures/github/mcp_pull_request_read_get_check_runs.json");
+    const MCP_STATUS: &str =
+        include_str!("../../tests/fixtures/github/mcp_pull_request_read_get_status.json");
+    const MCP_REVIEW_COMMENTS: &str =
+        include_str!("../../tests/fixtures/github/mcp_pull_request_read_get_review_comments.json");
+    const MCP_NOT_FOUND: &str = "failed to get pull request: GET https://api.github.com/repos/acme/app/pulls/99999: 404 Not Found []";
+
+    #[test]
+    fn rest_lookup_by_number_reads_recorded_pull_requests() {
+        let addr = serve_http(|first_line, _| {
+            if first_line.starts_with("GET /repos/acme/app/pulls/7 ") {
+                (200, REST_FROM_FORK.to_string())
+            } else if first_line.starts_with("GET /repos/acme/app/pulls/43 ") {
+                (200, REST_MERGED.to_string())
+            } else if first_line.starts_with("GET /repos/acme/app/pulls/99999 ") {
+                (404, REST_NOT_FOUND.to_string())
+            } else if first_line.contains("/check-runs") {
+                (
+                    200,
+                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]})
+                        .to_string(),
+                )
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let provider = rest_provider(addr, Some("test-token"));
+
+        // An open pull request whose head branch is in a fork.
+        let fork = provider.fetch_by_number(7).unwrap().expect("PR 7");
+        assert_eq!(fork.info.number, 7);
+        assert_eq!(fork.info.provider, "github");
+        assert_eq!(fork.info.state, "open");
+        assert_eq!(fork.info.base_ref, "master");
+        assert_eq!(fork.info.head_ref, "fix/special-flag-in-config");
+        assert_eq!(fork.info.url, "https://github.com/acme/app/pull/7");
+        assert_eq!(
+            fork.head_sha.as_deref(),
+            Some("4dc248f80bd58f0c269bde1a11211fb9383a54ba")
+        );
+        assert_eq!(
+            fork.base_sha.as_deref(),
+            Some("3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f")
+        );
+        assert!(fork.head_in_fork);
+        assert_eq!(fork.info.checks.len(), 1, "checks come with the lookup");
+
+        // A merged pull request from a branch of the repository: the base commit is the one
+        // from before the merge.
+        let merged = provider.fetch_by_number(43).unwrap().expect("PR 43");
+        assert_eq!(merged.info.state, "merged");
+        assert!(!merged.head_in_fork);
+        assert_eq!(
+            merged.base_sha.as_deref(),
+            Some("e547f623b9ea17e156cc01cca7ae489ed6c87f6c")
+        );
+
+        // A number that is not a pull request.
+        assert_eq!(provider.fetch_by_number(99999).unwrap(), None);
+    }
+
+    #[test]
+    fn rest_lookup_by_number_explains_a_refused_request() {
+        let addr = serve_http(|_, _| {
+            (
+                401,
+                json!({"message": "Bad credentials", "status": "401"}).to_string(),
+            )
+        });
+        let err = rest_provider(addr, Some("expired"))
+            .fetch_by_number(7)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "provider error: GitHub refused the request for PR #7 of acme/app (HTTP 401: Bad \
+             credentials). The GitHub token in use is not allowed to read it: run `gh auth \
+             login`, or set GITHUB_TOKEN to a token that can read the repository."
+        );
+        let err = rest_provider(addr, None)
+            .fetch_by_number(7)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No GitHub login was found"), "{err}");
+        assert!(
+            !err.contains("expired"),
+            "a token never appears in a message"
+        );
+    }
+
+    #[test]
+    fn a_published_review_names_the_commit_it_was_written_against() {
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<String>();
+        let addr = serve_http(move |first_line, raw| {
+            if first_line.starts_with("POST /repos/acme/app/pulls/7/reviews") {
+                let _ = seen_tx.send(raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string());
+            }
+            (200, json!({"id": 1}).to_string())
+        });
+        let provider = rest_provider(addr, Some("test-token"));
+        let request = |commit_id: Option<&str>| PublishReviewRequest {
+            pr_number: 7,
+            verdict: ReviewVerdict::Comment,
+            summary_body: String::new(),
+            comments: vec![DraftPrComment {
+                path: "src/lib.rs".into(),
+                line: 3,
+                side: DiffSide::New,
+                body: "here".into(),
+            }],
+            commit_id: commit_id.map(str::to_string),
+        };
+
+        provider
+            .publish_review(&request(Some("4dc248f80bd58f0c269bde1a11211fb9383a54ba")))
+            .unwrap();
+        let body: Value = serde_json::from_str(&seen_rx.recv().unwrap()).unwrap();
+        assert_eq!(
+            body["commit_id"],
+            "4dc248f80bd58f0c269bde1a11211fb9383a54ba"
+        );
+        assert_eq!(body["comments"][0]["line"], 3);
+
+        // A branch review leaves the commit to the host, as before.
+        provider.publish_review(&request(None)).unwrap();
+        let body: Value = serde_json::from_str(&seen_rx.recv().unwrap()).unwrap();
+        assert!(body.get("commit_id").is_none(), "{body}");
+    }
+
+    #[test]
+    fn only_the_words_not_found_mean_a_missing_pull_request() {
+        assert!(is_not_found_message(MCP_NOT_FOUND));
+        // Pull request 404 failing for another reason is that reason, not "not found".
+        assert!(!is_not_found_message(
+            "failed to get pull request: GET https://api.github.com/repos/acme/app/pulls/404: 500 Internal Server Error []"
+        ));
+    }
+
+    #[test]
+    fn a_deleted_fork_still_counts_as_a_fork() {
+        let mut payload: Value = serde_json::from_str(REST_FROM_FORK).unwrap();
+        payload["head"]["repo"] = Value::Null;
+        let lookup = lookup_from_payload(&payload, "github").unwrap();
+        assert!(lookup.head_in_fork);
+        assert!(lookup.head_sha.is_some());
+    }
+
+    /// A GitHub MCP server that answers `pull_request_read` with the recorded responses.
+    fn serve_github_mcp() -> String {
+        let addr = serve_http(|first_line, raw| {
+            if first_line.starts_with("DELETE ") {
+                return (200, String::new());
+            }
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            let req: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let Some(id) = req.get("id").cloned() else {
+                return (200, String::new());
+            };
+            let result = match req.get("method").and_then(Value::as_str).unwrap_or("") {
+                "initialize" => json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "github-mcp-server" }
+                }),
+                "tools/list" => json!({
+                    "tools": [{ "name": "pull_request_read" }, { "name": "list_pull_requests" }]
+                }),
+                "tools/call" => {
+                    let args = req
+                        .pointer("/params/arguments")
+                        .cloned()
+                        .unwrap_or_default();
+                    assert_eq!(args["owner"], "acme");
+                    assert_eq!(args["repo"], "app");
+                    if req.pointer("/params/name").and_then(Value::as_str)
+                        == Some("list_pull_requests")
+                    {
+                        let text = if args["head"] == "acme:fix/special-flag-in-config" {
+                            MCP_LIST
+                        } else {
+                            "[]"
+                        };
+                        return (
+                            200,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {
+                                "content": [{ "type": "text", "text": text }]
+                            }})
+                            .to_string(),
+                        );
+                    }
+                    let number = args["pullNumber"].as_u64().unwrap_or(0);
+                    let text = match args["method"].as_str().unwrap_or("") {
+                        _ if number != 7 => {
+                            return (
+                                200,
+                                json!({"jsonrpc": "2.0", "id": id, "result": {
+                                    "isError": true,
+                                    "content": [{ "type": "text", "text": MCP_NOT_FOUND }]
+                                }})
+                                .to_string(),
+                            );
+                        }
+                        "get" => MCP_GET,
+                        "get_check_runs" => MCP_CHECK_RUNS,
+                        "get_status" => MCP_STATUS,
+                        "get_review_comments" => MCP_REVIEW_COMMENTS,
+                        other => panic!("unexpected pull_request_read method {other}"),
+                    };
+                    json!({ "content": [{ "type": "text", "text": text }] })
+                }
+                _ => json!({}),
+            };
+            (
+                200,
+                json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+            )
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    #[test]
+    fn mcp_lookup_by_number_reads_recorded_pull_request_read_responses() {
+        let provider = GitHubMcpProvider::new(
+            GitHubRepoRef {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                repo: "app".into(),
+            },
+            McpServerConfig::StreamableHttp {
+                url: serve_github_mcp(),
+                bearer_token_env: None,
+                headers: BTreeMap::new(),
+            },
+            Path::new("/acme/platform"),
+        );
+
+        let lookup = provider.fetch_by_number(7).unwrap().expect("PR 7");
+        assert_eq!(lookup.info.provider, "github-mcp");
+        assert_eq!(lookup.info.number, 7);
+        assert_eq!(lookup.info.state, "open");
+        assert_eq!(lookup.info.base_ref, "master");
+        assert_eq!(lookup.info.url, "https://github.com/acme/app/pull/7");
+        assert_eq!(
+            lookup.head_sha.as_deref(),
+            Some("4dc248f80bd58f0c269bde1a11211fb9383a54ba")
+        );
+        assert_eq!(
+            lookup.base_sha.as_deref(),
+            Some("3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f")
+        );
+        // The MCP server has no `fork` flag: the head and base repositories differ.
+        assert!(lookup.head_in_fork);
+
+        assert_eq!(lookup.info.checks.len(), 2);
+        assert_eq!(lookup.info.checks[0].conclusion.as_deref(), Some("success"));
+        assert_eq!(lookup.info.threads.len(), 1);
+        let thread = &lookup.info.threads[0];
+        assert!(thread.is_resolved);
+        assert_eq!(thread.path, "crates/printer/src/standard.rs");
+        assert_eq!(thread.id, "4671813070");
+        assert_eq!(thread.comments.len(), 3);
+        assert_eq!(thread.comments[2].author, "contributor");
+
+        assert_eq!(provider.fetch_by_number(99999).unwrap(), None);
+    }
+
+    #[test]
+    fn mcp_branch_lookup_gets_checks_and_threads_from_pull_request_read() {
+        let provider = GitHubMcpProvider::new(
+            GitHubRepoRef {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                repo: "app".into(),
+            },
+            McpServerConfig::StreamableHttp {
+                url: serve_github_mcp(),
+                bearer_token_env: None,
+                headers: BTreeMap::new(),
+            },
+            Path::new("/acme/platform"),
+        );
+
+        // The server has `list_pull_requests` and `pull_request_read`, and none of the
+        // per-method tools older servers had.
+        let pr = provider
+            .fetch_for_branch("fix/special-flag-in-config")
+            .unwrap()
+            .expect("the branch's pull request");
+        assert_eq!(pr.number, 7);
+        assert_eq!(pr.head_ref, "fix/special-flag-in-config");
+        assert_eq!(pr.checks.len(), 2);
+        assert_eq!(pr.threads.len(), 1);
+        assert_eq!(pr.threads[0].comments.len(), 3);
+
+        assert_eq!(provider.fetch_for_branch("no-such-branch").unwrap(), None);
+    }
+
+    #[test]
+    fn a_merged_pull_request_from_the_mcp_server_is_merged() {
+        let mut payload: Value = serde_json::from_str(MCP_GET).unwrap();
+        payload["state"] = json!("closed");
+        payload["merged"] = json!(true);
+        let lookup = lookup_from_payload(&payload, "github-mcp").unwrap();
+        assert_eq!(lookup.info.state, "merged");
+    }
+
+    #[test]
+    fn github_mcp_provider_fetches_pr_and_publishes_review_over_streamable_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/mcp");
+
+        let server = thread::spawn(move || {
+            for _ in 0..12 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                if raw.starts_with("DELETE ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                let req: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let Some(id) = req.get("id").cloned() else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                };
+
+                let rpc_resp = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "github-mcp-mock" }
+                        }
+                    }),
+                    "tools/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [
+                                { "name": "list_pull_requests" },
+                                { "name": "get_pull_request_comments" },
+                                { "name": "create_pull_request_review" }
+                            ]
+                        }
+                    }),
+                    "tools/call" => {
+                        let name = req
+                            .pointer("/params/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let payload = match name {
+                            "list_pull_requests" => json!([{
+                                "number": 77,
+                                "html_url": "https://github.com/acme/app/pull/77",
+                                "title": "MCP PR",
+                                "body": "Via GitHub MCP",
+                                "state": "open",
+                                "base": { "ref": "main" },
+                                "head": { "ref": "feat/mcp" }
+                            }]),
+                            "get_pull_request_comments" => json!([{
+                                "id": 101,
+                                "path": "src/lib.rs",
+                                "line": 9,
+                                "side": "RIGHT",
+                                "body": "Looks good",
+                                "user": { "login": "bob" },
+                                "created_at": "2026-01-01T12:00:00Z"
+                            }]),
+                            "create_pull_request_review" => json!({
+                                "html_url": "https://github.com/acme/app/pull/77#review-1"
+                            }),
+                            _ => json!({}),
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": payload.to_string() }]
+                            }
+                        })
+                    }
+                    _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                };
+
+                let text = rpc_resp.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let provider = GitHubMcpProvider::new(
+            GitHubRepoRef {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                repo: "app".into(),
+            },
+            McpServerConfig::StreamableHttp {
+                url,
+                bearer_token_env: None,
+                headers: BTreeMap::new(),
+            },
+            Path::new("/acme/platform"),
+        );
+
+        let pr = provider
+            .fetch_for_branch("feat/mcp")
+            .unwrap()
+            .expect("MCP PR");
+        assert_eq!(pr.provider, "github-mcp");
+        assert_eq!(pr.number, 77);
+        assert_eq!(pr.threads.len(), 1);
+        assert_eq!(pr.threads[0].comments[0].author, "bob");
+
+        let published = provider
+            .publish_review(&PublishReviewRequest {
+                pr_number: 77,
+                verdict: ReviewVerdict::Approve,
+                summary_body: "LGTM".into(),
+                comments: Vec::new(),
+                commit_id: None,
+            })
+            .unwrap();
+        assert!(published.contains("review-1"));
+
+        drop(provider);
+        // Server thread may still be waiting on extra loop iterations; detach cleanly.
+        let _ = server;
+    }
+}

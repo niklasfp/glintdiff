@@ -1,0 +1,2103 @@
+//! Interactive Settings modal state and Rune views for `glintdiff-gui`.
+//!
+//! Styled after native macOS / Terminal Settings:
+//! - Left sidebar with live cross-section search (`⌘F` / `/`) and section navigation
+//! - Right content pane with grouped inset cards, hairline dividers, and native `rune-kit`
+//!   `Switch`, `SegmentedControl`, `Slider`, and `TextInput` controls
+//! - Instant live preview with `Esc` rollback and atomic `config.toml` persistence
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use glintdiff_core::assistant_setup::{self, AssistantField};
+use glintdiff_core::config::{
+    ANIMATION_SPEED_PRESETS, AnimationConfig, AnimationMode, AppConfig, MAX_ANIMATION_SPEED_SCALE,
+    MAX_CONTEXT_LINES, MAX_SIDE_BY_SIDE_MIN_COLS, MIN_ANIMATION_SPEED_SCALE, MIN_CONTEXT_LINES,
+    MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus, ValidationIssue,
+};
+use glintdiff_core::diff::DiffOptions;
+use glintdiff_core::preview::{PreviewClass, PreviewMode};
+use glintdiff_core::provider_setup::{ProviderKind, ProviderSetups, SetupField};
+use glintdiff_core::settings_changes::{
+    ChangeTracker, EntryChange, Section, SettingId, SettingState, SettingsChanges, Unsaved,
+};
+use rune::{Color, Cursor, El, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune_kit::{Kit, SegmentedControl, Slider, Switch, TextInput};
+
+use crate::AppState;
+use crate::assistant_ui::{ASSISTANT_SEARCH_TERMS, append_assistant_groups, assistant_text_fields};
+use crate::theme::{GuiTheme, from_rgb};
+
+pub mod fonts;
+pub mod patterns;
+
+/// Focus key for the Settings sidebar search input (`⌘F` / `/`).
+pub const SETTINGS_SEARCH_INPUT_KEY: &str = "settings-search-input";
+
+/// Sidebar sections in the desktop Settings dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Fonts,
+    Animations,
+    Diff,
+    Editor,
+    Providers,
+    /// The repository's issue tracker patterns: stored at once, outside the config draft.
+    Patterns,
+    Assistant,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 8] = [
+        Self::Appearance,
+        Self::Fonts,
+        Self::Animations,
+        Self::Diff,
+        Self::Editor,
+        Self::Providers,
+        Self::Patterns,
+        Self::Assistant,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance & UI",
+            Self::Fonts => "Fonts",
+            Self::Animations => "Animations & Motion",
+            Self::Diff => "Diff & Navigation",
+            Self::Editor => "Editor Handoff",
+            Self::Providers => "Providers",
+            Self::Patterns => glintdiff_core::autolink_settings::SECTION_LABEL,
+            Self::Assistant => "Review Assistant",
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Appearance => "◐",
+            Self::Fonts => "Aa",
+            Self::Animations => "✦",
+            Self::Diff => "⇄",
+            Self::Editor => "✎",
+            Self::Providers => "⚡",
+            Self::Patterns => "#",
+            Self::Assistant => "✧",
+        }
+    }
+
+    /// The section as the shared change model names it.
+    pub fn changes_section(self) -> Section {
+        match self {
+            Self::Appearance => Section::Appearance,
+            Self::Fonts => Section::Fonts,
+            Self::Animations => Section::Animations,
+            Self::Diff => Section::Diff,
+            Self::Editor => Section::Editor,
+            Self::Providers => Section::Providers,
+            Self::Patterns => Section::Patterns,
+            Self::Assistant => Section::Assistant,
+        }
+    }
+
+    pub fn key_id(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings-nav-appearance",
+            Self::Fonts => "settings-nav-fonts",
+            Self::Animations => "settings-nav-animations",
+            Self::Diff => "settings-nav-diff",
+            Self::Editor => "settings-nav-editor",
+            Self::Providers => "settings-nav-providers",
+            Self::Patterns => "settings-nav-patterns",
+            Self::Assistant => "settings-nav-assistant",
+        }
+    }
+}
+
+/// Complete state of the interactive Settings modal in `glintdiff-gui`.
+pub struct GuiSettingsState {
+    pub open: bool,
+    pub section: SettingsSection,
+    pub search_query: TextEdit,
+    /// "Modified only": hide rows that are still at their default.
+    pub modified_only: bool,
+    /// Defaults, the saved config and the draft as opened: the fixed sides every row is
+    /// compared against.
+    pub tracker: ChangeTracker,
+    pub draft: AppConfig,
+    pub original: AppConfig,
+    pub original_theme_spec: String,
+    pub original_diff_opts: DiffOptions,
+    pub original_inspector_open: bool,
+    pub validation_errors: Vec<ValidationIssue>,
+    /// Optional explicit save path used by hermetic tests (defaults to the file of
+    /// `AppState::config_paths`).
+    pub config_path_override: Option<PathBuf>,
+
+    pub editor_command: TextEdit,
+    /// Provider connection forms shared with the TUI; written through to `draft` on every edit.
+    pub providers: ProviderSetups,
+    /// Text input buffers for each provider form field.
+    pub provider_edits: BTreeMap<(ProviderKind, SetupField), TextEdit>,
+
+    /// Text fields backing the shared assistant setup form's text and secret-reference rows.
+    pub assistant_edits: BTreeMap<AssistantField, TextEdit>,
+}
+
+impl Default for GuiSettingsState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            section: SettingsSection::Appearance,
+            search_query: TextEdit::default(),
+            modified_only: false,
+            tracker: ChangeTracker::default(),
+            draft: AppConfig::default(),
+            original: AppConfig::default(),
+            original_theme_spec: "dark".to_string(),
+            original_diff_opts: DiffOptions::default(),
+            original_inspector_open: false,
+            validation_errors: Vec::new(),
+            config_path_override: None,
+            editor_command: TextEdit::default(),
+            providers: ProviderSetups::default(),
+            provider_edits: BTreeMap::new(),
+            assistant_edits: BTreeMap::new(),
+        }
+    }
+}
+
+impl GuiSettingsState {
+    pub fn sync_text_edits_from_draft(&mut self) {
+        self.editor_command = text_edit_from(self.draft.editor.command.as_deref());
+        self.providers = ProviderSetups::from_config(&self.draft);
+        self.provider_edits.clear();
+        for kind in ProviderKind::ALL {
+            for field in SetupField::TEXT_FIELDS {
+                let value = self.providers.get(kind).value(field);
+                self.provider_edits
+                    .insert((kind, field), text_edit_from(Some(value)));
+            }
+        }
+        for field in assistant_text_fields() {
+            let value = assistant_setup::value(&self.draft.assistant, field);
+            self.assistant_edits
+                .insert(field, text_edit_from(Some(&value)));
+        }
+    }
+
+    pub fn sync_draft_from_text_edits(&mut self) {
+        self.draft.editor.command = non_empty_opt(&self.editor_command.text);
+        for ((kind, field), edit) in &self.provider_edits {
+            self.providers.get_mut(*kind).set_value(*field, &edit.text);
+        }
+        self.providers.apply(&mut self.draft);
+        for (field, edit) in &self.assistant_edits {
+            // Input that is not valid yet (a half-typed number) leaves the draft unchanged.
+            let _ = assistant_setup::set_text(&mut self.draft.assistant, *field, &edit.text);
+        }
+    }
+
+    /// Selects how a provider connects and writes the choice through to the draft.
+    pub fn set_provider_method(&mut self, kind: ProviderKind, index: usize) {
+        self.sync_draft_from_text_edits();
+        let setup = self.providers.get_mut(kind);
+        setup.set_method_index(index);
+        setup.apply(&mut self.draft);
+    }
+
+    /// Shows the draft and the provider forms in the text inputs, keeping the forms as they
+    /// are. Use after a reset or revert changed them from outside the inputs.
+    pub fn sync_text_edits_from_forms(&mut self) {
+        self.editor_command = text_edit_from(self.draft.editor.command.as_deref());
+        for kind in ProviderKind::ALL {
+            for field in SetupField::TEXT_FIELDS {
+                let value = self.providers.get(kind).value(field);
+                self.provider_edits
+                    .insert((kind, field), text_edit_from(Some(value)));
+            }
+        }
+        for field in assistant_text_fields() {
+            let value = assistant_setup::value(&self.draft.assistant, field);
+            self.assistant_edits
+                .insert(field, text_edit_from(Some(&value)));
+        }
+    }
+
+    /// State of every row of the draft, with per-section and total counts.
+    pub fn changes(&self) -> SettingsChanges<'_> {
+        self.tracker.changes(&self.draft, &self.providers)
+    }
+
+    /// Whether saving would write anything.
+    pub fn is_dirty(&self) -> bool {
+        self.changes().has_unsaved()
+    }
+
+    /// Whether the right pane lists rows from every section instead of one section.
+    pub fn is_filtering(&self) -> bool {
+        self.modified_only || !self.search_query.text.trim().is_empty()
+    }
+
+    pub fn normalized_query(&self) -> String {
+        self.search_query.text.trim().to_ascii_lowercase()
+    }
+}
+
+pub(crate) fn text_edit_from(val: Option<&str>) -> TextEdit {
+    let mut te = TextEdit::default();
+    if let Some(s) = val {
+        te.text = s.to_string();
+        te.anchor = te.text.len();
+        te.focus = te.text.len();
+    }
+    te
+}
+
+fn non_empty_opt(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub(crate) fn matches_query(query: &str, haystack: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let lower = haystack.to_ascii_lowercase();
+    query.split_whitespace().all(|tok| lower.contains(tok))
+}
+
+const RECENT_KEYWORDS: &str =
+    "workspace remember recent repositories start page open recent list history privacy";
+const INSPECTOR_KEYWORDS: &str =
+    "appearance ui side panel inspector drawer default open sidebar ast comments pr jira ai";
+const THEME_KEYWORDS: &str = "appearance theme color palette dark light catppuccin tokyo nord gruvbox dracula solarized high contrast colorblind auto";
+const EDITOR_KEYWORDS: &str =
+    "editor handoff command template visual vi vim nvim code cursor zed {path} {line}";
+const ENTRY_KEYWORDS: &str = "config file entries custom theme overrides mcp server";
+
+/// Animation rows in display order, with their search text.
+const ANIMATION_ROWS: [(SettingId, &str); 7] = [
+    (
+        SettingId::AnimationMode,
+        "animations motion master mode auto on off reduce reduced accessibility",
+    ),
+    (
+        SettingId::AnimationSpeed,
+        "animations motion transition speed scale instant fast normal relaxed slow slider",
+    ),
+    (
+        SettingId::PanelTransitions,
+        "animations motion side panel drawer transitions navigator inspector",
+    ),
+    (
+        SettingId::ModalTransitions,
+        "animations motion modal popover transitions palette composer theme",
+    ),
+    (
+        SettingId::SmoothScroll,
+        "animations motion smooth scroll jump to line glide",
+    ),
+    (
+        SettingId::LandingHighlight,
+        "animations motion landing line highlight fade flash",
+    ),
+    (
+        SettingId::TuiSpinners,
+        "animations motion tui animated indicators spinners loading",
+    ),
+];
+
+/// Diff rows in display order, with their search text.
+const DIFF_ROWS: [(SettingId, &str); 7] = [
+    (
+        SettingId::ContextLines,
+        "diff navigation default context lines hunk",
+    ),
+    (
+        SettingId::IgnoreWhitespace,
+        "diff navigation ignore whitespace indentation -w",
+    ),
+    (SettingId::SoftWrap, "diff navigation soft wrap lines"),
+    (
+        SettingId::SideBySideMinCols,
+        "diff navigation side by side split min columns threshold unified",
+    ),
+    (
+        SettingId::Preview(PreviewClass::Image),
+        "diff navigation preview images png jpeg gif webp rendered picture",
+    ),
+    (
+        SettingId::Preview(PreviewClass::Svg),
+        "diff navigation preview svg vector rendered picture",
+    ),
+    (
+        SettingId::Preview(PreviewClass::Markdown),
+        "diff navigation preview markdown rendered readme docs",
+    ),
+];
+
+/// The switch of each preview default: its row index in [`DIFF_ROWS`], element key, title and
+/// description.
+const PREVIEW_ROWS: [(usize, PreviewClass, &str, &str, &str); 3] = [
+    (
+        4,
+        PreviewClass::Image,
+        "settings-preview-image",
+        "Open images as a preview",
+        "Show PNG, JPEG, GIF, WebP, BMP and ICO files as pictures instead of a binary placeholder",
+    ),
+    (
+        5,
+        PreviewClass::Svg,
+        "settings-preview-svg",
+        "Open SVG as a preview",
+        "Show SVG files drawn instead of as source",
+    ),
+    (
+        6,
+        PreviewClass::Markdown,
+        "settings-preview-markdown",
+        "Open Markdown as a preview",
+        "Show Markdown files rendered instead of as source (a diff always opens as text)",
+    ),
+];
+
+/// What changed in the draft, computed once per frame and handed to every section renderer so
+/// rows, sidebar badges, the header summary and the Save button all read the same numbers.
+pub(crate) struct Marks<'a> {
+    changes: &'a SettingsChanges<'a>,
+    tracker: &'a ChangeTracker,
+    modified_only: bool,
+    system_dark: bool,
+}
+
+impl Marks<'_> {
+    fn state(&self, id: SettingId) -> SettingState {
+        self.changes.state(id)
+    }
+
+    /// Whether a setting's row passes the text search and the "Modified only" filter. A changed
+    /// row is also found by its state: `modified`, `changed`, `unsaved`.
+    pub(crate) fn shows(&self, id: SettingId, query: &str, haystack: &str) -> bool {
+        let state = self.state(id);
+        if self.modified_only && state.is_default() {
+            return false;
+        }
+        matches_query(query, haystack)
+            || (!state.is_default()
+                && matches_query(query, &format!("{haystack} {}", state.search_keywords())))
+    }
+
+    /// Whether a row that is not a setting (a preview, a note) passes the filters.
+    pub(crate) fn shows_extra(&self, query: &str, haystack: &str) -> bool {
+        !self.modified_only && matches_query(query, haystack)
+    }
+
+    fn shows_entry(&self, entry: &EntryChange<'_>, query: &str) -> bool {
+        matches_query(
+            query,
+            &format!(
+                "{ENTRY_KEYWORDS} {} {}",
+                entry.label(),
+                entry.state.search_keywords()
+            ),
+        )
+    }
+
+    /// Marks a changed row: a bar at its leading edge, a line saying what changed (so color is
+    /// never the only signal), and controls to undo it. Rows at their default are returned as
+    /// they are, so an untouched dialog looks exactly as it did.
+    pub(crate) fn wrap(
+        &self,
+        id: SettingId,
+        key: &str,
+        theme: &GuiTheme,
+        kit: &Kit,
+        inner: El,
+    ) -> El {
+        self.wrap_at(id, key, theme, kit, inner, false)
+    }
+
+    /// [`Marks::wrap`] with the change line above the row instead of below it, for rows tall
+    /// enough that a line below could be scrolled out of view.
+    fn wrap_at(
+        &self,
+        id: SettingId,
+        key: &str,
+        theme: &GuiTheme,
+        kit: &Kit,
+        inner: El,
+        strip_first: bool,
+    ) -> El {
+        let state = self.state(id);
+        if state.is_default() {
+            return inner;
+        }
+        let system_dark = self.system_dark;
+        let mut strip = change_strip(key, state, &self.tracker.hint(id, state), theme, kit);
+        if state.is_unsaved() {
+            strip = strip.child(small_btn(
+                format!("{key}-revert"),
+                "↶ Revert",
+                theme,
+                kit,
+                move |st| st.revert_setting(id, system_dark),
+            ));
+        }
+        if state != SettingState::Unsaved(Unsaved::PendingReset) {
+            strip = strip.child(small_btn(
+                format!("{key}-reset"),
+                "↺ Reset",
+                theme,
+                kit,
+                move |st| st.reset_setting(id, system_dark),
+            ));
+        }
+        if strip_first {
+            marked(key, state, theme, strip.pt(9.0).pb(0.0), inner)
+        } else {
+            marked(key, state, theme, inner, strip)
+        }
+    }
+
+    /// Rows for config table entries that have no editor in this dialog, so that every count
+    /// has a row behind it.
+    fn entry_rows(&self, section: Section, query: &str, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
+        let system_dark = self.system_dark;
+        self.changes
+            .entries(section)
+            .filter(|entry| self.shows_entry(entry, query))
+            .map(|entry| {
+                let key = format!(
+                    "settings-entry-{}-{}",
+                    entry.table.noun().to_ascii_lowercase().replace(' ', "-"),
+                    entry.name
+                );
+                let (table, state) = (entry.table, entry.state);
+                let mut strip = change_strip(&key, state, entry.hint(), theme, kit);
+                if state.is_unsaved() {
+                    let name = entry.name.to_string();
+                    strip = strip.child(small_btn(
+                        format!("{key}-revert"),
+                        "↶ Revert",
+                        theme,
+                        kit,
+                        move |st| st.revert_settings_entry(table, &name, system_dark),
+                    ));
+                }
+                if state != SettingState::Unsaved(Unsaved::PendingReset) {
+                    let name = entry.name.to_string();
+                    strip = strip.child(small_btn(
+                        format!("{key}-reset"),
+                        "Remove",
+                        theme,
+                        kit,
+                        move |st| st.reset_settings_entry(table, &name, system_dark),
+                    ));
+                }
+                let title = row()
+                    .key(key.clone())
+                    .w_full()
+                    .px(14.0)
+                    .pt(11.0)
+                    .pb(4.0)
+                    .child(
+                        text(entry.label())
+                            .truncate()
+                            .font(theme.ui_semibold(kit))
+                            .color(theme.ink),
+                    );
+                marked(&key, state, theme, title, strip)
+            })
+            .collect()
+    }
+}
+
+/// Color of a change marker; the marker glyph and text carry the state on their own.
+fn state_color(theme: &GuiTheme, state: SettingState) -> Color {
+    match state {
+        SettingState::Default => theme.muted,
+        SettingState::Modified => theme.accent,
+        SettingState::Unsaved(_) => theme.warn,
+    }
+}
+
+/// The line under a changed row: marker glyph and what changed, then room for its controls.
+fn change_strip(key: &str, state: SettingState, hint: &str, theme: &GuiTheme, kit: &Kit) -> El {
+    row()
+        .key(format!("{key}-state"))
+        .w_full()
+        .px(14.0)
+        .pb(9.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(format!("{} {hint}", state.marker()))
+                .key(format!("{key}-state-text"))
+                .grow(1.0)
+                .truncate()
+                .font(theme.small(kit))
+                .color(state_color(theme, state)),
+        )
+}
+
+/// A changed row with its leading bar: `first` above `second`, one the row and one its
+/// change strip.
+fn marked(key: &str, state: SettingState, theme: &GuiTheme, first: El, second: El) -> El {
+    col()
+        .key(format!("{key}-marked"))
+        .w_full()
+        .child(
+            el().key(format!("{key}-bar"))
+                .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                .w(3.0)
+                .fill(state_color(theme, state)),
+        )
+        .child(first)
+        .child(second)
+}
+
+/// Number of rows of a section that pass the active search and "Modified only" filter.
+fn section_match_count(
+    s: &AppState,
+    marks: &Marks<'_>,
+    sec: SettingsSection,
+    query: &str,
+) -> usize {
+    if !s.settings.is_filtering() {
+        return 0;
+    }
+    let entries = marks
+        .changes
+        .entries(sec.changes_section())
+        .filter(|entry| marks.shows_entry(entry, query))
+        .count();
+    let count = |rows: &[(SettingId, &str)]| {
+        rows.iter()
+            .filter(|(id, haystack)| marks.shows(*id, query, haystack))
+            .count()
+    };
+    entries
+        + match sec {
+            SettingsSection::Appearance => count(&[
+                (SettingId::InspectorOpen, INSPECTOR_KEYWORDS),
+                (SettingId::RememberRecent, RECENT_KEYWORDS),
+                (SettingId::Theme, THEME_KEYWORDS),
+            ]),
+            SettingsSection::Fonts => fonts::match_count(marks, query),
+            SettingsSection::Animations => count(&ANIMATION_ROWS),
+            SettingsSection::Diff => count(&DIFF_ROWS),
+            SettingsSection::Editor => count(&[(SettingId::EditorCommand, EDITOR_KEYWORDS)]),
+            SettingsSection::Providers => ProviderKind::ALL
+                .into_iter()
+                .map(|kind| {
+                    let haystack = provider_haystack(s, kind);
+                    s.settings
+                        .providers
+                        .get(kind)
+                        .visible_fields()
+                        .into_iter()
+                        .filter(|field| {
+                            marks.shows(SettingId::Provider(kind, *field), query, &haystack)
+                        })
+                        .count()
+                })
+                .sum(),
+            SettingsSection::Patterns => patterns::match_count(s, marks, query),
+            SettingsSection::Assistant => {
+                assistant_setup::visible_fields(&s.settings.draft.assistant)
+                    .into_iter()
+                    .filter(|field| {
+                        marks.shows(SettingId::Assistant(*field), query, ASSISTANT_SEARCH_TERMS)
+                    })
+                    .count()
+            }
+        }
+}
+
+/// Mounts the interactive Settings modal overlay when `s.settings.open` is true.
+pub fn mount_settings_modal(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    system_dark: bool,
+    system_reduced_motion: bool,
+    overlays: &mut Vec<El>,
+) {
+    if !s.settings.open {
+        return;
+    }
+
+    let query = s.settings.normalized_query();
+    let changes = s.settings.changes();
+    let marks = Marks {
+        changes: &changes,
+        tracker: &s.settings.tracker,
+        modified_only: s.settings.modified_only,
+        system_dark,
+    };
+
+    let scrim = el()
+        .key("settings-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(theme.scrim)
+        .on_press(|st: &mut AppState| st.cancel_settings());
+
+    let sidebar = render_sidebar(s, theme, kit, &query, &marks);
+    let content = render_right_pane(
+        s,
+        theme,
+        kit,
+        system_dark,
+        system_reduced_motion,
+        &query,
+        &marks,
+    );
+    let footer = render_footer(s, theme, kit, system_dark, &marks);
+
+    let dialog = col()
+        .key("settings-dialog")
+        .role("dialog")
+        .label("GlintDiff Settings")
+        .w(900.0)
+        .h(620.0)
+        .radius(12.0)
+        .fill(theme.bg)
+        .border(1.0, theme.border)
+        .clip_rounded(12.0)
+        .on_press(|_: &mut AppState| {})
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(sidebar)
+                .child(content),
+        )
+        .child(footer);
+
+    let layer = col()
+        .key("settings-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .child(dialog);
+
+    overlays.push(scrim);
+    overlays.push(layer);
+}
+
+fn render_sidebar(s: &AppState, theme: &GuiTheme, kit: &Kit, query: &str, marks: &Marks<'_>) -> El {
+    let filtering = s.settings.is_filtering();
+    let modified_only = s.settings.modified_only;
+    let filter_toggle = row()
+        .key("settings-modified-only")
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(6.0)
+        .radius(5.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .fill(if modified_only {
+            theme.selected_bg
+        } else {
+            theme.bg
+        })
+        .border(
+            1.0,
+            if modified_only {
+                theme.accent
+            } else {
+                theme.border_subtle
+            },
+        )
+        .on_press(|st: &mut AppState| {
+            st.settings.modified_only = !st.settings.modified_only;
+        })
+        .child(
+            text(if modified_only { "✓" } else { "○" })
+                .font(theme.small(kit))
+                .color(if modified_only {
+                    theme.accent
+                } else {
+                    theme.muted
+                }),
+        )
+        .child(
+            text("Modified only")
+                .font(theme.small(kit))
+                .color(if modified_only {
+                    theme.accent
+                } else {
+                    theme.ink_secondary
+                }),
+        );
+
+    let search_input = TextInput::new(&s.settings.search_query)
+        .label("Search settings")
+        .placeholder("Search settings…")
+        .width(None)
+        .on_edit(|st: &mut AppState| &mut st.settings.search_query)
+        .build(kit)
+        .key(SETTINGS_SEARCH_INPUT_KEY);
+
+    let mut search_row = row()
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        // The first `Esc` clears a typed search from the focused field.
+        .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| {
+            crate::settings_search_key(st, e)
+        })
+        .child(col().grow(1.0).min_w(0.0).child(search_input));
+
+    if !query.is_empty() {
+        search_row = search_row.child(
+            row()
+                .key("settings-search-clear")
+                .px(6.0)
+                .py(4.0)
+                .radius(5.0)
+                .cursor(Cursor::Pointer)
+                .fill(theme.bg)
+                .border(1.0, theme.border_subtle)
+                .on_press(|st: &mut AppState| {
+                    st.settings.search_query = TextEdit::default();
+                })
+                .child(text("×").font(theme.small(kit)).color(theme.muted)),
+        );
+    }
+
+    let mut nav = col()
+        .key("settings-sidebar")
+        .w(232.0)
+        .h_full()
+        .padding(12.0)
+        .gap(6.0)
+        .fill(theme.bar)
+        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
+        .child(
+            row()
+                .w_full()
+                .px(4.0)
+                .pb(2.0)
+                .center_y()
+                .child(
+                    text("Settings")
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.ink),
+                )
+                .child(el().grow(1.0))
+                .child(text("⌘,").font(theme.small(kit)).color(theme.muted)),
+        )
+        .child(search_row)
+        .child(filter_toggle)
+        .child(el().h(4.0));
+
+    for sec in SettingsSection::ALL {
+        let active = !filtering && s.settings.section == sec;
+        let matches = section_match_count(s, marks, sec, query);
+        let dimmed = filtering && matches == 0;
+        let counts = marks.changes.counts(sec.changes_section());
+
+        let mut item = row()
+            .key(sec.key_id())
+            .w_full()
+            .px(10.0)
+            .py(7.0)
+            .gap(8.0)
+            .radius(7.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .fill(if active {
+                theme.selected_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if active {
+                    theme.accent.alpha(0.6)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .on_press(move |st: &mut AppState| {
+                st.settings.search_query = TextEdit::default();
+                st.settings.modified_only = false;
+                st.settings.section = sec;
+                // Another process may have changed the patterns since they were read.
+                if sec == SettingsSection::Patterns {
+                    st.reload_patterns();
+                }
+            })
+            .child(text(sec.glyph()).font(theme.small(kit)).color(if active {
+                theme.accent
+            } else if dimmed {
+                theme.muted.alpha(0.45)
+            } else {
+                theme.ink_secondary
+            }))
+            .child(
+                text(sec.label())
+                    .grow(1.0)
+                    .truncate()
+                    .font(if active {
+                        theme.ui_semibold(kit)
+                    } else {
+                        theme.ui(kit)
+                    })
+                    .color(if active {
+                        theme.accent
+                    } else if dimmed {
+                        theme.muted.alpha(0.45)
+                    } else {
+                        theme.ink
+                    }),
+            );
+
+        let badge = |n: usize| {
+            row()
+                .px(6.0)
+                .py(1.0)
+                .radius(8.0)
+                .fill(theme.selected_bg)
+                .child(
+                    text(n.to_string())
+                        .key(format!("{}-badge", sec.key_id()))
+                        .font(theme.small(kit))
+                        .color(theme.accent),
+                )
+        };
+        if filtering {
+            if matches > 0 {
+                item = item.child(badge(matches));
+            }
+        } else {
+            // Saved customisations as a badge, unsaved changes as a separate marked count.
+            if counts.modified > 0 {
+                item = item.child(badge(counts.modified).key(format!("{}-modified", sec.key_id())));
+            }
+            if counts.unsaved > 0 {
+                item = item.child(
+                    text(format!(
+                        "{}{}",
+                        SettingState::Unsaved(Unsaved::Edit).marker(),
+                        counts.unsaved
+                    ))
+                    .key(format!("{}-unsaved", sec.key_id()))
+                    .font(theme.small(kit))
+                    .color(theme.warn),
+                );
+            }
+        }
+
+        nav = nav.child(item);
+    }
+
+    nav
+}
+
+fn render_right_pane(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    system_dark: bool,
+    system_reduced_motion: bool,
+    query: &str,
+    marks: &Marks<'_>,
+) -> El {
+    let filtering = s.settings.is_filtering();
+    let total_matches: usize = SettingsSection::ALL
+        .iter()
+        .map(|&sec| section_match_count(s, marks, sec, query))
+        .sum();
+
+    let heading_title = if !filtering {
+        s.settings.section.label().to_string()
+    } else if query.is_empty() {
+        format!("Modified Settings ({total_matches})")
+    } else {
+        format!("Search Results ({total_matches})")
+    };
+
+    let header = row()
+        .w_full()
+        .px(22.0)
+        .py(13.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .child(
+            text(heading_title)
+                .font(theme.ui_semibold(kit))
+                .color(theme.ink),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(marks.changes.summary())
+                .key("settings-summary")
+                .font(theme.small(kit))
+                .color(if marks.changes.has_unsaved() {
+                    theme.warn
+                } else {
+                    theme.muted
+                }),
+        );
+
+    let mut body = col()
+        .key("settings-section-body")
+        .w_full()
+        .px(22.0)
+        .py(18.0)
+        .gap(18.0);
+
+    if !filtering {
+        body = match s.settings.section {
+            SettingsSection::Appearance => {
+                append_appearance_groups(s, theme, kit, system_dark, "", marks, body)
+            }
+            SettingsSection::Fonts => {
+                fonts::append_fonts_groups(s, theme, kit, system_dark, "", marks, body)
+            }
+            SettingsSection::Animations => {
+                append_animations_groups(s, theme, kit, system_reduced_motion, "", marks, body)
+            }
+            SettingsSection::Diff => {
+                append_diff_groups(s, theme, kit, system_dark, "", marks, body)
+            }
+            SettingsSection::Editor => append_editor_groups(s, theme, kit, "", marks, body),
+            SettingsSection::Providers => append_providers_groups(s, theme, kit, "", marks, body),
+            SettingsSection::Patterns => {
+                patterns::append_patterns_groups(s, theme, kit, "", marks, body)
+            }
+            SettingsSection::Assistant => append_assistant_groups(s, theme, kit, "", marks, body),
+        };
+    } else if total_matches == 0 {
+        let (title, advice) = if query.is_empty() {
+            (
+                "No modified settings".to_string(),
+                "Every setting is at its default. Turn off \"Modified only\" to see them all.",
+            )
+        } else {
+            (
+                format!(
+                    "No settings match \"{}\"",
+                    s.settings.search_query.text.trim()
+                ),
+                "Try searching for theme, font, motion, speed, whitespace, context, editor, github, jira, mcp, pattern, or modified.",
+            )
+        };
+        body = body.child(
+            col()
+                .key("settings-search-empty")
+                .w_full()
+                .padding(28.0)
+                .gap(10.0)
+                .center()
+                .radius(10.0)
+                .fill(theme.panel)
+                .border(1.0, theme.border_subtle)
+                .child(text(title).font(theme.ui_semibold(kit)).color(theme.ink))
+                .child(text(advice).font(theme.small(kit)).color(theme.muted))
+                .child(small_btn(
+                    "settings-clear-search-empty",
+                    "Clear Filters",
+                    theme,
+                    kit,
+                    |st| {
+                        st.settings.search_query = TextEdit::default();
+                        st.settings.modified_only = false;
+                    },
+                )),
+        );
+    } else {
+        body = append_appearance_groups(s, theme, kit, system_dark, query, marks, body);
+        body = fonts::append_fonts_groups(s, theme, kit, system_dark, query, marks, body);
+        body = append_animations_groups(s, theme, kit, system_reduced_motion, query, marks, body);
+        body = append_diff_groups(s, theme, kit, system_dark, query, marks, body);
+        body = append_editor_groups(s, theme, kit, query, marks, body);
+        body = append_providers_groups(s, theme, kit, query, marks, body);
+        body = patterns::append_patterns_groups(s, theme, kit, query, marks, body);
+        body = append_assistant_groups(s, theme, kit, query, marks, body);
+    }
+
+    col().grow(1.0).min_w(0.0).h_full().child(header).child(
+        kit.scroll_bar(
+            col()
+                .key("settings-content-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(body),
+        ),
+    )
+}
+
+fn append_appearance_groups(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    system_dark: bool,
+    query: &str,
+    marks: &Marks<'_>,
+    mut body: El,
+) -> El {
+    let show_inspector = marks.shows(SettingId::InspectorOpen, query, INSPECTOR_KEYWORDS);
+    let show_recent = marks.shows(SettingId::RememberRecent, query, RECENT_KEYWORDS);
+    let show_themes = marks.shows(SettingId::Theme, query, THEME_KEYWORDS);
+
+    let mut workspace_rows = Vec::new();
+    if show_inspector {
+        let sw = Switch::new(s.settings.draft.ui.inspector_open)
+            .label("Open side panel by default")
+            .hide_label()
+            .on_toggle(move |st: &mut AppState| {
+                st.settings.draft.ui.inspector_open = !st.settings.draft.ui.inspector_open;
+                st.apply_settings_live_preview(system_dark);
+            })
+            .build(kit);
+        workspace_rows.push(marks.wrap(
+            SettingId::InspectorOpen,
+            "settings-toggle-inspector",
+            theme,
+            kit,
+            setting_row(
+                "settings-toggle-inspector",
+                "Open side panel by default",
+                "Show the panel with AST Symbols, Comments, PR & Jira and AI on launch",
+                sw,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if show_recent {
+        let sw = Switch::new(s.settings.draft.ui.remember_recent_repositories)
+            .label("Remember recent repositories")
+            .hide_label()
+            .on_toggle(|st: &mut AppState| {
+                st.settings.draft.ui.remember_recent_repositories =
+                    !st.settings.draft.ui.remember_recent_repositories;
+            })
+            .build(kit);
+        workspace_rows.push(marks.wrap(
+            SettingId::RememberRecent,
+            "settings-toggle-recent",
+            theme,
+            kit,
+            setting_row(
+                "settings-toggle-recent",
+                "Remember recent repositories",
+                "Show on the start page and Open Recent; turning off deletes the list",
+                sw,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if !workspace_rows.is_empty() {
+        body = body.child(settings_group("Workspace", workspace_rows, theme, kit));
+    }
+
+    if show_themes {
+        let entries = s.theme_picker_entries(system_dark);
+        let mut grid_rows = col().w_full().padding(10.0).gap(6.0);
+        for chunk in entries.chunks(2) {
+            let mut r = row().w_full().gap(8.0);
+            for entry in chunk {
+                let is_active = s.settings.draft.ui.theme.eq_ignore_ascii_case(&entry.spec);
+                let spec_click = entry.spec.clone();
+                let p = &entry.preview_theme;
+                let dot = |c: Color| {
+                    el().w(10.0)
+                        .h(10.0)
+                        .radius(5.0)
+                        .fill(c)
+                        .border(1.0, theme.border_subtle)
+                };
+                r = r.child(
+                    row()
+                        .key(format!("settings-theme-{}", entry.spec))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .radius(7.0)
+                        .center_y()
+                        .cursor(Cursor::Pointer)
+                        .fill(if is_active {
+                            theme.selected_bg
+                        } else {
+                            theme.bg
+                        })
+                        .border(
+                            1.0,
+                            if is_active {
+                                theme.accent
+                            } else {
+                                theme.border_subtle
+                            },
+                        )
+                        .on_press(move |st: &mut AppState| {
+                            st.settings.draft.ui.theme = spec_click.clone();
+                            st.apply_settings_live_preview(system_dark);
+                        })
+                        .child(
+                            row()
+                                .gap(2.5)
+                                .center_y()
+                                .child(dot(from_rgb(p.chrome.bg)))
+                                .child(dot(from_rgb(p.chrome.accent)))
+                                .child(dot(from_rgb(p.diff.add_sign)))
+                                .child(dot(from_rgb(p.diff.del_sign))),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    text(entry.label.clone())
+                                        .truncate()
+                                        .font(theme.ui_semibold(kit))
+                                        .color(theme.ink),
+                                )
+                                .child(
+                                    text(entry.subtitle.clone())
+                                        .truncate()
+                                        .font(theme.small(kit))
+                                        .color(theme.muted),
+                                ),
+                        )
+                        .child(
+                            text(if is_active { "✓" } else { "" })
+                                .font(theme.ui_semibold(kit))
+                                .color(theme.accent),
+                        ),
+                );
+            }
+            if chunk.len() == 1 {
+                r = r.child(el().grow(1.0));
+            }
+            grid_rows = grid_rows.child(r);
+        }
+
+        body = body.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Color Theme")
+                        .px(4.0)
+                        .font(theme.section_heading(kit))
+                        .color(theme.muted),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .radius(10.0)
+                        .fill(theme.panel)
+                        .border(1.0, theme.border_subtle)
+                        .clip_rounded(10.0)
+                        .child(marks.wrap_at(
+                            SettingId::Theme,
+                            "settings-theme",
+                            theme,
+                            kit,
+                            grid_rows,
+                            true,
+                        )),
+                ),
+        );
+    }
+
+    let entries = marks.entry_rows(Section::Appearance, query, theme, kit);
+    if !entries.is_empty() {
+        body = body.child(settings_group("Config File Entries", entries, theme, kit));
+    }
+
+    body
+}
+
+fn append_animations_groups(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    system_reduced_motion: bool,
+    query: &str,
+    marks: &Marks<'_>,
+    mut body: El,
+) -> El {
+    let system_dark = marks.system_dark;
+    let anim = &s.settings.draft.ui.animations;
+    let shows = |index: usize| {
+        let (id, haystack) = ANIMATION_ROWS[index];
+        marks.shows(id, query, haystack)
+    };
+    let effective_reduced = anim.is_reduced_motion(system_reduced_motion);
+    let effective_scale = anim.effective_speed_scale(system_reduced_motion);
+
+    let show_mode = shows(0);
+    let show_speed = shows(1);
+
+    if show_mode || show_speed {
+        let mut motion_rows = Vec::new();
+        if show_mode {
+            let mode_idx = match anim.mode {
+                AnimationMode::Auto => 0,
+                AnimationMode::On => 1,
+                AnimationMode::Off => 2,
+            };
+            let seg = SegmentedControl::new(&["Auto (OS)", "On", "Off"], Some(mode_idx))
+                .label("Master animation mode")
+                .fit()
+                .on_pick(move |st: &mut AppState, idx, _tx: &mut Tx| {
+                    st.settings.draft.ui.animations.mode = match idx {
+                        0 => AnimationMode::Auto,
+                        1 => AnimationMode::On,
+                        _ => AnimationMode::Off,
+                    };
+                    st.apply_settings_live_preview(system_dark);
+                })
+                .build(kit);
+
+            let status_desc = if effective_reduced {
+                format!(
+                    "OS Reduce Motion: {} · Effective: Reduced (instant)",
+                    if system_reduced_motion { "On" } else { "Off" }
+                )
+            } else {
+                format!(
+                    "OS Reduce Motion: {} · Effective: Active @ {:.1}×",
+                    if system_reduced_motion { "On" } else { "Off" },
+                    effective_scale
+                )
+            };
+
+            motion_rows.push(marks.wrap(
+                SettingId::AnimationMode,
+                "settings-anim-mode",
+                theme,
+                kit,
+                setting_row(
+                    "settings-anim-mode",
+                    "Animation mode",
+                    &status_desc,
+                    seg,
+                    theme,
+                    kit,
+                ),
+            ));
+        }
+
+        if show_speed {
+            let cur_speed = anim.clamped_speed_scale().min(2.0);
+            let slider = Slider::new("settings-speed-slider", cur_speed)
+                .range(MIN_ANIMATION_SPEED_SCALE..=2.0)
+                .step(0.1)
+                .width(160.0)
+                .on_change(move |st: &mut AppState, val, _dragging| {
+                    let rounded = (val * 10.0).round() / 10.0;
+                    st.settings.draft.ui.animations.speed_scale =
+                        rounded.clamp(MIN_ANIMATION_SPEED_SCALE, MAX_ANIMATION_SPEED_SCALE);
+                    st.apply_settings_live_preview(system_dark);
+                })
+                .build(kit);
+
+            let mut presets = row().gap(4.0).center_y();
+            for &(label, val) in ANIMATION_SPEED_PRESETS {
+                let active = (anim.clamped_speed_scale() - val).abs() < 0.05;
+                presets = presets.child(
+                    row()
+                        .key(format!("settings-speed-{label}"))
+                        .px(7.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .cursor(Cursor::Pointer)
+                        .fill(if active { theme.selected_bg } else { theme.bg })
+                        .border(
+                            1.0,
+                            if active {
+                                theme.accent
+                            } else {
+                                theme.border_subtle
+                            },
+                        )
+                        .on_press(move |st: &mut AppState| {
+                            st.settings.draft.ui.animations.speed_scale = val;
+                            st.apply_settings_live_preview(system_dark);
+                        })
+                        .child(text(label).font(theme.small(kit)).color(if active {
+                            theme.accent
+                        } else {
+                            theme.muted
+                        })),
+                );
+            }
+
+            let speed_ctrl = col()
+                .items_end()
+                .gap(6.0)
+                .child(
+                    row().gap(10.0).center_y().child(slider).child(
+                        text(format!(
+                            "{:.1}× {}",
+                            anim.clamped_speed_scale(),
+                            AnimationConfig::speed_preset_label(anim.clamped_speed_scale())
+                        ))
+                        .font(theme.mono(kit))
+                        .color(theme.ink),
+                    ),
+                )
+                .child(presets);
+
+            motion_rows.push(marks.wrap(
+                SettingId::AnimationSpeed,
+                "settings-anim-speed",
+                theme,
+                kit,
+                setting_row(
+                    "settings-anim-speed",
+                    "Transition speed",
+                    "Scales Rune spring durations and modal/panel transitions",
+                    speed_ctrl,
+                    theme,
+                    kit,
+                ),
+            ));
+        }
+
+        body = body.child(settings_group("Motion", motion_rows, theme, kit));
+    }
+
+    let mut effect_rows = Vec::new();
+    if shows(2) {
+        effect_rows.push(marks.wrap(
+            SettingId::PanelTransitions,
+            "settings-anim-panels",
+            theme,
+            kit,
+            switch_row(
+                "settings-anim-panels",
+                "Panel transitions",
+                "Animate file navigator and side panel open/close",
+                anim.panel_transitions,
+                theme,
+                kit,
+                move |st| {
+                    st.settings.draft.ui.animations.panel_transitions =
+                        !st.settings.draft.ui.animations.panel_transitions;
+                    st.apply_settings_live_preview(system_dark);
+                },
+            ),
+        ));
+    }
+    if shows(3) {
+        effect_rows.push(marks.wrap(
+            SettingId::ModalTransitions,
+            "settings-anim-modals",
+            theme,
+            kit,
+            switch_row(
+                "settings-anim-modals",
+                "Modal & popover transitions",
+                "Animate command palette, theme picker, and comment composer",
+                anim.modal_transitions,
+                theme,
+                kit,
+                move |st| {
+                    st.settings.draft.ui.animations.modal_transitions =
+                        !st.settings.draft.ui.animations.modal_transitions;
+                    st.apply_settings_live_preview(system_dark);
+                },
+            ),
+        ));
+    }
+    if shows(4) {
+        effect_rows.push(marks.wrap(
+            SettingId::SmoothScroll,
+            "settings-anim-scroll",
+            theme,
+            kit,
+            switch_row(
+                "settings-anim-scroll",
+                "Smooth scroll & jump-to-line glide",
+                "Wheel glide and scroll-into-view on symbol navigation",
+                anim.smooth_scroll,
+                theme,
+                kit,
+                move |st| {
+                    st.settings.draft.ui.animations.smooth_scroll =
+                        !st.settings.draft.ui.animations.smooth_scroll;
+                    st.apply_settings_live_preview(system_dark);
+                },
+            ),
+        ));
+    }
+    if shows(5) {
+        effect_rows.push(marks.wrap(
+            SettingId::LandingHighlight,
+            "settings-anim-landing",
+            theme,
+            kit,
+            switch_row(
+                "settings-anim-landing",
+                "Landing-line highlight fade",
+                "Subtle highlight flash on target line after code jumps",
+                anim.landing_highlight,
+                theme,
+                kit,
+                move |st| {
+                    st.settings.draft.ui.animations.landing_highlight =
+                        !st.settings.draft.ui.animations.landing_highlight;
+                    st.apply_settings_live_preview(system_dark);
+                },
+            ),
+        ));
+    }
+    if shows(6) {
+        effect_rows.push(marks.wrap(
+            SettingId::TuiSpinners,
+            "settings-anim-tui",
+            theme,
+            kit,
+            switch_row(
+                "settings-anim-tui",
+                "TUI animated indicators",
+                "Animated sync and loading spinners in the terminal UI",
+                anim.tui_spinners,
+                theme,
+                kit,
+                move |st| {
+                    st.settings.draft.ui.animations.tui_spinners =
+                        !st.settings.draft.ui.animations.tui_spinners;
+                    st.apply_settings_live_preview(system_dark);
+                },
+            ),
+        ));
+    }
+
+    if !effect_rows.is_empty() {
+        body = body.child(settings_group("Granular Effects", effect_rows, theme, kit));
+    }
+
+    body
+}
+
+fn append_diff_groups(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    system_dark: bool,
+    query: &str,
+    marks: &Marks<'_>,
+    mut body: El,
+) -> El {
+    let diff = &s.settings.draft.diff;
+    let mut rows = Vec::new();
+    let shows = |index: usize| {
+        let (id, haystack) = DIFF_ROWS[index];
+        marks.shows(id, query, haystack)
+    };
+
+    if shows(0) {
+        let slider = Slider::new("settings-context-slider", diff.context_lines as f32)
+            .range(MIN_CONTEXT_LINES as f32..=MAX_CONTEXT_LINES as f32)
+            .step(1.0)
+            .width(150.0)
+            .on_change(move |st: &mut AppState, val, _dragging| {
+                st.settings.draft.diff.context_lines =
+                    (val.round() as usize).clamp(MIN_CONTEXT_LINES, MAX_CONTEXT_LINES);
+                st.apply_settings_live_preview(system_dark);
+            })
+            .build(kit);
+
+        rows.push(
+            marks.wrap(
+                SettingId::ContextLines,
+                "settings-context-lines",
+                theme,
+                kit,
+                setting_row(
+                    "settings-context-lines",
+                    "Default context lines",
+                    "Unchanged lines shown around each hunk (0–50)",
+                    row().gap(10.0).center_y().child(slider).child(
+                        text(format!("{} lines", diff.context_lines))
+                            .font(theme.mono(kit))
+                            .color(theme.ink),
+                    ),
+                    theme,
+                    kit,
+                ),
+            ),
+        );
+    }
+
+    if shows(1) {
+        rows.push(marks.wrap(
+            SettingId::IgnoreWhitespace,
+            "settings-diff-ws",
+            theme,
+            kit,
+            switch_row(
+                "settings-diff-ws",
+                "Ignore whitespace by default",
+                "Hide indentation-only changes when computing hunks",
+                diff.ignore_whitespace,
+                theme,
+                kit,
+                move |st| {
+                    st.settings.draft.diff.ignore_whitespace =
+                        !st.settings.draft.diff.ignore_whitespace;
+                    st.apply_settings_live_preview(system_dark);
+                },
+            ),
+        ));
+    }
+
+    if shows(2) {
+        rows.push(marks.wrap(
+            SettingId::SoftWrap,
+            "settings-diff-wrap",
+            theme,
+            kit,
+            switch_row(
+                "settings-diff-wrap",
+                "Soft wrap by default",
+                "Wrap long diff lines instead of horizontal clipping",
+                diff.soft_wrap,
+                theme,
+                kit,
+                move |st| {
+                    st.settings.draft.diff.soft_wrap = !st.settings.draft.diff.soft_wrap;
+                    st.apply_settings_live_preview(system_dark);
+                },
+            ),
+        ));
+    }
+
+    if shows(3) {
+        let slider = Slider::new("settings-sbs-slider", diff.side_by_side_min_cols as f32)
+            .range(MIN_SIDE_BY_SIDE_MIN_COLS as f32..=MAX_SIDE_BY_SIDE_MIN_COLS as f32)
+            .step(10.0)
+            .width(150.0)
+            .on_change(move |st: &mut AppState, val, _dragging| {
+                st.settings.draft.diff.side_by_side_min_cols = (val.round() as u16)
+                    .clamp(MIN_SIDE_BY_SIDE_MIN_COLS, MAX_SIDE_BY_SIDE_MIN_COLS);
+                st.apply_settings_live_preview(system_dark);
+            })
+            .build(kit);
+
+        rows.push(
+            marks.wrap(
+                SettingId::SideBySideMinCols,
+                "settings-sbs-cols",
+                theme,
+                kit,
+                setting_row(
+                    "settings-sbs-cols",
+                    "Side-by-side column threshold",
+                    "Minimum TUI columns before auto-collapsing to Unified (60–400)",
+                    row().gap(10.0).center_y().child(slider).child(
+                        text(format!("{} cols", diff.side_by_side_min_cols))
+                            .font(theme.mono(kit))
+                            .color(theme.ink),
+                    ),
+                    theme,
+                    kit,
+                ),
+            ),
+        );
+    }
+
+    for (index, class, key, title, description) in PREVIEW_ROWS {
+        if shows(index) {
+            rows.push(marks.wrap(
+                SettingId::Preview(class),
+                key,
+                theme,
+                kit,
+                switch_row(
+                    key,
+                    title,
+                    description,
+                    diff.preview.mode(class) == PreviewMode::Preview,
+                    theme,
+                    kit,
+                    move |st| {
+                        let preview = &mut st.settings.draft.diff.preview;
+                        preview.set_mode(class, preview.mode(class).toggle());
+                        st.apply_settings_live_preview(system_dark);
+                    },
+                ),
+            ));
+        }
+    }
+
+    if !rows.is_empty() {
+        body = body.child(settings_group("Diff & Navigation", rows, theme, kit));
+    }
+
+    body
+}
+
+fn append_editor_groups(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    query: &str,
+    marks: &Marks<'_>,
+    mut body: El,
+) -> El {
+    if !marks.shows(SettingId::EditorCommand, query, EDITOR_KEYWORDS) {
+        return body;
+    }
+
+    let editor_input = TextInput::new(&s.settings.editor_command)
+        .label("Editor command template")
+        .placeholder("code --goto {path}:{line}  (blank = $VISUAL / $EDITOR)")
+        .width(None)
+        .on_edit(|st: &mut AppState| &mut st.settings.editor_command)
+        .on_change(|st: &mut AppState, _| {
+            st.settings.sync_draft_from_text_edits();
+            st.revalidate_settings();
+        })
+        .build(kit);
+
+    let (cmd, args) = s
+        .settings
+        .draft
+        .gui_editor_command(Path::new("src/main.rs"), 42);
+    let resolved_preview = if args.is_empty() {
+        cmd
+    } else {
+        format!("{cmd} {}", args.join(" "))
+    };
+
+    let rows = vec![
+        marks.wrap(SettingId::EditorCommand, "settings-editor-command", theme, kit, col()
+            .key("settings-editor-command")
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(6.0)
+            .child(
+                text("Command template")
+                    .font(theme.ui_semibold(kit))
+                    .color(theme.ink),
+            )
+            .child(
+                text("Supports {path} and {line}. Falls back to $VISUAL → $EDITOR → GUI editor in $PATH → OS default.")
+                    .font(theme.small(kit))
+                    .color(theme.muted),
+            )
+            .child(editor_input)),
+        col()
+            .w_full()
+            .px(14.0)
+            .py(11.0)
+            .gap(4.0)
+            .child(
+                text("Resolved preview (src/main.rs:42)")
+                    .font(theme.small(kit))
+                    .color(theme.muted),
+            )
+            .child(
+                text(resolved_preview)
+                    .font(theme.mono(kit))
+                    .color(theme.good),
+            ),
+    ];
+
+    body = body.child(settings_group("Editor Handoff", rows, theme, kit));
+    body
+}
+
+fn append_providers_groups(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    query: &str,
+    marks: &Marks<'_>,
+    mut body: El,
+) -> El {
+    for kind in ProviderKind::ALL {
+        let haystack = provider_haystack(s, kind);
+        let setup = s.settings.providers.get(kind);
+        let shows =
+            |field: SetupField| marks.shows(SettingId::Provider(kind, field), query, &haystack);
+        if !setup.visible_fields().into_iter().any(shows) {
+            continue;
+        }
+        let id = kind.key();
+
+        let labels: Vec<&str> = kind.methods().iter().map(|m| m.short_label()).collect();
+        let method_seg = SegmentedControl::new(&labels, Some(setup.method_index()))
+            .label(format!("{} connection", kind.title()))
+            .fit()
+            .on_pick(move |st: &mut AppState, i, _tx: &mut Tx| {
+                st.settings.set_provider_method(kind, i);
+                st.revalidate_settings();
+            })
+            .build(kit);
+
+        let mut rows = Vec::new();
+        if shows(SetupField::Method) {
+            let key = format!("settings-{id}-method");
+            rows.push(marks.wrap(
+                SettingId::Provider(kind, SetupField::Method),
+                &key,
+                theme,
+                kit,
+                setting_row(
+                    key.clone(),
+                    "Connect using",
+                    setup.method.label(),
+                    method_seg,
+                    theme,
+                    kit,
+                ),
+            ));
+        }
+
+        let mut note = col()
+            .key(format!("settings-{id}-help"))
+            .w_full()
+            .px(14.0)
+            .py(9.0)
+            .gap(3.0)
+            .child(text(setup.help()).font(theme.small(kit)).color(theme.muted));
+        if let Some(problem) = setup.problem() {
+            note = note.child(
+                text(problem)
+                    .key(format!("settings-{id}-problem"))
+                    .font(theme.small(kit))
+                    .color(theme.crit),
+            );
+        }
+        if marks.shows_extra(query, &haystack) {
+            rows.push(note);
+        }
+
+        let empty = TextEdit::default();
+        for field in setup.visible_fields() {
+            if field == SetupField::Method || !shows(field) {
+                continue;
+            }
+            let info = setup.field_info(field);
+            let edit = s
+                .settings
+                .provider_edits
+                .get(&(kind, field))
+                .unwrap_or(&empty);
+            let input = TextInput::new(edit)
+                .label(format!("{} {}", kind.title(), info.label))
+                .placeholder(info.placeholder)
+                .width(Some(280.0))
+                .on_edit(move |st: &mut AppState| {
+                    st.settings.provider_edits.entry((kind, field)).or_default()
+                })
+                .on_change(|st: &mut AppState, _| {
+                    st.settings.sync_draft_from_text_edits();
+                    st.revalidate_settings();
+                })
+                .build(kit);
+            let control = if field.is_secret() {
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(secret_badge(setup.secret_status(field), theme, kit))
+                    .child(input)
+            } else {
+                input
+            };
+            let key = format!("settings-{id}-{}", field.key());
+            rows.push(marks.wrap(
+                SettingId::Provider(kind, field),
+                &key,
+                theme,
+                kit,
+                setting_row(key.clone(), info.label, info.hint, control, theme, kit),
+            ));
+        }
+
+        body = body.child(settings_group(
+            &format!("{} — {}", kind.title(), kind.purpose()),
+            rows,
+            theme,
+            kit,
+        ));
+    }
+
+    let entries = marks.entry_rows(Section::Providers, query, theme, kit);
+    if !entries.is_empty() {
+        body = body.child(settings_group("Config File Entries", entries, theme, kit));
+    }
+
+    body
+}
+
+/// Search text for a provider group: its name, purpose, and every method and visible field.
+fn provider_haystack(s: &AppState, kind: ProviderKind) -> String {
+    let setup = s.settings.providers.get(kind);
+    let mut hay = format!(
+        "providers {} {} connection connect mcp token env keychain",
+        kind.title(),
+        kind.purpose()
+    );
+    for method in kind.methods() {
+        hay.push(' ');
+        hay.push_str(method.label());
+    }
+    for field in setup.visible_fields() {
+        let info = setup.field_info(field);
+        hay.push(' ');
+        hay.push_str(info.label);
+        hay.push(' ');
+        hay.push_str(info.hint);
+    }
+    hay
+}
+
+fn render_footer(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    system_dark: bool,
+    marks: &Marks<'_>,
+) -> El {
+    let has_errors = !s.settings.validation_errors.is_empty();
+    let unsaved = marks.changes.total().unsaved;
+    // Save reads as inactive when there is nothing to write or the draft is invalid.
+    let inactive = has_errors || unsaved == 0;
+    let section = s.settings.section;
+    let left_text = if let Some(err) = s.settings.validation_errors.first() {
+        format!("✗ {}: {}", err.field, err.message)
+    } else {
+        match &s.settings.config_path_override {
+            Some(path) => path.display().to_string(),
+            None => s.config_paths.file_label(),
+        }
+    };
+
+    let mut footer = row()
+        .key("settings-footer")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(theme.bar)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
+        .child(
+            text(left_text)
+                .truncate()
+                .grow(1.0)
+                .font(theme.small(kit))
+                .color(if has_errors { theme.crit } else { theme.muted }),
+        );
+    // A section outside the draft has nothing to reset.
+    if !s.settings.is_filtering() && section.changes_section().tracks_changes() {
+        footer = footer.child(small_btn(
+            "settings-reset-section-btn",
+            "Reset Section",
+            theme,
+            kit,
+            move |st| st.reset_settings_section(section, system_dark),
+        ));
+    }
+
+    footer
+        .child(small_btn(
+            "settings-reset-btn",
+            "Reset to Defaults",
+            theme,
+            kit,
+            move |st| st.reset_settings_to_defaults(system_dark),
+        ))
+        .child(small_btn(
+            "settings-cancel-btn",
+            "Cancel",
+            theme,
+            kit,
+            |st| st.cancel_settings(),
+        ))
+        .child(
+            row()
+                .key("settings-save-btn")
+                .px(14.0)
+                .py(5.0)
+                .radius(6.0)
+                .cursor(Cursor::Pointer)
+                .fill(if inactive { theme.panel } else { theme.accent })
+                .border(1.0, if inactive { theme.border } else { theme.accent })
+                .on_press(move |st: &mut AppState| {
+                    let _ = st.save_settings(system_dark);
+                })
+                .child(
+                    text(if unsaved > 0 {
+                        format!("Save ({unsaved})")
+                    } else {
+                        "Save".to_string()
+                    })
+                    .key("settings-save-label")
+                    .font(theme.ui_semibold(kit))
+                    .color(if inactive {
+                        theme.muted
+                    } else {
+                        theme.on_accent
+                    }),
+                ),
+        )
+}
+
+/// Renders a macOS / Terminal-Settings grouped inset card with hairline dividers.
+pub(crate) fn settings_group(title: &str, rows: Vec<El>, theme: &GuiTheme, kit: &Kit) -> El {
+    let mut card = col()
+        .w_full()
+        .radius(10.0)
+        .fill(theme.panel)
+        .border(1.0, theme.border_subtle)
+        .clip_rounded(10.0);
+
+    for (idx, r) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(el().w_full().h(1.0).fill(theme.border_subtle.alpha(0.7)));
+        }
+        card = card.child(r);
+    }
+
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(title)
+                .px(4.0)
+                .font(theme.section_heading(kit))
+                .color(theme.muted),
+        )
+        .child(card)
+}
+
+pub(crate) fn setting_row(
+    key: impl Into<String>,
+    title: &str,
+    description: &str,
+    control: El,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    row()
+        .key(key.into())
+        .w_full()
+        .px(14.0)
+        .py(11.0)
+        .gap(16.0)
+        .center_y()
+        .justify_between()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title).font(theme.ui_semibold(kit)).color(theme.ink))
+                .child(row_description(description, theme, kit)),
+        )
+        .child(control)
+}
+
+/// A setting whose control is too wide to sit beside its title: the title and description on
+/// one line each, the control underneath across the row. The control reaches a little further
+/// out than the text, so the segments inside its groove line up with the title.
+pub(crate) fn setting_row_stacked(
+    key: impl Into<String>,
+    title: &str,
+    description: &str,
+    control: El,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    col()
+        .key(key.into())
+        .w_full()
+        .py(11.0)
+        .gap(8.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .gap(2.0)
+                .child(text(title).font(theme.ui_semibold(kit)).color(theme.ink))
+                .child(row_description(description, theme, kit)),
+        )
+        .child(row().w_full().px(8.0).child(control))
+}
+
+/// A row's description line. Once the interface font is larger than the default the dialog
+/// was laid out for, it wraps instead of running under the row's control.
+fn row_description(description: &str, theme: &GuiTheme, kit: &Kit) -> El {
+    let line = text(description).font(theme.small(kit)).color(theme.muted);
+    if theme.fonts.interface_scale > 1.0 {
+        line.wrap()
+    } else {
+        line
+    }
+}
+
+fn switch_row<F>(
+    key: &'static str,
+    title: &str,
+    description: &str,
+    checked: bool,
+    theme: &GuiTheme,
+    kit: &Kit,
+    on_toggle: F,
+) -> El
+where
+    F: Fn(&mut AppState) + 'static,
+{
+    let sw = Switch::new(checked)
+        .label(title)
+        .hide_label()
+        .on_toggle(on_toggle)
+        .build(kit);
+    setting_row(key, title, description, sw, theme, kit)
+}
+
+pub(crate) fn secret_badge(status: SecretStatus, theme: &GuiTheme, kit: &Kit) -> El {
+    let color = match status {
+        SecretStatus::Resolved => theme.good,
+        SecretStatus::Invalid => theme.crit,
+        SecretStatus::Unset | SecretStatus::Missing => theme.muted,
+    };
+    text(status.badge()).font(theme.small(kit)).color(color)
+}
+
+fn small_btn<F>(key: impl Into<String>, label: &str, theme: &GuiTheme, kit: &Kit, on_press: F) -> El
+where
+    F: Fn(&mut AppState) + 'static,
+{
+    row()
+        .key(key.into())
+        .px(10.0)
+        .py(5.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer)
+        .fill(theme.panel)
+        .border(1.0, theme.border_subtle)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(theme.small(kit))
+                .color(theme.ink_secondary),
+        )
+}

@@ -1,0 +1,4542 @@
+//! MVU application model, messages, effects, and pure state transitions for `glintdiff-tui`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use glintdiff_core::assistant::{
+    AssistantChat, AssistantError, AssistantEvent, ChatMessage, Citation, PromptContext,
+    QuickAction, TurnSummary,
+};
+use glintdiff_core::ast::{AstSymbol, ChangedSymbol, SyntaxSpan, tokenize_lines};
+use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange};
+use glintdiff_core::classify::TriageBucket;
+use glintdiff_core::comment_location::{self, Anchor, AnchorState};
+use glintdiff_core::config::{AppConfig, DEFAULT_SIDE_BY_SIDE_MIN_COLS};
+use glintdiff_core::config_paths::ConfigPaths;
+use glintdiff_core::description::Description;
+use glintdiff_core::diff::{DiffLine, DiffOptions, SideBySideRow};
+use glintdiff_core::git::{
+    DiffTarget, FileChangeStat, FlatTreeRow, RepoContext, SubmoduleBodyLine, flatten_directory_tree,
+};
+use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
+use glintdiff_core::providers::{
+    ExternalReviewContext, PublishReviewRequest, ReviewVerdict, SyncReport,
+    build_publish_request_from_comments,
+};
+use glintdiff_core::pull_request::{
+    OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_title,
+};
+use glintdiff_core::references::IssuePin;
+use glintdiff_core::stats_fill::{
+    FIRST_STATS_BATCH, StatsProgress, all_counts_known, keep_known_stats, later_batch_size,
+};
+use glintdiff_core::store::{
+    AnchorKind, CommentProposal, CommentState, CommentTag, DerivedStatus, DiffSide, NewComment,
+    ReviewComment, ReviewStatus, ReviewStore,
+};
+use glintdiff_core::symbol_list::SymbolList;
+use glintdiff_core::theme::{Theme, ThemeRegistry};
+use glintdiff_core::whole_files::WholeFiles;
+use glintdiff_core::{
+    FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
+};
+
+use crate::links::LinkState;
+use crate::preview::{ImageKey, PictureSide, PreparedImage, PreviewState};
+use crate::settings::{PatternRequest, SettingsOverlayState, SettingsSection};
+use crate::symbols_view::SymbolFilterMsg;
+use crate::theme::{ColorSupport, TuiTheme};
+
+/// Which primary pane currently owns keyboard focus (shared with the desktop app).
+pub use glintdiff_core::focus::FocusPane;
+
+/// File navigator grouping / sort mode (cycled with `t`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavViewMode {
+    #[default]
+    TriageGroups,
+    DirectoryTree,
+    FlatChurn,
+    FlatPath,
+    FlatUnreviewed,
+}
+
+impl NavViewMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::TriageGroups => Self::DirectoryTree,
+            Self::DirectoryTree => Self::FlatChurn,
+            Self::FlatChurn => Self::FlatPath,
+            Self::FlatPath => Self::FlatUnreviewed,
+            Self::FlatUnreviewed => Self::TriageGroups,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TriageGroups => "Triage",
+            Self::DirectoryTree => "Tree",
+            Self::FlatChurn => "Flat:Churn",
+            Self::FlatPath => "Flat:Path",
+            Self::FlatUnreviewed => "Flat:Unreviewed",
+        }
+    }
+}
+
+/// Active filter applied to the file navigator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavFilter {
+    #[default]
+    All,
+    UnreviewedOnly,
+    FlaggedOrStaleOnly,
+}
+
+impl NavFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::UnreviewedOnly => "Unreviewed",
+            Self::FlaggedOrStaleOnly => "Flagged/Stale",
+        }
+    }
+}
+
+/// Diff layout preference (`Auto` = side-by-side at >= 120 cols, unified below).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffLayoutPref {
+    #[default]
+    Auto,
+    SideBySide,
+    Unified,
+}
+
+impl DiffLayoutPref {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::SideBySide,
+            Self::SideBySide => Self::Unified,
+            Self::Unified => Self::Auto,
+        }
+    }
+
+    pub fn effective_side_by_side(self, diff_pane_width: u16) -> bool {
+        self.effective_side_by_side_with_min(diff_pane_width, DEFAULT_SIDE_BY_SIDE_MIN_COLS)
+    }
+
+    pub fn effective_side_by_side_with_min(self, diff_pane_width: u16, min_cols: u16) -> bool {
+        match self {
+            Self::Auto => diff_pane_width >= min_cols,
+            Self::SideBySide => true,
+            Self::Unified => false,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::SideBySide => "Split",
+            Self::Unified => "Unified",
+        }
+    }
+}
+
+/// Active tab inside the toggleable right side panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    #[default]
+    AstSymbols,
+    Comments,
+    PrAndIssues,
+    Assistant,
+}
+
+impl InspectorTab {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::AstSymbols => Self::Comments,
+            Self::Comments => Self::PrAndIssues,
+            Self::PrAndIssues => Self::Assistant,
+            Self::Assistant => Self::AstSymbols,
+        }
+    }
+}
+
+/// File navigator scope (`Changed` diff files vs `All Files` repository tree).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavScope {
+    #[default]
+    Changed,
+    AllFiles,
+}
+
+impl NavScope {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Changed => Self::AllFiles,
+            Self::AllFiles => Self::Changed,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Changed => "Changed",
+            Self::AllFiles => "All Files",
+        }
+    }
+}
+
+/// Active content mode in the main viewer pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MainViewMode {
+    #[default]
+    Diff,
+    Source,
+}
+
+/// Visible row in the file navigator list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavRow {
+    GroupHeader {
+        bucket: TriageBucket,
+        count: usize,
+        collapsed: bool,
+    },
+    DirHeader {
+        dir_path: String,
+        label: String,
+        depth: usize,
+        collapsed: bool,
+        has_changes: bool,
+        file_count: usize,
+        parent_dir: Option<String>,
+    },
+    File {
+        entry_idx: usize,
+        depth: usize,
+    },
+    RepoFile {
+        path: String,
+        name: String,
+        entry_idx: Option<usize>,
+        depth: usize,
+        parent_dir: Option<String>,
+    },
+}
+
+/// Flattened visual row in the diff pane for $O(\text{viewport})$ rendering.
+#[derive(Clone, Debug)]
+pub enum DiffVisualRow {
+    ExpandGap {
+        gap_index: usize,
+        hidden_lines: usize,
+    },
+    HunkHeader {
+        hunk_index: usize,
+        header: String,
+        status: DerivedStatus,
+    },
+    UnifiedLine {
+        hunk_index: usize,
+        line: DiffLine,
+    },
+    SplitRow {
+        hunk_index: usize,
+        row: SideBySideRow,
+    },
+    SourceLine {
+        line_no: u32,
+        content: String,
+    },
+    /// The heading of a comment card: its tag and state. The body and the replies follow as
+    /// rows of their own.
+    InlineComment {
+        comment: ReviewComment,
+    },
+    /// One laid-out line of the body of a comment, or of a reply when `reply` is set: line
+    /// `line` of `body` as `crate::comment_view` lays it out for the diff pane.
+    CommentText {
+        body: Rc<str>,
+        line: usize,
+        reply: bool,
+    },
+    /// The line that names who wrote a reply.
+    CommentReply {
+        author: String,
+        kind: &'static str,
+    },
+    Notice {
+        text: String,
+    },
+    /// A labelled value that is information, not a warning: the path and the commit ids of a
+    /// submodule pointer.
+    Detail {
+        label: &'static str,
+        value: String,
+    },
+    /// A sentence of explanation under such values.
+    Hint {
+        text: &'static str,
+    },
+}
+
+impl DiffVisualRow {
+    /// Whether the row is part of a comment card: its heading, its text or a reply.
+    pub fn is_comment(&self) -> bool {
+        matches!(
+            self,
+            Self::InlineComment { .. } | Self::CommentText { .. } | Self::CommentReply { .. }
+        )
+    }
+}
+
+/// Cells a comment's body is indented by under its heading, and a reply's under its author.
+pub const COMMENT_BODY_INDENT: usize = 4;
+pub const REPLY_BODY_INDENT: usize = 6;
+
+/// The rows of the diff pane for the submodule pointer change of a row, if it has one: the
+/// lines `glintdiff-core` gives, labels in one column.
+fn submodule_rows(stat: &FileChangeStat) -> Vec<DiffVisualRow> {
+    stat.submodule_body()
+        .into_iter()
+        .map(|line| match line {
+            SubmoduleBodyLine::Headline(text) => DiffVisualRow::Notice { text },
+            SubmoduleBodyLine::Detail { label, value } => DiffVisualRow::Detail { label, value },
+            SubmoduleBodyLine::Note(text) => DiffVisualRow::Hint { text },
+        })
+        .collect()
+}
+
+/// Active interactive modal / overlay.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Overlay {
+    None,
+    Help,
+    ModeSwitcher {
+        selected: usize,
+        options: Vec<(String, DiffTarget)>,
+    },
+    FuzzyJump {
+        query: String,
+        selected: usize,
+        items: Vec<FuzzyItem>,
+    },
+    CommentComposer {
+        path: Option<String>,
+        anchor_kind: AnchorKind,
+        side: DiffSide,
+        start_line: Option<u32>,
+        hunk_hash: Option<String>,
+        snippet: Option<String>,
+        tag: CommentTag,
+        body: String,
+    },
+    /// Explicit human confirmation modal before publishing a PR review to GitHub.
+    PublishReview {
+        pr_number: u64,
+        pr_title: String,
+        verdict: ReviewVerdict,
+        summary_body: String,
+        draft_inline_count: usize,
+    },
+    /// Interactive theme picker with live preview and Esc rollback.
+    ThemePicker {
+        selected: usize,
+        previous_spec: String,
+        options: Vec<(String, String)>,
+    },
+    /// Disambiguation picker when `gd` / `Ctrl-]` / `K` resolves multiple candidate definitions.
+    DefinitionPicker {
+        query_name: String,
+        matches: Vec<DefinitionMatch>,
+        selected: usize,
+        peek_only: bool,
+    },
+    /// Read-only syntax-highlighted definition peek popup (`K`, or `gd` into unchanged repo file).
+    DefinitionPeek {
+        snippet: Box<PeekSnippet>,
+        scroll: usize,
+    },
+    /// Interactive Settings modal with live preview, validation, and atomic save.
+    Settings(Box<SettingsOverlayState>),
+    /// Question box for the review assistant. `quick` is the selected quick action, if any.
+    AssistantPrompt {
+        input: String,
+        quick: Option<usize>,
+    },
+    /// Prompt for a pull request to review without checking it out (`#`).
+    OpenPullRequest {
+        /// The number, `owner/repo#123` or URL typed so far.
+        input: String,
+        /// Why the last attempt opened nothing.
+        error: Option<String>,
+        /// The pull request being fetched. The prompt waits for it and `Esc` cancels.
+        fetching: Option<String>,
+    },
+    /// The report of a crash of an earlier run (`!`), scrolled by `scroll` lines.
+    CrashReport {
+        scroll: usize,
+    },
+}
+
+/// Searchable entry inside the `/` fuzzy jump modal (files + changed AST symbols).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuzzyItem {
+    pub label: String,
+    pub detail: String,
+    pub path: String,
+    pub line: Option<u32>,
+}
+
+/// Side-effect returned by `update()` for the runtime (or test harness) to execute.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    RequestReload,
+    RequestRepoFiles,
+    RequestLoadFile {
+        stat: FileChangeStat,
+        allow_large: bool,
+    },
+    RequestLoadSource {
+        path: String,
+        allow_large: bool,
+    },
+    /// Ask the worker for the stats of rows the change list arrived without.
+    RequestStats {
+        seq: u64,
+        stats: Vec<FileChangeStat>,
+    },
+    PersistFileStatus {
+        stat: FileChangeStat,
+        status: ReviewStatus,
+    },
+    PersistHunkStatus {
+        stat: FileChangeStat,
+        hunk_index: usize,
+        status: ReviewStatus,
+    },
+    PersistNewComment {
+        comment: NewComment,
+    },
+    ResolveComment {
+        comment_id: i64,
+    },
+    ReopenComment {
+        comment_id: i64,
+    },
+    OpenInEditor {
+        path: PathBuf,
+        line: u32,
+    },
+    SyncExternal,
+    PublishPrReview {
+        request: PublishReviewRequest,
+    },
+    ResolveDefinition {
+        seq: u64,
+        line: u32,
+        col: Option<usize>,
+        side: DiffSide,
+        peek_only: bool,
+    },
+    LoadPeekSnippet {
+        seq: u64,
+        target: Box<DefinitionMatch>,
+    },
+    SaveConfig(Box<AppConfig>),
+    /// Open a link in the system browser.
+    OpenUrl(String),
+    /// Put text on the system clipboard, through the terminal.
+    CopyText(String),
+    /// Puts the crash report on the clipboard (OSC 52). Unlike `CopyText`, the status line
+    /// does not repeat the text.
+    CopyCrashReport(String),
+    /// Opens a new GitHub issue with the crash report in the browser.
+    OpenCrashIssue(String),
+    /// Marks these crash reports read, so the next start does not offer them.
+    MarkCrashReportsRead(Vec<std::path::PathBuf>),
+    /// Store the reviewer's choice of primary issue for this review.
+    SetIssuePin(IssuePin),
+    /// Read the repository's issue tracker patterns into the open Settings dialog. Reads the
+    /// review database only.
+    LoadPatterns,
+    /// Write a change to the stored issue tracker patterns, then reload the review's links.
+    ApplyPatternChange(PatternChange),
+    /// Copy the GitHub repository's autolink references into the stored patterns, on the
+    /// worker thread. Emitted only when the import row is activated.
+    ImportPatterns,
+    /// Start answering a reviewer question in the background.
+    AssistantSend {
+        message: Box<ChatMessage>,
+    },
+    AssistantCancel,
+    AssistantClear,
+    /// Promote an agent's draft comment to a local review comment (human decision).
+    AcceptProposal {
+        id: i64,
+    },
+    DismissProposal {
+        id: i64,
+    },
+    /// Look a pull request up and fetch it in the background.
+    OpenPullRequest {
+        reference: PullRequestRef,
+    },
+    /// Stop the fetch started by [`Effect::OpenPullRequest`].
+    CancelOpenPullRequest,
+    /// Leave this review for another one: a fetched pull request, or back to the checked-out
+    /// branch. `notice` is shown in the status line of the review that opens.
+    SwitchReview {
+        target: DiffTarget,
+        notice: Option<String>,
+    },
+    Quit,
+}
+
+/// Pure MVU state for the GlintDiff TUI.
+pub struct AppModel {
+    pub config: AppConfig,
+    pub cli_base: Option<String>,
+    pub context: RepoContext,
+    pub session_id: i64,
+    pub target: DiffTarget,
+
+    pub entries: Vec<ReviewedFileEntry>,
+    pub summary: ReviewProgressSummary,
+    pub all_comments: Vec<ReviewComment>,
+    /// The review's pull request and issues. Set through [`AppModel::set_external`], which
+    /// also prepares what the PR tab draws from it.
+    pub external: ExternalReviewContext,
+    /// The PR tab's prepared description, its layout and its scroll position.
+    pub pr_tab: crate::pr_view::PrTabState,
+    /// Where the Comments tab is scrolled to.
+    pub comments_tab: crate::comment_view::CommentsTabState,
+    /// Every comment, reply and review thread body shown, prepared and parsed once
+    /// ([`AppModel::refresh_comment_bodies`]).
+    pub comment_bodies: crate::comment_view::CommentBodies,
+    pub syncing_external: bool,
+
+    pub focus: FocusPane,
+    pub nav_open: bool,
+    pub nav_scope: NavScope,
+    pub nav_mode: NavViewMode,
+    pub nav_filter: NavFilter,
+    pub collapsed_buckets: HashSet<TriageBucket>,
+    pub collapsed_dirs: HashSet<String>,
+    pub repo_files: Vec<String>,
+    pub repo_files_loaded: bool,
+    pub nav_rows: Vec<NavRow>,
+    pub nav_cursor: usize,
+    pub nav_scroll: usize,
+
+    pub focused_path: Option<String>,
+    pub focused: Option<FocusedFileView>,
+    pub old_syntax: Vec<Vec<SyntaxSpan>>,
+    pub new_syntax: Vec<Vec<SyntaxSpan>>,
+    pub main_view_mode: MainViewMode,
+    pub source_view: Option<SourceFileView>,
+    pub source_syntax: Vec<Vec<SyntaxSpan>>,
+    /// The files the reviewer asked to see whole (`L`). Every request for a file asks it:
+    /// [`Self::load_file_effect`] and [`Self::load_source_effect`] build them all.
+    pub whole_files: WholeFiles,
+    pub diff_opts: DiffOptions,
+    pub diff_layout: DiffLayoutPref,
+    pub soft_wrap: bool,
+    pub last_diff_width: u16,
+    pub diff_rows: Vec<DiffVisualRow>,
+    pub diff_cursor: usize,
+    pub diff_scroll: usize,
+    pub loading_file: bool,
+
+    pub inspector_open: bool,
+    pub inspector_tab: InspectorTab,
+    pub inspector_cursor: usize,
+    /// The AST Symbols tab: symbols of the focused file, the filter typed above them, and the
+    /// cursor (this tab keeps its own; the other tabs use `inspector_cursor`).
+    pub symbols: SymbolList,
+    /// The filter field of the AST Symbols tab has the keyboard: keys are typed into it.
+    pub symbol_filter_focused: bool,
+
+    /// Review assistant transcript and pending draft comments.
+    pub assistant: AssistantChat,
+    /// Lines the assistant transcript is scrolled up from its end (0 follows new output).
+    pub assistant_scroll: usize,
+
+    pub overlay: Overlay,
+    pub dirty_banner: bool,
+    /// The notice about a crash of an earlier run, while it stands (`crash_view`).
+    pub crash: Option<glintdiff_core::crash::CrashNotice>,
+    pub status_message: Option<String>,
+    /// Where the settings are kept: what Settings shows as its file and themes directory, and
+    /// where a save goes. Resolved once at startup; nothing is known in a model built without
+    /// one (`ConfigPaths::default()`).
+    pub config_paths: ConfigPaths,
+    pub reload_seq: u64,
+    /// The change list has not arrived yet: the model was started without it, and the first
+    /// frame is drawn before the worker has listed anything.
+    pub changes_loading: bool,
+    /// Which change list the stats being asked for belong to, and the rows of it whose
+    /// stats could not be computed.
+    pub stats: StatsProgress,
+    /// Some row has no line counts to show yet: the totals in the header are of the others.
+    pub counts_missing: bool,
+    /// Whether an import of issue tracker patterns is with the worker. Kept here, not in the
+    /// Settings dialog, so that closing and reopening Settings neither hides a running import
+    /// nor lets a second one start.
+    pub pattern_import_running: bool,
+    pub file_seq: u64,
+    pub nav_seq: u64,
+
+    pub jump_history: JumpHistory,
+    pub highlighted_line: Option<(String, u32, DiffSide)>,
+    pub pending_jump: Option<(String, u32, DiffSide, Option<usize>)>,
+    /// A jump to the comment on a hunk (its path and id) that waits for the diff of its file:
+    /// the hunk is found by its hash once the diff is in.
+    pub pending_comment: Option<(String, i64)>,
+    pub pending_g: bool,
+
+    pub theme_registry: ThemeRegistry,
+    pub theme_spec: String,
+    pub theme: Theme,
+    pub tui_theme: TuiTheme,
+    pub color_support: ColorSupport,
+    pub terminal_dark: bool,
+
+    /// Rendered preview of the focused file (Markdown, images).
+    pub preview: PreviewState,
+
+    /// Issue and pull request links of the frame, and what the terminal was told of them.
+    pub links: LinkState,
+}
+
+/// A row of the PR & Jira tab the cursor can rest on, in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrTabItem {
+    /// The review's pull request.
+    PullRequest,
+    /// A review thread of the pull request, by index.
+    Thread(usize),
+    /// An issue of the review, by index into `ExternalReviewContext::issue_rows`.
+    Issue(usize),
+}
+
+impl AppModel {
+    /// The rows of the PR & Jira tab the cursor moves over: the pull request, its review
+    /// threads, then the review's issues (primary first).
+    pub fn pr_tab_items(&self) -> Vec<PrTabItem> {
+        let mut items = Vec::new();
+        if let Some(pr) = &self.external.pull_request {
+            items.push(PrTabItem::PullRequest);
+            items.extend((0..pr.threads.len()).map(PrTabItem::Thread));
+        }
+        items.extend((0..self.external.issue_rows().len()).map(PrTabItem::Issue));
+        items
+    }
+
+    /// Takes the review's pull request and issues, and prepares the pull request description
+    /// for the PR tab. Every change of the context goes through here, so the description is
+    /// parsed when it changes and never while a frame is drawn.
+    pub fn set_external(&mut self, external: ExternalReviewContext) {
+        fn body(context: &ExternalReviewContext) -> Option<&str> {
+            context.pull_request.as_ref().map(|pr| pr.body.as_str())
+        }
+        // A reload hands over the same text most of the time: it is prepared only when the
+        // text, or what its references link to, is different.
+        let links_changed = external.links != self.external.links;
+        if body(&external) != body(&self.external) || links_changed {
+            self.pr_tab.set_description(match &external.pull_request {
+                Some(pr) => Description::prepare(&pr.body, &external.links),
+                None => Description::Empty,
+            });
+        }
+        self.external = external;
+        self.clamp_pr_tab_cursor();
+        if links_changed && self.focused.is_some() && self.main_view_mode == MainViewMode::Diff {
+            // What a reference links to is part of how a comment is laid out.
+            self.rebuild_diff_rows_keeping_place();
+        } else {
+            self.refresh_comment_bodies();
+        }
+    }
+
+    /// Prepares the comment, reply and review thread bodies that are shown and not prepared
+    /// yet, and forgets those no longer shown. Called whenever comments or the review's
+    /// context are loaded, never while a frame is drawn: a body is parsed once.
+    pub fn refresh_comment_bodies(&mut self) {
+        let comments = self
+            .all_comments
+            .iter()
+            .chain(self.focused.iter().flat_map(|f| f.comments.iter()));
+        let bodies = comments
+            .flat_map(|c| {
+                std::iter::once(c.body.as_str()).chain(c.replies.iter().map(|r| r.body.as_str()))
+            })
+            .chain(
+                self.external
+                    .pull_request
+                    .iter()
+                    .flat_map(|pr| pr.threads.iter())
+                    .filter_map(|thread| thread.comments.first())
+                    .map(|c| c.body.as_str()),
+            );
+        self.comment_bodies.refresh(
+            &self.external.links,
+            bodies,
+            crate::comment_view::CommentBody::new,
+        );
+    }
+
+    /// How a comment body is laid out in the diff pane, `indent` cells in.
+    pub fn diff_comment_layout(&self, indent: usize) -> crate::comment_view::BodyLayout<'_> {
+        crate::comment_view::BodyLayout {
+            width: self
+                .last_diff_width
+                .saturating_sub(indent as u16 + 1)
+                .max(1),
+            links: crate::comment_view::link_display(self.links.enabled),
+            surface: crate::markdown_view::MdSurface::Main,
+            theme: &self.tui_theme,
+            known: &self.external.links,
+        }
+    }
+
+    /// Adds the card of `comment` to `rows`: its heading, the lines of its body, and each
+    /// reply with the lines of its body.
+    fn push_comment_rows(&self, rows: &mut Vec<DiffVisualRow>, comment: &ReviewComment) {
+        rows.push(DiffVisualRow::InlineComment {
+            comment: comment.clone(),
+        });
+        let text = |rows: &mut Vec<DiffVisualRow>, body: &str, reply: bool| {
+            let indent = if reply {
+                REPLY_BODY_INDENT
+            } else {
+                COMMENT_BODY_INDENT
+            };
+            let count = crate::comment_view::body_lines(
+                &self.comment_bodies,
+                body,
+                self.diff_comment_layout(indent),
+            )
+            .len();
+            let shared: Rc<str> = body.into();
+            rows.extend((0..count).map(|line| DiffVisualRow::CommentText {
+                body: Rc::clone(&shared),
+                line,
+                reply,
+            }));
+        };
+        text(rows, &comment.body, false);
+        for reply in &comment.replies {
+            rows.push(DiffVisualRow::CommentReply {
+                author: reply.author_name.clone(),
+                kind: reply.author_kind.as_str(),
+            });
+            text(rows, &reply.body, true);
+        }
+    }
+
+    /// Keeps the cursor on a row after the tab's rows changed (a sync, a pinned issue).
+    fn clamp_pr_tab_cursor(&mut self) {
+        if self.inspector_tab == InspectorTab::PrAndIssues {
+            let len = self.pr_tab_items().len();
+            self.inspector_cursor = self.inspector_cursor.min(len.saturating_sub(1));
+        }
+    }
+
+    /// The row of the PR & Jira tab under the cursor, when that tab has the focus.
+    pub fn focused_pr_tab_item(&self) -> Option<PrTabItem> {
+        (self.focus == FocusPane::Inspector && self.inspector_tab == InspectorTab::PrAndIssues)
+            .then(|| self.pr_tab_items().get(self.inspector_cursor).copied())
+            .flatten()
+    }
+
+    /// Display text and URL of the reference under the cursor: the pull request or an issue.
+    /// `None` when the cursor is elsewhere; a reference without a link has `None` as its URL.
+    pub fn focused_reference(&self) -> Option<(String, Option<String>)> {
+        match self.focused_pr_tab_item()? {
+            PrTabItem::PullRequest => {
+                let pr = self.external.pull_request.as_ref()?;
+                Some((format!("PR #{}", pr.number), Some(pr.url.clone())))
+            }
+            PrTabItem::Issue(idx) => {
+                let rows = self.external.issue_rows();
+                let row = rows.get(idx)?;
+                Some((row.key.to_string(), row.url.map(str::to_string)))
+            }
+            PrTabItem::Thread(_) => None,
+        }
+    }
+
+    /// Writes `config` to the settings file of [`Self::config_paths`] and puts the outcome in
+    /// the status line: where it was saved (and, for the save that moves the settings out of
+    /// the old macOS file, that the old file was left in place), or why it was not.
+    pub fn save_config(&mut self, config: &AppConfig) {
+        self.status_message = Some(match self.config_paths.save(config) {
+            Ok(saved) => {
+                if !config.ui.remember_recent_repositories
+                    && let Some(file) = self.config_paths.recent_file()
+                {
+                    let _ = glintdiff_core::recent::RecentRepositories::clear(file);
+                }
+                saved.message()
+            }
+            Err(e) => format!("Failed to save settings: {e}"),
+        });
+    }
+
+    /// Initializes an `AppModel` synchronously from a `ReviewWorkspace` with deterministic
+    /// dark TrueColor defaults (used for `TestBackend` tests and headless snapshots).
+    pub fn from_workspace(
+        ws: &ReviewWorkspace,
+        config: AppConfig,
+        cli_base: Option<String>,
+    ) -> glintdiff_core::error::Result<Self> {
+        Self::from_workspace_with_theme(
+            ws,
+            config,
+            cli_base,
+            None,
+            true,
+            ColorSupport::TrueColor,
+            &ConfigPaths::default(),
+        )
+    }
+
+    /// Initializes an `AppModel` with explicit theme override, terminal appearance polarity,
+    /// terminal color depth, and where the configuration lives: custom themes are loaded from
+    /// the theme directories of `paths`.
+    pub fn from_workspace_with_theme(
+        ws: &ReviewWorkspace,
+        config: AppConfig,
+        cli_base: Option<String>,
+        cli_theme: Option<String>,
+        terminal_dark: bool,
+        color_support: ColorSupport,
+        paths: &ConfigPaths,
+    ) -> glintdiff_core::error::Result<Self> {
+        let listed = ws.load_file_entries()?;
+        Self::build(
+            ws,
+            config,
+            cli_base,
+            cli_theme,
+            terminal_dark,
+            color_support,
+            paths,
+            Some(listed),
+        )
+    }
+
+    /// Initializes an `AppModel` without the change list, for a start that draws its first
+    /// frame at once: nothing is listed, diffed or highlighted here. The list arrives from the
+    /// worker as [`Msg::WorkerReloaded`], which also opens the first file, and the stats of
+    /// its rows after it. Until then [`Self::changes_loading`] is set.
+    pub fn starting(
+        ws: &ReviewWorkspace,
+        config: AppConfig,
+        cli_base: Option<String>,
+        cli_theme: Option<String>,
+        terminal_dark: bool,
+        color_support: ColorSupport,
+        paths: &ConfigPaths,
+    ) -> glintdiff_core::error::Result<Self> {
+        Self::build(
+            ws,
+            config,
+            cli_base,
+            cli_theme,
+            terminal_dark,
+            color_support,
+            paths,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        ws: &ReviewWorkspace,
+        config: AppConfig,
+        cli_base: Option<String>,
+        cli_theme: Option<String>,
+        terminal_dark: bool,
+        color_support: ColorSupport,
+        paths: &ConfigPaths,
+        listed: Option<(Vec<ReviewedFileEntry>, ReviewProgressSummary)>,
+    ) -> glintdiff_core::error::Result<Self> {
+        let listed_now = listed.is_none();
+        let (entries, summary) = listed.unwrap_or_default();
+        let all_comments = ws.store.list_comments(ws.session.id, None)?;
+        let external = ws.load_cached_external_context().unwrap_or_default();
+        let assistant = AssistantChat {
+            proposals: ws
+                .store
+                .list_comment_proposals(ws.session.id, true)
+                .unwrap_or_default(),
+            ..AssistantChat::default()
+        };
+
+        let mut collapsed_buckets = HashSet::new();
+        collapsed_buckets.insert(TriageBucket::GeneratedOrBinary);
+
+        let theme_registry = ThemeRegistry::load_from_dirs(&config, &paths.theme_dirs());
+        let theme_spec = cli_theme
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| config.ui.theme.clone());
+        let resolution = theme_registry.resolve(
+            &theme_spec,
+            terminal_dark,
+            config.ui.theme_overrides.as_ref(),
+        );
+        let tui_theme = TuiTheme::from_core(&resolution.theme, color_support);
+        let initial_status = resolution
+            .fallback_warning
+            .or_else(|| theme_registry.warnings.first().cloned());
+
+        let mut model = Self {
+            inspector_open: config.ui.inspector_open,
+            diff_opts: DiffOptions {
+                context_lines: config.diff.context_lines,
+                ignore_whitespace: config.diff.ignore_whitespace,
+                expand_all_context: false,
+                expanded_gaps: BTreeMap::new(),
+            },
+            soft_wrap: config.diff.soft_wrap,
+            preview: PreviewState::new(config.diff.preview),
+            config,
+            cli_base,
+            context: ws.context.clone(),
+            session_id: ws.session.id,
+            target: ws.target.clone(),
+            entries,
+            summary,
+            all_comments,
+            external: ExternalReviewContext::default(),
+            pr_tab: crate::pr_view::PrTabState::default(),
+            comments_tab: Default::default(),
+            comment_bodies: Default::default(),
+            syncing_external: false,
+            focus: FocusPane::Files,
+            nav_open: true,
+            nav_scope: NavScope::Changed,
+            nav_mode: NavViewMode::TriageGroups,
+            nav_filter: NavFilter::All,
+            collapsed_buckets,
+            collapsed_dirs: HashSet::new(),
+            repo_files: Vec::new(),
+            repo_files_loaded: false,
+            nav_rows: Vec::new(),
+            nav_cursor: 0,
+            nav_scroll: 0,
+            focused_path: None,
+            focused: None,
+            old_syntax: Vec::new(),
+            new_syntax: Vec::new(),
+            main_view_mode: MainViewMode::Diff,
+            source_view: None,
+            source_syntax: Vec::new(),
+            whole_files: WholeFiles::default(),
+            diff_layout: DiffLayoutPref::Auto,
+            last_diff_width: 120,
+            diff_rows: Vec::new(),
+            diff_cursor: 0,
+            diff_scroll: 0,
+            loading_file: false,
+            inspector_tab: InspectorTab::AstSymbols,
+            inspector_cursor: 0,
+            symbols: SymbolList::default(),
+            symbol_filter_focused: false,
+            assistant,
+            assistant_scroll: 0,
+            overlay: Overlay::None,
+            dirty_banner: false,
+            crash: None,
+            status_message: initial_status,
+            config_paths: paths.clone(),
+            reload_seq: 0,
+            changes_loading: listed_now,
+            stats: StatsProgress::default(),
+            counts_missing: false,
+            pattern_import_running: false,
+            file_seq: 0,
+            nav_seq: 0,
+            jump_history: JumpHistory::default(),
+            highlighted_line: None,
+            pending_jump: None,
+            pending_comment: None,
+            pending_g: false,
+            theme_registry,
+            theme_spec: resolution.requested,
+            theme: resolution.theme,
+            tui_theme,
+            color_support,
+            terminal_dark,
+            links: LinkState::default(),
+        };
+
+        model.rebuild_nav_rows();
+        if model.select_first_file_row()
+            && let Some(entry) = model.selected_entry().cloned()
+        {
+            model.focused_path = Some(entry.stat.path.clone());
+            if let Ok(focused) = ws.load_focused_file(&entry.stat, &model.diff_opts, false) {
+                let old_syn = tokenize_lines(&focused.stat.path, &focused.blobs.old_text);
+                let new_syn = tokenize_lines(&focused.stat.path, &focused.blobs.new_text);
+                model.apply_loaded_file(focused, old_syn, new_syn, false);
+            }
+        }
+        model.set_external(external);
+        Ok(model)
+    }
+
+    /// Resolves and applies a theme selector (`"auto"`, preset name, or custom theme name)
+    /// without altering viewport scroll position or in-progress drafts.
+    pub fn apply_theme_spec(&mut self, spec: &str) {
+        let resolution = self.theme_registry.resolve(
+            spec,
+            self.terminal_dark,
+            self.config.ui.theme_overrides.as_ref(),
+        );
+        self.theme_spec = resolution.requested;
+        self.tui_theme = TuiTheme::from_core(&resolution.theme, self.color_support);
+        self.theme = resolution.theme;
+        if let Some(warn) = resolution.fallback_warning {
+            self.status_message = Some(warn);
+        }
+    }
+
+    /// Updates terminal color capability tier and recomputes the active `TuiTheme`.
+    pub fn set_color_support(&mut self, support: ColorSupport) {
+        self.color_support = support;
+        self.tui_theme = TuiTheme::from_core(&self.theme, support);
+    }
+
+    /// Puts the navigator cursor on the first file row. Returns whether there is one.
+    fn select_first_file_row(&mut self) -> bool {
+        let first = self
+            .nav_rows
+            .iter()
+            .position(|r| matches!(r, NavRow::File { .. }));
+        if let Some(first) = first {
+            self.nav_cursor = first;
+        }
+        first.is_some()
+    }
+
+    /// The request for the stats the list is still missing: at most `limit` rows, those in
+    /// and below the navigator's window first. `None` when every row has its stats.
+    fn request_stats(&self, limit: usize) -> Option<Effect> {
+        if self.summary.pending_stats == 0 {
+            return None;
+        }
+        let in_view: Vec<&str> = self
+            .nav_rows
+            .iter()
+            .skip(self.nav_scroll)
+            .take(FIRST_STATS_BATCH)
+            .filter_map(|row| match row {
+                NavRow::File { entry_idx, .. } => self.entries.get(*entry_idx),
+                NavRow::RepoFile { entry_idx, .. } => {
+                    entry_idx.and_then(|idx| self.entries.get(idx))
+                }
+                _ => None,
+            })
+            .map(|entry| entry.stat.path.as_str())
+            .collect();
+        let stats = self.stats.next_batch(&self.entries, &in_view, limit);
+        (!stats.is_empty()).then_some(Effect::RequestStats {
+            seq: self.stats.seq(),
+            stats,
+        })
+    }
+
+    /// The row to store review state against for the file at `path`, or what to tell the
+    /// reviewer instead. The loaded file's row is the one whose stats belong to the content
+    /// on screen; a row whose stats have not arrived cannot be marked yet.
+    fn stat_to_mark(&self, listed: &FileChangeStat) -> Result<FileChangeStat, String> {
+        if let Some(focused) = self.focused.as_ref().filter(|f| f.stat.path == listed.path) {
+            return Ok(focused.stat.clone());
+        }
+        if listed.stats_pending {
+            return Err(format!(
+                "Still counting the changes of {}. Try again in a moment.",
+                listed.path
+            ));
+        }
+        Ok(listed.clone())
+    }
+
+    /// Rebuilds the visible `nav_rows` from `entries`, `nav_mode`, `nav_filter`, and collapsed state.
+    pub fn rebuild_nav_rows(&mut self) {
+        let prev_selected_path = self.selected_path().map(ToString::to_string);
+        let prev_selected_dir = match self.nav_rows.get(self.nav_cursor) {
+            Some(NavRow::DirHeader { dir_path, .. }) => Some(dir_path.clone()),
+            _ => None,
+        };
+
+        let mut rows = Vec::new();
+        if self.nav_scope == NavScope::AllFiles {
+            let changed_map: std::collections::HashMap<&str, usize> = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.stat.path.as_str(), i))
+                .collect();
+            let changed_set: HashSet<&str> = changed_map.keys().copied().collect();
+            let path_refs: Vec<&str> = self.repo_files.iter().map(String::as_str).collect();
+            for tr in flatten_directory_tree(&path_refs, &self.collapsed_dirs, &changed_set, true) {
+                match tr {
+                    FlatTreeRow::Dir {
+                        dir_path,
+                        display_name,
+                        depth,
+                        is_collapsed,
+                        has_changes,
+                        file_count,
+                        parent_dir,
+                    } => rows.push(NavRow::DirHeader {
+                        dir_path,
+                        label: format!("{display_name}/"),
+                        depth,
+                        collapsed: is_collapsed,
+                        has_changes,
+                        file_count,
+                        parent_dir,
+                    }),
+                    FlatTreeRow::File {
+                        path,
+                        name,
+                        depth,
+                        parent_dir,
+                        ..
+                    } => {
+                        let entry_idx = changed_map.get(path.as_str()).copied();
+                        rows.push(NavRow::RepoFile {
+                            path,
+                            name,
+                            entry_idx,
+                            depth,
+                            parent_dir,
+                        });
+                    }
+                }
+            }
+        } else {
+            let filtered_indices: Vec<usize> = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| match self.nav_filter {
+                    NavFilter::All => true,
+                    NavFilter::UnreviewedOnly => e.status != DerivedStatus::Reviewed,
+                    NavFilter::FlaggedOrStaleOnly => {
+                        e.status.is_attention_needed() || e.addressed_comments > 0
+                    }
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            match self.nav_mode {
+                NavViewMode::TriageGroups => {
+                    for bucket in TriageBucket::ALL {
+                        let mut group: Vec<usize> = filtered_indices
+                            .iter()
+                            .copied()
+                            .filter(|&i| self.entries[i].effective_bucket == bucket)
+                            .collect();
+                        if group.is_empty() {
+                            continue;
+                        }
+                        group.sort_by(|&a, &b| {
+                            self.entries[a].stat.path.cmp(&self.entries[b].stat.path)
+                        });
+                        let collapsed = self.collapsed_buckets.contains(&bucket);
+                        rows.push(NavRow::GroupHeader {
+                            bucket,
+                            count: group.len(),
+                            collapsed,
+                        });
+                        if !collapsed {
+                            for idx in group {
+                                rows.push(NavRow::File {
+                                    entry_idx: idx,
+                                    depth: 1,
+                                });
+                            }
+                        }
+                    }
+                }
+                NavViewMode::DirectoryTree => {
+                    let path_refs: Vec<&str> = filtered_indices
+                        .iter()
+                        .map(|&i| self.entries[i].stat.path.as_str())
+                        .collect();
+                    let changed_set: HashSet<&str> = path_refs.iter().copied().collect();
+                    for tr in
+                        flatten_directory_tree(&path_refs, &self.collapsed_dirs, &changed_set, true)
+                    {
+                        match tr {
+                            FlatTreeRow::Dir {
+                                dir_path,
+                                display_name,
+                                depth,
+                                is_collapsed,
+                                has_changes,
+                                file_count,
+                                parent_dir,
+                            } => rows.push(NavRow::DirHeader {
+                                dir_path,
+                                label: format!("{display_name}/"),
+                                depth,
+                                collapsed: is_collapsed,
+                                has_changes,
+                                file_count,
+                                parent_dir,
+                            }),
+                            FlatTreeRow::File {
+                                path,
+                                name,
+                                file_index,
+                                depth,
+                                parent_dir,
+                            } => {
+                                let entry_idx = filtered_indices.get(file_index).copied();
+                                rows.push(NavRow::RepoFile {
+                                    path,
+                                    name,
+                                    entry_idx,
+                                    depth,
+                                    parent_dir,
+                                });
+                            }
+                        }
+                    }
+                }
+                NavViewMode::FlatChurn => {
+                    // The order by size of change is settled once, when every row has line
+                    // counts. Until then the rows are in path order, so that none moves when
+                    // the list is rebuilt while stats are still arriving.
+                    let known = self.stats.counts_settled(&self.entries);
+                    let churn = |idx: usize| {
+                        let stat = &self.entries[idx].stat;
+                        if known {
+                            stat.additions + stat.deletions
+                        } else {
+                            0
+                        }
+                    };
+                    let mut sorted = filtered_indices;
+                    sorted.sort_by(|&a, &b| {
+                        let (ca, cb) = (churn(a), churn(b));
+                        cb.cmp(&ca)
+                            .then_with(|| self.entries[a].stat.path.cmp(&self.entries[b].stat.path))
+                    });
+                    for idx in sorted {
+                        rows.push(NavRow::File {
+                            entry_idx: idx,
+                            depth: 0,
+                        });
+                    }
+                }
+                NavViewMode::FlatPath => {
+                    let mut sorted = filtered_indices;
+                    sorted.sort_by(|&a, &b| {
+                        self.entries[a].stat.path.cmp(&self.entries[b].stat.path)
+                    });
+                    for idx in sorted {
+                        rows.push(NavRow::File {
+                            entry_idx: idx,
+                            depth: 0,
+                        });
+                    }
+                }
+                NavViewMode::FlatUnreviewed => {
+                    let mut sorted = filtered_indices;
+                    sorted.sort_by(|&a, &b| {
+                        let rank = |s: DerivedStatus| match s {
+                            DerivedStatus::Stale => 0,
+                            DerivedStatus::Flagged => 1,
+                            DerivedStatus::Question => 2,
+                            DerivedStatus::Unreviewed => 3,
+                            DerivedStatus::Reviewed => 4,
+                        };
+                        rank(self.entries[a].status)
+                            .cmp(&rank(self.entries[b].status))
+                            .then_with(|| self.entries[a].stat.path.cmp(&self.entries[b].stat.path))
+                    });
+                    for idx in sorted {
+                        rows.push(NavRow::File {
+                            entry_idx: idx,
+                            depth: 0,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.nav_rows = rows;
+        if let Some(prev) = prev_selected_path
+            && let Some(pos) = self.nav_rows.iter().position(|r| match r {
+                NavRow::File { entry_idx, .. } => self.entries[*entry_idx].stat.path == prev,
+                NavRow::RepoFile { path, .. } => *path == prev,
+                _ => false,
+            })
+        {
+            self.nav_cursor = pos;
+        } else if let Some(prev_dir) = prev_selected_dir
+            && let Some(pos) = self.nav_rows.iter().position(|r| match r {
+                NavRow::DirHeader { dir_path, .. } => *dir_path == prev_dir,
+                _ => false,
+            })
+        {
+            self.nav_cursor = pos;
+        } else if self.nav_cursor >= self.nav_rows.len() {
+            self.nav_cursor = self.nav_rows.len().saturating_sub(1);
+        }
+    }
+
+    /// Returns the repo-relative path of the currently highlighted file row, if any.
+    pub fn selected_path(&self) -> Option<&str> {
+        match self.nav_rows.get(self.nav_cursor) {
+            Some(NavRow::File { entry_idx, .. }) => {
+                self.entries.get(*entry_idx).map(|e| e.stat.path.as_str())
+            }
+            Some(NavRow::RepoFile { path, .. }) => Some(path.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the currently highlighted `ReviewedFileEntry` in the navigator, if any.
+    pub fn selected_entry(&self) -> Option<&ReviewedFileEntry> {
+        match self.nav_rows.get(self.nav_cursor) {
+            Some(NavRow::File { entry_idx, .. }) => self.entries.get(*entry_idx),
+            Some(NavRow::RepoFile {
+                entry_idx: Some(idx),
+                ..
+            }) => self.entries.get(*idx),
+            _ => None,
+        }
+    }
+
+    /// The request for the diff of the row `stat`. This and [`Self::load_source_effect`] are
+    /// the only places that say whether a file is read past the load limit: only one the
+    /// reviewer asked for whole, whatever the load is for.
+    pub fn load_file_effect(&self, stat: FileChangeStat) -> Effect {
+        Effect::RequestLoadFile {
+            allow_large: self.whole_files.allows(&stat.path),
+            stat,
+        }
+    }
+
+    /// The request for the Source view of the file at `path`.
+    pub fn load_source_effect(&self, path: String) -> Effect {
+        Effect::RequestLoadSource {
+            allow_large: self.whole_files.allows(&path),
+            path,
+        }
+    }
+
+    /// Synchronously loads a read-only source file (used by headless tests & `snap_tui`).
+    pub fn load_source_sync(
+        &mut self,
+        ws: &ReviewWorkspace,
+        path: &str,
+        allow_large: bool,
+    ) -> glintdiff_core::error::Result<()> {
+        let sv = ws.load_source_file(path, allow_large)?;
+        let syntax = if sv.blob.is_binary || sv.blob.truncated {
+            Vec::new()
+        } else {
+            tokenize_lines(&sv.path, &sv.blob.text)
+        };
+        self.apply_loaded_source(sv, syntax);
+        Ok(())
+    }
+
+    /// Applies freshly loaded read-only source file data into the main viewer pane.
+    pub fn apply_loaded_source(&mut self, source: SourceFileView, syntax: Vec<Vec<SyntaxSpan>>) {
+        // The Source view of the file it shows, read again (a reload): the reader's row
+        // stays. Another file, or the source of the file whose diff was shown, starts at its
+        // top.
+        let read_again = self.main_view_mode == MainViewMode::Source
+            && self
+                .source_view
+                .as_ref()
+                .is_some_and(|shown| shown.path == source.path);
+        let preview_kept = self.preview.active && read_again;
+        self.focused_path = Some(source.path.clone());
+        self.main_view_mode = MainViewMode::Source;
+        self.source_syntax = syntax;
+        self.loading_file = false;
+        if !read_again {
+            self.diff_cursor = 0;
+            self.diff_scroll = 0;
+        }
+        self.diff_rows = if source.blob.is_binary {
+            vec![DiffVisualRow::Notice {
+                text: format!("Binary file ({} bytes)", source.blob.size),
+            }]
+        } else if source.blob.truncated {
+            vec![DiffVisualRow::Notice {
+                text: format!(
+                    "Large file truncated (> 2 MiB: {} bytes). Press L to load anyway.",
+                    source.blob.size
+                ),
+            }]
+        } else {
+            source
+                .blob
+                .text
+                .lines()
+                .enumerate()
+                .map(|(i, line)| DiffVisualRow::SourceLine {
+                    line_no: (i + 1) as u32,
+                    content: line.to_string(),
+                })
+                .collect()
+        };
+        let is_binary = source.blob.is_binary;
+        self.source_view = Some(source);
+        if is_binary {
+            self.diff_rows.extend(crate::preview::notice_rows(self));
+        }
+        self.clamp_diff_cursor();
+        self.sync_symbol_list();
+        crate::preview::on_file_loaded(self, preview_kept);
+    }
+
+    /// Returns full-file AST symbols when viewing a read-only source file.
+    pub fn source_symbols(&self) -> &[AstSymbol] {
+        self.source_view
+            .as_ref()
+            .map(|s| s.symbols.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Applies freshly loaded file data, preserving scroll position when `preserve_scroll` is true.
+    pub fn apply_loaded_file(
+        &mut self,
+        focused: FocusedFileView,
+        old_syntax: Vec<Vec<SyntaxSpan>>,
+        new_syntax: Vec<Vec<SyntaxSpan>>,
+        preserve_scroll: bool,
+    ) {
+        let preview_kept = self.preview.active && self.shows_diff_of(&focused.stat.path);
+        self.focused_path = Some(focused.stat.path.clone());
+        self.focused = Some(focused);
+        self.old_syntax = old_syntax;
+        self.new_syntax = new_syntax;
+        self.main_view_mode = MainViewMode::Diff;
+        self.loading_file = false;
+        if preserve_scroll {
+            // The rows the pane shows are of this file still: the reader stays on the row
+            // they were on, also when comments or replies above it came or went.
+            self.rebuild_diff_rows_keeping_place();
+        } else {
+            self.rebuild_diff_rows();
+            self.diff_cursor = 0;
+            self.diff_scroll = 0;
+        }
+        self.sync_symbol_list();
+        crate::preview::on_file_loaded(self, preview_kept);
+    }
+
+    /// The path of the file whose rows the main pane shows. The selection moves at once and
+    /// the pane follows when the worker has answered, so this is not always the selected path.
+    pub fn shown_path(&self) -> Option<&str> {
+        match self.main_view_mode {
+            MainViewMode::Diff => self.focused.as_ref().map(|f| f.stat.path.as_str()),
+            MainViewMode::Source => self.source_view.as_ref().map(|s| s.path.as_str()),
+        }
+    }
+
+    /// Whether the main pane shows the diff of the file at `path`: a diff loaded for it is the
+    /// same rows read again, and the reader's row holds. Anything else in the pane (another
+    /// file, the Source view of this one) has other rows, and a diff loaded over it starts at
+    /// its top.
+    pub fn shows_diff_of(&self, path: &str) -> bool {
+        self.main_view_mode == MainViewMode::Diff
+            && self.focused.as_ref().is_some_and(|f| f.stat.path == path)
+    }
+
+    /// Whether the main pane shows a submodule pointer: a row with no file behind it, so
+    /// there is no source to switch to, nothing to open in an editor and no line to anchor to.
+    pub fn shows_submodule_pointer(&self) -> bool {
+        self.main_view_mode == MainViewMode::Diff
+            && self.focused.as_ref().is_some_and(|f| f.stat.is_submodule())
+    }
+
+    /// Whether the path of the row in the main pane is a submodule now: a pointer row, or the
+    /// row of a file a submodule has replaced. What is on disk there is the submodule's
+    /// directory, so there is nothing to open in an editor.
+    pub fn shows_submodule_path(&self) -> bool {
+        self.main_view_mode == MainViewMode::Diff
+            && self
+                .focused
+                .as_ref()
+                .is_some_and(|f| f.stat.is_submodule() || f.stat.is_submodule_now())
+    }
+
+    /// Rebuilds the flattened `diff_rows` (including inline comments anchored beneath their
+    /// corresponding lines/hunks) for the current layout width.
+    pub fn rebuild_diff_rows(&mut self) {
+        self.refresh_comment_bodies();
+        let Some(focused) = &self.focused else {
+            self.diff_rows.clear();
+            return;
+        };
+
+        // A submodule pointer change comes first, whatever the file half of the row is: what
+        // moved, with both commit ids in full.
+        let mut rows = submodule_rows(&focused.stat);
+        if focused.diff.is_binary {
+            rows.push(DiffVisualRow::Notice {
+                text: format!(
+                    "Binary file ({} -> {} bytes)",
+                    focused.blobs.old_size, focused.blobs.new_size
+                ),
+            });
+            rows.extend(crate::preview::notice_rows(self));
+        } else if focused.diff.truncated {
+            rows.push(DiffVisualRow::Notice {
+                text: format!(
+                    "Large file truncated (> 2 MiB: {} / {} bytes). Press 'L' to load anyway.",
+                    focused.blobs.old_size, focused.blobs.new_size
+                ),
+            });
+        }
+
+        // A binary file, a file over the size cap and a row that is a pointer only end
+        // there, with every comment of the row, whatever it is anchored to: there is no
+        // line to show one under.
+        if focused.has_no_lines() {
+            for c in &focused.comments {
+                self.push_comment_rows(&mut rows, c);
+            }
+            self.diff_rows = rows;
+            self.clamp_diff_cursor();
+            return;
+        }
+
+        // File-level comments appear at the top of the diff pane.
+        for c in focused
+            .comments
+            .iter()
+            .filter(|c| c.anchor_kind == AnchorKind::File)
+        {
+            self.push_comment_rows(&mut rows, c);
+        }
+
+        if focused.diff.hunks.is_empty() {
+            rows.push(DiffVisualRow::Notice {
+                text: if self.diff_opts.ignore_whitespace {
+                    "No non-whitespace changes in this file.".to_string()
+                } else {
+                    "No textual diff hunks (metadata or rename-only change).".to_string()
+                },
+            });
+            self.diff_rows = rows;
+            self.clamp_diff_cursor();
+            return;
+        }
+
+        let side_by_side = self.diff_layout.effective_side_by_side_with_min(
+            self.last_diff_width,
+            self.config.diff.side_by_side_min_cols,
+        );
+
+        for (h_idx, hunk) in focused.diff.hunks.iter().enumerate() {
+            if hunk.hidden_before > 0 {
+                rows.push(DiffVisualRow::ExpandGap {
+                    gap_index: h_idx,
+                    hidden_lines: hunk.hidden_before,
+                });
+            }
+            let status = focused
+                .hunk_statuses
+                .get(h_idx)
+                .copied()
+                .unwrap_or(DerivedStatus::Unreviewed);
+            rows.push(DiffVisualRow::HunkHeader {
+                hunk_index: h_idx,
+                header: hunk.header.clone(),
+                status,
+            });
+
+            // Hunk-anchored comments
+            for c in focused.comments.iter().filter(|c| {
+                c.anchor_kind == AnchorKind::Hunk
+                    && c.hunk_hash.as_deref() == Some(hunk.hunk_hash.as_str())
+            }) {
+                self.push_comment_rows(&mut rows, c);
+            }
+
+            if side_by_side {
+                for sbs in &hunk.side_by_side {
+                    rows.push(DiffVisualRow::SplitRow {
+                        hunk_index: h_idx,
+                        row: sbs.clone(),
+                    });
+                    // Attach line/range comments anchored to left or right line number.
+                    for c in &focused.comments {
+                        if matches!(c.anchor_kind, AnchorKind::Line | AnchorKind::Range) {
+                            let matches_right = c.side == DiffSide::New
+                                && sbs
+                                    .right
+                                    .as_ref()
+                                    .and_then(|l| l.new_line)
+                                    .is_some_and(|ln| Some(ln) == c.start_line);
+                            let matches_left = c.side == DiffSide::Old
+                                && sbs
+                                    .left
+                                    .as_ref()
+                                    .and_then(|l| l.old_line)
+                                    .is_some_and(|ln| Some(ln) == c.start_line);
+                            if matches_right || matches_left {
+                                self.push_comment_rows(&mut rows, c);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for line in &hunk.lines {
+                    rows.push(DiffVisualRow::UnifiedLine {
+                        hunk_index: h_idx,
+                        line: line.clone(),
+                    });
+                    for c in &focused.comments {
+                        if matches!(c.anchor_kind, AnchorKind::Line | AnchorKind::Range) {
+                            let matched = match c.side {
+                                DiffSide::New => {
+                                    line.new_line == c.start_line && c.start_line.is_some()
+                                }
+                                DiffSide::Old => {
+                                    line.old_line == c.start_line && c.start_line.is_some()
+                                }
+                            };
+                            if matched {
+                                self.push_comment_rows(&mut rows, c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if focused.diff.hidden_after > 0 {
+            rows.push(DiffVisualRow::ExpandGap {
+                gap_index: focused.diff.hunks.len(),
+                hidden_lines: focused.diff.hidden_after,
+            });
+        }
+
+        self.diff_rows = rows;
+        self.clamp_diff_cursor();
+    }
+
+    /// Updates `last_diff_width` and rebuilds diff rows if responsive Side-by-Side/Unified mode flipped.
+    pub fn sync_diff_width(&mut self, width: u16) {
+        let min_cols = self.config.diff.side_by_side_min_cols;
+        let was_sbs = self
+            .diff_layout
+            .effective_side_by_side_with_min(self.last_diff_width, min_cols);
+        let now_sbs = self
+            .diff_layout
+            .effective_side_by_side_with_min(width, min_cols);
+        // Comments are laid out to the width of the pane: another width is other rows.
+        let rewrap = width != self.last_diff_width
+            && self
+                .focused
+                .as_ref()
+                .is_some_and(|f| !f.comments.is_empty());
+        self.last_diff_width = width;
+        // Only the diff has a layout to switch: the Source view's rows are not the diff's.
+        if self.focused.is_none() || self.main_view_mode != MainViewMode::Diff {
+            return;
+        }
+        if was_sbs != now_sbs {
+            self.rebuild_diff_rows();
+        } else if rewrap {
+            self.rebuild_diff_rows_keeping_place();
+        }
+    }
+
+    /// [`Self::rebuild_diff_rows`] for rows that differ only in how many lines the bodies of
+    /// comments take (another width): the cursor stays on the row it is on, at the same height
+    /// in the pane, whatever the comments above it now take. A row of a comment card stands
+    /// for the card's heading.
+    pub fn rebuild_diff_rows_keeping_place(&mut self) {
+        let Some(at) = self.diff_rows.get(self.diff_cursor) else {
+            self.rebuild_diff_rows();
+            self.clamp_diff_cursor();
+            return;
+        };
+        let on_comment = at.is_comment();
+        // Which row of its kind the cursor is on: the n-th row that is no comment, or the
+        // heading of the n-th card.
+        let of_kind = |row: &DiffVisualRow| {
+            if on_comment {
+                matches!(row, DiffVisualRow::InlineComment { .. })
+            } else {
+                !row.is_comment()
+            }
+        };
+        let nth = self.diff_rows[..=self.diff_cursor]
+            .iter()
+            .filter(|row| of_kind(row))
+            .count();
+        let offset = self.diff_cursor.saturating_sub(self.diff_scroll);
+        self.rebuild_diff_rows();
+        let found = self
+            .diff_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| of_kind(row))
+            .nth(nth.saturating_sub(1))
+            .map(|(index, _)| index);
+        if let Some(row) = found {
+            self.diff_cursor = row;
+            self.diff_scroll = row.saturating_sub(offset);
+        }
+        self.clamp_diff_cursor();
+    }
+
+    /// Applies live previewable settings from `draft` without shifting scroll position.
+    pub fn apply_settings_preview(&mut self, draft: &AppConfig, effects: &mut Vec<Effect>) {
+        if self.theme_spec != draft.ui.theme {
+            self.apply_theme_spec(&draft.ui.theme);
+        }
+        self.inspector_open = draft.ui.inspector_open;
+        self.soft_wrap = draft.diff.soft_wrap;
+        let min_cols_changed =
+            self.config.diff.side_by_side_min_cols != draft.diff.side_by_side_min_cols;
+        self.config.diff.side_by_side_min_cols = draft.diff.side_by_side_min_cols;
+
+        let diff_opts_changed = self.diff_opts.context_lines != draft.diff.context_lines
+            || self.diff_opts.ignore_whitespace != draft.diff.ignore_whitespace;
+        if diff_opts_changed {
+            self.diff_opts.context_lines = draft.diff.context_lines;
+            self.diff_opts.ignore_whitespace = draft.diff.ignore_whitespace;
+            if let Some(focused) = &self.focused {
+                self.file_seq += 1;
+                effects.push(self.load_file_effect(focused.stat.clone()));
+            }
+        } else if min_cols_changed && self.focused.is_some() {
+            self.rebuild_diff_rows();
+        }
+    }
+
+    fn clamp_diff_cursor(&mut self) {
+        if self.diff_rows.is_empty() {
+            self.diff_cursor = 0;
+            self.diff_scroll = 0;
+        } else {
+            if self.diff_cursor >= self.diff_rows.len() {
+                self.diff_cursor = self.diff_rows.len() - 1;
+            }
+            if self.diff_scroll > self.diff_cursor {
+                self.diff_scroll = self.diff_cursor;
+            }
+        }
+    }
+
+    /// Returns the hunk index currently under `diff_cursor`, if any.
+    pub fn current_hunk_index(&self) -> Option<usize> {
+        match self.diff_rows.get(self.diff_cursor) {
+            Some(
+                DiffVisualRow::HunkHeader { hunk_index, .. }
+                | DiffVisualRow::UnifiedLine { hunk_index, .. }
+                | DiffVisualRow::SplitRow { hunk_index, .. },
+            ) => Some(*hunk_index),
+            _ => None,
+        }
+    }
+
+    /// Returns `(side, 1-based line_number)` under `diff_cursor` for comment anchoring & `$EDITOR`.
+    pub fn current_cursor_line(&self) -> (DiffSide, Option<u32>) {
+        match self.diff_rows.get(self.diff_cursor) {
+            Some(DiffVisualRow::UnifiedLine { line, .. }) => {
+                if let Some(n) = line.new_line {
+                    (DiffSide::New, Some(n))
+                } else {
+                    (DiffSide::Old, line.old_line)
+                }
+            }
+            Some(DiffVisualRow::SplitRow { row, .. }) => {
+                if let Some(n) = row.right.as_ref().and_then(|l| l.new_line) {
+                    (DiffSide::New, Some(n))
+                } else {
+                    (DiffSide::Old, row.left.as_ref().and_then(|l| l.old_line))
+                }
+            }
+            Some(DiffVisualRow::HunkHeader { hunk_index, .. }) => {
+                let start = self
+                    .focused
+                    .as_ref()
+                    .and_then(|f| f.diff.hunks.get(*hunk_index))
+                    .map(|h| h.new_start.max(1));
+                (DiffSide::New, start)
+            }
+            Some(DiffVisualRow::SourceLine { line_no, .. }) => (DiffSide::New, Some(*line_no)),
+            // A row of a comment card stands for the line the comment is shown under.
+            Some(row) if row.is_comment() => match self.comment_anchor() {
+                (side, Some(line), _) => (side, Some(line)),
+                (_, None, _) => (DiffSide::New, Some(1)),
+            },
+            _ => (DiffSide::New, Some(1)),
+        }
+    }
+
+    /// Where a comment written now is anchored: the side and the line, and the hunk that
+    /// line is part of. No line means the comment is about the file as a whole.
+    ///
+    /// The line is the one under the cursor. A row that is not a line stands for the line it
+    /// belongs to: a comment for the line (or the hunk header) it is shown under, and the row
+    /// that expands hidden lines for the nearest line, the one below it first. Where there is
+    /// no such line (a file comment at the top, a notice, a file without lines) the comment
+    /// is about the file: it is never put on a line the reviewer is not looking at.
+    pub fn comment_anchor(&self) -> (DiffSide, Option<u32>, Option<usize>) {
+        let of_row = |row: &DiffVisualRow| match row {
+            DiffVisualRow::UnifiedLine { line, hunk_index } => {
+                let (side, number) = match line.new_line {
+                    Some(n) => (DiffSide::New, Some(n)),
+                    None => (DiffSide::Old, line.old_line),
+                };
+                number.map(|n| (side, Some(n), Some(*hunk_index)))
+            }
+            DiffVisualRow::SplitRow { row, hunk_index } => {
+                let new = row.right.as_ref().and_then(|l| l.new_line);
+                let old = row.left.as_ref().and_then(|l| l.old_line);
+                new.map(|n| (DiffSide::New, n))
+                    .or(old.map(|n| (DiffSide::Old, n)))
+                    .map(|(side, n)| (side, Some(n), Some(*hunk_index)))
+            }
+            DiffVisualRow::HunkHeader { hunk_index, .. } => self
+                .focused
+                .as_ref()
+                .and_then(|f| f.diff.hunks.get(*hunk_index))
+                .map(|h| {
+                    let (side, line) = h.first_line();
+                    (side, Some(line), Some(*hunk_index))
+                }),
+            DiffVisualRow::SourceLine { line_no, .. } => {
+                Some((DiffSide::New, Some(*line_no), None))
+            }
+            _ => None,
+        };
+        let is_line = |row: &&DiffVisualRow| {
+            matches!(
+                row,
+                DiffVisualRow::UnifiedLine { .. } | DiffVisualRow::SplitRow { .. }
+            )
+        };
+        let rows = &self.diff_rows;
+        let cursor = self.diff_cursor.min(rows.len());
+        // A row of a comment card stands for the comment whose heading starts the card.
+        let heading = rows
+            .get(cursor)
+            .filter(|row| row.is_comment())
+            .and_then(|_| {
+                rows[..=cursor]
+                    .iter()
+                    .rposition(|row| matches!(row, DiffVisualRow::InlineComment { .. }))
+            });
+        let cursor = heading.unwrap_or(cursor);
+        let found = match rows.get(cursor) {
+            Some(DiffVisualRow::InlineComment { comment }) => {
+                // Comments follow the row they are about; several can follow one row.
+                let about = rows[..cursor]
+                    .iter()
+                    .rev()
+                    .find(|row| !row.is_comment())
+                    .and_then(of_row);
+                match (about, comment.start_line) {
+                    // The line the comment is on: in the Split layout a row has two.
+                    (Some((_, _, hunk)), Some(line))
+                        if matches!(comment.anchor_kind, AnchorKind::Line | AnchorKind::Range) =>
+                    {
+                        Some((comment.side, Some(line), hunk))
+                    }
+                    (about, _) => about,
+                }
+            }
+            Some(DiffVisualRow::ExpandGap { .. }) => rows[cursor + 1..]
+                .iter()
+                .find(is_line)
+                .or_else(|| rows[..cursor].iter().rev().find(is_line))
+                .and_then(of_row),
+            Some(row) => of_row(row),
+            None => None,
+        };
+        found.unwrap_or((DiffSide::New, None, None))
+    }
+
+    /// Finds the visual diff row index matching `target_line` on `side` (falling back to either
+    /// side if no exact side match exists).
+    pub fn find_diff_row_for_line(&self, target_line: u32, side: DiffSide) -> Option<usize> {
+        self.diff_rows
+            .iter()
+            .position(|row| match (row, side) {
+                (DiffVisualRow::UnifiedLine { line, .. }, DiffSide::New) => {
+                    line.new_line == Some(target_line)
+                }
+                (DiffVisualRow::UnifiedLine { line, .. }, DiffSide::Old) => {
+                    line.old_line == Some(target_line)
+                }
+                (DiffVisualRow::SplitRow { row, .. }, DiffSide::New) => {
+                    row.right.as_ref().and_then(|l| l.new_line) == Some(target_line)
+                }
+                (DiffVisualRow::SplitRow { row, .. }, DiffSide::Old) => {
+                    row.left.as_ref().and_then(|l| l.old_line) == Some(target_line)
+                }
+                _ => false,
+            })
+            .or_else(|| {
+                self.diff_rows.iter().position(|row| match row {
+                    DiffVisualRow::UnifiedLine { line, .. } => {
+                        line.new_line == Some(target_line) || line.old_line == Some(target_line)
+                    }
+                    DiffVisualRow::SplitRow { row, .. } => {
+                        row.right.as_ref().and_then(|l| l.new_line) == Some(target_line)
+                            || row.left.as_ref().and_then(|l| l.old_line) == Some(target_line)
+                    }
+                    _ => false,
+                })
+            })
+    }
+
+    /// Jumps `diff_cursor` to the first visual row matching `target_line` (1-based new or old line).
+    pub fn jump_to_line(&mut self, target_line: u32) -> bool {
+        self.jump_to_line_on_side(target_line, DiffSide::New, None)
+    }
+
+    /// Jumps `diff_cursor` to `target_line` on `side`, optionally restoring an exact scroll offset,
+    /// and highlights the landing line. Returns `true` if the line was visible in `diff_rows`.
+    pub fn jump_to_line_on_side(
+        &mut self,
+        target_line: u32,
+        side: DiffSide,
+        scroll_override: Option<usize>,
+    ) -> bool {
+        let pos_opt = self.find_diff_row_for_line(target_line, side).or_else(|| {
+            self.diff_rows.iter().position(|row| {
+                matches!(row, DiffVisualRow::SourceLine { line_no, .. } if *line_no == target_line)
+            })
+        });
+        if let Some(pos) = pos_opt {
+            self.diff_cursor = pos;
+            self.diff_scroll = scroll_override.unwrap_or_else(|| pos.saturating_sub(4));
+            if let Some(path) = self.focused_path.clone() {
+                self.highlighted_line = Some((path, target_line, side));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Captures the user's current reading position for the `Ctrl-o` / `Ctrl-i` jump stack.
+    pub fn current_jump_location(&self) -> Option<JumpLocation> {
+        let path = self.focused_path.clone()?;
+        let (side, line) = self.current_cursor_line();
+        Some(JumpLocation {
+            path,
+            line: line.unwrap_or(1),
+            scroll_offset: self.diff_scroll,
+            side,
+        })
+    }
+
+    /// Applies resolved definitions from `TreeSitterNavigator` (single jump, unchanged-file peek,
+    /// or disambiguation picker when multiple matches exist).
+    pub fn apply_resolved_definitions(
+        &mut self,
+        query_name: String,
+        matches: Vec<DefinitionMatch>,
+        peek_only: bool,
+        initial_snippet: Option<PeekSnippet>,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if matches.is_empty() {
+            self.status_message = Some(if query_name.is_empty() {
+                "No navigable identifier on this line".to_string()
+            } else {
+                format!("No definition found for `{query_name}`")
+            });
+            return effects;
+        }
+
+        if matches.len() == 1 {
+            let target = matches.into_iter().next().unwrap();
+            if peek_only || !target.is_changed_file {
+                if let Some(snippet) = initial_snippet {
+                    self.overlay = Overlay::DefinitionPeek {
+                        snippet: Box::new(snippet),
+                        scroll: 0,
+                    };
+                } else {
+                    self.nav_seq += 1;
+                    effects.push(Effect::LoadPeekSnippet {
+                        seq: self.nav_seq,
+                        target: Box::new(target),
+                    });
+                }
+            } else {
+                navigate_to_location(
+                    self,
+                    target.path,
+                    target.line,
+                    target.side,
+                    None,
+                    true,
+                    &mut effects,
+                );
+            }
+            return effects;
+        }
+
+        // Multiple matches: open the compact disambiguation picker.
+        self.overlay = Overlay::DefinitionPicker {
+            query_name,
+            matches,
+            selected: 0,
+            peek_only,
+        };
+        effects
+    }
+
+    /// Builds the fuzzy jump item list across all changed files and focused file's AST symbols.
+    pub fn build_fuzzy_items(&self, query: &str) -> Vec<FuzzyItem> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+
+        let mut seen = HashSet::new();
+        for e in &self.entries {
+            seen.insert(e.stat.path.as_str());
+            if q.is_empty() || fuzzy_match(&e.stat.path.to_ascii_lowercase(), &q) {
+                items.push(FuzzyItem {
+                    label: e.stat.path.clone(),
+                    detail: format!(
+                        "{} +{} -{}",
+                        e.stat.kind.badge(),
+                        e.stat.additions,
+                        e.stat.deletions
+                    ),
+                    path: e.stat.path.clone(),
+                    line: None,
+                });
+            }
+        }
+
+        let mut repo_added = 0usize;
+        let repo_cap = if q.is_empty() { 25 } else { 100 };
+        for p in &self.repo_files {
+            if seen.contains(p.as_str()) {
+                continue;
+            }
+            if q.is_empty() || fuzzy_match(&p.to_ascii_lowercase(), &q) {
+                items.push(FuzzyItem {
+                    label: p.clone(),
+                    detail: "source".to_string(),
+                    path: p.clone(),
+                    line: None,
+                });
+                repo_added += 1;
+                if repo_added >= repo_cap {
+                    break;
+                }
+            }
+        }
+
+        if let Some(focused) = &self.focused {
+            for sym in &focused.changed_symbols {
+                let haystack = format!("{} {}", sym.name, focused.stat.path).to_ascii_lowercase();
+                if q.is_empty() || fuzzy_match(&haystack, &q) {
+                    items.push(FuzzyItem {
+                        label: format!(
+                            "{} {} ({})",
+                            sym.change.badge(),
+                            sym.name,
+                            sym.kind.short_label()
+                        ),
+                        detail: focused.stat.path.clone(),
+                        path: focused.stat.path.clone(),
+                        line: sym.new_line.or(sym.old_line),
+                    });
+                }
+            }
+        }
+
+        items
+    }
+
+    /// Convenience accessor for focused file's changed AST symbols.
+    /// What the reviewer is looking at, sent along with an assistant question.
+    pub fn assistant_context(&self) -> PromptContext {
+        let (side, line) = self.current_cursor_line();
+        let hunk = self.current_hunk_index().and_then(|idx| {
+            self.focused
+                .as_ref()
+                .and_then(|f| f.diff.hunks.get(idx))
+                .map(|h| (idx, h.header.clone()))
+        });
+        PromptContext {
+            branch: review_title(&self.context, self.external.pull_request.as_ref()).to_string(),
+            base_ref: self.context.base_ref.clone(),
+            target_label: self.target.label(),
+            files_on_disk_differ: !self.target.is_checked_out(),
+            focused_path: self.focused_path.clone(),
+            cursor: line.map(|l| (side, l)),
+            hunk,
+            issue_keys: self.external.issue_keys.clone(),
+            primary_issue: self.external.primary_issue_line(),
+        }
+    }
+
+    /// `path:line` references in the latest assistant answer that point at changed files.
+    pub fn assistant_citations(&self) -> Vec<Citation> {
+        self.assistant
+            .citations(|path| self.entries.iter().any(|e| e.stat.path == path))
+    }
+
+    /// Reads the repository's issue tracker patterns into the open Settings dialog: when it
+    /// opens, when its patterns section is entered, and after an import. Reads the review
+    /// database only.
+    pub fn load_patterns(&mut self, store: &ReviewStore) {
+        if let Overlay::Settings(st) = &mut self.overlay {
+            // With no patterns listed before, the cursor was on "Add pattern" only because
+            // that was the first row: it stays on the first row.
+            let on_first_row = st.patterns.rows().is_empty() && st.field_index == 0;
+            st.update_patterns(|patterns| patterns.reload(store));
+            if on_first_row {
+                st.field_index = 0;
+            }
+        }
+    }
+
+    /// Writes a change to the stored issue tracker patterns and shows what happened in the
+    /// Settings section, or on the status line when Settings is no longer open. Returns
+    /// whether the stored patterns changed, so that the review's links are read again.
+    pub fn commit_pattern_change(&mut self, store: &ReviewStore, change: &PatternChange) -> bool {
+        if let Overlay::Settings(st) = &mut self.overlay {
+            return st.update_patterns(|patterns| patterns.commit(store, change));
+        }
+        match change.apply(store) {
+            Ok(message) => {
+                self.status_message = Some(message);
+                true
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Nothing was changed: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Replaces the pending draft comments shown in the assistant tab.
+    pub fn set_assistant_proposals(&mut self, proposals: Vec<CommentProposal>) {
+        self.assistant.proposals = proposals;
+        if self.inspector_tab == InspectorTab::Assistant {
+            let len = inspector_len(self);
+            self.inspector_cursor = self.inspector_cursor.min(len.saturating_sub(1));
+        }
+    }
+
+    pub fn focused_symbols(&self) -> &[ChangedSymbol] {
+        self.focused
+            .as_ref()
+            .map(|f| f.changed_symbols.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
+/// High-level input/system messages processed by `update()`.
+#[derive(Clone, Debug)]
+pub enum Msg {
+    MoveDown,
+    MoveUp,
+    MoveLeft,
+    MoveRight,
+    JumpTop,
+    JumpBottom,
+    PressG,
+    PressD,
+    GoToDefinition,
+    PeekDefinition,
+    JumpBack,
+    JumpForward,
+    HalfPageDown(usize),
+    HalfPageUp(usize),
+    NextHunk,
+    PrevHunk,
+    NextPane,
+    PrevPane,
+    SelectOrActivate,
+    ToggleFileReviewed,
+    CycleFileStatus,
+    ToggleHunkReviewed,
+    FlagHunk,
+    CycleDiffLayout,
+    ToggleIgnoreWhitespace,
+    ToggleSoftWrap,
+    ExpandContext20,
+    ToggleFullFileContext,
+    ForceLoadLargeFile,
+    CycleNavMode,
+    ToggleNavScope,
+    ToggleDiffSource,
+    /// Switch the focused file between its source and its rendered preview.
+    TogglePreview,
+    /// Compare the previewed changed image in the next way: side by side, flip, difference.
+    CycleImageCompare,
+    /// Show this picture of the previewed changed image while the two are flipped between.
+    ShowImageSide(PictureSide),
+    ToggleFilterUnreviewed,
+    ToggleFilterFlagged,
+    ToggleNavPane,
+    ToggleInspector,
+    ToggleInspectorTab,
+    OpenCommentComposer,
+    OpenModeSwitcher,
+    OpenFuzzyJump,
+    /// The filter field of the AST Symbols tab: focus it, type into it, clear it, confirm it.
+    SymbolFilter(SymbolFilterMsg),
+    OpenThemePicker,
+    OpenSettings,
+    ToggleHelp,
+    /// `!`: shows the report of a crash of an earlier run.
+    OpenCrashReport,
+    /// `y` in the crash report.
+    CopyCrashReport,
+    /// `o` in the crash report.
+    ReportCrashOnGitHub,
+    /// `d` in the crash report: the notice goes.
+    DismissCrashNotice,
+    OpenInEditor,
+    RequestReload,
+    SyncExternal,
+    OpenPublishReview,
+    WatcherDirty,
+    ResolveSelectedComment,
+    ReopenSelectedComment,
+    /// Copy the URL of the reference under the cursor in the PR & Jira tab.
+    CopyLink,
+    /// Make the issue under the cursor the review's primary issue (again: deduce it).
+    PinIssue,
+    /// Say the review has no primary issue (again: deduce it).
+    ClearIssue,
+    OverlayChar(char),
+    OverlayBackspace,
+    OverlayTab,
+    OverlayBackTab,
+    OverlayConfirm,
+    OverlayCancel,
+    SettingsSave,
+    SettingsResetDefaults,
+    /// Reset the setting under the cursor to its default.
+    SettingsResetField,
+    /// Revert the setting under the cursor to its saved value.
+    SettingsRevertField,
+    /// Reset every setting of the active section to its default.
+    SettingsResetSection,
+    SettingsStartSearch,
+    OpenAssistantPrompt,
+    /// Ask for a pull request to review (`#`).
+    OpenPullRequestPrompt,
+    /// The background lookup and fetch of a pull request finished.
+    PullRequestOpened(Box<Result<OpenedPullRequest, String>>),
+    AssistantCancel,
+    AssistantClear,
+    AssistantEvent(AssistantEvent),
+    AssistantFinished(Result<TurnSummary, AssistantError>),
+    Quit,
+    WorkerReloaded {
+        seq: u64,
+        context: Box<RepoContext>,
+        session_id: i64,
+        entries: Vec<ReviewedFileEntry>,
+        summary: ReviewProgressSummary,
+        all_comments: Vec<ReviewComment>,
+        external: Box<ExternalReviewContext>,
+    },
+    /// The stats of rows of the change list, computed after it was shown.
+    WorkerStatsCompleted {
+        seq: u64,
+        stats: Vec<FileChangeStat>,
+        error: Option<String>,
+    },
+    WorkerFileLoaded {
+        seq: u64,
+        focused: Box<FocusedFileView>,
+        old_syntax: Vec<Vec<SyntaxSpan>>,
+        new_syntax: Vec<Vec<SyntaxSpan>>,
+    },
+    WorkerRepoFilesLoaded(Vec<String>),
+    WorkerSourceLoaded {
+        seq: u64,
+        source: Box<SourceFileView>,
+        syntax: Vec<Vec<SyntaxSpan>>,
+    },
+    WorkerExternalSynced {
+        report: Box<SyncReport>,
+    },
+    WorkerReviewPublished {
+        message: String,
+    },
+    WorkerDefinitionResolved {
+        seq: u64,
+        query_name: String,
+        matches: Vec<DefinitionMatch>,
+        peek_only: bool,
+        initial_snippet: Option<Box<PeekSnippet>>,
+    },
+    WorkerPeekSnippetLoaded {
+        seq: u64,
+        snippet: Box<PeekSnippet>,
+    },
+    /// An image was decoded and encoded for the terminal's graphics protocol, or could not be.
+    WorkerImagePrepared {
+        key: ImageKey,
+        result: Result<PreparedImage, String>,
+    },
+    /// The import of issue tracker patterns ended: what it did, or why nothing was imported.
+    WorkerPatternsImported {
+        outcome: Result<ImportReport, String>,
+    },
+    WorkerError(String),
+}
+
+/// Pure MVU state reducer returning side-effects for the runtime to execute.
+pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
+    let mut effects = reduce(model, msg);
+
+    // A pull request is read from Git, not from the files on disk: the working tree holds the
+    // checked-out branch. Opening "the file" in an editor would show and edit the wrong one.
+    if !model.target.is_checked_out() {
+        let before = effects.len();
+        effects.retain(|effect| !matches!(effect, Effect::OpenInEditor { .. }));
+        if effects.len() != before {
+            model.status_message = Some(format!(
+                "No editor in a {} review: the files on disk are the checked-out branch, not \
+                 the reviewed commit.",
+                review_noun(&model.target)
+            ));
+        }
+    }
+    effects
+}
+
+/// The effect that carries out what an action in the Settings patterns section asked for.
+fn pattern_effect(request: PatternRequest) -> Effect {
+    match request {
+        PatternRequest::Apply(change) => Effect::ApplyPatternChange(change),
+        PatternRequest::Import => Effect::ImportPatterns,
+    }
+}
+
+/// What a review that is not the checked-out branch is called in a sentence.
+fn review_noun(target: &DiffTarget) -> &'static str {
+    if PullRequestKey::from_target(target).is_some() {
+        "pull request"
+    } else {
+        "revision range"
+    }
+}
+
+/// The choices of the mode switcher (`m`).
+///
+/// For the checked-out branch: its diff modes and its commits. In a pull request review: the
+/// pull request, and the modes of the checked-out branch, which leave the pull request.
+fn mode_switcher_options(model: &AppModel) -> Vec<(String, DiffTarget)> {
+    let branch_modes = [
+        (
+            "Branch + Working Tree (default)",
+            DiffTarget::BranchAndWorkingTree,
+        ),
+        (
+            "Committed Only (merge-base..HEAD)",
+            DiffTarget::CommittedOnly,
+        ),
+        ("Uncommitted Only (HEAD -> WT)", DiffTarget::UncommittedOnly),
+        (
+            "Since Last Review Pass (interdiff)",
+            DiffTarget::SinceLastReview,
+        ),
+    ];
+    if model.target.is_checked_out() {
+        let mut options: Vec<(String, DiffTarget)> = branch_modes
+            .into_iter()
+            .map(|(label, target)| (label.to_string(), target))
+            .collect();
+        for c in model.context.commits.iter().take(12) {
+            options.push((
+                format!("Commit {} — {}", c.short_oid, c.summary),
+                DiffTarget::SingleCommit { rev: c.oid.clone() },
+            ));
+        }
+        return options;
+    }
+    let mut options = vec![(
+        format!("{} (this review)", model.target.label()),
+        model.target.clone(),
+    )];
+    options.extend(
+        branch_modes
+            .into_iter()
+            .map(|(label, target)| (format!("Checked-out branch: {label}"), target)),
+    );
+    options
+}
+
+fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
+    let mut effects = Vec::new();
+
+    // Background worker messages and watcher dirty signals are always processed cleanly
+    // without disrupting active modals or scroll position!
+    match msg {
+        Msg::WatcherDirty => {
+            model.dirty_banner = true;
+            return effects;
+        }
+        Msg::PullRequestOpened(outcome) => {
+            match *outcome {
+                Ok(opened) => {
+                    // Only a fetch the prompt still waits for switches the review. One that
+                    // was stopped after it had finished its network part has no say any more.
+                    if !matches!(
+                        model.overlay,
+                        Overlay::OpenPullRequest {
+                            fetching: Some(_),
+                            ..
+                        }
+                    ) {
+                        return effects;
+                    }
+                    model.overlay = Overlay::None;
+                    effects.push(Effect::SwitchReview {
+                        notice: Some(opened.summary()),
+                        target: opened.target,
+                    });
+                }
+                Err(message) => match &mut model.overlay {
+                    // The prompt stays open with what went wrong, ready for another try.
+                    Overlay::OpenPullRequest {
+                        error, fetching, ..
+                    } => {
+                        *error = Some(message);
+                        *fetching = None;
+                    }
+                    _ => model.status_message = Some(message),
+                },
+            }
+            return effects;
+        }
+        Msg::WorkerReloaded {
+            seq,
+            context,
+            session_id,
+            entries,
+            summary,
+            all_comments,
+            external,
+        } => {
+            if seq < model.reload_seq {
+                return effects;
+            }
+            model.context = *context;
+            // What the reviewer asked to see whole holds for a file while it is a change of
+            // this review. (Another branch checked out under the app is another review.)
+            if session_id != model.session_id {
+                model.whole_files.review_changed();
+            }
+            model
+                .whole_files
+                .change_list_replaced(&model.entries, &entries);
+            model.session_id = session_id;
+            // Rows that are the same change as before keep showing their line counts while
+            // the stats are computed again; they do not blink to a placeholder and back.
+            let (mut entries, mut summary) = (entries, summary);
+            keep_known_stats(&model.entries, &mut entries, &mut summary);
+            model.entries = entries;
+            model.summary = summary;
+            // From here on answers to requests for the list before are dropped.
+            model.stats.new_list();
+            model.counts_missing = !all_counts_known(&model.entries);
+            model.all_comments = all_comments;
+            model.set_external(*external);
+            model.dirty_banner = false;
+            model.rebuild_nav_rows();
+            // The first list of a start that did not wait for it: the cursor goes where a
+            // start that waited puts it, on the first file.
+            if std::mem::take(&mut model.changes_loading) {
+                model.select_first_file_row();
+            }
+
+            // The Source view is read again and stays the Source view, on the reader's row:
+            // also of a file that is not a change, which has no diff to fall back to. Only
+            // the file the pane shows: while another file is on its way, the view the pane is
+            // in says nothing about the one that was asked for.
+            if model.main_view_mode == MainViewMode::Source
+                && let Some(path) = model.focused_path.clone()
+                && model
+                    .source_view
+                    .as_ref()
+                    .is_some_and(|shown| shown.path == path)
+            {
+                model.file_seq += 1;
+                model.loading_file = true;
+                effects.push(model.load_source_effect(path));
+            // Reload currently focused file if still present, preserving scroll position.
+            } else if let Some(ref cur_path) = model.focused_path
+                && let Some(entry) = model.entries.iter().find(|e| &e.stat.path == cur_path)
+            {
+                model.file_seq += 1;
+                model.loading_file = true;
+                effects.push(model.load_file_effect(entry.stat.clone()));
+            } else if let Some(entry) = model.selected_entry().cloned() {
+                model.file_seq += 1;
+                model.loading_file = true;
+                effects.push(model.load_file_effect(entry.stat));
+            } else {
+                model.focused = None;
+                model.diff_rows.clear();
+                model.sync_symbol_list();
+            }
+            // The stats the list came without, after the file: the rows in view first.
+            effects.extend(model.request_stats(FIRST_STATS_BATCH));
+            return effects;
+        }
+        Msg::WorkerStatsCompleted { seq, stats, error } => {
+            // In place, and only when the answer is for the list on screen.
+            let Some(applied) =
+                model
+                    .stats
+                    .apply(seq, &mut model.entries, &mut model.summary, stats)
+            else {
+                return effects;
+            };
+            model.counts_missing = !all_counts_known(&model.entries);
+            if let Some(error) = error {
+                // The rows that could not be read keep their placeholder and are not asked
+                // for again; the rows after them still are.
+                model.status_message = Some(format!(
+                    "Could not count the changes of every file: {error}"
+                ));
+            }
+            let next = applied
+                .ask_again
+                .then(|| model.request_stats(later_batch_size(model.summary.pending_stats)))
+                .flatten();
+            match next {
+                Some(request) => effects.push(request),
+                // Nothing is left to ask for. Only the order by size of change depends on
+                // the stats: it is settled now, once, with the cursor's file kept on its line.
+                None if model.nav_mode == NavViewMode::FlatChurn => {
+                    let line = model.nav_cursor.saturating_sub(model.nav_scroll);
+                    model.rebuild_nav_rows();
+                    model.nav_scroll = model.nav_cursor.saturating_sub(line);
+                }
+                None => {}
+            }
+            return effects;
+        }
+        Msg::WorkerFileLoaded {
+            seq,
+            focused,
+            old_syntax,
+            new_syntax,
+        } => {
+            if seq < model.file_seq {
+                return effects;
+            }
+            let loaded_path = focused.stat.path.clone();
+            // The diff the pane shows, read again (a reload, another context width): the
+            // reader's row stays. `focused_path` cannot say so: it is the file that was asked
+            // for, so it names this file also when the pane shows another one.
+            let read_again = model.shows_diff_of(&loaded_path);
+            model.apply_loaded_file(*focused, old_syntax, new_syntax, read_again);
+
+            if let Some((target_path, target_line, target_side, scroll_override)) =
+                model.pending_jump.clone()
+                && target_path == loaded_path
+            {
+                if model.jump_to_line_on_side(target_line, target_side, scroll_override) {
+                    model.pending_jump = None;
+                    model.focus = FocusPane::Diff;
+                } else if !model.diff_opts.expand_all_context
+                    && let Some(stat) = model.focused.as_ref().map(|f| f.stat.clone())
+                {
+                    // Expand full-file context once so the definition line outside the hunk
+                    // becomes visible and can be jumped to cleanly.
+                    model.diff_opts.expand_all_context = true;
+                    model.file_seq += 1;
+                    model.loading_file = true;
+                    effects.push(model.load_file_effect(stat));
+                } else {
+                    // The whole file is shown and the line is not in it: it is shorter now.
+                    model.pending_jump = None;
+                    model.status_message = Some(comment_location::missing_line_message(
+                        &target_path,
+                        target_side,
+                        target_line,
+                    ));
+                }
+            }
+            if let Some((path, id)) = model.pending_comment.take()
+                && path == loaded_path
+            {
+                finish_hunk_comment_jump(model, id, &mut effects);
+            }
+            return effects;
+        }
+        Msg::WorkerDefinitionResolved {
+            seq,
+            query_name,
+            matches,
+            peek_only,
+            initial_snippet,
+        } => {
+            if seq < model.nav_seq {
+                return effects;
+            }
+            return model.apply_resolved_definitions(
+                query_name,
+                matches,
+                peek_only,
+                initial_snippet.map(|s| *s),
+            );
+        }
+        Msg::WorkerPeekSnippetLoaded { seq, snippet } => {
+            if seq < model.nav_seq {
+                return effects;
+            }
+            model.overlay = Overlay::DefinitionPeek { snippet, scroll: 0 };
+            return effects;
+        }
+        Msg::WorkerExternalSynced { report } => {
+            model.syncing_external = false;
+            let pr_part = match &report.context.pull_request {
+                Some(pr) => format!("PR #{} ({} checks)", pr.number, pr.checks.len()),
+                None => "no PR".to_string(),
+            };
+            let issue_part = format!("{} issue(s)", report.context.issues.len());
+            let warn_suffix = if report.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", report.warnings[0])
+            };
+            model.set_external(report.context);
+            model.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn_suffix}"));
+            return effects;
+        }
+        Msg::WorkerReviewPublished { message } => {
+            model.status_message = Some(format!("Published PR review: {message}"));
+            return effects;
+        }
+        Msg::WorkerImagePrepared { key, result } => {
+            model.preview.requested.remove(&key);
+            model.preview.in_flight = model.preview.in_flight.saturating_sub(1);
+            // An answer for a file that has since been replaced is of no use.
+            if key.generation == model.preview.generation {
+                model.preview.remember_prepared(key, result);
+            }
+            return effects;
+        }
+        Msg::WorkerPatternsImported { outcome } => {
+            model.pattern_import_running = false;
+            let changed = if let Overlay::Settings(st) = &mut model.overlay {
+                let changed = st.patterns.finish_import(outcome);
+                effects.push(Effect::LoadPatterns);
+                changed
+            } else {
+                // Settings was closed while the import ran: say it where it is seen.
+                let (message, changed) = match outcome {
+                    Ok(report) => (report.message, report.changed),
+                    Err(message) => (message, false),
+                };
+                model.status_message = Some(message);
+                changed
+            };
+            // The links and the primary issue come from the stored patterns.
+            if changed {
+                effects.push(Effect::RequestReload);
+            }
+            return effects;
+        }
+        Msg::WorkerError(err) => {
+            // If it was the change list that failed, it is not on its way any more.
+            model.changes_loading = false;
+            model.loading_file = false;
+            // A jump waiting for a file that could not be read goes nowhere.
+            model.pending_jump = None;
+            model.pending_comment = None;
+            model.syncing_external = false;
+            model.status_message = Some(format!("Error: {err}"));
+            return effects;
+        }
+        Msg::WorkerRepoFilesLoaded(files) => {
+            model.repo_files = files;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            return effects;
+        }
+        Msg::WorkerSourceLoaded {
+            seq,
+            source,
+            syntax,
+        } => {
+            if seq >= model.file_seq {
+                let loaded_path = source.path.clone();
+                model.apply_loaded_source(*source, syntax);
+                // A comment on a hunk is shown in the diff only: its jump ends here.
+                model.pending_comment = None;
+                // A jump into a file that is not in the diff waited for its source.
+                if let Some((target_path, line, side, scroll_override)) = model.pending_jump.clone()
+                    && target_path == loaded_path
+                {
+                    model.pending_jump = None;
+                    if model.jump_to_line_on_side(line, side, scroll_override) {
+                        model.focus = FocusPane::Diff;
+                    } else {
+                        model.status_message = Some(comment_location::missing_line_message(
+                            &target_path,
+                            side,
+                            line,
+                        ));
+                    }
+                }
+            }
+            return effects;
+        }
+        // Assistant progress streams in the background and never moves the diff viewport.
+        Msg::AssistantEvent(event) => {
+            model.assistant.apply(&event);
+            return effects;
+        }
+        Msg::AssistantFinished(result) => {
+            model.assistant.finish(result.as_ref().err());
+            match result {
+                Ok(summary) => {
+                    model.status_message = Some(if summary.proposals_changed {
+                        "Assistant answered and proposed draft comments (Enter: accept · x: dismiss)."
+                            .to_string()
+                    } else {
+                        "Assistant answered.".to_string()
+                    });
+                    if summary.comments_changed {
+                        model.reload_seq += 1;
+                        effects.push(Effect::RequestReload);
+                    }
+                }
+                Err(AssistantError::Cancelled) => {
+                    model.status_message = Some("Assistant stopped.".to_string());
+                }
+                Err(e) => model.status_message = Some(format!("Assistant: {e}")),
+            }
+            return effects;
+        }
+        _ => {}
+    }
+
+    // Handle active modal overlays first.
+    if model.overlay != Overlay::None {
+        model.pending_g = false;
+        return handle_overlay_msg(model, msg);
+    }
+
+    // Handle `g` two-key Vim chord (`gg` -> top, `gd` -> go to definition).
+    let msg = match msg {
+        Msg::PressG => {
+            if model.pending_g {
+                model.pending_g = false;
+                Msg::JumpTop
+            } else {
+                model.pending_g = true;
+                model.status_message = Some("g... (g: top, d: go to definition)".to_string());
+                return effects;
+            }
+        }
+        Msg::PressD => {
+            if model.pending_g {
+                model.pending_g = false;
+                Msg::GoToDefinition
+            } else {
+                return effects;
+            }
+        }
+        other => {
+            model.pending_g = false;
+            other
+        }
+    };
+
+    // A showing preview scrolls instead of the text cursor, and owns its own toggle.
+    if crate::preview::intercept(model, &msg) {
+        return effects;
+    }
+    // The PR tab scrolls by rows as well as moving its cursor.
+    if crate::pr_view::intercept(model, &msg) {
+        return effects;
+    }
+    // So does the Comments tab, inside a card taller than the panel.
+    if crate::comment_view::intercept(model, &msg) {
+        return effects;
+    }
+
+    match msg {
+        Msg::Quit => effects.push(Effect::Quit),
+        Msg::ToggleHelp => model.overlay = Overlay::Help,
+        Msg::OpenCrashReport => effects.extend(crate::crash_view::open(model)),
+        Msg::ToggleNavPane => {
+            model.nav_open = !model.nav_open;
+            model.focus = model.focus.or_shown(model.nav_open, model.inspector_open);
+        }
+        Msg::ToggleInspector => {
+            model.inspector_open = !model.inspector_open;
+            model.focus = model.focus.or_shown(model.nav_open, model.inspector_open);
+        }
+        Msg::ToggleInspectorTab => {
+            model.inspector_tab = model.inspector_tab.toggle();
+            model.inspector_cursor = 0;
+        }
+        Msg::OpenAssistantPrompt => {
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Assistant;
+            model.inspector_cursor = 0;
+            if !model.config.assistant.is_enabled() {
+                model.status_message = Some(
+                    "The assistant is off. Press , and choose a backend under Assistant."
+                        .to_string(),
+                );
+            } else if model.assistant.busy {
+                model.status_message =
+                    Some("The assistant is still answering. Press Esc to stop it.".to_string());
+            } else {
+                model.overlay = Overlay::AssistantPrompt {
+                    input: String::new(),
+                    quick: None,
+                };
+            }
+        }
+        Msg::AssistantCancel => {
+            if model.assistant.busy {
+                model.status_message = Some("Stopping the assistant...".to_string());
+                effects.push(Effect::AssistantCancel);
+            }
+        }
+        Msg::AssistantClear => {
+            if model.focus == FocusPane::Inspector
+                && model.inspector_tab == InspectorTab::Assistant
+                && !model.assistant.busy
+            {
+                model.assistant.clear();
+                model.assistant_scroll = 0;
+                model.status_message = Some("Cleared the assistant conversation.".to_string());
+                effects.push(Effect::AssistantClear);
+            }
+        }
+        Msg::NextPane => {
+            model.focus = model.focus.next(model.nav_open, model.inspector_open);
+        }
+        Msg::PrevPane => {
+            model.focus = model.focus.prev(model.nav_open, model.inspector_open);
+        }
+        Msg::MoveDown => match model.focus {
+            FocusPane::Files => {
+                if !model.nav_rows.is_empty() && model.nav_cursor + 1 < model.nav_rows.len() {
+                    model.nav_cursor += 1;
+                    maybe_request_selected_file(model, &mut effects);
+                }
+            }
+            FocusPane::Diff => {
+                if !model.diff_rows.is_empty() && model.diff_cursor + 1 < model.diff_rows.len() {
+                    model.diff_cursor += 1;
+                }
+            }
+            FocusPane::Inspector if model.inspector_tab == InspectorTab::AstSymbols => {
+                model.symbols.move_cursor(1);
+            }
+            FocusPane::Inspector => {
+                let len = inspector_len(model);
+                if len > 0 && model.inspector_cursor + 1 < len {
+                    model.inspector_cursor += 1;
+                }
+            }
+        },
+        Msg::MoveUp => match model.focus {
+            FocusPane::Files => {
+                if model.nav_cursor > 0 {
+                    model.nav_cursor -= 1;
+                    maybe_request_selected_file(model, &mut effects);
+                }
+            }
+            FocusPane::Diff => {
+                model.diff_cursor = model.diff_cursor.saturating_sub(1);
+            }
+            FocusPane::Inspector if model.inspector_tab == InspectorTab::AstSymbols => {
+                model.symbols.move_cursor(-1);
+            }
+            FocusPane::Inspector => {
+                model.inspector_cursor = model.inspector_cursor.saturating_sub(1);
+            }
+        },
+        Msg::MoveLeft => match model.focus {
+            FocusPane::Files => match model.nav_rows.get(model.nav_cursor).cloned() {
+                Some(NavRow::GroupHeader {
+                    bucket, collapsed, ..
+                }) if !collapsed => {
+                    model.collapsed_buckets.insert(bucket);
+                    model.rebuild_nav_rows();
+                }
+                Some(NavRow::DirHeader {
+                    dir_path,
+                    collapsed,
+                    parent_dir,
+                    ..
+                }) => if !collapsed {
+                    model.collapsed_dirs.insert(dir_path);
+                    model.rebuild_nav_rows();
+                } else if let Some(parent) = parent_dir
+                    && let Some(pos) = model.nav_rows.iter().position(
+                        |r| matches!(r, NavRow::DirHeader { dir_path: dp, .. } if *dp == parent),
+                    )
+                {
+                    model.nav_cursor = pos;
+                },
+                Some(NavRow::RepoFile {
+                    parent_dir: Some(parent),
+                    ..
+                }) => {
+                    if let Some(pos) = model.nav_rows.iter().position(
+                        |r| matches!(r, NavRow::DirHeader { dir_path: dp, .. } if *dp == parent),
+                    ) {
+                        model.nav_cursor = pos;
+                    }
+                }
+                _ => {}
+            },
+            FocusPane::Diff => {
+                if model.nav_open {
+                    model.focus = FocusPane::Files;
+                }
+            }
+            FocusPane::Inspector => {
+                model.focus = FocusPane::Diff;
+            }
+        },
+        Msg::MoveRight => match model.focus {
+            FocusPane::Files => match model.nav_rows.get(model.nav_cursor).cloned() {
+                Some(NavRow::GroupHeader {
+                    bucket, collapsed, ..
+                }) if collapsed => {
+                    model.collapsed_buckets.remove(&bucket);
+                    model.rebuild_nav_rows();
+                }
+                Some(NavRow::DirHeader {
+                    dir_path,
+                    collapsed,
+                    ..
+                }) => {
+                    if collapsed {
+                        model.collapsed_dirs.remove(&dir_path);
+                        model.rebuild_nav_rows();
+                    } else if model.nav_cursor + 1 < model.nav_rows.len() {
+                        model.nav_cursor += 1;
+                        maybe_request_selected_file(model, &mut effects);
+                    }
+                }
+                _ => {
+                    maybe_request_selected_file(model, &mut effects);
+                    model.focus = FocusPane::Diff;
+                }
+            },
+            FocusPane::Diff => {
+                if model.inspector_open {
+                    model.focus = FocusPane::Inspector;
+                }
+            }
+            FocusPane::Inspector => {}
+        },
+        Msg::JumpTop => match model.focus {
+            FocusPane::Files => {
+                model.nav_cursor = 0;
+                maybe_request_selected_file(model, &mut effects);
+            }
+            FocusPane::Diff => {
+                model.diff_cursor = 0;
+                model.diff_scroll = 0;
+            }
+            FocusPane::Inspector if model.inspector_tab == InspectorTab::AstSymbols => {
+                model.symbols.set_cursor(0);
+            }
+            FocusPane::Inspector => {
+                model.inspector_cursor = 0;
+            }
+        },
+        Msg::JumpBottom => match model.focus {
+            FocusPane::Files => {
+                if !model.nav_rows.is_empty() {
+                    model.nav_cursor = model.nav_rows.len() - 1;
+                    maybe_request_selected_file(model, &mut effects);
+                }
+            }
+            FocusPane::Diff => {
+                if !model.diff_rows.is_empty() {
+                    model.diff_cursor = model.diff_rows.len() - 1;
+                }
+            }
+            FocusPane::Inspector if model.inspector_tab == InspectorTab::AstSymbols => {
+                model.symbols.set_cursor(usize::MAX);
+            }
+            FocusPane::Inspector => {
+                let len = inspector_len(model);
+                if len > 0 {
+                    model.inspector_cursor = len - 1;
+                }
+            }
+        },
+        Msg::HalfPageDown(step) => {
+            let step = step.max(1);
+            match model.focus {
+                FocusPane::Files => {
+                    if !model.nav_rows.is_empty() {
+                        model.nav_cursor = (model.nav_cursor + step).min(model.nav_rows.len() - 1);
+                        maybe_request_selected_file(model, &mut effects);
+                    }
+                }
+                FocusPane::Diff => {
+                    if !model.diff_rows.is_empty() {
+                        model.diff_cursor =
+                            (model.diff_cursor + step).min(model.diff_rows.len() - 1);
+                    }
+                }
+                FocusPane::Inspector if model.inspector_tab == InspectorTab::Assistant => {
+                    model.assistant_scroll = model.assistant_scroll.saturating_sub(step);
+                }
+                FocusPane::Inspector if model.inspector_tab == InspectorTab::AstSymbols => {
+                    model
+                        .symbols
+                        .move_cursor(step.min(isize::MAX as usize) as isize);
+                }
+                FocusPane::Inspector => {
+                    let len = inspector_len(model);
+                    if len > 0 {
+                        model.inspector_cursor = (model.inspector_cursor + step).min(len - 1);
+                    }
+                }
+            }
+        }
+        Msg::HalfPageUp(step) => {
+            let step = step.max(1);
+            match model.focus {
+                FocusPane::Files => {
+                    model.nav_cursor = model.nav_cursor.saturating_sub(step);
+                    maybe_request_selected_file(model, &mut effects);
+                }
+                FocusPane::Diff => {
+                    model.diff_cursor = model.diff_cursor.saturating_sub(step);
+                }
+                FocusPane::Inspector if model.inspector_tab == InspectorTab::Assistant => {
+                    model.assistant_scroll = model.assistant_scroll.saturating_add(step);
+                }
+                FocusPane::Inspector if model.inspector_tab == InspectorTab::AstSymbols => {
+                    model
+                        .symbols
+                        .move_cursor(-(step.min(isize::MAX as usize) as isize));
+                }
+                FocusPane::Inspector => {
+                    model.inspector_cursor = model.inspector_cursor.saturating_sub(step);
+                }
+            }
+        }
+        Msg::NextHunk => {
+            if let Some(next) = model
+                .diff_rows
+                .iter()
+                .enumerate()
+                .skip(model.diff_cursor + 1)
+                .find_map(|(i, r)| matches!(r, DiffVisualRow::HunkHeader { .. }).then_some(i))
+            {
+                model.diff_cursor = next;
+                model.diff_scroll = next.saturating_sub(2);
+            }
+        }
+        Msg::PrevHunk => {
+            if let Some(prev) = model
+                .diff_rows
+                .iter()
+                .enumerate()
+                .take(model.diff_cursor)
+                .rev()
+                .find_map(|(i, r)| matches!(r, DiffVisualRow::HunkHeader { .. }).then_some(i))
+            {
+                model.diff_cursor = prev;
+                model.diff_scroll = prev.saturating_sub(2);
+            }
+        }
+        Msg::GoToDefinition => {
+            if model.focused.is_some() {
+                let (side, line_opt) = model.current_cursor_line();
+                let line = line_opt.unwrap_or(1);
+                model.nav_seq += 1;
+                effects.push(Effect::ResolveDefinition {
+                    seq: model.nav_seq,
+                    line,
+                    col: None,
+                    side,
+                    peek_only: false,
+                });
+            }
+        }
+        Msg::PeekDefinition => {
+            if model.focused.is_some() {
+                let (side, line_opt) = model.current_cursor_line();
+                let line = line_opt.unwrap_or(1);
+                model.nav_seq += 1;
+                effects.push(Effect::ResolveDefinition {
+                    seq: model.nav_seq,
+                    line,
+                    col: None,
+                    side,
+                    peek_only: true,
+                });
+            }
+        }
+        Msg::JumpBack => {
+            if let Some(current) = model.current_jump_location() {
+                if let Some(prev) = model.jump_history.go_back(current) {
+                    navigate_to_location(
+                        model,
+                        prev.path,
+                        prev.line,
+                        prev.side,
+                        Some(prev.scroll_offset),
+                        false,
+                        &mut effects,
+                    );
+                } else {
+                    model.status_message = Some("Jump history: at oldest location".to_string());
+                }
+            }
+        }
+        Msg::JumpForward => {
+            if let Some(current) = model.current_jump_location() {
+                if let Some(next) = model.jump_history.go_forward(current) {
+                    navigate_to_location(
+                        model,
+                        next.path,
+                        next.line,
+                        next.side,
+                        Some(next.scroll_offset),
+                        false,
+                        &mut effects,
+                    );
+                } else {
+                    model.status_message = Some("Jump history: at newest location".to_string());
+                }
+            }
+        }
+        Msg::SelectOrActivate => match model.focus {
+            FocusPane::Files => match model.nav_rows.get(model.nav_cursor).cloned() {
+                Some(NavRow::GroupHeader {
+                    bucket, collapsed, ..
+                }) => {
+                    if collapsed {
+                        model.collapsed_buckets.remove(&bucket);
+                    } else {
+                        model.collapsed_buckets.insert(bucket);
+                    }
+                    model.rebuild_nav_rows();
+                }
+                Some(NavRow::DirHeader {
+                    dir_path,
+                    collapsed,
+                    ..
+                }) => {
+                    if collapsed {
+                        model.collapsed_dirs.remove(&dir_path);
+                    } else {
+                        model.collapsed_dirs.insert(dir_path);
+                    }
+                    model.rebuild_nav_rows();
+                }
+                Some(NavRow::File { .. } | NavRow::RepoFile { .. }) => {
+                    maybe_request_selected_file(model, &mut effects);
+                    model.focus = FocusPane::Diff;
+                }
+                None => {}
+            },
+            FocusPane::Diff => {
+                if let Some(DiffVisualRow::ExpandGap { gap_index, .. }) =
+                    model.diff_rows.get(model.diff_cursor).cloned()
+                {
+                    *model.diff_opts.expanded_gaps.entry(gap_index).or_insert(0) += 20;
+                    if let Some(focused) = &model.focused {
+                        model.file_seq += 1;
+                        effects.push(model.load_file_effect(focused.stat.clone()));
+                    }
+                }
+            }
+            FocusPane::Inspector => match model.inspector_tab {
+                InspectorTab::AstSymbols => {
+                    crate::symbols_view::activate(model, &mut effects);
+                }
+                InspectorTab::Comments => {
+                    if let Some(comment) = model.all_comments.get(model.inspector_cursor).cloned() {
+                        jump_to_comment(model, &comment, &mut effects);
+                    }
+                }
+                InspectorTab::Assistant => {
+                    let cursor = model.inspector_cursor;
+                    if let Some(proposal) = model.assistant.proposals.get(cursor) {
+                        effects.push(Effect::AcceptProposal { id: proposal.id });
+                    } else if let Some(citation) = model
+                        .assistant_citations()
+                        .into_iter()
+                        .nth(cursor - model.assistant.proposals.len())
+                    {
+                        navigate_to_location(
+                            model,
+                            citation.path,
+                            citation.line,
+                            DiffSide::New,
+                            None,
+                            true,
+                            &mut effects,
+                        );
+                    }
+                }
+                InspectorTab::PrAndIssues => {
+                    let item = model.focused_pr_tab_item();
+                    if let Some((label, url)) = model.focused_reference() {
+                        match url {
+                            Some(url) => effects.push(Effect::OpenUrl(url)),
+                            None => {
+                                model.status_message = Some(format!(
+                                    "{label} has no link. Add a pattern for its prefix with \
+                                     `glintdiff autolink add`."
+                                ));
+                            }
+                        }
+                    } else if let Some(PrTabItem::Thread(thread_idx)) = item
+                        && let Some(thread) = model
+                            .external
+                            .pull_request
+                            .as_ref()
+                            .and_then(|pr| pr.threads.get(thread_idx))
+                            .cloned()
+                    {
+                        jump_to_pr_thread(model, &thread, &mut effects);
+                    }
+                }
+            },
+        },
+        Msg::ToggleFileReviewed => {
+            if let Some(entry) = model.selected_entry().cloned().or_else(|| {
+                model
+                    .focused_path
+                    .as_deref()
+                    .and_then(|p| model.entries.iter().find(|e| e.stat.path == p).cloned())
+            }) {
+                let next = if entry.status == DerivedStatus::Reviewed {
+                    ReviewStatus::Unreviewed
+                } else {
+                    ReviewStatus::Reviewed
+                };
+                match model.stat_to_mark(&entry.stat) {
+                    Ok(stat) => effects.push(Effect::PersistFileStatus { stat, status: next }),
+                    Err(wait) => model.status_message = Some(wait),
+                }
+            }
+        }
+        Msg::CycleFileStatus => {
+            if let Some(entry) = model.selected_entry().cloned().or_else(|| {
+                model
+                    .focused_path
+                    .as_deref()
+                    .and_then(|p| model.entries.iter().find(|e| e.stat.path == p).cloned())
+            }) {
+                let cur = match entry.status {
+                    DerivedStatus::Unreviewed | DerivedStatus::Stale => ReviewStatus::Unreviewed,
+                    DerivedStatus::Reviewed => ReviewStatus::Reviewed,
+                    DerivedStatus::Flagged => ReviewStatus::Flagged,
+                    DerivedStatus::Question => ReviewStatus::Question,
+                };
+                match model.stat_to_mark(&entry.stat) {
+                    Ok(stat) => effects.push(Effect::PersistFileStatus {
+                        stat,
+                        status: cur.next(),
+                    }),
+                    Err(wait) => model.status_message = Some(wait),
+                }
+            }
+        }
+        Msg::ToggleHunkReviewed
+            if model.focus == FocusPane::Inspector
+                && model.inspector_tab == InspectorTab::Assistant =>
+        {
+            // In the assistant tab, `x` dismisses the selected draft comment.
+            if let Some(proposal) = model.assistant.proposals.get(model.inspector_cursor) {
+                effects.push(Effect::DismissProposal { id: proposal.id });
+            }
+        }
+        Msg::ToggleHunkReviewed => {
+            if let (Some(focused), Some(h_idx)) = (&model.focused, model.current_hunk_index()) {
+                let cur = focused
+                    .hunk_statuses
+                    .get(h_idx)
+                    .copied()
+                    .unwrap_or(DerivedStatus::Unreviewed);
+                let next = if cur == DerivedStatus::Reviewed {
+                    ReviewStatus::Unreviewed
+                } else {
+                    ReviewStatus::Reviewed
+                };
+                effects.push(Effect::PersistHunkStatus {
+                    stat: focused.stat.clone(),
+                    hunk_index: h_idx,
+                    status: next,
+                });
+            }
+        }
+        Msg::FlagHunk => {
+            if let (Some(focused), Some(h_idx)) = (&model.focused, model.current_hunk_index()) {
+                effects.push(Effect::PersistHunkStatus {
+                    stat: focused.stat.clone(),
+                    hunk_index: h_idx,
+                    status: ReviewStatus::Flagged,
+                });
+            }
+        }
+        Msg::CycleDiffLayout => {
+            model.diff_layout = model.diff_layout.next();
+            model.rebuild_diff_rows();
+        }
+        Msg::ToggleIgnoreWhitespace => {
+            model.diff_opts.ignore_whitespace = !model.diff_opts.ignore_whitespace;
+            if let Some(focused) = &model.focused {
+                model.file_seq += 1;
+                effects.push(model.load_file_effect(focused.stat.clone()));
+            }
+        }
+        Msg::ToggleSoftWrap => {
+            model.soft_wrap = !model.soft_wrap;
+        }
+        Msg::ExpandContext20 => {
+            let gap_idx = match model.diff_rows.get(model.diff_cursor) {
+                Some(DiffVisualRow::ExpandGap { gap_index, .. }) => *gap_index,
+                _ => model.current_hunk_index().unwrap_or(0),
+            };
+            *model.diff_opts.expanded_gaps.entry(gap_idx).or_insert(0) += 20;
+            if let Some(focused) = &model.focused {
+                model.file_seq += 1;
+                effects.push(model.load_file_effect(focused.stat.clone()));
+            }
+        }
+        Msg::ToggleFullFileContext => {
+            model.diff_opts.expand_all_context = !model.diff_opts.expand_all_context;
+            if let Some(focused) = &model.focused {
+                model.file_seq += 1;
+                effects.push(model.load_file_effect(focused.stat.clone()));
+            }
+        }
+        Msg::ForceLoadLargeFile => {
+            if model.main_view_mode == MainViewMode::Source {
+                if let Some(sv) = &model.source_view
+                    && sv.blob.truncated
+                {
+                    // For this file from here on, not for this one load.
+                    model.whole_files.ask(&sv.path);
+                    model.file_seq += 1;
+                    model.loading_file = true;
+                    effects.push(model.load_source_effect(sv.path.clone()));
+                }
+            } else if let Some(focused) = &model.focused
+                && focused.diff.truncated
+            {
+                model.whole_files.ask(&focused.stat.path);
+                model.file_seq += 1;
+                model.loading_file = true;
+                effects.push(model.load_file_effect(focused.stat.clone()));
+            }
+        }
+        Msg::CycleNavMode => {
+            model.nav_mode = model.nav_mode.next();
+            model.rebuild_nav_rows();
+        }
+        Msg::ToggleNavScope => {
+            model.nav_scope = model.nav_scope.toggle();
+            if model.nav_scope == NavScope::AllFiles && !model.repo_files_loaded {
+                effects.push(Effect::RequestRepoFiles);
+            }
+            model.rebuild_nav_rows();
+        }
+        Msg::ToggleDiffSource if model.shows_submodule_pointer() => {
+            model.status_message =
+                Some("A submodule has no file to show: only its pointer changed.".to_string());
+        }
+        Msg::ToggleDiffSource => {
+            if let Some(path) = model.focused_path.clone() {
+                match model.main_view_mode {
+                    MainViewMode::Diff => {
+                        model.file_seq += 1;
+                        model.loading_file = true;
+                        effects.push(model.load_source_effect(path));
+                    }
+                    MainViewMode::Source => {
+                        if let Some(entry) =
+                            model.entries.iter().find(|e| e.stat.path == path).cloned()
+                        {
+                            model.file_seq += 1;
+                            model.loading_file = true;
+                            effects.push(model.load_file_effect(entry.stat));
+                        } else {
+                            model.status_message =
+                                Some("File is unchanged in active diff target.".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Msg::ToggleFilterUnreviewed => {
+            model.nav_filter = if model.nav_filter == NavFilter::UnreviewedOnly {
+                NavFilter::All
+            } else {
+                NavFilter::UnreviewedOnly
+            };
+            model.rebuild_nav_rows();
+        }
+        Msg::ToggleFilterFlagged => {
+            model.nav_filter = if model.nav_filter == NavFilter::FlaggedOrStaleOnly {
+                NavFilter::All
+            } else {
+                NavFilter::FlaggedOrStaleOnly
+            };
+            model.rebuild_nav_rows();
+        }
+        Msg::OpenCommentComposer => {
+            let path = model.focused_path.clone();
+            // The line and the hunk are of the file in the pane. While the selected file is
+            // another one, they would anchor the comment in a file the rows are not of.
+            if let Some(selected) = &path
+                && model.shown_path() != Some(selected.as_str())
+            {
+                model.status_message = Some(if model.loading_file {
+                    format!("Still loading {selected}.")
+                } else {
+                    format!("{selected} is not loaded.")
+                });
+                return effects;
+            }
+            let (side, start_line, hunk_idx) = model.comment_anchor();
+            let hunk_hash = hunk_idx.and_then(|idx| {
+                model
+                    .focused
+                    .as_ref()
+                    .and_then(|f| f.diff.hunks.get(idx))
+                    .map(|h| h.hunk_hash.clone())
+            });
+            let snippet = hunk_idx.and_then(|idx| {
+                model
+                    .focused
+                    .as_ref()
+                    .and_then(|f| f.diff.snippet_for_hunk(idx, 6))
+            });
+            let anchor_kind = if path.is_none() {
+                AnchorKind::Branch
+            } else if start_line.is_some() {
+                AnchorKind::Line
+            } else if hunk_hash.is_some() {
+                AnchorKind::Hunk
+            } else {
+                AnchorKind::File
+            };
+            model.overlay = Overlay::CommentComposer {
+                path,
+                anchor_kind,
+                side,
+                start_line,
+                hunk_hash,
+                snippet,
+                tag: CommentTag::Change,
+                body: String::new(),
+            };
+        }
+        Msg::OpenModeSwitcher => {
+            let options = mode_switcher_options(model);
+            let selected = options
+                .iter()
+                .position(|(_, t)| t == &model.target)
+                .unwrap_or(0);
+            model.overlay = Overlay::ModeSwitcher { selected, options };
+        }
+        Msg::OpenPullRequestPrompt => {
+            // In a pull request review the prompt starts with that pull request, so opening
+            // it again (which fetches its new commits) is `#` and Enter.
+            let input = if model.target.is_checked_out() {
+                String::new()
+            } else {
+                reopen_reference(model.external.pull_request.as_ref()).unwrap_or_default()
+            };
+            model.overlay = Overlay::OpenPullRequest {
+                input,
+                error: None,
+                fetching: None,
+            };
+        }
+        // On the list of the AST Symbols tab `/` filters that list instead.
+        Msg::OpenFuzzyJump if model.symbol_list_focused() => {
+            crate::symbols_view::update_filter(model, SymbolFilterMsg::Focus, &mut effects);
+        }
+        Msg::SymbolFilter(filter_msg) => {
+            crate::symbols_view::update_filter(model, filter_msg, &mut effects);
+        }
+        Msg::OpenFuzzyJump => {
+            let items = model.build_fuzzy_items("");
+            model.overlay = Overlay::FuzzyJump {
+                query: String::new(),
+                selected: 0,
+                items,
+            };
+        }
+        Msg::OpenThemePicker => {
+            let auto_target = if model.terminal_dark { "dark" } else { "light" };
+            let mut options = vec![(
+                "auto".to_string(),
+                format!("Auto (Terminal -> {auto_target})"),
+            )];
+            for t in model.theme_registry.list() {
+                options.push((
+                    t.id.clone(),
+                    format!("{} [{}]", t.label, t.appearance.label()),
+                ));
+            }
+            let current_norm = model.theme_spec.trim().to_ascii_lowercase();
+            let selected = options
+                .iter()
+                .position(|(id, _)| id == &current_norm || id == &model.theme.id)
+                .unwrap_or(0);
+            model.overlay = Overlay::ThemePicker {
+                selected,
+                previous_spec: model.theme_spec.clone(),
+                options,
+            };
+        }
+        Msg::OpenSettings => {
+            let st = SettingsOverlayState::from_model(model);
+            model.overlay = Overlay::Settings(Box::new(st));
+            effects.push(Effect::LoadPatterns);
+        }
+        Msg::OpenInEditor if model.shows_submodule_path() => {
+            model.status_message =
+                Some("A submodule has no file to open in an editor.".to_string());
+        }
+        Msg::OpenInEditor => {
+            if let Some(ref rel) = model.focused_path {
+                let (_, line) = model.current_cursor_line();
+                effects.push(Effect::OpenInEditor {
+                    path: model.context.workdir.join(rel),
+                    line: line.unwrap_or(1),
+                });
+            }
+        }
+        Msg::RequestReload => {
+            model.reload_seq += 1;
+            model.dirty_banner = false;
+            model.status_message = Some("Reloading repository...".to_string());
+            effects.push(Effect::RequestReload);
+        }
+        Msg::SyncExternal => {
+            model.syncing_external = true;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::PrAndIssues;
+            model.status_message = Some("Syncing GitHub PR & Atlassian issues...".to_string());
+            effects.push(Effect::SyncExternal);
+        }
+        Msg::OpenPublishReview => {
+            if let Some(ref pr) = model.external.pull_request {
+                let preview = build_publish_request_from_comments(
+                    pr.number,
+                    ReviewVerdict::Comment,
+                    "",
+                    &model.all_comments,
+                );
+                model.overlay = Overlay::PublishReview {
+                    pr_number: pr.number,
+                    pr_title: pr.title.clone(),
+                    verdict: ReviewVerdict::Comment,
+                    summary_body: String::new(),
+                    draft_inline_count: preview.comments.len(),
+                };
+            } else {
+                model.status_message = Some(
+                    "No cached PR for this branch — press S to sync GitHub PR first.".to_string(),
+                );
+            }
+        }
+        Msg::ResolveSelectedComment => {
+            if model.focus == FocusPane::Inspector
+                && model.inspector_tab == InspectorTab::Comments
+                && let Some(c) = model.all_comments.get(model.inspector_cursor)
+                && c.state != CommentState::Resolved
+            {
+                effects.push(Effect::ResolveComment { comment_id: c.id });
+            }
+        }
+        Msg::ReopenSelectedComment => {
+            if model.focus == FocusPane::Inspector
+                && model.inspector_tab == InspectorTab::Comments
+                && let Some(c) = model.all_comments.get(model.inspector_cursor)
+                && c.state != CommentState::Open
+            {
+                effects.push(Effect::ReopenComment { comment_id: c.id });
+            }
+        }
+        Msg::CopyLink => match model.focused_reference() {
+            Some((_, Some(url))) => effects.push(Effect::CopyText(url)),
+            Some((label, None)) => {
+                model.status_message = Some(format!("{label} has no link to copy."));
+            }
+            None => model.status_message = Some(REFERENCE_KEY_HINT.to_string()),
+        },
+        Msg::PinIssue => match model.focused_pr_tab_item() {
+            Some(PrTabItem::Issue(idx)) => {
+                let rows = model.external.issue_rows();
+                if let Some(row) = rows.get(idx) {
+                    let pin = if row.pinned {
+                        IssuePin::Auto
+                    } else {
+                        IssuePin::Pinned(row.key.to_string())
+                    };
+                    model.status_message = Some(match &pin {
+                        IssuePin::Pinned(key) => format!("Pinned {key} as the primary issue."),
+                        _ => "Primary issue is deduced again.".to_string(),
+                    });
+                    effects.push(Effect::SetIssuePin(pin));
+                }
+            }
+            _ => model.status_message = Some(REFERENCE_KEY_HINT.to_string()),
+        },
+        Msg::ClearIssue => {
+            if model.focus == FocusPane::Inspector
+                && model.inspector_tab == InspectorTab::PrAndIssues
+            {
+                let pin = if model.external.issue_pin == IssuePin::Cleared {
+                    IssuePin::Auto
+                } else {
+                    IssuePin::Cleared
+                };
+                model.status_message = Some(match pin {
+                    IssuePin::Cleared => "This review has no primary issue now.".to_string(),
+                    _ => "Primary issue is deduced again.".to_string(),
+                });
+                effects.push(Effect::SetIssuePin(pin));
+            } else {
+                model.status_message = Some(REFERENCE_KEY_HINT.to_string());
+            }
+        }
+        _ => {}
+    }
+
+    effects
+}
+
+fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    if matches!(model.overlay, Overlay::CrashReport { .. }) {
+        return crate::crash_view::handle(model, msg);
+    }
+    match &mut model.overlay {
+        Overlay::None | Overlay::CrashReport { .. } => {}
+        Overlay::Help => match msg {
+            Msg::OverlayCancel | Msg::ToggleHelp | Msg::Quit | Msg::OverlayConfirm => {
+                model.overlay = Overlay::None;
+            }
+            _ => {}
+        },
+        Overlay::ModeSwitcher { selected, options } => match msg {
+            Msg::OverlayCancel | Msg::Quit => model.overlay = Overlay::None,
+            Msg::MoveDown => {
+                if *selected + 1 < options.len() {
+                    *selected += 1;
+                }
+            }
+            Msg::MoveUp => {
+                *selected = selected.saturating_sub(1);
+            }
+            Msg::OverlayConfirm | Msg::SelectOrActivate => {
+                if let Some((_, target)) = options.get(*selected).cloned() {
+                    model.overlay = Overlay::None;
+                    if target.range_head() != model.target.range_head() {
+                        // Another review, with its own session, comments and conversation.
+                        effects.push(Effect::SwitchReview {
+                            target,
+                            notice: None,
+                        });
+                    } else {
+                        model.target = target;
+                        model.reload_seq += 1;
+                        effects.push(Effect::RequestReload);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Overlay::FuzzyJump {
+            query,
+            selected,
+            items,
+        } => match msg {
+            Msg::OverlayCancel => model.overlay = Overlay::None,
+            // `Tab` / `Shift+Tab` are the next and the previous result, like the arrows: the
+            // query line is the only field, so there is nowhere else for them to go.
+            Msg::MoveDown | Msg::OverlayTab => {
+                if *selected + 1 < items.len() {
+                    *selected += 1;
+                }
+            }
+            Msg::MoveUp | Msg::OverlayBackTab => {
+                *selected = selected.saturating_sub(1);
+            }
+            Msg::OverlayChar(ch) => {
+                query.push(ch);
+                let q = query.clone();
+                let new_items = model.build_fuzzy_items(&q);
+                if let Overlay::FuzzyJump {
+                    selected, items, ..
+                } = &mut model.overlay
+                {
+                    *items = new_items;
+                    *selected = 0;
+                }
+            }
+            Msg::OverlayBackspace => {
+                query.pop();
+                let q = query.clone();
+                let new_items = model.build_fuzzy_items(&q);
+                if let Overlay::FuzzyJump {
+                    selected, items, ..
+                } = &mut model.overlay
+                {
+                    *items = new_items;
+                    *selected = 0;
+                }
+            }
+            Msg::OverlayConfirm | Msg::SelectOrActivate => {
+                if let Some(chosen) = items.get(*selected).cloned() {
+                    model.overlay = Overlay::None;
+                    if let Some(pos) = model.nav_rows.iter().position(|r| match r {
+                        NavRow::File { entry_idx, .. } => {
+                            model.entries[*entry_idx].stat.path == chosen.path
+                        }
+                        NavRow::RepoFile { path, .. } => *path == chosen.path,
+                        _ => false,
+                    }) {
+                        model.nav_cursor = pos;
+                    }
+                    if model.focused_path.as_deref() != Some(chosen.path.as_str()) {
+                        if let Some(entry) = model
+                            .entries
+                            .iter()
+                            .find(|e| e.stat.path == chosen.path)
+                            .cloned()
+                        {
+                            model.focused_path = Some(chosen.path);
+                            model.diff_opts.expanded_gaps.clear();
+                            model.file_seq += 1;
+                            model.loading_file = true;
+                            effects.push(model.load_file_effect(entry.stat));
+                        } else {
+                            model.focused_path = Some(chosen.path.clone());
+                            model.file_seq += 1;
+                            model.loading_file = true;
+                            effects.push(model.load_source_effect(chosen.path));
+                        }
+                    } else if let Some(ln) = chosen.line {
+                        model.jump_to_line(ln);
+                    }
+                    model.focus = FocusPane::Diff;
+                }
+            }
+            _ => {}
+        },
+        Overlay::CommentComposer {
+            path,
+            anchor_kind,
+            side,
+            start_line,
+            hunk_hash,
+            snippet,
+            tag,
+            body,
+        } => match msg {
+            Msg::OverlayCancel => model.overlay = Overlay::None,
+            Msg::OverlayTab => *tag = tag.next(),
+            Msg::OverlayChar(ch) => body.push(ch),
+            Msg::OverlayBackspace => {
+                body.pop();
+            }
+            Msg::OverlayConfirm => {
+                let trimmed = body.trim().to_string();
+                if !trimmed.is_empty() {
+                    let new_comment = NewComment {
+                        session_id: model.session_id,
+                        path: path.clone(),
+                        anchor_kind: *anchor_kind,
+                        side: *side,
+                        start_line: *start_line,
+                        end_line: *start_line,
+                        hunk_hash: hunk_hash.clone(),
+                        tag: *tag,
+                        body: trimmed,
+                        snippet: snippet.clone(),
+                    };
+                    model.overlay = Overlay::None;
+                    effects.push(Effect::PersistNewComment {
+                        comment: new_comment,
+                    });
+                }
+            }
+            _ => {}
+        },
+        Overlay::PublishReview {
+            pr_number,
+            verdict,
+            summary_body,
+            ..
+        } => match msg {
+            Msg::OverlayCancel => model.overlay = Overlay::None,
+            Msg::OverlayTab => *verdict = verdict.next(),
+            Msg::OverlayChar(ch) => summary_body.push(ch),
+            Msg::OverlayBackspace => {
+                summary_body.pop();
+            }
+            Msg::OverlayConfirm => {
+                let request = build_publish_request_from_comments(
+                    *pr_number,
+                    *verdict,
+                    summary_body,
+                    &model.all_comments,
+                );
+                model.overlay = Overlay::None;
+                model.status_message = Some(format!(
+                    "Publishing {} review to PR #{}...",
+                    request.verdict.label(),
+                    request.pr_number
+                ));
+                effects.push(Effect::PublishPrReview { request });
+            }
+            _ => {}
+        },
+        Overlay::ThemePicker {
+            selected,
+            previous_spec,
+            options,
+        } => match msg {
+            Msg::OverlayCancel | Msg::Quit => {
+                let prev = previous_spec.clone();
+                model.overlay = Overlay::None;
+                model.apply_theme_spec(&prev);
+            }
+            Msg::MoveDown => {
+                if *selected + 1 < options.len() {
+                    *selected += 1;
+                    let spec = options[*selected].0.clone();
+                    model.apply_theme_spec(&spec);
+                }
+            }
+            Msg::MoveUp => {
+                if *selected > 0 {
+                    *selected -= 1;
+                    let spec = options[*selected].0.clone();
+                    model.apply_theme_spec(&spec);
+                }
+            }
+            Msg::OverlayConfirm | Msg::SelectOrActivate => {
+                if let Some((spec, _)) = options.get(*selected).cloned() {
+                    model.overlay = Overlay::None;
+                    model.apply_theme_spec(&spec);
+                    model.status_message = Some(format!("Theme: {}", model.theme.label));
+                }
+            }
+            _ => {}
+        },
+        Overlay::DefinitionPicker {
+            matches,
+            selected,
+            peek_only,
+            ..
+        } => match msg {
+            Msg::OverlayCancel | Msg::Quit => model.overlay = Overlay::None,
+            Msg::MoveDown => {
+                if *selected + 1 < matches.len() {
+                    *selected += 1;
+                }
+            }
+            Msg::MoveUp => {
+                *selected = selected.saturating_sub(1);
+            }
+            Msg::OpenInEditor => {
+                if let Some(chosen) = matches.get(*selected).cloned() {
+                    let full_path = model.context.workdir.join(&chosen.path);
+                    model.overlay = Overlay::None;
+                    effects.push(Effect::OpenInEditor {
+                        path: full_path,
+                        line: chosen.line.max(1),
+                    });
+                }
+            }
+            Msg::OverlayConfirm | Msg::SelectOrActivate => {
+                let peek = *peek_only;
+                if let Some(chosen) = matches.get(*selected).cloned() {
+                    model.overlay = Overlay::None;
+                    if peek || !chosen.is_changed_file {
+                        model.nav_seq += 1;
+                        effects.push(Effect::LoadPeekSnippet {
+                            seq: model.nav_seq,
+                            target: Box::new(chosen),
+                        });
+                    } else {
+                        navigate_to_location(
+                            model,
+                            chosen.path,
+                            chosen.line,
+                            chosen.side,
+                            None,
+                            true,
+                            &mut effects,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        },
+        Overlay::DefinitionPeek { snippet, scroll } => match msg {
+            Msg::OverlayCancel | Msg::Quit | Msg::PeekDefinition => {
+                model.overlay = Overlay::None;
+            }
+            Msg::MoveDown => {
+                if *scroll + 1 < snippet.lines.len() {
+                    *scroll += 1;
+                }
+            }
+            Msg::MoveUp => {
+                *scroll = scroll.saturating_sub(1);
+            }
+            Msg::OpenInEditor => {
+                let full_path = model.context.workdir.join(&snippet.path);
+                let line = snippet.target_line.max(1);
+                model.overlay = Overlay::None;
+                effects.push(Effect::OpenInEditor {
+                    path: full_path,
+                    line,
+                });
+            }
+            Msg::OverlayConfirm | Msg::SelectOrActivate | Msg::GoToDefinition => {
+                let sym = snippet.symbol.clone();
+                if sym.is_changed_file {
+                    model.overlay = Overlay::None;
+                    navigate_to_location(
+                        model,
+                        sym.path,
+                        sym.line,
+                        sym.side,
+                        None,
+                        true,
+                        &mut effects,
+                    );
+                } else {
+                    let full_path = model.context.workdir.join(&sym.path);
+                    model.overlay = Overlay::None;
+                    effects.push(Effect::OpenInEditor {
+                        path: full_path,
+                        line: sym.line.max(1),
+                    });
+                }
+            }
+            _ => {}
+        },
+        Overlay::Settings(_) => {
+            let Overlay::Settings(mut st) = std::mem::replace(&mut model.overlay, Overlay::None)
+            else {
+                return effects;
+            };
+
+            if st.searching {
+                match msg {
+                    Msg::OverlayCancel => {
+                        st.searching = false;
+                        st.search_query.clear();
+                    }
+                    Msg::OverlayConfirm => {
+                        st.searching = false;
+                    }
+                    Msg::OverlayChar(ch) => {
+                        st.search_query.push(ch);
+                    }
+                    Msg::OverlayBackspace => {
+                        st.search_query.pop();
+                    }
+                    _ => {}
+                }
+                model.overlay = Overlay::Settings(st);
+                return effects;
+            }
+
+            if st.confirm_remove.is_some() {
+                // Only Enter removes; Esc keeps the pattern and every other key waits.
+                match msg {
+                    Msg::OverlayConfirm => {
+                        effects.extend(st.confirm_remove_pattern().map(pattern_effect));
+                    }
+                    Msg::OverlayCancel | Msg::Quit => st.confirm_remove = None,
+                    _ => {}
+                }
+                model.overlay = Overlay::Settings(st);
+                return effects;
+            }
+
+            if st.editing.is_some() {
+                match msg {
+                    Msg::OverlayCancel => {
+                        st.cancel_text_edit();
+                    }
+                    Msg::OverlayChar(ch) => {
+                        if let Some(ref mut edit) = st.editing {
+                            edit.buffer.push(ch);
+                        }
+                    }
+                    Msg::OverlayBackspace => {
+                        if let Some(ref mut edit) = st.editing {
+                            edit.buffer.pop();
+                        }
+                    }
+                    Msg::OverlayConfirm => {
+                        if let Some(change) = st.commit_text_edit(model) {
+                            effects.push(Effect::ApplyPatternChange(change));
+                        }
+                        model.apply_settings_preview(&st.draft, &mut effects);
+                    }
+                    _ => {}
+                }
+                model.overlay = Overlay::Settings(st);
+                return effects;
+            }
+
+            match msg {
+                Msg::SettingsStartSearch => {
+                    st.searching = true;
+                }
+                Msg::OverlayCancel | Msg::Quit => {
+                    if !st.search_query.is_empty() {
+                        st.search_query.clear();
+                        model.overlay = Overlay::Settings(st);
+                        return effects;
+                    }
+                    // Revert all live previews without shifting viewport scroll.
+                    model.config = st.original;
+                    model.apply_theme_spec(&st.original_theme_spec);
+                    model.inspector_open = st.original_inspector_open;
+                    model.soft_wrap = st.original_soft_wrap;
+                    let diff_changed = model.diff_opts != st.original_diff_opts;
+                    model.diff_opts = st.original_diff_opts;
+                    if diff_changed && let Some(focused) = &model.focused {
+                        model.file_seq += 1;
+                        effects.push(model.load_file_effect(focused.stat.clone()));
+                    } else if model.focused.is_some() {
+                        model.rebuild_diff_rows();
+                    }
+                    model.status_message = Some(if st.patterns.changed {
+                        // Patterns are stored when they are changed: Cancel leaves them.
+                        format!(
+                            "Settings canceled (changes reverted). {}",
+                            autolink_settings::CANCEL_NOTE
+                        )
+                    } else {
+                        "Settings canceled (changes reverted).".to_string()
+                    });
+                    return effects;
+                }
+                Msg::OverlayTab | Msg::OverlayBackTab => {
+                    st.section = if matches!(msg, Msg::OverlayTab) {
+                        st.section.next()
+                    } else {
+                        st.section.prev()
+                    };
+                    st.field_index = 0;
+                    // Another process may have changed the patterns since they were read.
+                    if st.section == SettingsSection::Patterns {
+                        effects.push(Effect::LoadPatterns);
+                    }
+                }
+                // The patterns section is outside the draft: its keys write to the
+                // repository, or say why the draft's own actions do nothing here.
+                Msg::MoveLeft | Msg::MoveRight if st.section == SettingsSection::Patterns => {
+                    effects.extend(st.toggle_pattern_reference().map(pattern_effect));
+                }
+                Msg::OverlayConfirm | Msg::SelectOrActivate
+                    if st.section == SettingsSection::Patterns =>
+                {
+                    let request = st.activate_pattern();
+                    if request == Some(PatternRequest::Import) {
+                        model.pattern_import_running = true;
+                    }
+                    effects.extend(request.map(pattern_effect));
+                }
+                Msg::SettingsResetField if st.section == SettingsSection::Patterns => {
+                    if !st.ask_remove_pattern() {
+                        model.status_message =
+                            Some("Move to a pattern to remove it with d.".to_string());
+                    }
+                }
+                Msg::SettingsRevertField if st.section == SettingsSection::Patterns => {
+                    model.status_message = Some(autolink_settings::REVERT_NOTE.to_string());
+                }
+                Msg::SettingsResetSection if st.section == SettingsSection::Patterns => {
+                    model.status_message = Some(autolink_settings::RESET_NOTE.to_string());
+                }
+                Msg::MoveDown => {
+                    let count = st.field_count();
+                    if count > 0 && st.field_index + 1 < count {
+                        st.field_index += 1;
+                    }
+                }
+                Msg::MoveUp => {
+                    st.field_index = st.field_index.saturating_sub(1);
+                }
+                Msg::MoveLeft => {
+                    st.step_field(model, -1);
+                    model.apply_settings_preview(&st.draft, &mut effects);
+                }
+                Msg::MoveRight => {
+                    st.step_field(model, 1);
+                    model.apply_settings_preview(&st.draft, &mut effects);
+                }
+                Msg::OverlayConfirm | Msg::SelectOrActivate => {
+                    st.activate_field(model);
+                    model.apply_settings_preview(&st.draft, &mut effects);
+                }
+                Msg::SettingsResetField => {
+                    if let Some(id) = st.restore_selected_setting(model, false) {
+                        model.apply_settings_preview(&st.draft, &mut effects);
+                        model.status_message =
+                            Some(format!("Reset {id} to its default (press s to save)."));
+                    }
+                }
+                Msg::SettingsRevertField => {
+                    if let Some(id) = st.restore_selected_setting(model, true) {
+                        model.apply_settings_preview(&st.draft, &mut effects);
+                        model.status_message = Some(format!("Reverted {id} to its saved value."));
+                    }
+                }
+                Msg::SettingsResetSection => {
+                    st.reset_section(model);
+                    model.apply_settings_preview(&st.draft, &mut effects);
+                    model.status_message = Some(format!(
+                        "{} reset to defaults (press s to save).",
+                        st.section.label()
+                    ));
+                }
+                Msg::SettingsResetDefaults => {
+                    st.reset_to_defaults(model);
+                    model.apply_settings_preview(&st.draft, &mut effects);
+                    model.status_message =
+                        Some("Draft reset to defaults (press s to save).".to_string());
+                }
+                Msg::SettingsSave => {
+                    st.revalidate(model);
+                    if let Some(first_err) = st.validation_errors.first() {
+                        model.status_message = Some(format!(
+                            "Cannot save ({}): {}",
+                            first_err.field, first_err.message
+                        ));
+                    } else {
+                        let saved = st.draft.clone();
+                        // A saved default replaces what the session remembered.
+                        if model.config.diff.preview != saved.diff.preview {
+                            model.preview.modes = saved.diff.preview;
+                        }
+                        model.config = saved.clone();
+                        model.apply_settings_preview(&saved, &mut effects);
+                        model.status_message = Some("Saving settings...".to_string());
+                        effects.push(Effect::SaveConfig(Box::new(saved)));
+                        return effects;
+                    }
+                }
+                _ => {}
+            }
+            model.overlay = Overlay::Settings(st);
+        }
+        Overlay::OpenPullRequest {
+            input,
+            error,
+            fetching,
+        } => {
+            if fetching.is_some() {
+                // Nothing to type while it is being fetched; Esc stops it.
+                if matches!(msg, Msg::OverlayCancel | Msg::Quit) {
+                    model.overlay = Overlay::None;
+                    model.status_message = Some("Stopped fetching the pull request.".to_string());
+                    effects.push(Effect::CancelOpenPullRequest);
+                }
+                return effects;
+            }
+            match msg {
+                Msg::OverlayCancel => model.overlay = Overlay::None,
+                Msg::OverlayChar(ch) => {
+                    input.push(ch);
+                    *error = None;
+                }
+                Msg::OverlayBackspace => {
+                    input.pop();
+                    *error = None;
+                }
+                Msg::OverlayConfirm => match input.parse::<PullRequestRef>() {
+                    Ok(reference) => {
+                        *error = None;
+                        *fetching = Some(reference.to_string());
+                        effects.push(Effect::OpenPullRequest { reference });
+                    }
+                    Err(e) => *error = Some(e.to_string()),
+                },
+                _ => {}
+            }
+        }
+        Overlay::AssistantPrompt { input, quick } => match msg {
+            Msg::OverlayCancel => model.overlay = Overlay::None,
+            Msg::OverlayChar(ch) => input.push(ch),
+            Msg::OverlayBackspace => {
+                input.pop();
+            }
+            Msg::OverlayTab | Msg::MoveDown | Msg::OverlayBackTab | Msg::MoveUp => {
+                // Step through the quick actions that apply to what is focused, filling the
+                // question box with the selected one.
+                let backwards = matches!(msg, Msg::OverlayBackTab | Msg::MoveUp);
+                let current = *quick;
+                let ctx = model.assistant_context();
+                let available: Vec<(usize, String)> = QuickAction::ALL
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, action)| action.prompt(&ctx).map(|p| (i, p)))
+                    .collect();
+                if !available.is_empty() {
+                    let pos = current.and_then(|c| available.iter().position(|(i, _)| *i == c));
+                    let next = match (pos, backwards) {
+                        (None, false) => 0,
+                        (None, true) => available.len() - 1,
+                        (Some(p), false) => (p + 1) % available.len(),
+                        (Some(p), true) => (p + available.len() - 1) % available.len(),
+                    };
+                    let (index, prompt) = available[next].clone();
+                    model.overlay = Overlay::AssistantPrompt {
+                        input: prompt,
+                        quick: Some(index),
+                    };
+                }
+            }
+            Msg::OverlayConfirm => {
+                let question = input.trim().to_string();
+                if !question.is_empty() {
+                    let message = model.assistant_context().question(&question);
+                    model.overlay = Overlay::None;
+                    model.assistant.begin_turn(&question);
+                    model.assistant_scroll = 0;
+                    model.status_message = Some("Asking the assistant...".to_string());
+                    effects.push(Effect::AssistantSend {
+                        message: Box::new(message),
+                    });
+                }
+            }
+            _ => {}
+        },
+    }
+    effects
+}
+
+pub(crate) fn navigate_to_location(
+    model: &mut AppModel,
+    path: String,
+    line: u32,
+    side: DiffSide,
+    scroll_override: Option<usize>,
+    record_history: bool,
+    effects: &mut Vec<Effect>,
+) {
+    navigate(
+        model,
+        path,
+        (line, side),
+        scroll_override,
+        record_history,
+        false,
+        effects,
+    );
+}
+
+/// [`navigate_to_location`]; with `in_diff`, a changed file is shown as its diff also when it
+/// is open in Source view, as a comment is: the Source view does not show comments.
+fn navigate(
+    model: &mut AppModel,
+    path: String,
+    (line, side): (u32, DiffSide),
+    scroll_override: Option<usize>,
+    record_history: bool,
+    in_diff: bool,
+    effects: &mut Vec<Effect>,
+) {
+    if record_history && let Some(cur) = model.current_jump_location() {
+        model.jump_history.push(cur);
+    }
+
+    let changed = model.entries.iter().find(|e| e.stat.path == path).cloned();
+    // The Source view shows the new version only: a line of the old side is a line of the diff.
+    let needs_diff = model.main_view_mode == MainViewMode::Source
+        && (side == DiffSide::Old || in_diff)
+        && changed.is_some();
+
+    if model.focused_path.as_deref() == Some(path.as_str()) && !needs_diff {
+        if model.jump_to_line_on_side(line, side, scroll_override) {
+            model.focus = FocusPane::Diff;
+            model.status_message = Some(format!("Jumped to {path}:{line}"));
+        } else if model.main_view_mode == MainViewMode::Diff
+            && let Some(stat) = model
+                .focused
+                .as_ref()
+                .filter(|f| f.stat.path == path)
+                .map(|f| f.stat.clone())
+        {
+            model.diff_opts.expand_all_context = true;
+            model.pending_jump = Some((path.clone(), line, side, scroll_override));
+            model.file_seq += 1;
+            model.loading_file = true;
+            model.focus = FocusPane::Diff;
+            effects.push(model.load_file_effect(stat));
+            model.status_message = Some(format!("Expanding context for {path}:{line}…"));
+        } else if model.main_view_mode == MainViewMode::Source
+            && !model.source_view.as_ref().is_some_and(|s| s.blob.truncated)
+        {
+            // The Source view has every line of the file: this one is not in it.
+            model.status_message = Some(comment_location::missing_line_message(&path, side, line));
+        }
+        return;
+    }
+
+    if let Some(pos) = model.nav_rows.iter().position(|r| match r {
+        NavRow::File { entry_idx, .. } => model.entries[*entry_idx].stat.path == path,
+        _ => false,
+    }) {
+        model.nav_cursor = pos;
+    }
+
+    if let Some(entry) = changed {
+        model.focused_path = Some(path.clone());
+        model.diff_opts.expanded_gaps.clear();
+        model.diff_opts.expand_all_context = false;
+        model.pending_jump = Some((path.clone(), line, side, scroll_override));
+        model.file_seq += 1;
+        model.loading_file = true;
+        model.focus = FocusPane::Diff;
+        effects.push(model.load_file_effect(entry.stat));
+        model.status_message = Some(format!("Jumped to {path}:{line}"));
+    } else {
+        // A file that is not in the diff is read in Source view: its symbols and the jump
+        // history lead here.
+        model.focused_path = Some(path.clone());
+        model.pending_jump = Some((path.clone(), line, side, scroll_override));
+        model.file_seq += 1;
+        model.loading_file = true;
+        model.focus = FocusPane::Diff;
+        effects.push(model.load_source_effect(path.clone()));
+        model.status_message = Some(format!("Jumped to {path}:{line}"));
+    }
+}
+
+/// Gives the diff pane the diff of the changed file `stat`, when it does not show it already.
+fn show_changed_file(model: &mut AppModel, stat: FileChangeStat, effects: &mut Vec<Effect>) {
+    let shown = model.focused_path.as_deref() == Some(stat.path.as_str())
+        && model.main_view_mode == MainViewMode::Diff;
+    if !shown {
+        model.focused_path = Some(stat.path.clone());
+        model.diff_opts.expanded_gaps.clear();
+        model.diff_opts.expand_all_context = false;
+        model.file_seq += 1;
+        model.loading_file = true;
+        effects.push(model.load_file_effect(stat));
+    }
+    model.focus = FocusPane::Diff;
+}
+
+/// `Enter` in the Comments tab: goes to the comment's line in the diff of its file through
+/// the jump the symbols use (`Ctrl-o` goes back), or says why it cannot: a comment on the
+/// branch, a file that is not among the changes, a
+/// line the file does not have, or a hunk that has changed since.
+fn jump_to_comment(model: &mut AppModel, comment: &ReviewComment, effects: &mut Vec<Effect>) {
+    let anchor = Anchor::of(comment);
+    let Some(path) = anchor.path().map(str::to_string) else {
+        model.status_message = Some(comment_location::BRANCH_COMMENT_MESSAGE.to_string());
+        return;
+    };
+    let in_changes = |p: &str| model.entries.iter().any(|e| e.stat.path == p);
+    if comment_location::anchor_state(comment, in_changes) == AnchorState::NotInChanges {
+        model.status_message = Some(comment_location::not_in_changes_message(&path));
+        return;
+    }
+    let Some(stat) = model
+        .entries
+        .iter()
+        .find(|e| e.stat.path == path)
+        .map(|e| e.stat.clone())
+    else {
+        return;
+    };
+    match anchor {
+        Anchor::Lines { side, start, .. } => {
+            navigate(model, path, (start, side), None, true, true, effects);
+        }
+        Anchor::File { .. } | Anchor::Hunk { .. } => {
+            if let Some(cur) = model.current_jump_location() {
+                model.jump_history.push(cur);
+            }
+            let shown = model.focused_path.as_deref() == Some(path.as_str())
+                && model.main_view_mode == MainViewMode::Diff
+                && model.focused.as_ref().is_some_and(|f| f.stat.path == path);
+            if matches!(anchor, Anchor::Hunk { .. }) {
+                if shown {
+                    finish_hunk_comment_jump(model, comment.id, effects);
+                } else {
+                    model.pending_comment = Some((path.clone(), comment.id));
+                    show_changed_file(model, stat, effects);
+                }
+                return;
+            }
+            // Its card is the first thing in the diff.
+            if shown {
+                model.diff_cursor = 0;
+                model.diff_scroll = 0;
+            } else {
+                show_changed_file(model, stat, effects);
+            }
+            model.focus = FocusPane::Diff;
+            model.status_message = Some(format!("The comment on {path} as a whole."));
+        }
+        Anchor::Branch => {}
+    }
+}
+
+/// The diff of the file of the comment on a hunk is in the pane: the cursor goes to the
+/// hunk's first changed line, or the status line says the hunk is not there any more.
+fn finish_hunk_comment_jump(model: &mut AppModel, id: i64, effects: &mut Vec<Effect>) {
+    let Some(comment) = model.all_comments.iter().find(|c| c.id == id).cloned() else {
+        return;
+    };
+    let Some(focused) = model.focused.as_ref() else {
+        return;
+    };
+    let path = focused.stat.path.clone();
+    let stat = focused.stat.clone();
+    let found = comment_location::line_in_diff(&comment, &focused.diff);
+    match found {
+        Some((side, line)) if model.jump_to_line_on_side(line, side, None) => {
+            // The card of a hunk comment is above the hunk's lines: it comes into view too.
+            let card = model.diff_rows.iter().position(
+                |row| matches!(row, DiffVisualRow::InlineComment { comment } if comment.id == id),
+            );
+            if let Some(card) = card {
+                model.diff_scroll = model.diff_scroll.min(card);
+            }
+            model.focus = FocusPane::Diff;
+            model.status_message = Some(format!("The comment on {path}:{line}"));
+        }
+        // With the whole file as one hunk, the hunk is looked for in the usual diff.
+        _ if model.diff_opts.expand_all_context => {
+            model.diff_opts.expand_all_context = false;
+            model.diff_opts.expanded_gaps.clear();
+            model.pending_comment = Some((path, id));
+            model.file_seq += 1;
+            model.loading_file = true;
+            effects.push(model.load_file_effect(stat));
+        }
+        _ => model.status_message = Some(comment_location::missing_hunk_message(&path)),
+    }
+}
+
+/// `Enter` on a pull request thread of the PR & Jira tab: its line in the diff, when its
+/// file is among the changes and has that line; a thread on a file as a whole opens the
+/// file. A remote thread's place is never guessed: otherwise the status line says why not.
+fn jump_to_pr_thread(
+    model: &mut AppModel,
+    thread: &glintdiff_core::providers::PrReviewThread,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(stat) = model
+        .entries
+        .iter()
+        .find(|e| e.stat.path == thread.path)
+        .map(|e| e.stat.clone())
+    else {
+        model.status_message = Some(comment_location::not_in_changes_message(&thread.path));
+        return;
+    };
+    match thread.line {
+        Some(line) => navigate(
+            model,
+            thread.path.clone(),
+            (line, thread.side),
+            None,
+            true,
+            true,
+            effects,
+        ),
+        None => {
+            show_changed_file(model, stat, effects);
+            model.status_message =
+                Some(comment_location::thread_without_line_message(&thread.path));
+        }
+    }
+}
+
+fn maybe_request_selected_file(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    if let Some(entry) = model.selected_entry().cloned() {
+        if model.focused_path.as_deref() == Some(entry.stat.path.as_str())
+            && model.main_view_mode == MainViewMode::Diff
+        {
+            return;
+        }
+        model.focused_path = Some(entry.stat.path.clone());
+        model.diff_opts.expanded_gaps.clear();
+        model.diff_opts.expand_all_context = false;
+        model.file_seq += 1;
+        model.loading_file = true;
+        effects.push(model.load_file_effect(entry.stat));
+    } else if let Some(path) = model.selected_path().map(ToString::to_string) {
+        if model.focused_path.as_deref() == Some(path.as_str())
+            && model.main_view_mode == MainViewMode::Source
+        {
+            return;
+        }
+        model.focused_path = Some(path.clone());
+        model.file_seq += 1;
+        model.loading_file = true;
+        effects.push(model.load_source_effect(path));
+    }
+}
+
+fn inspector_len(model: &AppModel) -> usize {
+    match model.inspector_tab {
+        InspectorTab::AstSymbols => model.symbols.rows().len(),
+        InspectorTab::Comments => model.all_comments.len(),
+        InspectorTab::PrAndIssues => model.pr_tab_items().len(),
+        InspectorTab::Assistant => {
+            model.assistant.proposals.len() + model.assistant_citations().len()
+        }
+    }
+}
+
+/// Shown when a reference key is pressed while no reference has the cursor.
+const REFERENCE_KEY_HINT: &str =
+    "Move to a pull request or issue in the PR & Jira tab first (i, then ] and Tab).";
+
+/// The matcher of the `/` fuzzy jump, shared with the filter of the AST Symbols tab.
+fn fuzzy_match(haystack: &str, needle: &str) -> bool {
+    glintdiff_core::symbol_list::fuzzy_matches(haystack, needle)
+}

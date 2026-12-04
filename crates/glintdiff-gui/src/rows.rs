@@ -1,0 +1,2178 @@
+//! Row models of the lists that can be long: the diff, the Source view, the file navigator and
+//! the command palette.
+//!
+//! Each list is one flat sequence of rows, so a row is addressed by its index. A model holds
+//! only what says which row is where (indexes into the data in `AppState`); what a row shows
+//! is read from that data when the row is drawn. `views.rs` hands a model to Rune's virtual
+//! rows, which build the rows in view by index, so a frame costs what is on screen, not what
+//! is in the file or the change set.
+//!
+//! The models are kept in `AppState` ([`RowCache`]) and rebuilt when the data they were made
+//! from changes: whoever replaces `focused` or `source_view` calls
+//! [`AppState::main_rows_changed`], and whoever changes which files the navigator lists, or
+//! their order, calls [`AppState::nav_rows_changed`]. The small settings a model also
+//! depends on (layout, filter, mode, scope, collapsed groups, the palette's query) are
+//! compared each time, so setting one of those needs no call.
+//!
+//! Nothing in this module draws: it has no Rune types, and its tests are plain unit tests.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
+
+use glintdiff_core::classify::TriageBucket;
+use glintdiff_core::diff::{DiffLine, DiffLineKind};
+use glintdiff_core::git::{FlatTreeRow, flatten_directory_tree};
+use glintdiff_core::store::{AnchorKind, DerivedStatus, DiffSide, ReviewComment};
+use glintdiff_core::{FocusedFileView, ReviewedFileEntry};
+
+use crate::{
+    AppState, DiffLayoutMode, NavFilter, NavScope, NavViewMode, PaletteEntry, PaletteGroup,
+};
+
+// ----- The diff ---------------------------------------------------------------------------
+
+/// One row of the diff pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffRow {
+    /// A comment on the file as a whole, above the hunks. `comment` indexes
+    /// `FocusedFileView::comments`.
+    FileComment { comment: usize },
+    /// The "hidden lines" row that expands context. `gap` is the gap's index: the hunk it
+    /// stands before, or the number of hunks for the one after the last hunk.
+    Gap { gap: usize },
+    /// The header of a hunk, which is also the top of its card.
+    HunkHeader { hunk: usize },
+    /// A line of a hunk: `line` indexes `DiffHunk::lines` in the Unified layout and
+    /// `DiffHunk::side_by_side` in the Split layout.
+    Line { hunk: usize, line: usize },
+    /// A comment inside the card of hunk `hunk`: under the line it is anchored to, or, for a
+    /// comment on the hunk itself, under the hunk's header.
+    LineComment { hunk: usize, comment: usize },
+}
+
+impl DiffRow {
+    /// Whether the row is part of a hunk's card (its header, a line, a comment in the card).
+    pub fn in_card(self) -> bool {
+        matches!(
+            self,
+            Self::HunkHeader { .. } | Self::Line { .. } | Self::LineComment { .. }
+        )
+    }
+
+    /// Whether the row starts a block of its own: blocks are set apart from what is above.
+    pub fn starts_block(self) -> bool {
+        matches!(
+            self,
+            Self::FileComment { .. } | Self::Gap { .. } | Self::HunkHeader { .. }
+        )
+    }
+}
+
+/// The side and the number a line of the Unified layout is known by: a context or added line
+/// by its number in the new file, a deleted line by its number in the old one.
+pub fn unified_line_anchor(line: &DiffLine) -> (DiffSide, Option<u32>) {
+    match line.kind {
+        DiffLineKind::Context => (DiffSide::New, line.new_line.or(line.old_line)),
+        DiffLineKind::Added => (DiffSide::New, line.new_line),
+        DiffLineKind::Deleted => (DiffSide::Old, line.old_line),
+    }
+}
+
+/// The rows of the diff of one file in one layout, in the order they are shown.
+///
+/// A file that has no lines to show (a binary file, one over the size cap, a submodule
+/// pointer) has no rows: the pane shows a notice for those, and the file's comments under it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DiffRows {
+    layout: DiffLayoutMode,
+    rows: Vec<DiffRow>,
+    /// `(line number, row)` for every line of the old file that has a row, by line number.
+    old_lines: Vec<(u32, usize)>,
+    /// The same for the new file.
+    new_lines: Vec<(u32, usize)>,
+    /// `(row, n)` for a row that shows a comment on a hunk a further time: hunks with the
+    /// same changed lines have one hash, and the comment is under each. `n` counts the hunks
+    /// above that show it. By row.
+    repeats: Vec<(usize, usize)>,
+}
+
+impl DiffRows {
+    fn empty(layout: DiffLayoutMode) -> Self {
+        Self {
+            layout,
+            rows: Vec::new(),
+            old_lines: Vec::new(),
+            new_lines: Vec::new(),
+            repeats: Vec::new(),
+        }
+    }
+
+    /// The rows of `focused` in `layout`.
+    pub fn build(focused: Option<&FocusedFileView>, layout: DiffLayoutMode) -> Self {
+        let mut out = Self::empty(layout);
+        let Some(focused) = focused else {
+            return out;
+        };
+        if focused.has_no_lines() {
+            return out;
+        }
+
+        // The comments under a line or a hunk's header, found once instead of once per row.
+        let mut on_old: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut on_new: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut on_hunk: HashMap<&str, Vec<usize>> = HashMap::new();
+        // How many hunks so far showed the comments on a hash.
+        let mut shown_by: HashMap<&str, usize> = HashMap::new();
+        for (index, comment) in focused.comments.iter().enumerate() {
+            match comment.anchor_kind {
+                AnchorKind::File => out.rows.push(DiffRow::FileComment { comment: index }),
+                AnchorKind::Line | AnchorKind::Range => {
+                    if let Some(line) = comment.start_line {
+                        let by_line = match comment.side {
+                            DiffSide::Old => &mut on_old,
+                            DiffSide::New => &mut on_new,
+                        };
+                        by_line.entry(line).or_default().push(index);
+                    }
+                }
+                // A comment on a hunk names it by the hash of its changed lines. One whose
+                // hunk the diff does not have (the lines were edited since, or are not a hunk
+                // of their own with these options) is not in the pane.
+                AnchorKind::Hunk => {
+                    if let Some(hash) = comment.hunk_hash.as_deref() {
+                        on_hunk.entry(hash).or_default().push(index);
+                    }
+                }
+                AnchorKind::Branch => {}
+            }
+        }
+
+        for (hunk_index, hunk) in focused.diff.hunks.iter().enumerate() {
+            if hunk.hidden_before > 0 {
+                out.rows.push(DiffRow::Gap { gap: hunk_index });
+            }
+            out.rows.push(DiffRow::HunkHeader { hunk: hunk_index });
+            // Hunks with the same changed lines have the same hash: a comment on one of them
+            // is under each, as their review state is one.
+            if let Some(found) = on_hunk.get(hunk.hunk_hash.as_str()) {
+                let before = shown_by.entry(hunk.hunk_hash.as_str()).or_default();
+                for &comment in found {
+                    if *before > 0 {
+                        out.repeats.push((out.rows.len(), *before));
+                    }
+                    out.rows.push(DiffRow::LineComment {
+                        hunk: hunk_index,
+                        comment,
+                    });
+                }
+                *before += 1;
+            }
+            let count = match layout {
+                DiffLayoutMode::Unified => hunk.lines.len(),
+                DiffLayoutMode::SideBySide => hunk.side_by_side.len(),
+            };
+            for line_index in 0..count {
+                let (old, new) = match layout {
+                    DiffLayoutMode::Unified => {
+                        let line = &hunk.lines[line_index];
+                        (line.old_line, line.new_line)
+                    }
+                    DiffLayoutMode::SideBySide => {
+                        let pair = &hunk.side_by_side[line_index];
+                        (
+                            pair.left.as_ref().and_then(|l| l.old_line),
+                            pair.right.as_ref().and_then(|l| l.new_line),
+                        )
+                    }
+                };
+                let row = out.rows.len();
+                out.rows.push(DiffRow::Line {
+                    hunk: hunk_index,
+                    line: line_index,
+                });
+                if let Some(n) = old {
+                    out.old_lines.push((n, row));
+                }
+                if let Some(n) = new {
+                    out.new_lines.push((n, row));
+                }
+                // Comments keep the order they are stored in, whichever side they are on.
+                let mut under: Vec<usize> = Vec::new();
+                if let Some(found) = old.and_then(|n| on_old.get(&n)) {
+                    under.extend(found);
+                }
+                if let Some(found) = new.and_then(|n| on_new.get(&n)) {
+                    under.extend(found);
+                }
+                under.sort_unstable();
+                out.rows
+                    .extend(under.into_iter().map(|comment| DiffRow::LineComment {
+                        hunk: hunk_index,
+                        comment,
+                    }));
+            }
+        }
+        if focused.diff.hidden_after > 0 {
+            out.rows.push(DiffRow::Gap {
+                gap: focused.diff.hunks.len(),
+            });
+        }
+
+        // Line numbers rise through a diff. Should a diff ever repeat one, the first row wins.
+        for lines in [&mut out.old_lines, &mut out.new_lines] {
+            lines.sort_by_key(|&(line, row)| (line, row));
+            lines.dedup_by_key(|&mut (line, _)| line);
+        }
+        out
+    }
+
+    pub fn layout(&self) -> DiffLayoutMode {
+        self.layout
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn get(&self, row: usize) -> Option<DiffRow> {
+        self.rows.get(row).copied()
+    }
+
+    pub fn rows(&self) -> &[DiffRow] {
+        &self.rows
+    }
+
+    /// Whether `row` is the last row of its hunk's card.
+    pub fn ends_card(&self, row: usize) -> bool {
+        self.get(row).is_some_and(DiffRow::in_card)
+            && !matches!(
+                self.get(row + 1),
+                Some(DiffRow::Line { .. } | DiffRow::LineComment { .. })
+            )
+    }
+
+    /// The row that shows line `line` of the old or the new file, if the diff has it.
+    pub fn row_of_line(&self, side: DiffSide, line: u32) -> Option<usize> {
+        let lines = match side {
+            DiffSide::Old => &self.old_lines,
+            DiffSide::New => &self.new_lines,
+        };
+        lines
+            .binary_search_by_key(&line, |&(n, _)| n)
+            .ok()
+            .map(|at| lines[at].1)
+    }
+
+    /// The line a row shows, as the side and number a cursor on that row would have: the new
+    /// file's line where the row has one, else the old file's. `None` for rows that are not
+    /// lines, and when `focused` is not the file these rows were built from.
+    pub fn line_at(&self, row: usize, focused: &FocusedFileView) -> Option<(DiffSide, u32)> {
+        let DiffRow::Line { hunk, line } = self.get(row)? else {
+            return None;
+        };
+        let hunk = focused.diff.hunks.get(hunk)?;
+        match self.layout {
+            DiffLayoutMode::Unified => {
+                let (side, number) = unified_line_anchor(hunk.lines.get(line)?);
+                Some((side, number?))
+            }
+            DiffLayoutMode::SideBySide => {
+                let pair = hunk.side_by_side.get(line)?;
+                let new = pair.right.as_ref().and_then(|l| l.new_line);
+                let old = pair.left.as_ref().and_then(|l| l.old_line);
+                new.map(|n| (DiffSide::New, n))
+                    .or(old.map(|n| (DiffSide::Old, n)))
+            }
+        }
+    }
+
+    /// The row `steps` line rows away from `row`, down for a positive number: where a cursor
+    /// that rests on lines ends up. Whatever else is between two lines (a hunk header, a gap,
+    /// a comment, a kind of row added later) is stepped over, and the walk stops at the first
+    /// and the last line of the diff. `row` itself when there is no line that way.
+    pub fn step_lines(&self, row: usize, steps: isize) -> usize {
+        let mut at = row;
+        let mut probe = row;
+        for _ in 0..steps.unsigned_abs() {
+            let found = if steps > 0 {
+                (probe + 1..self.rows.len()).find(|&r| self.is_line(r))
+            } else {
+                (0..probe.min(self.rows.len()))
+                    .rev()
+                    .find(|&r| self.is_line(r))
+            };
+            match found {
+                Some(next) => (at, probe) = (next, next),
+                None => break,
+            }
+        }
+        at
+    }
+
+    fn is_line(&self, row: usize) -> bool {
+        matches!(self.rows.get(row), Some(DiffRow::Line { .. }))
+    }
+
+    /// The first row that is a line.
+    pub fn first_line_row(&self) -> Option<usize> {
+        (0..self.rows.len()).find(|&row| self.is_line(row))
+    }
+
+    /// The last row that is a line.
+    pub fn last_line_row(&self) -> Option<usize> {
+        (0..self.rows.len()).rev().find(|&row| self.is_line(row))
+    }
+
+    /// The hunk a row belongs to: the row of its header, of one of its lines or of a comment
+    /// under one. `None` for a row outside the hunks.
+    pub fn hunk_at(&self, row: usize) -> Option<usize> {
+        match self.get(row)? {
+            DiffRow::HunkHeader { hunk }
+            | DiffRow::Line { hunk, .. }
+            | DiffRow::LineComment { hunk, .. } => Some(hunk),
+            DiffRow::FileComment { .. } | DiffRow::Gap { .. } => None,
+        }
+    }
+
+    /// The row of a hunk's header.
+    pub fn hunk_header_row(&self, hunk: usize) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| *row == DiffRow::HunkHeader { hunk })
+    }
+
+    /// The row of the first line of a hunk.
+    pub fn first_line_of_hunk(&self, hunk: usize) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| matches!(row, DiffRow::Line { hunk: h, .. } if *h == hunk))
+    }
+
+    /// The line of the new side that row `row` shows or, for a row that shows a deleted line
+    /// only, that the first row after it shows; the last one before it at the end of the
+    /// diff.
+    pub fn new_line_near(&self, row: usize, focused: &FocusedFileView) -> Option<u32> {
+        let new_line = |row: usize| match self.line_at(row, focused) {
+            Some((DiffSide::New, line)) => Some(line),
+            _ => None,
+        };
+        let walk = |step: isize| {
+            let mut at = row;
+            loop {
+                if let Some(line) = new_line(at) {
+                    return Some(line);
+                }
+                let next = self.step_lines(at, step);
+                if next == at {
+                    return None;
+                }
+                at = next;
+            }
+        };
+        walk(1).or_else(|| walk(-1))
+    }
+
+    /// The line on `side` that is shown and nearest to `line`: `line` itself when the diff
+    /// shows it, else the next one below it, else the last one above. For a cursor whose
+    /// line is no longer shown after the diff was computed again.
+    pub fn nearest_line(&self, side: DiffSide, line: u32) -> Option<u32> {
+        let lines = match side {
+            DiffSide::Old => &self.old_lines,
+            DiffSide::New => &self.new_lines,
+        };
+        let at = lines.partition_point(|&(n, _)| n < line);
+        lines.get(at).or(lines.last()).map(|&(n, _)| n)
+    }
+
+    /// How many lines a row takes on average when a line of code holds `columns` characters
+    /// before it wraps. A row that is not a line counts as one.
+    ///
+    /// The list takes rows it has not laid out to be this tall, so the nearer this is to the
+    /// truth, the less the list's height is corrected while it is scrolled through.
+    pub fn average_lines(&self, focused: &FocusedFileView, columns: usize) -> f32 {
+        if self.rows.is_empty() {
+            return 1.0;
+        }
+        let wrapped =
+            |line: Option<&DiffLine>| line.map_or(1, |l| lines_at(l.content.len(), columns));
+        let mut total = 0usize;
+        for row in &self.rows {
+            total += match *row {
+                DiffRow::Line { hunk, line } => {
+                    let hunk = focused.diff.hunks.get(hunk);
+                    match self.layout {
+                        DiffLayoutMode::Unified => wrapped(hunk.and_then(|h| h.lines.get(line))),
+                        DiffLayoutMode::SideBySide => {
+                            let pair = hunk.and_then(|h| h.side_by_side.get(line));
+                            wrapped(pair.and_then(|p| p.left.as_ref()))
+                                .max(wrapped(pair.and_then(|p| p.right.as_ref())))
+                        }
+                    }
+                }
+                _ => 1,
+            };
+        }
+        total as f32 / self.rows.len() as f32
+    }
+
+    /// The key of a row: what the row is, not where it is, so a row keeps its key (and with it
+    /// its measured height and its place on screen) when the diff is computed again with
+    /// other options. Unique within the rows of one file.
+    pub fn key(&self, row: usize, focused: &FocusedFileView) -> String {
+        let comment_key = |comment: usize| match focused.comments.get(comment) {
+            Some(c) => format!("diff-comment-{}", c.id),
+            None => format!("diff-comment-at-{row}"),
+        };
+        match self.get(row) {
+            Some(DiffRow::FileComment { comment }) => comment_key(comment),
+            Some(DiffRow::LineComment { comment, .. }) => {
+                // A comment on a hunk has a row under every hunk with that hash: the rows
+                // after the first say which one of them they are.
+                match self.repeats.binary_search_by_key(&row, |&(at, _)| at) {
+                    Ok(found) => {
+                        format!("{}-repeat-{}", comment_key(comment), self.repeats[found].1)
+                    }
+                    Err(_) => comment_key(comment),
+                }
+            }
+            // A gap is known by where the hunk above it ends, and a hunk by where it starts:
+            // the index of either changes when the diff is computed again with other options.
+            // Expanding a gap moves the start of the hunk under it, so the gap's own row must
+            // not be named after that: it is the row that was pressed, and it keeps its place
+            // while the lines it reveals come in below it.
+            Some(DiffRow::Gap { gap }) => {
+                let hunks = &focused.diff.hunks;
+                match gap.checked_sub(1).and_then(|above| hunks.get(above)) {
+                    _ if gap >= hunks.len() => "diff-gap-end".to_string(),
+                    Some(above) => format!(
+                        "diff-gap-after-{}-{}",
+                        above.old_start + above.old_count,
+                        above.new_start + above.new_count
+                    ),
+                    None => "diff-gap-top".to_string(),
+                }
+            }
+            Some(DiffRow::HunkHeader { hunk }) => match focused.diff.hunks.get(hunk) {
+                Some(hunk) => format!("hunk-card-{}-{}", hunk.old_start, hunk.new_start),
+                None => format!("hunk-card-at-{hunk}"),
+            },
+            Some(DiffRow::Line { hunk, line }) => {
+                let lines = focused.diff.hunks.get(hunk);
+                match self.layout {
+                    DiffLayoutMode::Unified => {
+                        match lines
+                            .and_then(|h| h.lines.get(line))
+                            .map(unified_line_anchor)
+                        {
+                            Some((side, Some(number))) => {
+                                format!("diff-row-u-{}-{number}", side_tag(side))
+                            }
+                            _ => format!("diff-row-u-at-{hunk}-{line}"),
+                        }
+                    }
+                    DiffLayoutMode::SideBySide => {
+                        let pair = lines.and_then(|h| h.side_by_side.get(line));
+                        let old = pair.and_then(|p| p.left.as_ref()).and_then(|l| l.old_line);
+                        let new = pair.and_then(|p| p.right.as_ref()).and_then(|l| l.new_line);
+                        match (old, new) {
+                            (None, None) => format!("diff-row-s-at-{hunk}-{line}"),
+                            (old, new) => {
+                                let number = |n: Option<u32>| n.map(|n| n.to_string());
+                                format!(
+                                    "diff-row-s-{}-{}",
+                                    number(old).unwrap_or_default(),
+                                    number(new).unwrap_or_default()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            None => String::new(),
+        }
+    }
+}
+
+/// Lines a text of `len` characters takes when a line holds `columns` of them. A line that
+/// is not drawn to its end takes what its drawn part takes.
+fn lines_at(len: usize, columns: usize) -> usize {
+    len.min(glintdiff_core::MAX_LINE_DISPLAY_CHARS)
+        .div_ceil(columns.max(1))
+        .max(1)
+}
+
+fn side_tag(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Old => "old",
+        DiffSide::New => "new",
+    }
+}
+
+/// The comment a row shows, when the row is a comment and `focused` still has it.
+pub fn comment_of_row(row: DiffRow, focused: &FocusedFileView) -> Option<&ReviewComment> {
+    match row {
+        DiffRow::FileComment { comment } | DiffRow::LineComment { comment, .. } => {
+            focused.comments.get(comment)
+        }
+        _ => None,
+    }
+}
+
+// ----- The Source view --------------------------------------------------------------------
+
+/// Where each line of a file's text is, so line `n` is found without walking the text. Row
+/// `i` of the Source view is line `i + 1`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SourceLines {
+    ranges: Vec<Range<usize>>,
+}
+
+impl SourceLines {
+    /// The lines of `text`, split as `str::lines` splits them.
+    pub fn of(text: &str) -> Self {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for piece in text.split_inclusive('\n') {
+            let content = match piece.strip_suffix('\n') {
+                Some(line) => line.strip_suffix('\r').unwrap_or(line),
+                None => piece,
+            };
+            ranges.push(start..start + content.len());
+            start += piece.len();
+        }
+        Self { ranges }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// How many lines a line of the file takes on average when a line holds `columns`
+    /// characters before it wraps (see [`DiffRows::average_lines`]).
+    pub fn average_lines(&self, columns: usize) -> f32 {
+        if self.ranges.is_empty() {
+            return 1.0;
+        }
+        let total: usize = self
+            .ranges
+            .iter()
+            .map(|range| lines_at(range.len(), columns))
+            .sum();
+        total as f32 / self.ranges.len() as f32
+    }
+
+    /// Line `index` (from 0) of `text`, which must be the text these lines were found in:
+    /// `None` when it is not, or when there is no such line.
+    pub fn line<'a>(&self, text: &'a str, index: usize) -> Option<&'a str> {
+        text.get(self.ranges.get(index)?.clone())
+    }
+}
+
+// ----- The file navigator -----------------------------------------------------------------
+
+/// One row of the file navigator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavRow {
+    /// The heading of a triage group.
+    Bucket {
+        bucket: TriageBucket,
+        count: usize,
+        collapsed: bool,
+    },
+    /// A changed file in a list that is not a tree. `entry` indexes `AppState::entries`.
+    Entry { entry: usize },
+    /// A folder or a file of the directory tree; `entry` is the changed file a file row is,
+    /// if it is one.
+    Tree {
+        row: FlatTreeRow,
+        entry: Option<usize>,
+    },
+}
+
+/// What the navigator's rows are made from.
+pub struct NavInputs<'a> {
+    pub entries: &'a [ReviewedFileEntry],
+    pub repo_files: &'a [String],
+    pub scope: NavScope,
+    pub mode: NavViewMode,
+    pub filter: NavFilter,
+    pub collapsed_buckets: &'a HashSet<TriageBucket>,
+    pub collapsed_dirs: &'a HashSet<String>,
+    /// Whether the order by size of change can be shown: every row has line counts, or will
+    /// not get any. While it cannot, that order is path order, so that no row moves each time
+    /// the counts of some rows arrive.
+    pub counts_settled: bool,
+}
+
+/// The rows of the file navigator, in the order they are shown.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NavRows {
+    rows: Vec<NavRow>,
+}
+
+impl NavFilter {
+    /// Whether the filter lets `entry` through.
+    pub fn admits(self, entry: &ReviewedFileEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::UnreviewedOnly => entry.status != DerivedStatus::Reviewed,
+            Self::FlaggedOrStaleOnly => {
+                entry.status.is_attention_needed() || entry.addressed_comments > 0
+            }
+        }
+    }
+}
+
+impl NavRows {
+    pub fn build(inputs: &NavInputs<'_>) -> Self {
+        let entries = inputs.entries;
+        // The changed files the filter lets through, as indexes into `entries`.
+        let mut shown: Vec<usize> = (0..entries.len())
+            .filter(|&i| inputs.filter.admits(&entries[i]))
+            .collect();
+        let path = |i: usize| entries[i].stat.path.as_str();
+
+        if inputs.scope == NavScope::AllFiles || inputs.mode == NavViewMode::DirectoryTree {
+            let changed: HashSet<&str> = entries.iter().map(|e| e.stat.path.as_str()).collect();
+            let paths: Vec<&str> = match inputs.scope {
+                NavScope::AllFiles => inputs.repo_files.iter().map(String::as_str).collect(),
+                NavScope::Changed => shown.iter().map(|&i| path(i)).collect(),
+            };
+            let by_path: HashMap<&str, usize> = entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.stat.path.as_str(), i))
+                .collect();
+            let rows = flatten_directory_tree(&paths, inputs.collapsed_dirs, &changed, true)
+                .into_iter()
+                .map(|row| {
+                    let entry = match &row {
+                        FlatTreeRow::File { path, .. } => by_path.get(path.as_str()).copied(),
+                        FlatTreeRow::Dir { .. } => None,
+                    };
+                    NavRow::Tree { row, entry }
+                })
+                .collect();
+            return Self { rows };
+        }
+
+        let mut rows = Vec::with_capacity(shown.len() + TriageBucket::ALL.len());
+        match inputs.mode {
+            NavViewMode::TriageGroups => {
+                for bucket in TriageBucket::ALL {
+                    let mut group: Vec<usize> = shown
+                        .iter()
+                        .copied()
+                        .filter(|&i| entries[i].effective_bucket == bucket)
+                        .collect();
+                    if group.is_empty() {
+                        continue;
+                    }
+                    group.sort_by(|&a, &b| path(a).cmp(path(b)));
+                    let collapsed = inputs.collapsed_buckets.contains(&bucket);
+                    rows.push(NavRow::Bucket {
+                        bucket,
+                        count: group.len(),
+                        collapsed,
+                    });
+                    if !collapsed {
+                        rows.extend(group.into_iter().map(|entry| NavRow::Entry { entry }));
+                    }
+                }
+                return Self { rows };
+            }
+            NavViewMode::FlatChurn => {
+                let churn = |i: usize| {
+                    if inputs.counts_settled {
+                        entries[i].stat.additions + entries[i].stat.deletions
+                    } else {
+                        0
+                    }
+                };
+                shown.sort_by(|&a, &b| churn(b).cmp(&churn(a)).then_with(|| path(a).cmp(path(b))));
+            }
+            NavViewMode::FlatPath => shown.sort_by(|&a, &b| path(a).cmp(path(b))),
+            NavViewMode::FlatUnreviewed => {
+                let rank = |i: usize| match entries[i].status {
+                    DerivedStatus::Stale => 0,
+                    DerivedStatus::Flagged => 1,
+                    DerivedStatus::Question => 2,
+                    DerivedStatus::Unreviewed => 3,
+                    DerivedStatus::Reviewed => 4,
+                };
+                shown.sort_by(|&a, &b| rank(a).cmp(&rank(b)).then_with(|| path(a).cmp(path(b))));
+            }
+            NavViewMode::DirectoryTree => unreachable!("the tree is built above"),
+        }
+        rows.extend(shown.into_iter().map(|entry| NavRow::Entry { entry }));
+        Self { rows }
+    }
+
+    /// Whether `other` has the rows this has, counted, in any order.
+    fn same_rows_in_any_order(&self, other: &Self) -> bool {
+        let sorted = |rows: &[NavRow]| {
+            let mut all: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+            all.sort_unstable();
+            all
+        };
+        self.rows.len() == other.rows.len() && sorted(&self.rows) == sorted(&other.rows)
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn get(&self, row: usize) -> Option<&NavRow> {
+        self.rows.get(row)
+    }
+
+    pub fn rows(&self) -> &[NavRow] {
+        &self.rows
+    }
+
+    /// The path of the file a row stands for; `None` for a heading or a folder.
+    pub fn file_path<'a>(
+        &'a self,
+        row: usize,
+        entries: &'a [ReviewedFileEntry],
+    ) -> Option<&'a str> {
+        match self.rows.get(row)? {
+            NavRow::Entry { entry } => entries.get(*entry).map(|e| e.stat.path.as_str()),
+            NavRow::Tree {
+                row: FlatTreeRow::File { path, .. },
+                ..
+            } => Some(path.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The key of a row. It follows the file, folder or group, not the row's position.
+    pub fn key(&self, row: usize, entries: &[ReviewedFileEntry]) -> String {
+        match self.rows.get(row) {
+            Some(NavRow::Bucket { bucket, .. }) => format!("bucket-{}", bucket.label()),
+            Some(NavRow::Entry { entry }) => match entries.get(*entry) {
+                Some(e) => format!("file-row-{}", e.stat.path),
+                None => format!("file-row-at-{row}"),
+            },
+            Some(NavRow::Tree { row: tree, .. }) => match tree {
+                FlatTreeRow::Dir { dir_path, .. } => format!("tree-dir-{dir_path}"),
+                FlatTreeRow::File { path, .. } => format!("tree-file-{path}"),
+            },
+            None => String::new(),
+        }
+    }
+}
+
+// ----- The command palette ----------------------------------------------------------------
+
+/// One row of the command palette's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteRow {
+    /// The heading above the first entry of a group.
+    Heading(PaletteGroup),
+    /// An entry: its index among the entries, which is what `AppState::palette_index` counts.
+    Entry(usize),
+}
+
+/// The entries the palette's query matches, and the rows that show them.
+#[derive(Debug, Default)]
+pub struct PaletteRows {
+    entries: Vec<PaletteEntry>,
+    rows: Vec<PaletteRow>,
+}
+
+impl PaletteRows {
+    pub fn build(entries: Vec<PaletteEntry>) -> Self {
+        let mut rows = Vec::with_capacity(entries.len() + 3);
+        let mut last = None;
+        for (index, entry) in entries.iter().enumerate() {
+            if last != Some(entry.group) {
+                last = Some(entry.group);
+                rows.push(PaletteRow::Heading(entry.group));
+            }
+            rows.push(PaletteRow::Entry(index));
+        }
+        Self { entries, rows }
+    }
+
+    pub fn entries(&self) -> &[PaletteEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn get(&self, row: usize) -> Option<PaletteRow> {
+        self.rows.get(row).copied()
+    }
+}
+
+impl PartialEq for PaletteRows {
+    /// The same entries in the same order. What an entry does is not compared (an action is
+    /// not comparable); its group, label and hint say which entry it is.
+    fn eq(&self, other: &Self) -> bool {
+        let shown = |e: &PaletteEntry| (e.group, e.label.clone(), e.hint.clone());
+        self.rows == other.rows
+            && self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(&other.entries)
+                .all(|(a, b)| shown(a) == shown(b))
+    }
+}
+
+// ----- The models in the application state ------------------------------------------------
+
+/// A model with what it was built for, and a number that changes whenever it is built again.
+struct Slot<K, T> {
+    held: RefCell<Option<(K, u64, Rc<T>)>>,
+}
+
+impl<K, T> Default for Slot<K, T> {
+    fn default() -> Self {
+        Self {
+            held: RefCell::new(None),
+        }
+    }
+}
+
+impl<K: PartialEq, T: std::fmt::Debug> Slot<K, T> {
+    /// The model for `key`: the one held when it was built for the same key, else a new one.
+    ///
+    /// In a test, a model that is held is compared with one built now (`still_right`), so a
+    /// model that outlived its data fails the test: somewhere a `*_rows_changed` call is
+    /// missing.
+    fn get(
+        &self,
+        key: K,
+        builds: &Cell<u64>,
+        build: impl Fn() -> T,
+        still_right: impl Fn(&T, &T) -> bool,
+    ) -> (Rc<T>, u64) {
+        let mut held = self.held.borrow_mut();
+        if let Some((held_key, version, model)) = held.as_ref()
+            && *held_key == key
+        {
+            if cfg!(test) {
+                let fresh = build();
+                assert!(
+                    still_right(model, &fresh),
+                    "a row model is stale: its data changed without `main_rows_changed` or \
+                     `nav_rows_changed`\nheld:  {model:?}\nfresh: {fresh:?}"
+                );
+            }
+            return (model.clone(), *version);
+        }
+        builds.set(builds.get() + 1);
+        let (version, model) = (builds.get(), Rc::new(build()));
+        *held = Some((key, version, model.clone()));
+        (model, version)
+    }
+}
+
+type NavKey = (
+    u64,
+    NavScope,
+    NavViewMode,
+    NavFilter,
+    Vec<TriageBucket>,
+    usize,
+);
+type PaletteKey = (String, String, usize, u64, u64, u64);
+
+/// The row models of the application state, each kept until its data changes.
+#[derive(Default)]
+pub struct RowCache {
+    /// Counts [`AppState::main_rows_changed`].
+    main_rev: u64,
+    /// Counts [`AppState::nav_rows_changed`].
+    nav_rev: u64,
+    /// Counts [`AppState::nav_values_changed`].
+    nav_values_rev: u64,
+    builds: Cell<u64>,
+    diff: Slot<(u64, DiffLayoutMode), DiffRows>,
+    source: Slot<u64, SourceLines>,
+    nav: Slot<NavKey, NavRows>,
+    palette: Slot<PaletteKey, PaletteRows>,
+    /// The navigator rows in view, as last reported by the list.
+    nav_in_view: Range<usize>,
+    /// The rows of the main pane in view, as last reported by its list.
+    main_in_view: Range<usize>,
+    /// The version of the main pane's rows that was built last. `None` until a row was built.
+    drawn_rev: Cell<Option<u64>>,
+    /// The version of the main pane's rows the last frame showed (see
+    /// [`AppState::acts_on_drawn_rows`]). `None` until a frame was shown.
+    shown_rev: Option<u64>,
+    /// The view that is being built has put the list of the main pane's rows in the pane.
+    list_mounted: Cell<bool>,
+    /// Counts the files the main pane has shown (see [`AppState::main_row_key`]).
+    file_epoch: u64,
+    /// The average lines per row last worked out for the main pane, with the rows and the
+    /// line width it was worked out for.
+    average_lines: Cell<Option<(u64, usize, f32)>>,
+}
+
+impl RowCache {
+    /// An empty cache for the rows of another repository, whose counters go on from this
+    /// one's. A stamp a row handler took ([`AppState::main_rows_stamp`]) and the key of a
+    /// row ([`AppState::main_row_key`]) are then never those of a row of the repository
+    /// before: the handler of such a row is refused, and Rune keeps nothing it knew about
+    /// that row for the new one.
+    pub(crate) fn continued(&self) -> Self {
+        Self {
+            main_rev: self.main_rev + 1,
+            nav_rev: self.nav_rev + 1,
+            nav_values_rev: self.nav_values_rev + 1,
+            file_epoch: self.file_epoch + 1,
+            ..Self::default()
+        }
+    }
+}
+
+/// Rows the navigator is taken to show before it has been laid out.
+const NAV_ROWS_BEFORE_LAYOUT: usize = 64;
+
+impl AppState {
+    /// The file in the main pane was replaced, or closed: `focused` or `source_view` is
+    /// another value now. The rows of the diff and of the Source view are built again.
+    ///
+    /// The list keeps what it knows about a row by the row's key, so after another version
+    /// of the same file the reader's row is where it was.
+    pub fn main_rows_changed(&mut self) {
+        self.rows.main_rev += 1;
+        // The comments of the file are drawn from their prepared bodies.
+        self.refresh_comment_bodies();
+    }
+
+    /// [`Self::main_rows_changed`] for a file the pane did not show before (another file, or
+    /// the other view of the same one). Its rows are other rows than the ones before (see
+    /// [`Self::main_row_key`]), and the pane starts at the top.
+    pub fn main_file_changed(&mut self) {
+        self.rows.main_rev += 1;
+        self.refresh_comment_bodies();
+        self.rows.file_epoch += 1;
+        self.rows.main_in_view = 0..0;
+        self.pending_scroll_top = true;
+        self.pending_selection_clear = true;
+    }
+
+    /// The key of a row of the main pane's list for the list itself: `key`, which says what the
+    /// row is within its file, marked with a counter of the files the pane has shown.
+    ///
+    /// Line 12 of one file is not line 12 of the next: without the mark the list would take
+    /// them for the same row, with the height the other one was measured at and the place it
+    /// had on screen. [`Self::diff_line_key`] and [`Self::source_line_key`] return such keys;
+    /// they are what `Tx::scroll_into_view` takes.
+    ///
+    /// The list itself keeps one key for all files: a list with a new key each time leaves
+    /// its bookkeeping behind in the runtime, and memory grows with every file opened.
+    pub fn main_row_key(&self, key: &str) -> String {
+        format!("f{}-{key}", self.rows.file_epoch)
+    }
+
+    /// The average number of lines a row of the main pane takes when a line of code holds
+    /// `columns` characters, worked out once per file and width.
+    pub fn average_lines_per_row(&self, columns: usize) -> f32 {
+        let version = match self.main_view_mode {
+            crate::MainViewMode::Diff => self.diff_rows_versioned().1,
+            crate::MainViewMode::Source => self.source_lines_versioned().1,
+        };
+        if let Some((held_version, held_columns, average)) = self.rows.average_lines.get()
+            && (held_version, held_columns) == (version, columns)
+        {
+            return average;
+        }
+        let average = match (self.main_view_mode, &self.focused) {
+            (crate::MainViewMode::Diff, Some(focused)) => {
+                self.diff_rows().average_lines(focused, columns)
+            }
+            (crate::MainViewMode::Diff, None) => 1.0,
+            (crate::MainViewMode::Source, _) => self.source_lines().average_lines(columns),
+        };
+        self.rows
+            .average_lines
+            .set(Some((version, columns, average)));
+        average
+    }
+
+    /// The files the navigator lists changed, or their order did: `entries` or `repo_files`
+    /// was replaced, a folder was collapsed, or values a sort order is made from were
+    /// updated. A row reads what it shows from `entries` when it is drawn, so a change that
+    /// neither adds, removes nor moves a row needs no call.
+    pub fn nav_rows_changed(&mut self) {
+        self.rows.nav_rev += 1;
+    }
+
+    /// What rows of the navigator show was updated in `entries` without a row being added,
+    /// removed or moved: the line counts of some files arrived. The navigator's rows stay as
+    /// they are and read the new values when they are drawn; the palette, whose entries hold
+    /// those values as text, is built again.
+    pub fn nav_values_changed(&mut self) {
+        self.rows.nav_values_rev += 1;
+    }
+
+    /// Which version of the file in the main pane its rows are drawn for. A row's handler
+    /// keeps it and asks [`Self::main_rows_are`] before it acts.
+    pub fn main_rows_stamp(&self) -> u64 {
+        self.rows.main_rev
+    }
+
+    /// Whether the main pane still shows the rows `stamp` was taken for. When it does not,
+    /// the status bar says so and the caller does nothing: a hunk index or a line number
+    /// from the rows that were replaced would name something else in the rows shown now.
+    ///
+    /// Rune runs the handlers of a frame's input against the rows of the frame before, and
+    /// an answer of the worker is applied between the two, so a click can reach a row that
+    /// was built for the previous version of the file.
+    pub fn main_rows_are(&mut self, stamp: u64) -> bool {
+        if self.rows.main_rev == stamp {
+            return true;
+        }
+        self.status_message = Some("The file in the pane changed. Try again.".to_string());
+        false
+    }
+
+    /// A row of the main pane was built, of the version the state has now.
+    pub(crate) fn main_rows_drawn(&self) {
+        self.rows.drawn_rev.set(Some(self.rows.main_rev));
+    }
+
+    /// A frame begins: what was built by now is what the frame before showed. Called before
+    /// the answers of the worker are applied.
+    pub(crate) fn frame_begins(&mut self) {
+        self.rows.shown_rev = self.rows.drawn_rev.get();
+    }
+
+    /// The view starts to build the workspace.
+    pub(crate) fn main_view_begins(&self) {
+        self.rows.list_mounted.set(false);
+    }
+
+    /// The view puts the list of the main pane's rows in the pane.
+    pub(crate) fn main_list_mounted(&self) {
+        self.rows.list_mounted.set(true);
+    }
+
+    /// The view has built the workspace. A pane without a list of rows (no file, a rendered
+    /// preview, a file without lines) builds none that could say what is on screen, and has
+    /// no row of another version on screen either.
+    pub(crate) fn main_view_ends(&self) {
+        if !self.rows.list_mounted.get() {
+            self.main_rows_drawn();
+        }
+    }
+
+    /// [`Self::main_rows_are`] for a key that acts on the cursor row: whether the rows in the
+    /// main pane are still the ones the reviewer was shown. A key carries no stamp of its
+    /// own. It reaches its handler after the answers of the worker were applied, and Rune
+    /// builds the view again before it routes a key, so the rows that are built by then can
+    /// be ones no frame has shown: the cursor the key would act on is on a line of a version
+    /// of the file that arrived a moment ago.
+    pub(crate) fn acts_on_drawn_rows(&mut self) -> bool {
+        match self.rows.shown_rev {
+            Some(stamp) => self.main_rows_are(stamp),
+            // No frame was shown yet (a headless state): there is nothing to disagree with.
+            None => true,
+        }
+    }
+
+    /// The list of the main pane reports which of its rows are in view.
+    pub(crate) fn set_main_rows_in_view(&mut self, rows: Range<usize>) {
+        self.rows.main_in_view = rows;
+    }
+
+    /// The rows of the main pane in view; empty before the list has been laid out.
+    pub(crate) fn main_rows_in_view(&self) -> Range<usize> {
+        self.rows.main_in_view.clone()
+    }
+
+    /// The navigator rows in view; empty before the list has been laid out.
+    pub(crate) fn nav_rows_in_view(&self) -> Range<usize> {
+        self.rows.nav_in_view.clone()
+    }
+
+    /// The rows of the diff in the main pane, with the number that changes when they do.
+    pub fn diff_rows_versioned(&self) -> (Rc<DiffRows>, u64) {
+        let key = (self.rows.main_rev, self.diff_layout);
+        self.rows.diff.get(
+            key,
+            &self.rows.builds,
+            || DiffRows::build(self.focused.as_ref(), self.diff_layout),
+            |held, fresh| held == fresh,
+        )
+    }
+
+    /// The rows of the diff in the main pane.
+    pub fn diff_rows(&self) -> Rc<DiffRows> {
+        self.diff_rows_versioned().0
+    }
+
+    /// The lines of the file in the Source view, with the number that changes when they do.
+    pub fn source_lines_versioned(&self) -> (Rc<SourceLines>, u64) {
+        self.rows.source.get(
+            self.rows.main_rev,
+            &self.rows.builds,
+            || match &self.source_view {
+                Some(source) => SourceLines::of(&source.blob.text),
+                None => SourceLines::default(),
+            },
+            |held, fresh| held == fresh,
+        )
+    }
+
+    /// The lines of the file in the Source view.
+    pub fn source_lines(&self) -> Rc<SourceLines> {
+        self.source_lines_versioned().0
+    }
+
+    /// The rows of the file navigator, with the number that changes when they do.
+    pub fn nav_rows_versioned(&self) -> (Rc<NavRows>, u64) {
+        let mut buckets: Vec<TriageBucket> = self.collapsed_buckets.iter().copied().collect();
+        buckets.sort_unstable();
+        let key = (
+            self.rows.nav_rev,
+            self.nav_scope,
+            self.nav_mode,
+            self.nav_filter,
+            buckets,
+            self.collapsed_dirs.len(),
+        );
+        self.rows.nav.get(
+            key,
+            &self.rows.builds,
+            || {
+                NavRows::build(&NavInputs {
+                    entries: &self.entries,
+                    repo_files: &self.repo_files,
+                    scope: self.nav_scope,
+                    mode: self.nav_mode,
+                    filter: self.nav_filter,
+                    collapsed_buckets: &self.collapsed_buckets,
+                    collapsed_dirs: &self.collapsed_dirs,
+                    counts_settled: self.counts_settled(),
+                })
+            },
+            // The same rows, in whatever order: values a sort order is made from may be
+            // updated in place, and the rows then stay where they are until
+            // `nav_rows_changed` is called.
+            NavRows::same_rows_in_any_order,
+        )
+    }
+
+    /// The rows of the file navigator.
+    pub fn nav_rows(&self) -> Rc<NavRows> {
+        self.nav_rows_versioned().0
+    }
+
+    /// The entries the palette's query matches and their rows, with the number that changes
+    /// when they do.
+    pub fn palette_rows_versioned(&self) -> (Rc<PaletteRows>, u64) {
+        let key = (
+            self.palette_query.text.clone(),
+            self.theme_spec.clone(),
+            self.theme_registry.list().len(),
+            self.rows.main_rev,
+            self.rows.nav_rev,
+            self.rows.nav_values_rev,
+        );
+        self.rows.palette.get(
+            key,
+            &self.rows.builds,
+            || PaletteRows::build(self.filtered_palette_entries()),
+            |held, fresh| held == fresh,
+        )
+    }
+
+    /// The entries the palette's query matches and their rows.
+    pub fn palette_rows(&self) -> Rc<PaletteRows> {
+        self.palette_rows_versioned().0
+    }
+
+    /// The navigator list reports which of its rows are in view.
+    pub(crate) fn set_nav_rows_in_view(&mut self, rows: Range<usize>) {
+        self.rows.nav_in_view = rows;
+    }
+
+    /// The paths of the files whose navigator rows are in view, top to bottom. Before the
+    /// list has been laid out, the files of its first rows.
+    pub fn nav_paths_in_view(&self) -> Vec<&str> {
+        let rows = self.nav_rows();
+        let in_view = &self.rows.nav_in_view;
+        let range = if in_view.is_empty() {
+            0..NAV_ROWS_BEFORE_LAYOUT.min(rows.len())
+        } else {
+            in_view.start.min(rows.len())..in_view.end.min(rows.len())
+        };
+        let mut paths = Vec::with_capacity(range.len());
+        for row in range {
+            let path = match rows.get(row) {
+                Some(NavRow::Entry { entry }) => {
+                    self.entries.get(*entry).map(|e| e.stat.path.as_str())
+                }
+                Some(NavRow::Tree {
+                    entry: Some(entry), ..
+                }) => self.entries.get(*entry).map(|e| e.stat.path.as_str()),
+                // A file of the tree that is not changed: its path is the tree row's own.
+                Some(NavRow::Tree {
+                    row: FlatTreeRow::File { file_index, .. },
+                    entry: None,
+                }) if self.nav_scope == NavScope::AllFiles => {
+                    self.repo_files.get(*file_index).map(String::as_str)
+                }
+                _ => None,
+            };
+            paths.extend(path);
+        }
+        paths
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use glintdiff_core::diff::{DiffOptions, compute_file_diff};
+    use glintdiff_core::git::FileChangeStat;
+    use glintdiff_core::store::{CommentState, CommentTag};
+
+    use super::*;
+    use crate::PaletteAction;
+
+    /// A file of `lines` numbered lines with the lines in `changed` rewritten.
+    fn focused(lines: usize, changed: &[usize], opts: &DiffOptions) -> FocusedFileView {
+        let text = |edit: bool| {
+            (1..=lines)
+                .map(|n| {
+                    if edit && changed.contains(&n) {
+                        format!("let changed_{n} = {n} + 1;\n")
+                    } else {
+                        format!("let line_{n} = {n};\n")
+                    }
+                })
+                .collect::<String>()
+        };
+        let diff = compute_file_diff("src/a.rs", None, &text(false), &text(true), opts);
+        FocusedFileView {
+            stat: FileChangeStat {
+                path: "src/a.rs".to_string(),
+                ..FileChangeStat::default()
+            },
+            blobs: Default::default(),
+            hunk_statuses: vec![DerivedStatus::Unreviewed; diff.hunks.len()],
+            diff,
+            hunk_progress: Default::default(),
+            changed_symbols: Vec::new(),
+            file_status: DerivedStatus::Unreviewed,
+            comments: Vec::new(),
+            preview: Default::default(),
+        }
+    }
+
+    fn comment(
+        id: i64,
+        anchor_kind: AnchorKind,
+        side: DiffSide,
+        line: Option<u32>,
+    ) -> ReviewComment {
+        ReviewComment {
+            id,
+            session_id: 1,
+            path: Some("src/a.rs".to_string()),
+            anchor_kind,
+            side,
+            start_line: line,
+            end_line: line,
+            hunk_hash: None,
+            tag: CommentTag::Change,
+            state: CommentState::Open,
+            body: format!("comment {id}"),
+            snippet: None,
+            github_comment_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            replies: Vec::new(),
+        }
+    }
+
+    const LAYOUTS: [DiffLayoutMode; 2] = [DiffLayoutMode::Unified, DiffLayoutMode::SideBySide];
+
+    #[test]
+    fn diff_rows_follow_the_hunks_in_both_layouts() {
+        let view = focused(60, &[10, 40], &DiffOptions::default());
+        assert_eq!(view.diff.hunks.len(), 2);
+        for layout in LAYOUTS {
+            let rows = DiffRows::build(Some(&view), layout);
+            // A gap above each hunk and one after the last, a header per hunk, then lines.
+            assert_eq!(rows.get(0), Some(DiffRow::Gap { gap: 0 }));
+            assert_eq!(rows.get(1), Some(DiffRow::HunkHeader { hunk: 0 }));
+            assert_eq!(rows.get(2), Some(DiffRow::Line { hunk: 0, line: 0 }));
+            assert_eq!(rows.get(rows.len() - 1), Some(DiffRow::Gap { gap: 2 }));
+            let lines_of = |hunk: usize| match layout {
+                DiffLayoutMode::Unified => view.diff.hunks[hunk].lines.len(),
+                DiffLayoutMode::SideBySide => view.diff.hunks[hunk].side_by_side.len(),
+            };
+            assert_eq!(rows.len(), 3 + 2 + lines_of(0) + lines_of(1), "{layout:?}");
+
+            // The last line of a hunk closes its card; nothing else does.
+            let closing: Vec<usize> = (0..rows.len()).filter(|&i| rows.ends_card(i)).collect();
+            assert_eq!(closing.len(), 2, "{layout:?}");
+            for &row in &closing {
+                assert!(matches!(rows.get(row), Some(DiffRow::Line { .. })));
+                assert!(!matches!(rows.get(row + 1), Some(DiffRow::Line { .. })));
+            }
+            // Blocks: the gaps and the headers.
+            let blocks = rows.rows().iter().filter(|r| r.starts_block()).count();
+            assert_eq!(blocks, 5, "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn a_cursor_walks_the_lines_and_steps_over_every_other_row() {
+        let mut view = focused(60, &[10, 40], &DiffOptions::default());
+        view.comments = vec![
+            comment(1, AnchorKind::File, DiffSide::New, None),
+            comment(2, AnchorKind::Line, DiffSide::New, Some(10)),
+        ];
+        for layout in LAYOUTS {
+            let rows = DiffRows::build(Some(&view), layout);
+            let is_line = |row: usize| matches!(rows.get(row), Some(DiffRow::Line { .. }));
+            let lines: Vec<usize> = (0..rows.len()).filter(|&row| is_line(row)).collect();
+            assert!(lines.len() < rows.len() - 4, "headers, gaps and comments");
+            assert_eq!(rows.first_line_row(), lines.first().copied());
+            assert_eq!(rows.last_line_row(), lines.last().copied());
+
+            // One step at a time the walk visits every line and nothing else, both ways,
+            // and stays on the last and the first line.
+            let mut at = lines[0];
+            for &want in &lines[1..] {
+                at = rows.step_lines(at, 1);
+                assert_eq!(at, want, "{layout:?}");
+            }
+            assert_eq!(rows.step_lines(at, 1), at);
+            for &want in lines.iter().rev().skip(1) {
+                at = rows.step_lines(at, -1);
+                assert_eq!(at, want, "{layout:?}");
+            }
+            assert_eq!(rows.step_lines(at, -1), at);
+
+            // Several steps count lines, not rows, and stop at the ends.
+            assert_eq!(rows.step_lines(lines[0], 5), lines[5]);
+            assert_eq!(rows.step_lines(lines[5], -3), lines[2]);
+            assert_eq!(rows.step_lines(lines[2], 10_000), *lines.last().unwrap());
+            assert_eq!(rows.step_lines(lines[2], -10_000), lines[0]);
+            // From a row that is no line the walk goes to the nearest line that way.
+            assert_eq!(rows.get(0), Some(DiffRow::FileComment { comment: 0 }));
+            assert_eq!(rows.step_lines(0, 1), lines[0]);
+            assert_eq!(rows.step_lines(0, -1), 0);
+
+            // Every row of a hunk says which hunk it is in; a gap and a file comment are
+            // in none.
+            for hunk in 0..2 {
+                let header = rows.hunk_header_row(hunk).unwrap();
+                assert_eq!(rows.get(header), Some(DiffRow::HunkHeader { hunk }));
+                assert_eq!(rows.hunk_at(header), Some(hunk));
+                let first = rows.first_line_of_hunk(hunk).unwrap();
+                assert_eq!(first, rows.step_lines(header, 1));
+                assert_eq!(rows.hunk_at(first), Some(hunk));
+            }
+            assert_eq!(rows.hunk_header_row(2), None);
+            assert_eq!(rows.first_line_of_hunk(2), None);
+            let comment_row = (0..rows.len())
+                .find(|&row| matches!(rows.get(row), Some(DiffRow::LineComment { .. })))
+                .expect("the comment on line 10");
+            assert_eq!(rows.hunk_at(comment_row), Some(0));
+            assert_eq!(rows.hunk_at(0), None);
+            assert_eq!(
+                rows.hunk_at(rows.len() - 1),
+                None,
+                "the gap after the last hunk"
+            );
+            assert_eq!(rows.hunk_at(rows.len()), None);
+
+            // A line the diff no longer shows gives the nearest one it does: the next one
+            // below, or the last one when there is none below.
+            assert_eq!(rows.nearest_line(DiffSide::New, 10), Some(10));
+            let (_, first_shown) = rows.line_at(lines[0], &view).unwrap();
+            assert_eq!(rows.nearest_line(DiffSide::New, 1), Some(first_shown));
+            let (_, last_shown) = rows.line_at(*lines.last().unwrap(), &view).unwrap();
+            assert_eq!(rows.nearest_line(DiffSide::New, 25), Some(37));
+            assert_eq!(rows.nearest_line(DiffSide::New, 60), Some(last_shown));
+
+            // The line of the file on disk a row stands for: its own on the new side, and
+            // from a deleted line the next one below, which here is the line that replaced
+            // it and has its number.
+            let mut deleted = 0;
+            for &row in &lines {
+                let (side, line) = rows.line_at(row, &view).unwrap();
+                deleted += usize::from(side == DiffSide::Old);
+                assert_eq!(rows.new_line_near(row, &view), Some(line), "{layout:?}");
+            }
+            assert_eq!(deleted > 0, layout == DiffLayoutMode::Unified);
+        }
+        let empty = DiffRows::build(None, DiffLayoutMode::Unified);
+        assert_eq!(empty.first_line_row(), None);
+        assert_eq!(empty.last_line_row(), None);
+        assert_eq!(empty.step_lines(0, 3), 0);
+        assert_eq!(empty.nearest_line(DiffSide::New, 4), None);
+    }
+
+    #[test]
+    fn a_line_is_found_by_its_number_on_either_side_and_names_itself_back() {
+        let view = focused(60, &[10, 40], &DiffOptions::default());
+        for layout in LAYOUTS {
+            let rows = DiffRows::build(Some(&view), layout);
+            // Every line row is found again by the line it says it shows.
+            let mut lines = 0;
+            for row in 0..rows.len() {
+                let Some((side, line)) = rows.line_at(row, &view) else {
+                    assert!(!matches!(rows.get(row), Some(DiffRow::Line { .. })));
+                    continue;
+                };
+                lines += 1;
+                assert_eq!(
+                    rows.row_of_line(side, line),
+                    Some(row),
+                    "{layout:?} row {row}"
+                );
+            }
+            assert!(lines > 10);
+            // The changed line exists on both sides; a context line is found from either.
+            assert!(rows.row_of_line(DiffSide::Old, 10).is_some());
+            assert!(rows.row_of_line(DiffSide::New, 10).is_some());
+            assert_eq!(
+                rows.row_of_line(DiffSide::Old, 8),
+                rows.row_of_line(DiffSide::New, 8),
+                "{layout:?}: a context line is one row"
+            );
+            // Lines outside the hunks have no row.
+            assert_eq!(rows.row_of_line(DiffSide::New, 25), None);
+            assert_eq!(rows.row_of_line(DiffSide::New, 600), None);
+        }
+    }
+
+    #[test]
+    fn row_keys_are_unique_and_survive_a_diff_with_more_context() {
+        let narrow = focused(60, &[10, 40], &DiffOptions::default());
+        let wide = focused(
+            60,
+            &[10, 40],
+            &DiffOptions {
+                expand_all_context: true,
+                ..DiffOptions::default()
+            },
+        );
+        for layout in LAYOUTS {
+            let before = DiffRows::build(Some(&narrow), layout);
+            let after = DiffRows::build(Some(&wide), layout);
+            let keys = |rows: &DiffRows, view: &FocusedFileView| -> Vec<String> {
+                (0..rows.len()).map(|i| rows.key(i, view)).collect()
+            };
+            let (before_keys, after_keys) = (keys(&before, &narrow), keys(&after, &wide));
+            for all in [&before_keys, &after_keys] {
+                let unique: HashSet<&String> = all.iter().collect();
+                assert_eq!(unique.len(), all.len(), "{layout:?}: {all:?}");
+            }
+            // A line keeps its key when the diff around it grows: the row of new line 10 is
+            // further down, under the same name.
+            let row = before.row_of_line(DiffSide::New, 10).unwrap();
+            let row_wide = after.row_of_line(DiffSide::New, 10).unwrap();
+            assert!(row_wide > row);
+            assert_eq!(before_keys[row], after_keys[row_wide]);
+        }
+    }
+
+    #[test]
+    fn comments_sit_above_the_hunks_or_under_their_line() {
+        let mut view = focused(60, &[10, 40], &DiffOptions::default());
+        view.comments = vec![
+            comment(7, AnchorKind::Line, DiffSide::New, Some(40)),
+            comment(8, AnchorKind::File, DiffSide::New, None),
+            comment(9, AnchorKind::Line, DiffSide::Old, Some(10)),
+            comment(10, AnchorKind::Range, DiffSide::New, Some(40)),
+            // Not shown in the pane: no line, a line outside the hunks, a hunk comment
+            // that names no hunk.
+            comment(11, AnchorKind::Line, DiffSide::New, None),
+            comment(12, AnchorKind::Line, DiffSide::New, Some(25)),
+            comment(13, AnchorKind::Hunk, DiffSide::New, Some(10)),
+        ];
+        for layout in LAYOUTS {
+            let rows = DiffRows::build(Some(&view), layout);
+            assert_eq!(rows.get(0), Some(DiffRow::FileComment { comment: 1 }));
+            let shown: Vec<i64> = rows
+                .rows()
+                .iter()
+                .filter_map(|&row| comment_of_row(row, &view))
+                .map(|c| c.id)
+                .collect();
+            assert_eq!(shown, [8, 9, 7, 10], "{layout:?}");
+
+            // Each comment is the row after its line (two on one line keep their order).
+            let old_10 = rows.row_of_line(DiffSide::Old, 10).unwrap();
+            assert_eq!(
+                rows.get(old_10 + 1),
+                Some(DiffRow::LineComment {
+                    hunk: 0,
+                    comment: 2
+                })
+            );
+            let new_40 = rows.row_of_line(DiffSide::New, 40).unwrap();
+            assert_eq!(
+                rows.get(new_40 + 1),
+                Some(DiffRow::LineComment {
+                    hunk: 1,
+                    comment: 0
+                })
+            );
+            assert_eq!(
+                rows.get(new_40 + 2),
+                Some(DiffRow::LineComment {
+                    hunk: 1,
+                    comment: 3
+                })
+            );
+            // A comment under a line is part of the card and can be its last row.
+            assert!(rows.get(new_40 + 2).unwrap().in_card());
+            assert_eq!(rows.key(new_40 + 1, &view), "diff-comment-7");
+            // A hunk is known by where it starts, and the gap above it by where the hunk
+            // before it ends.
+            let header = rows
+                .rows()
+                .iter()
+                .position(|r| *r == DiffRow::HunkHeader { hunk: 1 });
+            let (first, second) = (&view.diff.hunks[0], &view.diff.hunks[1]);
+            assert_eq!(
+                rows.key(header.unwrap(), &view),
+                format!("hunk-card-{}-{}", second.old_start, second.new_start)
+            );
+            assert_eq!(
+                rows.key(header.unwrap() - 1, &view),
+                format!(
+                    "diff-gap-after-{}-{}",
+                    first.old_start + first.old_count,
+                    first.new_start + first.new_count
+                )
+            );
+            assert_eq!(rows.key(1, &view), "diff-gap-top");
+            assert_eq!(rows.key(rows.len() - 1, &view), "diff-gap-end");
+        }
+    }
+
+    fn hunk_comment(id: i64, hunk_hash: &str) -> ReviewComment {
+        ReviewComment {
+            hunk_hash: Some(hunk_hash.to_string()),
+            ..comment(id, AnchorKind::Hunk, DiffSide::New, None)
+        }
+    }
+
+    /// The comments in the pane with the row each one is under: `(comment id, row above)`.
+    fn comments_in_pane(rows: &DiffRows, view: &FocusedFileView) -> Vec<(i64, DiffRow)> {
+        (1..rows.len())
+            .filter_map(|at| {
+                let comment = comment_of_row(rows.get(at)?, view)?;
+                Some((comment.id, rows.get(at - 1)?))
+            })
+            .collect()
+    }
+
+    /// A comment on a hunk is a row between the header and the hunk's first line: the row
+    /// after a header is not always a line.
+    #[test]
+    fn the_cursor_steps_over_the_comments_under_a_hunk_header() {
+        let mut view = focused(60, &[10, 40], &DiffOptions::default());
+        let hash = |hunk: usize| view.diff.hunks[hunk].hunk_hash.clone();
+        view.comments = vec![
+            hunk_comment(1, &hash(0)),
+            hunk_comment(2, &hash(1)),
+            hunk_comment(3, &hash(1)),
+        ];
+        for layout in LAYOUTS {
+            let rows = DiffRows::build(Some(&view), layout);
+            let mut first_lines = Vec::new();
+            for (hunk, comments) in [(0, 1), (1, 2)] {
+                let header = rows.hunk_header_row(hunk).unwrap();
+                let first = rows.first_line_of_hunk(hunk).unwrap();
+                assert_eq!(first, header + comments + 1, "{layout:?}");
+                assert_eq!(rows.get(first), Some(DiffRow::Line { hunk, line: 0 }));
+                // From the header, and from each comment under it, the next line down is
+                // the hunk's first; every one of these rows is of the hunk.
+                for row in header..first {
+                    assert_eq!(rows.step_lines(row, 1), first, "{layout:?} row {row}");
+                    assert_eq!(rows.hunk_at(row), Some(hunk), "{layout:?} row {row}");
+                }
+                assert_eq!(rows.hunk_at(first), Some(hunk));
+                first_lines.push(first);
+            }
+            assert_eq!(rows.first_line_row(), Some(first_lines[0]));
+            // Up from the first line of a hunk: over its comments and its header to the
+            // last line of the hunk before, or nowhere from the first line of the diff.
+            assert_eq!(rows.step_lines(first_lines[0], -1), first_lines[0]);
+            let above = rows.step_lines(first_lines[1], -1);
+            assert!(matches!(
+                rows.get(above),
+                Some(DiffRow::Line { hunk: 0, .. })
+            ));
+            // The walk rests on lines only.
+            let mut at = first_lines[0];
+            loop {
+                let next = rows.step_lines(at, 1);
+                if next == at {
+                    break;
+                }
+                assert!(matches!(rows.get(next), Some(DiffRow::Line { .. })));
+                at = next;
+            }
+            assert_eq!(Some(at), rows.last_line_row());
+        }
+    }
+
+    #[test]
+    fn a_comment_on_a_hunk_sits_under_the_header_of_the_hunk_with_its_hash() {
+        let mut view = focused(60, &[10, 40], &DiffOptions::default());
+        let hash = |hunk: usize| view.diff.hunks[hunk].hunk_hash.clone();
+        view.comments = vec![
+            hunk_comment(21, &hash(1)),
+            comment(22, AnchorKind::Line, DiffSide::New, Some(37)),
+            hunk_comment(23, &hash(0)),
+            hunk_comment(24, &hash(1)),
+            // Not in the pane: a hash no hunk of the file has, and no hash at all.
+            hunk_comment(25, "the hash of no hunk of this file"),
+            comment(26, AnchorKind::Hunk, DiffSide::New, Some(10)),
+        ];
+        for layout in LAYOUTS {
+            let rows = DiffRows::build(Some(&view), layout);
+            let header = |hunk: usize| {
+                let row = DiffRow::HunkHeader { hunk };
+                rows.rows().iter().position(|r| *r == row).unwrap()
+            };
+            // Directly under its header, before the first line of the hunk; two on one hunk
+            // in the order they are stored.
+            let comment_row = |hunk, comment| Some(DiffRow::LineComment { hunk, comment });
+            assert_eq!(rows.get(header(0) + 1), comment_row(0, 2), "{layout:?}");
+            assert_eq!(
+                rows.get(header(0) + 2),
+                Some(DiffRow::Line { hunk: 0, line: 0 })
+            );
+            assert_eq!(rows.get(header(1) + 1), comment_row(1, 0), "{layout:?}");
+            assert_eq!(rows.get(header(1) + 2), comment_row(1, 3), "{layout:?}");
+            assert_eq!(
+                rows.get(header(1) + 3),
+                Some(DiffRow::Line { hunk: 1, line: 0 })
+            );
+            let shown: Vec<i64> = comments_in_pane(&rows, &view)
+                .iter()
+                .map(|&(id, _)| id)
+                .collect();
+            assert_eq!(shown, [23, 21, 24, 22], "{layout:?}");
+
+            // It is part of the card and never its last row or the start of a block, and it
+            // is known by its comment.
+            for row in [header(0) + 1, header(1) + 1, header(1) + 2] {
+                assert!(rows.get(row).unwrap().in_card());
+                assert!(!rows.get(row).unwrap().starts_block());
+                assert!(!rows.ends_card(row), "{layout:?}");
+            }
+            assert!(!rows.ends_card(header(0)));
+            assert_eq!(rows.key(header(0) + 1, &view), "diff-comment-23");
+            assert_eq!(rows.key(header(1) + 2, &view), "diff-comment-24");
+            // Lines are found where they are, under the comments.
+            for row in 0..rows.len() {
+                if let Some((side, line)) = rows.line_at(row, &view) {
+                    assert_eq!(rows.row_of_line(side, line), Some(row), "{layout:?}");
+                }
+            }
+            let keys: HashSet<String> = (0..rows.len()).map(|i| rows.key(i, &view)).collect();
+            assert_eq!(keys.len(), rows.len(), "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn a_comment_on_a_hunk_follows_its_hash_through_other_diff_options() {
+        // Lines 10 and 40 are edited; line 25 changes in its whitespace only.
+        let text = |edit: bool| {
+            (1..=60)
+                .map(|n| match (edit, n) {
+                    (true, 10 | 40) => format!("let changed_{n} = {n} + 1;\n"),
+                    (true, 25) => format!("    let line_{n}  =  {n};\n"),
+                    _ => format!("let line_{n} = {n};\n"),
+                })
+                .collect::<String>()
+        };
+        let view_with = |opts: &DiffOptions| FocusedFileView {
+            diff: compute_file_diff("src/a.rs", None, &text(false), &text(true), opts),
+            ..focused(1, &[], opts)
+        };
+        let plain = view_with(&DiffOptions::default());
+        assert_eq!(plain.diff.hunks.len(), 3);
+        let comments = vec![
+            hunk_comment(31, &plain.diff.hunks[0].hunk_hash),
+            hunk_comment(32, &plain.diff.hunks[1].hunk_hash),
+            hunk_comment(33, &plain.diff.hunks[2].hunk_hash),
+        ];
+        let header_above = |view: &FocusedFileView, layout| -> Vec<(i64, u32)> {
+            let rows = DiffRows::build(Some(view), layout);
+            comments_in_pane(&rows, view)
+                .into_iter()
+                .map(|(id, above)| match above {
+                    DiffRow::HunkHeader { hunk } => (id, view.diff.hunks[hunk].new_start),
+                    other => panic!("comment {id} is under {other:?}"),
+                })
+                .collect()
+        };
+        let options = [
+            DiffOptions::default(),
+            // More context around each hunk, and the gap above the last one opened.
+            DiffOptions {
+                context_lines: 6,
+                expanded_gaps: [(2, 4)].into_iter().collect(),
+                ..DiffOptions::default()
+            },
+            // The whole file is one hunk of all three changes: no hunk has the hash of one.
+            DiffOptions {
+                expand_all_context: true,
+                ..DiffOptions::default()
+            },
+            // Without whitespace changes line 25 is no hunk: its comment has none to sit
+            // under, and the others stay with theirs.
+            DiffOptions {
+                ignore_whitespace: true,
+                ..DiffOptions::default()
+            },
+        ];
+        for opts in &options {
+            let mut view = view_with(opts);
+            view.comments = comments.clone();
+            // The hunk a comment is under is the one whose hash it carries, whatever the
+            // hunk's number and place are with these options.
+            let expected: Vec<(i64, u32)> = view
+                .diff
+                .hunks
+                .iter()
+                .flat_map(|h| {
+                    comments
+                        .iter()
+                        .filter(|c| c.hunk_hash.as_deref() == Some(h.hunk_hash.as_str()))
+                        .map(|c| (c.id, h.new_start))
+                })
+                .collect();
+            for layout in LAYOUTS {
+                assert_eq!(header_above(&view, layout), expected, "{opts:?} {layout:?}");
+            }
+        }
+        // What that comes to: all three while each change is a hunk, none in the whole file,
+        // and without whitespace changes the two on edited lines.
+        let shown = |opts: &DiffOptions| -> Vec<i64> {
+            let mut view = view_with(opts);
+            view.comments = comments.clone();
+            header_above(&view, DiffLayoutMode::Unified)
+                .iter()
+                .map(|&(id, _)| id)
+                .collect()
+        };
+        assert_eq!(shown(&options[0]), [31, 32, 33]);
+        assert_eq!(shown(&options[1]), [31, 32, 33]);
+        assert_eq!(shown(&options[2]), [0i64; 0]);
+
+        // A file with one change: the whole file is the same changed lines with more
+        // context, one hunk with the hash it had, so its comment stays.
+        let mut one = focused(60, &[10], &options[0]);
+        let comment = hunk_comment(34, &one.diff.hunks[0].hunk_hash);
+        one.comments = vec![comment.clone()];
+        let mut whole = focused(60, &[10], &options[2]);
+        whole.comments = vec![comment];
+        for view in [&one, &whole] {
+            let rows = DiffRows::build(Some(view), DiffLayoutMode::Unified);
+            assert_eq!(
+                comments_in_pane(&rows, view),
+                [(34, DiffRow::HunkHeader { hunk: 0 })]
+            );
+        }
+        assert_eq!(shown(&options[3]), [31, 33]);
+    }
+
+    #[test]
+    fn a_comment_on_one_of_two_identical_hunks_is_under_both_with_a_key_each() {
+        // The same line is added in two places: two hunks with one hash.
+        let text = |edit: bool| {
+            (1..=40)
+                .map(|n| match (edit, n) {
+                    (true, 10 | 30) => format!("let line_{n} = {n};\nlet added = 0;\n"),
+                    _ => format!("let line_{n} = {n};\n"),
+                })
+                .collect::<String>()
+        };
+        let opts = DiffOptions::default();
+        let mut view = FocusedFileView {
+            diff: compute_file_diff("src/a.rs", None, &text(false), &text(true), &opts),
+            ..focused(1, &[], &opts)
+        };
+        assert_eq!(view.diff.hunks.len(), 2);
+        assert_eq!(view.diff.hunks[0].hunk_hash, view.diff.hunks[1].hunk_hash);
+        view.comments = vec![
+            hunk_comment(41, &view.diff.hunks[0].hunk_hash),
+            comment(42, AnchorKind::Line, DiffSide::New, Some(11)),
+        ];
+        for layout in LAYOUTS {
+            let rows = DiffRows::build(Some(&view), layout);
+            let found: Vec<(usize, String)> = (0..rows.len())
+                .filter(|&row| {
+                    comment_of_row(rows.get(row).unwrap(), &view).map(|c| c.id) == Some(41)
+                })
+                .map(|row| (row, rows.key(row, &view)))
+                .collect();
+            assert_eq!(found.len(), 2, "{layout:?}");
+            for (at, (row, _)) in found.iter().enumerate() {
+                assert_eq!(rows.get(row - 1), Some(DiffRow::HunkHeader { hunk: at }));
+            }
+            assert_eq!(found[0].1, "diff-comment-41");
+            assert_eq!(found[1].1, "diff-comment-41-repeat-1");
+            let keys: HashSet<String> = (0..rows.len()).map(|i| rows.key(i, &view)).collect();
+            assert_eq!(keys.len(), rows.len(), "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_without_lines_to_show_has_no_rows() {
+        let mut view = focused(20, &[5], &DiffOptions::default());
+        // Its comments are not rows either: the pane lists them under its notice.
+        view.comments = vec![
+            comment(7, AnchorKind::Line, DiffSide::New, Some(1)),
+            comment(8, AnchorKind::File, DiffSide::New, None),
+        ];
+        assert!(!DiffRows::build(Some(&view), DiffLayoutMode::Unified).is_empty());
+        assert!(DiffRows::build(None, DiffLayoutMode::Unified).is_empty());
+        view.diff.truncated = true;
+        assert!(DiffRows::build(Some(&view), DiffLayoutMode::Unified).is_empty());
+        view.diff.truncated = false;
+        view.diff.is_binary = true;
+        assert!(DiffRows::build(Some(&view), DiffLayoutMode::SideBySide).is_empty());
+    }
+
+    #[test]
+    fn rows_of_another_file_never_index_out_of_this_one() {
+        // Rows built for a long diff, asked about a short one: every answer is `None` or a
+        // key, never a panic.
+        let long = focused(200, &[10, 100, 190], &DiffOptions::default());
+        let short = focused(12, &[3], &DiffOptions::default());
+        for layout in LAYOUTS {
+            let rows = DiffRows::build(Some(&long), layout);
+            for row in 0..rows.len() + 2 {
+                let _ = rows.line_at(row, &short);
+                let _ = rows.key(row, &short);
+                if let Some(found) = rows.get(row) {
+                    let _ = comment_of_row(found, &short);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn source_lines_are_the_lines_of_the_text() {
+        for text in [
+            "",
+            "one",
+            "one\n",
+            "one\ntwo",
+            "one\r\ntwo\r\n",
+            "\n\nthree\n\n",
+            "ends with a bare return\r",
+            "mixed\r\nline\nendings\r\n\r\nlast",
+            "ünïcödé ✓\nsecond — line\n",
+        ] {
+            let lines = SourceLines::of(text);
+            let expected: Vec<&str> = text.lines().collect();
+            let found: Vec<&str> = (0..lines.len())
+                .map(|i| lines.line(text, i).expect("a line of the text"))
+                .collect();
+            assert_eq!(found, expected, "{text:?}");
+            assert_eq!(lines.line(text, lines.len()), None);
+        }
+        // Lines found in one text are not read out of another.
+        let lines = SourceLines::of("a long first line\nand a second one\n");
+        assert_eq!(lines.line("short", 0), None);
+        assert_eq!(lines.line("ü", 1), None);
+    }
+
+    fn entry(
+        path: &str,
+        bucket: TriageBucket,
+        status: DerivedStatus,
+        churn: usize,
+    ) -> ReviewedFileEntry {
+        ReviewedFileEntry {
+            stat: FileChangeStat {
+                path: path.to_string(),
+                additions: churn,
+                ..FileChangeStat::default()
+            },
+            base_bucket: bucket,
+            effective_bucket: bucket,
+            status,
+            open_comments: 0,
+            addressed_comments: 0,
+            has_snapshot: false,
+        }
+    }
+
+    fn sample_entries() -> Vec<ReviewedFileEntry> {
+        vec![
+            entry("src/b.rs", TriageBucket::Source, DerivedStatus::Reviewed, 5),
+            entry(
+                "docs/guide.md",
+                TriageBucket::Docs,
+                DerivedStatus::Unreviewed,
+                50,
+            ),
+            entry(
+                "src/a.rs",
+                TriageBucket::Source,
+                DerivedStatus::Unreviewed,
+                20,
+            ),
+            entry(
+                "gen/out.lock",
+                TriageBucket::GeneratedOrBinary,
+                DerivedStatus::Stale,
+                900,
+            ),
+            entry(
+                "tests/a_test.rs",
+                TriageBucket::Tests,
+                DerivedStatus::Unreviewed,
+                1,
+            ),
+        ]
+    }
+
+    struct Nav {
+        entries: Vec<ReviewedFileEntry>,
+        repo_files: Vec<String>,
+        scope: NavScope,
+        mode: NavViewMode,
+        filter: NavFilter,
+        collapsed_buckets: HashSet<TriageBucket>,
+        collapsed_dirs: HashSet<String>,
+        counts_settled: bool,
+    }
+
+    impl Nav {
+        fn new(mode: NavViewMode) -> Self {
+            Self {
+                entries: sample_entries(),
+                repo_files: Vec::new(),
+                scope: NavScope::Changed,
+                mode,
+                filter: NavFilter::All,
+                collapsed_buckets: HashSet::new(),
+                collapsed_dirs: HashSet::new(),
+                counts_settled: true,
+            }
+        }
+
+        fn rows(&self) -> NavRows {
+            NavRows::build(&NavInputs {
+                entries: &self.entries,
+                repo_files: &self.repo_files,
+                scope: self.scope,
+                mode: self.mode,
+                filter: self.filter,
+                collapsed_buckets: &self.collapsed_buckets,
+                collapsed_dirs: &self.collapsed_dirs,
+                counts_settled: self.counts_settled,
+            })
+        }
+
+        fn paths(&self) -> Vec<String> {
+            let rows = self.rows();
+            (0..rows.len())
+                .filter_map(|row| rows.file_path(row, &self.entries))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn triage_groups_have_a_heading_and_their_files_by_path() {
+        let mut nav = Nav::new(NavViewMode::TriageGroups);
+        nav.collapsed_buckets
+            .insert(TriageBucket::GeneratedOrBinary);
+        let rows = nav.rows();
+        let described: Vec<String> = (0..rows.len())
+            .map(|i| match rows.get(i).unwrap() {
+                NavRow::Bucket {
+                    bucket,
+                    count,
+                    collapsed,
+                } => format!(
+                    "{} ({count}){}",
+                    bucket.label(),
+                    if *collapsed { " closed" } else { "" }
+                ),
+                _ => rows.file_path(i, &nav.entries).unwrap().to_string(),
+            })
+            .collect();
+        let source = TriageBucket::Source.label();
+        let tests = TriageBucket::Tests.label();
+        let docs = TriageBucket::Docs.label();
+        let generated = TriageBucket::GeneratedOrBinary.label();
+        assert_eq!(
+            described,
+            [
+                format!("{source} (2)"),
+                "src/a.rs".to_string(),
+                "src/b.rs".to_string(),
+                format!("{tests} (1)"),
+                "tests/a_test.rs".to_string(),
+                format!("{docs} (1)"),
+                "docs/guide.md".to_string(),
+                // A collapsed group keeps its heading and its count, without its files.
+                format!("{generated} (1) closed"),
+            ]
+        );
+        assert_eq!(rows.key(0, &nav.entries), format!("bucket-{source}"));
+        assert_eq!(rows.key(1, &nav.entries), "file-row-src/a.rs");
+    }
+
+    #[test]
+    fn flat_lists_sort_by_churn_path_or_review_state_and_honour_the_filter() {
+        let mut nav = Nav::new(NavViewMode::FlatChurn);
+        assert_eq!(
+            nav.paths(),
+            [
+                "gen/out.lock",
+                "docs/guide.md",
+                "src/a.rs",
+                "src/b.rs",
+                "tests/a_test.rs"
+            ]
+        );
+        nav.mode = NavViewMode::FlatPath;
+        assert_eq!(
+            nav.paths(),
+            [
+                "docs/guide.md",
+                "gen/out.lock",
+                "src/a.rs",
+                "src/b.rs",
+                "tests/a_test.rs"
+            ]
+        );
+        nav.mode = NavViewMode::FlatUnreviewed;
+        assert_eq!(
+            nav.paths(),
+            [
+                "gen/out.lock",
+                "docs/guide.md",
+                "src/a.rs",
+                "tests/a_test.rs",
+                "src/b.rs"
+            ]
+        );
+        nav.filter = NavFilter::UnreviewedOnly;
+        assert!(!nav.paths().contains(&"src/b.rs".to_string()));
+        nav.filter = NavFilter::FlaggedOrStaleOnly;
+        assert_eq!(nav.paths(), ["gen/out.lock"]);
+    }
+
+    #[test]
+    fn the_order_by_size_of_change_is_path_order_until_the_counts_are_settled() {
+        let mut nav = Nav::new(NavViewMode::FlatChurn);
+        nav.counts_settled = false;
+        let by_churn_unsettled = nav.paths();
+        nav.mode = NavViewMode::FlatPath;
+        assert_eq!(by_churn_unsettled, nav.paths());
+
+        nav.mode = NavViewMode::FlatChurn;
+        nav.counts_settled = true;
+        assert_eq!(nav.paths()[0], "gen/out.lock");
+    }
+
+    #[test]
+    fn the_tree_lists_folders_and_knows_which_files_are_changed() {
+        let mut nav = Nav::new(NavViewMode::DirectoryTree);
+        let rows = nav.rows();
+        let changed: Vec<Option<usize>> = rows
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                NavRow::Tree {
+                    row: FlatTreeRow::File { .. },
+                    entry,
+                } => Some(*entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changed.len(), 5);
+        assert!(changed.iter().all(Option::is_some));
+        assert_eq!(rows.key(0, &nav.entries), "tree-dir-docs");
+
+        // All files: files that are not changed have no entry; a collapsed folder hides its.
+        nav.scope = NavScope::AllFiles;
+        nav.repo_files = ["README.md", "src/a.rs", "src/b.rs", "src/c.rs"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            nav.paths(),
+            ["src/a.rs", "src/b.rs", "src/c.rs", "README.md"]
+        );
+        let rows = nav.rows();
+        let entry_of = |path: &str| {
+            rows.rows().iter().find_map(|row| match row {
+                NavRow::Tree {
+                    row: FlatTreeRow::File { path: p, .. },
+                    entry,
+                } if p == path => Some(*entry),
+                _ => None,
+            })
+        };
+        assert_eq!(entry_of("src/a.rs"), Some(Some(2)));
+        assert_eq!(entry_of("src/c.rs"), Some(None));
+        nav.collapsed_dirs.insert("src".to_string());
+        assert_eq!(nav.paths(), ["README.md"]);
+    }
+
+    #[test]
+    fn palette_rows_put_a_heading_above_the_first_entry_of_each_group() {
+        let entry = |group, label: &str| PaletteEntry {
+            group,
+            label: label.to_string(),
+            hint: None,
+            action: PaletteAction::ToggleLayout,
+        };
+        let rows = PaletteRows::build(vec![
+            entry(PaletteGroup::Files, "a.rs"),
+            entry(PaletteGroup::Files, "b.rs"),
+            entry(PaletteGroup::Commands, "Reload"),
+        ]);
+        let all: Vec<PaletteRow> = (0..rows.len()).filter_map(|i| rows.get(i)).collect();
+        assert_eq!(
+            all,
+            [
+                PaletteRow::Heading(PaletteGroup::Files),
+                PaletteRow::Entry(0),
+                PaletteRow::Entry(1),
+                PaletteRow::Heading(PaletteGroup::Commands),
+                PaletteRow::Entry(2),
+            ]
+        );
+        assert!(PaletteRows::build(Vec::new()).is_empty());
+    }
+}

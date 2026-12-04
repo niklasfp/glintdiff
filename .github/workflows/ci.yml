@@ -1,0 +1,595 @@
+name: CI
+
+# What runs when. A Windows minute is billed twice and a macOS minute ten times, so those two
+# run where a day's delay is acceptable and nowhere else:
+# - Pull request: Linux only, never for a draft (it runs once marked ready_for_review), and
+#   only the jobs whose workspace the pull request touches.
+# - Push to main: the same Linux jobs by the same path rules, for the commits of the push.
+# - Nightly (schedule): every OS of both jobs on the head of main, for the workspaces touched
+#   since the last nightly, or for both when that one failed. It ends within seconds when
+#   main has not changed since the last nightly, and a failure opens an issue that the next
+#   green nightly closes.
+# - By hand (workflow_dispatch): every OS of both jobs for the chosen branch, whatever the
+#   branch changes: the way to see a change pass on Windows and macOS before it is merged.
+#   With the `nightly` input it does what the nightly does, for that branch.
+# - A nightly (scheduled, or started by hand with `nightly`) also keeps what it built: one
+#   release archive per platform its jobs cover, held as a workflow artifact for seven days.
+#   A pull request and a push build no release binary and upload nothing.
+# The root workspace has no Windows job on any trigger.
+# Docs, Markdown, the license, static image assets and the optional non-Rust tooling in tools/
+# start no run on a push or a pull request.
+run-name: ${{ (github.event_name == 'schedule' || inputs.nightly) && format('Nightly on {0}', github.ref_name) || '' }}
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "assets/**"
+      - "tools/**"
+      - "LICENSE"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "assets/**"
+      - "tools/**"
+      - "LICENSE"
+  schedule:
+    # 02:17 UTC is night in Europe all year (03:17 CET, 04:17 CEST), and off the full hour,
+    # when scheduled runs start latest.
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      nightly:
+        description: "Run as the nightly does: nothing when the branch has not changed since its last nightly, only the workspaces touched since then, and the result reported in an issue"
+        type: boolean
+        default: false
+
+concurrency:
+  # A push, a pull request, a run started by hand and a nightly are in groups of their own, so
+  # that none of them cancels another: a nightly and a push are both on refs/heads/main.
+  # - A pull request and a run started by hand give way to a newer one of the same ref.
+  # - Every push to main runs to its end (its commit is part of its group). Each push runs
+  #   only the jobs its own commits touch, so a newer push does not stand in for an older one.
+  # - Nightlies of one branch run one after the other: the second finds what the first did.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'schedule' || inputs.nightly) && 'nightly' || github.event_name }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.nightly) }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    name: Detect changed workspaces
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # the earlier nightly runs
+      contents: read # the files changed between two commits
+      pull-requests: read # the files of a pull request
+    outputs:
+      root: ${{ steps.detect.outputs.root }}
+      desktop: ${{ steps.detect.outputs.desktop }}
+      # Of a nightly only. `nightly` is `skip` when a nightly has already run on this commit
+      # and `run` otherwise; `green` is the commit of the last green nightly, or empty.
+      nightly: ${{ steps.detect.outputs.nightly }}
+      green: ${{ steps.detect.outputs.green }}
+
+    steps:
+      - name: Detect changed paths
+        id: detect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          NIGHTLY: ${{ github.event_name == 'schedule' || inputs.nightly }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+
+          # What the earlier nightlies of this branch found: the scheduled runs and the runs
+          # started by hand as a nightly, which the run name tells from other runs started by
+          # hand. The first nightly on a commit is the one that built it; the later ones on
+          # that commit found nothing new and succeeded whatever the first one did, so they do
+          # not count. A commit whose first nightly is this run, run again, has no result yet.
+          nightlies() {
+            local event
+            for event in schedule workflow_dispatch; do
+              gh api -X GET "repos/${REPO}/actions/workflows/ci.yml/runs" \
+                -f event="${event}" -f branch="${BRANCH}" -F per_page=100 \
+                --jq '.workflow_runs[]' || return 1
+            done | jq -s --argjson current "${RUN_ID}" --arg head "${HEAD_SHA}" '
+              [ .[]
+                | select(.event == "schedule" or (.display_title | startswith("Nightly")))
+                | select(.id == $current or .conclusion == "success" or .conclusion == "failure") ]
+              | group_by(.head_sha) | map(min_by(.run_number)) | map(select(.id != $current))
+              | sort_by(.run_number) | reverse
+              | {
+                  head_result: ([ .[] | select(.head_sha == $head) | .conclusion ][0] // ""),
+                  head_run: ([ .[] | select(.head_sha == $head) | .html_url ][0] // ""),
+                  last: (.[0].head_sha // ""),
+                  last_result: (.[0].conclusion // ""),
+                  last_run: (.[0].html_url // ""),
+                  green: ([ .[] | select(.conclusion == "success") | .head_sha ][0] // "")
+                }'
+          }
+
+          # ALL: both workspaces, without looking at paths. BASE: the commit to compare with.
+          ALL=false
+          BASE=""
+          CHANGED=""
+
+          if [ "${EVENT}" = "pull_request" ]; then
+            CHANGED="$(gh pr view "${PR_NUMBER}" --repo "${REPO}" --json files --jq '.files[].path')"
+          elif [ "${EVENT}" = "push" ]; then
+            BASE="${PUSH_BEFORE}"
+          elif [ "${NIGHTLY}" = "true" ]; then
+            if HISTORY="$(nightlies)"; then
+              HEAD_RESULT="$(jq -r '.head_result' <<< "${HISTORY}")"
+              LAST="$(jq -r '.last' <<< "${HISTORY}")"
+              LAST_RESULT="$(jq -r '.last_result' <<< "${HISTORY}")"
+              GREEN="$(jq -r '.green' <<< "${HISTORY}")"
+              echo "Last nightly with a result: ${LAST:-none} ${LAST_RESULT} $(jq -r '.last_run' <<< "${HISTORY}")"
+              echo "Last green nightly: ${GREEN:-none}"
+              out green "${GREEN}"
+              if [ -n "${HEAD_RESULT}" ]; then
+                echo "::notice::A nightly has already run on ${HEAD_SHA} of ${BRANCH}, with the result ${HEAD_RESULT}: nothing to run. To build the commit again, run the jobs of that nightly again: $(jq -r '.head_run' <<< "${HISTORY}")"
+                out nightly skip
+                out root false
+                out desktop false
+                exit 0
+              fi
+              if [ "${RUN_ATTEMPT}" != "1" ]; then
+                echo "Run again by hand: both workspaces."
+                ALL=true
+              elif [ "${LAST_RESULT}" = "success" ]; then
+                BASE="${LAST}"
+              else
+                # After a failure the paths are not asked: what failed may be a workspace the
+                # commits since then leave alone, and it has to run until it is green.
+                echo "No green nightly before this one: both workspaces."
+                ALL=true
+              fi
+            else
+              echo "::warning::The earlier nightly runs could not be read: running both workspaces."
+              ALL=true
+            fi
+            out nightly run
+          else
+            echo "Started by hand: both workspaces."
+            ALL=true
+          fi
+
+          if [ "${EVENT}" != "pull_request" ] && [ "${ALL}" = "false" ]; then
+            if ! [[ "${BASE}" =~ ^[0-9a-f]{40}$ ]] || [[ "${BASE}" =~ ^0+$ ]]; then
+              echo "No commit to compare with: both workspaces."
+              ALL=true
+            elif ! gh api "repos/${REPO}/compare/${BASE}...${HEAD_SHA}" > compare.json; then
+              echo "::warning::The changes ${BASE}...${HEAD_SHA} could not be listed: running both workspaces."
+              ALL=true
+            elif [ "$(jq 'if has("files") then .files | length else 300 end' compare.json)" -ge 300 ]; then
+              # The comparison lists 300 files at most.
+              echo "No complete list of the changed files: both workspaces."
+              ALL=true
+            else
+              CHANGED="$(jq -r '.files[] | .filename, (.previous_filename // empty)' compare.json)"
+            fi
+          fi
+
+          if [ "${ALL}" = "true" ]; then
+            ROOT=true
+            DESKTOP=true
+          else
+            echo "Changed files:"
+            echo "${CHANGED}"
+
+            ROOT=false
+            DESKTOP=false
+            # The app icon and the license are outside the crates and built into both.
+            if grep -qE '^(Cargo\.(toml|lock)|crates/glintdiff-(core|tui|cli|mcp|bench)/|packaging/windows/|assets/glintdiff-icon|LICENSE$|\.github/workflows/ci\.yml)' <<< "${CHANGED}"; then
+              ROOT=true
+            fi
+            if grep -qE '^(crates/glintdiff-(core|gui|bench)/|packaging/|assets/glintdiff-icon|LICENSE$|\.github/workflows/ci\.yml)' <<< "${CHANGED}"; then
+              DESKTOP=true
+            fi
+          fi
+
+          echo "root=${ROOT} desktop=${DESKTOP}"
+          out root "${ROOT}"
+          out desktop "${DESKTOP}"
+
+  check:
+    name: Root Workspace Format, Clippy & Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.root == 'true'
+    runs-on: ${{ matrix.os }}
+    # A nightly also builds the release archive here, and that build has little to reuse: the
+    # root-workspace job has no nightly entry of its own, so it is cold whenever the shared entry
+    # does not already hold a release build, and the 20 that bound a regular run leave no room
+    # for it after a cold test build as well.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly) && 35 || 20 }}
+    strategy:
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        # Pull requests and pushes run Linux only (1x minute multiplier); macOS (10x) runs in
+        # the nightly and in a run started by hand.
+        os: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --workspace
+
+      # The nightly keeps what this job built, laid out and named like a release archive. A pull
+      # request and a push build no release binary and upload nothing. The version is read at
+      # compile time (`glintdiff_core::APP_VERSION`, `APP_GIT_SHA`), so the archive name, the
+      # binary's `--version` and this run's commit are the same commit.
+      - name: Resolve the nightly version
+        if: github.event_name == 'schedule' || inputs.nightly
+        shell: bash
+        run: |
+          VERSION="$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          # The commit's date, not this job's: every job of one run must name the same version,
+          # also when the run crosses midnight UTC or a failed job is run again on a later day.
+          DATE="$(TZ=UTC git log -1 --date=format-local:%Y%m%d --format='%cd')"
+          TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          [ -n "${TARGET}" ] || { echo "::error::Could not read the target triple from rustc"; exit 1; }
+          {
+            echo "GLINTDIFF_VERSION=${VERSION}-nightly.${DATE}.${GITHUB_SHA:0:7}"
+            echo "GLINTDIFF_GIT_SHA=${GITHUB_SHA:0:7}"
+            echo "NIGHTLY_TARGET=${TARGET}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the nightly glintdiff
+        if: github.event_name == 'schedule' || inputs.nightly
+        run: cargo build --release --locked -p glintdiff-cli
+
+      - name: Package the nightly glintdiff
+        if: github.event_name == 'schedule' || inputs.nightly
+        shell: bash
+        run: |
+          STAGE="glintdiff-${GLINTDIFF_VERSION}-${NIGHTLY_TARGET}"
+          # The archive name must be the version the binary reports.
+          REPORTED="$(target/release/glintdiff --version | awk '{ print $2 }')"
+          [ "${REPORTED}" = "${GLINTDIFF_VERSION}" ] ||
+            { echo "::error::glintdiff reports version '${REPORTED}', expected '${GLINTDIFF_VERSION}'"; exit 1; }
+          mkdir -p "dist/${STAGE}"
+          cp target/release/glintdiff "dist/${STAGE}/"
+          cp LICENSE README.md "dist/${STAGE}/"
+          # The pages the README links to, at the same relative path.
+          mkdir -p "dist/${STAGE}/docs"
+          cp docs/*.md "dist/${STAGE}/docs/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+      - name: Checksums for the nightly archive
+        if: github.event_name == 'schedule' || inputs.nightly
+        shell: bash
+        run: |
+          cd dist
+          # Either tool prints `<sha256>  <file>`, which is what `sha256sum -c` and
+          # `shasum -a 256 -c` read.
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum * > SHA256SUMS.txt
+          else
+            shasum -a 256 * > SHA256SUMS.txt
+          fi
+
+      - name: Upload the nightly archive
+        if: github.event_name == 'schedule' || inputs.nightly
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glintdiff-nightly-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  desktop:
+    name: Desktop (Rune) Format, Clippy & Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: ${{ matrix.os }}
+    # Only a nightly builds the release archive, and the first night after a manifest or lockfile
+    # change has no such build in its cache: the cold release build takes minutes the 25 that
+    # bound a regular run do not have. A warm night stays far inside the smaller limit; the
+    # larger one also covers a fully cold Windows night (44 minutes measured on a cold one, with
+    # the release build itself 22 of them).
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly) && 75 || 25 }}
+    strategy:
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        # Pull requests and pushes run Linux only (1x); Windows (2x) and macOS (10x) run in the
+        # nightly and in a run started by hand.
+        os: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
+    env:
+      # The GUI workspace and its test executables do not fit on the runner's disk with debug
+      # information: the linker died with a bus error when the disk ran full. A test that
+      # fails still reports the file and line of its panic; only symbolised backtraces go.
+      # Set here and not in Cargo.toml, so local builds and the release profile are unchanged.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path crates/glintdiff-gui/Cargo.toml --all -- --check
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "crates/glintdiff-gui"
+          # Part of the cache key: a cache built with debug information is never restored
+          # underneath a build without it (it would take the space this saves).
+          # The nightly keeps its own entry: it is the only run that builds the release archive
+          # into this target directory, and a restored cache is never saved again, so a push to
+          # main that shares the plain key would leave the nightly with an entry without
+          # `target/release` and a cold release build every night.
+          key: no-debuginfo${{ (github.event_name == 'schedule' || inputs.nightly) && '-nightly' || '' }}
+
+      - name: Disk space before the build
+        if: always()
+        shell: bash
+        run: df -h
+
+      - name: Install Linux desktop link libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path crates/glintdiff-gui/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --manifest-path crates/glintdiff-gui/Cargo.toml --locked
+
+      - name: Disk space after the tests
+        if: always()
+        shell: bash
+        run: df -h
+
+      # The nightly keeps what this job built, laid out and named like a release archive. A pull
+      # request and a push build no release binary and upload nothing.
+      - name: Resolve the nightly version
+        if: github.event_name == 'schedule' || inputs.nightly
+        shell: bash
+        run: |
+          VERSION="$(grep -E '^version\s*=' crates/glintdiff-gui/Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          {
+            echo "GLINTDIFF_VERSION=${VERSION}-nightly.$(date -u +%Y%m%d).${GITHUB_SHA:0:7}"
+            echo "GLINTDIFF_GIT_SHA=${GITHUB_SHA:0:7}"
+            # The target this runner built for, read from the toolchain that built it.
+            echo "NIGHTLY_TARGET=$(rustc -vV | sed -n 's/^host: //p')"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the nightly glintdiff-gui
+        if: github.event_name == 'schedule' || inputs.nightly
+        run: cargo build --manifest-path crates/glintdiff-gui/Cargo.toml --release --locked
+
+      - name: Package GlintDiff.app
+        if: runner.os == 'macOS' && (github.event_name == 'schedule' || inputs.nightly)
+        shell: bash
+        run: |
+          # The bundle script the release uses, with the binary built above. It wraps the binary
+          # and signs it ad hoc; the archive keeps that signature.
+          packaging/macos/package.sh \
+            --binary "crates/glintdiff-gui/target/release/glintdiff-gui" \
+            --target "${NIGHTLY_TARGET}" \
+            --out bundle
+          # The script names the archive after a release tag (`v0.1.0`). The nightly has no tag:
+          # its name is `<name>-<version>-<target>`, the version the binary reports.
+          mkdir -p dist
+          mv "bundle/glintdiff-gui-v${GLINTDIFF_VERSION}-${NIGHTLY_TARGET}.zip" \
+            "dist/glintdiff-gui-${GLINTDIFF_VERSION}-${NIGHTLY_TARGET}.zip"
+
+      - name: Package glintdiff-gui tar.gz
+        if: runner.os == 'Linux' && (github.event_name == 'schedule' || inputs.nightly)
+        shell: bash
+        run: |
+          STAGE="glintdiff-gui-${GLINTDIFF_VERSION}-${NIGHTLY_TARGET}"
+          # The archive name must be the version the binary reports.
+          REPORTED="$(crates/glintdiff-gui/target/release/glintdiff-gui --version | awk '{ print $2 }')"
+          [ "${REPORTED}" = "${GLINTDIFF_VERSION}" ] ||
+            { echo "::error::glintdiff-gui reports version '${REPORTED}', expected '${GLINTDIFF_VERSION}'"; exit 1; }
+          mkdir -p "dist/${STAGE}"
+          cp "crates/glintdiff-gui/target/release/glintdiff-gui" "dist/${STAGE}/"
+          cp LICENSE README.md "dist/${STAGE}/"
+          # The pages the README links to, at the same relative path.
+          mkdir -p "dist/${STAGE}/docs"
+          cp docs/*.md "dist/${STAGE}/docs/"
+          # Desktop entry and icons in the XDG layout: `cp -R share/. ~/.local/share/` installs them.
+          install -Dm644 packaging/linux/glintdiff-gui.desktop "dist/${STAGE}/share/applications/glintdiff-gui.desktop"
+          install -Dm644 assets/glintdiff-icon.svg "dist/${STAGE}/share/icons/hicolor/scalable/apps/glintdiff-gui.svg"
+          install -Dm644 assets/glintdiff-icon-256.png "dist/${STAGE}/share/icons/hicolor/256x256/apps/glintdiff-gui.png"
+          install -Dm644 assets/glintdiff-icon-512.png "dist/${STAGE}/share/icons/hicolor/512x512/apps/glintdiff-gui.png"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+      - name: Package the Windows archive
+        if: runner.os == 'Windows' && (github.event_name == 'schedule' || inputs.nightly)
+        shell: pwsh
+        run: |
+          $version = $env:GLINTDIFF_VERSION
+          $target = $env:NIGHTLY_TARGET
+          $stage = "glintdiff-gui-$version-$target"
+          $exe = "crates/glintdiff-gui/target/release/glintdiff-gui.exe"
+
+          # The embedded version information must carry the nightly version.
+          $embedded = (Get-Item $exe).VersionInfo.ProductVersion
+          if ($embedded -ne $version) {
+            throw "$exe reports product version '$embedded', expected '$version'"
+          }
+
+          New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
+          Copy-Item $exe "dist/$stage/"
+          Copy-Item "LICENSE", "README.md" "dist/$stage/"
+          # The pages the README links to, at the same relative path.
+          New-Item -ItemType Directory -Force -Path "dist/$stage/docs" | Out-Null
+          Copy-Item "docs/*.md" "dist/$stage/docs/"
+          Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip"
+          Remove-Item -Recurse -Force "dist/$stage"
+
+      - name: Checksums for the nightly archive
+        if: github.event_name == 'schedule' || inputs.nightly
+        shell: bash
+        run: |
+          cd dist
+          # Either tool prints `<sha256>  <file>`, which is what `sha256sum -c` and
+          # `shasum -a 256 -c` read.
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum * > SHA256SUMS.txt
+          else
+            shasum -a 256 * > SHA256SUMS.txt
+          fi
+
+      - name: Upload the nightly archive
+        if: github.event_name == 'schedule' || inputs.nightly
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glintdiff-gui-nightly-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+      # The disk the release build used, after it rather than before it: the last of the job's
+      # existing measurements is taken before the nightly steps run.
+      - name: Disk space after the nightly build
+        if: always()
+        shell: bash
+        run: df -h
+
+  nightly-report:
+    name: Report the nightly result
+    needs: [changes, check, desktop]
+    # Not for a run someone cancelled, and not for a nightly that found the branch unchanged:
+    # neither says anything new. A job that ran into its timeout does count, as a failure.
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.nightly) && needs.changes.outputs.nightly != 'skip' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # the names of the jobs that failed
+      contents: read # the commits since the last green nightly
+      issues: write # the issue itself
+    steps:
+      - name: Open, update or close the issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+          GREEN: ${{ needs.changes.outputs.green }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # A nightly that is run again after a later one built another commit says nothing
+          # about the branch as it is: the issue belongs to the later one.
+          if [ "${RUN_ATTEMPT}" != "1" ]; then
+            NEWER="$(for event in schedule workflow_dispatch; do
+              gh api -X GET "repos/${REPO}/actions/workflows/ci.yml/runs" \
+                -f event="${event}" -f branch="${BRANCH}" -F per_page=100 --jq '.workflow_runs[]'
+            done | jq -s --argjson number "${RUN_NUMBER}" --arg head "${HEAD_SHA}" '
+              [ .[]
+                | select(.event == "schedule" or (.display_title | startswith("Nightly")))
+                | select(.run_number > $number and .head_sha != $head)
+                | select(.conclusion == "success" or .conclusion == "failure") ] | length')"
+            if [ "${NEWER}" -gt 0 ]; then
+              echo "::notice::A later nightly has built another commit: the issue is left as it is."
+              exit 0
+            fi
+          fi
+
+          # One issue per branch, found by its title among the open issues.
+          TITLE="Nightly CI is failing on ${BRANCH}"
+          ISSUE="$(gh issue list --repo "${REPO}" --state open --limit 1000 --json number,title \
+            | jq -r --arg title "${TITLE}" '[ .[] | select(.title == $title) ][0].number // empty')"
+          echo "Results of the jobs: ${RESULTS}. Open issue: ${ISSUE:-none}."
+
+          case " ${RESULTS} " in
+            *" failure "* | *" cancelled "*) ;;
+            *)
+              if [ -n "${ISSUE}" ]; then
+                gh issue close "${ISSUE}" --repo "${REPO}" --reason completed \
+                  --comment "The nightly run is green again at ${HEAD_SHA}: ${RUN_URL}"
+              fi
+              exit 0
+              ;;
+          esac
+
+          {
+            echo "The nightly run of the CI matrix failed on \`${BRANCH}\` at ${HEAD_SHA}."
+            echo
+            echo "Run: ${RUN_URL}"
+            echo
+            echo "Failed jobs:"
+            echo
+            gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "- [\(.name)](\(.html_url)) (\(.conclusion))"' \
+              || echo "- They could not be listed; the run has them."
+            echo
+            if [[ "${GREEN}" =~ ^[0-9a-f]{40}$ ]] && gh api "repos/${REPO}/compare/${GREEN}...${HEAD_SHA}?per_page=100" > compare.json; then
+              echo "The last green nightly was at ${GREEN}. Commits since then, oldest first ([compare]($(jq -r '.html_url' compare.json))):"
+              echo
+              jq -r '.commits[] | "- \(.sha[0:7]) \(.commit.message | split("\n")[0])"' compare.json
+              MORE="$(jq '.total_commits - (.commits | length)' compare.json)"
+              if [ "${MORE}" -gt 0 ]; then
+                echo "- and ${MORE} more, see the comparison"
+              fi
+            else
+              echo "There is no green nightly on record to give a commit range from."
+            fi
+            echo
+            echo "To try a suspect commit, start the matrix by hand on a branch that points at it: \`gh workflow run ci.yml --ref <branch>\`. Every failing nightly adds a comment here, and the first green one closes this issue."
+          } > report.md
+          cat report.md
+
+          if [ -n "${ISSUE}" ]; then
+            gh issue comment "${ISSUE}" --repo "${REPO}" --body-file report.md
+          else
+            # The labels are a convenience: an issue without them beats no issue.
+            gh issue create --repo "${REPO}" --title "${TITLE}" --body-file report.md --label bug --label ci \
+              || gh issue create --repo "${REPO}" --title "${TITLE}" --body-file report.md
+          fi

@@ -1,0 +1,4207 @@
+//! Native GPU-rendered desktop branch review app for GlintDiff built with Anomaly Rune.
+//!
+//! Links `glintdiff-core` in-process (no webview, no JS runtime) and shares `.git/glintdiff.db`
+//! concurrently with `glintdiff` (TUI/CLI) and `glintdiff-mcp`.
+#![forbid(unsafe_code)]
+
+pub mod assistant_ui;
+pub mod cli;
+pub mod comments_ui;
+pub mod compare_ui;
+pub mod copy_ui;
+pub mod crash_ui;
+pub mod description_ui;
+pub mod focus_ui;
+pub mod front_matter_ui;
+pub mod links_ui;
+pub mod login_env;
+pub mod markdown_ui;
+pub mod panel_toggle;
+pub mod preview;
+pub mod pull_request_ui;
+pub mod repository_ui;
+pub mod rows;
+pub mod settings;
+pub mod start_ui;
+pub mod submodule_ui;
+pub mod symbols_ui;
+pub mod syntax;
+pub mod theme;
+pub mod views;
+pub mod worker;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use glintdiff_core::assistant::{
+    AssistantChat, AssistantRunner, Citation, PromptContext, QuickAction, RunnerUpdate, TurnLaunch,
+    mcp_server_command,
+};
+use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
+use glintdiff_core::classify::TriageBucket;
+use glintdiff_core::config::{AnimationConfig, AppConfig};
+use glintdiff_core::config_paths::{self, ConfigPaths};
+use glintdiff_core::description::Description;
+use glintdiff_core::diff::DiffOptions;
+use glintdiff_core::error::CoreError;
+use glintdiff_core::focus::FocusPane;
+use glintdiff_core::font_settings::ResolvedFonts;
+use glintdiff_core::git::{DiffTarget, FlatTreeRow, GitRepository, flatten_directory_tree};
+use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
+use glintdiff_core::providers::{ExternalReviewContext, ReviewVerdict};
+use glintdiff_core::pull_request::{PullRequestRef, review_title};
+use glintdiff_core::references::IssuePin;
+use glintdiff_core::store::{
+    AnchorKind, CommentTag, DerivedStatus, DiffSide, NewComment, ReviewComment, ReviewStatus,
+};
+use glintdiff_core::symbol_list::SymbolList;
+use glintdiff_core::theme::{Theme, ThemeAppearance, ThemeRegistry};
+use glintdiff_core::watch::DirtyWatcher;
+use glintdiff_core::{
+    FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
+};
+use rune::{AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx};
+use rune_kit::syntax::Highlight;
+
+use crate::focus_ui::Move;
+use crate::preview::{PreviewUi, ZoomStep};
+use crate::pull_request_ui::{OPEN_PR_INPUT_KEY, OpenPullRequestUi, open_pull_request_key};
+use crate::settings::fonts::FontSettingsUi;
+use crate::settings::patterns::PatternsUi;
+use crate::settings::{GuiSettingsState, SETTINGS_SEARCH_INPUT_KEY};
+use crate::theme::GuiTheme;
+use crate::worker::{AfterReload, Background};
+use glintdiff_core::preview::PreviewKind;
+
+pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
+pub const MIN_NAV_WIDTH: f32 = 180.0;
+pub const MAX_NAV_WIDTH: f32 = 560.0;
+pub const DEFAULT_INSPECTOR_WIDTH: f32 = 310.0;
+pub const MIN_INSPECTOR_WIDTH: f32 = 220.0;
+pub const MAX_INSPECTOR_WIDTH: f32 = 560.0;
+
+pub const PALETTE_INPUT_KEY: &str = "palette-input";
+/// Element key of the scroll view around the command palette's rows.
+pub const PALETTE_SCROLL_KEY: &str = "palette-scroll";
+pub const COMPOSER_INPUT_KEY: &str = "composer-input";
+pub const PUBLISH_INPUT_KEY: &str = "publish-input";
+pub const ASSISTANT_INPUT_KEY: &str = "assistant-input";
+
+/// Startup configuration for `glintdiff-gui`.
+#[derive(Clone, Debug)]
+pub struct GuiConfig {
+    pub repo_path: PathBuf,
+    pub cli_base: Option<String>,
+    pub target: DiffTarget,
+    /// Optional `--theme <NAME>` override (takes precedence over `[ui] theme` in `config.toml`).
+    pub cli_theme: Option<String>,
+    /// `--pr`: a pull request to fetch and switch to once the window is up. The window opens on
+    /// `target` with the "Open pull request" prompt showing the fetch, which can be stopped.
+    pub open_pr: Option<PullRequestRef>,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            repo_path: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cli_base: None,
+            target: DiffTarget::BranchAndWorkingTree,
+            cli_theme: None,
+            open_pr: None,
+        }
+    }
+}
+
+/// Navigator scope (`Changed` files in diff vs `All Files` in repository).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavScope {
+    #[default]
+    Changed,
+    AllFiles,
+}
+
+impl NavScope {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Changed => Self::AllFiles,
+            Self::AllFiles => Self::Changed,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Changed => "Changed",
+            Self::AllFiles => "All Files",
+        }
+    }
+}
+
+/// Main viewer pane mode (`Diff` vs read-only `Source`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MainViewMode {
+    #[default]
+    Diff,
+    Source,
+}
+
+/// File navigator grouping mode (parity with TUI).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavViewMode {
+    #[default]
+    TriageGroups,
+    DirectoryTree,
+    FlatChurn,
+    FlatPath,
+    FlatUnreviewed,
+}
+
+impl NavViewMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::TriageGroups => Self::DirectoryTree,
+            Self::DirectoryTree => Self::FlatChurn,
+            Self::FlatChurn => Self::FlatPath,
+            Self::FlatPath => Self::FlatUnreviewed,
+            Self::FlatUnreviewed => Self::TriageGroups,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TriageGroups => "Triage",
+            Self::DirectoryTree => "Tree",
+            Self::FlatChurn => "Churn",
+            Self::FlatPath => "Path",
+            Self::FlatUnreviewed => "Unreviewed",
+        }
+    }
+}
+
+/// Navigator filter state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavFilter {
+    #[default]
+    All,
+    UnreviewedOnly,
+    FlaggedOrStaleOnly,
+}
+
+impl NavFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::UnreviewedOnly => "Unreviewed",
+            Self::FlaggedOrStaleOnly => "Stale/Flagged",
+        }
+    }
+}
+
+/// Diff layout preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffLayoutMode {
+    #[default]
+    SideBySide,
+    Unified,
+}
+
+impl DiffLayoutMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::SideBySide => Self::Unified,
+            Self::Unified => Self::SideBySide,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SideBySide => "Split",
+            Self::Unified => "Unified",
+        }
+    }
+}
+
+/// Active tab in the right side panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    #[default]
+    AstSymbols,
+    Comments,
+    PrAndIssues,
+    Assistant,
+}
+
+impl InspectorTab {
+    pub fn next(self) -> Self {
+        match self {
+            Self::AstSymbols => Self::Comments,
+            Self::Comments => Self::PrAndIssues,
+            Self::PrAndIssues => Self::Assistant,
+            Self::Assistant => Self::AstSymbols,
+        }
+    }
+}
+
+/// What a key asks of a list of results that a text field filters.
+///
+/// The field keeps the keyboard, so typing always filters, and the list takes these keys from
+/// it. A focused text field handles the arrow keys, `Tab`, `Enter` and `Escape` itself before
+/// the window's [`handle_key`] runs, so [`handle_key`] alone only sees them while nothing has
+/// focus. A dialog built this way therefore puts its key handler on its container with
+/// `El::on_key_preview` as well (see [`palette_key`]): the handler then gets each key first,
+/// wherever the focus is inside the dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKey {
+    /// `↓`, `Tab`, `Ctrl+N`.
+    Next,
+    /// `↑`, `Shift+Tab`, `Ctrl+P`.
+    Previous,
+    /// `Enter`.
+    Accept,
+    /// `Esc`.
+    Dismiss,
+}
+
+impl ListKey {
+    /// The list key `e` is, if any. Every other key is left to the field.
+    pub fn from_event(e: &KeyEvent) -> Option<Self> {
+        let mods = e.mods;
+        match &e.key {
+            Key::Enter => return Some(Self::Accept),
+            Key::Escape => return Some(Self::Dismiss),
+            _ => {}
+        }
+        // Off macOS `cmd` is set together with `ctrl`, so it cannot tell Ctrl+N from ⌘N; `logo`
+        // (⌘ on macOS, the Windows key elsewhere) keeps ⌃⌘N and Win+Ctrl+N out.
+        if mods.ctrl && !mods.logo && !mods.alt && !mods.shift {
+            let letter = match &e.key {
+                Key::Command(c) => Some(c.to_ascii_lowercase()),
+                Key::Text(t) if t.chars().count() == 1 => {
+                    t.chars().next().map(|c| c.to_ascii_lowercase())
+                }
+                _ => None,
+            };
+            return match letter {
+                Some('n') => Some(Self::Next),
+                Some('p') => Some(Self::Previous),
+                _ => None,
+            };
+        }
+        if mods.cmd || mods.ctrl || mods.alt {
+            return None;
+        }
+        match &e.key {
+            Key::Down if !mods.shift => Some(Self::Next),
+            Key::Up if !mods.shift => Some(Self::Previous),
+            Key::Tab if mods.shift => Some(Self::Previous),
+            Key::Tab => Some(Self::Next),
+            _ => None,
+        }
+    }
+}
+
+/// The row a selection at `index` moves to in a list of `len` rows: one row down for
+/// [`ListKey::Next`], one up for [`ListKey::Previous`], stopping at both ends. An index past
+/// the end counts as the last row, which is where such a selection is drawn.
+pub fn step_selection(index: usize, len: usize, key: ListKey) -> usize {
+    let last = len.saturating_sub(1);
+    let index = index.min(last);
+    match key {
+        ListKey::Next => (index + 1).min(last),
+        ListKey::Previous => index.saturating_sub(1),
+        ListKey::Accept | ListKey::Dismiss => index,
+    }
+}
+
+/// Element key of the command palette row at `index` of the filtered entries.
+pub fn palette_row_key(index: usize) -> String {
+    format!("palette-row-{index}")
+}
+
+/// Command palette entry group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteGroup {
+    Files,
+    Symbols,
+    Commands,
+}
+
+impl PaletteGroup {
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::Files => "FILES",
+            Self::Symbols => "CHANGED AST SYMBOLS",
+            Self::Commands => "COMMANDS",
+        }
+    }
+}
+
+/// Executable command palette action.
+#[derive(Clone, Debug)]
+pub enum PaletteAction {
+    SelectFile(String),
+    JumpToSymbol {
+        path: String,
+        line: u32,
+    },
+    SetTarget(DiffTarget),
+    ToggleLayout,
+    ToggleWhitespace,
+    TogglePreview,
+    ToggleInspector,
+    CycleTheme,
+    OpenThemePicker,
+    SelectTheme(String),
+    OpenSettings,
+    OpenAbout,
+    OpenCommentComposer,
+    SyncExternal,
+    OpenPublishModal,
+    OpenPullRequest,
+    OpenAssistant,
+    AssistantQuickAction(QuickAction),
+    Reload,
+    /// Open Repository: the folder picker.
+    OpenRepository,
+    /// A repository of the recent list.
+    OpenRecent(PathBuf),
+    ClearRecent,
+    CloseRepository,
+}
+
+/// Visual grouping for the theme picker popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemePickerGroup {
+    Auto,
+    Dark,
+    Light,
+    Accessibility,
+    Custom,
+}
+
+impl ThemePickerGroup {
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::Auto => "SYSTEM",
+            Self::Dark => "DARK",
+            Self::Light => "LIGHT",
+            Self::Accessibility => "ACCESSIBILITY",
+            Self::Custom => "CUSTOM",
+        }
+    }
+}
+
+/// One visual item in the theme selector popover.
+#[derive(Clone, Debug)]
+pub struct ThemePickerEntry {
+    pub group: ThemePickerGroup,
+    pub spec: String,
+    pub label: String,
+    pub subtitle: String,
+    pub preview_theme: Theme,
+}
+
+/// One row in the command palette modal.
+#[derive(Clone, Debug)]
+pub struct PaletteEntry {
+    pub group: PaletteGroup,
+    pub label: String,
+    pub hint: Option<String>,
+    pub action: PaletteAction,
+}
+
+/// Active disambiguation picker when `gd` / `⌘+Click` / `K` returns multiple definitions.
+#[derive(Clone, Debug)]
+pub struct DefinitionPickerState {
+    pub query_name: String,
+    pub matches: Vec<DefinitionMatch>,
+    pub selected: usize,
+    pub peek_only: bool,
+}
+
+/// Complete state of the GlintDiff Rune desktop application.
+pub struct AppState {
+    pub config: GuiConfig,
+    pub app_config: AppConfig,
+    pub workspace: Option<ReviewWorkspace>,
+    pub watcher: Option<DirtyWatcher>,
+    pub startup_error: Option<String>,
+    /// No repository is open and that is no failure: the window shows the start page. It is
+    /// what a start without `--repo` outside any repository shows (from Finder or an
+    /// application menu), and what Close Repository goes back to.
+    pub no_repository: bool,
+    /// The start page, the list of repositories opened before, and what switching to
+    /// another repository is waiting for. Session-wide: it outlives the review on screen.
+    pub start: start_ui::StartUi,
+    /// The notice about a crash of an earlier run, and the dialog with its report.
+    pub crash: crash_ui::CrashUi,
+    /// What opens, replaces and closes the repository in this window: the question asked
+    /// before unsaved text is given up, and which repository a frame was last built for.
+    pub(crate) repository: repository_ui::RepositoryUi,
+
+    pub entries: Vec<ReviewedFileEntry>,
+    pub summary: ReviewProgressSummary,
+    pub all_comments: Vec<ReviewComment>,
+    /// The comment the cursor of the Comments tab is on, by id: it stays on its comment
+    /// when the list is loaded again, and is dropped with the review it belongs to.
+    pub comment_cursor: Option<i64>,
+    /// The review's pull request and issues. Set through [`AppState::set_external`], which
+    /// also prepares what the PR card draws from it.
+    pub external: ExternalReviewContext,
+    /// The pull request description, prepared when `external` was set.
+    pub pr_description: Description,
+    /// That description cut at its alerts, made with it.
+    pub(crate) pr_description_document: markdown_ui::Document,
+    /// Every comment, reply and review thread body shown, prepared and cut at its alerts once
+    /// ([`AppState::refresh_comment_bodies`]).
+    pub(crate) comment_bodies: description_ui::CommentBodies,
+
+    pub selected_path: Option<String>,
+    pub focused: Option<FocusedFileView>,
+    pub old_highlights: Vec<Vec<Highlight>>,
+    pub new_highlights: Vec<Vec<Highlight>>,
+    pub old_identifiers: Vec<Vec<LineIdentifier>>,
+    pub new_identifiers: Vec<Vec<LineIdentifier>>,
+    pub main_view_mode: MainViewMode,
+    pub source_view: Option<SourceFileView>,
+    pub source_highlights: Vec<Vec<Highlight>>,
+    /// Rendered preview of the focused file (Markdown, images).
+    pub preview: PreviewUi,
+
+    pub nav_open: bool,
+    pub nav_width: f32,
+    pub nav_scope: NavScope,
+    pub nav_mode: NavViewMode,
+    pub nav_filter: NavFilter,
+    pub collapsed_buckets: HashSet<TriageBucket>,
+    pub collapsed_dirs: HashSet<String>,
+    pub repo_files: Vec<String>,
+    pub repo_files_loaded: bool,
+
+    pub diff_layout: DiffLayoutMode,
+    /// The side a selection of code in the Split layout started on, while there is one: the
+    /// selection is not drawn on the code of the other side meanwhile, so it shows on the side
+    /// it copies (`copy_ui`).
+    pub code_selection_side: Option<DiffSide>,
+    /// Another file or view came into the main pane: a selection in the rows it replaced is
+    /// cleared at the next poll (`copy_ui`), as a selection of text that is no longer shown.
+    pub(crate) pending_selection_clear: bool,
+    /// Which side of the Split layout the last press went down on, left or right of the line
+    /// between the two: the side a selection that press drags out started on (`copy_ui`).
+    pub(crate) press_side: Option<DiffSide>,
+    pub diff_opts: DiffOptions,
+    pub inspector_open: bool,
+    pub inspector_width: f32,
+    pub inspector_tab: InspectorTab,
+    /// The AST Symbols tab: symbols of the focused file, the filter and the cursor (shared
+    /// model with the TUI).
+    pub symbols: SymbolList,
+    /// The text field the filter of the AST Symbols tab is typed into.
+    pub symbol_filter: TextEdit,
+    /// The keyboard focus is in the AST Symbols tab: its cursor row shows.
+    pub symbol_list_focused: bool,
+
+    /// The pane that has the keyboard. Read it through [`AppState::focused_pane`]: a hidden
+    /// pane cannot have it.
+    pub focus: FocusPane,
+    /// The heading or folder of the file navigator its cursor rests on. `None`: the cursor
+    /// is on the selected file.
+    pub nav_cursor: Option<focus_ui::NavHeading>,
+    /// Where the side panel's tabs are scrolled to, as their viewport last reported.
+    pub(crate) side_panel_scroll: focus_ui::TrackedScroll,
+
+    /// The line the cursor of the main pane is on: its side and number (and, on a line a
+    /// jump went to, the column). A line of the file, never a row of the list.
+    pub active_diff_cursor: Option<(DiffSide, u32, Option<usize>)>,
+    pub highlighted_line: Option<(String, u32, DiffSide)>,
+    pub pending_scroll_key: Option<String>,
+    /// A row revealed right after `pending_scroll_key`: the card of the comment a jump went
+    /// to, under the line the key names, so that both are in view.
+    pub(crate) pending_scroll_then: Option<String>,
+    /// The main pane is to start at its top: a file arrived that is not the one it showed.
+    pub(crate) pending_scroll_top: bool,
+    pub nav_modifier_held: bool,
+    pub pending_g: bool,
+    pub jump_history: JumpHistory,
+    pub def_picker: Option<DefinitionPickerState>,
+    pub peek_snippet: Option<PeekSnippet>,
+    pub peek_highlights: Vec<Vec<Highlight>>,
+
+    pub theme_registry: ThemeRegistry,
+    /// Where the settings are kept: the file Settings names and Save writes. Resolved once at
+    /// startup, after the login shell's environment was taken on; nothing is known in a state
+    /// built without one (`ConfigPaths::default()`).
+    pub config_paths: ConfigPaths,
+    pub theme_spec: String,
+    pub theme_picker_open: bool,
+    pub theme_picker_saved_spec: Option<String>,
+    pub theme_picker_index: usize,
+    pub about_open: bool,
+    pub pending_focus: Option<&'static str>,
+    pub dirty_banner: bool,
+    pub status_message: Option<String>,
+
+    pub palette_open: bool,
+    pub palette_query: TextEdit,
+    pub palette_index: usize,
+
+    pub composer_open: bool,
+    pub composer_tag: CommentTag,
+    pub composer_line: Option<u32>,
+    /// The side of the diff `composer_line` is a line of.
+    pub composer_side: DiffSide,
+    pub composer_hunk_hash: Option<String>,
+    pub composer_snippet: Option<String>,
+    pub composer_body: TextEdit,
+
+    pub publish_open: bool,
+    pub publish_verdict: ReviewVerdict,
+    pub publish_summary: TextEdit,
+
+    /// Review assistant transcript and pending draft comments (shared model with the TUI).
+    pub assistant: AssistantChat,
+    /// Background runner that answers assistant questions without blocking the UI.
+    pub assistant_runner: AssistantRunner,
+    pub assistant_input: TextEdit,
+
+    pub settings: GuiSettingsState,
+    /// Font picker inputs, installed-font list and the families applied to Rune.
+    pub fonts_ui: FontSettingsUi,
+    /// The repository's issue tracker patterns as Settings shows them. Not part of the
+    /// Settings draft: a change is stored when it is made.
+    pub patterns_ui: PatternsUi,
+    /// The "Open pull request" prompt and its background fetch.
+    pub open_pr: OpenPullRequestUi,
+    /// The worker thread that does the repository work, and what is on its way to or from it.
+    pub(crate) background: Background,
+    /// The rows of the long lists (diff, Source view, navigator, palette), kept until their
+    /// data changes.
+    pub(crate) rows: rows::RowCache,
+}
+
+impl AppState {
+    /// Initializes desktop state from `GuiConfig`, opening the repository and loading initial stats.
+    pub fn from_config(config: GuiConfig, enable_watcher: bool) -> Self {
+        Self::from_config_at(config, &Self::startup_paths(), enable_watcher)
+    }
+
+    /// Where a start looks for the settings and the custom themes.
+    fn startup_paths() -> ConfigPaths {
+        // The unit tests start from the built-in defaults: a test that read the developer's own
+        // `config.toml` and themes would pass or fail depending on their settings. No paths
+        // means nothing to read.
+        #[cfg(test)]
+        let paths = ConfigPaths::default();
+        #[cfg(not(test))]
+        let paths = ConfigPaths::resolve();
+        paths
+    }
+
+    /// Initializes desktop state with the settings and custom themes found at `paths`, which
+    /// are also what Settings shows as its file and where Save writes.
+    pub fn from_config_at(config: GuiConfig, paths: &ConfigPaths, enable_watcher: bool) -> Self {
+        let app_config = paths.load().unwrap_or_default();
+        let theme_registry = ThemeRegistry::load_from_dirs(&app_config, &paths.theme_dirs());
+        let mut state =
+            Self::from_config_with_app_config(config, app_config, theme_registry, enable_watcher);
+        state.config_paths = paths.clone();
+        state
+    }
+
+    /// For a start that opens a window: when the settings are read from where macOS kept them
+    /// before, the status bar says where they live now. It comes after anything startup itself
+    /// had to report (a theme that could not be loaded), so neither hides the other, and it is
+    /// said once: a later change of review does not repeat it. A headless render says it on
+    /// stderr instead (`main.rs`), so that its picture does not depend on where the settings of
+    /// whoever renders it are kept.
+    pub fn with_moved_settings_notice(mut self) -> Self {
+        self.status_message = config_paths::startup_status(
+            self.status_message.take(),
+            self.config_paths.moved_notice(),
+        );
+        self
+    }
+
+    /// Initializes desktop state with explicit `AppConfig` and `ThemeRegistry` (hermetic for tests).
+    ///
+    /// Waits for the change list, the first file and the stats of every row, so what is drawn
+    /// next is the review: this is how headless renders, scenes and tests start.
+    pub fn from_config_with_app_config(
+        config: GuiConfig,
+        app_config: AppConfig,
+        theme_registry: ThemeRegistry,
+        enable_watcher: bool,
+    ) -> Self {
+        Self::build(config, app_config, theme_registry, enable_watcher, true)
+    }
+
+    /// The state the window starts with: the repository is opened and the worker is asked for
+    /// the change list, but nothing is waited for. The first frame is drawn without the list,
+    /// which arrives as an answer, followed by the first file and the stats of the rows.
+    pub fn from_config_in_background(config: GuiConfig, enable_watcher: bool) -> Self {
+        Self::from_config_in_background_at(config, &Self::startup_paths(), enable_watcher)
+    }
+
+    /// [`Self::from_config_in_background`] with the settings and custom themes found at
+    /// `paths`.
+    pub fn from_config_in_background_at(
+        config: GuiConfig,
+        paths: &ConfigPaths,
+        enable_watcher: bool,
+    ) -> Self {
+        let app_config = paths.load().unwrap_or_default();
+        let theme_registry = ThemeRegistry::load_from_dirs(&app_config, &paths.theme_dirs());
+        let mut state = Self::from_config_with_app_config_in_background(
+            config,
+            app_config,
+            theme_registry,
+            enable_watcher,
+        );
+        state.config_paths = paths.clone();
+        state
+    }
+
+    /// [`Self::from_config_in_background`] with explicit `AppConfig` and `ThemeRegistry`.
+    pub fn from_config_with_app_config_in_background(
+        config: GuiConfig,
+        app_config: AppConfig,
+        theme_registry: ThemeRegistry,
+        enable_watcher: bool,
+    ) -> Self {
+        Self::build(config, app_config, theme_registry, enable_watcher, false)
+    }
+
+    fn build(
+        config: GuiConfig,
+        app_config: AppConfig,
+        theme_registry: ThemeRegistry,
+        enable_watcher: bool,
+        wait_for_answers: bool,
+    ) -> Self {
+        let mut state = Self::shell(config, app_config, theme_registry);
+        state.repository.watch = enable_watcher;
+        state.background.set_wait(wait_for_answers);
+
+        match ReviewWorkspace::open(
+            &state.config.repo_path,
+            state.config.cli_base.as_deref(),
+            state.config.target.clone(),
+        ) {
+            Ok(ws) => state.attach(ws),
+            Err(e) => {
+                state.startup_error = Some(e.to_string());
+            }
+        }
+        state.open_pull_request_of_config();
+        state
+    }
+
+    /// The state of a window that has no repository attached yet: the settings, the theme
+    /// and every per-review field as a start has it. [`Self::attach`] gives it a repository.
+    ///
+    /// A start and a switch to another repository both begin here, so a field that belongs
+    /// to a review is as new after a switch as after a start, without a list of them.
+    fn shell(config: GuiConfig, app_config: AppConfig, theme_registry: ThemeRegistry) -> Self {
+        let mut collapsed_buckets = HashSet::new();
+        collapsed_buckets.insert(TriageBucket::GeneratedOrBinary);
+
+        let theme_spec = config
+            .cli_theme
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| app_config.ui.theme.clone());
+        let initial_res =
+            theme_registry.resolve(&theme_spec, true, app_config.ui.theme_overrides.as_ref());
+        let initial_status = initial_res
+            .fallback_warning
+            .or_else(|| theme_registry.warnings.first().cloned());
+
+        Self {
+            inspector_open: app_config.ui.inspector_open,
+            diff_opts: DiffOptions {
+                context_lines: app_config.diff.context_lines,
+                ignore_whitespace: app_config.diff.ignore_whitespace,
+                expand_all_context: false,
+                expanded_gaps: BTreeMap::new(),
+            },
+            preview: PreviewUi::new(app_config.diff.preview),
+            config,
+            app_config,
+            workspace: None,
+            watcher: None,
+            startup_error: None,
+            no_repository: false,
+            start: start_ui::StartUi::default(),
+            crash: crash_ui::CrashUi::default(),
+            repository: repository_ui::RepositoryUi::default(),
+            entries: Vec::new(),
+            summary: ReviewProgressSummary::default(),
+            all_comments: Vec::new(),
+            comment_cursor: None,
+            external: ExternalReviewContext::default(),
+            pr_description: Description::Empty,
+            pr_description_document: markdown_ui::Document::default(),
+            comment_bodies: Default::default(),
+            selected_path: None,
+            focused: None,
+            old_highlights: Vec::new(),
+            new_highlights: Vec::new(),
+            old_identifiers: Vec::new(),
+            new_identifiers: Vec::new(),
+            main_view_mode: MainViewMode::Diff,
+            source_view: None,
+            source_highlights: Vec::new(),
+            nav_open: true,
+            nav_width: DEFAULT_NAV_WIDTH,
+            nav_scope: NavScope::Changed,
+            nav_mode: NavViewMode::TriageGroups,
+            nav_filter: NavFilter::All,
+            collapsed_buckets,
+            collapsed_dirs: HashSet::new(),
+            repo_files: Vec::new(),
+            repo_files_loaded: false,
+            diff_layout: DiffLayoutMode::SideBySide,
+            code_selection_side: None,
+            pending_selection_clear: false,
+            press_side: None,
+            inspector_width: DEFAULT_INSPECTOR_WIDTH,
+            inspector_tab: InspectorTab::AstSymbols,
+            symbols: SymbolList::default(),
+            symbol_filter: TextEdit::default(),
+            symbol_list_focused: false,
+            focus: FocusPane::default(),
+            nav_cursor: None,
+            side_panel_scroll: focus_ui::TrackedScroll::default(),
+            active_diff_cursor: None,
+            highlighted_line: None,
+            pending_scroll_key: None,
+            pending_scroll_then: None,
+            pending_scroll_top: false,
+            nav_modifier_held: false,
+            pending_g: false,
+            jump_history: JumpHistory::default(),
+            def_picker: None,
+            peek_snippet: None,
+            peek_highlights: Vec::new(),
+            theme_registry,
+            config_paths: ConfigPaths::default(),
+            theme_spec: initial_res.requested,
+            theme_picker_open: false,
+            theme_picker_saved_spec: None,
+            theme_picker_index: 0,
+            about_open: false,
+            pending_focus: None,
+            dirty_banner: false,
+            status_message: initial_status,
+            palette_open: false,
+            palette_query: TextEdit::default(),
+            palette_index: 0,
+            composer_open: false,
+            composer_tag: CommentTag::Change,
+            composer_line: None,
+            composer_side: DiffSide::New,
+            composer_hunk_hash: None,
+            composer_snippet: None,
+            composer_body: TextEdit::default(),
+            publish_open: false,
+            publish_verdict: ReviewVerdict::Comment,
+            publish_summary: TextEdit::default(),
+            assistant: AssistantChat::default(),
+            assistant_runner: AssistantRunner::default(),
+            assistant_input: TextEdit::default(),
+            settings: GuiSettingsState::default(),
+            fonts_ui: FontSettingsUi::default(),
+            patterns_ui: PatternsUi::default(),
+            open_pr: OpenPullRequestUi::default(),
+            background: Background::default(),
+            rows: rows::RowCache::default(),
+        }
+    }
+
+    /// Gives the window the repository `ws` was opened on: its watcher, its assistant
+    /// conversation and its worker, which is asked for the change list. A headless start
+    /// waits for the list, the first diff and the stats of the rows, so its first frame shows
+    /// the review; a window does not, and draws its next frame before them.
+    fn attach(&mut self, ws: ReviewWorkspace) {
+        if self.repository.watch {
+            self.watcher = DirtyWatcher::start(
+                ws.git.workdir(),
+                ws.git.git_dir(),
+                Duration::from_millis(300),
+            )
+            .ok();
+        }
+        // Restore the persisted assistant conversation (shared with the TUI via SQLite).
+        self.assistant_runner = AssistantRunner::load(&ws, &self.app_config.assistant);
+        self.assistant = AssistantChat::from_history(self.assistant_runner.history());
+        self.workspace = Some(ws);
+        self.startup_error = None;
+        self.no_repository = false;
+        self.start_worker();
+        self.list_changes_at_start();
+        self.remember_open_repository();
+    }
+
+    /// Attaches a repository that was already opened (along with its watcher, assistant
+    /// history, and updated recent list) on a background thread, without blocking the UI
+    /// thread.
+    pub(crate) fn attach_opened(&mut self, opened: repository_ui::OpenedRepository) {
+        self.watcher = opened.watcher;
+        self.assistant_runner = opened.assistant_runner;
+        self.assistant = AssistantChat::from_history(self.assistant_runner.history());
+        self.workspace = Some(opened.workspace);
+        self.startup_error = None;
+        self.no_repository = false;
+        self.start_worker();
+        self.list_changes_at_start();
+        if let Some(result) = opened.recent {
+            self.apply_recent_record(result);
+        }
+    }
+
+    /// `--pr`, or a pull request handed along with the repository to open it in: the prompt
+    /// opens with it and the fetch starts. Without a repository nothing is fetched.
+    fn open_pull_request_of_config(&mut self) {
+        let Some(reference) = self.config.open_pr.take() else {
+            return;
+        };
+        if self.workspace.is_some() {
+            self.fetch_pull_request_here(reference);
+        } else {
+            // No repository to fetch it into yet: the prompt has it typed, and Enter settles
+            // where it is opened.
+            self.open_pull_request_prompt();
+            self.open_pr.input = TextEdit::new(reference.to_string());
+        }
+    }
+
+    /// Puts `notice` in the status bar, ahead of anything startup itself had to say there: it
+    /// is about the whole session (the login shell's environment could not be read), where a
+    /// startup status is about one setting. It also takes the place of the notice about moved
+    /// settings ([`Self::with_moved_settings_notice`]): without the shell's environment an
+    /// `XDG_CONFIG_HOME` from the shell's startup files is missing, so the paths that notice
+    /// names may not be the ones a start with it would use.
+    pub fn with_startup_notice(mut self, notice: Option<String>) -> Self {
+        if notice.is_some() {
+            self.status_message = notice;
+        }
+        self
+    }
+
+    /// For a start without `--repo`. When there is simply no repository at the working directory,
+    /// that is not a failure to report: the app shows how to open one. Every other startup error,
+    /// and a path named with `--repo`, keeps the error.
+    pub fn without_repo_argument(mut self) -> Self {
+        self.no_repository = self.startup_error.is_some()
+            && matches!(
+                GitRepository::discover(&self.config.repo_path),
+                Err(CoreError::Git(_))
+            );
+        self
+    }
+
+    /// What the reviewer is looking at, sent along with an assistant question.
+    pub fn assistant_context(&self) -> PromptContext {
+        let cursor = self.active_diff_cursor.map(|(side, line, _)| (side, line));
+        let hunk = cursor.and_then(|(side, line)| {
+            self.focused.as_ref().and_then(|f| {
+                f.diff
+                    .hunks
+                    .iter()
+                    .find(|h| {
+                        h.lines.iter().any(|l| match side {
+                            DiffSide::New => l.new_line == Some(line),
+                            DiffSide::Old => l.old_line == Some(line),
+                        })
+                    })
+                    .map(|h| (h.index, h.header.clone()))
+            })
+        });
+        let (branch, base_ref, target_label) = match &self.workspace {
+            Some(ws) => (
+                review_title(&ws.context, self.external.pull_request.as_ref()).to_string(),
+                ws.context.base_ref.clone(),
+                ws.target.label(),
+            ),
+            None => Default::default(),
+        };
+        PromptContext {
+            branch,
+            base_ref,
+            target_label,
+            files_on_disk_differ: !self.config.target.is_checked_out(),
+            focused_path: self.selected_path.clone(),
+            cursor,
+            hunk,
+            issue_keys: self.external.issue_keys.clone(),
+            primary_issue: self.external.primary_issue_line(),
+        }
+    }
+
+    /// `path:line` references in the latest assistant answer that point at changed files.
+    pub fn assistant_citations(&self) -> Vec<Citation> {
+        self.assistant
+            .citations(|path| self.entries.iter().any(|e| e.stat.path == path))
+    }
+
+    /// Opens the inspector on the Assistant tab and focuses the question box.
+    pub fn open_assistant(&mut self) {
+        self.inspector_open = true;
+        self.inspector_tab = InspectorTab::Assistant;
+        self.pending_focus = Some(ASSISTANT_INPUT_KEY);
+    }
+
+    /// Sends the text in the question box to the assistant.
+    pub fn submit_assistant_input(&mut self) {
+        let question = self.assistant_input.text.trim().to_string();
+        if question.is_empty() {
+            return;
+        }
+        if self.ask_assistant(&question) {
+            self.assistant_input = TextEdit::default();
+        }
+    }
+
+    /// Starts answering `question` in the background. Returns whether a turn was started.
+    pub fn ask_assistant(&mut self, question: &str) -> bool {
+        self.inspector_open = true;
+        self.inspector_tab = InspectorTab::Assistant;
+        if !self.app_config.assistant.is_enabled() {
+            self.status_message = Some(
+                "The assistant is off. Open Settings → Review Assistant and choose a backend."
+                    .to_string(),
+            );
+            return false;
+        }
+        if self.assistant_runner.is_busy() {
+            self.status_message =
+                Some("The assistant is still answering the previous question.".to_string());
+            return false;
+        }
+        let Some(ws) = &self.workspace else {
+            return false;
+        };
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("glintdiff-gui"));
+        let launch = TurnLaunch {
+            repo_path: ws.context.workdir.clone(),
+            cli_base: self.config.cli_base.clone(),
+            target: ws.target.clone(),
+            config: self.app_config.assistant.clone(),
+            mcp_command: mcp_server_command(
+                &exe,
+                &ws.context.workdir,
+                self.config.cli_base.as_deref(),
+                &ws.target,
+                "--mcp",
+            ),
+            user_message: self.assistant_context().question(question),
+        };
+        self.assistant.begin_turn(question);
+        if let Err(e) = self.assistant_runner.start(launch) {
+            self.assistant.finish(Some(&e));
+            return false;
+        }
+        true
+    }
+
+    /// Asks one of the quick-action questions about what is currently focused.
+    pub fn run_assistant_quick_action(&mut self, action: QuickAction) {
+        match action.prompt(&self.assistant_context()) {
+            Some(prompt) => {
+                self.ask_assistant(&prompt);
+            }
+            None => {
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Assistant;
+                self.status_message =
+                    Some(format!("\"{}\" is not available here.", action.label()));
+            }
+        }
+    }
+
+    pub fn cancel_assistant(&mut self) {
+        self.assistant_runner.cancel();
+    }
+
+    /// Forgets the assistant conversation, including the persisted copy.
+    pub fn clear_assistant(&mut self) {
+        if let Some(ws) = &self.workspace
+            && self.assistant_runner.clear(&ws.store, ws.session.id)
+        {
+            self.assistant.clear();
+            self.status_message = Some("Cleared the assistant conversation.".to_string());
+        }
+    }
+
+    /// Applies streamed assistant progress. Returns whether anything changed.
+    pub fn poll_assistant(&mut self) -> bool {
+        let updates = self.assistant_runner.poll();
+        if updates.is_empty() {
+            return false;
+        }
+        for update in updates {
+            match update {
+                RunnerUpdate::Event(event) => self.assistant.apply(&event),
+                RunnerUpdate::Finished(result) => {
+                    self.assistant.finish(result.as_ref().err());
+                    // Pick up draft comments and replies the assistant wrote.
+                    self.refresh_entries();
+                    if let Ok(summary) = &result
+                        && summary.proposals_changed
+                    {
+                        self.status_message = Some(
+                            "The assistant proposed draft comments. Accept or dismiss them in the Assistant tab."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Promotes an agent's draft comment to a local review comment (human decision).
+    pub fn accept_proposal(&mut self, proposal_id: i64) {
+        if !self.acts_on_drawn_repository() {
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        match ws.store.accept_comment_proposal(proposal_id) {
+            Ok(_) => {
+                self.status_message =
+                    Some("Saved the draft as a local review comment.".to_string());
+            }
+            Err(e) => self.status_message = Some(format!("Accept failed: {e}")),
+        }
+        self.refresh_entries();
+        if let Some(path) = self.selected_path.clone()
+            && self.main_view_mode == MainViewMode::Diff
+        {
+            self.select_file(&path);
+        }
+    }
+
+    /// Dismisses an agent's draft comment without creating a review comment.
+    pub fn dismiss_proposal(&mut self, proposal_id: i64) {
+        if !self.acts_on_drawn_repository() {
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        match ws.store.dismiss_comment_proposal(proposal_id) {
+            Ok(()) => self.status_message = Some("Dismissed the draft.".to_string()),
+            Err(e) => self.status_message = Some(format!("Dismiss failed: {e}")),
+        }
+        self.refresh_entries();
+    }
+
+    /// Takes the review's pull request and issues, and prepares the pull request description
+    /// for the PR card. Every change of the context goes through here, so the description is
+    /// prepared when it changes and never while a frame is built.
+    pub fn set_external(&mut self, external: ExternalReviewContext) {
+        fn body(context: &ExternalReviewContext) -> Option<&str> {
+            context.pull_request.as_ref().map(|pr| pr.body.as_str())
+        }
+        // A refresh hands over the same text most of the time: it is prepared only when the
+        // text, or what its references link to, is different.
+        if body(&external) != body(&self.external) || external.links != self.external.links {
+            self.pr_description = match &external.pull_request {
+                Some(pr) => Description::prepare(&pr.body, &external.links),
+                None => Description::Empty,
+            };
+            self.pr_description_document = description_ui::document_of(&self.pr_description);
+        }
+        self.external = external;
+        self.refresh_comment_bodies();
+    }
+
+    /// Prepares the comment, reply and review thread bodies that are shown and not prepared
+    /// yet, and forgets those no longer shown. Called whenever comments or the review's
+    /// context are replaced (with the file in the pane, by `main_rows_changed` and
+    /// `main_file_changed`), never while a frame is built: a body is prepared once.
+    pub fn refresh_comment_bodies(&mut self) {
+        let comments = self
+            .all_comments
+            .iter()
+            .chain(self.focused.iter().flat_map(|f| f.comments.iter()));
+        let bodies = comments
+            .flat_map(|c| {
+                std::iter::once(c.body.as_str()).chain(c.replies.iter().map(|r| r.body.as_str()))
+            })
+            .chain(
+                self.external
+                    .pull_request
+                    .iter()
+                    .flat_map(|pr| pr.threads.iter())
+                    .filter_map(|thread| thread.comments.first())
+                    .map(|c| c.body.as_str()),
+            );
+        self.comment_bodies.refresh(
+            &self.external.links,
+            bodies,
+            description_ui::CommentBody::new,
+        );
+    }
+
+    /// Opens an issue or pull request link in the system browser. Only web addresses are
+    /// opened.
+    pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        if glintdiff_core::references::is_http_url(url) {
+            let _ = tx.open_url(url);
+        } else {
+            self.status_message = Some(format!("Not opening {url}: not a web address"));
+        }
+    }
+
+    /// Pins the review's primary issue, clears it, or goes back to deducing it. The choice
+    /// is stored for this review and survives a restart.
+    pub fn set_issue_pin(&mut self, pin: IssuePin) {
+        if !self.acts_on_drawn_repository() {
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let saved = ws
+            .set_issue_pin(&pin)
+            .and_then(|()| ws.load_cached_external_context());
+        match saved {
+            Ok(external) => {
+                self.set_external(external);
+                self.status_message = Some(match &pin {
+                    IssuePin::Pinned(key) => format!("Pinned {key} as the primary issue."),
+                    IssuePin::Cleared => "This review has no primary issue now.".to_string(),
+                    IssuePin::Auto => "Primary issue is deduced again.".to_string(),
+                });
+            }
+            Err(e) => self.status_message = Some(format!("Could not save the issue: {e}")),
+        }
+    }
+
+    /// Opens the explicit human-confirmation modal for publishing a GitHub PR review.
+    pub fn open_publish_modal(&mut self) {
+        if self.is_publishing() {
+            // One review at a time: the one on its way is answered first.
+            self.status_message = Some("A review is already being published.".to_string());
+            return;
+        }
+        if self.is_reloading() {
+            // The dialog would be for the review that is on its way out, and the answer of a
+            // switch closes it with what was typed.
+            self.status_message =
+                Some("The review is being reloaded. Publish when it is done.".to_string());
+            return;
+        }
+        if self.external.pull_request.is_some() {
+            self.palette_open = false;
+            self.composer_open = false;
+            self.theme_picker_open = false;
+            self.about_open = false;
+            self.publish_open = true;
+            self.publish_verdict = ReviewVerdict::Comment;
+            self.publish_summary = TextEdit::default();
+            self.pending_focus = Some(PUBLISH_INPUT_KEY);
+        } else {
+            self.status_message =
+                Some("No cached PR for this branch — press S to sync GitHub PR first.".to_string());
+        }
+    }
+
+    /// Opens the command palette and schedules auto-focus on its search input.
+    pub fn open_palette(&mut self) {
+        if self.composer_open && !self.composer_body.text.trim().is_empty() {
+            self.status_message = Some(
+                "Finish or cancel the comment you are writing before opening the palette."
+                    .to_string(),
+            );
+            return;
+        }
+        if self.publish_open && !self.publish_summary.text.trim().is_empty() {
+            self.status_message = Some(
+                "Finish or cancel the review summary you are writing before opening the palette."
+                    .to_string(),
+            );
+            return;
+        }
+        self.ensure_repo_files_loaded();
+        self.composer_open = false;
+        self.publish_open = false;
+        self.theme_picker_open = false;
+        self.about_open = false;
+        self.palette_open = true;
+        self.palette_index = 0;
+        self.palette_query = TextEdit::default();
+        self.pending_focus = Some(PALETTE_INPUT_KEY);
+    }
+
+    /// Switches navigator scope between `Changed` and `All Files`.
+    pub fn set_nav_scope(&mut self, scope: NavScope) {
+        self.nav_scope = scope;
+        if scope == NavScope::AllFiles {
+            self.ensure_repo_files_loaded();
+        }
+    }
+
+    /// Toggles collapsed state of a directory in the file tree (preserved across reloads).
+    pub fn toggle_dir_collapsed(&mut self, dir_path: &str) {
+        if !self.collapsed_dirs.remove(dir_path) {
+            self.collapsed_dirs.insert(dir_path.to_string());
+        }
+        self.nav_rows_changed();
+    }
+
+    /// Toggles between `Diff` and read-only `Source` view for the currently selected file.
+    pub fn toggle_diff_source_mode(&mut self) {
+        if self.refuse_source_of_submodule() {
+            return;
+        }
+        let Some(path) = self.selected_path.clone() else {
+            return;
+        };
+        // The same for a pointer row that is selected and still on its way into the pane.
+        let selected_pointer = |e: &ReviewedFileEntry| e.stat.path == path && e.stat.is_submodule();
+        if self.entries.iter().any(selected_pointer) {
+            self.status_message =
+                Some("A submodule has no file to show: only its pointer changed.".to_string());
+            return;
+        }
+        let is_changed = self.entries.iter().any(|e| e.stat.path == path);
+        // The view the selected file is in, or is on its way into: a second press before the
+        // first one is answered goes back.
+        let view = self
+            .pending_load()
+            .filter(|load| load.path == path)
+            .map_or(self.main_view_mode, |load| load.view);
+        match view {
+            MainViewMode::Diff => self.open_repo_file(&path, true),
+            MainViewMode::Source if is_changed => self.open_repo_file(&path, false),
+            MainViewMode::Source => {
+                self.status_message = Some("File is unchanged in active diff target.".to_string());
+            }
+        }
+    }
+
+    /// Returns flattened collapsible tree rows for the active navigator scope/mode.
+    pub fn visible_tree_rows(&self) -> Vec<FlatTreeRow> {
+        let changed_set: HashSet<&str> =
+            self.entries.iter().map(|e| e.stat.path.as_str()).collect();
+        match self.nav_scope {
+            NavScope::AllFiles => {
+                let paths: Vec<&str> = self.repo_files.iter().map(String::as_str).collect();
+                flatten_directory_tree(&paths, &self.collapsed_dirs, &changed_set, true)
+            }
+            NavScope::Changed => {
+                let filtered = self.filtered_entries();
+                let paths: Vec<&str> = filtered.iter().map(|e| e.stat.path.as_str()).collect();
+                flatten_directory_tree(&paths, &self.collapsed_dirs, &changed_set, true)
+            }
+        }
+    }
+
+    /// Opens the About GlintDiff dialog.
+    pub fn open_about_modal(&mut self) {
+        self.palette_open = false;
+        self.composer_open = false;
+        self.publish_open = false;
+        self.theme_picker_open = false;
+        self.about_open = true;
+    }
+
+    /// Builds grouped visual entries for the theme selector popover.
+    pub fn theme_picker_entries(&self, system_dark: bool) -> Vec<ThemePickerEntry> {
+        let mut auto = Vec::new();
+        let mut dark = Vec::new();
+        let mut light = Vec::new();
+        let mut a11y = Vec::new();
+        let mut custom = Vec::new();
+
+        let auto_preview = self
+            .theme_registry
+            .resolve(
+                "auto",
+                system_dark,
+                self.app_config.ui.theme_overrides.as_ref(),
+            )
+            .theme;
+        auto.push(ThemePickerEntry {
+            group: ThemePickerGroup::Auto,
+            spec: "auto".to_string(),
+            label: "Auto (System)".to_string(),
+            subtitle: format!("Follows OS ({})", auto_preview.appearance.label()),
+            preview_theme: auto_preview,
+        });
+
+        for t in self.theme_registry.list() {
+            let group = if t.id.starts_with("high-contrast-") || t.id.starts_with("colorblind-") {
+                ThemePickerGroup::Accessibility
+            } else if !is_builtin_theme_id(&t.id) {
+                ThemePickerGroup::Custom
+            } else if t.appearance == ThemeAppearance::Dark {
+                ThemePickerGroup::Dark
+            } else {
+                ThemePickerGroup::Light
+            };
+            let entry = ThemePickerEntry {
+                group,
+                spec: t.id.clone(),
+                label: t.label.clone(),
+                subtitle: t.appearance.label().to_string(),
+                preview_theme: t.clone(),
+            };
+            match group {
+                ThemePickerGroup::Auto => auto.push(entry),
+                ThemePickerGroup::Dark => dark.push(entry),
+                ThemePickerGroup::Light => light.push(entry),
+                ThemePickerGroup::Accessibility => a11y.push(entry),
+                ThemePickerGroup::Custom => custom.push(entry),
+            }
+        }
+
+        let mut out = Vec::new();
+        out.extend(auto);
+        out.extend(dark);
+        out.extend(light);
+        out.extend(a11y);
+        out.extend(custom);
+        out
+    }
+
+    /// Opens the visual theme selector popover, saving the current theme for Esc rollback.
+    pub fn open_theme_picker(&mut self, system_dark: bool) {
+        self.palette_open = false;
+        self.composer_open = false;
+        self.publish_open = false;
+        self.about_open = false;
+        self.theme_picker_saved_spec = Some(self.theme_spec.clone());
+        let entries = self.theme_picker_entries(system_dark);
+        self.theme_picker_index = entries
+            .iter()
+            .position(|e| e.spec.eq_ignore_ascii_case(&self.theme_spec))
+            .unwrap_or(0);
+        self.theme_picker_open = true;
+    }
+
+    /// Previews a theme while the theme picker is open without overwriting the rollback spec.
+    pub fn preview_theme_spec(&mut self, spec: &str, system_dark: bool) {
+        let res = self.theme_registry.resolve(
+            spec,
+            system_dark,
+            self.app_config.ui.theme_overrides.as_ref(),
+        );
+        self.theme_spec = res.requested;
+    }
+
+    /// Moves the theme picker selection and live-previews the newly highlighted theme.
+    pub fn move_theme_picker(&mut self, delta: isize, system_dark: bool) {
+        let entries = self.theme_picker_entries(system_dark);
+        if entries.is_empty() {
+            return;
+        }
+        let next = (self.theme_picker_index as isize + delta).clamp(0, (entries.len() - 1) as isize)
+            as usize;
+        self.theme_picker_index = next;
+        let spec = entries[next].spec.clone();
+        self.preview_theme_spec(&spec, system_dark);
+    }
+
+    /// Commits a theme choice and closes the theme picker popover.
+    pub fn commit_theme_picker(&mut self, spec: String, system_dark: bool) {
+        self.theme_picker_saved_spec = None;
+        self.theme_picker_open = false;
+        self.set_theme(spec, system_dark);
+    }
+
+    /// Cancels the theme picker and rolls back any live-previewed theme.
+    pub fn cancel_theme_picker(&mut self) {
+        if let Some(saved) = self.theme_picker_saved_spec.take() {
+            self.theme_spec = saved;
+        }
+        self.theme_picker_open = false;
+    }
+
+    /// Reloads Git refs, working tree status, and focused file (clears dirty banner).
+    pub fn reload_repo(&mut self) {
+        self.request_reload(AfterReload::Reloaded);
+    }
+
+    /// Switches the active `DiffTarget` and reloads entries. The switch happens when the worker
+    /// has resolved the target; when it does not resolve, the review stays as it was and the
+    /// status bar says why.
+    ///
+    /// A target with another [`DiffTarget::range_head`] is another review (a fetched pull
+    /// request, or the checked-out branch again) with its own session: everything that belongs
+    /// to the review left behind is dropped.
+    pub fn set_target(&mut self, target: DiffTarget) {
+        self.switch_target(target, AfterReload::Switched);
+    }
+
+    pub(crate) fn switch_target(&mut self, target: DiffTarget, then: AfterReload) {
+        self.config.target = target;
+        self.request_reload(then);
+    }
+
+    /// Why the focused file cannot be opened in an editor, when it cannot: a pull request is
+    /// read from Git, and the files on disk are the checked-out branch.
+    fn editor_unavailable(&mut self) -> bool {
+        if self.config.target.is_checked_out() {
+            return false;
+        }
+        self.status_message = Some(
+            "No editor in a pull request review: the files on disk are the checked-out branch, \
+             not the reviewed commit."
+                .to_string(),
+        );
+        true
+    }
+
+    /// Selects the next or previous visible file in the navigator.
+    pub fn select_adjacent_file(&mut self, delta: isize) {
+        let paths = self.ordered_visible_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected_path
+            .as_deref()
+            .and_then(|p| paths.iter().position(|x| x == p))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).clamp(0, (paths.len() - 1) as isize) as usize;
+        let next_path = paths[next].clone();
+        self.diff_opts.expanded_gaps.clear();
+        self.diff_opts.expand_all_context = false;
+        self.open_repo_file(&next_path, false);
+    }
+
+    /// Marks the currently focused file Reviewed (or toggles back to Unreviewed).
+    pub fn toggle_focused_file_reviewed(&mut self) {
+        if self.focused.is_none() || !self.acts_on_focused_diff() {
+            return;
+        }
+        let Some(focused) = self.focused.clone() else {
+            return;
+        };
+        let next = if focused.file_status == DerivedStatus::Reviewed {
+            ReviewStatus::Unreviewed
+        } else {
+            ReviewStatus::Reviewed
+        };
+        if let Some(ws) = &self.workspace {
+            let _ = ws.mark_file_status(
+                &focused.stat,
+                Some(&focused.diff),
+                focused.blobs.new_bytes.as_deref(),
+                next,
+            );
+        }
+        self.refresh_entries();
+        let path = focused.stat.path;
+        self.select_file(&path);
+    }
+
+    /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
+    pub fn toggle_hunk_reviewed(&mut self, hunk_index: usize) {
+        if self.focused.is_none() || !self.acts_on_focused_diff() {
+            return;
+        }
+        let Some(focused) = self.focused.clone() else {
+            return;
+        };
+        let cur = focused
+            .hunk_statuses
+            .get(hunk_index)
+            .copied()
+            .unwrap_or(DerivedStatus::Unreviewed);
+        let next = if cur == DerivedStatus::Reviewed {
+            ReviewStatus::Unreviewed
+        } else {
+            ReviewStatus::Reviewed
+        };
+        if let Some(ws) = &self.workspace {
+            let _ = ws.mark_hunk_status(
+                &focused.stat,
+                &focused.diff,
+                hunk_index,
+                focused.blobs.new_bytes.as_deref(),
+                next,
+            );
+        }
+        self.refresh_entries();
+        let path = focused.stat.path;
+        self.select_file(&path);
+    }
+
+    /// Expands `+20` lines of context around a hidden gap in the focused file.
+    pub fn expand_gap(&mut self, gap_index: usize) {
+        // The gap is one of the diff in the pane, not of a file that is on its way.
+        if !self.acts_on_shown_file() {
+            return;
+        }
+        *self.diff_opts.expanded_gaps.entry(gap_index).or_insert(0) += 20;
+        if let Some(path) = self.selected_path.clone() {
+            self.select_file(&path);
+        }
+    }
+
+    /// Toggles full-file context expansion on the focused file.
+    pub fn toggle_full_context(&mut self) {
+        self.diff_opts.expand_all_context = !self.diff_opts.expand_all_context;
+        if let Some(path) = self.selected_path.clone() {
+            self.select_file(&path);
+        }
+    }
+
+    /// Toggles whitespace-ignore diffing.
+    pub fn toggle_whitespace(&mut self) {
+        self.diff_opts.ignore_whitespace = !self.diff_opts.ignore_whitespace;
+        if let Some(path) = self.selected_path.clone() {
+            self.select_file(&path);
+        }
+    }
+
+    /// Opens the inline comment composer anchored to a specific line of the new side, or to
+    /// the first line the hunk (the first hunk, when none is given) shows. The `c` key
+    /// anchors at the cursor instead ([`Self::open_composer_at_cursor`]).
+    pub fn open_composer(&mut self, line: Option<u32>, hunk_index: Option<usize>) {
+        let h_idx = hunk_index.unwrap_or(0);
+        // Without a line, the first one the hunk shows: on the old side in a deleted file.
+        let anchor = line.map(|line| (DiffSide::New, line)).or_else(|| {
+            self.focused
+                .as_ref()
+                .and_then(|f| f.diff.hunks.get(h_idx))
+                .map(|h| h.first_line())
+        });
+        self.open_composer_on(anchor, Some(h_idx));
+    }
+
+    /// Opens the comment composer on exactly what is given: a line of one side of the file in
+    /// the pane and the hunk it is in, either of which there may be none of. Without both the
+    /// comment is on the file (on the branch, when no file is selected).
+    pub fn open_composer_on(&mut self, anchor: Option<(DiffSide, u32)>, hunk: Option<usize>) {
+        // The line and the hunk are of the file in the pane: while another one is on its way
+        // they would anchor the comment in the wrong file.
+        if self.selected_path.is_some() && !self.acts_on_shown_file() {
+            return;
+        }
+        let hunk_hash = self
+            .focused
+            .as_ref()
+            .zip(hunk)
+            .and_then(|(f, h)| f.diff.hunks.get(h))
+            .map(|h| h.hunk_hash.clone());
+        let snippet = self
+            .focused
+            .as_ref()
+            .zip(hunk)
+            .and_then(|(f, h)| f.diff.snippet_for_hunk(h, 6));
+        let default_line = anchor.map(|(_, line)| line);
+        self.composer_side = anchor.map_or(DiffSide::New, |(side, _)| side);
+
+        self.palette_open = false;
+        self.publish_open = false;
+        self.theme_picker_open = false;
+        self.about_open = false;
+        self.composer_open = true;
+        self.composer_tag = CommentTag::Change;
+        self.composer_line = default_line;
+        self.composer_hunk_hash = hunk_hash;
+        self.composer_snippet = snippet;
+        self.composer_body = TextEdit::default();
+        self.pending_focus = Some(COMPOSER_INPUT_KEY);
+    }
+
+    /// Persists the comment from the composer modal into `.git/glintdiff.db`.
+    pub fn submit_composer(&mut self) {
+        let body = self.composer_body.text.trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        // Nothing changes the selection while the composer is open; if it did, the draft
+        // stays in the composer and is not stored against another file.
+        if self.selected_path.is_some() && !self.acts_on_shown_file() {
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let path = self.selected_path.clone();
+        let anchor_kind = if path.is_none() {
+            AnchorKind::Branch
+        } else if self.composer_line.is_some() {
+            AnchorKind::Line
+        } else if self.composer_hunk_hash.is_some() {
+            AnchorKind::Hunk
+        } else {
+            AnchorKind::File
+        };
+
+        let _ = ws.store.add_comment(&NewComment {
+            session_id: ws.session.id,
+            path: path.clone(),
+            anchor_kind,
+            side: self.composer_side,
+            start_line: self.composer_line,
+            end_line: self.composer_line,
+            hunk_hash: self.composer_hunk_hash.clone(),
+            tag: self.composer_tag,
+            body,
+            snippet: self.composer_snippet.clone(),
+        });
+
+        self.composer_open = false;
+        self.composer_body = TextEdit::default();
+        self.refresh_entries();
+        if let Some(p) = path {
+            self.select_file(&p);
+        }
+        self.status_message = Some("Saved review comment.".to_string());
+    }
+
+    /// Resolves a review comment (human-owned action).
+    pub fn resolve_comment(&mut self, comment_id: i64) {
+        if !self.acts_on_drawn_repository() {
+            return;
+        }
+        if let Some(ws) = &self.workspace {
+            let _ = ws.store.resolve_comment_by_human(comment_id);
+        }
+        self.refresh_entries();
+        if let Some(path) = self.selected_path.clone() {
+            self.select_file(&path);
+        }
+    }
+
+    /// Reopens a review comment.
+    pub fn reopen_comment(&mut self, comment_id: i64) {
+        if !self.acts_on_drawn_repository() {
+            return;
+        }
+        if let Some(ws) = &self.workspace {
+            let _ = ws.store.reopen_comment(comment_id);
+        }
+        self.refresh_entries();
+        if let Some(path) = self.selected_path.clone() {
+            self.select_file(&path);
+        }
+    }
+
+    /// Opens the focused file at `line` in a desktop-aware external editor (detached, null stdio).
+    pub fn open_in_editor(&mut self, line: u32) {
+        // `line` is a line of the file in the pane.
+        if self.editor_unavailable()
+            || !self.acts_on_shown_file()
+            || self.refuse_editor_at_submodule()
+        {
+            return;
+        }
+        let (Some(ws), Some(rel)) = (&self.workspace, &self.selected_path) else {
+            return;
+        };
+        let abs = ws.context.workdir.join(rel);
+        let (cmd, args) = self.app_config.gui_editor_command(&abs, line);
+        match Command::new(&cmd)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                self.status_message = Some(format!("Opened {rel}:{line} in {cmd}"));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Failed to launch {cmd}: {e}"));
+            }
+        }
+    }
+
+    /// Lazily populates `old_identifiers` and `new_identifiers` for the focused file once on demand
+    /// (when `⌘`/`Ctrl` is held), avoiding extra `tree-sitter` parses during rapid `j`/`k` file navigation.
+    pub fn ensure_focused_identifiers(&mut self) {
+        if !self.old_identifiers.is_empty() || !self.new_identifiers.is_empty() {
+            return;
+        }
+        let Some(focused) = &self.focused else {
+            return;
+        };
+        if focused.blobs.is_binary || focused.blobs.truncated {
+            return;
+        }
+        self.old_identifiers =
+            extract_line_identifiers(&focused.stat.path, &focused.blobs.old_text);
+        self.new_identifiers =
+            extract_line_identifiers(&focused.stat.path, &focused.blobs.new_text);
+    }
+
+    /// Updates live `⌘`/`Ctrl` modifier state and lazily prepares interactive identifier spans.
+    pub fn set_nav_modifier_held(&mut self, held: bool) {
+        if self.nav_modifier_held == held {
+            return;
+        }
+        self.nav_modifier_held = held;
+        if held {
+            self.ensure_focused_identifiers();
+        }
+    }
+
+    /// Opens an arbitrary repo-relative `rel_path:line` in `$VISUAL` / `$EDITOR` (used by peek
+    /// popups and unchanged-file navigation).
+    pub fn open_path_in_editor(&mut self, rel_path: &str, line: u32) {
+        if self.editor_unavailable() {
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let abs = ws.context.workdir.join(rel_path);
+        let (cmd, args) = self.app_config.editor_command(&abs, line.max(1));
+        match Command::new(&cmd).args(&args).spawn() {
+            Ok(_) => {
+                self.status_message = Some(format!("Opened {rel_path}:{line} in {cmd}"));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Failed to launch {cmd}: {e}"));
+            }
+        }
+    }
+
+    /// The key of the diff row that shows line `line` of `side`, for `Tx::scroll_into_view`:
+    /// Rune finds a row by its key whether or not the row is built. A line the diff does not
+    /// show has no row; its key then names nothing, and revealing it does nothing.
+    pub fn diff_line_key(&self, side: DiffSide, line: u32) -> String {
+        let rows = self.diff_rows();
+        match (rows.row_of_line(side, line), &self.focused) {
+            (Some(row), Some(focused)) => self.main_row_key(&rows.key(row, focused)),
+            _ => diff_line_element_key(self.diff_layout, side, line),
+        }
+    }
+
+    /// The key of the diff row that shows the card of comment `id`, for
+    /// `Tx::scroll_into_view`; the first one, for a comment on a hunk that repeats. `None`
+    /// when the diff in the pane does not show the comment.
+    pub fn diff_comment_key(&self, id: i64) -> Option<String> {
+        let focused = self.focused.as_ref()?;
+        let rows = self.diff_rows();
+        let row = (0..rows.len()).find(|&row| {
+            rows.get(row)
+                .and_then(|r| rows::comment_of_row(r, focused))
+                .is_some_and(|c| c.id == id)
+        })?;
+        Some(self.main_row_key(&rows.key(row, focused)))
+    }
+
+    /// The key of the Source view row that shows line `line`, for `Tx::scroll_into_view`.
+    pub fn source_line_key(&self, line: u32) -> String {
+        self.main_row_key(&source_line_element_key(line))
+    }
+
+    /// The key of the scroll view of the main pane's body, as it shows now.
+    pub(crate) fn main_scroll_key(&self) -> &'static str {
+        if self.preview.active {
+            return crate::preview::PREVIEW_SCROLL_KEY;
+        }
+        match self.main_view_mode {
+            MainViewMode::Diff => crate::preview::DIFF_SCROLL_KEY,
+            MainViewMode::Source => crate::preview::SOURCE_SCROLL_KEY,
+        }
+    }
+
+    /// Moves the main pane to where the last load or jump left it: to the row a jump ended
+    /// on, or else to the top for a file it did not show before. Returns whether it asked for
+    /// either.
+    pub(crate) fn apply_pending_scroll(&mut self, tx: &mut Tx) -> bool {
+        let top = std::mem::take(&mut self.pending_scroll_top);
+        let then = self.pending_scroll_then.take();
+        match self.pending_scroll_key.take() {
+            // A jump says where the pane goes, also in a file that just arrived: its line,
+            // then the card of the comment under it.
+            Some(key) => {
+                tx.scroll_into_view(key);
+                if let Some(then) = then {
+                    tx.scroll_into_view(then);
+                }
+            }
+            None if top => tx.scroll_to_instant(self.main_scroll_key(), 0.0, 0.0),
+            None => return false,
+        }
+        true
+    }
+
+    /// Captures the current reading position for the `Ctrl-o` / `Ctrl-i` jump stack.
+    pub fn current_jump_location(&self) -> Option<JumpLocation> {
+        // The position is in the file the pane shows, which is the selected one unless
+        // another is on its way.
+        let path = self
+            .shown_path()
+            .map(str::to_string)
+            .or_else(|| self.selected_path.clone())?;
+        let (side, line) = self
+            .active_diff_cursor
+            .map(|(s, l, _)| (s, l))
+            .unwrap_or((DiffSide::New, 1));
+        Some(JumpLocation {
+            path,
+            line,
+            scroll_offset: 0,
+            side,
+        })
+    }
+
+    /// Whether the main pane shows the Source view of `path`.
+    fn source_view_shows(&self, path: &str) -> bool {
+        self.main_view_mode == MainViewMode::Source
+            && self.selected_path.as_deref() == Some(path)
+            && self.source_view.as_ref().is_some_and(|sv| sv.path == path)
+    }
+
+    /// Runs `tree-sitter` go-to-definition (`peek_only == false`) or peek (`peek_only == true`)
+    /// at the currently active diff cursor line.
+    pub fn trigger_code_nav_at_cursor(&mut self, peek_only: bool, tx: Option<&mut Tx>) {
+        let Some((side, line, col)) = self
+            .active_diff_cursor
+            .or_else(|| self.focused.as_ref().and_then(first_changed_line_cursor))
+        else {
+            self.status_message = Some("No focused diff line for code navigation".to_string());
+            return;
+        };
+        self.trigger_code_nav(line, col, side, peek_only, tx);
+    }
+
+    /// Confirms the currently highlighted item in the disambiguation picker.
+    pub fn confirm_def_picker(&mut self, tx: Option<&mut Tx>) {
+        let Some(picker) = self.def_picker.take() else {
+            return;
+        };
+        if let Some(chosen) = picker.matches.get(picker.selected).cloned() {
+            if picker.peek_only || !chosen.is_changed_file {
+                self.open_peek_snippet(&chosen);
+            } else {
+                self.navigate_to_target(chosen.path, chosen.line, chosen.side, true, tx);
+            }
+        }
+    }
+
+    /// Jumps backward in `jump_history` (`Ctrl-o`).
+    pub fn jump_back(&mut self, tx: Option<&mut Tx>) {
+        let Some(cur) = self.current_jump_location() else {
+            return;
+        };
+        if let Some(prev) = self.jump_history.go_back(cur) {
+            self.navigate_to_target(prev.path, prev.line, prev.side, false, tx);
+        } else {
+            self.status_message = Some("Jump history: at oldest location".to_string());
+        }
+    }
+
+    /// Jumps forward in `jump_history` (`Ctrl-i`).
+    pub fn jump_forward(&mut self, tx: Option<&mut Tx>) {
+        let Some(cur) = self.current_jump_location() else {
+            return;
+        };
+        if let Some(next) = self.jump_history.go_forward(cur) {
+            self.navigate_to_target(next.path, next.line, next.side, false, tx);
+        } else {
+            self.status_message = Some("Jump history: at newest location".to_string());
+        }
+    }
+
+    /// Returns filtered entries honoring `nav_filter`.
+    pub fn filtered_entries(&self) -> Vec<&ReviewedFileEntry> {
+        self.entries
+            .iter()
+            .filter(|e| self.nav_filter.admits(e))
+            .collect()
+    }
+
+    /// Returns ordered repo-relative paths currently visible in the navigator: the files of
+    /// its rows, top to bottom.
+    pub fn ordered_visible_paths(&self) -> Vec<String> {
+        let rows = self.nav_rows();
+        (0..rows.len())
+            .filter_map(|row| rows.file_path(row, &self.entries))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn first_visible_path(&self) -> Option<String> {
+        self.ordered_visible_paths()
+            .into_iter()
+            .next()
+            .or_else(|| self.entries.first().map(|e| e.stat.path.clone()))
+    }
+
+    /// Builds filtered entries for the `⌘K` / `Ctrl+K` command palette.
+    pub fn filtered_palette_entries(&self) -> Vec<PaletteEntry> {
+        let q = self.palette_query.text.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+
+        let mut seen_paths = HashSet::new();
+        for e in &self.entries {
+            seen_paths.insert(e.stat.path.as_str());
+            if q.is_empty() || e.stat.path.to_ascii_lowercase().contains(&q) {
+                out.push(PaletteEntry {
+                    group: PaletteGroup::Files,
+                    label: e.stat.path.clone(),
+                    hint: Some(if !e.stat.has_counts() {
+                        // The line counts have not arrived yet.
+                        format!("{} …", e.stat.kind.badge())
+                    } else {
+                        format!(
+                            "{} +{} -{}",
+                            e.stat.kind.badge(),
+                            e.stat.additions,
+                            e.stat.deletions
+                        )
+                    }),
+                    action: PaletteAction::SelectFile(e.stat.path.clone()),
+                });
+            }
+        }
+
+        // Also allow fuzzy quick-open across unchanged repository files (capped when query is empty).
+        let mut repo_added = 0usize;
+        let repo_cap = if q.is_empty() { 20 } else { 80 };
+        for path in &self.repo_files {
+            if seen_paths.contains(path.as_str()) {
+                continue;
+            }
+            if q.is_empty() || path.to_ascii_lowercase().contains(&q) {
+                out.push(PaletteEntry {
+                    group: PaletteGroup::Files,
+                    label: path.clone(),
+                    hint: Some("source".to_string()),
+                    action: PaletteAction::SelectFile(path.clone()),
+                });
+                repo_added += 1;
+                if repo_added >= repo_cap {
+                    break;
+                }
+            }
+        }
+
+        if let Some(focused) = &self.focused {
+            for sym in &focused.changed_symbols {
+                let label = format!(
+                    "{} {} ({})",
+                    sym.change.badge(),
+                    sym.name,
+                    sym.kind.short_label()
+                );
+                if q.is_empty() || label.to_ascii_lowercase().contains(&q) {
+                    out.push(PaletteEntry {
+                        group: PaletteGroup::Symbols,
+                        label,
+                        hint: sym.new_line.or(sym.old_line).map(|l| format!("L{l}")),
+                        action: PaletteAction::JumpToSymbol {
+                            path: focused.stat.path.clone(),
+                            line: sym.new_line.or(sym.old_line).unwrap_or(1),
+                        },
+                    });
+                }
+            }
+        }
+
+        let has_repo = self.workspace.is_some();
+        let mut commands: Vec<(&str, Option<&str>, PaletteAction)> = Vec::new();
+        if has_repo {
+            commands.extend([
+                (
+                    "Mode: Branch + Working Tree",
+                    Some("default"),
+                    PaletteAction::SetTarget(DiffTarget::BranchAndWorkingTree),
+                ),
+                (
+                    "Mode: Committed Only (merge-base..HEAD)",
+                    None,
+                    PaletteAction::SetTarget(DiffTarget::CommittedOnly),
+                ),
+                (
+                    "Mode: Uncommitted Only (HEAD -> WT)",
+                    None,
+                    PaletteAction::SetTarget(DiffTarget::UncommittedOnly),
+                ),
+                (
+                    "Mode: Since Last Review Pass (interdiff)",
+                    None,
+                    PaletteAction::SetTarget(DiffTarget::SinceLastReview),
+                ),
+                (
+                    "Toggle Split / Unified Diff Layout",
+                    Some("s"),
+                    PaletteAction::ToggleLayout,
+                ),
+                (
+                    "Toggle Ignore Whitespace",
+                    Some("w"),
+                    PaletteAction::ToggleWhitespace,
+                ),
+                (
+                    "Toggle Side Panel",
+                    Some("i"),
+                    PaletteAction::ToggleInspector,
+                ),
+            ]);
+        }
+        commands.extend([
+            (
+                "Choose Color Theme…",
+                Some("picker"),
+                PaletteAction::OpenThemePicker,
+            ),
+            ("Cycle Color Theme", Some("T"), PaletteAction::CycleTheme),
+            (
+                "Open Settings",
+                Some(repository_ui::SETTINGS_KEY_LABEL),
+                PaletteAction::OpenSettings,
+            ),
+            ("About GlintDiff", None, PaletteAction::OpenAbout),
+        ]);
+        if has_repo {
+            commands.extend([
+                (
+                    "Add Inline Review Comment",
+                    Some("c"),
+                    PaletteAction::OpenCommentComposer,
+                ),
+                (
+                    "Sync GitHub PR & Atlassian Jira",
+                    Some("S"),
+                    PaletteAction::SyncExternal,
+                ),
+                (
+                    "Publish PR Review (Confirm Modal)",
+                    Some("P"),
+                    PaletteAction::OpenPublishModal,
+                ),
+                (
+                    "Ask Review Assistant",
+                    Some("A"),
+                    PaletteAction::OpenAssistant,
+                ),
+                (
+                    "Assistant: Ask About Focused Hunk",
+                    None,
+                    PaletteAction::AssistantQuickAction(QuickAction::AskAboutHunk),
+                ),
+                (
+                    "Assistant: Review Focused File",
+                    None,
+                    PaletteAction::AssistantQuickAction(QuickAction::ReviewFile),
+                ),
+                (
+                    "Assistant: Check Against Jira Spec",
+                    None,
+                    PaletteAction::AssistantQuickAction(QuickAction::CheckAgainstSpec),
+                ),
+                (
+                    "Assistant: Summarize Branch",
+                    None,
+                    PaletteAction::AssistantQuickAction(QuickAction::SummarizeBranch),
+                ),
+                (
+                    "Toggle Preview (Markdown, Images)",
+                    Some("M"),
+                    PaletteAction::TogglePreview,
+                ),
+                ("Reload Repository", Some("r"), PaletteAction::Reload),
+            ]);
+        }
+        commands.push((
+            "Open Pull Request… (number or URL, no checkout)",
+            Some("#"),
+            PaletteAction::OpenPullRequest,
+        ));
+
+        for (label, hint, action) in commands {
+            if q.is_empty() || label.to_ascii_lowercase().contains(&q) {
+                out.push(PaletteEntry {
+                    group: PaletteGroup::Commands,
+                    label: label.to_string(),
+                    hint: hint.map(ToString::to_string),
+                    action,
+                });
+            }
+        }
+
+        // The File menu: a command that cannot act now is not listed.
+        let mut file = vec![(
+            "Open Repository…".to_string(),
+            Some(repository_ui::OPEN_REPOSITORY_KEY_LABEL.to_string()),
+            PaletteAction::OpenRepository,
+        )];
+        for recent in self.recent_repositories() {
+            file.push((
+                format!("Open Recent: {}", recent.name()),
+                Some(self.config_paths.display(&recent.path)),
+                PaletteAction::OpenRecent(recent.path.clone()),
+            ));
+        }
+        if !self.recent_repositories().is_empty() {
+            file.push((
+                "Clear Recent Repositories".to_string(),
+                None,
+                PaletteAction::ClearRecent,
+            ));
+        }
+        if self.can_close_repository() {
+            file.push((
+                "Close Repository".to_string(),
+                None,
+                PaletteAction::CloseRepository,
+            ));
+        }
+        for (label, hint, action) in file {
+            let matches = |text: &str| text.to_ascii_lowercase().contains(&q);
+            if q.is_empty() || matches(&label) || hint.as_deref().is_some_and(matches) {
+                out.push(PaletteEntry {
+                    group: PaletteGroup::Commands,
+                    label,
+                    hint,
+                    action,
+                });
+            }
+        }
+
+        // Individual theme selection commands (auto + built-ins + user themes).
+        let auto_label = "Theme: Auto (System Appearance)";
+        if q.is_empty() || auto_label.to_ascii_lowercase().contains(&q) {
+            let active = self.theme_spec.eq_ignore_ascii_case("auto");
+            out.push(PaletteEntry {
+                group: PaletteGroup::Commands,
+                label: auto_label.to_string(),
+                hint: Some(if active { "active" } else { "auto" }.to_string()),
+                action: PaletteAction::SelectTheme("auto".to_string()),
+            });
+        }
+        for t in self.theme_registry.list() {
+            let label = format!("Theme: {}", t.label);
+            let search =
+                format!("{} {} {}", label, t.id, t.appearance.label()).to_ascii_lowercase();
+            if q.is_empty() || search.contains(&q) {
+                let active = self.theme_spec.eq_ignore_ascii_case(&t.id);
+                out.push(PaletteEntry {
+                    group: PaletteGroup::Commands,
+                    label,
+                    hint: Some(if active {
+                        "active".to_string()
+                    } else {
+                        t.id.clone()
+                    }),
+                    action: PaletteAction::SelectTheme(t.id.clone()),
+                });
+            }
+        }
+
+        out
+    }
+
+    /// Resolves the currently active core `Theme` using `system_dark` when `theme_spec == "auto"`.
+    pub fn resolved_theme(&self, system_dark: bool) -> Theme {
+        self.theme_registry
+            .resolve(
+                &self.theme_spec,
+                system_dark,
+                self.app_config.ui.theme_overrides.as_ref(),
+            )
+            .theme
+    }
+
+    /// Selects a theme by name (`"auto"`, preset id, or custom theme name) without altering
+    /// viewport scroll position or in-progress comment drafts.
+    pub fn set_theme(&mut self, spec: impl Into<String>, system_dark: bool) {
+        let spec = spec.into();
+        let res = self.theme_registry.resolve(
+            &spec,
+            system_dark,
+            self.app_config.ui.theme_overrides.as_ref(),
+        );
+        self.theme_spec = res.requested;
+        self.status_message = Some(
+            res.fallback_warning
+                .unwrap_or_else(|| format!("Theme: {}", res.theme.label)),
+        );
+    }
+
+    /// Cycles live to the next available built-in or user theme in `theme_registry`.
+    pub fn cycle_theme(&mut self, system_dark: bool) {
+        let current = self.resolved_theme(system_dark);
+        let next_id = self.theme_registry.next_theme_id(&current.id);
+        self.set_theme(next_id, system_dark);
+    }
+
+    /// Executes the currently selected command palette action.
+    pub fn execute_palette_action(&mut self, action: PaletteAction) {
+        self.palette_open = false;
+        self.palette_query = TextEdit::default();
+        self.palette_index = 0;
+
+        match action {
+            PaletteAction::SelectFile(path) => self.open_repo_file(&path, false),
+            PaletteAction::JumpToSymbol { path, line } => {
+                self.navigate_to_target(path, line, DiffSide::New, true, None);
+            }
+            PaletteAction::SetTarget(target) => {
+                self.set_target(target);
+            }
+            PaletteAction::OpenPullRequest => self.open_pull_request_prompt(),
+            PaletteAction::ToggleLayout => self.diff_layout = self.diff_layout.toggle(),
+            PaletteAction::ToggleWhitespace => self.toggle_whitespace(),
+            PaletteAction::TogglePreview => self.toggle_preview(),
+            PaletteAction::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+                self.settle_focus();
+            }
+            PaletteAction::CycleTheme => self.cycle_theme(true),
+            PaletteAction::OpenThemePicker => self.open_theme_picker(true),
+            PaletteAction::SelectTheme(spec) => self.set_theme(spec, true),
+            PaletteAction::OpenSettings => self.open_settings(),
+            PaletteAction::OpenAbout => self.open_about_modal(),
+            PaletteAction::OpenCommentComposer => self.open_composer(None, None),
+            PaletteAction::SyncExternal => self.sync_external(),
+            PaletteAction::OpenPublishModal => self.open_publish_modal(),
+            PaletteAction::OpenAssistant => self.open_assistant(),
+            PaletteAction::AssistantQuickAction(action) => {
+                self.run_assistant_quick_action(action);
+            }
+            PaletteAction::Reload => self.reload_repo(),
+            PaletteAction::OpenRepository => self.choose_repository(),
+            PaletteAction::OpenRecent(path) => self.open_recent(&path),
+            PaletteAction::ClearRecent => self.clear_recents(),
+            PaletteAction::CloseRepository => self.close_repository(),
+        }
+    }
+
+    pub fn execute_selected_palette_entry(&mut self) {
+        let rows = self.palette_rows();
+        let entries = rows.entries();
+        let idx = self.palette_index.min(entries.len().saturating_sub(1));
+        if let Some(entry) = entries.get(idx) {
+            self.execute_palette_action(entry.action.clone());
+        }
+    }
+
+    pub fn poll_watcher(&mut self) -> bool {
+        if let Some(w) = &self.watcher
+            && w.is_dirty()
+            && !self.dirty_banner
+        {
+            if !self.config.target.is_checked_out() {
+                // The working tree and the branches are not what a pull request review shows:
+                // their changes are nothing to reload for.
+                w.clear();
+                return false;
+            }
+            self.dirty_banner = true;
+            return true;
+        }
+        false
+    }
+
+    /// Returns the active animation configuration (live draft while Settings is open).
+    pub fn effective_animations(&self) -> &AnimationConfig {
+        if self.settings.open {
+            &self.settings.draft.ui.animations
+        } else {
+            &self.app_config.ui.animations
+        }
+    }
+
+    /// Opens the interactive Settings dialog, preserving current reading viewport and drafts.
+    pub fn open_settings(&mut self) {
+        self.palette_open = false;
+        self.composer_open = false;
+        self.publish_open = false;
+        self.theme_picker_open = false;
+        self.about_open = false;
+
+        let mut draft = self.app_config.clone();
+        draft.ui.theme = self.theme_spec.clone();
+        draft.ui.inspector_open = self.inspector_open;
+        draft.diff.context_lines = self.diff_opts.context_lines;
+        draft.diff.ignore_whitespace = self.diff_opts.ignore_whitespace;
+
+        // The draft carries session state (a `--theme` flag, view toggles), so rows where it
+        // differs from the saved config start out as session overrides.
+        self.settings.tracker =
+            glintdiff_core::settings_changes::ChangeTracker::new(&self.app_config, &draft);
+        self.settings.modified_only = false;
+        self.settings.draft = draft;
+        self.settings.original = self.app_config.clone();
+        self.settings.original_theme_spec = self.theme_spec.clone();
+        self.settings.original_diff_opts = self.diff_opts.clone();
+        self.settings.original_inspector_open = self.inspector_open;
+        self.settings.search_query = TextEdit::default();
+        self.settings.sync_text_edits_from_draft();
+        let fonts = self.settings.draft.ui.fonts.clone();
+        self.fonts_ui.sync_from(&fonts);
+        self.open_patterns();
+        self.settings.open = true;
+        self.revalidate_settings();
+    }
+
+    /// Re-validates the Settings draft against available themes and secrets invariants.
+    pub fn revalidate_settings(&mut self) {
+        let theme_ids: Vec<&str> = self
+            .theme_registry
+            .list()
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        self.settings.validation_errors = self.settings.draft.validate(Some(&theme_ids));
+    }
+
+    /// Applies live-previewable Settings options (theme, inspector, diff options) without
+    /// discarding drafts or shifting the focused file.
+    pub fn apply_settings_live_preview(&mut self, system_dark: bool) {
+        self.revalidate_settings();
+        if self.theme_spec != self.settings.draft.ui.theme {
+            let spec = self.settings.draft.ui.theme.clone();
+            self.preview_theme_spec(&spec, system_dark);
+        }
+        self.inspector_open = self.settings.draft.ui.inspector_open;
+
+        let diff_changed = self.diff_opts.context_lines != self.settings.draft.diff.context_lines
+            || self.diff_opts.ignore_whitespace != self.settings.draft.diff.ignore_whitespace;
+        if diff_changed {
+            self.diff_opts.context_lines = self.settings.draft.diff.context_lines;
+            self.diff_opts.ignore_whitespace = self.settings.draft.diff.ignore_whitespace;
+            if let Some(path) = self.selected_path.clone()
+                && self.main_view_mode == MainViewMode::Diff
+            {
+                self.select_file(&path);
+            }
+        }
+    }
+
+    /// Cancels Settings and reverts all unsaved live previews.
+    pub fn cancel_settings(&mut self) {
+        if !self.settings.open {
+            return;
+        }
+        self.settings.open = false;
+        self.theme_spec = self.settings.original_theme_spec.clone();
+        self.inspector_open = self.settings.original_inspector_open;
+        let diff_changed = self.diff_opts != self.settings.original_diff_opts;
+        self.diff_opts = self.settings.original_diff_opts.clone();
+        if diff_changed
+            && let Some(path) = self.selected_path.clone()
+            && self.main_view_mode == MainViewMode::Diff
+        {
+            self.select_file(&path);
+        }
+        self.status_message = Some(if self.patterns_ui.form.changed {
+            // Patterns are stored when they are changed: Cancel leaves them.
+            format!(
+                "Settings canceled (changes reverted). {}",
+                glintdiff_core::autolink_settings::CANCEL_NOTE
+            )
+        } else {
+            "Settings canceled (changes reverted).".to_string()
+        });
+    }
+
+    /// Resets the Settings draft to `AppConfig::default()` with live preview.
+    pub fn reset_settings_to_defaults(&mut self, system_dark: bool) {
+        self.settings.draft = AppConfig::default();
+        self.settings.sync_text_edits_from_draft();
+        let fonts = self.settings.draft.ui.fonts.clone();
+        self.fonts_ui.sync_from(&fonts);
+        self.apply_settings_live_preview(system_dark);
+        self.status_message = Some("Draft reset to defaults (click Save to persist).".to_string());
+    }
+
+    /// Shows the draft in every Settings input after it changed from outside the inputs, then
+    /// applies the live preview.
+    fn settings_draft_restored(&mut self, system_dark: bool) {
+        self.settings.sync_text_edits_from_forms();
+        let fonts = self.settings.draft.ui.fonts.clone();
+        self.fonts_ui.sync_from(&fonts);
+        self.apply_settings_live_preview(system_dark);
+    }
+
+    /// Resets one setting of the Settings draft to its default, with live preview.
+    pub fn reset_setting(
+        &mut self,
+        id: glintdiff_core::settings_changes::SettingId,
+        system_dark: bool,
+    ) {
+        self.settings.sync_draft_from_text_edits();
+        let settings = &mut self.settings;
+        settings
+            .tracker
+            .reset_to_default(&mut settings.draft, &mut settings.providers, id);
+        self.settings_draft_restored(system_dark);
+        self.status_message = Some(format!(
+            "Reset {id} to its default (click Save to persist)."
+        ));
+    }
+
+    /// Reverts one setting of the Settings draft to its saved value, with live preview.
+    pub fn revert_setting(
+        &mut self,
+        id: glintdiff_core::settings_changes::SettingId,
+        system_dark: bool,
+    ) {
+        self.settings.sync_draft_from_text_edits();
+        let settings = &mut self.settings;
+        settings
+            .tracker
+            .revert_to_saved(&mut settings.draft, &mut settings.providers, id);
+        self.settings_draft_restored(system_dark);
+        self.status_message = Some(format!("Reverted {id} to its saved value."));
+    }
+
+    /// Removes one config table entry from the Settings draft.
+    pub fn reset_settings_entry(
+        &mut self,
+        table: glintdiff_core::settings_changes::EntryTable,
+        name: &str,
+        system_dark: bool,
+    ) {
+        let settings = &mut self.settings;
+        settings
+            .tracker
+            .reset_entry(&mut settings.draft, table, name);
+        self.settings_draft_restored(system_dark);
+        self.status_message =
+            Some("Entry will be removed from config.toml (click Save to persist).".to_string());
+    }
+
+    /// Restores one config table entry of the Settings draft to what is saved.
+    pub fn revert_settings_entry(
+        &mut self,
+        table: glintdiff_core::settings_changes::EntryTable,
+        name: &str,
+        system_dark: bool,
+    ) {
+        let settings = &mut self.settings;
+        settings
+            .tracker
+            .revert_entry(&mut settings.draft, table, name);
+        self.settings_draft_restored(system_dark);
+        self.status_message = Some("Entry restored to its saved value.".to_string());
+    }
+
+    /// Resets every setting of one Settings section to its default, with live preview.
+    pub fn reset_settings_section(
+        &mut self,
+        section: settings::SettingsSection,
+        system_dark: bool,
+    ) {
+        if !section.changes_section().tracks_changes() {
+            self.status_message = Some(glintdiff_core::autolink_settings::RESET_NOTE.to_string());
+            return;
+        }
+        self.settings.sync_draft_from_text_edits();
+        let settings = &mut self.settings;
+        settings.tracker.reset_section(
+            &mut settings.draft,
+            &mut settings.providers,
+            section.changes_section(),
+        );
+        self.settings_draft_restored(system_dark);
+        self.status_message = Some(format!(
+            "{} reset to defaults (click Save to persist).",
+            section.label()
+        ));
+    }
+
+    /// Validates and atomically persists Settings to `config.toml` (or test override path).
+    pub fn save_settings(&mut self, system_dark: bool) -> bool {
+        self.settings.sync_draft_from_text_edits();
+        self.revalidate_settings();
+        if let Some(first) = self.settings.validation_errors.first() {
+            self.status_message = Some(format!(
+                "Cannot save settings ({}): {}",
+                first.field, first.message
+            ));
+            return false;
+        }
+
+        let to_save = self.settings.draft.clone();
+        let save_res = match &self.settings.config_path_override {
+            Some(path) => ConfigPaths::for_file(path).save(&to_save),
+            None => self.config_paths.save(&to_save),
+        };
+
+        match save_res {
+            Ok(saved) => {
+                // A saved default replaces what the session remembered.
+                if self.app_config.diff.preview != to_save.diff.preview {
+                    self.preview.modes = to_save.diff.preview;
+                }
+                let remembers = self.app_config.ui.remember_recent_repositories;
+                let remembers_changed = remembers != to_save.ui.remember_recent_repositories;
+                self.app_config = to_save;
+                self.apply_settings_live_preview(system_dark);
+                self.settings.open = false;
+                self.status_message = Some(saved.message());
+                if remembers_changed {
+                    // Turned off, the list is deleted with the save that says so.
+                    self.recent_setting_saved();
+                }
+                true
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Failed to save settings: {e}"));
+                false
+            }
+        }
+    }
+}
+
+fn is_builtin_theme_id(id: &str) -> bool {
+    glintdiff_core::theme::Theme::builtin(id).is_some()
+}
+
+/// Top-level Rune view function.
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let system_dark = cx.system_dark();
+    let system_reduced_motion = cx.system_reduced_motion();
+    let anim = s.effective_animations();
+    let reduced_motion = anim.is_reduced_motion(system_reduced_motion);
+    cx.reduced_motion(reduced_motion);
+    let speed = anim.effective_speed_scale(system_reduced_motion);
+    if speed > 0.0 {
+        cx.time_scale(speed);
+    }
+
+    let core_theme = s.resolved_theme(system_dark);
+    let theme = GuiTheme::from_core(&core_theme)
+        .with_fonts(ResolvedFonts::from_config(s.effective_fonts()));
+    let kit = theme.kit();
+    let mut insets = cx.chrome_insets();
+    insets.leading = insets.leading.max(cx.titlebar_inset());
+    views::render_app(s, &theme, &kit, insets, system_dark, system_reduced_motion)
+}
+
+/// Keys of the open command palette: the list keys ([`ListKey`]) move the selection, run the
+/// selected row or close the palette; everything else is typing and goes to the search field.
+///
+/// [`handle_key`] calls it while nothing has focus, and the palette dialog installs it as its
+/// key preview, so it also gets these keys before the focused search field does.
+pub fn palette_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // While an input method composes, the keys that walk its candidates are its own.
+    if s.palette_query.preedit().is_some() {
+        return false;
+    }
+    let Some(key) = ListKey::from_event(e) else {
+        return false;
+    };
+    match key {
+        ListKey::Dismiss => s.palette_open = false,
+        ListKey::Next | ListKey::Previous => {
+            let len = s.palette_rows().entries().len();
+            s.palette_index = step_selection(s.palette_index, len, key);
+            if s.palette_index == 0 {
+                // All the way up, so the heading above the first row shows too.
+                tx.scroll_to_y(PALETTE_SCROLL_KEY, 0.0);
+            } else {
+                tx.scroll_into_view_in(PALETTE_SCROLL_KEY, palette_row_key(s.palette_index));
+            }
+        }
+        ListKey::Accept => {
+            s.execute_selected_palette_entry();
+            s.apply_pending_scroll(tx);
+            if let Some(key) = s.pending_focus.take() {
+                tx.focus_when_shown(key, false);
+            }
+        }
+    }
+    true
+}
+
+/// Keys of the comment composer: `Esc` closes it and `Tab` cycles the tag. The composer
+/// installs it as its key preview too, so both work from the focused comment field, where
+/// `Esc` would otherwise only take the focus away and `Tab` would move it.
+pub fn composer_key(s: &mut AppState, e: &KeyEvent) -> bool {
+    match e.key {
+        Key::Escape => {
+            s.composer_open = false;
+            s.composer_body = TextEdit::default();
+        }
+        // While an input method composes, `Tab` is its own.
+        Key::Tab if s.composer_body.preedit().is_none() => {
+            s.composer_tag = s.composer_tag.next();
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Keys of the Publish Review confirmation: `Esc` closes it and `Tab` cycles the verdict, from
+/// the focused summary field as well, as in [`composer_key`].
+pub fn publish_key(s: &mut AppState, e: &KeyEvent) -> bool {
+    match e.key {
+        Key::Escape => {
+            s.publish_open = false;
+            s.publish_summary = TextEdit::default();
+        }
+        Key::Tab if s.publish_summary.preedit().is_none() => {
+            s.publish_verdict = s.publish_verdict.next();
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// `Esc` on a typed Settings search clears it; with nothing typed the key is not taken. The
+/// search row installs it as its key preview too, so the first `Esc` clears the search from the
+/// focused field, which would otherwise only lose the focus.
+pub fn settings_search_key(s: &mut AppState, e: &KeyEvent) -> bool {
+    if e.key != Key::Escape || s.settings.search_query.text.is_empty() {
+        return false;
+    }
+    // Cleared in place: a new `TextEdit` would be another field to Rune and drop the focus.
+    s.settings.search_query.clear();
+    true
+}
+
+/// Global keyboard handler for Vim-native shortcuts, `⌘K`/`Ctrl+K` palette, `⌘,`/`Ctrl+,` settings,
+/// code navigation (`gd`, `Ctrl-]`, `K`, `Ctrl-o`, `Ctrl-i`), and modals.
+pub fn handle_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // A pane that was hidden since the last key no longer has the keyboard.
+    s.settle_focus();
+    let held = s.pane_focus_held();
+    let handled = key_action(s, e, tx);
+    s.keep_pane_focus(held, tx);
+    handled
+}
+
+/// What [`handle_key`] does with a key.
+fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    let cmd = e.mods.cmd || e.mods.ctrl;
+
+    let chord_char: Option<char> = match &e.key {
+        Key::Command(ch) => Some(ch.to_ascii_lowercase()),
+        Key::Text(t) if cmd && t.chars().count() == 1 => {
+            t.chars().next().map(|c| c.to_ascii_lowercase())
+        }
+        _ => None,
+    };
+
+    // The question about unsaved text is answered before any other key does anything.
+    if s.switch_awaits_answer() {
+        s.pending_g = false;
+        return repository_ui::switch_confirm_key(s, e);
+    }
+
+    // Open Repository: `⌘O` on macOS, and `Ctrl+Shift+O` (`⌘⇧O`) everywhere. `Ctrl-o`
+    // alone stays "jump back", on macOS too, where `⌘` is not Ctrl.
+    if chord_char == Some('o') && (e.mods.shift || (e.mods.logo && !e.mods.ctrl)) {
+        s.pending_g = false;
+        s.choose_repository();
+        return true;
+    }
+
+    if chord_char == Some('k') {
+        s.pending_g = false;
+        if s.palette_open {
+            s.palette_open = false;
+        } else {
+            s.open_palette();
+            tx.focus_when_shown(PALETTE_INPUT_KEY, false);
+        }
+        return true;
+    }
+
+    // `⌘A` / `Ctrl+A` while the file navigator has the keyboard: it has no text to select,
+    // and Rune would otherwise select the only text there is to select, the diff's.
+    if chord_char == Some('a')
+        && s.focused_pane() == FocusPane::Files
+        && tx.text_selection().is_none()
+    {
+        return true;
+    }
+
+    // `⌘C` / `Ctrl+C`: a selection of code is copied as code, and with nothing selected the
+    // cursor's line; any other selection is Rune's to copy.
+    if chord_char == Some('c') && !s.settings.open && !s.about_open && copy_ui::copy_key(s, e, tx) {
+        s.pending_g = false;
+        return true;
+    }
+
+    if chord_char == Some(',') {
+        if s.settings.open {
+            s.cancel_settings();
+        } else {
+            s.open_settings();
+        }
+        return true;
+    }
+
+    // `⌘+` / `⌘-` / `⌘0` (or Ctrl): code font size, as in editors and terminals.
+    if !s.settings.open {
+        let zoom = match chord_char {
+            Some('=' | '+') => Some(Some(2)),
+            Some('-') => Some(Some(-2)),
+            Some('0') => Some(None),
+            _ => None,
+        };
+        if let Some(steps) = zoom {
+            s.pending_g = false;
+            s.zoom_code_font(steps);
+            return true;
+        }
+    }
+
+    if s.settings.open {
+        if chord_char == Some('f') {
+            tx.focus_when_shown(SETTINGS_SEARCH_INPUT_KEY, false);
+            return true;
+        }
+        return match e.key {
+            Key::Escape => {
+                if !settings_search_key(s, e) {
+                    s.cancel_settings();
+                }
+                true
+            }
+            _ => false,
+        };
+    }
+
+    if s.crash_report_open() {
+        return match e.key {
+            Key::Escape => {
+                s.close_crash_report();
+                true
+            }
+            _ => false,
+        };
+    }
+
+    if s.about_open {
+        return match e.key {
+            Key::Escape | Key::Enter => {
+                s.about_open = false;
+                true
+            }
+            _ => false,
+        };
+    }
+
+    if s.theme_picker_open {
+        return match e.key {
+            Key::Escape => {
+                s.cancel_theme_picker();
+                true
+            }
+            Key::Down => {
+                s.move_theme_picker(1, true);
+                true
+            }
+            Key::Up => {
+                s.move_theme_picker(-1, true);
+                true
+            }
+            Key::Enter => {
+                let entries = s.theme_picker_entries(true);
+                if let Some(entry) = entries.get(s.theme_picker_index) {
+                    s.commit_theme_picker(entry.spec.clone(), true);
+                } else {
+                    s.theme_picker_open = false;
+                }
+                true
+            }
+            _ => false,
+        };
+    }
+
+    if s.palette_open {
+        s.pending_g = false;
+        return palette_key(s, e, tx);
+    }
+
+    if s.def_picker.is_some() {
+        s.pending_g = false;
+        return match &e.key {
+            Key::Escape => {
+                s.def_picker = None;
+                true
+            }
+            Key::Down => {
+                if let Some(picker) = &mut s.def_picker
+                    && picker.selected + 1 < picker.matches.len()
+                {
+                    picker.selected += 1;
+                }
+                true
+            }
+            Key::Up => {
+                if let Some(picker) = &mut s.def_picker {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+                true
+            }
+            Key::Enter => {
+                s.confirm_def_picker(Some(tx));
+                true
+            }
+            Key::Text(t) if !cmd => match t.as_str() {
+                "j" => {
+                    if let Some(picker) = &mut s.def_picker
+                        && picker.selected + 1 < picker.matches.len()
+                    {
+                        picker.selected += 1;
+                    }
+                    true
+                }
+                "k" => {
+                    if let Some(picker) = &mut s.def_picker {
+                        picker.selected = picker.selected.saturating_sub(1);
+                    }
+                    true
+                }
+                "e" => {
+                    if let Some(chosen) = s
+                        .def_picker
+                        .as_ref()
+                        .and_then(|p| p.matches.get(p.selected))
+                        .cloned()
+                    {
+                        s.def_picker = None;
+                        s.open_path_in_editor(&chosen.path, chosen.line);
+                    }
+                    true
+                }
+                "q" => {
+                    s.def_picker = None;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+    }
+
+    if s.peek_snippet.is_some() {
+        s.pending_g = false;
+        return match &e.key {
+            Key::Escape => {
+                s.peek_snippet = None;
+                true
+            }
+            Key::Enter => {
+                if let Some(snip) = s.peek_snippet.take() {
+                    if snip.symbol.is_changed_file {
+                        s.navigate_to_target(
+                            snip.symbol.path,
+                            snip.symbol.line,
+                            snip.symbol.side,
+                            true,
+                            Some(tx),
+                        );
+                    } else {
+                        s.open_path_in_editor(&snip.path, snip.target_line);
+                    }
+                }
+                true
+            }
+            Key::Text(t) if !cmd => match t.as_str() {
+                "e" => {
+                    if let Some(snip) = s.peek_snippet.take() {
+                        s.open_path_in_editor(&snip.path, snip.target_line);
+                    }
+                    true
+                }
+                "q" | "K" => {
+                    s.peek_snippet = None;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+    }
+
+    if s.composer_open {
+        s.pending_g = false;
+        return composer_key(s, e);
+    }
+
+    if s.publish_open {
+        s.pending_g = false;
+        return publish_key(s, e);
+    }
+
+    if s.open_pr.open {
+        s.pending_g = false;
+        return open_pull_request_key(s, e);
+    }
+
+    // Without a repository the keys are the start page's.
+    if s.shows_start_page() {
+        s.pending_g = false;
+        return start_ui::start_key(s, e, tx);
+    }
+
+    // `Tab` / `Shift-Tab`: the keyboard goes to the next or the previous pane. In a dialog
+    // (the branches above) and in a text field, `Tab` keeps the meaning it has there.
+    if e.key == Key::Tab && !cmd && !e.mods.alt {
+        s.pending_g = false;
+        s.cycle_focus(e.mods.shift, tx);
+        return true;
+    }
+
+    // Ctrl-] (go to definition), Ctrl-o (jump back), Ctrl-i (jump forward).
+    if chord_char == Some(']') {
+        s.pending_g = false;
+        s.code_nav_at_cursor_key(false, tx);
+        return true;
+    }
+    if chord_char == Some('o') {
+        s.pending_g = false;
+        s.jump_back(Some(tx));
+        return true;
+    }
+    if chord_char == Some('i') {
+        s.pending_g = false;
+        s.jump_forward(Some(tx));
+        return true;
+    }
+
+    // Two-key `g` chord (`gd` -> go to definition, `gg` -> the top of the focused pane).
+    if let Key::Text(t) = &e.key
+        && !cmd
+    {
+        if t == "g" {
+            if s.pending_g {
+                s.pending_g = false;
+                s.move_in_focused_pane(Move::Top, tx);
+                return true;
+            }
+            s.pending_g = true;
+            s.status_message = Some("g... (g: top, d: go to definition)".to_string());
+            return true;
+        }
+        if t == "d" && s.pending_g {
+            s.pending_g = false;
+            s.code_nav_at_cursor_key(false, tx);
+            return true;
+        }
+    }
+    s.pending_g = false;
+
+    // The keys that move a cursor go to the pane that has the keyboard: `j` / `k` and the
+    // arrows, `h` / `l`, `G`, `Home` / `End`, `Ctrl-d` / `Ctrl-u`, the page keys, `Enter` and
+    // `Space`.
+    if let Some(step) = Move::from_event(e) {
+        return s.move_in_focused_pane(step, tx);
+    }
+
+    // `R` / `o` resolve and reopen the comment under the cursor of the Comments tab while the
+    // side panel has the keyboard; elsewhere `o` switches between diff and source.
+    if let Key::Text(t) = &e.key
+        && !cmd
+        && s.focused_pane() == FocusPane::Inspector
+        && s.inspector_tab == InspectorTab::Comments
+    {
+        match t.as_str() {
+            "R" => {
+                s.resolve_cursor_comment();
+                return true;
+            }
+            "o" => {
+                s.reopen_cursor_comment();
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    match &e.key {
+        Key::Text(t) if !cmd => match t.as_str() {
+            "n" => {
+                s.move_to_hunk(true, tx);
+                true
+            }
+            "p" => {
+                s.move_to_hunk(false, tx);
+                true
+            }
+            "K" => {
+                s.code_nav_at_cursor_key(true, tx);
+                true
+            }
+            "v" => {
+                s.toggle_focused_file_reviewed();
+                true
+            }
+            "x" => {
+                s.toggle_cursor_hunk_reviewed(tx);
+                true
+            }
+            "X" => {
+                s.flag_cursor_hunk(tx);
+                true
+            }
+            "E" => {
+                s.expand_context_at_cursor(tx);
+                true
+            }
+            "F" => {
+                s.toggle_full_context();
+                true
+            }
+            "s" => {
+                s.diff_layout = s.diff_layout.toggle();
+                true
+            }
+            "w" => {
+                s.toggle_whitespace();
+                true
+            }
+            "i" => {
+                s.inspector_open = !s.inspector_open;
+                s.settle_focus();
+                true
+            }
+            "]" => {
+                s.inspector_tab = s.inspector_tab.next();
+                true
+            }
+            "S" => {
+                s.sync_external();
+                true
+            }
+            "A" => {
+                s.open_assistant();
+                tx.focus_when_shown(ASSISTANT_INPUT_KEY, false);
+                s.pending_focus = None;
+                true
+            }
+            "P" => {
+                s.open_publish_modal();
+                if s.publish_open {
+                    tx.focus_when_shown(PUBLISH_INPUT_KEY, false);
+                }
+                true
+            }
+            "#" => {
+                s.open_pull_request_prompt();
+                if s.open_pr.open {
+                    tx.focus_when_shown(OPEN_PR_INPUT_KEY, false);
+                    s.pending_focus = None;
+                }
+                true
+            }
+            "b" => {
+                s.nav_open = !s.nav_open;
+                s.settle_focus();
+                true
+            }
+            "t" => {
+                s.nav_mode = s.nav_mode.next();
+                true
+            }
+            "a" => {
+                let next = s.nav_scope.toggle();
+                s.set_nav_scope(next);
+                true
+            }
+            "o" => {
+                s.toggle_diff_source_mode();
+                true
+            }
+            "M" => {
+                s.toggle_preview();
+                true
+            }
+            // Zoom keys belong to the image preview while it shows.
+            "+" | "=" if s.picture_preview_showing() => {
+                s.zoom_preview(ZoomStep::In, tx);
+                true
+            }
+            "-" if s.picture_preview_showing() => {
+                s.zoom_preview(ZoomStep::Out, tx);
+                true
+            }
+            "0" if s.picture_preview_showing() => {
+                s.zoom_preview(ZoomStep::Fit, tx);
+                true
+            }
+            "1" if s.picture_preview_showing() => {
+                s.zoom_preview(ZoomStep::ActualSize, tx);
+                true
+            }
+            // The comparison keys belong to a changed image while its two pictures show.
+            "I" if s.comparison_showing() => {
+                s.cycle_compare_mode();
+                true
+            }
+            // A divider is where it was put at once, like a cursor.
+            "<" if s.comparison_showing() => {
+                tx.instant();
+                s.step_comparison(-1.0)
+            }
+            ">" if s.comparison_showing() => {
+                tx.instant();
+                s.step_comparison(1.0)
+            }
+            "T" => {
+                s.cycle_theme(true);
+                true
+            }
+            "c" => {
+                s.open_composer_at_cursor(tx);
+                if s.composer_open {
+                    tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
+                }
+                true
+            }
+            "r" => {
+                s.reload_repo();
+                true
+            }
+            "e" => {
+                s.open_editor_at_cursor();
+                true
+            }
+            "/" => {
+                s.open_palette();
+                tx.focus_when_shown(PALETTE_INPUT_KEY, false);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Key of the element of a diff line inside its row: the line in the Unified layout, its cell
+/// in the Split layout. A row is named for scrolling by [`AppState::diff_line_key`].
+pub fn diff_line_element_key(layout: DiffLayoutMode, side: DiffSide, line: u32) -> String {
+    let l = match layout {
+        DiffLayoutMode::Unified => 'u',
+        DiffLayoutMode::SideBySide => 's',
+    };
+    let s = match side {
+        DiffSide::Old => "old",
+        DiffSide::New => "new",
+    };
+    format!("diff-line-{l}-{s}-{line}")
+}
+
+/// Key of the element of a line of the Source view inside its row. A row is named for
+/// scrolling by [`AppState::source_line_key`].
+pub fn source_line_element_key(line: u32) -> String {
+    format!("source-line-{line}")
+}
+
+fn diff_contains_line(diff: &glintdiff_core::diff::FileDiff, side: DiffSide, target: u32) -> bool {
+    diff.hunks.iter().any(|h| {
+        h.lines.iter().any(|l| match side {
+            DiffSide::New => l.new_line == Some(target),
+            DiffSide::Old => l.old_line == Some(target),
+        })
+    })
+}
+
+/// Where the cursor starts in a diff: in the first hunk that has a change, on its first added
+/// line, or on its first changed line when it adds nothing.
+fn first_changed_line_cursor(focused: &FocusedFileView) -> Option<(DiffSide, u32, Option<usize>)> {
+    use glintdiff_core::diff::DiffLineKind;
+    for h in &focused.diff.hunks {
+        for l in &h.lines {
+            if l.kind == DiffLineKind::Added
+                && let Some(n) = l.new_line
+            {
+                return Some((DiffSide::New, n, None));
+            }
+        }
+        for l in &h.lines {
+            if l.kind != DiffLineKind::Context {
+                if let Some(n) = l.new_line {
+                    return Some((DiffSide::New, n, None));
+                }
+                if let Some(o) = l.old_line {
+                    return Some((DiffSide::Old, o, None));
+                }
+            }
+        }
+    }
+    focused
+        .diff
+        .hunks
+        .first()
+        .map(|h| (DiffSide::New, h.new_start.max(1), None))
+}
+
+/// Named headless scene descriptor for Rune `--scene` / `--snap` verification.
+pub type SceneDef = (&'static str, fn(&mut AppState));
+
+/// The scene of the start page as a first start outside any repository shows it: nothing
+/// was opened before. Unlike the scenes of a review it cannot be left again.
+pub const START_PAGE_SCENE: &str = "start-page";
+
+/// The scene of the start page with repositories that were opened before. It cannot be left
+/// again either.
+pub const START_PAGE_RECENT_SCENE: &str = "start-page-recent";
+
+/// The scene of a review with the notice about a crash of an earlier run.
+pub const CRASH_NOTICE_SCENE: &str = "crash-notice";
+
+/// The scene of the dialog with the report of a crash of an earlier run.
+pub const CRASH_REPORT_SCENE: &str = "crash-report";
+
+/// The scene of the first frame of a start, before the change list has arrived: no file is
+/// open in it, so it has no diff pane.
+pub const STARTING_SCENE: &str = "starting";
+
+/// The diff of the selected file in `layout` with the keyboard in the main pane and the
+/// cursor three lines below the first change, for the scenes that show the cursor row.
+fn cursor_scene(s: &mut AppState, layout: DiffLayoutMode) {
+    s.diff_layout = layout;
+    s.inspector_open = false;
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+    s.focus = FocusPane::Diff;
+    let rows = s.diff_rows();
+    let below = s
+        .cursor_row()
+        .map(|row| rows.step_lines(row, 3))
+        .zip(s.focused.as_ref())
+        .and_then(|(row, focused)| rows.line_at(row, focused));
+    if let Some((side, line)) = below {
+        s.active_diff_cursor = Some((side, line, None));
+    }
+}
+
+/// Opens the side panel on the PR tab with every overlay closed, for the scenes that show it.
+fn show_pr_tab(s: &mut AppState) {
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::PrAndIssues;
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+}
+
+/// A changed image with an old and a new picture, compared in `mode`: the one with the most
+/// bytes, where a comparison has most to show, or with `sizes_differ` the first whose two
+/// pictures have different pixel sizes. Without such a file the scene shows what the review
+/// has.
+fn compare_scene(s: &mut AppState, mode: compare_ui::CompareMode, sizes_differ: bool) {
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+    s.inspector_open = false;
+    let is_picture =
+        |p: &str| glintdiff_core::preview::classify(p, None).is_some_and(|k| k.is_picture());
+    let mut candidates: Vec<(u64, String)> = s
+        .entries
+        .iter()
+        .filter(|e| is_picture(&e.stat.path))
+        .map(|e| (e.stat.new_size, e.stat.path.clone()))
+        .collect();
+    // Largest first, and by path among equals, so the scene is the same on every run.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, path) in candidates {
+        s.select_file(&path);
+        if !s.preview.active {
+            s.toggle_preview();
+        }
+        let sizes = s.focused.as_ref().map(|f| {
+            let size = |side: &Option<glintdiff_core::preview::BlobPreview>| {
+                side.as_ref()
+                    .and_then(|p| p.image)
+                    .map(|i| (i.width, i.height))
+            };
+            (size(&f.preview.old), size(&f.preview.new))
+        });
+        let differ = sizes.is_some_and(|(old, new)| old.is_some() && new.is_some() && old != new);
+        if s.comparison_showing() && (!sizes_differ || differ) {
+            break;
+        }
+    }
+    s.set_compare_mode(mode);
+    s.preview.wait_for_images();
+}
+
+/// Opens a changed binary file that has comments: one with stored comments when there is
+/// one, else the first, with canned comments so the cards can be inspected without writing
+/// any. `preview` picks an image and leaves its preview showing; without it the pane shows
+/// the placeholder.
+fn commented_binary_scene(s: &mut AppState, preview: bool) {
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+    s.inspector_open = false;
+    // The picture is shown as it opens, whatever a scene before this one compared it in.
+    s.set_compare_mode(compare_ui::CompareMode::TwoUp);
+    let is_picture =
+        |p: &str| glintdiff_core::preview::classify(p, None).is_some_and(|k| k.is_picture());
+    // Files with stored comments come first.
+    let mut candidates: Vec<(bool, String)> = s
+        .entries
+        .iter()
+        .filter(|e| e.stat.is_binary && (!preview || is_picture(&e.stat.path)))
+        .map(|e| {
+            let commented = e.open_comments + e.addressed_comments > 0;
+            (!commented, e.stat.path.clone())
+        })
+        .collect();
+    candidates.sort();
+    let mut shown = None;
+    for (_, path) in candidates {
+        s.select_file(&path);
+        if !preview {
+            s.preview.active = false;
+        } else if !s.preview.active {
+            s.toggle_preview();
+        }
+        // An image that cannot be drawn has no preview: the next one may have.
+        if s.preview.active == preview {
+            shown = Some(path);
+            break;
+        }
+    }
+    let Some(path) = shown else {
+        return;
+    };
+    if preview {
+        s.preview.wait_for_images();
+    }
+    if let Some(focused) = &mut s.focused
+        && focused.stat.path == path
+        && focused.comments.is_empty()
+    {
+        focused.comments = glintdiff_core::store::sample_file_comments(&path);
+        s.main_rows_changed();
+    }
+}
+
+/// Named headless `--scene` presets for `--snap` visual regression verification.
+pub const SCENES: &[SceneDef] = &[
+    ("diff", |s| {
+        s.diff_layout = DiffLayoutMode::SideBySide;
+        s.inspector_open = false;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    ("unified", |s| {
+        s.diff_layout = DiffLayoutMode::Unified;
+        s.inspector_open = false;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    ("inspector", |s| {
+        s.diff_layout = DiffLayoutMode::SideBySide;
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::AstSymbols;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    ("symbols", |s| symbols_scene(s, SymbolsScene::Outline)),
+    ("symbols-filter", |s| {
+        symbols_scene(s, SymbolsScene::Filtered)
+    }),
+    ("symbols-empty", |s| symbols_scene(s, SymbolsScene::NoMatch)),
+    ("comments", |s| {
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Comments;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    ("comments-cursor", |s| {
+        // Canned comments anchored in each way a card can say, one of them on a file that is
+        // not among the changes, with the side panel's keyboard and the cursor on the second.
+        if let Some(focused) = &s.focused {
+            let line = first_changed_line_cursor(focused).map_or(1, |(_, line, _)| line);
+            let comments = glintdiff_core::store::sample_located_comments(&focused.stat.path, line);
+            s.all_comments.splice(0..0, comments);
+            s.refresh_comment_bodies();
+        }
+        s.comment_cursor = s.all_comments.get(1).map(|c| c.id);
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Comments;
+        s.focus = FocusPane::Inspector;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    ("hunk-comment", |s| {
+        hunk_comment_scene(s, DiffLayoutMode::SideBySide)
+    }),
+    ("hunk-comment-unified", |s| {
+        hunk_comment_scene(s, DiffLayoutMode::Unified)
+    }),
+    ("palette", |s| {
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.open_palette();
+    }),
+    ("composer", |s| {
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.open_composer(None, None);
+    }),
+    ("pr", |s| {
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::PrAndIssues;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    ("issues", |s| {
+        // A canned pull request and issue references, so the links can be inspected without
+        // a synced repository.
+        s.set_external(glintdiff_core::providers::sample_review_context());
+        show_pr_tab(s);
+    }),
+    ("pr-description", |s| {
+        // A canned pull request whose description is Markdown.
+        s.set_external(glintdiff_core::providers::sample_description_context());
+        show_pr_tab(s);
+    }),
+    ("pr-alerts", |s| {
+        // A canned pull request whose description holds one alert of each kind, and a quote
+        // that is not one.
+        s.set_external(glintdiff_core::providers::sample_alerts_context());
+        show_pr_tab(s);
+    }),
+    ("pr-threads", |s| {
+        // A canned pull request with review threads whose bodies are Markdown.
+        s.set_external(glintdiff_core::providers::sample_threads_context());
+        show_pr_tab(s);
+    }),
+    ("comments-markdown", |s| {
+        // Canned comments whose bodies are Markdown, on the file in the pane: as a card at
+        // the top of its diff and in the Comments tab.
+        if let Some(focused) = &mut s.focused {
+            let comments = glintdiff_core::store::sample_markdown_comments(&focused.stat.path);
+            focused.comments.splice(0..0, comments.iter().cloned());
+            s.all_comments.splice(0..0, comments);
+            s.main_rows_changed();
+        }
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Comments;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    ("pr-description-plain", |s| {
+        // What a description too large to format falls back to.
+        let mut context = glintdiff_core::providers::sample_description_context();
+        if let Some(pr) = &mut context.pull_request {
+            let filler = "A line of a description that is far too long to format.\n";
+            let lines = glintdiff_core::description::MAX_DESCRIPTION_BYTES / filler.len();
+            pr.body.push_str(&filler.repeat(lines + 1));
+        }
+        s.set_external(context);
+        show_pr_tab(s);
+    }),
+    ("publish", |s| {
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::PrAndIssues;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+        if s.external.pull_request.is_some() {
+            s.open_publish_modal();
+        }
+    }),
+    ("peek", |s| {
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.def_picker = None;
+        s.trigger_code_nav_at_cursor(true, None);
+        if s.peek_snippet.is_none()
+            && let Some(focused) = s.focused.clone()
+            && let Some(sym) = focused.changed_symbols.first()
+        {
+            let target = DefinitionMatch {
+                path: focused.stat.path.clone(),
+                line: sym.new_line.or(sym.old_line).unwrap_or(1),
+                end_line: sym.new_line.or(sym.old_line).unwrap_or(1),
+                name: sym.name.clone(),
+                kind: sym.kind,
+                container: None,
+                signature: sym.signature.clone(),
+                doc_comment: None,
+                origin: glintdiff_core::nav::MatchOrigin::SameFile,
+                is_changed_file: true,
+                side: DiffSide::New,
+                score: 800,
+            };
+            s.open_peek_snippet(&target);
+        }
+    }),
+    ("themes", |s| {
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.open_theme_picker(true);
+    }),
+    ("fonts", |s| {
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::Fonts;
+        // Snapshots show the curated suggestions rather than this machine's fonts.
+        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
+    }),
+    ("settings-changes", |s| {
+        // Saved customisations (Modified) plus edits made in the dialog (Unsaved).
+        s.app_config.ui.fonts.code.family = "JetBrains Mono".to_string();
+        s.app_config.ui.fonts.interface.size = 13.5;
+        s.app_config.diff.side_by_side_min_cols = 140;
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::Fonts;
+        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
+        let code = glintdiff_core::font_settings::FontRole::Code;
+        s.step_font_setting(
+            code,
+            glintdiff_core::font_settings::FontField::Size,
+            4,
+            true,
+        );
+        s.step_font_setting(
+            code,
+            glintdiff_core::font_settings::FontField::LineHeight,
+            1,
+            true,
+        );
+    }),
+    ("settings-patterns", |s| {
+        // Settings → Issue Tracker Patterns. The rows are set here instead of being read
+        // from the repository, so the scene shows the same patterns anywhere and never
+        // writes to the review database.
+        use glintdiff_core::autolink_settings::{PatternForm, PatternNotice};
+        use glintdiff_core::autolinks::Autolink;
+        let pattern = |prefix: &str, template: &str, alphanumeric| Autolink {
+            key_prefix: prefix.to_string(),
+            url_template: template.to_string(),
+            is_alphanumeric: alphanumeric,
+        };
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::Patterns;
+        s.patterns_ui.form = PatternForm::new(vec![
+            pattern("PROJ-", "https://jira.example.com/browse/PROJ-<num>", false),
+            pattern("DOC-", "ftp://docs.example.com/<num>", true),
+            pattern("TICKET-", "https://tickets.example.com/t/<num>", true),
+        ]);
+        s.patterns_ui.form.notice = Some(PatternNotice {
+            text: "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, \
+                   0 unchanged."
+                .to_string(),
+            is_error: false,
+        });
+    }),
+    ("about", |s| {
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.open_about_modal();
+    }),
+    ("settings", |s| {
+        s.open_settings();
+    }),
+    ("assistant", |s| {
+        // A canned exchange so the tab can be inspected without calling a model.
+        use glintdiff_core::assistant::AssistantEvent;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Assistant;
+        if s.assistant.entries.is_empty() {
+            let path = s.selected_path.clone().unwrap_or_default();
+            s.assistant.begin_turn("Is this change safe?");
+            for event in [
+                AssistantEvent::ToolCallStarted {
+                    id: "t1".into(),
+                    name: "get_file_diff".into(),
+                    summary: format!("get_file_diff {path}"),
+                },
+                AssistantEvent::ToolCallFinished {
+                    id: "t1".into(),
+                    is_error: false,
+                },
+                AssistantEvent::TextDelta(format!(
+                    "The change looks correct. One edge case is worth a second look at {path}:2."
+                )),
+            ] {
+                s.assistant.apply(&event);
+            }
+            s.assistant.finish(None);
+        }
+    }),
+    ("assistant-settings", |s| {
+        use glintdiff_core::assistant_setup::{self, AssistantField};
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::Assistant;
+        // Show a backend with the full set of rows, including the API key reference.
+        assistant_setup::set_choice_index(
+            &mut s.settings.draft.assistant,
+            AssistantField::Backend,
+            2,
+        );
+        s.settings.sync_text_edits_from_draft();
+        s.revalidate_settings();
+    }),
+    ("assistant-acp", |s| {
+        use glintdiff_core::assistant_setup::{self, AssistantField};
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::Assistant;
+        let draft = &mut s.settings.draft.assistant;
+        assistant_setup::set_choice_index(draft, AssistantField::Backend, 4);
+        assistant_setup::set_choice_index(draft, AssistantField::AcpAgent, 1);
+        s.settings.sync_text_edits_from_draft();
+        s.revalidate_settings();
+    }),
+    ("providers", |s| {
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::Providers;
+        let kind = glintdiff_core::provider_setup::ProviderKind::Atlassian;
+        s.settings.set_provider_method(kind, 1);
+        if let Some(edit) = s
+            .settings
+            .provider_edits
+            .get_mut(&(kind, glintdiff_core::provider_setup::SetupField::McpServer))
+        {
+            edit.text = "https://mcp.atlassian.com/v1/mcp".to_string();
+        }
+        s.settings.sync_draft_from_text_edits();
+    }),
+    // What a start from Finder or an application menu shows. These close the review, so no
+    // other scene can follow one in the same run.
+    (CRASH_NOTICE_SCENE, |s| s.crash_scene(false)),
+    (CRASH_REPORT_SCENE, |s| s.crash_scene(true)),
+    (START_PAGE_SCENE, |s| s.start_page_scene(false)),
+    (START_PAGE_RECENT_SCENE, |s| s.start_page_scene(true)),
+    ("tree", |s| {
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+    }),
+    ("source", |s| {
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::AstSymbols;
+        let target = s
+            .repo_files
+            .iter()
+            .find(|p| p.ends_with(".rs") && !s.entries.iter().any(|e| &e.stat.path == *p))
+            .or_else(|| s.repo_files.first())
+            .cloned();
+        if let Some(p) = target {
+            s.open_repo_file(&p, true);
+        }
+    }),
+    ("preview-markdown", |s| {
+        // The repository's README (or its first Markdown file), rendered.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        let is_markdown =
+            |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Markdown);
+        let target = s
+            .repo_files
+            .iter()
+            .find(|p| p.eq_ignore_ascii_case("README.md"))
+            .or_else(|| s.repo_files.iter().find(is_markdown))
+            .cloned();
+        if let Some(p) = target {
+            s.open_repo_file(&p, true);
+            if !s.preview.active {
+                s.toggle_preview();
+            }
+            s.preview.wait_for_images();
+        }
+    }),
+    ("preview-front-matter", |s| {
+        // A Markdown file that opens with front matter, rendered: one named for it
+        // (`front-matter.md` in a scratch repository), else an agent skill.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        let is_markdown =
+            |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Markdown);
+        let target = s
+            .repo_files
+            .iter()
+            .filter(is_markdown)
+            .find(|p| p.contains("front-matter"))
+            .or_else(|| s.repo_files.iter().find(|p| p.ends_with("SKILL.md")))
+            .cloned();
+        if let Some(p) = target {
+            s.open_repo_file(&p, true);
+            if !s.preview.active {
+                s.toggle_preview();
+            }
+            s.preview.wait_for_images();
+        }
+    }),
+    ("preview-alerts", |s| {
+        // A Markdown file with one alert of each kind, rendered: the one named for them.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        let is_markdown =
+            |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Markdown);
+        let target = s
+            .repo_files
+            .iter()
+            .filter(is_markdown)
+            .find(|p| p.contains("alerts"))
+            .cloned();
+        if let Some(p) = target {
+            s.open_repo_file(&p, true);
+            if !s.preview.active {
+                s.toggle_preview();
+            }
+            s.preview.wait_for_images();
+        }
+    }),
+    ("preview-image", |s| {
+        // A changed image shows old and new side by side; otherwise the first image file
+        // of the repository in the Source view.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_compare_mode(compare_ui::CompareMode::TwoUp);
+        let is_picture =
+            |p: &str| glintdiff_core::preview::classify(p, None).is_some_and(|k| k.is_picture());
+        let changed = s
+            .entries
+            .iter()
+            .map(|e| e.stat.path.clone())
+            .find(|p| is_picture(p));
+        if let Some(p) = changed {
+            s.select_file(&p);
+        } else {
+            s.set_nav_scope(NavScope::AllFiles);
+            if let Some(p) = s.repo_files.iter().find(|p| is_picture(p)).cloned() {
+                s.open_repo_file(&p, true);
+            }
+        }
+        s.preview.wait_for_images();
+    }),
+    // A changed image in each comparison mode.
+    ("compare-2up", |s| {
+        compare_scene(s, compare_ui::CompareMode::TwoUp, false);
+    }),
+    ("compare-swipe", |s| {
+        compare_scene(s, compare_ui::CompareMode::Swipe, false);
+    }),
+    ("compare-onion", |s| {
+        compare_scene(s, compare_ui::CompareMode::OnionSkin, false);
+    }),
+    ("compare-difference", |s| {
+        compare_scene(s, compare_ui::CompareMode::Difference, false);
+    }),
+    ("compare-sizes", |s| {
+        // Two pictures of different pixel sizes, each framed in its colour.
+        compare_scene(s, compare_ui::CompareMode::OnionSkin, true);
+    }),
+    ("binary-comments", |s| {
+        // A changed binary file with its comments under the notice.
+        commented_binary_scene(s, false);
+    }),
+    ("preview-comments", |s| {
+        // A changed image in Preview mode, which shows the picture only and says that the
+        // file has comments.
+        commented_binary_scene(s, true);
+    }),
+    ("submodule", |s| {
+        // The first row with a submodule pointer change, in a review that has one: a scratch
+        // repository with a staged pointer (`git update-index --add --cacheinfo
+        // 160000,<commit>,<path>`) is enough, no submodule needs cloning.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        let pointer = s
+            .entries
+            .iter()
+            .find(|e| e.stat.is_submodule())
+            .or_else(|| s.entries.iter().find(|e| e.stat.submodule.is_some()))
+            .map(|e| e.stat.path.clone());
+        if let Some(path) = pointer {
+            s.select_file(&path);
+        }
+    }),
+    // The "Open pull request" prompt: typed, fetching, and with the reason a fetch failed.
+    ("open-pr", |s| {
+        s.open_pull_request_prompt();
+        s.open_pr.input = TextEdit::new("acme/app#128");
+        s.open_pr.error = None;
+        s.open_pr.fetching = None;
+    }),
+    ("open-pr-fetching", |s| {
+        s.open_pull_request_prompt();
+        s.open_pr.input = TextEdit::new("acme/app#128");
+        s.open_pr.error = None;
+        // The fetch itself needs a host: a scene only shows the state the prompt is in.
+        s.open_pr.fetching = Some("acme/app#128".to_string());
+    }),
+    ("open-pr-error", |s| {
+        s.open_pull_request_prompt();
+        s.open_pr.input = TextEdit::new("acme/app#128");
+        s.open_pr.fetching = None;
+        s.open_pr.error = Some(
+            "Pull request acme/app#128 belongs to acme/app, but this repository is \
+             github.com/niklasfp/glintdiff (remote 'origin'). Open it from a clone of acme/app, \
+             or add that repository as a Git remote here."
+                .to_string(),
+        );
+    }),
+    // Both side panels hidden: the diff has the window, and the two title bar icons show
+    // their panels as closed. After the scenes that need the file navigator: none of them
+    // opens it again.
+    ("panels-hidden", |s| {
+        s.diff_layout = DiffLayoutMode::SideBySide;
+        s.nav_open = false;
+        s.inspector_open = false;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    // The main pane has the keyboard: the focus ring is around it, and the cursor is on a
+    // line a few rows into the first hunk.
+    ("cursor", |s| cursor_scene(s, DiffLayoutMode::SideBySide)),
+    ("cursor-unified", |s| {
+        cursor_scene(s, DiffLayoutMode::Unified)
+    }),
+    ("cursor-source", |s| {
+        cursor_scene(s, DiffLayoutMode::SideBySide);
+        if let Some(path) = s.selected_path.clone() {
+            s.open_repo_file(&path, true);
+        }
+        let lines = s.source_lines().len() as u32;
+        if lines > 0 {
+            s.active_diff_cursor = Some((DiffSide::New, lines.min(6), None));
+        }
+    }),
+    // A file on its way from the worker: the selection has moved to it, and the pane keeps
+    // the file it shows and names the one it waits for. Last, because the state is held: the
+    // scenes above expect a pane that shows the selected file.
+    ("loading", |s| {
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.open_pr = OpenPullRequestUi::default();
+        s.nav_open = true;
+        s.inspector_open = false;
+        let shown = s.shown_path().map(str::to_string);
+        let next = s
+            .ordered_visible_paths()
+            .into_iter()
+            .find(|path| Some(path) != shown.as_ref());
+        if let Some(next) = next {
+            s.hold_pending_load(&next);
+        }
+    }),
+    // A start, after the scenes that expect a loaded review. The change list before the
+    // line counts of its files have arrived:
+    ("stats-pending", |s| {
+        s.inspector_open = false;
+        s.show_stats_as_pending();
+    }),
+    // and the first frame, drawn before the list itself has arrived. The very last scene,
+    // because nothing of the review is left in it.
+    (STARTING_SCENE, |s| {
+        s.inspector_open = false;
+        s.show_as_starting();
+    }),
+];
+
+/// Which state of the AST Symbols tab a scene shows.
+enum SymbolsScene {
+    Outline,
+    Filtered,
+    NoMatch,
+}
+
+/// Most repository files the symbol scenes look at for one with a full outline.
+const SYMBOL_SCENE_FILES: usize = 50;
+/// Symbols that make an outline worth showing in a scene.
+const SYMBOL_SCENE_ROWS: usize = 12;
+
+/// The id of the comment the hunk comment scenes show: not one the review database gives out.
+const SCENE_HUNK_COMMENT_ID: i64 = -72;
+
+/// The diff with a comment on the first hunk of the file in the pane (a comment on the hunk
+/// as a whole, not on one of its lines), answered by an agent. The comment is set here instead
+/// of being read from the repository, so the scene shows it anywhere and never writes to the
+/// review database.
+fn hunk_comment_scene(s: &mut AppState, layout: DiffLayoutMode) {
+    use glintdiff_core::store::{AuthorKind, CommentReply, CommentState};
+
+    s.diff_layout = layout;
+    s.inspector_open = false;
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+
+    let Some(focused) = &mut s.focused else {
+        return;
+    };
+    let Some(hunk) = focused.diff.hunks.first() else {
+        return;
+    };
+    if focused
+        .comments
+        .iter()
+        .any(|c| c.id == SCENE_HUNK_COMMENT_ID)
+    {
+        return;
+    }
+    focused.comments.push(ReviewComment {
+        id: SCENE_HUNK_COMMENT_ID,
+        session_id: 0,
+        path: Some(focused.stat.path.clone()),
+        anchor_kind: AnchorKind::Hunk,
+        side: DiffSide::New,
+        start_line: None,
+        end_line: None,
+        hunk_hash: Some(hunk.hunk_hash.clone()),
+        tag: CommentTag::Question,
+        state: CommentState::Addressed,
+        body: "Does this hunk need a test of its own?".to_string(),
+        snippet: None,
+        github_comment_id: None,
+        created_at: Default::default(),
+        updated_at: Default::default(),
+        replies: vec![CommentReply {
+            id: SCENE_HUNK_COMMENT_ID,
+            comment_id: SCENE_HUNK_COMMENT_ID,
+            author_kind: AuthorKind::Agent,
+            author_name: "claude".to_string(),
+            body: "Added one next to the existing tests.".to_string(),
+            created_at: Default::default(),
+        }],
+    });
+    s.main_rows_changed();
+}
+
+/// The outline of a whole file in Source view, after a jump to its third symbol: the first
+/// file with enough symbols to fill the list, or failing that the one with the most.
+fn symbols_scene(s: &mut AppState, scene: SymbolsScene) {
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::AstSymbols;
+
+    s.ensure_repo_files_loaded();
+    let mut candidates: Vec<String> = s.selected_path.clone().into_iter().collect();
+    candidates.extend(s.repo_files.iter().take(SYMBOL_SCENE_FILES).cloned());
+    let mut best: Option<(usize, String)> = None;
+    for path in candidates {
+        s.open_repo_file(&path, true);
+        let count = s.symbols.items().len();
+        if s.symbols.path() == Some(path.as_str())
+            && best.as_ref().is_none_or(|(most, _)| count > *most)
+        {
+            best = Some((count, path));
+        }
+        if count >= SYMBOL_SCENE_ROWS {
+            break;
+        }
+    }
+    if let Some((_, path)) = best {
+        s.open_repo_file(&path, true);
+    }
+
+    s.set_symbol_filter("");
+    s.symbols.set_cursor(2);
+    let name = s
+        .symbols
+        .selected()
+        .map(|symbol| symbol.name.clone())
+        .unwrap_or_default();
+    s.activate_selected_symbol(None);
+    // The keyboard is in the tab, so its cursor row shows.
+    s.symbol_list_focused = true;
+    s.focus = FocusPane::Inspector;
+    match scene {
+        SymbolsScene::Outline => {}
+        SymbolsScene::Filtered => {
+            let query: String = name.chars().take(3).collect::<String>().to_lowercase();
+            s.set_symbol_filter(&query);
+        }
+        SymbolsScene::NoMatch => s.set_symbol_filter("no-such-symbol"),
+    }
+}
+
+/// The application's `poll` hook: takes what background threads have finished since the last
+/// frame. Rune runs it at the start of a frame and again after the handlers of that frame.
+pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
+    // What was built by now is what the frame before showed.
+    s.frame_begins();
+    let mut changed = s.poll_watcher();
+    // A pane that was hidden no longer has the keyboard.
+    s.settle_focus();
+    let held = s.pane_focus_held();
+    // Answers of the worker: the change list, a file for the main pane, a definition.
+    changed |= s.poll_worker();
+    changed |= s.poll_fonts(tx);
+    // Streamed assistant output arrives from a background thread and never blocks the UI.
+    changed |= s.poll_assistant();
+    // A pull request being fetched for review reports back from its own thread.
+    changed |= s.poll_open_pull_request();
+    // An import of issue tracker patterns asked GitHub from its own thread.
+    changed |= s.poll_pattern_import();
+    // The repositories of the start page are looked at on a thread of their own.
+    changed |= s.poll_start_page();
+    // Reports of an earlier crash are looked for on a thread of their own.
+    changed |= s.poll_crash_check();
+    // Open Repository was asked for: the folder picker is shown from here.
+    changed |= s.poll_repository(tx);
+    // The File menu follows what can act now and the list of recent repositories.
+    s.sync_menu();
+    // Images decode on Rune's decoder threads; a finished one is drawn by the next view.
+    changed |= s.preview.poll();
+    changed |= s.preview.apply_pending_scroll(tx);
+    changed |= s.apply_pending_scroll(tx);
+    changed |= s.clear_left_selection(tx);
+    if let Some(key) = s.pending_focus.take() {
+        tx.focus_when_shown(key, false);
+        changed = true;
+    }
+    // An answer can make the main pane another element (its first file arrived).
+    s.keep_pane_focus(held, tx);
+    changed
+}
+
+/// The application id the window reports to the desktop (Wayland `app_id`, X11 `WM_CLASS`). A
+/// Linux desktop finds the app's icon by matching it to the desktop entry of the same name,
+/// `packaging/linux/glintdiff-gui.desktop`.
+pub const APP_ID: &str = "glintdiff-gui";
+
+/// Icon resource the build script embeds in `glintdiff-gui.exe`
+/// (`ICON_RESOURCE_ID` in `packaging/windows/resources.rs`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINDOWS_ICON_RESOURCE: u16 = 1;
+
+/// Tells the desktop which app the windows belong to, so they get the GlintDiff icon. Rune reads
+/// both when it opens a window, and neither does anything in a headless run.
+fn register_desktop_identity() {
+    rune::set_app_id(APP_ID);
+    // Rune does not load the executable's icon by itself: without this the window, its taskbar
+    // button and Alt+Tab show the default window icon.
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(WINDOWS_ICON_RESOURCE);
+}
+
+/// Builds the `rune::AppSpec` for `glintdiff-gui` and registers the app's desktop identity, which
+/// has to happen before the app runs.
+pub fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
+    register_desktop_identity();
+    AppSpec {
+        min_size: Some((800.0, 520.0)),
+        scenes: SCENES,
+        poll: Some(poll_state),
+        setup: Some(|s, waker| {
+            s.set_worker_waker(waker.clone());
+            s.preview.set_waker(waker);
+        }),
+        on_key: Some(handle_key),
+        ..AppSpec::new("glintdiff-gui", (1320.0, 820.0), init, view)
+    }
+}

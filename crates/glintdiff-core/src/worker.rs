@@ -1,0 +1,542 @@
+//! Background worker thread shared by the frontends: Git reloads, the change list, lazy
+//! diff/AST computation, syntax highlighting, code navigation and provider calls run here so
+//! the UI thread never waits for them.
+//!
+//! The worker owns its own [`ReviewWorkspace`] (a second connection to the review database)
+//! and answers every request with exactly one [`WorkerResp`], in the order the requests were
+//! sent. Requests that can be overtaken by a newer one carry a sequence number the frontend
+//! chooses; the answer carries it back, and the frontend drops an answer whose number is no
+//! longer the newest. The worker itself never skips work.
+//!
+//! What differs between the frontends is named by [`WorkerFrontend`]: the form syntax
+//! highlighting takes, and one kind of extra job.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use crate::autolink_settings::{self, ImportReport};
+use crate::config::AppConfig;
+use crate::diff::DiffOptions;
+use crate::git::{DiffTarget, FileChangeStat, RepoContext};
+use crate::nav::{DefinitionMatch, PeekSnippet};
+use crate::providers::{ExternalReviewContext, PublishReviewRequest, SyncReport};
+use crate::pull_request::{OpenedPullRequest, PullRequestOpening, PullRequestRef};
+use crate::store::{DiffSide, ReviewComment, ReviewSession};
+use crate::{
+    FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
+};
+
+/// What a frontend adds to the worker. A marker type implements it; nothing of it is ever
+/// constructed.
+pub trait WorkerFrontend: fmt::Debug + 'static {
+    /// The highlighted lines of one document, in the form the frontend draws.
+    type Syntax: Default + Send + fmt::Debug + 'static;
+    /// Work only this frontend has, run on the worker thread between the shared requests.
+    type Job: Send + fmt::Debug + 'static;
+    /// The result of a [`Self::Job`].
+    type JobDone: Send + fmt::Debug + 'static;
+
+    /// Name of the worker thread.
+    const THREAD_NAME: &'static str;
+    /// Lines of context a peek shows before and after the definition.
+    const PEEK_CONTEXT: (u32, u32);
+
+    /// Highlights the whole text of the file at `path`. Called on the worker thread, and only
+    /// for text that was loaded whole (not binary, not cut off at the load limit).
+    fn highlight(path: &str, text: &str) -> Self::Syntax;
+
+    /// Runs a frontend job on the worker thread.
+    fn run(job: Self::Job) -> Self::JobDone;
+}
+
+/// Requests dispatched from a frontend to the background worker.
+#[derive(Debug)]
+pub enum WorkerReq<F: WorkerFrontend> {
+    /// Resolve `target` again (refs, base, session) and list its changes.
+    Reload {
+        seq: u64,
+        cli_base: Option<String>,
+        target: DiffTarget,
+    },
+    /// List the changes of the review as it is resolved now, without looking at the refs
+    /// again: what a frontend needs after it stored a review state or a comment. Answered
+    /// with [`WorkerResp::Reloaded`].
+    RefreshEntries {
+        seq: u64,
+        target: DiffTarget,
+    },
+    /// Compute the stats of rows the change list was sent without
+    /// ([`FileChangeStat::stats_pending`]). The frontend chooses the rows and how many: those
+    /// on screen first, then the rest in batches, so a file it asks for meanwhile is loaded
+    /// between two of them. A row says itself what it is a change of, so no target is named.
+    /// Answered with [`WorkerResp::StatsCompleted`].
+    CompleteStats {
+        seq: u64,
+        stats: Vec<FileChangeStat>,
+    },
+    ListRepoFiles {
+        target: DiffTarget,
+    },
+    LoadFile {
+        seq: u64,
+        stat: Box<FileChangeStat>,
+        target: DiffTarget,
+        diff_opts: DiffOptions,
+        allow_large: bool,
+    },
+    LoadSource {
+        seq: u64,
+        path: String,
+        target: DiffTarget,
+        allow_large: bool,
+    },
+    SyncExternal {
+        config: Box<AppConfig>,
+    },
+    PublishReview {
+        config: Box<AppConfig>,
+        request: Box<PublishReviewRequest>,
+    },
+    /// Copy the GitHub repository's autolink references into the stored issue tracker
+    /// patterns. A network request, sent only when the import is activated in Settings.
+    ImportPatterns {
+        config: Box<AppConfig>,
+    },
+    ResolveDefinition {
+        seq: u64,
+        focused: Box<FocusedFileView>,
+        changed_stats: Vec<FileChangeStat>,
+        target: DiffTarget,
+        line: u32,
+        col: Option<usize>,
+        side: DiffSide,
+        peek_only: bool,
+    },
+    LoadPeekSnippet {
+        seq: u64,
+        focused: Box<FocusedFileView>,
+        target_mode: DiffTarget,
+        definition: Box<DefinitionMatch>,
+    },
+    /// Work of the frontend's own (see [`WorkerFrontend::Job`]).
+    Job(F::Job),
+    Shutdown,
+}
+
+/// The request a [`WorkerResp::Error`] answers, for a frontend that reports or undoes each
+/// kind differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerTask {
+    /// Opening the repository when the worker started. The worker has stopped.
+    Open,
+    Reload,
+    RepoFiles,
+    File,
+    Source,
+    Sync,
+    Publish,
+    Definition,
+    Peek,
+}
+
+/// Completed work sent back from the background worker.
+#[derive(Debug)]
+pub enum WorkerResp<F: WorkerFrontend> {
+    Reloaded {
+        seq: u64,
+        context: Box<RepoContext>,
+        session: Box<ReviewSession>,
+        entries: Vec<ReviewedFileEntry>,
+        summary: ReviewProgressSummary,
+        all_comments: Vec<ReviewComment>,
+        external: Box<ExternalReviewContext>,
+    },
+    FileLoaded {
+        seq: u64,
+        focused: Box<FocusedFileView>,
+        old_syntax: F::Syntax,
+        new_syntax: F::Syntax,
+    },
+    /// The rows of a [`WorkerReq::CompleteStats`], in its order, with their stats. A row
+    /// that could not be read is still pending, and `error` says why for the first of them.
+    StatsCompleted {
+        seq: u64,
+        stats: Vec<FileChangeStat>,
+        error: Option<String>,
+    },
+    RepoFilesLoaded {
+        files: Vec<String>,
+    },
+    SourceLoaded {
+        seq: u64,
+        source: Box<SourceFileView>,
+        syntax: F::Syntax,
+    },
+    ExternalSynced {
+        report: Box<SyncReport>,
+    },
+    ReviewPublished {
+        message: String,
+    },
+    /// What the import did, or why nothing was imported.
+    PatternsImported {
+        outcome: Result<ImportReport, String>,
+    },
+    DefinitionResolved {
+        seq: u64,
+        query_name: String,
+        matches: Vec<DefinitionMatch>,
+        peek_only: bool,
+        initial_snippet: Option<Box<PeekSnippet>>,
+    },
+    PeekSnippetLoaded {
+        seq: u64,
+        snippet: Box<PeekSnippet>,
+    },
+    /// The result of a [`WorkerReq::Job`].
+    JobDone(F::JobDone),
+    Error {
+        /// The sequence number of the request that failed; 0 for requests without one.
+        seq: u64,
+        task: WorkerTask,
+        message: String,
+    },
+}
+
+/// Called on the worker thread after each answer is queued, so a frontend that sleeps until
+/// something happens can wake up and take it.
+pub type WorkerNotify = Arc<dyn Fn() + Send + Sync>;
+
+/// Handle to the background worker thread.
+pub struct WorkerHandle<F: WorkerFrontend> {
+    tx: Sender<WorkerReq<F>>,
+    rx: Receiver<WorkerResp<F>>,
+    join: Option<thread::JoinHandle<()>>,
+    notify: Arc<OnceLock<WorkerNotify>>,
+    /// A pull request being looked up and fetched. It runs on its own thread, not the worker's,
+    /// so file loads are not held up by the network.
+    opening: RefCell<Option<PullRequestOpening>>,
+}
+
+/// Lists the changes of the review `ws` is resolved to, with what a frontend shows next to
+/// them.
+fn list_review<F: WorkerFrontend>(
+    ws: &ReviewWorkspace,
+    seq: u64,
+) -> crate::error::Result<WorkerResp<F>> {
+    // The rows without waiting for the stats of every file: review status is exact, and the
+    // frontend asks for the stats afterwards (`WorkerReq::CompleteStats`).
+    let (entries, summary) = ws.load_change_list()?;
+    let all_comments = ws.store.list_comments(ws.session.id, None)?;
+    let external = ws.load_cached_external_context().unwrap_or_default();
+    Ok(WorkerResp::Reloaded {
+        seq,
+        context: Box::new(ws.context.clone()),
+        session: Box::new(ws.session.clone()),
+        entries,
+        summary,
+        all_comments,
+        external: Box::new(external),
+    })
+}
+
+/// Answers one request. `None` for [`WorkerReq::Shutdown`], which has no answer.
+fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Option<WorkerResp<F>> {
+    let failed = |seq: u64, task: WorkerTask, e: crate::error::CoreError| WorkerResp::Error {
+        seq,
+        task,
+        message: e.to_string(),
+    };
+    Some(match req {
+        WorkerReq::Shutdown => return None,
+        WorkerReq::Job(job) => WorkerResp::JobDone(F::run(job)),
+        WorkerReq::Reload {
+            seq,
+            cli_base,
+            target,
+        } => {
+            let previous = std::mem::replace(&mut ws.target, target);
+            match ws.reload(cli_base.as_deref()) {
+                Ok(()) => {
+                    list_review(ws, seq).unwrap_or_else(|e| failed(seq, WorkerTask::Reload, e))
+                }
+                Err(e) => {
+                    // The workspace keeps reviewing what it did. Syncing, publishing and
+                    // importing name no target: they work on the one that is left here.
+                    ws.target = previous;
+                    failed(seq, WorkerTask::Reload, e)
+                }
+            }
+        }
+        WorkerReq::RefreshEntries { seq, target } => {
+            ws.target = target;
+            list_review(ws, seq).unwrap_or_else(|e| failed(seq, WorkerTask::Reload, e))
+        }
+        WorkerReq::SyncExternal { config } => match ws.sync_external_context(&config) {
+            Ok(report) => WorkerResp::ExternalSynced {
+                report: Box::new(report),
+            },
+            Err(e) => failed(0, WorkerTask::Sync, e),
+        },
+        WorkerReq::PublishReview { config, request } => {
+            match ws.publish_review_to_pr(&config, &request) {
+                Ok(message) => WorkerResp::ReviewPublished { message },
+                Err(e) => failed(0, WorkerTask::Publish, e),
+            }
+        }
+        WorkerReq::ImportPatterns { config } => WorkerResp::PatternsImported {
+            outcome: autolink_settings::import_from_github(ws, &config),
+        },
+        WorkerReq::CompleteStats { seq, mut stats } => {
+            let error = ws.complete_stats(&mut stats).err().map(|e| e.to_string());
+            WorkerResp::StatsCompleted { seq, stats, error }
+        }
+        WorkerReq::ListRepoFiles { target } => {
+            ws.target = target;
+            match ws.list_repo_files() {
+                Ok(files) => WorkerResp::RepoFilesLoaded { files },
+                Err(e) => failed(0, WorkerTask::RepoFiles, e),
+            }
+        }
+        WorkerReq::LoadSource {
+            seq,
+            path,
+            target,
+            allow_large,
+        } => {
+            ws.target = target;
+            match ws.load_source_file(&path, allow_large) {
+                Ok(source) => {
+                    let syntax = if source.blob.is_binary || source.blob.truncated {
+                        F::Syntax::default()
+                    } else {
+                        F::highlight(&source.path, &source.blob.text)
+                    };
+                    WorkerResp::SourceLoaded {
+                        seq,
+                        source: Box::new(source),
+                        syntax,
+                    }
+                }
+                Err(e) => failed(seq, WorkerTask::Source, e),
+            }
+        }
+        WorkerReq::LoadFile {
+            seq,
+            stat,
+            target,
+            diff_opts,
+            allow_large,
+        } => {
+            ws.target = target;
+            match ws.load_focused_file(&stat, &diff_opts, allow_large) {
+                Ok(focused) => {
+                    let (old_syntax, new_syntax) =
+                        if focused.blobs.is_binary || focused.blobs.truncated {
+                            (F::Syntax::default(), F::Syntax::default())
+                        } else {
+                            (
+                                F::highlight(&focused.stat.path, &focused.blobs.old_text),
+                                F::highlight(&focused.stat.path, &focused.blobs.new_text),
+                            )
+                        };
+                    WorkerResp::FileLoaded {
+                        seq,
+                        focused: Box::new(focused),
+                        old_syntax,
+                        new_syntax,
+                    }
+                }
+                Err(e) => failed(seq, WorkerTask::File, e),
+            }
+        }
+        WorkerReq::ResolveDefinition {
+            seq,
+            focused,
+            changed_stats,
+            target,
+            line,
+            col,
+            side,
+            peek_only,
+        } => {
+            ws.target = target;
+            match ws.resolve_definitions(&focused, &changed_stats, line, col, side) {
+                Ok((query_opt, matches)) => {
+                    let query_name = query_opt.map(|q| q.identifier.name).unwrap_or_default();
+                    let (before, after) = F::PEEK_CONTEXT;
+                    let initial_snippet =
+                        if matches.len() == 1 && (peek_only || !matches[0].is_changed_file) {
+                            ws.load_peek_snippet(&focused, &matches[0], before, after)
+                                .ok()
+                                .map(Box::new)
+                        } else {
+                            None
+                        };
+                    WorkerResp::DefinitionResolved {
+                        seq,
+                        query_name,
+                        matches,
+                        peek_only,
+                        initial_snippet,
+                    }
+                }
+                Err(e) => failed(seq, WorkerTask::Definition, e),
+            }
+        }
+        WorkerReq::LoadPeekSnippet {
+            seq,
+            focused,
+            target_mode,
+            definition,
+        } => {
+            ws.target = target_mode;
+            let (before, after) = F::PEEK_CONTEXT;
+            match ws.load_peek_snippet(&focused, &definition, before, after) {
+                Ok(snippet) => WorkerResp::PeekSnippetLoaded {
+                    seq,
+                    snippet: Box::new(snippet),
+                },
+                Err(e) => failed(seq, WorkerTask::Peek, e),
+            }
+        }
+    })
+}
+
+impl<F: WorkerFrontend> WorkerHandle<F> {
+    /// Spawns a dedicated background worker owning its own `ReviewWorkspace` connection.
+    pub fn spawn(repo_path: PathBuf, cli_base: Option<String>, initial_target: DiffTarget) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<WorkerReq<F>>();
+        let (resp_tx, resp_rx) = mpsc::channel::<WorkerResp<F>>();
+        let notify: Arc<OnceLock<WorkerNotify>> = Arc::new(OnceLock::new());
+        let notify_worker = Arc::clone(&notify);
+
+        let join = thread::Builder::new()
+            .name(F::THREAD_NAME.to_string())
+            .spawn(move || {
+                let send = |resp: WorkerResp<F>| {
+                    let _ = resp_tx.send(resp);
+                    if let Some(notify) = notify_worker.get() {
+                        notify();
+                    }
+                };
+                let mut ws =
+                    match ReviewWorkspace::open(&repo_path, cli_base.as_deref(), initial_target) {
+                        Ok(ws) => ws,
+                        Err(e) => {
+                            send(WorkerResp::Error {
+                                seq: 0,
+                                task: WorkerTask::Open,
+                                message: e.to_string(),
+                            });
+                            return;
+                        }
+                    };
+
+                while let Ok(req) = req_rx.recv() {
+                    match answer(&mut ws, req) {
+                        Some(resp) => send(resp),
+                        None => break,
+                    }
+                }
+            })
+            .expect("spawn the background worker");
+
+        Self {
+            tx: req_tx,
+            rx: resp_rx,
+            join: Some(join),
+            notify,
+            opening: RefCell::new(None),
+        }
+    }
+
+    /// Has `notify` called on the worker thread after every answer from now on. Takes effect
+    /// once: a second call is ignored.
+    pub fn set_notify(&self, notify: WorkerNotify) {
+        let _ = self.notify.set(notify);
+    }
+
+    /// Starts opening a pull request in the background, replacing (and cancelling) one that is
+    /// still being opened.
+    pub fn open_pull_request(
+        &self,
+        repo_path: &Path,
+        reference: PullRequestRef,
+        config: &AppConfig,
+    ) {
+        *self.opening.borrow_mut() = Some(PullRequestOpening::start(repo_path, reference, config));
+    }
+
+    /// Stops the pull request fetch in progress, if any, and forgets it: no outcome arrives
+    /// for a fetch that was stopped.
+    pub fn cancel_pull_request(&self) {
+        // Dropping the opening cancels it.
+        self.opening.borrow_mut().take();
+    }
+
+    /// The outcome of the pull request being opened, once: `None` while it is still running or
+    /// when none was started.
+    pub fn poll_pull_request(&self) -> Option<crate::error::Result<OpenedPullRequest>> {
+        let outcome = self.opening.borrow().as_ref()?.poll()?;
+        *self.opening.borrow_mut() = None;
+        Some(outcome)
+    }
+
+    pub fn send(&self, req: WorkerReq<F>) {
+        let _ = self.tx.send(req);
+    }
+
+    pub fn try_recv(&self) -> Option<WorkerResp<F>> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Waits up to `timeout` for the next answer.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<WorkerResp<F>, WorkerRecvError> {
+        self.rx.recv_timeout(timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => WorkerRecvError::Timeout,
+            RecvTimeoutError::Disconnected => WorkerRecvError::Stopped,
+        })
+    }
+
+    /// Waits for the next answer. `None` when the worker has stopped and will send none.
+    pub fn recv(&self) -> Option<WorkerResp<F>> {
+        self.rx.recv().ok()
+    }
+
+    /// Whether the worker thread has ended: it could not open the repository, or it panicked.
+    /// Answers it sent before are still there to take; none will follow.
+    pub fn has_stopped(&self) -> bool {
+        self.join.as_ref().is_none_or(|join| join.is_finished())
+    }
+
+    /// Lets go of the worker without waiting for the request it is working on: it stops after
+    /// that one, or with the process. Dropping the handle instead waits for it.
+    pub fn detach(mut self) {
+        let _ = self.tx.send(WorkerReq::Shutdown);
+        self.join.take();
+    }
+}
+
+/// Why [`WorkerHandle::recv_timeout`] returned no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerRecvError {
+    /// Nothing arrived in time.
+    Timeout,
+    /// The worker has stopped and will send nothing more.
+    Stopped,
+}
+
+impl<F: WorkerFrontend> Drop for WorkerHandle<F> {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WorkerReq::Shutdown);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}

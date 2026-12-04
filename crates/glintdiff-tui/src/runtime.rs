@@ -1,0 +1,1070 @@
+//! Interactive `crossterm` terminal runtime executing MVU `Effect`s, background worker
+//! messages, debounced filesystem watcher notifications, and clean `$EDITOR` handoff.
+
+use std::io;
+use std::path::Path;
+use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::ThreadId;
+use std::time::Duration;
+
+use anyhow::Result;
+use crossterm::cursor::MoveTo;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::assistant::{
+    AssistantChat, AssistantRunner, RunnerUpdate, TurnLaunch, mcp_server_command,
+};
+use glintdiff_core::config::AppConfig;
+use glintdiff_core::config_paths::{self, ConfigPaths};
+use glintdiff_core::crash::CrashNotice;
+use glintdiff_core::git::DiffTarget;
+use glintdiff_core::watch::DirtyWatcher;
+
+use crate::graphics::{CellSize, GraphicsProtocol};
+use crate::links::{detect_hyperlinks, osc52_copy, write_hyperlinks};
+use crate::preview::{ImageKey, MAX_IMAGE_JOBS, PictureSide, image_source, rgb_of};
+use crate::state::{AppModel, Effect, Msg, Overlay, update};
+use crate::symbols_view::SymbolFilterMsg;
+use crate::theme::{ColorSupport, detect_terminal_dark};
+use crate::view::render;
+use crate::worker::{ImagePrepared, PrepareImage, WorkerHandle, WorkerReq, WorkerResp};
+
+/// Why the event loop returned.
+enum Flow {
+    Continue,
+    Quit,
+    /// Open another review in place of this one: a fetched pull request, or the checked-out
+    /// branch again.
+    Switch {
+        target: DiffTarget,
+        notice: Option<String>,
+    },
+}
+
+/// Everything that belongs to one open review. Switching reviews replaces all of it, the same
+/// way starting the app builds it, so nothing of the previous review's state is carried over.
+struct ReviewUi {
+    workspace: ReviewWorkspace,
+    model: AppModel,
+    worker: WorkerHandle,
+    watcher: Option<DirtyWatcher>,
+    assistant: AssistantRunner,
+}
+
+impl ReviewUi {
+    fn open(
+        path: &Path,
+        cli_base: Option<String>,
+        target: DiffTarget,
+        config: AppConfig,
+        paths: &ConfigPaths,
+        theme: Option<String>,
+        notes: OpeningNotes,
+    ) -> Result<Self> {
+        let terminal_dark = detect_terminal_dark();
+        let color_support = ColorSupport::detect();
+        let workspace = ReviewWorkspace::open(path, cli_base.as_deref(), target.clone())?;
+        // The worker starts before the model is built and lists the changes meanwhile: the
+        // first frame is drawn without them, and the list, the first file and the stats of
+        // the rows arrive as answers.
+        let worker = WorkerHandle::spawn(
+            workspace.context.workdir.clone(),
+            cli_base.clone(),
+            target.clone(),
+        );
+        let mut model = AppModel::starting(
+            &workspace,
+            config,
+            cli_base.clone(),
+            theme,
+            terminal_dark,
+            color_support,
+            paths,
+        )?;
+        model.reload_seq += 1;
+        worker.send(WorkerReq::RefreshEntries {
+            seq: model.reload_seq,
+            target,
+        });
+
+        // Images are drawn only where the terminal has a graphics protocol.
+        model.preview.graphics = GraphicsProtocol::detect();
+        // Issue and pull request links become terminal hyperlinks where the terminal takes
+        // them.
+        model.links.enabled = detect_hyperlinks();
+        model.rebuild_diff_rows();
+        crate::preview::on_file_loaded(&mut model, false);
+        model.status_message = startup_status(
+            model.status_message.take(),
+            notes.moved_notice,
+            notes.opened,
+        );
+
+        // Restore the persisted assistant conversation (shared with the GUI through SQLite).
+        let assistant = AssistantRunner::load(&workspace, &model.config.assistant);
+        let proposals = std::mem::take(&mut model.assistant.proposals);
+        model.assistant = AssistantChat::from_history(assistant.history());
+        model.assistant.proposals = proposals;
+
+        let watcher = DirtyWatcher::start(
+            workspace.git.workdir(),
+            workspace.git.git_dir(),
+            Duration::from_millis(300),
+        )
+        .ok();
+
+        Ok(Self {
+            workspace,
+            model,
+            worker,
+            watcher,
+            assistant,
+        })
+    }
+}
+
+/// What a review that opens has to say in the status line besides its own warnings.
+struct OpeningNotes {
+    /// What `--pr` or a switch of review opened.
+    opened: Option<String>,
+    /// That the settings are read from where macOS kept them before: on the first review of a
+    /// start only.
+    moved_notice: Option<String>,
+}
+
+/// What the status line says when a review opens. `own` is what opening it had to report (a
+/// theme that could not be loaded), `opened` what `--pr` or a switch of review opened, which
+/// takes the line from it. `moved_notice` is set on the first review of a start that still reads
+/// the settings from where macOS kept them before: then the line is that notice, after `own`
+/// when there is one, and `opened` is left out, because what was opened is on the screen
+/// anyway.
+pub fn startup_status(
+    own: Option<String>,
+    moved_notice: Option<String>,
+    opened: Option<String>,
+) -> Option<String> {
+    match moved_notice {
+        Some(_) => config_paths::startup_status(own, moved_notice),
+        None => opened.or(own),
+    }
+}
+
+/// The name the crash reports of the terminal app go by: the binary, `glintdiff`.
+pub const CRASH_APP: &str = "glintdiff";
+
+/// Whether the TUI holds the terminal right now (raw mode and the alternate screen), so that
+/// [`restore_terminal_after_panic`] has something to give back.
+static TERMINAL_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The thread the event loop runs on: the one whose panic ends the TUI.
+static TUI_THREAD: OnceLock<ThreadId> = OnceLock::new();
+
+/// Gives the terminal back after a panic of the event loop's thread, before the panic message
+/// is printed: raw mode off, the alternate screen left and the cursor shown, so the message is
+/// readable and the shell usable. That panic unwinds out of [`run_tui`] and ends the app.
+///
+/// Does nothing for a panic on any other thread: a worker or a task of an async runtime may
+/// panic and be caught, and the session goes on; giving the terminal back under the event loop
+/// would leave it drawing on a terminal it no longer holds. Does nothing either while the TUI
+/// does not hold the terminal: before it starts, after it ended, while an editor it started
+/// has it. Called from the panic hook (`glintdiff_core::crash::install`), so it never panics
+/// and ignores every error.
+pub fn restore_terminal_after_panic() {
+    if TUI_THREAD.get() != Some(&std::thread::current().id()) {
+        return;
+    }
+    if !TERMINAL_HELD.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+}
+
+/// Launches the interactive GlintDiff terminal UI for the repository at `path`.
+///
+/// `startup_notice` is shown in the status line until the first key press: what `--pr` opened
+/// (see [`startup_status`] for what takes its place).
+pub fn run_tui(
+    path: &Path,
+    cli_base: Option<String>,
+    initial_target: DiffTarget,
+    cli_theme: Option<String>,
+    startup_notice: Option<String>,
+) -> Result<()> {
+    let paths = ConfigPaths::resolve();
+    let config = paths.load().unwrap_or_default();
+    // Said once per start: the first review opens with it, a review switched to does not.
+    let moved_notice = paths.moved_notice();
+    // Opened before the terminal is taken over, so a failure prints like any other error.
+    let mut ui = ReviewUi::open(
+        path,
+        cli_base.clone(),
+        initial_target,
+        config,
+        &paths,
+        cli_theme,
+        OpeningNotes {
+            opened: startup_notice,
+            moved_notice,
+        },
+    )?;
+
+    // A crash of an earlier run: the banner offers its report. A few small files, read
+    // before the terminal is taken over.
+    ui.model.crash = paths
+        .crash_dir()
+        .and_then(|dir| CrashNotice::new(glintdiff_core::crash::unread_reports(dir, CRASH_APP)));
+
+    let _ = TUI_THREAD.set(std::thread::current().id());
+    enable_raw_mode()?;
+    TERMINAL_HELD.store(true, Ordering::SeqCst);
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let run_result = loop {
+        let flow = event_loop(
+            &mut terminal,
+            &mut ui.model,
+            &mut ui.workspace,
+            &ui.worker,
+            ui.watcher.as_ref(),
+            &mut ui.assistant,
+        );
+        match flow {
+            Ok(Flow::Switch { target, notice }) => {
+                // The theme in use and the settings stay; the review and all its state change.
+                let next = ReviewUi::open(
+                    path,
+                    cli_base.clone(),
+                    target,
+                    ui.model.config.clone(),
+                    &paths,
+                    Some(ui.model.theme_spec.clone()),
+                    OpeningNotes {
+                        opened: notice,
+                        moved_notice: None,
+                    },
+                );
+                match next {
+                    Ok(mut next) => {
+                        // The notice is about the app, not the review: it stays.
+                        next.model.crash = ui.model.crash.take();
+                        if let Some(protocol) = ui.model.preview.graphics {
+                            let _ = io::Write::write_all(
+                                terminal.backend_mut(),
+                                protocol.clear_sequence(),
+                            );
+                        }
+                        ui = next;
+                        if let Err(e) = terminal.clear() {
+                            break Err(e.into());
+                        }
+                    }
+                    Err(e) => {
+                        ui.model.status_message = Some(format!("Could not open the review: {e}"));
+                    }
+                }
+            }
+            Ok(_) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+
+    // Always restore terminal state cleanly, even on error.
+    if TERMINAL_HELD.swap(false, Ordering::SeqCst) {
+        if let Some(protocol) = ui.model.preview.graphics {
+            let _ = io::Write::write_all(terminal.backend_mut(), protocol.clear_sequence());
+        }
+        let _ = disable_raw_mode();
+        let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = terminal.show_cursor();
+    }
+
+    run_result
+}
+
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    model: &mut AppModel,
+    workspace: &mut ReviewWorkspace,
+    worker: &WorkerHandle,
+    watcher: Option<&DirtyWatcher>,
+    assistant: &mut AssistantRunner,
+) -> Result<Flow> {
+    loop {
+        // 0. Drain streamed assistant progress (never blocks typing, scrolling, or navigation).
+        for update_msg in assistant.poll() {
+            let (msg, finished) = match update_msg {
+                RunnerUpdate::Event(event) => (Msg::AssistantEvent(event), false),
+                RunnerUpdate::Finished(result) => (Msg::AssistantFinished(result), true),
+            };
+            if finished {
+                refresh_proposals(model, workspace);
+            }
+            let effects = update(model, msg);
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
+        // 1. Drain completed background worker responses.
+        while let Some(resp) = worker.try_recv() {
+            let msg = match resp {
+                WorkerResp::Reloaded {
+                    seq,
+                    context,
+                    session,
+                    entries,
+                    summary,
+                    all_comments,
+                    external,
+                } => Msg::WorkerReloaded {
+                    seq,
+                    context,
+                    session_id: session.id,
+                    entries,
+                    summary,
+                    all_comments,
+                    external,
+                },
+                WorkerResp::FileLoaded {
+                    seq,
+                    focused,
+                    old_syntax,
+                    new_syntax,
+                } => Msg::WorkerFileLoaded {
+                    seq,
+                    focused,
+                    old_syntax,
+                    new_syntax,
+                },
+                WorkerResp::StatsCompleted { seq, stats, error } => {
+                    Msg::WorkerStatsCompleted { seq, stats, error }
+                }
+                WorkerResp::RepoFilesLoaded { files } => Msg::WorkerRepoFilesLoaded(files),
+                WorkerResp::SourceLoaded {
+                    seq,
+                    source,
+                    syntax,
+                } => Msg::WorkerSourceLoaded {
+                    seq,
+                    source,
+                    syntax,
+                },
+                WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
+                WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
+                WorkerResp::DefinitionResolved {
+                    seq,
+                    query_name,
+                    matches,
+                    peek_only,
+                    initial_snippet,
+                } => Msg::WorkerDefinitionResolved {
+                    seq,
+                    query_name,
+                    matches,
+                    peek_only,
+                    initial_snippet,
+                },
+                WorkerResp::PeekSnippetLoaded { seq, snippet } => {
+                    Msg::WorkerPeekSnippetLoaded { seq, snippet }
+                }
+                WorkerResp::JobDone(ImagePrepared { key, result }) => {
+                    Msg::WorkerImagePrepared { key, result }
+                }
+                WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+                WorkerResp::Error { message, .. } => Msg::WorkerError(message),
+            };
+            let effects = update(model, msg);
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
+        // 1b. A pull request being opened in the background has an outcome.
+        if let Some(outcome) = worker.poll_pull_request() {
+            let outcome = outcome.map_err(|e| e.to_string());
+            let effects = update(model, Msg::PullRequestOpened(Box::new(outcome)));
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
+        // 2. Poll debounced dirty watcher (banner-only, never shifts viewport!).
+        if let Some(w) = watcher
+            && w.is_dirty()
+            && !model.dirty_banner
+        {
+            if model.target.is_checked_out() {
+                let _ = update(model, Msg::WatcherDirty);
+            } else {
+                // The working tree and the branches are not what a pull request review shows:
+                // their changes are nothing to reload for.
+                w.clear();
+            }
+        }
+
+        // 3. Draw current viewport, then the images its picture preview reserved room for.
+        terminal.draw(|frame| render(model, frame))?;
+        sync_terminal_images(terminal, model, worker)?;
+        sync_terminal_links(terminal, model)?;
+
+        // 4. Poll keyboard events with short tick so worker/watcher updates stay responsive.
+        if event::poll(Duration::from_millis(50))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            model.status_message = None;
+            let viewport_half = (terminal.size()?.height / 2).max(5) as usize;
+            if let Some(msg) = map_key(key, model, viewport_half) {
+                let effects = update(model, msg);
+                match execute_effects(
+                    effects, model, workspace, worker, watcher, assistant, terminal,
+                )? {
+                    Flow::Continue => {}
+                    flow => return Ok(flow),
+                }
+            }
+        }
+    }
+}
+
+/// Brings the images on the terminal in line with the frame just drawn: asks the worker to
+/// prepare the ones the picture preview reserved room for, and writes them once they are
+/// ready. Does nothing on a terminal without a graphics protocol.
+fn sync_terminal_images(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    model: &mut AppModel,
+    worker: &WorkerHandle,
+) -> Result<()> {
+    let Some(protocol) = model.preview.graphics else {
+        return Ok(());
+    };
+
+    // A resized terminal was cleared by `draw`, images included.
+    let size = terminal.size()?;
+    let screen = (size.width, size.height);
+    if model.preview.drawn_on != Some(screen) {
+        model.preview.drawn.clear();
+        model.preview.drawn_on = Some(screen);
+    }
+
+    // No images while an overlay is up: it is drawn in cells they would cover.
+    let slots = if model.overlay == Overlay::None && model.preview.active {
+        model.preview.image_slots.clone()
+    } else {
+        Vec::new()
+    };
+
+    let generation = model.preview.generation;
+    let mut ready: Vec<(ImageKey, ratatui::layout::Rect)> = Vec::new();
+    for slot in &slots {
+        let key = ImageKey {
+            generation,
+            picture: slot.picture,
+            columns: slot.area.width,
+            rows: slot.area.height,
+        };
+        match model.preview.prepared.get(&key) {
+            // A hidden slot is prepared for the key that shows it, and not drawn until then.
+            Some(Ok(_)) if slot.hidden => {}
+            Some(Ok(_)) => ready.push((key, slot.area)),
+            Some(Err(_)) => {}
+            None => {
+                // One decode per side at a time: a size that is superseded while it is
+                // being prepared is followed by the current one, not queued behind it.
+                if model.preview.in_flight < MAX_IMAGE_JOBS
+                    && !model.preview.requested.contains(&key)
+                    && let Some(source) = image_source(model, slot.picture)
+                {
+                    model.preview.requested.insert(key);
+                    model.preview.in_flight += 1;
+                    let cell = crossterm::terminal::window_size()
+                        .ok()
+                        .and_then(|w| CellSize::from_window(w.columns, w.rows, w.width, w.height));
+                    worker.send(WorkerReq::Job(PrepareImage {
+                        key,
+                        source,
+                        cell,
+                        protocol,
+                        background: rgb_of(model.tui_theme.bg),
+                    }));
+                }
+            }
+        }
+    }
+
+    if ready == model.preview.drawn {
+        return Ok(());
+    }
+
+    // Images are not cells, so the terminal diff does not know to repaint them. Kitty removes
+    // its images on request. The other protocols draw into the cell grid: a frame with plain
+    // blanks under the images, then the normal one, makes the diff rewrite those cells.
+    io::Write::write_all(terminal.backend_mut(), protocol.clear_sequence())?;
+    if !model.preview.drawn.is_empty() {
+        model.preview.blank_images = true;
+        let blanked = terminal.draw(|frame| render(model, frame)).map(|_| ());
+        model.preview.blank_images = false;
+        blanked?;
+    }
+    terminal.draw(|frame| render(model, frame))?;
+    for (key, area) in &ready {
+        if let Some(Ok(image)) = model.preview.prepared.get(key) {
+            execute!(terminal.backend_mut(), MoveTo(area.x, area.y))?;
+            io::Write::write_all(terminal.backend_mut(), &image.payload)?;
+        }
+    }
+    io::Write::flush(terminal.backend_mut())?;
+    model.preview.drawn = ready;
+    Ok(())
+}
+
+/// Turns the links of the frame just drawn into terminal hyperlinks (OSC 8). The cells are
+/// written again inside the hyperlink sequence, after the frame, so the cell buffer never
+/// holds an escape sequence. Writes nothing while the links are unchanged.
+fn sync_terminal_links(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    model: &mut AppModel,
+) -> Result<()> {
+    if !model.links.enabled {
+        return Ok(());
+    }
+    // A resized terminal was cleared and redrawn by `draw`, links included.
+    let size = terminal.size()?;
+    let screen = (size.width, size.height);
+    if model.links.drawn_on != Some(screen) {
+        model.links.forget_drawn();
+        model.links.drawn_on = Some(screen);
+    }
+    write_hyperlinks(terminal.backend_mut(), &mut model.links)?;
+    Ok(())
+}
+
+/// Maps a key press for `model`: [`map_key_event`], except where a key depends on what has
+/// the keyboard. While the filter field of the AST Symbols tab has it, keys are typed into
+/// the field; on that tab's list, `Esc` clears a filter.
+pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg> {
+    if model.symbol_filter_has_keyboard() {
+        return crate::symbols_view::map_filter_key(key);
+    }
+    if key.code == KeyCode::Esc && model.symbol_list_focused() && model.symbols.is_filtered() {
+        return Some(Msg::SymbolFilter(SymbolFilterMsg::Clear));
+    }
+    map_key_event(key, &model.overlay, half_page)
+}
+
+/// Maps a raw `crossterm` key press into an MVU `Msg`.
+pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Option<Msg> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') => Some(Msg::Quit),
+            KeyCode::Char('d') => Some(Msg::HalfPageDown(half_page)),
+            KeyCode::Char('u') => Some(Msg::HalfPageUp(half_page)),
+            KeyCode::Char(']') | KeyCode::Char('\x1d') => Some(Msg::GoToDefinition),
+            KeyCode::Char('o') => Some(Msg::JumpBack),
+            KeyCode::Char('i') => Some(Msg::JumpForward),
+            // Next and previous result in the fuzzy jump, as in other palettes.
+            KeyCode::Char('n') if matches!(overlay, Overlay::FuzzyJump { .. }) => {
+                Some(Msg::MoveDown)
+            }
+            KeyCode::Char('p') if matches!(overlay, Overlay::FuzzyJump { .. }) => Some(Msg::MoveUp),
+            _ => None,
+        };
+    }
+
+    // Text-entry overlays capture printable keys directly.
+    match overlay {
+        Overlay::CommentComposer { .. }
+        | Overlay::FuzzyJump { .. }
+        | Overlay::PublishReview { .. }
+        | Overlay::OpenPullRequest { .. }
+        | Overlay::AssistantPrompt { .. } => {
+            return match key.code {
+                KeyCode::Esc => Some(Msg::OverlayCancel),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Backspace => Some(Msg::OverlayBackspace),
+                KeyCode::Tab => Some(Msg::OverlayTab),
+                KeyCode::BackTab => Some(Msg::OverlayBackTab),
+                KeyCode::Down => Some(Msg::MoveDown),
+                KeyCode::Up => Some(Msg::MoveUp),
+                KeyCode::Char(c) => Some(Msg::OverlayChar(c)),
+                _ => None,
+            };
+        }
+        Overlay::ModeSwitcher { .. } | Overlay::ThemePicker { .. } | Overlay::Help => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Char('?') => Some(Msg::ToggleHelp),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Down | KeyCode::Char('j') => Some(Msg::MoveDown),
+                KeyCode::Up | KeyCode::Char('k') => Some(Msg::MoveUp),
+                _ => None,
+            };
+        }
+        Overlay::CrashReport { .. } => return crate::crash_view::map_key(key, half_page),
+        Overlay::DefinitionPicker { .. } | Overlay::DefinitionPeek { .. } => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Char('K') => Some(Msg::PeekDefinition),
+                KeyCode::Char('e') => Some(Msg::OpenInEditor),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Down | KeyCode::Char('j') => Some(Msg::MoveDown),
+                KeyCode::Up | KeyCode::Char('k') => Some(Msg::MoveUp),
+                _ => None,
+            };
+        }
+        Overlay::Settings(st) => {
+            if st.editing.is_some() || st.searching || st.confirm_remove.is_some() {
+                return match key.code {
+                    KeyCode::Esc => Some(Msg::OverlayCancel),
+                    KeyCode::Enter => Some(Msg::OverlayConfirm),
+                    KeyCode::Backspace => Some(Msg::OverlayBackspace),
+                    KeyCode::Char(c) => Some(Msg::OverlayChar(c)),
+                    _ => None,
+                };
+            }
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Char('/') => Some(Msg::SettingsStartSearch),
+                KeyCode::Tab | KeyCode::Char('l') => Some(Msg::OverlayTab),
+                KeyCode::BackTab | KeyCode::Char('h') => Some(Msg::OverlayBackTab),
+                KeyCode::Down | KeyCode::Char('j') => Some(Msg::MoveDown),
+                KeyCode::Up | KeyCode::Char('k') => Some(Msg::MoveUp),
+                KeyCode::Left | KeyCode::Char('-') => Some(Msg::MoveLeft),
+                KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => Some(Msg::MoveRight),
+                KeyCode::Enter | KeyCode::Char(' ') => Some(Msg::OverlayConfirm),
+                KeyCode::Char('s') => Some(Msg::SettingsSave),
+                KeyCode::Char('R') => Some(Msg::SettingsResetDefaults),
+                KeyCode::Char('d') | KeyCode::Delete => Some(Msg::SettingsResetField),
+                KeyCode::Char('u') => Some(Msg::SettingsRevertField),
+                KeyCode::Char('D') => Some(Msg::SettingsResetSection),
+                _ => None,
+            };
+        }
+        Overlay::None => {}
+    }
+
+    match key.code {
+        KeyCode::Char('q') => Some(Msg::Quit),
+        KeyCode::Char('j') | KeyCode::Down => Some(Msg::MoveDown),
+        KeyCode::Char('k') | KeyCode::Up => Some(Msg::MoveUp),
+        KeyCode::Char('h') | KeyCode::Left => Some(Msg::MoveLeft),
+        KeyCode::Char('l') | KeyCode::Right => Some(Msg::MoveRight),
+        KeyCode::Char('g') => Some(Msg::PressG),
+        KeyCode::Char('d') => Some(Msg::PressD),
+        KeyCode::Home => Some(Msg::JumpTop),
+        KeyCode::Char('G') | KeyCode::End => Some(Msg::JumpBottom),
+        KeyCode::Char('K') => Some(Msg::PeekDefinition),
+        KeyCode::Char('\x1d') => Some(Msg::GoToDefinition),
+        KeyCode::PageDown => Some(Msg::HalfPageDown(half_page * 2)),
+        KeyCode::PageUp => Some(Msg::HalfPageUp(half_page * 2)),
+        KeyCode::Char('n') => Some(Msg::NextHunk),
+        KeyCode::Char('p') => Some(Msg::PrevHunk),
+        KeyCode::Tab => Some(Msg::NextPane),
+        KeyCode::BackTab => Some(Msg::PrevPane),
+        KeyCode::Enter | KeyCode::Char(' ') => Some(Msg::SelectOrActivate),
+        KeyCode::Char('v') => Some(Msg::ToggleFileReviewed),
+        KeyCode::Char('V') => Some(Msg::CycleFileStatus),
+        KeyCode::Char('x') => Some(Msg::ToggleHunkReviewed),
+        KeyCode::Char('X') => Some(Msg::FlagHunk),
+        KeyCode::Char('s') => Some(Msg::CycleDiffLayout),
+        KeyCode::Char('w') => Some(Msg::ToggleIgnoreWhitespace),
+        KeyCode::Char('W') => Some(Msg::ToggleSoftWrap),
+        KeyCode::Char('E') => Some(Msg::ExpandContext20),
+        KeyCode::Char('F') => Some(Msg::ToggleFullFileContext),
+        KeyCode::Char('L') => Some(Msg::ForceLoadLargeFile),
+        KeyCode::Char('t') => Some(Msg::CycleNavMode),
+        KeyCode::Char('a') => Some(Msg::ToggleNavScope),
+        KeyCode::Char('O') => Some(Msg::ToggleDiffSource),
+        KeyCode::Char('M') => Some(Msg::TogglePreview),
+        KeyCode::Char('I') => Some(Msg::CycleImageCompare),
+        KeyCode::Char('<') => Some(Msg::ShowImageSide(PictureSide::Old)),
+        KeyCode::Char('>') => Some(Msg::ShowImageSide(PictureSide::New)),
+        KeyCode::Char('T') => Some(Msg::OpenThemePicker),
+        KeyCode::Char(',') => Some(Msg::OpenSettings),
+        KeyCode::Char('u') => Some(Msg::ToggleFilterUnreviewed),
+        KeyCode::Char('f') => Some(Msg::ToggleFilterFlagged),
+        KeyCode::Char('b') | KeyCode::Char('[') => Some(Msg::ToggleNavPane),
+        KeyCode::Char('i') => Some(Msg::ToggleInspector),
+        KeyCode::Char(']') => Some(Msg::ToggleInspectorTab),
+        KeyCode::Char('c') => Some(Msg::OpenCommentComposer),
+        KeyCode::Char('m') => Some(Msg::OpenModeSwitcher),
+        KeyCode::Char('/') => Some(Msg::OpenFuzzyJump),
+        KeyCode::Char('?') => Some(Msg::ToggleHelp),
+        KeyCode::Char(crate::crash_view::OPEN_KEY) => Some(Msg::OpenCrashReport),
+        KeyCode::Char('e') => Some(Msg::OpenInEditor),
+        KeyCode::Char('r') => Some(Msg::RequestReload),
+        KeyCode::Char('S') => Some(Msg::SyncExternal),
+        KeyCode::Char('P') => Some(Msg::OpenPublishReview),
+        KeyCode::Char('#') => Some(Msg::OpenPullRequestPrompt),
+        KeyCode::Char('A') => Some(Msg::OpenAssistantPrompt),
+        KeyCode::Char('C') => Some(Msg::AssistantClear),
+        KeyCode::Esc => Some(Msg::AssistantCancel),
+        KeyCode::Char('R') => Some(Msg::ResolveSelectedComment),
+        KeyCode::Char('o') => Some(Msg::ReopenSelectedComment),
+        KeyCode::Char('y') => Some(Msg::CopyLink),
+        KeyCode::Char('*') => Some(Msg::PinIssue),
+        KeyCode::Char('-') => Some(Msg::ClearIssue),
+        _ => None,
+    }
+}
+
+/// Re-reads pending draft comments (agents may add them through the assistant or MCP).
+fn refresh_proposals(model: &mut AppModel, workspace: &ReviewWorkspace) {
+    if let Ok(proposals) = workspace
+        .store
+        .list_comment_proposals(model.session_id, true)
+    {
+        model.set_assistant_proposals(proposals);
+    }
+}
+
+/// Opens an http(s) URL in the system browser without waiting for it.
+fn open_in_browser(url: &str) -> io::Result<()> {
+    let (program, args) = glintdiff_core::references::open_url_command(url)
+        .ok_or_else(|| io::Error::other("not an http(s) link"))?;
+    Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+fn request_reload(model: &mut AppModel, worker: &WorkerHandle) {
+    model.reload_seq += 1;
+    worker.send(WorkerReq::Reload {
+        seq: model.reload_seq,
+        cli_base: model.cli_base.clone(),
+        target: model.target.clone(),
+    });
+}
+
+fn execute_effects(
+    effects: Vec<Effect>,
+    model: &mut AppModel,
+    workspace: &mut ReviewWorkspace,
+    worker: &WorkerHandle,
+    watcher: Option<&DirtyWatcher>,
+    assistant: &mut AssistantRunner,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> Result<Flow> {
+    for effect in effects {
+        match effect {
+            Effect::Quit => return Ok(Flow::Quit),
+            Effect::OpenPullRequest { reference } => {
+                worker.open_pull_request(&workspace.context.workdir, reference, &model.config);
+            }
+            Effect::CancelOpenPullRequest => worker.cancel_pull_request(),
+            Effect::SwitchReview { target, notice } => {
+                return Ok(Flow::Switch { target, notice });
+            }
+            Effect::RequestReload => {
+                if let Some(w) = watcher {
+                    w.clear();
+                }
+                refresh_proposals(model, workspace);
+                worker.send(WorkerReq::Reload {
+                    seq: model.reload_seq,
+                    cli_base: model.cli_base.clone(),
+                    target: model.target.clone(),
+                });
+            }
+            Effect::RequestStats { seq, stats } => {
+                worker.send(WorkerReq::CompleteStats { seq, stats });
+            }
+            Effect::RequestRepoFiles => {
+                worker.send(WorkerReq::ListRepoFiles {
+                    target: model.target.clone(),
+                });
+            }
+            Effect::RequestLoadSource { path, allow_large } => {
+                worker.send(WorkerReq::LoadSource {
+                    seq: model.file_seq,
+                    path,
+                    target: model.target.clone(),
+                    allow_large,
+                });
+            }
+            Effect::RequestLoadFile { stat, allow_large } => {
+                worker.send(WorkerReq::LoadFile {
+                    seq: model.file_seq,
+                    stat: Box::new(stat),
+                    target: model.target.clone(),
+                    diff_opts: model.diff_opts.clone(),
+                    allow_large,
+                });
+            }
+            Effect::PersistFileStatus { stat, status } => {
+                let diff_ref = model
+                    .focused
+                    .as_ref()
+                    .filter(|f| f.stat.path == stat.path)
+                    .map(|f| &f.diff);
+                let snap_ref = model
+                    .focused
+                    .as_ref()
+                    .filter(|f| f.stat.path == stat.path)
+                    .and_then(|f| f.blobs.new_bytes.as_deref());
+                if let Err(e) = workspace.mark_file_status(&stat, diff_ref, snap_ref, status) {
+                    model.status_message = Some(format!("Save failed: {e}"));
+                } else {
+                    model.reload_seq += 1;
+                    worker.send(WorkerReq::Reload {
+                        seq: model.reload_seq,
+                        cli_base: model.cli_base.clone(),
+                        target: model.target.clone(),
+                    });
+                }
+            }
+            Effect::PersistHunkStatus {
+                stat,
+                hunk_index,
+                status,
+            } => {
+                if let Some(focused) = model.focused.as_ref().filter(|f| f.stat.path == stat.path) {
+                    if let Err(e) = workspace.mark_hunk_status(
+                        &stat,
+                        &focused.diff,
+                        hunk_index,
+                        focused.blobs.new_bytes.as_deref(),
+                        status,
+                    ) {
+                        model.status_message = Some(format!("Save hunk failed: {e}"));
+                    } else {
+                        model.reload_seq += 1;
+                        worker.send(WorkerReq::Reload {
+                            seq: model.reload_seq,
+                            cli_base: model.cli_base.clone(),
+                            target: model.target.clone(),
+                        });
+                    }
+                }
+            }
+            Effect::PersistNewComment { comment } => {
+                if let Err(e) = workspace.store.add_comment(&comment) {
+                    model.status_message = Some(format!("Comment failed: {e}"));
+                } else {
+                    model.status_message = Some("Saved review comment.".to_string());
+                    model.reload_seq += 1;
+                    worker.send(WorkerReq::Reload {
+                        seq: model.reload_seq,
+                        cli_base: model.cli_base.clone(),
+                        target: model.target.clone(),
+                    });
+                }
+            }
+            Effect::ResolveComment { comment_id } => {
+                let _ = workspace.store.resolve_comment_by_human(comment_id);
+                model.reload_seq += 1;
+                worker.send(WorkerReq::Reload {
+                    seq: model.reload_seq,
+                    cli_base: model.cli_base.clone(),
+                    target: model.target.clone(),
+                });
+            }
+            Effect::ReopenComment { comment_id } => {
+                let _ = workspace.store.reopen_comment(comment_id);
+                model.reload_seq += 1;
+                worker.send(WorkerReq::Reload {
+                    seq: model.reload_seq,
+                    cli_base: model.cli_base.clone(),
+                    target: model.target.clone(),
+                });
+            }
+            Effect::OpenInEditor { path, line } => {
+                let (cmd, args) = model.config.editor_command(&path, line);
+                // The editor has the terminal while it runs: a panic meanwhile leaves it be.
+                TERMINAL_HELD.store(false, Ordering::SeqCst);
+                let _ = disable_raw_mode();
+                let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+                let status = Command::new(&cmd).args(&args).status();
+                let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+                let _ = enable_raw_mode();
+                TERMINAL_HELD.store(true, Ordering::SeqCst);
+                let _ = terminal.clear();
+                // The cleared screen holds no images and no hyperlinks any more.
+                model.preview.drawn.clear();
+                model.links.forget_drawn();
+                match status {
+                    Ok(s) if s.success() => {
+                        model.status_message =
+                            Some(format!("Returned from {cmd} ({}:{line})", path.display()));
+                    }
+                    Ok(s) => {
+                        model.status_message = Some(format!("Editor {cmd} exited with {s}"));
+                    }
+                    Err(e) => {
+                        model.status_message = Some(format!("Failed to launch {cmd}: {e}"));
+                    }
+                }
+            }
+            Effect::SyncExternal => {
+                worker.send(WorkerReq::SyncExternal {
+                    config: Box::new(model.config.clone()),
+                });
+            }
+            Effect::PublishPrReview { request } => {
+                worker.send(WorkerReq::PublishReview {
+                    config: Box::new(model.config.clone()),
+                    request: Box::new(request),
+                });
+            }
+            Effect::ResolveDefinition {
+                seq,
+                line,
+                col,
+                side,
+                peek_only,
+            } => {
+                if let Some(focused) = model.focused.clone() {
+                    let changed_stats: Vec<_> =
+                        model.entries.iter().map(|e| e.stat.clone()).collect();
+                    worker.send(WorkerReq::ResolveDefinition {
+                        seq,
+                        focused: Box::new(focused),
+                        changed_stats,
+                        target: model.target.clone(),
+                        line,
+                        col,
+                        side,
+                        peek_only,
+                    });
+                }
+            }
+            Effect::LoadPeekSnippet { seq, target } => {
+                if let Some(focused) = model.focused.clone() {
+                    worker.send(WorkerReq::LoadPeekSnippet {
+                        seq,
+                        focused: Box::new(focused),
+                        target_mode: model.target.clone(),
+                        definition: target,
+                    });
+                }
+            }
+            Effect::AssistantSend { message } => {
+                let exe = std::env::current_exe().unwrap_or_else(|_| "glintdiff".into());
+                let launch = TurnLaunch {
+                    repo_path: workspace.context.workdir.clone(),
+                    cli_base: model.cli_base.clone(),
+                    target: model.target.clone(),
+                    config: model.config.assistant.clone(),
+                    mcp_command: mcp_server_command(
+                        &exe,
+                        &workspace.context.workdir,
+                        model.cli_base.as_deref(),
+                        &model.target,
+                        "mcp",
+                    ),
+                    user_message: *message,
+                };
+                if let Err(e) = assistant.start(launch) {
+                    let _ = update(model, Msg::AssistantFinished(Err(e)));
+                }
+            }
+            Effect::AssistantCancel => assistant.cancel(),
+            Effect::AssistantClear => {
+                assistant.clear(&workspace.store, model.session_id);
+            }
+            Effect::AcceptProposal { id } => {
+                match workspace.store.accept_comment_proposal(id) {
+                    Ok(_) => {
+                        model.status_message =
+                            Some("Saved the draft as a local review comment.".to_string());
+                        request_reload(model, worker);
+                    }
+                    Err(e) => model.status_message = Some(format!("Accept failed: {e}")),
+                }
+                refresh_proposals(model, workspace);
+            }
+            Effect::DismissProposal { id } => {
+                match workspace.store.dismiss_comment_proposal(id) {
+                    Ok(()) => model.status_message = Some("Dismissed the draft.".to_string()),
+                    Err(e) => model.status_message = Some(format!("Dismiss failed: {e}")),
+                }
+                refresh_proposals(model, workspace);
+            }
+            Effect::OpenUrl(url) => {
+                model.status_message = Some(match open_in_browser(&url) {
+                    Ok(()) => format!("Opened {url}"),
+                    Err(e) => format!("Could not open {url}: {e}"),
+                });
+            }
+            Effect::CopyCrashReport(text) => {
+                let written =
+                    io::Write::write_all(terminal.backend_mut(), osc52_copy(&text).as_bytes())
+                        .and_then(|()| io::Write::flush(terminal.backend_mut()));
+                model.status_message = Some(match written {
+                    Ok(()) => glintdiff_core::crash::COPIED_MESSAGE.to_string(),
+                    Err(e) => format!("Could not copy the crash report: {e}"),
+                });
+            }
+            Effect::OpenCrashIssue(url) => {
+                model.status_message = Some(match open_in_browser(&url) {
+                    Ok(()) => glintdiff_core::crash::OPENED_MESSAGE.to_string(),
+                    Err(e) => format!("Could not open the browser: {e}"),
+                });
+            }
+            Effect::MarkCrashReportsRead(paths) => {
+                for path in paths {
+                    let _ = glintdiff_core::crash::mark_read(&path);
+                }
+            }
+            Effect::CopyText(text) => {
+                // OSC 52: the terminal puts the text on the system clipboard.
+                let written =
+                    io::Write::write_all(terminal.backend_mut(), osc52_copy(&text).as_bytes())
+                        .and_then(|()| io::Write::flush(terminal.backend_mut()));
+                model.status_message = Some(match written {
+                    Ok(()) => format!("Copied {text}"),
+                    Err(e) => format!("Could not copy {text}: {e}"),
+                });
+            }
+            Effect::SetIssuePin(pin) => {
+                match workspace.store.set_issue_pin(model.session_id, &pin) {
+                    Ok(()) => request_reload(model, worker),
+                    Err(e) => {
+                        model.status_message = Some(format!("Could not save the issue: {e}"));
+                    }
+                }
+            }
+            Effect::LoadPatterns => model.load_patterns(&workspace.store),
+            Effect::ApplyPatternChange(change) => {
+                // The links and the primary issue come from the stored patterns.
+                if model.commit_pattern_change(&workspace.store, &change) {
+                    request_reload(model, worker);
+                }
+            }
+            Effect::ImportPatterns => {
+                // The request goes to the worker thread; the event loop does not wait for it.
+                worker.send(WorkerReq::ImportPatterns {
+                    config: Box::new(model.config.clone()),
+                });
+            }
+            Effect::SaveConfig(cfg) => model.save_config(&cfg),
+        }
+    }
+    Ok(Flow::Continue)
+}

@@ -1,0 +1,475 @@
+//! The background worker both frontends run their repository work on
+//! (`glintdiff_core::worker`): one answer per request and in order, the frontend's own syntax
+//! and job, what a failed request says, and the wake-up after each answer.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use glintdiff_core::diff::DiffOptions;
+use glintdiff_core::git::DiffTarget;
+use glintdiff_core::pull_request::PullRequestKey;
+use glintdiff_core::worker::{
+    WorkerFrontend, WorkerHandle, WorkerRecvError, WorkerReq, WorkerResp, WorkerTask,
+};
+
+/// A job that takes long enough to still be running when the test looks.
+const SLOW_JOB: u32 = u32::MAX;
+/// A job that panics on the worker thread.
+const FAILING_JOB: u32 = u32::MAX - 1;
+
+/// A frontend whose "syntax" is the number of lines it was given, and whose job doubles.
+#[derive(Debug)]
+enum Probe {}
+
+impl WorkerFrontend for Probe {
+    type Syntax = usize;
+    type Job = u32;
+    type JobDone = u32;
+
+    const THREAD_NAME: &'static str = "glintdiff-test-worker";
+    const PEEK_CONTEXT: (u32, u32) = (1, 2);
+
+    fn highlight(_path: &str, text: &str) -> usize {
+        text.lines().count()
+    }
+
+    fn run(job: u32) -> u32 {
+        match job {
+            SLOW_JOB => std::thread::sleep(Duration::from_secs(3)),
+            FAILING_JOB => panic!("the job failed"),
+            _ => {}
+        }
+        job.wrapping_mul(2)
+    }
+}
+
+type Worker = WorkerHandle<Probe>;
+type Resp = WorkerResp<Probe>;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `main` with one file, and a branch that changes it and adds a binary file.
+fn repo() -> tempfile::TempDir {
+    repo_on_branch("feat/two")
+}
+
+fn repo_on_branch(branch: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn one() -> i32 {\n    1\n}\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", branch]);
+    std::fs::write(
+        repo.join("lib.rs"),
+        "pub fn one() -> i32 {\n    1\n}\n\npub fn two() -> i32 {\n    one() + 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("blob.bin"), [0u8, 159, 146, 150, 0, 1, 2, 3]).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add two"]);
+    dir
+}
+
+fn spawn(repo: &Path) -> Worker {
+    Worker::spawn(repo.to_path_buf(), None, DiffTarget::BranchAndWorkingTree)
+}
+
+fn next(worker: &Worker) -> Resp {
+    worker
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the worker answers")
+}
+
+#[test]
+fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
+    let dir = repo();
+    let worker = spawn(dir.path());
+    let target = DiffTarget::BranchAndWorkingTree;
+
+    worker.send(WorkerReq::RefreshEntries {
+        seq: 7,
+        target: target.clone(),
+    });
+    let Resp::Reloaded {
+        seq,
+        context,
+        session,
+        entries,
+        summary,
+        ..
+    } = next(&worker)
+    else {
+        panic!("the change list");
+    };
+    assert_eq!(seq, 7);
+    assert_eq!(context.branch_name, "feat/two");
+    assert!(session.id > 0);
+    assert_eq!(summary.total_files, 2);
+    let stat = |path: &str| {
+        entries
+            .iter()
+            .find(|e| e.stat.path == path)
+            .unwrap_or_else(|| panic!("{path} is changed"))
+            .stat
+            .clone()
+    };
+
+    // Sent together: the answers come back in the order of the requests, each with its
+    // sequence number.
+    worker.send(WorkerReq::LoadFile {
+        seq: 1,
+        stat: Box::new(stat("lib.rs")),
+        target: target.clone(),
+        diff_opts: DiffOptions::default(),
+        allow_large: false,
+    });
+    worker.send(WorkerReq::Job(21));
+    worker.send(WorkerReq::LoadFile {
+        seq: 2,
+        stat: Box::new(stat("blob.bin")),
+        target: target.clone(),
+        diff_opts: DiffOptions::default(),
+        allow_large: false,
+    });
+    worker.send(WorkerReq::LoadSource {
+        seq: 3,
+        path: "lib.rs".to_string(),
+        target: target.clone(),
+        allow_large: false,
+    });
+    worker.send(WorkerReq::ListRepoFiles {
+        target: target.clone(),
+    });
+
+    let Resp::FileLoaded {
+        seq,
+        focused,
+        old_syntax,
+        new_syntax,
+    } = next(&worker)
+    else {
+        panic!("the diff of lib.rs");
+    };
+    assert_eq!((seq, focused.stat.path.as_str()), (1, "lib.rs"));
+    // Both sides were highlighted whole, by the frontend's own function.
+    assert_eq!((old_syntax, new_syntax), (3, 7));
+
+    assert!(matches!(next(&worker), Resp::JobDone(42)));
+
+    let Resp::FileLoaded {
+        seq,
+        focused,
+        old_syntax,
+        new_syntax,
+    } = next(&worker)
+    else {
+        panic!("the diff of blob.bin");
+    };
+    assert_eq!((seq, focused.stat.path.as_str()), (2, "blob.bin"));
+    assert!(focused.blobs.is_binary);
+    // A binary file is not highlighted: the frontend gets its empty syntax.
+    assert_eq!((old_syntax, new_syntax), (0, 0));
+
+    let Resp::SourceLoaded {
+        seq,
+        source,
+        syntax,
+    } = next(&worker)
+    else {
+        panic!("the source of lib.rs");
+    };
+    assert_eq!((seq, source.path.as_str(), syntax), (3, "lib.rs", 7));
+
+    let Resp::RepoFilesLoaded { files } = next(&worker) else {
+        panic!("the file list");
+    };
+    assert_eq!(files, vec!["blob.bin", "lib.rs"]);
+
+    // Nothing more arrives than was asked for.
+    assert_eq!(
+        worker.recv_timeout(Duration::from_millis(50)).err(),
+        Some(WorkerRecvError::Timeout)
+    );
+    assert!(worker.try_recv().is_none());
+}
+
+#[test]
+fn a_reload_that_does_not_resolve_says_so_and_the_review_stays_usable() {
+    let dir = repo();
+    let worker = spawn(dir.path());
+    let target = DiffTarget::BranchAndWorkingTree;
+
+    // A pull request that was never fetched: its refs do not exist.
+    let missing = PullRequestKey::new("origin", 99).unwrap().target();
+    worker.send(WorkerReq::Reload {
+        seq: 4,
+        cli_base: None,
+        target: missing,
+    });
+    let Resp::Error { seq, task, message } = next(&worker) else {
+        panic!("the reload fails");
+    };
+    assert_eq!((seq, task), (4, WorkerTask::Reload));
+    assert!(message.contains("PR #99"), "{message}");
+
+    // The review that was resolved before is still the one the worker answers for.
+    worker.send(WorkerReq::RefreshEntries {
+        seq: 5,
+        target: target.clone(),
+    });
+    let Resp::Reloaded {
+        seq,
+        context,
+        entries,
+        ..
+    } = next(&worker)
+    else {
+        panic!("the change list of the branch");
+    };
+    assert_eq!((seq, context.branch_name.as_str()), (5, "feat/two"));
+    assert_eq!(entries.len(), 2);
+
+    worker.send(WorkerReq::LoadSource {
+        seq: 6,
+        path: "lib.rs".to_string(),
+        target: target.clone(),
+        allow_large: false,
+    });
+    assert!(matches!(next(&worker), Resp::SourceLoaded { seq: 6, .. }));
+
+    // And a reload of a target that resolves works after a failed one.
+    worker.send(WorkerReq::Reload {
+        seq: 8,
+        cli_base: None,
+        target: DiffTarget::CommittedOnly,
+    });
+    assert!(matches!(next(&worker), Resp::Reloaded { seq: 8, .. }));
+}
+
+#[test]
+fn the_worker_wakes_its_frontend_after_each_answer() {
+    let dir = repo();
+    let worker = spawn(dir.path());
+    let woken = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&woken);
+    worker.set_notify(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    // Only the first one counts.
+    worker.set_notify(Arc::new(|| panic!("a second wake-up is ignored")));
+
+    for job in 1..=3 {
+        worker.send(WorkerReq::Job(job));
+    }
+    for job in 1..=3 {
+        assert!(matches!(next(&worker), Resp::JobDone(done) if done == job * 2));
+    }
+    // The wake-up follows the answer, so give the last one a moment.
+    let waited = std::time::Instant::now();
+    while woken.load(Ordering::SeqCst) < 3 {
+        assert!(
+            waited.elapsed() < Duration::from_secs(30),
+            "woken too few times"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(woken.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_worker_that_cannot_open_the_repository_says_so_and_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = spawn(dir.path());
+    let Resp::Error { seq, task, .. } = next(&worker) else {
+        panic!("opening fails");
+    };
+    assert_eq!((seq, task), (0, WorkerTask::Open));
+
+    // Whatever is asked afterwards is never answered, and waiting for it ends at once.
+    worker.send(WorkerReq::Job(1));
+    assert!(worker.recv().is_none());
+    assert_eq!(
+        worker.recv_timeout(Duration::from_secs(5)).err(),
+        Some(WorkerRecvError::Stopped)
+    );
+}
+
+#[test]
+fn a_sync_after_a_reload_that_failed_is_of_the_review_that_is_still_open() {
+    // The branch names an issue. A sync names no target: it works on the one the worker has.
+    let dir = repo_on_branch("feat/proj-12-two");
+    glintdiff_core::ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree)
+        .unwrap()
+        .store
+        .upsert_autolink(&glintdiff_core::autolinks::Autolink {
+            key_prefix: "PROJ-".into(),
+            url_template: "https://issues.example.com/browse/PROJ-<num>".into(),
+            is_alphanumeric: false,
+        })
+        .unwrap();
+    let worker = spawn(dir.path());
+    let branch_references = |worker: &Worker| {
+        worker.send(WorkerReq::SyncExternal {
+            config: Box::default(),
+        });
+        let Resp::ExternalSynced { report } = next(worker) else {
+            panic!("the sync answers");
+        };
+        assert!(report.context.pull_request.is_none());
+        report
+            .context
+            .references
+            .iter()
+            .map(|r| r.key.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(branch_references(&worker), vec!["PROJ-12"]);
+
+    // A switch to a pull request that is not fetched fails. The worker is still on the
+    // branch: a sync must not take the pull request for what is reviewed.
+    worker.send(WorkerReq::Reload {
+        seq: 1,
+        cli_base: None,
+        target: PullRequestKey::new("origin", 99).unwrap().target(),
+    });
+    assert!(matches!(
+        next(&worker),
+        Resp::Error {
+            task: WorkerTask::Reload,
+            ..
+        }
+    ));
+    assert_eq!(branch_references(&worker), vec!["PROJ-12"]);
+}
+
+#[test]
+fn a_detached_worker_does_not_hold_up_its_owner() {
+    let dir = repo();
+    let worker = spawn(dir.path());
+    worker.send(WorkerReq::Job(SLOW_JOB));
+    // Give the worker time to open the repository and start the job.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!worker.has_stopped());
+    let started = std::time::Instant::now();
+    worker.detach();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "detaching waited for the job: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_worker_whose_thread_ends_is_seen_as_stopped() {
+    let dir = repo();
+    let worker = spawn(dir.path());
+    worker.send(WorkerReq::Job(4));
+    assert!(matches!(next(&worker), Resp::JobDone(8)));
+    assert!(!worker.has_stopped());
+
+    worker.send(WorkerReq::Job(FAILING_JOB));
+    worker.send(WorkerReq::Job(5));
+    // Neither is answered, and waiting ends instead of hanging.
+    assert!(worker.recv().is_none());
+    let waited = std::time::Instant::now();
+    while !worker.has_stopped() {
+        assert!(waited.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(worker.try_recv().is_none());
+}
+
+/// The change list comes back before the stats of its files, and the stats when the
+/// frontend asks for them: the rows it names, in its order, under its sequence number.
+#[test]
+fn the_change_list_arrives_without_stats_and_they_are_computed_on_request() {
+    let dir = repo();
+    let worker = spawn(dir.path());
+    worker.send(WorkerReq::RefreshEntries {
+        seq: 1,
+        target: DiffTarget::BranchAndWorkingTree,
+    });
+    let Resp::Reloaded {
+        entries, summary, ..
+    } = next(&worker)
+    else {
+        panic!("the change list");
+    };
+    assert_eq!(summary.total_files, 2);
+    assert_eq!(summary.pending_stats, 2);
+    assert_eq!((summary.total_additions, summary.total_deletions), (0, 0));
+    assert!(entries.iter().all(|e| e.stat.stats_pending));
+    // What decides where a row is in the list is there from the start: its kind, its triage
+    // group (a binary file on disk is seen to be one) and its review status.
+    let blob = entries.iter().find(|e| e.stat.path == "blob.bin").unwrap();
+    assert!(blob.stat.is_binary);
+
+    // One row first, then both: a row that has its stats comes back as it is.
+    let lib = entries
+        .iter()
+        .find(|e| e.stat.path == "lib.rs")
+        .unwrap()
+        .stat
+        .clone();
+    worker.send(WorkerReq::CompleteStats {
+        seq: 5,
+        stats: vec![lib.clone()],
+    });
+    let Resp::StatsCompleted { seq, stats, error } = next(&worker) else {
+        panic!("the stats");
+    };
+    assert_eq!((seq, error), (5, None));
+    assert_eq!(stats.len(), 1);
+    assert!(!stats[0].stats_pending);
+    assert_eq!((stats[0].additions, stats[0].deletions), (4, 0));
+    assert_eq!(stats[0].net_diff_hash.len(), 64);
+
+    let done = stats[0].clone();
+    worker.send(WorkerReq::CompleteStats {
+        seq: 6,
+        stats: vec![blob.stat.clone(), done.clone()],
+    });
+    let Resp::StatsCompleted { seq, stats, error } = next(&worker) else {
+        panic!("the stats");
+    };
+    assert_eq!((seq, error), (6, None));
+    assert_eq!(stats[0].path, "blob.bin");
+    assert!(!stats[0].stats_pending && stats[0].is_binary);
+    assert_eq!(stats[1], done);
+
+    // A row whose file cannot be read stays pending, with the reason; the others are done.
+    let mut missing = lib.clone();
+    missing.old_oid = Some("3".repeat(40));
+    worker.send(WorkerReq::CompleteStats {
+        seq: 7,
+        stats: vec![missing, lib],
+    });
+    let Resp::StatsCompleted { seq, stats, error } = next(&worker) else {
+        panic!("the stats");
+    };
+    assert_eq!(seq, 7);
+    assert!(error.is_some());
+    assert!(stats[0].stats_pending);
+    assert_eq!(stats[1], done);
+}

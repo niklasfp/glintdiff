@@ -1,0 +1,217 @@
+//! `glintdiff-gui` — native GPU-rendered desktop branch review app using Anomaly Rune.
+//!
+//! Usage:
+//!   glintdiff-gui [--repo <PATH>] [--base <REF>] [--mode <MODE>] [--commit <REV>] [--pr <PR>] [--theme <THEME>] [--mcp] [RUNE_FLAGS...]
+//!
+//! `--repo`, `--base`, `--mode`, `--commit`, `--pr` and `--theme` are shared with `glintdiff`.
+//!
+//! Headless snapshot examples:
+//!   glintdiff-gui --repo . --snap diff.png --scene diff --theme dark --size 1320x820 --scale 2
+//!   glintdiff-gui --repo . --snap inspector.png --scene inspector --theme light --size 1320x820 --scale 2
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::AtomicBool;
+
+use glintdiff_core::cli_args::ReviewSelection;
+use glintdiff_core::config::AppConfig;
+use glintdiff_core::config_paths::ConfigPaths;
+use glintdiff_core::crash;
+use glintdiff_core::pull_request::open_pull_request;
+use glintdiff_core::theme::ThemeRegistry;
+use glintdiff_gui::cli::{self, Invocation};
+use glintdiff_gui::repository_ui::{FileMenu, menu_items};
+use glintdiff_gui::{AppState, GuiConfig, app_spec, login_env};
+use rune::{App, Titlebar};
+
+/// Reads the command line into the startup config, whether `--repo` named the repository, the
+/// flags for Rune, and whether to serve MCP.
+/// Prints the message and exits on `--help`, `--version` and invalid input.
+fn parse_args() -> (GuiConfig, bool, Vec<String>, bool) {
+    let Invocation {
+        selection,
+        mcp,
+        mut rune_args,
+    } = cli::parse(std::env::args_os().skip(1)).unwrap_or_else(|err| err.exit());
+
+    let repo_given = selection.repo.is_some();
+    let repo_path = selection.repo_path();
+    // Naming every field makes a switch added to the shared definition a compile error here
+    // until this app uses it.
+    let ReviewSelection {
+        repo: _,
+        base,
+        target,
+        pr,
+        theme,
+    } = selection;
+
+    // Forward binary dark/light polarity to Rune so headless `--snap` and window chrome match
+    // the requested preset or custom theme. It goes first so it stays ahead of a bare `--`.
+    if let Some(theme) = theme.as_deref()
+        && !theme.eq_ignore_ascii_case("auto")
+    {
+        let app_cfg = AppConfig::load_default().unwrap_or_default();
+        let reg = ThemeRegistry::load_default(&app_cfg);
+        let res = reg.resolve(theme, true, app_cfg.ui.theme_overrides.as_ref());
+        let polarity = res.theme.appearance.label().to_string();
+        rune_args.splice(0..0, ["--theme".to_string(), polarity]);
+    }
+
+    let mut cfg = GuiConfig {
+        repo_path,
+        cli_base: base,
+        target,
+        cli_theme: theme,
+        open_pr: None,
+    };
+    // `--pr`: a window opens at once and fetches the pull request in the background, where the
+    // fetch is shown and can be stopped. With no window to show it in (the MCP server, a
+    // headless render) it is fetched here, before anything else runs.
+    if let Some(reference) = pr {
+        if mcp || is_headless_invocation(&rune_args) {
+            // The MCP server has no window to say it in: like `glintdiff`, a run that reads
+            // the settings from where macOS kept them before says so on stderr. A headless
+            // render says it when its state is built, in `main`.
+            let paths = ConfigPaths::resolve();
+            if mcp && let Some(notice) = paths.moved_notice() {
+                eprintln!("note: {notice}");
+            }
+            let app_cfg = paths.load().unwrap_or_default();
+            eprintln!("Fetching pull request {reference}...");
+            match open_pull_request(
+                &cfg.repo_path,
+                &reference,
+                &app_cfg,
+                &AtomicBool::new(false),
+            ) {
+                Ok(opened) => {
+                    eprintln!("{}", opened.summary());
+                    cfg.target = opened.target;
+                }
+                Err(e) => {
+                    eprintln!("glintdiff-gui: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            cfg.open_pr = Some(reference);
+        }
+    }
+    (cfg, repo_given, rune_args, mcp)
+}
+
+fn empty_init() -> AppState {
+    unreachable!("App::init supplies the configured AppState")
+}
+
+fn is_headless_invocation(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap"
+                | "--scene"
+                | "--tree"
+                | "--trace"
+                | "--frames"
+                | "--strip"
+                | "--first-pixels"
+                | "--list-scenes"
+                | "--list-windows"
+                | "--html"
+        )
+    })
+}
+
+fn main() {
+    let (cfg, repo_given, rune_args, mcp_server) = parse_args();
+    let headless = is_headless_invocation(&rune_args);
+    // A panic from here on leaves a report the next start offers. A headless render is a
+    // developer's tool and the MCP server speaks to an agent on stderr; neither keeps one. The
+    // settings' environment may still change below (`login_env`), but when it does the
+    // process starts over and comes through here again.
+    if !headless && !mcp_server {
+        crash::install(
+            glintdiff_gui::crash_ui::CRASH_APP,
+            ConfigPaths::resolve()
+                .crash_dir()
+                .map(std::path::Path::to_path_buf),
+            None,
+        );
+        crash::note_repository_path(&cfg.repo_path);
+    }
+    if mcp_server {
+        // Headless: serve the review tools over stdio and never open a window.
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        if let Err(e) = glintdiff_mcp::run_stdio_server(
+            &cfg.repo_path,
+            cfg.cli_base.as_deref(),
+            &cfg.target,
+            std::io::BufReader::new(stdin.lock()),
+            stdout.lock(),
+        ) {
+            eprintln!("glintdiff-gui --mcp: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // Started from Finder or an application menu, the app first takes on the login shell's
+    // environment, before the window opens, a process is started or a secret is resolved. When
+    // that works the process starts over with it and never gets past this line; a start from a
+    // terminal goes straight on.
+    //
+    // Where the configuration lives depends on that environment (`XDG_CONFIG_HOME`,
+    // `GLINTDIFF_CONFIG`), so the settings the window runs with are read after this point, in
+    // `init` below. `parse_args` above reads them once before it, for the polarity of a
+    // `--theme`: when the process starts over, that is read again with the adopted environment,
+    // and when it does not, the environment is the one it was read with.
+    let environment_notice = if headless {
+        None
+    } else {
+        login_env::adopt_for_window()
+    };
+    let mut app = App::new(app_spec(empty_init)).titlebar(Titlebar::new(40.0));
+    for item in menu_items(&FileMenu::default()) {
+        app = app.menu_item(item);
+    }
+    let menu_handle = app.handle();
+    app.init(move || {
+        // In a window, repository work is answered in the background from the start: the
+        // first frame is drawn before the change list has arrived. A headless render
+        // waits for each answer, so it shows the result.
+        //
+        // A start that still reads the settings from where macOS kept them before says so:
+        // a window in its status bar, a headless render on stderr, so that its picture is
+        // the same wherever the settings are kept.
+        let mut state = if headless {
+            let state = AppState::from_config(cfg, false);
+            if let Some(notice) = state.config_paths.moved_notice() {
+                eprintln!("note: {notice}");
+            }
+            state
+        } else {
+            AppState::from_config_in_background(cfg, true).with_moved_settings_notice()
+        }
+        .with_startup_notice(environment_notice);
+        // Started from Finder or an application menu there is no repository to be in.
+        if !repo_given {
+            state = state.without_repo_argument();
+        }
+        // Only a real window remembers repositories and updates the native menu bar.
+        if !headless {
+            state = state.with_recent_repositories().with_crash_check();
+            let handle = menu_handle.clone();
+            state.set_menu_hook(Box::new(move |items| {
+                let _ = handle.set_menu(items);
+            }));
+        }
+        state
+    })
+    // Quitting normally: a panic this run had was caught, and is no crash.
+    .on_quit(|_: &mut AppState, _| crash::discard_reports_of_this_run())
+    .on_modifiers(|s: &mut AppState, mods, _| {
+        s.set_nav_modifier_held(mods.cmd || mods.ctrl);
+    })
+    .args(rune_args)
+    .run();
+}

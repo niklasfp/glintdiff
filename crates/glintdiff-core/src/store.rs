@@ -1,0 +1,3267 @@
+//! Concurrent WAL SQLite review state stored in `git_common_dir/.git/glintdiff.db`.
+//!
+//! Invariants enforced:
+//! - WAL mode + `busy_timeout` so linked worktrees, TUI, GUI, and MCP share state concurrently.
+//! - Never stores API tokens or secrets (assistant conversations hold message text only).
+//! - Human-owned comment resolution: agents may reply and mark comments `Addressed`, never `Resolved`.
+//! - Compressed `last_reviewed_snapshot` blobs (via pure-Rust `flate2` + `zlib-rs`) for
+//!   `Since Last Review Pass` interdiffs.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::MAX_FILE_BYTES;
+use crate::autolinks::{self, Autolink, ImportStats, Replaced, Upsert};
+use crate::error::{CoreError, Result};
+use crate::git::{FileStats, STATS_VERSION, StatsKey};
+use crate::providers::{IssueInfo, PullRequestInfo};
+use crate::references::IssuePin;
+
+const SCHEMA_VERSION: &str = "1";
+
+/// How long a statement waits for another process that holds the database's write lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a write to the stored diff stats waits for that lock. The stats can always be
+/// computed again, so such a write is dropped where a write of review state would wait.
+const DIFF_STAT_WRITE_WAIT: Duration = Duration::from_millis(50);
+
+/// Days stored diff stats are kept after they were last used.
+const DIFF_STAT_KEEP_DAYS: i64 = 30;
+
+/// Stats that are read have their day of last use written again only when the stored day is
+/// this old, so a launch that only reads does not write.
+const DIFF_STAT_TOUCH_DAYS: i64 = 7;
+
+/// `meta` key holding the day stored diff stats were last pruned.
+const DIFF_STAT_PRUNED_DAY_KEY: &str = "diff_stat_cache_pruned_day";
+
+const DIFF_STAT_FLAG_BINARY: i64 = 1;
+const DIFF_STAT_FLAG_TRUNCATED: i64 = 2;
+
+/// Stored review status for a file or individual hunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStatus {
+    #[default]
+    Unreviewed,
+    Reviewed,
+    Flagged,
+    Question,
+}
+
+impl ReviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreviewed => "unreviewed",
+            Self::Reviewed => "reviewed",
+            Self::Flagged => "flagged",
+            Self::Question => "question",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "reviewed" => Self::Reviewed,
+            "flagged" => Self::Flagged,
+            "question" => Self::Question,
+            _ => Self::Unreviewed,
+        }
+    }
+
+    /// Cycles status interactively (`Unreviewed -> Reviewed -> Flagged -> Question -> Unreviewed`).
+    pub fn next(self) -> Self {
+        match self {
+            Self::Unreviewed => Self::Reviewed,
+            Self::Reviewed => Self::Flagged,
+            Self::Flagged => Self::Question,
+            Self::Question => Self::Unreviewed,
+        }
+    }
+}
+
+/// Effective display status of a file or hunk after comparing against current diff hashes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DerivedStatus {
+    Unreviewed,
+    Reviewed,
+    Stale,
+    Flagged,
+    Question,
+}
+
+impl DerivedStatus {
+    pub fn is_attention_needed(self) -> bool {
+        matches!(self, Self::Stale | Self::Flagged | Self::Question)
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Unreviewed => " ",
+            Self::Reviewed => "✓",
+            Self::Stale => "↻",
+            Self::Flagged => "!",
+            Self::Question => "?",
+        }
+    }
+}
+
+/// Review session metadata stored in `review_sessions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSession {
+    pub id: i64,
+    pub branch_name: String,
+    pub base_ref_override: Option<String>,
+    pub merge_base_oid: Option<String>,
+    pub last_head_oid: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Stored per-file review record from `file_reviews`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReviewRecord {
+    pub session_id: i64,
+    pub path: String,
+    pub status: ReviewStatus,
+    pub net_diff_hash: String,
+    pub last_reviewed_blob_oid: Option<String>,
+    pub has_snapshot: bool,
+    pub reviewed_at: DateTime<Utc>,
+}
+
+/// Stored per-hunk review record from `hunk_reviews`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HunkReviewRecord {
+    pub session_id: i64,
+    pub path: String,
+    pub hunk_hash: String,
+    pub status: ReviewStatus,
+    pub reviewed_at: DateTime<Utc>,
+}
+
+/// Comment anchor granularity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorKind {
+    Branch,
+    File,
+    Hunk,
+    Line,
+    Range,
+}
+
+impl AnchorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::File => "file",
+            Self::Hunk => "hunk",
+            Self::Line => "line",
+            Self::Range => "range",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "branch" => Self::Branch,
+            "file" => Self::File,
+            "hunk" => Self::Hunk,
+            "range" => Self::Range,
+            _ => Self::Line,
+        }
+    }
+}
+
+/// Diff side for line/range anchored comments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffSide {
+    Old,
+    #[default]
+    New,
+}
+
+impl DiffSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Old => "old",
+            Self::New => "new",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "old" => Self::Old,
+            _ => Self::New,
+        }
+    }
+}
+
+/// Comment severity / intent tag (`change` is the default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentTag {
+    Blocker,
+    #[default]
+    Change,
+    Question,
+    Nit,
+}
+
+impl CommentTag {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocker => "blocker",
+            Self::Change => "change",
+            Self::Question => "question",
+            Self::Nit => "nit",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "blocker" => Self::Blocker,
+            "question" => Self::Question,
+            "nit" => Self::Nit,
+            _ => Self::Change,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Blocker => Self::Change,
+            Self::Change => Self::Question,
+            Self::Question => Self::Nit,
+            Self::Nit => Self::Blocker,
+        }
+    }
+}
+
+/// Lifecycle state of a review comment (`Open -> Addressed -> Resolved`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentState {
+    #[default]
+    Open,
+    Addressed,
+    Resolved,
+}
+
+impl CommentState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Addressed => "addressed",
+            Self::Resolved => "resolved",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "addressed" => Self::Addressed,
+            "resolved" => Self::Resolved,
+            _ => Self::Open,
+        }
+    }
+}
+
+/// Author type for comment replies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorKind {
+    Human,
+    Agent,
+    Github,
+}
+
+impl AuthorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+            Self::Github => "github",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "agent" => Self::Agent,
+            "github" => Self::Github,
+            _ => Self::Human,
+        }
+    }
+}
+
+/// Reply attached to a review comment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentReply {
+    pub id: i64,
+    pub comment_id: i64,
+    pub author_kind: AuthorKind,
+    pub author_name: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Review comment anchored to a branch, file, hunk, line, or range.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewComment {
+    pub id: i64,
+    pub session_id: i64,
+    pub path: Option<String>,
+    pub anchor_kind: AnchorKind,
+    pub side: DiffSide,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub hunk_hash: Option<String>,
+    pub tag: CommentTag,
+    pub state: CommentState,
+    pub body: String,
+    pub snippet: Option<String>,
+    pub github_comment_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub replies: Vec<CommentReply>,
+}
+
+/// Canned comments on `path` as a whole for headless scenes and tests: an open one, and one an
+/// agent answered and marked addressed. Nothing is stored, and their ids are negative, which
+/// no stored comment's is, so an action on one of them changes nothing.
+#[doc(hidden)]
+pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
+    let at = DateTime::<Utc>::UNIX_EPOCH;
+    let comment = |id: i64, tag: CommentTag, state: CommentState, body: &str| ReviewComment {
+        id,
+        session_id: 0,
+        path: Some(path.to_string()),
+        anchor_kind: AnchorKind::File,
+        side: DiffSide::New,
+        start_line: None,
+        end_line: None,
+        hunk_hash: None,
+        tag,
+        state,
+        body: body.to_string(),
+        snippet: None,
+        github_comment_id: None,
+        created_at: at,
+        updated_at: at,
+        replies: Vec::new(),
+    };
+    let mut answered = comment(
+        -2,
+        CommentTag::Change,
+        CommentState::Addressed,
+        "Please export this at twice the size as well.",
+    );
+    answered.replies.push(CommentReply {
+        id: -1,
+        comment_id: answered.id,
+        author_kind: AuthorKind::Agent,
+        author_name: "assistant".to_string(),
+        body: "Added in the next commit.".to_string(),
+        created_at: at,
+    });
+    vec![
+        comment(
+            -1,
+            CommentTag::Question,
+            CommentState::Open,
+            "Is this the final artwork, or a placeholder?",
+        ),
+        answered,
+    ]
+}
+
+/// Canned comments on `path` whose bodies are Markdown, for scenes and tests of how a body is
+/// drawn: a list, code, an alert and a reference in the comment, a code block in the agent's
+/// reply. Nothing is stored, and their ids are negative, like [`sample_file_comments`].
+#[doc(hidden)]
+pub fn sample_markdown_comments(path: &str) -> Vec<ReviewComment> {
+    let at = DateTime::<Utc>::UNIX_EPOCH;
+    let mut comment = ReviewComment {
+        id: -3,
+        session_id: 0,
+        path: Some(path.to_string()),
+        anchor_kind: AnchorKind::File,
+        side: DiffSide::New,
+        start_line: None,
+        end_line: None,
+        hunk_hash: None,
+        tag: CommentTag::Change,
+        state: CommentState::Addressed,
+        body: SAMPLE_MARKDOWN_COMMENT.to_string(),
+        snippet: None,
+        github_comment_id: None,
+        created_at: at,
+        updated_at: at,
+        replies: Vec::new(),
+    };
+    comment.replies.push(CommentReply {
+        id: -3,
+        comment_id: comment.id,
+        author_kind: AuthorKind::Agent,
+        author_name: "assistant".to_string(),
+        body:
+            "Renamed in the next commit:\n\n```rust\npub fn parse_config(text: &str) -> Config\n```"
+                .to_string(),
+        created_at: at,
+    });
+    vec![comment]
+}
+
+/// Canned comments anchored in each way a list says where a comment is: on line `line` of
+/// `path`, on a range of its old side, on `path` as a whole, on the branch, and on a file
+/// that is not among any review's changes. For the scenes of the Comments tab. Nothing is
+/// stored, and their ids are negative, like [`sample_file_comments`].
+#[doc(hidden)]
+pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
+    let at = DateTime::<Utc>::UNIX_EPOCH;
+    let comment = |id: i64,
+                   path: Option<&str>,
+                   (anchor_kind, side): (AnchorKind, DiffSide),
+                   lines: Option<(u32, u32)>,
+                   tag: CommentTag,
+                   body: &str| ReviewComment {
+        id,
+        session_id: 0,
+        path: path.map(str::to_string),
+        anchor_kind,
+        side,
+        start_line: lines.map(|l| l.0),
+        end_line: lines.map(|l| l.1),
+        hunk_hash: None,
+        tag,
+        state: CommentState::Open,
+        body: body.to_string(),
+        snippet: None,
+        github_comment_id: None,
+        created_at: at,
+        updated_at: at,
+        replies: Vec::new(),
+    };
+    let new_line = (AnchorKind::Line, DiffSide::New);
+    vec![
+        comment(
+            -21,
+            Some(path),
+            new_line,
+            Some((line, line)),
+            CommentTag::Blocker,
+            "This can overflow for large inputs.",
+        ),
+        comment(
+            -22,
+            Some(path),
+            (AnchorKind::Range, DiffSide::Old),
+            Some((line, line + 2)),
+            CommentTag::Question,
+            "Why did these lines go?",
+        ),
+        comment(
+            -23,
+            Some(path),
+            (AnchorKind::File, DiffSide::New),
+            None,
+            CommentTag::Nit,
+            "The module docs could say what this file is for.",
+        ),
+        comment(
+            -24,
+            Some("src/removed_since.rs"),
+            new_line,
+            Some((12, 12)),
+            CommentTag::Change,
+            "The file this was on is not among the changes any more.",
+        ),
+        comment(
+            -25,
+            None,
+            (AnchorKind::Branch, DiffSide::New),
+            None,
+            CommentTag::Change,
+            "Split this branch before it is merged.",
+        ),
+    ]
+}
+
+const SAMPLE_MARKDOWN_COMMENT: &str = "\
+Rename `parse` to `parse_config`:
+
+- it reads the file **and** checks it
+- see [the guide](https://example.com/guide)
+
+> [!WARNING]
+> Plugins still call the old name; see #37.";
+
+/// Input payload for creating a new review comment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewComment {
+    pub session_id: i64,
+    pub path: Option<String>,
+    pub anchor_kind: AnchorKind,
+    pub side: DiffSide,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub hunk_hash: Option<String>,
+    pub tag: CommentTag,
+    pub body: String,
+    pub snippet: Option<String>,
+}
+
+/// Decision state of an agent-proposed draft comment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalState {
+    /// Waiting for the reviewer to accept or dismiss it.
+    #[default]
+    Pending,
+    /// Promoted to a local review comment by the reviewer.
+    Accepted,
+    /// Rejected by the reviewer.
+    Dismissed,
+}
+
+impl ProposalState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "accepted" => Self::Accepted,
+            "dismissed" => Self::Dismissed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// Draft review comment suggested by an agent. It becomes a real [`ReviewComment`] only when
+/// the reviewer accepts it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentProposal {
+    pub id: i64,
+    pub session_id: i64,
+    pub path: Option<String>,
+    pub anchor_kind: AnchorKind,
+    pub side: DiffSide,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub hunk_hash: Option<String>,
+    pub tag: CommentTag,
+    pub body: String,
+    pub snippet: Option<String>,
+    pub author_name: String,
+    pub state: ProposalState,
+    /// Review comment created when the proposal was accepted.
+    pub comment_id: Option<i64>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl CommentProposal {
+    /// `path:line` (or `path`, or `(branch)`) label for the proposal's anchor.
+    pub fn location(&self) -> String {
+        match (self.path.as_deref(), self.start_line) {
+            (Some(path), Some(line)) => format!("{path}:{line}"),
+            (Some(path), None) => path.to_string(),
+            _ => "(branch)".to_string(),
+        }
+    }
+}
+
+/// One persisted assistant conversation message (`content_json` holds message text and tool
+/// activity, never credentials).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAssistantMessage {
+    pub id: i64,
+    pub role: String,
+    pub content_json: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Derived hunk-level review summary for a single file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHunkProgress {
+    pub total_hunks: usize,
+    pub reviewed_hunks: usize,
+    pub stale_hunks: usize,
+    pub flagged_hunks: usize,
+    pub question_hunks: usize,
+}
+
+/// Embedded WAL SQLite store backed by `<git_common_dir>/glintdiff.db`.
+pub struct ReviewStore {
+    conn: Connection,
+}
+
+impl ReviewStore {
+    /// Opens (or creates) the SQLite database at `path` with WAL mode and `busy_timeout`.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::configure_and_migrate(conn)
+    }
+
+    /// Opens an in-memory SQLite store (useful for tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::configure_and_migrate(conn)
+    }
+
+    /// Standard database path inside `git_common_dir` (`.git/glintdiff.db`).
+    pub fn default_db_path(git_common_dir: &Path) -> std::path::PathBuf {
+        git_common_dir.join("glintdiff.db")
+    }
+
+    fn configure_and_migrate(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            ",
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS review_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                branch_name TEXT NOT NULL UNIQUE,
+                base_ref_override TEXT,
+                merge_base_oid TEXT,
+                last_head_oid TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS file_reviews (
+                session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                status TEXT NOT NULL,
+                net_diff_hash TEXT NOT NULL,
+                last_reviewed_blob_oid TEXT,
+                last_reviewed_snapshot BLOB,
+                reviewed_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, path)
+            );
+
+            CREATE TABLE IF NOT EXISTS hunk_reviews (
+                session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                hunk_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reviewed_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, path, hunk_hash)
+            );
+
+            CREATE TABLE IF NOT EXISTS review_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                path TEXT,
+                anchor_kind TEXT NOT NULL,
+                side TEXT NOT NULL,
+                start_line INTEGER,
+                end_line INTEGER,
+                hunk_hash TEXT,
+                tag TEXT NOT NULL,
+                state TEXT NOT NULL,
+                body TEXT NOT NULL,
+                snippet TEXT,
+                github_comment_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_review_comments_session_path
+                ON review_comments(session_id, path);
+
+            CREATE TABLE IF NOT EXISTS comment_replies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                comment_id INTEGER NOT NULL REFERENCES review_comments(id) ON DELETE CASCADE,
+                author_kind TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_comment_replies_comment_id
+                ON comment_replies(comment_id);
+
+            CREATE TABLE IF NOT EXISTS pr_cache (
+                session_id INTEGER PRIMARY KEY REFERENCES review_sessions(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                pr_number INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                base_ref TEXT NOT NULL,
+                head_ref TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL,
+                checks_json TEXT NOT NULL,
+                threads_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS comment_proposals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                path TEXT,
+                anchor_kind TEXT NOT NULL,
+                side TEXT NOT NULL,
+                start_line INTEGER,
+                end_line INTEGER,
+                hunk_hash TEXT,
+                tag TEXT NOT NULL,
+                body TEXT NOT NULL,
+                snippet TEXT,
+                author_name TEXT NOT NULL,
+                state TEXT NOT NULL,
+                comment_id INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_comment_proposals_session_state
+                ON comment_proposals(session_id, state);
+
+            CREATE TABLE IF NOT EXISTS assistant_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                content_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_assistant_messages_session
+                ON assistant_messages(session_id, id);
+
+            CREATE TABLE IF NOT EXISTS issue_cache (
+                issue_key TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                description_md TEXT NOT NULL,
+                acceptance_criteria_md TEXT,
+                linked_docs_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS autolinks (
+                key_prefix TEXT PRIMARY KEY COLLATE NOCASE,
+                url_template TEXT NOT NULL,
+                is_alphanumeric INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS session_issue_pins (
+                session_id INTEGER PRIMARY KEY REFERENCES review_sessions(id) ON DELETE CASCADE,
+                mode TEXT NOT NULL,
+                issue_key TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS diff_stat_cache (
+                version INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                old_oid BLOB NOT NULL,
+                new_oid BLOB NOT NULL,
+                variant INTEGER NOT NULL,
+                additions INTEGER NOT NULL,
+                deletions INTEGER NOT NULL,
+                flags INTEGER NOT NULL,
+                old_size INTEGER NOT NULL,
+                new_size INTEGER NOT NULL,
+                net_diff_hash BLOB NOT NULL,
+                used_day INTEGER NOT NULL,
+                PRIMARY KEY (version, path, old_oid, new_oid, variant)
+            ) WITHOUT ROWID;
+            ",
+        )?;
+
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA_VERSION],
+        )?;
+
+        Ok(Self { conn })
+    }
+
+    /// Reads the stored stats of `keys`, in their order: `None` for no key and for a key with
+    /// nothing stored.
+    ///
+    /// Never an error. Stats can be computed again, so whatever cannot be read (a row that
+    /// is not what this version wrote, a database that is locked or damaged) reads as nothing
+    /// stored.
+    pub fn get_diff_stats(&self, keys: &[Option<StatsKey>]) -> Vec<Option<FileStats>> {
+        self.get_diff_stats_on(keys, today())
+    }
+
+    fn get_diff_stats_on(&self, keys: &[Option<StatsKey>], today: i64) -> Vec<Option<FileStats>> {
+        let mut out: Vec<Option<FileStats>> = vec![None; keys.len()];
+        if keys.iter().all(Option::is_none) {
+            return out;
+        }
+        // One read transaction for all lookups: one consistent view, and no lock taken and
+        // released per key.
+        let tx = self.conn.unchecked_transaction().ok();
+        let mut aged: Vec<&StatsKey> = Vec::new();
+        {
+            let Ok(mut stmt) = self.conn.prepare_cached(
+                "SELECT additions, deletions, flags, old_size, new_size, net_diff_hash, used_day
+                 FROM diff_stat_cache
+                 WHERE version = ?1 AND path = ?2 AND old_oid = ?3 AND new_oid = ?4 AND variant = ?5",
+            ) else {
+                return out;
+            };
+            for (slot, key) in out.iter_mut().zip(keys) {
+                let Some(key) = key else {
+                    continue;
+                };
+                let Some((old_oid, new_oid)) = diff_stat_key_ids(key) else {
+                    continue;
+                };
+                let row = stmt
+                    .query_row(
+                        params![STATS_VERSION, key.path, old_oid, new_oid, key.exact_rename],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                                row.get::<_, i64>(3)?,
+                                row.get::<_, i64>(4)?,
+                                row.get::<_, Vec<u8>>(5)?,
+                                row.get::<_, i64>(6)?,
+                            ))
+                        },
+                    )
+                    .ok();
+                let Some((additions, deletions, flags, old_size, new_size, hash, used_day)) = row
+                else {
+                    continue;
+                };
+                let Some(stats) =
+                    diff_stat_from_row(additions, deletions, flags, old_size, new_size, &hash)
+                else {
+                    continue;
+                };
+                *slot = Some(stats);
+                if used_day < today - DIFF_STAT_TOUCH_DAYS {
+                    aged.push(key);
+                }
+            }
+        }
+        drop(tx);
+
+        if !aged.is_empty() {
+            self.quick_write(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "UPDATE diff_stat_cache SET used_day = ?1
+                     WHERE version = ?2 AND path = ?3 AND old_oid = ?4 AND new_oid = ?5 AND variant = ?6",
+                )?;
+                for key in aged {
+                    if let Some((old_oid, new_oid)) = diff_stat_key_ids(key) {
+                        stmt.execute(params![
+                            today,
+                            STATS_VERSION,
+                            key.path,
+                            old_oid,
+                            new_oid,
+                            key.exact_rename
+                        ])?;
+                    }
+                }
+                Ok(())
+            });
+        }
+        out
+    }
+
+    /// Stores computed stats under their keys and returns how many were written.
+    ///
+    /// Best effort, never an error: when another process holds the write lock for longer than
+    /// a moment, or the database cannot be written, nothing is stored and 0 is returned. The
+    /// stats are then computed again next time. A stored row is a pure function of its key, so
+    /// two processes storing the same key store the same row.
+    ///
+    /// Once a day this also deletes stats that were not used for `DIFF_STAT_KEEP_DAYS` days.
+    /// It touches this one table (and the day it ran in `meta`), never review state.
+    pub fn put_diff_stats(&self, entries: &[(StatsKey, FileStats)]) -> usize {
+        self.put_diff_stats_on(entries, today())
+    }
+
+    fn put_diff_stats_on(&self, entries: &[(StatsKey, FileStats)], today: i64) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        self.quick_write(|conn| {
+            let mut written = 0usize;
+            {
+                let mut stmt = conn.prepare_cached(
+                    "INSERT OR REPLACE INTO diff_stat_cache
+                        (version, path, old_oid, new_oid, variant, additions, deletions, flags,
+                         old_size, new_size, net_diff_hash, used_day)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?;
+                for (key, stats) in entries {
+                    let (Some((old_oid, new_oid)), Some(row)) =
+                        (diff_stat_key_ids(key), diff_stat_to_row(stats))
+                    else {
+                        continue;
+                    };
+                    let (additions, deletions, flags, old_size, new_size, hash) = row;
+                    written += stmt.execute(params![
+                        STATS_VERSION,
+                        key.path,
+                        old_oid,
+                        new_oid,
+                        key.exact_rename,
+                        additions,
+                        deletions,
+                        flags,
+                        old_size,
+                        new_size,
+                        hash,
+                        today
+                    ])?;
+                }
+            }
+            let pruned_day: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![DIFF_STAT_PRUNED_DAY_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if pruned_day.as_deref() != Some(today.to_string().as_str()) {
+                conn.execute(
+                    "DELETE FROM diff_stat_cache WHERE used_day < ?1",
+                    params![today - DIFF_STAT_KEEP_DAYS],
+                )?;
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![DIFF_STAT_PRUNED_DAY_KEY, today.to_string()],
+                )?;
+            }
+            Ok(written)
+        })
+        .unwrap_or(0)
+    }
+
+    /// Runs `work` in a write transaction that gives up after `DIFF_STAT_WRITE_WAIT` when
+    /// another process holds the write lock, instead of waiting as long as review state does.
+    /// `None` when the lock was not free or `work` failed; nothing is written then.
+    fn quick_write<T>(&self, work: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
+        let _ = self.conn.busy_timeout(DIFF_STAT_WRITE_WAIT);
+        let result = self
+            .conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .and_then(|()| {
+                let done = work(&self.conn).and_then(|value| {
+                    self.conn.execute_batch("COMMIT")?;
+                    Ok(value)
+                });
+                if done.is_err() {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                done
+            })
+            .ok();
+        let _ = self.conn.busy_timeout(BUSY_TIMEOUT);
+        result
+    }
+
+    /// Gets or creates the review session for `branch_name`, updating its latest OIDs.
+    pub fn ensure_session(
+        &self,
+        branch_name: &str,
+        merge_base_oid: Option<&str>,
+        head_oid: Option<&str>,
+    ) -> Result<ReviewSession> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO review_sessions (branch_name, merge_base_oid, last_head_oid, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(branch_name) DO UPDATE SET
+                merge_base_oid = COALESCE(excluded.merge_base_oid, review_sessions.merge_base_oid),
+                last_head_oid = COALESCE(excluded.last_head_oid, review_sessions.last_head_oid),
+                updated_at = excluded.updated_at",
+            params![branch_name, merge_base_oid, head_oid, now],
+        )?;
+
+        self.get_session_by_branch(branch_name)?
+            .ok_or_else(|| CoreError::NotFound(format!("session for branch {branch_name}")))
+    }
+
+    /// Fetches a review session by branch name, if one exists.
+    pub fn get_session_by_branch(&self, branch_name: &str) -> Result<Option<ReviewSession>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, branch_name, base_ref_override, merge_base_oid, last_head_oid, created_at, updated_at
+             FROM review_sessions WHERE branch_name = ?1",
+        )?;
+        stmt.query_row(params![branch_name], |row| {
+            Ok(ReviewSession {
+                id: row.get(0)?,
+                branch_name: row.get(1)?,
+                base_ref_override: row.get(2)?,
+                merge_base_oid: row.get(3)?,
+                last_head_oid: row.get(4)?,
+                created_at: parse_ts(&row.get::<_, String>(5)?),
+                updated_at: parse_ts(&row.get::<_, String>(6)?),
+            })
+        })
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Saves or clears a per-branch base ref override.
+    pub fn set_base_ref_override(&self, session_id: i64, base_ref: Option<&str>) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE review_sessions SET base_ref_override = ?1, updated_at = ?2 WHERE id = ?3",
+            params![base_ref, now, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Records the review status of a whole file, optionally storing a compressed snapshot
+    /// for `Since Last Review Pass` interdiffs.
+    pub fn set_file_review(
+        &self,
+        session_id: i64,
+        path: &str,
+        status: ReviewStatus,
+        net_diff_hash: &str,
+        blob_oid: Option<&str>,
+        snapshot_bytes: Option<&[u8]>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let compressed = match snapshot_bytes {
+            Some(bytes) if bytes.len() <= MAX_FILE_BYTES => Some(compress_snapshot(bytes)?),
+            _ => None,
+        };
+        self.conn.execute(
+            "INSERT INTO file_reviews
+                (session_id, path, status, net_diff_hash, last_reviewed_blob_oid, last_reviewed_snapshot, reviewed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(session_id, path) DO UPDATE SET
+                status = excluded.status,
+                net_diff_hash = excluded.net_diff_hash,
+                last_reviewed_blob_oid = COALESCE(excluded.last_reviewed_blob_oid, file_reviews.last_reviewed_blob_oid),
+                last_reviewed_snapshot = COALESCE(excluded.last_reviewed_snapshot, file_reviews.last_reviewed_snapshot),
+                reviewed_at = excluded.reviewed_at",
+            params![
+                session_id,
+                path,
+                status.as_str(),
+                net_diff_hash,
+                blob_oid,
+                compressed,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads all `file_reviews` records for a session, keyed by path.
+    pub fn list_file_reviews(&self, session_id: i64) -> Result<HashMap<String, FileReviewRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, path, status, net_diff_hash, last_reviewed_blob_oid,
+                    last_reviewed_snapshot IS NOT NULL, reviewed_at
+             FROM file_reviews WHERE session_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(FileReviewRecord {
+                session_id: row.get(0)?,
+                path: row.get(1)?,
+                status: ReviewStatus::parse(&row.get::<_, String>(2)?),
+                net_diff_hash: row.get(3)?,
+                last_reviewed_blob_oid: row.get(4)?,
+                has_snapshot: row.get::<_, i64>(5)? != 0,
+                reviewed_at: parse_ts(&row.get::<_, String>(6)?),
+            })
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let rec = row?;
+            map.insert(rec.path.clone(), rec);
+        }
+        Ok(map)
+    }
+
+    /// Loads and decompresses the last-reviewed blob snapshot for `path`, if stored.
+    pub fn load_file_snapshot(&self, session_id: i64, path: &str) -> Result<Option<Vec<u8>>> {
+        let raw: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT last_reviewed_snapshot FROM file_reviews WHERE session_id = ?1 AND path = ?2",
+                params![session_id, path],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        match raw {
+            Some(bytes) => Ok(Some(decompress_snapshot(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Sets the review status for a single hunk identified by its content hash.
+    pub fn set_hunk_review(
+        &self,
+        session_id: i64,
+        path: &str,
+        hunk_hash: &str,
+        status: ReviewStatus,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO hunk_reviews (session_id, path, hunk_hash, status, reviewed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id, path, hunk_hash) DO UPDATE SET
+                status = excluded.status,
+                reviewed_at = excluded.reviewed_at",
+            params![session_id, path, hunk_hash, status.as_str(), now],
+        )?;
+        Ok(())
+    }
+
+    /// Marks all provided hunk hashes for `path` with `status` in one transaction.
+    pub fn set_all_hunks_review(
+        &self,
+        session_id: i64,
+        path: &str,
+        hunk_hashes: &[&str],
+        status: ReviewStatus,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        for hash in hunk_hashes {
+            tx.execute(
+                "INSERT INTO hunk_reviews (session_id, path, hunk_hash, status, reviewed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(session_id, path, hunk_hash) DO UPDATE SET
+                    status = excluded.status,
+                    reviewed_at = excluded.reviewed_at",
+                params![session_id, path, hash, status.as_str(), now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads hunk review statuses for a single file, keyed by `hunk_hash`.
+    pub fn list_hunk_reviews(
+        &self,
+        session_id: i64,
+        path: &str,
+    ) -> Result<HashMap<String, ReviewStatus>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT hunk_hash, status FROM hunk_reviews WHERE session_id = ?1 AND path = ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, path], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ReviewStatus::parse(&row.get::<_, String>(1)?),
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (hash, status) = row?;
+            out.insert(hash, status);
+        }
+        Ok(out)
+    }
+
+    /// Creates a new review comment and returns the persisted `ReviewComment`.
+    pub fn add_comment(&self, input: &NewComment) -> Result<ReviewComment> {
+        let body = input.body.trim();
+        if body.is_empty() {
+            return Err(CoreError::InvalidOperation(
+                "comment body cannot be empty".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO review_comments
+                (session_id, path, anchor_kind, side, start_line, end_line, hunk_hash, tag, state, body, snippet, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10, ?11, ?11)",
+            params![
+                input.session_id,
+                input.path,
+                input.anchor_kind.as_str(),
+                input.side.as_str(),
+                input.start_line,
+                input.end_line,
+                input.hunk_hash,
+                input.tag.as_str(),
+                body,
+                input.snippet,
+                now_str
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(ReviewComment {
+            id,
+            session_id: input.session_id,
+            path: input.path.clone(),
+            anchor_kind: input.anchor_kind,
+            side: input.side,
+            start_line: input.start_line,
+            end_line: input.end_line,
+            hunk_hash: input.hunk_hash.clone(),
+            tag: input.tag,
+            state: CommentState::Open,
+            body: body.to_string(),
+            snippet: input.snippet.clone(),
+            github_comment_id: None,
+            created_at: now,
+            updated_at: now,
+            replies: Vec::new(),
+        })
+    }
+
+    /// Adds a reply to an existing review comment.
+    pub fn add_reply(
+        &self,
+        comment_id: i64,
+        author_kind: AuthorKind,
+        author_name: &str,
+        body: &str,
+    ) -> Result<CommentReply> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Err(CoreError::InvalidOperation(
+                "reply body cannot be empty".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO comment_replies (comment_id, author_kind, author_name, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![comment_id, author_kind.as_str(), author_name, body, now_str],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "UPDATE review_comments SET updated_at = ?1 WHERE id = ?2",
+            params![now_str, comment_id],
+        )?;
+        Ok(CommentReply {
+            id,
+            comment_id,
+            author_kind,
+            author_name: author_name.to_string(),
+            body: body.to_string(),
+            created_at: now,
+        })
+    }
+
+    /// Marks a comment `Addressed` (permitted for both MCP coding agents and humans).
+    pub fn mark_comment_addressed(&self, comment_id: i64) -> Result<()> {
+        self.update_comment_state(comment_id, CommentState::Addressed)
+    }
+
+    /// Marks a comment `Resolved` (**human-only** — MCP agents must never call this).
+    pub fn resolve_comment_by_human(&self, comment_id: i64) -> Result<()> {
+        self.update_comment_state(comment_id, CommentState::Resolved)
+    }
+
+    /// Reopens a previously addressed or resolved comment.
+    pub fn reopen_comment(&self, comment_id: i64) -> Result<()> {
+        self.update_comment_state(comment_id, CommentState::Open)
+    }
+
+    /// Deletes a comment (human UI action).
+    pub fn delete_comment(&self, comment_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM review_comments WHERE id = ?1",
+            params![comment_id],
+        )?;
+        Ok(())
+    }
+
+    fn update_comment_state(&self, comment_id: i64, state: CommentState) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let updated = self.conn.execute(
+            "UPDATE review_comments SET state = ?1, updated_at = ?2 WHERE id = ?3",
+            params![state.as_str(), now, comment_id],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!("comment #{comment_id}")));
+        }
+        Ok(())
+    }
+
+    /// Lists all review comments (with replies) for a session, optionally filtered by path.
+    pub fn list_comments(
+        &self,
+        session_id: i64,
+        path_filter: Option<&str>,
+    ) -> Result<Vec<ReviewComment>> {
+        let mut comments = Vec::new();
+        let sql = if path_filter.is_some() {
+            "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
+                    tag, state, body, snippet, github_comment_id, created_at, updated_at
+             FROM review_comments
+             WHERE session_id = ?1 AND path = ?2
+             ORDER BY COALESCE(start_line, 0) ASC, id ASC"
+        } else {
+            "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
+                    tag, state, body, snippet, github_comment_id, created_at, updated_at
+             FROM review_comments
+             WHERE session_id = ?1
+             ORDER BY path ASC, COALESCE(start_line, 0) ASC, id ASC"
+        };
+
+        let mut stmt = self.conn.prepare(sql)?;
+        let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ReviewComment> {
+            Ok(ReviewComment {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                path: row.get(2)?,
+                anchor_kind: AnchorKind::parse(&row.get::<_, String>(3)?),
+                side: DiffSide::parse(&row.get::<_, String>(4)?),
+                start_line: row.get(5)?,
+                end_line: row.get(6)?,
+                hunk_hash: row.get(7)?,
+                tag: CommentTag::parse(&row.get::<_, String>(8)?),
+                state: CommentState::parse(&row.get::<_, String>(9)?),
+                body: row.get(10)?,
+                snippet: row.get(11)?,
+                github_comment_id: row.get(12)?,
+                created_at: parse_ts(&row.get::<_, String>(13)?),
+                updated_at: parse_ts(&row.get::<_, String>(14)?),
+                replies: Vec::new(),
+            })
+        };
+
+        if let Some(p) = path_filter {
+            for row in stmt.query_map(params![session_id, p], mapper)? {
+                comments.push(row?);
+            }
+        } else {
+            for row in stmt.query_map(params![session_id], mapper)? {
+                comments.push(row?);
+            }
+        }
+
+        if comments.is_empty() {
+            return Ok(comments);
+        }
+
+        let mut reply_stmt = self.conn.prepare(
+            "SELECT id, comment_id, author_kind, author_name, body, created_at
+             FROM comment_replies
+             WHERE comment_id = ?1
+             ORDER BY id ASC",
+        )?;
+        for comment in &mut comments {
+            let replies = reply_stmt.query_map(params![comment.id], |row| {
+                Ok(CommentReply {
+                    id: row.get(0)?,
+                    comment_id: row.get(1)?,
+                    author_kind: AuthorKind::parse(&row.get::<_, String>(2)?),
+                    author_name: row.get(3)?,
+                    body: row.get(4)?,
+                    created_at: parse_ts(&row.get::<_, String>(5)?),
+                })
+            })?;
+            for r in replies {
+                comment.replies.push(r?);
+            }
+        }
+
+        Ok(comments)
+    }
+
+    /// Records an agent-proposed draft comment. Nothing is added to the review until the
+    /// reviewer accepts it with [`Self::accept_comment_proposal`].
+    pub fn add_comment_proposal(
+        &self,
+        input: &NewComment,
+        author_name: &str,
+    ) -> Result<CommentProposal> {
+        let body = input.body.trim();
+        if body.is_empty() {
+            return Err(CoreError::InvalidOperation(
+                "proposed comment body cannot be empty".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO comment_proposals
+                (session_id, path, anchor_kind, side, start_line, end_line, hunk_hash, tag, body,
+                 snippet, author_name, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?12)",
+            params![
+                input.session_id,
+                input.path,
+                input.anchor_kind.as_str(),
+                input.side.as_str(),
+                input.start_line,
+                input.end_line,
+                input.hunk_hash,
+                input.tag.as_str(),
+                body,
+                input.snippet,
+                author_name,
+                now_str
+            ],
+        )?;
+        Ok(CommentProposal {
+            id: self.conn.last_insert_rowid(),
+            session_id: input.session_id,
+            path: input.path.clone(),
+            anchor_kind: input.anchor_kind,
+            side: input.side,
+            start_line: input.start_line,
+            end_line: input.end_line,
+            hunk_hash: input.hunk_hash.clone(),
+            tag: input.tag,
+            body: body.to_string(),
+            snippet: input.snippet.clone(),
+            author_name: author_name.to_string(),
+            state: ProposalState::Pending,
+            comment_id: None,
+            created_at: now,
+        })
+    }
+
+    /// Lists draft comment proposals for a session, oldest first. With `pending_only`, decided
+    /// proposals are left out.
+    pub fn list_comment_proposals(
+        &self,
+        session_id: i64,
+        pending_only: bool,
+    ) -> Result<Vec<CommentProposal>> {
+        let sql = if pending_only {
+            "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash, tag,
+                    body, snippet, author_name, state, comment_id, created_at
+             FROM comment_proposals WHERE session_id = ?1 AND state = 'pending' ORDER BY id ASC"
+        } else {
+            "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash, tag,
+                    body, snippet, author_name, state, comment_id, created_at
+             FROM comment_proposals WHERE session_id = ?1 ORDER BY id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![session_id], map_proposal_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Promotes a pending proposal to a local review comment (**human-only**). The comment stays
+    /// local; publishing to a PR host is a separate, explicitly confirmed step.
+    pub fn accept_comment_proposal(&self, proposal_id: i64) -> Result<ReviewComment> {
+        let proposal = self
+            .conn
+            .query_row(
+                "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
+                        tag, body, snippet, author_name, state, comment_id, created_at
+                 FROM comment_proposals WHERE id = ?1",
+                params![proposal_id],
+                map_proposal_row,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("comment proposal #{proposal_id}")))?;
+        if proposal.state != ProposalState::Pending {
+            return Err(CoreError::InvalidOperation(format!(
+                "comment proposal #{proposal_id} was already {}",
+                proposal.state.as_str()
+            )));
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let comment = self.add_comment(&NewComment {
+            session_id: proposal.session_id,
+            path: proposal.path,
+            anchor_kind: proposal.anchor_kind,
+            side: proposal.side,
+            start_line: proposal.start_line,
+            end_line: proposal.end_line,
+            hunk_hash: proposal.hunk_hash,
+            tag: proposal.tag,
+            body: proposal.body,
+            snippet: proposal.snippet,
+        })?;
+        tx.execute(
+            "UPDATE comment_proposals SET state = 'accepted', comment_id = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![comment.id, Utc::now().to_rfc3339(), proposal_id],
+        )?;
+        tx.commit()?;
+        Ok(comment)
+    }
+
+    /// Dismisses a pending proposal without creating a comment (**human-only**).
+    pub fn dismiss_comment_proposal(&self, proposal_id: i64) -> Result<()> {
+        let updated = self.conn.execute(
+            "UPDATE comment_proposals SET state = 'dismissed', updated_at = ?1
+             WHERE id = ?2 AND state = 'pending'",
+            params![Utc::now().to_rfc3339(), proposal_id],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "pending comment proposal #{proposal_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Appends one assistant conversation message for a session.
+    pub fn append_assistant_message(
+        &self,
+        session_id: i64,
+        role: &str,
+        content_json: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO assistant_messages (session_id, role, content_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, role, content_json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Loads the most recent `limit` assistant conversation messages for a session, oldest first.
+    pub fn list_assistant_messages(
+        &self,
+        session_id: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredAssistantMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, role, content_json, created_at FROM assistant_messages
+             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit as i64], |row| {
+            Ok(StoredAssistantMessage {
+                id: row.get(0)?,
+                role: row.get(1)?,
+                content_json: row.get(2)?,
+                created_at: parse_ts(&row.get::<_, String>(3)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Deletes the assistant conversation for a session.
+    pub fn clear_assistant_messages(&self, session_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM assistant_messages WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Caches normalized pull request metadata for a session.
+    pub fn upsert_pr_cache(&self, session_id: i64, pr: &PullRequestInfo) -> Result<()> {
+        let checks_json = serde_json::to_string(&pr.checks)?;
+        let threads_json = serde_json::to_string(&pr.threads)?;
+        self.conn.execute(
+            "INSERT INTO pr_cache
+                (session_id, provider, pr_number, url, title, body, base_ref, head_ref, state, checks_json, threads_json, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(session_id) DO UPDATE SET
+                provider = excluded.provider,
+                pr_number = excluded.pr_number,
+                url = excluded.url,
+                title = excluded.title,
+                body = excluded.body,
+                base_ref = excluded.base_ref,
+                head_ref = excluded.head_ref,
+                state = excluded.state,
+                checks_json = excluded.checks_json,
+                threads_json = excluded.threads_json,
+                fetched_at = excluded.fetched_at",
+            params![
+                session_id,
+                pr.provider,
+                pr.number as i64,
+                pr.url,
+                pr.title,
+                pr.body,
+                pr.base_ref,
+                pr.head_ref,
+                pr.state,
+                checks_json,
+                threads_json,
+                pr.fetched_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reads cached Pull Request metadata for a session, if present.
+    pub fn get_pr_cache(&self, session_id: i64) -> Result<Option<PullRequestInfo>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT provider, pr_number, url, title, body, base_ref, head_ref, state, checks_json, threads_json, fetched_at
+                 FROM pr_cache WHERE session_id = ?1",
+                params![session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            provider,
+            pr_number,
+            url,
+            title,
+            body,
+            base_ref,
+            head_ref,
+            state,
+            checks_json,
+            threads_json,
+            fetched_at,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PullRequestInfo {
+            provider,
+            number: pr_number.max(0) as u64,
+            url,
+            title,
+            body,
+            base_ref,
+            head_ref,
+            state,
+            checks: serde_json::from_str(&checks_json)?,
+            threads: serde_json::from_str(&threads_json)?,
+            fetched_at: parse_ts(&fetched_at),
+        }))
+    }
+
+    /// Caches normalized Issue / Jira metadata.
+    pub fn upsert_issue_cache(&self, issue: &IssueInfo) -> Result<()> {
+        let docs_json = serde_json::to_string(&issue.linked_docs)?;
+        self.conn.execute(
+            "INSERT INTO issue_cache
+                (issue_key, provider, url, title, status, description_md, acceptance_criteria_md, linked_docs_json, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(issue_key) DO UPDATE SET
+                provider = excluded.provider,
+                url = excluded.url,
+                title = excluded.title,
+                status = excluded.status,
+                description_md = excluded.description_md,
+                acceptance_criteria_md = excluded.acceptance_criteria_md,
+                linked_docs_json = excluded.linked_docs_json,
+                fetched_at = excluded.fetched_at",
+            params![
+                issue.key,
+                issue.provider,
+                issue.url,
+                issue.title,
+                issue.status,
+                issue.description_md,
+                issue.acceptance_criteria_md,
+                docs_json,
+                issue.fetched_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reads cached Issue / Jira metadata by key.
+    pub fn get_issue_cache(&self, issue_key: &str) -> Result<Option<IssueInfo>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT issue_key, provider, url, title, status, description_md, acceptance_criteria_md, linked_docs_json, fetched_at
+                 FROM issue_cache WHERE issue_key = ?1",
+                params![issue_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            key,
+            provider,
+            url,
+            title,
+            status,
+            description_md,
+            acceptance_criteria_md,
+            linked_docs_json,
+            fetched_at,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(IssueInfo {
+            key,
+            provider,
+            url,
+            title,
+            status,
+            description_md,
+            acceptance_criteria_md,
+            linked_docs: serde_json::from_str(&linked_docs_json)?,
+            fetched_at: parse_ts(&fetched_at),
+        }))
+    }
+
+    /// Every stored autolink pattern of the repository, valid or not, sorted by prefix.
+    /// Matching uses only the valid ones ([`crate::references::LinkResolver::new`]).
+    pub fn list_autolinks(&self) -> Result<Vec<Autolink>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key_prefix, url_template, is_alphanumeric FROM autolinks
+             ORDER BY key_prefix COLLATE NOCASE, key_prefix",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Autolink {
+                key_prefix: r.get(0)?,
+                url_template: r.get(1)?,
+                is_alphanumeric: r.get::<_, i64>(2)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Stores one autolink pattern, replacing the one with the same prefix (ignoring case).
+    /// A pattern that fails validation is refused.
+    pub fn upsert_autolink(&self, link: &Autolink) -> Result<Upsert> {
+        autolinks::check(link)?;
+        upsert_autolink_in(&self.conn, link)
+    }
+
+    /// Stores `link` in place of `replaces`, the pattern an edit started from and gave another
+    /// prefix. Both happen or neither does. `replaces` is removed only while it is still
+    /// stored exactly as given: a pattern that someone else changed in the meantime is kept,
+    /// and the result says so. Like [`Self::upsert_autolink`], storing `link` replaces a
+    /// pattern that already has its prefix.
+    pub fn rename_autolink(
+        &self,
+        replaces: &Autolink,
+        link: &Autolink,
+    ) -> Result<(Upsert, Replaced)> {
+        autolinks::check(link)?;
+        let tx = self.write_transaction()?;
+        let outcome = upsert_autolink_in(&tx, link)?;
+        // The same prefix in another case is one row, which the upsert has just rewritten.
+        let replaced = if replaces.key_prefix.eq_ignore_ascii_case(&link.key_prefix) {
+            Replaced::Removed
+        } else {
+            match stored_autolink_in(&tx, &replaces.key_prefix)? {
+                None => Replaced::AlreadyGone,
+                Some(stored) if stored == *replaces => {
+                    tx.execute(
+                        "DELETE FROM autolinks WHERE key_prefix = ?1",
+                        params![replaces.key_prefix],
+                    )?;
+                    Replaced::Removed
+                }
+                Some(_) => Replaced::Kept,
+            }
+        };
+        tx.commit()?;
+        Ok((outcome, replaced))
+    }
+
+    /// Removes the autolink pattern with this prefix (ignoring case) and returns it as it was
+    /// stored; `None` when there was none.
+    pub fn take_autolink(&self, prefix: &str) -> Result<Option<Autolink>> {
+        let tx = self.write_transaction()?;
+        let stored = stored_autolink_in(&tx, prefix)?;
+        if stored.is_some() {
+            tx.execute(
+                "DELETE FROM autolinks WHERE key_prefix = ?1",
+                params![prefix],
+            )?;
+        }
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Makes the stored pattern with this prefix (ignoring case) numeric or alphanumeric and
+    /// returns it as it is now; `None` when there is none. Only that one value is written, so
+    /// a template changed elsewhere in the meantime is kept. A stored pattern that fails
+    /// validation is refused.
+    pub fn set_autolink_alphanumeric(
+        &self,
+        prefix: &str,
+        alphanumeric: bool,
+    ) -> Result<Option<(Autolink, Upsert)>> {
+        let tx = self.write_transaction()?;
+        let Some(mut link) = stored_autolink_in(&tx, prefix)? else {
+            return Ok(None);
+        };
+        autolinks::check(&link)?;
+        link.is_alphanumeric = alphanumeric;
+        let outcome = upsert_autolink_in(&tx, &link)?;
+        tx.commit()?;
+        Ok(Some((link, outcome)))
+    }
+
+    /// A transaction that reads a row and then writes it. It takes the write lock at the
+    /// start, so another process that is writing is waited for (`busy_timeout`) instead of
+    /// making the later write fail.
+    fn write_transaction(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
+    }
+
+    /// Writes a pattern past validation, as editing the database with plain SQL would.
+    #[cfg(test)]
+    pub(crate) fn raw_insert_autolink_for_tests(
+        &self,
+        prefix: &str,
+        template: &str,
+        alphanumeric: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO autolinks (key_prefix, url_template, is_alphanumeric)
+             VALUES (?1, ?2, ?3)",
+            params![prefix, template, i64::from(alphanumeric)],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the autolink pattern with this prefix (ignoring case); false when there was none.
+    pub fn remove_autolink(&self, prefix: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM autolinks WHERE key_prefix = ?1",
+            params![prefix],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Stores `links`, merging by prefix; with `replace` the stored set becomes exactly `links`.
+    /// Nothing is written when any of them is invalid.
+    pub fn import_autolinks(&self, links: &[Autolink], replace: bool) -> Result<ImportStats> {
+        for link in links {
+            autolinks::check(link)?;
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut stats = ImportStats::default();
+        for link in links {
+            match upsert_autolink_in(&tx, link)? {
+                Upsert::Added => stats.added += 1,
+                Upsert::Updated => stats.updated += 1,
+                Upsert::Unchanged => stats.unchanged += 1,
+            }
+        }
+        if replace {
+            let keep: Vec<String> = links.iter().map(|l| l.key_prefix.to_lowercase()).collect();
+            let stored: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT key_prefix FROM autolinks")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for prefix in stored {
+                if !keep.contains(&prefix.to_lowercase()) {
+                    tx.execute(
+                        "DELETE FROM autolinks WHERE key_prefix = ?1",
+                        params![prefix],
+                    )?;
+                    stats.removed += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    /// The Git remote host GitHub last answered on for this repository, if any. A GitHub
+    /// Enterprise host is not recognisable by name; once a sync reached GitHub through it,
+    /// `#123` links to it without asking the configuration again.
+    pub fn github_remote_host(&self) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'github_remote_host'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// Remembers that `host` is a GitHub host for this repository's remote.
+    pub fn set_github_remote_host(&self, host: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('github_remote_host', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![host.to_ascii_lowercase()],
+        )?;
+        Ok(())
+    }
+
+    /// The reviewer's own choice of primary issue for a session; `Auto` when none was made.
+    pub fn get_issue_pin(&self, session_id: i64) -> Result<IssuePin> {
+        let row: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT mode, issue_key FROM session_issue_pins WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((mode, Some(key))) if mode == "pinned" && !key.trim().is_empty() => {
+                IssuePin::Pinned(key)
+            }
+            Some((mode, _)) if mode == "cleared" => IssuePin::Cleared,
+            _ => IssuePin::Auto,
+        })
+    }
+
+    /// Saves the reviewer's choice of primary issue for a session. `Auto` forgets it.
+    pub fn set_issue_pin(&self, session_id: i64, pin: &IssuePin) -> Result<()> {
+        let (mode, key) = match pin {
+            IssuePin::Auto => {
+                self.conn.execute(
+                    "DELETE FROM session_issue_pins WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                return Ok(());
+            }
+            IssuePin::Pinned(key) => ("pinned", Some(key.trim())),
+            IssuePin::Cleared => ("cleared", None),
+        };
+        if key.is_some_and(str::is_empty) {
+            return Err(CoreError::InvalidOperation(
+                "the issue key to pin is empty".to_string(),
+            ));
+        }
+        // A key is shown in terminals as it is stored.
+        if key.is_some_and(|k| k.chars().any(|c| c.is_control() || c.is_whitespace())) {
+            return Err(CoreError::InvalidOperation(
+                "an issue key cannot contain spaces or control characters".to_string(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO session_issue_pins (session_id, mode, issue_key) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET
+                mode = excluded.mode,
+                issue_key = excluded.issue_key",
+            params![session_id, mode, key],
+        )?;
+        Ok(())
+    }
+}
+
+/// The stored pattern with this prefix, ignoring case.
+fn stored_autolink_in(conn: &Connection, prefix: &str) -> Result<Option<Autolink>> {
+    Ok(conn
+        .query_row(
+            "SELECT key_prefix, url_template, is_alphanumeric FROM autolinks
+             WHERE key_prefix = ?1",
+            params![prefix],
+            |r| {
+                Ok(Autolink {
+                    key_prefix: r.get(0)?,
+                    url_template: r.get(1)?,
+                    is_alphanumeric: r.get::<_, i64>(2)? != 0,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn upsert_autolink_in(conn: &Connection, link: &Autolink) -> Result<Upsert> {
+    let existing = stored_autolink_in(conn, &link.key_prefix)?;
+    let flag = i64::from(link.is_alphanumeric);
+    match existing {
+        Some(stored) if stored == *link => Ok(Upsert::Unchanged),
+        Some(_) => {
+            // The prefix is rewritten too: it may differ in case from the stored one.
+            conn.execute(
+                "UPDATE autolinks SET key_prefix = ?1, url_template = ?2, is_alphanumeric = ?3
+                 WHERE key_prefix = ?1",
+                params![link.key_prefix, link.url_template, flag],
+            )?;
+            Ok(Upsert::Updated)
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO autolinks (key_prefix, url_template, is_alphanumeric)
+                 VALUES (?1, ?2, ?3)",
+                params![link.key_prefix, link.url_template, flag],
+            )?;
+            Ok(Upsert::Added)
+        }
+    }
+}
+
+fn map_proposal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommentProposal> {
+    Ok(CommentProposal {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        path: row.get(2)?,
+        anchor_kind: AnchorKind::parse(&row.get::<_, String>(3)?),
+        side: DiffSide::parse(&row.get::<_, String>(4)?),
+        start_line: row.get(5)?,
+        end_line: row.get(6)?,
+        hunk_hash: row.get(7)?,
+        tag: CommentTag::parse(&row.get::<_, String>(8)?),
+        body: row.get(9)?,
+        snippet: row.get(10)?,
+        author_name: row.get(11)?,
+        state: ProposalState::parse(&row.get::<_, String>(12)?),
+        comment_id: row.get(13)?,
+        created_at: parse_ts(&row.get::<_, String>(14)?),
+    })
+}
+
+/// Derives a file's effective status given its saved `FileReviewRecord` and current `net_diff_hash`.
+pub fn derive_file_status(
+    saved: Option<&FileReviewRecord>,
+    current_net_diff_hash: &str,
+) -> DerivedStatus {
+    let Some(rec) = saved else {
+        return DerivedStatus::Unreviewed;
+    };
+    match rec.status {
+        ReviewStatus::Unreviewed => DerivedStatus::Unreviewed,
+        ReviewStatus::Flagged => DerivedStatus::Flagged,
+        ReviewStatus::Question => DerivedStatus::Question,
+        ReviewStatus::Reviewed => {
+            if rec.net_diff_hash == current_net_diff_hash {
+                DerivedStatus::Reviewed
+            } else {
+                DerivedStatus::Stale
+            }
+        }
+    }
+}
+
+/// Derives each hunk's effective status using its content-based `hunk_hash` and the parent file's
+/// saved review record.
+///
+/// When the file was previously marked `Reviewed` and has since changed, unchanged hunks remain
+/// `Reviewed` while newly added or edited hunks flip to `Stale`.
+pub fn derive_hunk_statuses(
+    file_saved: Option<&FileReviewRecord>,
+    saved_hunks: &HashMap<String, ReviewStatus>,
+    current_hunk_hashes: &[String],
+) -> (Vec<DerivedStatus>, FileHunkProgress) {
+    let file_was_reviewed = file_saved.is_some_and(|r| r.status == ReviewStatus::Reviewed);
+    let mut statuses = Vec::with_capacity(current_hunk_hashes.len());
+    let mut progress = FileHunkProgress {
+        total_hunks: current_hunk_hashes.len(),
+        ..Default::default()
+    };
+
+    for hash in current_hunk_hashes {
+        let derived = match saved_hunks.get(hash).copied() {
+            Some(ReviewStatus::Reviewed) => {
+                progress.reviewed_hunks += 1;
+                DerivedStatus::Reviewed
+            }
+            Some(ReviewStatus::Flagged) => {
+                progress.flagged_hunks += 1;
+                DerivedStatus::Flagged
+            }
+            Some(ReviewStatus::Question) => {
+                progress.question_hunks += 1;
+                DerivedStatus::Question
+            }
+            Some(ReviewStatus::Unreviewed) => DerivedStatus::Unreviewed,
+            None => {
+                if file_was_reviewed {
+                    progress.stale_hunks += 1;
+                    DerivedStatus::Stale
+                } else {
+                    DerivedStatus::Unreviewed
+                }
+            }
+        };
+        statuses.push(derived);
+    }
+
+    (statuses, progress)
+}
+
+fn compress_snapshot(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(bytes)?;
+    Ok(encoder.finish()?)
+}
+
+fn decompress_snapshot(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = ZlibDecoder::new(bytes);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Days since the Unix epoch, in UTC.
+fn today() -> i64 {
+    Utc::now().timestamp().div_euclid(86_400)
+}
+
+/// The two content ids of a key as stored: raw bytes, empty for an absent side. `None` for a
+/// key whose ids are not hex, which is never stored or looked up.
+fn diff_stat_key_ids(key: &StatsKey) -> Option<(Vec<u8>, Vec<u8>)> {
+    Some((
+        hex::decode(&key.old_oid).ok()?,
+        hex::decode(&key.new_oid).ok()?,
+    ))
+}
+
+type DiffStatRow = (i64, i64, i64, i64, i64, Vec<u8>);
+
+/// Stats as the columns of their row, or `None` when they do not fit one (a hash that is
+/// not SHA-256 as hex).
+fn diff_stat_to_row(stats: &FileStats) -> Option<DiffStatRow> {
+    let hash = hex::decode(&stats.file_hash).ok()?;
+    if hash.len() != 32 {
+        return None;
+    }
+    let flags = if stats.is_binary {
+        DIFF_STAT_FLAG_BINARY
+    } else {
+        0
+    } | if stats.truncated {
+        DIFF_STAT_FLAG_TRUNCATED
+    } else {
+        0
+    };
+    Some((
+        i64::try_from(stats.additions).ok()?,
+        i64::try_from(stats.deletions).ok()?,
+        flags,
+        i64::try_from(stats.old_size).ok()?,
+        i64::try_from(stats.new_size).ok()?,
+        hash,
+    ))
+}
+
+/// The stats a row holds, or `None` when the row is not one this version writes: a negative
+/// count or size, an unknown flag, a hash of another length.
+fn diff_stat_from_row(
+    additions: i64,
+    deletions: i64,
+    flags: i64,
+    old_size: i64,
+    new_size: i64,
+    hash: &[u8],
+) -> Option<FileStats> {
+    if hash.len() != 32 || flags & !(DIFF_STAT_FLAG_BINARY | DIFF_STAT_FLAG_TRUNCATED) != 0 {
+        return None;
+    }
+    Some(FileStats {
+        additions: usize::try_from(additions).ok()?,
+        deletions: usize::try_from(deletions).ok()?,
+        is_binary: flags & DIFF_STAT_FLAG_BINARY != 0,
+        truncated: flags & DIFF_STAT_FLAG_TRUNCATED != 0,
+        old_size: u64::try_from(old_size).ok()?,
+        new_size: u64::try_from(new_size).ok()?,
+        file_hash: hex::encode(hash),
+    })
+}
+
+/// What a review database holds about the review of one branch, for a list of repositories
+/// that shows a line about each without opening any: counts of what was stored, and the cached
+/// pull request. Nothing here says how much of the branch is reviewed: that needs its change
+/// list, which a glance never computes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewGlance {
+    /// Files with a `Reviewed` mark. A file that changed since still counts.
+    pub reviewed_files: u64,
+    /// Files marked `Flagged` or `Question`.
+    pub flagged_files: u64,
+    pub open_comments: u64,
+    /// The number and the title of the pull request cached for the branch. The title is
+    /// text a host wrote: [`ReviewGlance::line`] cuts it to one short line.
+    pub pull_request: Option<(u64, String)>,
+}
+
+/// How long a glance waits for a database another process is writing. A glance is never worth
+/// waiting for.
+const GLANCE_WAIT: Duration = Duration::from_millis(50);
+
+/// The most characters of a pull request title a glance shows.
+const GLANCE_TITLE_CHARS: usize = 60;
+
+impl ReviewGlance {
+    /// Whether the database holds anything about the branch that is worth a line.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The glance as one line, such as `3 files marked reviewed · 2 open comments · PR #12
+    /// Title`; `None` when there is nothing to say.
+    pub fn line(&self) -> Option<String> {
+        let count = |n: u64, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        };
+        let pull_request = self.pull_request.as_ref().map(|(number, title)| {
+            // One line of plain text, whatever the host put in the title. Strip control
+            // characters and Unicode bidi overrides so a title cannot reorder row text.
+            let mut title: String = title
+                .chars()
+                .map(|c| {
+                    if c.is_control() || is_bidi_control(c) {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if title.chars().count() > GLANCE_TITLE_CHARS {
+                title = title.chars().take(GLANCE_TITLE_CHARS - 1).collect();
+                title.push('…');
+            }
+            if title.is_empty() {
+                format!("PR #{number}")
+            } else {
+                format!("PR #{number} {title}")
+            }
+        });
+        let parts: Vec<String> = [
+            count(
+                self.reviewed_files,
+                "file marked reviewed",
+                "files marked reviewed",
+            ),
+            count(self.flagged_files, "flagged", "flagged"),
+            count(self.open_comments, "open comment", "open comments"),
+            pull_request,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+impl ReviewStore {
+    /// Reads a [`ReviewGlance`] of the review of `branch_name` from the database at `db_path`
+    /// without becoming one of its users: the database is opened read-only, is not created
+    /// or migrated, and no file appears next to it. `None` when there is no database, when it
+    /// has no review of that branch, and whenever it cannot be read right now (another
+    /// process is writing, the file is damaged or of another version): a glance is never
+    /// worth an error.
+    pub fn glance(db_path: &Path, branch_name: &str) -> Option<ReviewGlance> {
+        let conn = open_for_glance(db_path)?;
+        let session: i64 = conn
+            .query_row(
+                "SELECT id FROM review_sessions WHERE branch_name = ?1",
+                params![branch_name],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let marked = |statuses: &[ReviewStatus]| -> Option<u64> {
+            let mut total = 0u64;
+            for status in statuses {
+                total += conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM file_reviews WHERE session_id = ?1 AND status = ?2",
+                        params![session, status.as_str()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()?
+                    .max(0) as u64;
+            }
+            Some(total)
+        };
+        let reviewed_files = marked(&[ReviewStatus::Reviewed])?;
+        let flagged_files = marked(&[ReviewStatus::Flagged, ReviewStatus::Question])?;
+        let open_comments = conn
+            .query_row(
+                "SELECT COUNT(*) FROM review_comments WHERE session_id = ?1 AND state = ?2",
+                params![session, CommentState::Open.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()?
+            .max(0) as u64;
+        let pull_request = conn
+            .query_row(
+                "SELECT pr_number, title FROM pr_cache WHERE session_id = ?1",
+                params![session],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u64,
+                        row.get::<_, String>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()?;
+        Some(ReviewGlance {
+            reviewed_files,
+            flagged_files,
+            open_comments,
+            pull_request,
+        })
+    }
+}
+
+/// Opens the database at `db_path` for [`ReviewStore::glance`]: read-only, and in a way that
+/// creates no file.
+///
+/// A database in WAL mode is read through its `-wal` and `-shm` files. Where both are there,
+/// another connection made them and this one joins it as a reader. Where there is no `-wal`
+/// file nobody has the database open and everything is in the database file itself: it is
+/// read as an immutable file, which takes no lock and needs no other file. If another process
+/// begins writing right after the `-wal` check, this read may see stale counts or fail (which
+/// [`ReviewStore::glance`] treats as `None`), and it never writes or creates any file. A
+/// `-wal` file without its `-shm` would have to be recovered, which writes; that database is
+/// not read.
+fn open_for_glance(db_path: &Path) -> Option<Connection> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let beside = |suffix: &str| {
+        let mut name = db_path.as_os_str().to_os_string();
+        name.push(suffix);
+        Path::new(&name).exists()
+    };
+    let immutable = match (beside("-wal"), beside("-shm")) {
+        (false, _) => true,
+        (true, true) => false,
+        (true, false) => return None,
+    };
+    let uri = sqlite_read_only_uri(db_path, immutable)?;
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(GLANCE_WAIT).ok()?;
+    Some(conn)
+}
+
+/// Unicode bidirectional override, embedding and isolate characters that could reorder
+/// untrusted text in a single-line summary.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// `path` as an SQLite `file:` URI that opens it read-only. `None` for a path that is not
+/// Unicode, which such a URI cannot name.
+fn sqlite_read_only_uri(path: &Path, immutable: bool) -> Option<String> {
+    let text = path.to_str()?;
+    let mut uri = String::from("file:");
+    // A Windows path with a drive letter is written `/C:/…` in a URI.
+    let text = if cfg!(windows) {
+        let forward = text.replace('\\', "/");
+        if forward.as_bytes().get(1) == Some(&b':') {
+            format!("/{forward}")
+        } else {
+            forward
+        }
+    } else {
+        text.to_string()
+    };
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                uri.push(byte as char);
+            }
+            other => uri.push_str(&format!("%{other:02X}")),
+        }
+    }
+    uri.push_str("?mode=ro");
+    if immutable {
+        uri.push_str("&immutable=1");
+    }
+    Some(uri)
+}
+
+fn parse_ts(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_store_tracks_sessions_stale_hunks_and_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        let store = ReviewStore::open(&db_path).unwrap();
+
+        let session = store
+            .ensure_session("feat/ai-review", Some("abc123"), Some("def456"))
+            .unwrap();
+        assert_eq!(session.branch_name, "feat/ai-review");
+
+        // Review a file with two hunks and persist a snapshot.
+        store
+            .set_file_review(
+                session.id,
+                "src/lib.rs",
+                ReviewStatus::Reviewed,
+                "hash_v1",
+                Some("oid1"),
+                Some(b"fn a() { 1 }\nfn b() { 2 }\n"),
+            )
+            .unwrap();
+        store
+            .set_all_hunks_review(
+                session.id,
+                "src/lib.rs",
+                &["hunk_a", "hunk_b"],
+                ReviewStatus::Reviewed,
+            )
+            .unwrap();
+
+        // Snapshot round-trip
+        let snap = store
+            .load_file_snapshot(session.id, "src/lib.rs")
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap, b"fn a() { 1 }\nfn b() { 2 }\n");
+
+        // AI edits hunk_b -> hunk_b_v2, hunk_a unchanged.
+        let file_recs = store.list_file_reviews(session.id).unwrap();
+        let file_rec = file_recs.get("src/lib.rs");
+        assert_eq!(
+            derive_file_status(file_rec, "hash_v1"),
+            DerivedStatus::Reviewed
+        );
+        assert_eq!(
+            derive_file_status(file_rec, "hash_v2"),
+            DerivedStatus::Stale
+        );
+
+        let saved_hunks = store.list_hunk_reviews(session.id, "src/lib.rs").unwrap();
+        let (statuses, progress) = derive_hunk_statuses(
+            file_rec,
+            &saved_hunks,
+            &["hunk_a".to_string(), "hunk_b_v2".to_string()],
+        );
+        assert_eq!(
+            statuses,
+            vec![DerivedStatus::Reviewed, DerivedStatus::Stale]
+        );
+        assert_eq!(progress.reviewed_hunks, 1);
+        assert_eq!(progress.stale_hunks, 1);
+    }
+
+    #[test]
+    fn comment_proposals_stay_drafts_until_a_human_accepts_them() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("feat/assistant", None, None).unwrap();
+        let draft = NewComment {
+            session_id: session.id,
+            path: Some("src/auth.rs".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(42),
+            end_line: Some(42),
+            hunk_hash: Some("hh1".into()),
+            tag: CommentTag::Blocker,
+            body: "  Token expiry is never checked.  ".into(),
+            snippet: Some("+let exp = token.exp;".into()),
+        };
+
+        let first = store.add_comment_proposal(&draft, "assistant").unwrap();
+        let second = store.add_comment_proposal(&draft, "assistant").unwrap();
+        assert_eq!(first.state, ProposalState::Pending);
+        assert_eq!(first.body, "Token expiry is never checked.");
+        assert_eq!(first.location(), "src/auth.rs:42");
+        assert!(store.list_comments(session.id, None).unwrap().is_empty());
+        assert_eq!(
+            store
+                .list_comment_proposals(session.id, true)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let comment = store.accept_comment_proposal(first.id).unwrap();
+        assert_eq!(comment.state, CommentState::Open);
+        assert_eq!(comment.tag, CommentTag::Blocker);
+        assert_eq!(comment.start_line, Some(42));
+        assert!(store.accept_comment_proposal(first.id).is_err());
+
+        store.dismiss_comment_proposal(second.id).unwrap();
+        assert!(store.dismiss_comment_proposal(second.id).is_err());
+        assert!(
+            store
+                .list_comment_proposals(session.id, true)
+                .unwrap()
+                .is_empty()
+        );
+
+        let all = store.list_comment_proposals(session.id, false).unwrap();
+        assert_eq!(all[0].state, ProposalState::Accepted);
+        assert_eq!(all[0].comment_id, Some(comment.id));
+        assert_eq!(all[1].state, ProposalState::Dismissed);
+        assert_eq!(store.list_comments(session.id, None).unwrap().len(), 1);
+
+        let mut empty = draft;
+        empty.body = "   ".into();
+        assert!(store.add_comment_proposal(&empty, "assistant").is_err());
+    }
+
+    #[test]
+    fn assistant_messages_round_trip_per_session_and_clear() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let one = store.ensure_session("feat/one", None, None).unwrap();
+        let two = store.ensure_session("feat/two", None, None).unwrap();
+
+        for i in 0..5 {
+            store
+                .append_assistant_message(one.id, "user", &format!("{{\"n\":{i}}}"))
+                .unwrap();
+        }
+        store
+            .append_assistant_message(two.id, "assistant", "{}")
+            .unwrap();
+
+        let recent = store.list_assistant_messages(one.id, 3).unwrap();
+        let bodies: Vec<&str> = recent.iter().map(|m| m.content_json.as_str()).collect();
+        assert_eq!(bodies, vec!["{\"n\":2}", "{\"n\":3}", "{\"n\":4}"]);
+        assert_eq!(recent[0].role, "user");
+
+        store.clear_assistant_messages(one.id).unwrap();
+        assert!(
+            store
+                .list_assistant_messages(one.id, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.list_assistant_messages(two.id, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn autolinks_upsert_list_remove_and_ignore_prefix_case() {
+        use crate::autolinks::link;
+        let store = ReviewStore::open_in_memory().unwrap();
+        let jira = link("PROJ-", "https://jira.example.com/browse/PROJ-<num>", true);
+        assert_eq!(store.upsert_autolink(&jira).unwrap(), Upsert::Added);
+        assert_eq!(store.upsert_autolink(&jira).unwrap(), Upsert::Unchanged);
+        let moved = link("proj-", "https://jira.example.com/issue/<num>", false);
+        assert_eq!(store.upsert_autolink(&moved).unwrap(), Upsert::Updated);
+        assert_eq!(store.list_autolinks().unwrap(), vec![moved]);
+        assert!(
+            store
+                .upsert_autolink(&link("B", "ftp://x/<num>", true))
+                .is_err()
+        );
+        assert!(store.remove_autolink("PROJ-").unwrap());
+        assert!(!store.remove_autolink("PROJ-").unwrap());
+        assert!(store.list_autolinks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn autolink_import_merges_by_default_and_replaces_on_request() {
+        use crate::autolinks::link;
+        let store = ReviewStore::open_in_memory().unwrap();
+        store
+            .upsert_autolink(&link("OLD-", "https://old.example.com/<num>", true))
+            .unwrap();
+        store
+            .upsert_autolink(&link("proj-", "https://stale.example.com/<num>", true))
+            .unwrap();
+        let links = vec![
+            link("PROJ-", "https://jira.example.com/browse/PROJ-<num>", false),
+            link("TICKET-", "https://t.example.com/<num>", true),
+        ];
+
+        let merged = store.import_autolinks(&links, false).unwrap();
+        assert_eq!(
+            merged,
+            ImportStats {
+                added: 1,
+                updated: 1,
+                unchanged: 0,
+                removed: 0
+            }
+        );
+        let stored = store.list_autolinks().unwrap();
+        let prefixes: Vec<&str> = stored.iter().map(|l| l.key_prefix.as_str()).collect();
+        assert_eq!(prefixes, ["OLD-", "PROJ-", "TICKET-"]);
+        assert!(!stored[1].is_alphanumeric);
+
+        let again = store.import_autolinks(&links, true).unwrap();
+        assert_eq!(
+            again,
+            ImportStats {
+                added: 0,
+                updated: 0,
+                unchanged: 2,
+                removed: 1
+            }
+        );
+        assert_eq!(store.list_autolinks().unwrap(), links);
+    }
+
+    #[test]
+    fn an_invalid_autolink_import_writes_nothing() {
+        use crate::autolinks::link;
+        let store = ReviewStore::open_in_memory().unwrap();
+        let jira = link("PROJ-", "https://jira.example.com/browse/PROJ-<num>", true);
+        store.upsert_autolink(&jira).unwrap();
+        let links = vec![
+            link("OK-", "https://ok.example.com/<num>", true),
+            link("BAD-", "javascript:alert(<num>)", true),
+        ];
+        let err = store
+            .import_autolinks(&links, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("BAD-"), "{err}");
+        assert_eq!(store.list_autolinks().unwrap(), vec![jira]);
+    }
+
+    #[test]
+    fn a_row_edited_with_sql_is_listed_but_never_matched() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO autolinks (key_prefix, url_template, is_alphanumeric)
+                 VALUES ('BAD-', 'javascript:alert(<num>)', 0)",
+                [],
+            )
+            .unwrap();
+        let stored = store.list_autolinks().unwrap();
+        assert_eq!(stored.len(), 1);
+        let resolver = crate::references::LinkResolver::new(stored, None);
+        assert!(resolver.patterns().is_empty());
+        // Without a usable pattern the key is at most a plain `PROJ-123` shaped key: no link.
+        let found = resolver.find_in_text("BAD-1");
+        assert!(found.iter().all(|m| m.reference.url.is_none()));
+        assert_eq!(resolver.segments("BAD-1")[0].url, None);
+    }
+
+    #[test]
+    fn the_issue_pin_is_kept_per_session() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let a = store.ensure_session("feat/a", None, None).unwrap();
+        let b = store.ensure_session("feat/b", None, None).unwrap();
+        assert_eq!(store.get_issue_pin(a.id).unwrap(), IssuePin::Auto);
+
+        store
+            .set_issue_pin(a.id, &IssuePin::Pinned(" PROJ-9 ".into()))
+            .unwrap();
+        assert_eq!(
+            store.get_issue_pin(a.id).unwrap(),
+            IssuePin::Pinned("PROJ-9".into())
+        );
+        assert_eq!(store.get_issue_pin(b.id).unwrap(), IssuePin::Auto);
+
+        store.set_issue_pin(a.id, &IssuePin::Cleared).unwrap();
+        assert_eq!(store.get_issue_pin(a.id).unwrap(), IssuePin::Cleared);
+        store.set_issue_pin(a.id, &IssuePin::Auto).unwrap();
+        assert_eq!(store.get_issue_pin(a.id).unwrap(), IssuePin::Auto);
+        for bad in ["  ", "A B", "A-1\x1b]0;x\x07"] {
+            assert!(
+                store
+                    .set_issue_pin(a.id, &IssuePin::Pinned(bad.into()))
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+
+        assert_eq!(store.github_remote_host().unwrap(), None);
+        store
+            .set_github_remote_host("Git.Corp.Example.com")
+            .unwrap();
+        store
+            .set_github_remote_host("git.corp.example.com")
+            .unwrap();
+        assert_eq!(
+            store.github_remote_host().unwrap().as_deref(),
+            Some("git.corp.example.com")
+        );
+    }
+
+    #[test]
+    fn comment_lifecycle_enforces_open_addressed_resolved() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("main", None, None).unwrap();
+
+        let c = store
+            .add_comment(&NewComment {
+                session_id: session.id,
+                path: Some("src/auth.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(42),
+                end_line: Some(42),
+                hunk_hash: Some("hh1".into()),
+                tag: CommentTag::Blocker,
+                body: "Missing bounds check on token expiry".into(),
+                snippet: Some("+let exp = token.exp;".into()),
+            })
+            .unwrap();
+        assert_eq!(c.state, CommentState::Open);
+
+        store
+            .add_reply(
+                c.id,
+                AuthorKind::Agent,
+                "claude",
+                "Added expiry check in commit 1234.",
+            )
+            .unwrap();
+        store.mark_comment_addressed(c.id).unwrap();
+
+        let list = store.list_comments(session.id, None).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, CommentState::Addressed);
+        assert_eq!(list[0].replies.len(), 1);
+
+        store.resolve_comment_by_human(c.id).unwrap();
+        let list = store
+            .list_comments(session.id, Some("src/auth.rs"))
+            .unwrap();
+        assert_eq!(list[0].state, CommentState::Resolved);
+    }
+
+    // ---- Stored diff stats ---------------------------------------------------------------
+
+    fn stats_key(path: &str, old: &str, new: &str) -> StatsKey {
+        StatsKey {
+            path: path.into(),
+            old_oid: old.into(),
+            new_oid: new.into(),
+            exact_rename: false,
+        }
+    }
+
+    fn stats(additions: usize, deletions: usize) -> FileStats {
+        FileStats {
+            additions,
+            deletions,
+            is_binary: false,
+            truncated: false,
+            old_size: 120,
+            new_size: 140,
+            file_hash: "ab".repeat(32),
+        }
+    }
+
+    const OID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const OID_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    fn get_one(store: &ReviewStore, key: &StatsKey) -> Option<FileStats> {
+        store.get_diff_stats(&[Some(key.clone())]).remove(0)
+    }
+
+    #[test]
+    fn diff_stats_are_read_back_under_exactly_their_key() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let key = stats_key("src/a.rs", OID_A, OID_B);
+        let flagged = FileStats {
+            is_binary: true,
+            truncated: true,
+            old_size: 3_000_000,
+            ..stats(0, 0)
+        };
+        let added = stats_key("src/new.rs", "", OID_C);
+        assert_eq!(
+            store.put_diff_stats(&[(key.clone(), stats(7, 3)), (added.clone(), flagged.clone())]),
+            2
+        );
+
+        assert_eq!(get_one(&store, &key), Some(stats(7, 3)));
+        assert_eq!(get_one(&store, &added), Some(flagged));
+        // In the order asked, with nothing for no key and for a key that is not stored.
+        let other_path = stats_key("src/b.rs", OID_A, OID_B);
+        assert_eq!(
+            store.get_diff_stats(&[
+                None,
+                Some(added.clone()),
+                Some(other_path),
+                Some(key.clone())
+            ]),
+            [None, get_one(&store, &added), None, Some(stats(7, 3))]
+        );
+
+        // Every part of the key counts: the path is in the hash, the sides are the content,
+        // and an exact rename in the working tree hashes differently.
+        for miss in [
+            stats_key("src/a.rs", OID_B, OID_A),
+            stats_key("src/a.rs", OID_A, OID_C),
+            stats_key("src/a.rs", OID_A, ""),
+            stats_key("src/a.rs", "", OID_B),
+            StatsKey {
+                exact_rename: true,
+                ..key.clone()
+            },
+        ] {
+            assert_eq!(get_one(&store, &miss), None, "{miss:?}");
+        }
+
+        // Storing a key again replaces its row.
+        assert_eq!(store.put_diff_stats(&[(key.clone(), stats(9, 9))]), 1);
+        assert_eq!(get_one(&store, &key), Some(stats(9, 9)));
+        // Ids that are not hex are never a key.
+        let odd = stats_key("src/a.rs", "not hex", OID_B);
+        assert_eq!(store.put_diff_stats(&[(odd.clone(), stats(1, 1))]), 0);
+        assert_eq!(get_one(&store, &odd), None);
+    }
+
+    /// A row this version did not write, or cannot have written, is not served: it reads as
+    /// nothing stored, and the caller computes the stats.
+    #[test]
+    fn a_stored_row_of_another_version_or_shape_is_ignored() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let key = stats_key("src/a.rs", OID_A, OID_B);
+        let reset = |sql: &str| {
+            assert_eq!(store.put_diff_stats(&[(key.clone(), stats(7, 3))]), 1);
+            assert_eq!(get_one(&store, &key), Some(stats(7, 3)));
+            store.conn.execute(sql, []).unwrap();
+        };
+        for damage in [
+            "UPDATE diff_stat_cache SET version = version + 1",
+            "UPDATE diff_stat_cache SET net_diff_hash = x'abab'",
+            "UPDATE diff_stat_cache SET net_diff_hash = 'not a blob at all, text of 32 bytes.'",
+            "UPDATE diff_stat_cache SET additions = -1",
+            "UPDATE diff_stat_cache SET deletions = 'many'",
+            "UPDATE diff_stat_cache SET flags = 64",
+            "UPDATE diff_stat_cache SET new_size = -5",
+        ] {
+            reset(damage);
+            assert_eq!(get_one(&store, &key), None, "{damage}");
+            store
+                .conn
+                .execute("DELETE FROM diff_stat_cache", [])
+                .unwrap();
+        }
+
+        // Without the table at all (a database that was damaged, or is not ours).
+        store
+            .conn
+            .execute("DROP TABLE diff_stat_cache", [])
+            .unwrap();
+        assert_eq!(get_one(&store, &key), None);
+        assert_eq!(store.put_diff_stats(&[(key.clone(), stats(7, 3))]), 0);
+    }
+
+    #[test]
+    fn a_diff_stats_write_is_dropped_when_the_database_is_locked_or_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        let store = ReviewStore::open(&db_path).unwrap();
+        let other = ReviewStore::open(&db_path).unwrap();
+        let key = stats_key("src/a.rs", OID_A, OID_B);
+        assert_eq!(store.put_diff_stats(&[(key.clone(), stats(7, 3))]), 1);
+
+        // Another process is in the middle of a write.
+        other.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let later = stats_key("src/b.rs", OID_A, OID_C);
+        assert_eq!(store.put_diff_stats(&[(later.clone(), stats(1, 1))]), 0);
+        assert!(
+            started.elapsed() < BUSY_TIMEOUT / 2,
+            "the write waited {:?} for the lock",
+            started.elapsed()
+        );
+        // Reading still works meanwhile, and review state still waits for the lock as before.
+        assert_eq!(get_one(&store, &key), Some(stats(7, 3)));
+        assert_eq!(get_one(&store, &later), None);
+        other.conn.execute_batch("COMMIT").unwrap();
+        store
+            .ensure_session("feat/after-the-lock", None, None)
+            .unwrap();
+        assert_eq!(store.put_diff_stats(&[(later.clone(), stats(1, 1))]), 1);
+
+        // A database that cannot be written at all.
+        store.conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        let third = stats_key("src/c.rs", OID_B, OID_C);
+        assert_eq!(store.put_diff_stats(&[(third.clone(), stats(2, 2))]), 0);
+        assert_eq!(get_one(&store, &third), None);
+        assert_eq!(get_one(&store, &key), Some(stats(7, 3)));
+        // Stats that have aged are read all the same; their day is simply not written.
+        let far_future = today() + 20;
+        assert_eq!(
+            store.get_diff_stats_on(&[Some(key.clone())], far_future),
+            [Some(stats(7, 3))]
+        );
+    }
+
+    /// Two processes that list the same change set at the same time write the same keys.
+    /// Each has its own connection; neither fails, and what is stored is whole.
+    #[test]
+    fn two_writers_of_the_same_diff_stats_end_with_the_same_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        drop(ReviewStore::open(&db_path).unwrap());
+        let entries: Vec<(StatsKey, FileStats)> = (0..400)
+            .map(|i| {
+                (
+                    stats_key(&format!("src/file{i}.rs"), OID_A, OID_B),
+                    stats(i, i * 2),
+                )
+            })
+            .collect();
+
+        let written: Vec<usize> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let store = ReviewStore::open(&db_path).unwrap();
+                        let mut written = 0;
+                        // In batches, as a listing writes while another one does.
+                        for batch in entries.chunks(25) {
+                            written += store.put_diff_stats(batch);
+                            let keys: Vec<Option<StatsKey>> =
+                                batch.iter().map(|(key, _)| Some(key.clone())).collect();
+                            for (found, (_, stats)) in store.get_diff_stats(&keys).iter().zip(batch)
+                            {
+                                // Whoever wrote it, a row that is there is the right one.
+                                assert!(found.is_none() || found.as_ref() == Some(stats));
+                            }
+                        }
+                        written
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        // A batch is written whole or, when the other writer held the lock for longer than
+        // the wait, not at all: a dropped write leaves nothing behind and costs a recompute.
+        for count in &written {
+            assert_eq!(count % 25, 0, "{written:?}");
+        }
+
+        let store = ReviewStore::open(&db_path).unwrap();
+        store.put_diff_stats(&entries);
+        let keys: Vec<Option<StatsKey>> =
+            entries.iter().map(|(key, _)| Some(key.clone())).collect();
+        let expected: Vec<Option<FileStats>> = entries
+            .iter()
+            .map(|(_, stats)| Some(stats.clone()))
+            .collect();
+        assert_eq!(store.get_diff_stats(&keys), expected);
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM diff_stat_cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 400);
+    }
+
+    #[test]
+    fn diff_stats_unused_for_a_month_are_deleted_and_nothing_else_is() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("feat/x", None, None).unwrap();
+        store
+            .set_file_review(
+                session.id,
+                "src/a.rs",
+                ReviewStatus::Reviewed,
+                "hash",
+                None,
+                None,
+            )
+            .unwrap();
+        let day = 20_000;
+        let old = stats_key("src/old.rs", OID_A, OID_B);
+        let used = stats_key("src/used.rs", OID_A, OID_C);
+        store.put_diff_stats_on(
+            &[(old.clone(), stats(1, 1)), (used.clone(), stats(2, 2))],
+            day,
+        );
+        let used_day = |key: &StatsKey| -> Option<i64> {
+            store
+                .conn
+                .query_row(
+                    "SELECT used_day FROM diff_stat_cache WHERE path = ?1",
+                    params![key.path],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap()
+        };
+
+        // Read within a week: the day of last use is not written again.
+        let read_on = |key: &StatsKey, on: i64| store.get_diff_stats_on(&[Some(key.clone())], on);
+        assert_eq!(
+            read_on(&used, day + DIFF_STAT_TOUCH_DAYS),
+            [Some(stats(2, 2))]
+        );
+        assert_eq!(used_day(&used), Some(day));
+        // Read later: it is.
+        assert_eq!(read_on(&used, day + 20), [Some(stats(2, 2))]);
+        assert_eq!(used_day(&used), Some(day + 20));
+        assert_eq!(used_day(&old), Some(day));
+
+        // A write on a later day prunes: once, and only what was unused for the whole time.
+        let fresh = stats_key("src/fresh.rs", OID_B, OID_C);
+        let prune_day = day + DIFF_STAT_KEEP_DAYS + 1;
+        store.put_diff_stats_on(&[(fresh.clone(), stats(3, 3))], prune_day);
+        assert_eq!(used_day(&old), None);
+        assert_eq!(used_day(&used), Some(day + 20));
+        assert_eq!(used_day(&fresh), Some(prune_day));
+        // Review state is untouched.
+        let reviews = store.list_file_reviews(session.id).unwrap();
+        assert_eq!(reviews["src/a.rs"].status, ReviewStatus::Reviewed);
+
+        // The same day again does not prune again: a row put back with an old day stays.
+        store.put_diff_stats_on(&[(old.clone(), stats(1, 1))], prune_day);
+        store
+            .conn
+            .execute(
+                "UPDATE diff_stat_cache SET used_day = ?1 WHERE path = ?2",
+                params![day, old.path],
+            )
+            .unwrap();
+        store.put_diff_stats_on(&[(fresh.clone(), stats(3, 3))], prune_day);
+        assert_eq!(used_day(&old), Some(day));
+        // The next day does.
+        store.put_diff_stats_on(&[(fresh, stats(3, 3))], prune_day + 1);
+        assert_eq!(used_day(&old), None);
+    }
+
+    /// The names in `dir`, sorted: what a glance must leave as it found it.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn glance_fixture(db_path: &Path) -> ReviewStore {
+        let store = ReviewStore::open(db_path).unwrap();
+        let session = store
+            .ensure_session("feature/proj-7-export", Some("abc"), Some("def"))
+            .unwrap();
+        for (path, status) in [
+            ("src/a.rs", ReviewStatus::Reviewed),
+            ("src/b.rs", ReviewStatus::Reviewed),
+            ("src/c.rs", ReviewStatus::Flagged),
+            ("src/d.rs", ReviewStatus::Question),
+            ("src/e.rs", ReviewStatus::Unreviewed),
+        ] {
+            store
+                .set_file_review(session.id, path, status, "hash", None, None)
+                .unwrap();
+        }
+        for body in ["first", "second", "third"] {
+            store
+                .add_comment(&NewComment {
+                    session_id: session.id,
+                    path: Some("src/a.rs".to_string()),
+                    anchor_kind: AnchorKind::File,
+                    side: DiffSide::New,
+                    start_line: None,
+                    end_line: None,
+                    hunk_hash: None,
+                    tag: CommentTag::Change,
+                    body: body.to_string(),
+                    snippet: None,
+                })
+                .unwrap();
+        }
+        let comments = store.list_comments(session.id, None).unwrap();
+        store.resolve_comment_by_human(comments[0].id).unwrap();
+        store
+            .upsert_pr_cache(
+                session.id,
+                &crate::providers::PullRequestInfo {
+                    provider: "github".to_string(),
+                    number: 12,
+                    url: "https://github.com/acme/platform/pull/12".to_string(),
+                    title: "Export   reports\nas CSV".to_string(),
+                    body: String::new(),
+                    base_ref: "main".to_string(),
+                    head_ref: "feature/proj-7-export".to_string(),
+                    state: "open".to_string(),
+                    checks: Vec::new(),
+                    threads: Vec::new(),
+                    fetched_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        // Another branch's review is not this one's.
+        let other = store.ensure_session("main", None, None).unwrap();
+        store
+            .set_file_review(other.id, "x.rs", ReviewStatus::Reviewed, "h", None, None)
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn a_glance_counts_what_is_stored_about_one_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        // The database is closed again: nobody has it open, as on a start page.
+        drop(glance_fixture(&db_path));
+
+        let glance = ReviewStore::glance(&db_path, "feature/proj-7-export").unwrap();
+        assert_eq!(
+            glance,
+            ReviewGlance {
+                reviewed_files: 2,
+                flagged_files: 2,
+                open_comments: 2,
+                pull_request: Some((12, "Export   reports\nas CSV".to_string())),
+            }
+        );
+        // One line of plain text, also from a title that has line breaks in it.
+        assert_eq!(
+            glance.line().as_deref(),
+            Some(
+                "2 files marked reviewed · 2 flagged · 2 open comments · PR #12 Export reports \
+                 as CSV"
+            )
+        );
+        assert_eq!(
+            ReviewStore::glance(&db_path, "main")
+                .unwrap()
+                .line()
+                .as_deref(),
+            Some("1 file marked reviewed")
+        );
+        // No review of that branch.
+        assert_eq!(ReviewStore::glance(&db_path, "feature/other"), None);
+    }
+
+    #[test]
+    fn a_glance_creates_no_file_and_changes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+
+        // No database: none is made, and nothing else either.
+        assert_eq!(ReviewStore::glance(&db_path, "main"), None);
+        assert!(names_in(dir.path()).is_empty());
+
+        // A database nobody has open is its one file. It is read as it is: no `-wal`, no
+        // `-shm`, no journal, and not a byte of it changes.
+        drop(glance_fixture(&db_path));
+        assert_eq!(names_in(dir.path()), ["glintdiff.db"]);
+        let before = std::fs::read(&db_path).unwrap();
+        assert!(ReviewStore::glance(&db_path, "feature/proj-7-export").is_some());
+        assert_eq!(names_in(dir.path()), ["glintdiff.db"]);
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+
+        // A database another connection has open is read next to it, through the files that
+        // connection made.
+        let open = ReviewStore::open(&db_path).unwrap();
+        let session = open.get_session_by_branch("main").unwrap().unwrap();
+        open.set_file_review(session.id, "y.rs", ReviewStatus::Reviewed, "h", None, None)
+            .unwrap();
+        let with_writer = names_in(dir.path());
+        assert_eq!(
+            ReviewStore::glance(&db_path, "main")
+                .unwrap()
+                .reviewed_files,
+            2
+        );
+        assert_eq!(names_in(dir.path()), with_writer);
+    }
+
+    #[test]
+    fn a_glance_at_what_is_no_review_database_is_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        std::fs::write(&db_path, b"not a database").unwrap();
+        assert_eq!(ReviewStore::glance(&db_path, "main"), None);
+        assert_eq!(names_in(dir.path()), ["glintdiff.db"]);
+        assert_eq!(std::fs::read(&db_path).unwrap(), b"not a database");
+
+        // A directory of that name, and a path with characters a URI gives a meaning to.
+        let odd = dir.path().join("50% done? #1");
+        std::fs::create_dir_all(odd.join("glintdiff.db")).unwrap();
+        assert_eq!(ReviewStore::glance(&odd.join("glintdiff.db"), "main"), None);
+        let odd_db = odd.join("review.db");
+        drop(glance_fixture(&odd_db));
+        assert!(ReviewStore::glance(&odd_db, "main").is_some());
+    }
+
+    #[test]
+    fn a_glance_line_has_only_what_there_is_to_say() {
+        assert_eq!(ReviewGlance::default().line(), None);
+        assert!(ReviewGlance::default().is_empty());
+        let glance = ReviewGlance {
+            open_comments: 1,
+            pull_request: Some((7, "x".repeat(200))),
+            ..ReviewGlance::default()
+        };
+        let line = glance.line().unwrap();
+        assert!(line.starts_with("1 open comment · PR #7 xxx"), "{line}");
+        assert!(line.ends_with('…'), "{line}");
+        assert!(line.chars().count() < 100, "{line}");
+
+        // Bidi override characters are stripped alongside control characters.
+        let bidi = ReviewGlance {
+            pull_request: Some((
+                8,
+                "Fix \u{202E}evil\u{202C}\t\n\u{2066}title\u{2069}".into(),
+            )),
+            ..ReviewGlance::default()
+        };
+        assert_eq!(bidi.line().as_deref(), Some("PR #8 Fix evil title"));
+    }
+}

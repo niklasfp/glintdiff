@@ -1,0 +1,37 @@
+//! Terminal UI for GlintDiff (`ratatui` 0.30 + `crossterm`).
+//!
+//! Architecture:
+//! - `state`: pure MVU model, messages, and effect-returning reducer
+//! - `view`: $O(\text{viewport})$ responsive 2-pane + right-inspector renderer
+//! - `assistant_view`: review assistant inspector tab and question box
+//! - `symbols_view`: the AST Symbols inspector tab (filter row, rows in view, activation)
+//! - `preview`: rendered preview of the focused file (`markdown_view` lays Markdown out,
+//!   `graphics` encodes images for the Kitty, iTerm2 and Sixel protocols)
+//! - `worker`: background worker thread for non-blocking Git/diff/AST/syntax work
+//! - `runtime`: `crossterm` event loop, watcher integration, and `$EDITOR` handoff
+#![forbid(unsafe_code)]
+
+pub mod assistant_view;
+pub mod comment_view;
+pub mod crash_view;
+pub mod graphics;
+pub mod links;
+pub mod markdown_view;
+pub mod pr_view;
+pub mod preview;
+pub mod runtime;
+pub mod settings;
+pub mod state;
+pub mod symbols_view;
+pub mod theme;
+pub mod view;
+pub mod worker;
+
+pub use runtime::{CRASH_APP, restore_terminal_after_panic, run_tui};
+pub use settings::{SettingsOverlayState, SettingsSection};
+pub use state::{
+    AppModel, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, Msg, NavFilter,
+    NavRow, NavViewMode, Overlay, update,
+};
+pub use theme::{ColorSupport, TuiTheme};
+pub use view::render;

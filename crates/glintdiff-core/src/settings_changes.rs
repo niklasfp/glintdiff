@@ -1,0 +1,1565 @@
+//! Frontend-neutral change tracking for the Settings dialog, shared by `glintdiff-tui` and
+//! `glintdiff-gui`.
+//!
+//! Every setting is compared three ways: against the built-in default, against what is saved in
+//! `config.toml`, and against the draft being edited. A [`ChangeTracker`] holds the two fixed
+//! sides and turns a draft into [`SettingsChanges`]: the state of every row plus per-section and
+//! total counts. Both frontends draw their markers, badges, header summary and Save button from
+//! that one value, so the numbers cannot disagree, and neither compares config fields itself.
+
+use std::fmt;
+
+use crate::assistant_setup::{self, AssistantField};
+use crate::config::{AnimationConfig, AppConfig, AssistantConfig, FontConfig};
+use crate::font_settings::{self, FontField, FontRole};
+use crate::preview::PreviewClass;
+use crate::provider_setup::{ProviderKind, ProviderSetup, ProviderSetups, SetupField};
+
+/// Two floats closer than this are the same setting. Sizes, line heights and the animation
+/// speed are stored as `f32` and move in steps of `0.05` or more, so a value that changed by
+/// less only went through a text round trip.
+const FLOAT_TOLERANCE: f32 = 1e-3;
+
+/// The Settings section a setting is shown in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Section {
+    Appearance,
+    Fonts,
+    Animations,
+    Diff,
+    Editor,
+    Providers,
+    /// The repository's issue tracker patterns ([`crate::autolink_settings`]). The one section
+    /// that is not part of `config.toml`: see [`Section::tracks_changes`].
+    Patterns,
+    Assistant,
+}
+
+impl Section {
+    pub const ALL: [Self; 8] = [
+        Self::Appearance,
+        Self::Fonts,
+        Self::Animations,
+        Self::Diff,
+        Self::Editor,
+        Self::Providers,
+        Self::Patterns,
+        Self::Assistant,
+    ];
+
+    /// Whether the section's rows are settings in the draft: compared with their default and
+    /// saved values, counted, written by Save and put back by Cancel and the reset actions.
+    ///
+    /// False for [`Section::Patterns`] only. Its rows are data of the repository in
+    /// `.git/glintdiff.db`, a change to them is stored when it is made, and they have no
+    /// [`SettingId`], no change marker and no count. Save, Cancel, Reset Section and Reset to
+    /// Defaults leave them alone.
+    pub fn tracks_changes(self) -> bool {
+        self != Self::Patterns
+    }
+}
+
+/// One row of the Settings dialog. `Display` prints its config path (`ui.theme`,
+/// `ui.fonts.code.size`, `github.host`), which is stable and safe to use as a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SettingId {
+    Theme,
+    InspectorOpen,
+    /// Whether the desktop app keeps a list of the repositories it opened.
+    RememberRecent,
+    Font(FontRole, FontField),
+    AnimationMode,
+    AnimationSpeed,
+    PanelTransitions,
+    ModalTransitions,
+    SmoothScroll,
+    LandingHighlight,
+    TuiSpinners,
+    ContextLines,
+    IgnoreWhitespace,
+    SoftWrap,
+    SideBySideMinCols,
+    /// The mode one class of previewable file opens in.
+    Preview(PreviewClass),
+    EditorCommand,
+    /// A row of a provider connection form. Only rows the form currently shows have a state.
+    Provider(ProviderKind, SetupField),
+    /// A row of the assistant setup form. Only rows the chosen backend shows have a state.
+    Assistant(AssistantField),
+}
+
+/// Settings that are a single config value, in display order. Provider rows are not listed
+/// here because which of them exist depends on the chosen connection method.
+const PLAIN_SETTINGS: [SettingId; 18] = [
+    SettingId::Theme,
+    SettingId::InspectorOpen,
+    SettingId::RememberRecent,
+    SettingId::AnimationMode,
+    SettingId::AnimationSpeed,
+    SettingId::PanelTransitions,
+    SettingId::ModalTransitions,
+    SettingId::SmoothScroll,
+    SettingId::LandingHighlight,
+    SettingId::TuiSpinners,
+    SettingId::ContextLines,
+    SettingId::IgnoreWhitespace,
+    SettingId::SoftWrap,
+    SettingId::SideBySideMinCols,
+    SettingId::Preview(PreviewClass::Image),
+    SettingId::Preview(PreviewClass::Svg),
+    SettingId::Preview(PreviewClass::Markdown),
+    SettingId::EditorCommand,
+];
+
+impl SettingId {
+    pub fn section(self) -> Section {
+        match self {
+            Self::Theme | Self::InspectorOpen | Self::RememberRecent => Section::Appearance,
+            Self::Font(..) => Section::Fonts,
+            Self::AnimationMode
+            | Self::AnimationSpeed
+            | Self::PanelTransitions
+            | Self::ModalTransitions
+            | Self::SmoothScroll
+            | Self::LandingHighlight
+            | Self::TuiSpinners => Section::Animations,
+            Self::ContextLines
+            | Self::IgnoreWhitespace
+            | Self::SoftWrap
+            | Self::SideBySideMinCols
+            | Self::Preview(_) => Section::Diff,
+            Self::EditorCommand => Section::Editor,
+            Self::Provider(..) => Section::Providers,
+            Self::Assistant(..) => Section::Assistant,
+        }
+    }
+}
+
+impl fmt::Display for SettingId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = match self {
+            Self::Theme => "ui.theme",
+            Self::InspectorOpen => "ui.inspector_open",
+            Self::RememberRecent => "ui.remember_recent_repositories",
+            Self::Font(role, field) => {
+                return write!(
+                    f,
+                    "ui.fonts.{}.{}",
+                    role.key(),
+                    field.key().replace('-', "_")
+                );
+            }
+            Self::AnimationMode => "ui.animations.mode",
+            Self::AnimationSpeed => "ui.animations.speed_scale",
+            Self::PanelTransitions => "ui.animations.panel_transitions",
+            Self::ModalTransitions => "ui.animations.modal_transitions",
+            Self::SmoothScroll => "ui.animations.smooth_scroll",
+            Self::LandingHighlight => "ui.animations.landing_highlight",
+            Self::TuiSpinners => "ui.animations.tui_spinners",
+            Self::ContextLines => "diff.context_lines",
+            Self::IgnoreWhitespace => "diff.ignore_whitespace",
+            Self::SoftWrap => "diff.soft_wrap",
+            Self::SideBySideMinCols => "diff.side_by_side_min_cols",
+            Self::Preview(class) => return write!(f, "diff.preview.{}", class.key()),
+            Self::EditorCommand => "editor.command",
+            Self::Provider(kind, field) => {
+                return write!(f, "{}.{}", kind.key(), field.key().replace('-', "_"));
+            }
+            Self::Assistant(field) => {
+                return write!(f, "assistant.{}", field.key().replace('-', "_"));
+            }
+        };
+        f.write_str(path)
+    }
+}
+
+/// Why a row counts as unsaved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unsaved {
+    /// Changed in this dialog.
+    Edit,
+    /// Changed in this dialog back to the built-in default; saving removes the customisation.
+    PendingReset,
+    /// Differs from the saved config because of how the session is running (a `--theme` flag,
+    /// a view toggle pressed before opening Settings), not because of an edit in the dialog.
+    /// Saving still writes it, so it is counted as unsaved.
+    SessionOverride,
+}
+
+/// How a setting relates to its default and saved values. Unsaved wins over Modified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingState {
+    /// Untouched: draft, saved and default agree.
+    #[default]
+    Default,
+    /// Customised and saved.
+    Modified,
+    /// The draft differs from the saved config.
+    Unsaved(Unsaved),
+}
+
+impl SettingState {
+    pub fn is_default(self) -> bool {
+        self == Self::Default
+    }
+
+    pub fn is_modified(self) -> bool {
+        self == Self::Modified
+    }
+
+    pub fn is_unsaved(self) -> bool {
+        matches!(self, Self::Unsaved(_))
+    }
+
+    /// One-cell text marker, so the state never depends on color alone.
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::Default => " ",
+            Self::Modified => "●",
+            Self::Unsaved(_) => "✱",
+        }
+    }
+
+    /// Short name of the state, empty for [`SettingState::Default`].
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "",
+            Self::Modified => "Modified",
+            Self::Unsaved(Unsaved::Edit) => "Unsaved",
+            Self::Unsaved(Unsaved::PendingReset) => "Unsaved · will reset to default on save",
+            Self::Unsaved(Unsaved::SessionOverride) => "Session override · not saved",
+        }
+    }
+
+    /// Words a settings search matches this state by. `modified` and `changed` find every row
+    /// that is not at its default; `unsaved` narrows that to rows a save would write.
+    pub fn search_keywords(self) -> &'static str {
+        match self {
+            Self::Default => "",
+            Self::Modified => "modified changed",
+            Self::Unsaved(_) => "modified changed unsaved edited",
+        }
+    }
+
+    fn classify(
+        draft_is_saved: bool,
+        saved_is_default: bool,
+        draft_is_default: bool,
+        session_override: bool,
+    ) -> Self {
+        if draft_is_saved {
+            if saved_is_default {
+                Self::Default
+            } else {
+                Self::Modified
+            }
+        } else if session_override {
+            Self::Unsaved(Unsaved::SessionOverride)
+        } else if draft_is_default {
+            Self::Unsaved(Unsaved::PendingReset)
+        } else {
+            Self::Unsaved(Unsaved::Edit)
+        }
+    }
+}
+
+/// A config table whose entries are added, changed or removed as whole units and have no
+/// editor in the Settings dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EntryTable {
+    /// `[themes.<name>]`
+    Themes,
+    /// `[ui.theme_overrides]`, a single entry.
+    ThemeOverrides,
+    /// `[mcp_servers.<name>]` entries that no provider form owns.
+    McpServers,
+}
+
+impl EntryTable {
+    pub fn section(self) -> Section {
+        match self {
+            Self::Themes | Self::ThemeOverrides => Section::Appearance,
+            Self::McpServers => Section::Providers,
+        }
+    }
+
+    /// What one entry of the table is called in a row label.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Themes => "Custom theme",
+            Self::ThemeOverrides => "Theme overrides",
+            Self::McpServers => "MCP server",
+        }
+    }
+}
+
+/// A table entry that is not at its default (defaults have no entries), counted once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryChange<'a> {
+    pub table: EntryTable,
+    /// Entry name, e.g. the theme id. Empty for [`EntryTable::ThemeOverrides`].
+    pub name: &'a str,
+    pub state: SettingState,
+}
+
+impl EntryChange<'_> {
+    /// Row label, e.g. `Custom theme "oceanic"`.
+    pub fn label(&self) -> String {
+        if self.name.is_empty() {
+            self.table.noun().to_string()
+        } else {
+            format!("{} \"{}\"", self.table.noun(), self.name)
+        }
+    }
+
+    /// What the row says about its state.
+    pub fn hint(&self) -> &'static str {
+        match self.state {
+            SettingState::Unsaved(Unsaved::PendingReset) => "Unsaved · will be removed on save",
+            SettingState::Unsaved(_) => "Unsaved",
+            _ => "Modified · defined in config.toml",
+        }
+    }
+}
+
+/// Number of rows in each non-default state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub modified: usize,
+    pub unsaved: usize,
+}
+
+impl Counts {
+    /// Rows that are not at their default.
+    pub fn changed(self) -> usize {
+        self.modified + self.unsaved
+    }
+
+    fn add(&mut self, state: SettingState) {
+        match state {
+            SettingState::Default => {}
+            SettingState::Modified => self.modified += 1,
+            SettingState::Unsaved(_) => self.unsaved += 1,
+        }
+    }
+}
+
+/// Every non-default row of one draft. Compute it once per frame while Settings is open.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsChanges<'a> {
+    settings: Vec<(SettingId, SettingState)>,
+    entries: Vec<EntryChange<'a>>,
+}
+
+impl<'a> SettingsChanges<'a> {
+    /// State of one row; rows that are hidden or untouched are [`SettingState::Default`].
+    pub fn state(&self, id: SettingId) -> SettingState {
+        self.settings
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map_or(SettingState::Default, |(_, state)| *state)
+    }
+
+    /// Non-default table entries shown in `section`.
+    pub fn entries(&self, section: Section) -> impl Iterator<Item = &EntryChange<'a>> {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.table.section() == section)
+    }
+
+    pub fn counts(&self, section: Section) -> Counts {
+        let mut counts = Counts::default();
+        for (id, state) in &self.settings {
+            if id.section() == section {
+                counts.add(*state);
+            }
+        }
+        for entry in self.entries(section) {
+            counts.add(entry.state);
+        }
+        counts
+    }
+
+    pub fn total(&self) -> Counts {
+        let mut counts = Counts::default();
+        for (_, state) in &self.settings {
+            counts.add(*state);
+        }
+        for entry in &self.entries {
+            counts.add(entry.state);
+        }
+        counts
+    }
+
+    /// Whether saving would write anything.
+    pub fn has_unsaved(&self) -> bool {
+        self.total().unsaved > 0
+    }
+
+    /// Header summary, e.g. `3 modified · 2 unsaved`.
+    pub fn summary(&self) -> String {
+        let total = self.total();
+        format!("{} modified · {} unsaved", total.modified, total.unsaved)
+    }
+}
+
+/// The fixed sides of the comparison: built-in defaults, the saved config, and the draft as it
+/// was when Settings opened. Build one when the dialog opens and again after a save.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeTracker {
+    default: AppConfig,
+    saved: AppConfig,
+    opened: AppConfig,
+    default_providers: ProviderSetups,
+    saved_providers: ProviderSetups,
+}
+
+impl Default for ChangeTracker {
+    fn default() -> Self {
+        let config = AppConfig::default();
+        Self::new(&config, &config)
+    }
+}
+
+impl ChangeTracker {
+    /// `saved` is the config on disk. `opened` is the draft the dialog starts with, which also
+    /// carries session state such as a `--theme` flag; rows where the two differ are session
+    /// overrides until the user edits them.
+    pub fn new(saved: &AppConfig, opened: &AppConfig) -> Self {
+        let default = AppConfig::default();
+        Self {
+            default_providers: ProviderSetups::from_config(&default),
+            saved_providers: ProviderSetups::from_config(saved),
+            default,
+            saved: saved.clone(),
+            opened: opened.clone(),
+        }
+    }
+
+    pub fn saved(&self) -> &AppConfig {
+        &self.saved
+    }
+
+    /// State of every row of `draft`. `providers` is the live provider form, which knows the
+    /// chosen method even before it is complete enough to be written to the config.
+    pub fn changes<'a>(
+        &'a self,
+        draft: &'a AppConfig,
+        providers: &ProviderSetups,
+    ) -> SettingsChanges<'a> {
+        let mut settings = Vec::with_capacity(8);
+        let mut push = |id: SettingId, state: SettingState| {
+            if !state.is_default() {
+                settings.push((id, state));
+            }
+        };
+
+        for id in PLAIN_SETTINGS {
+            push(id, self.plain_state(draft, id));
+        }
+        for (role, field) in font_settings::font_rows() {
+            let id = SettingId::Font(role, field);
+            push(id, self.plain_state(draft, id));
+        }
+        for kind in ProviderKind::ALL {
+            let form = providers.get(kind);
+            for field in form.visible_fields() {
+                push(
+                    SettingId::Provider(kind, field),
+                    self.provider_state(form, field),
+                );
+            }
+        }
+        for field in assistant_setup::visible_fields(&draft.assistant) {
+            let id = SettingId::Assistant(field);
+            push(id, self.plain_state(draft, id));
+        }
+
+        SettingsChanges {
+            settings,
+            entries: self.entry_changes(draft, providers),
+        }
+    }
+
+    /// State of a single row. Prefer [`ChangeTracker::changes`] when drawing a whole dialog.
+    pub fn state(
+        &self,
+        draft: &AppConfig,
+        providers: &ProviderSetups,
+        id: SettingId,
+    ) -> SettingState {
+        match id {
+            SettingId::Provider(kind, field) => {
+                let form = providers.get(kind);
+                if form.visible_fields().contains(&field) {
+                    self.provider_state(form, field)
+                } else {
+                    SettingState::Default
+                }
+            }
+            SettingId::Assistant(field)
+                if !assistant_setup::visible_fields(&draft.assistant).contains(&field) =>
+            {
+                SettingState::Default
+            }
+            _ => self.plain_state(draft, id),
+        }
+    }
+
+    fn plain_state(&self, draft: &AppConfig, id: SettingId) -> SettingState {
+        let draft_is_saved = same_setting(id, draft, &self.saved);
+        let session_override = !draft_is_saved
+            && same_setting(id, draft, &self.opened)
+            && !same_setting(id, &self.opened, &self.saved);
+        SettingState::classify(
+            draft_is_saved,
+            same_setting(id, &self.saved, &self.default),
+            same_setting(id, draft, &self.default),
+            session_override,
+        )
+    }
+
+    /// Provider rows compare what the form shows, not raw config fields, so switching the
+    /// method and back leaves nothing behind.
+    fn provider_state(&self, form: &ProviderSetup, field: SetupField) -> SettingState {
+        let saved = self.saved_providers.get(form.kind);
+        let default = self.default_providers.get(form.kind);
+        let same = |a: &ProviderSetup, b: &ProviderSetup| match field {
+            SetupField::Method => a.method == b.method,
+            _ => a.value(field).trim() == b.value(field).trim(),
+        };
+        SettingState::classify(
+            same(form, saved),
+            same(saved, default),
+            same(form, default),
+            false,
+        )
+    }
+
+    fn entry_changes<'a>(
+        &'a self,
+        draft: &'a AppConfig,
+        providers: &ProviderSetups,
+    ) -> Vec<EntryChange<'a>> {
+        let mut entries = Vec::new();
+        let state = |in_draft: bool, same: bool| {
+            if same {
+                SettingState::Modified
+            } else if in_draft {
+                SettingState::Unsaved(Unsaved::Edit)
+            } else {
+                SettingState::Unsaved(Unsaved::PendingReset)
+            }
+        };
+
+        if draft.ui.theme_overrides.is_some() || self.saved.ui.theme_overrides.is_some() {
+            entries.push(EntryChange {
+                table: EntryTable::ThemeOverrides,
+                name: "",
+                state: state(
+                    draft.ui.theme_overrides.is_some(),
+                    draft.ui.theme_overrides == self.saved.ui.theme_overrides,
+                ),
+            });
+        }
+
+        for name in merged_keys(draft.themes.keys(), self.saved.themes.keys()) {
+            let (d, s) = (draft.themes.get(name), self.saved.themes.get(name));
+            entries.push(EntryChange {
+                table: EntryTable::Themes,
+                name,
+                state: state(d.is_some(), d == s),
+            });
+        }
+
+        for name in merged_keys(draft.mcp_servers.keys(), self.saved.mcp_servers.keys()) {
+            // A provider form owns its server entry and reports it through its own rows.
+            let owned = ProviderKind::ALL.into_iter().any(|kind| {
+                providers.get(kind).server_name() == name
+                    || self.saved_providers.get(kind).server_name() == name
+            });
+            if owned {
+                continue;
+            }
+            let (d, s) = (
+                draft.mcp_servers.get(name),
+                self.saved.mcp_servers.get(name),
+            );
+            entries.push(EntryChange {
+                table: EntryTable::McpServers,
+                name,
+                state: state(d.is_some(), d == s),
+            });
+        }
+        entries
+    }
+
+    /// Puts one setting back to its built-in default in the draft and the provider form.
+    pub fn reset_to_default(
+        &self,
+        draft: &mut AppConfig,
+        providers: &mut ProviderSetups,
+        id: SettingId,
+    ) {
+        copy_setting(id, &self.default, &self.default_providers, draft, providers);
+    }
+
+    /// Puts one setting back to its saved value in the draft and the provider form.
+    pub fn revert_to_saved(
+        &self,
+        draft: &mut AppConfig,
+        providers: &mut ProviderSetups,
+        id: SettingId,
+    ) {
+        copy_setting(id, &self.saved, &self.saved_providers, draft, providers);
+    }
+
+    /// Removes a table entry from the draft; defaults have none.
+    pub fn reset_entry(&self, draft: &mut AppConfig, table: EntryTable, name: &str) {
+        match table {
+            EntryTable::Themes => {
+                draft.themes.remove(name);
+            }
+            EntryTable::ThemeOverrides => draft.ui.theme_overrides = None,
+            EntryTable::McpServers => {
+                draft.mcp_servers.remove(name);
+            }
+        }
+    }
+
+    /// Restores a table entry in the draft to what is saved.
+    pub fn revert_entry(&self, draft: &mut AppConfig, table: EntryTable, name: &str) {
+        match table {
+            EntryTable::Themes => match self.saved.themes.get(name) {
+                Some(entry) => {
+                    draft.themes.insert(name.to_string(), entry.clone());
+                }
+                None => {
+                    draft.themes.remove(name);
+                }
+            },
+            EntryTable::ThemeOverrides => {
+                draft.ui.theme_overrides = self.saved.ui.theme_overrides.clone();
+            }
+            EntryTable::McpServers => match self.saved.mcp_servers.get(name) {
+                Some(entry) => {
+                    draft.mcp_servers.insert(name.to_string(), entry.clone());
+                }
+                None => {
+                    draft.mcp_servers.remove(name);
+                }
+            },
+        }
+    }
+
+    /// Resets every setting and table entry of one section to its default. A section that
+    /// does not [track changes](Section::tracks_changes) is left as it is.
+    pub fn reset_section(
+        &self,
+        draft: &mut AppConfig,
+        providers: &mut ProviderSetups,
+        section: Section,
+    ) {
+        match section {
+            Section::Appearance => {
+                self.reset_to_default(draft, providers, SettingId::Theme);
+                self.reset_to_default(draft, providers, SettingId::InspectorOpen);
+                self.reset_to_default(draft, providers, SettingId::RememberRecent);
+                draft.ui.theme_overrides = None;
+                draft.themes.clear();
+            }
+            Section::Fonts => draft.ui.fonts = FontConfig::default(),
+            Section::Animations => draft.ui.animations = AnimationConfig::default(),
+            Section::Diff => draft.diff = self.default.diff.clone(),
+            Section::Editor => draft.editor = self.default.editor.clone(),
+            Section::Providers => {
+                draft.github = self.default.github.clone();
+                draft.atlassian = self.default.atlassian.clone();
+                draft.mcp_servers.clear();
+                *providers = ProviderSetups::from_config(draft);
+            }
+            Section::Assistant => draft.assistant = AssistantConfig::default(),
+            // Outside the draft: there is nothing here to reset.
+            Section::Patterns => {}
+        }
+    }
+
+    /// The saved value of a row, formatted for a "was …" hint.
+    pub fn saved_value_label(&self, id: SettingId) -> String {
+        value_label(id, &self.saved, &self.saved_providers)
+    }
+
+    /// What a non-default row says about itself, e.g. `Unsaved · was 12 pt`. Empty for rows at
+    /// their default.
+    pub fn hint(&self, id: SettingId, state: SettingState) -> String {
+        match state {
+            SettingState::Default => String::new(),
+            SettingState::Unsaved(Unsaved::Edit) => {
+                format!("Unsaved · was {}", self.saved_value_label(id))
+            }
+            SettingState::Unsaved(Unsaved::SessionOverride) => {
+                format!("Session override · saved is {}", self.saved_value_label(id))
+            }
+            _ => state.label().to_string(),
+        }
+    }
+}
+
+/// Names present in either map, each once, in order.
+fn merged_keys<'a>(
+    a: impl Iterator<Item = &'a String>,
+    b: impl Iterator<Item = &'a String>,
+) -> Vec<&'a str> {
+    let mut names: Vec<&str> = a.chain(b).map(String::as_str).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() <= FLOAT_TOLERANCE
+}
+
+/// Text settings ignore surrounding whitespace, and empty is the same as absent.
+fn same_text(a: Option<&str>, b: Option<&str>) -> bool {
+    a.map(str::trim).filter(|s| !s.is_empty()) == b.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Whether a non-provider setting has the same effective value in two configs. Numbers are
+/// compared the way they will be used: clamped, and with a tolerance for floats.
+fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
+    let (anim_a, anim_b) = (&a.ui.animations, &b.ui.animations);
+    match id {
+        SettingId::Theme => a.ui.theme.trim().eq_ignore_ascii_case(b.ui.theme.trim()),
+        SettingId::InspectorOpen => a.ui.inspector_open == b.ui.inspector_open,
+        SettingId::RememberRecent => {
+            a.ui.remember_recent_repositories == b.ui.remember_recent_repositories
+        }
+        SettingId::Font(role, field) => same_font_field(&a.ui.fonts, &b.ui.fonts, role, field),
+        SettingId::AnimationMode => anim_a.mode == anim_b.mode,
+        SettingId::AnimationSpeed => {
+            close(anim_a.clamped_speed_scale(), anim_b.clamped_speed_scale())
+        }
+        SettingId::PanelTransitions => anim_a.panel_transitions == anim_b.panel_transitions,
+        SettingId::ModalTransitions => anim_a.modal_transitions == anim_b.modal_transitions,
+        SettingId::SmoothScroll => anim_a.smooth_scroll == anim_b.smooth_scroll,
+        SettingId::LandingHighlight => anim_a.landing_highlight == anim_b.landing_highlight,
+        SettingId::TuiSpinners => anim_a.tui_spinners == anim_b.tui_spinners,
+        SettingId::ContextLines => a.diff.context_lines == b.diff.context_lines,
+        SettingId::IgnoreWhitespace => a.diff.ignore_whitespace == b.diff.ignore_whitespace,
+        SettingId::SoftWrap => a.diff.soft_wrap == b.diff.soft_wrap,
+        SettingId::SideBySideMinCols => {
+            a.diff.side_by_side_min_cols == b.diff.side_by_side_min_cols
+        }
+        SettingId::Preview(class) => a.diff.preview.mode(class) == b.diff.preview.mode(class),
+        SettingId::EditorCommand => {
+            same_text(a.editor.command.as_deref(), b.editor.command.as_deref())
+        }
+        // Provider rows are compared through their forms.
+        SettingId::Provider(..) => true,
+        SettingId::Assistant(field) => same_assistant_field(&a.assistant, &b.assistant, field),
+    }
+}
+
+fn same_assistant_field(a: &AssistantConfig, b: &AssistantConfig, field: AssistantField) -> bool {
+    use AssistantField as F;
+    let text = |x: &Option<String>, y: &Option<String>| same_text(x.as_deref(), y.as_deref());
+    match field {
+        F::Backend => a.backend == b.backend,
+        F::ClaudeCommand => a.claude_code.command.trim() == b.claude_code.command.trim(),
+        F::ClaudeModel => text(&a.claude_code.model, &b.claude_code.model),
+        F::AnthropicModel => a.anthropic.model.trim() == b.anthropic.model.trim(),
+        F::AnthropicApiKey => text(&a.anthropic.api_key_env, &b.anthropic.api_key_env),
+        F::AnthropicBaseUrl => text(&a.anthropic.base_url, &b.anthropic.base_url),
+        F::AnthropicEffort => a.anthropic.effort == b.anthropic.effort,
+        F::AnthropicMaxTokens => a.anthropic.max_tokens == b.anthropic.max_tokens,
+        F::AnthropicRefusalFallback => a.anthropic.refusal_fallback == b.anthropic.refusal_fallback,
+        F::OpenAiApi => a.openai.api == b.openai.api,
+        F::OpenAiModel => a.openai.model.trim() == b.openai.model.trim(),
+        F::OpenAiBaseUrl => text(&a.openai.base_url, &b.openai.base_url),
+        F::OpenAiApiKey => text(&a.openai.api_key_env, &b.openai.api_key_env),
+        F::OpenAiMaxTokens => a.openai.max_output_tokens == b.openai.max_output_tokens,
+        F::AcpAgent | F::AcpCommand => same_text(Some(&a.acp.command), Some(&b.acp.command)),
+        F::AcpModel => text(&a.acp.model, &b.acp.model),
+        F::PersistHistory => a.persist_history == b.persist_history,
+    }
+}
+
+fn copy_assistant_field(from: &AssistantConfig, to: &mut AssistantConfig, field: AssistantField) {
+    use AssistantField as F;
+    match field {
+        F::Backend => to.backend = from.backend,
+        F::ClaudeCommand => to.claude_code.command = from.claude_code.command.clone(),
+        F::ClaudeModel => to.claude_code.model = from.claude_code.model.clone(),
+        F::AnthropicModel => to.anthropic.model = from.anthropic.model.clone(),
+        F::AnthropicApiKey => to.anthropic.api_key_env = from.anthropic.api_key_env.clone(),
+        F::AnthropicBaseUrl => to.anthropic.base_url = from.anthropic.base_url.clone(),
+        F::AnthropicEffort => to.anthropic.effort = from.anthropic.effort,
+        F::AnthropicMaxTokens => to.anthropic.max_tokens = from.anthropic.max_tokens,
+        F::AnthropicRefusalFallback => {
+            to.anthropic.refusal_fallback = from.anthropic.refusal_fallback;
+        }
+        F::OpenAiApi => to.openai.api = from.openai.api,
+        F::OpenAiModel => to.openai.model = from.openai.model.clone(),
+        F::OpenAiBaseUrl => to.openai.base_url = from.openai.base_url.clone(),
+        F::OpenAiApiKey => to.openai.api_key_env = from.openai.api_key_env.clone(),
+        F::OpenAiMaxTokens => to.openai.max_output_tokens = from.openai.max_output_tokens,
+        F::AcpAgent | F::AcpCommand => to.acp.command = from.acp.command.clone(),
+        F::AcpModel => to.acp.model = from.acp.model.clone(),
+        F::PersistHistory => to.persist_history = from.persist_history,
+    }
+}
+
+fn same_font_field(a: &FontConfig, b: &FontConfig, role: FontRole, field: FontField) -> bool {
+    match (role, field) {
+        (_, FontField::Family) => same_text(
+            Some(font_settings::family(a, role)),
+            Some(font_settings::family(b, role)),
+        ),
+        (FontRole::Code, FontField::Size) => close(a.code.clamped_size(), b.code.clamped_size()),
+        (FontRole::Interface, FontField::Size) => {
+            close(a.interface.clamped_size(), b.interface.clamped_size())
+        }
+        (FontRole::Code, FontField::LineHeight) => {
+            close(a.code.clamped_line_height(), b.code.clamped_line_height())
+        }
+        (FontRole::Interface, FontField::LineHeight) => close(
+            a.interface.clamped_line_height(),
+            b.interface.clamped_line_height(),
+        ),
+        (FontRole::Code, FontField::LetterSpacing) => close(
+            a.code.clamped_letter_spacing(),
+            b.code.clamped_letter_spacing(),
+        ),
+        (FontRole::Interface, FontField::LetterSpacing) => close(
+            a.interface.clamped_letter_spacing(),
+            b.interface.clamped_letter_spacing(),
+        ),
+        // Only the code font has a bold weight.
+        (_, FontField::BoldWeight) => a.code.clamped_bold_weight() == b.code.clamped_bold_weight(),
+    }
+}
+
+/// Copies one setting from `from` into the draft (and the provider form for provider rows).
+fn copy_setting(
+    id: SettingId,
+    from: &AppConfig,
+    from_providers: &ProviderSetups,
+    draft: &mut AppConfig,
+    providers: &mut ProviderSetups,
+) {
+    let (anim, from_anim) = (&mut draft.ui.animations, &from.ui.animations);
+    match id {
+        SettingId::Theme => draft.ui.theme = from.ui.theme.clone(),
+        SettingId::InspectorOpen => draft.ui.inspector_open = from.ui.inspector_open,
+        SettingId::RememberRecent => {
+            draft.ui.remember_recent_repositories = from.ui.remember_recent_repositories;
+        }
+        SettingId::Font(role, field) => {
+            copy_font_field(&from.ui.fonts, &mut draft.ui.fonts, role, field);
+        }
+        SettingId::AnimationMode => anim.mode = from_anim.mode,
+        SettingId::AnimationSpeed => anim.speed_scale = from_anim.speed_scale,
+        SettingId::PanelTransitions => anim.panel_transitions = from_anim.panel_transitions,
+        SettingId::ModalTransitions => anim.modal_transitions = from_anim.modal_transitions,
+        SettingId::SmoothScroll => anim.smooth_scroll = from_anim.smooth_scroll,
+        SettingId::LandingHighlight => anim.landing_highlight = from_anim.landing_highlight,
+        SettingId::TuiSpinners => anim.tui_spinners = from_anim.tui_spinners,
+        SettingId::ContextLines => draft.diff.context_lines = from.diff.context_lines,
+        SettingId::IgnoreWhitespace => draft.diff.ignore_whitespace = from.diff.ignore_whitespace,
+        SettingId::SoftWrap => draft.diff.soft_wrap = from.diff.soft_wrap,
+        SettingId::SideBySideMinCols => {
+            draft.diff.side_by_side_min_cols = from.diff.side_by_side_min_cols;
+        }
+        SettingId::Preview(class) => {
+            draft
+                .diff
+                .preview
+                .set_mode(class, from.diff.preview.mode(class));
+        }
+        SettingId::EditorCommand => draft.editor.command = from.editor.command.clone(),
+        SettingId::Provider(kind, field) => {
+            let source = from_providers.get(kind);
+            let form = providers.get_mut(kind);
+            match field {
+                SetupField::Method => form.method = source.method,
+                _ => form.set_value(field, source.value(field)),
+            }
+            form.apply(draft);
+        }
+        SettingId::Assistant(field) => {
+            copy_assistant_field(&from.assistant, &mut draft.assistant, field);
+        }
+    }
+}
+
+fn copy_font_field(from: &FontConfig, to: &mut FontConfig, role: FontRole, field: FontField) {
+    match (role, field) {
+        (_, FontField::Family) => {
+            font_settings::set_family(to, role, font_settings::family(from, role));
+        }
+        (FontRole::Code, FontField::Size) => to.code.size = from.code.size,
+        (FontRole::Interface, FontField::Size) => to.interface.size = from.interface.size,
+        (FontRole::Code, FontField::LineHeight) => to.code.line_height = from.code.line_height,
+        (FontRole::Interface, FontField::LineHeight) => {
+            to.interface.line_height = from.interface.line_height;
+        }
+        (FontRole::Code, FontField::LetterSpacing) => {
+            to.code.letter_spacing = from.code.letter_spacing;
+        }
+        (FontRole::Interface, FontField::LetterSpacing) => {
+            to.interface.letter_spacing = from.interface.letter_spacing;
+        }
+        (_, FontField::BoldWeight) => to.code.bold_weight = from.code.bold_weight,
+    }
+}
+
+fn on_off(value: bool) -> String {
+    if value { "On" } else { "Off" }.to_string()
+}
+
+/// Formatted value of a setting, matching how the Settings rows show it.
+fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) -> String {
+    let anim = &config.ui.animations;
+    match id {
+        SettingId::Theme => config.ui.theme.trim().to_string(),
+        SettingId::InspectorOpen => on_off(config.ui.inspector_open),
+        SettingId::RememberRecent => on_off(config.ui.remember_recent_repositories),
+        SettingId::Font(role, field) => {
+            font_settings::field_value_label(&config.ui.fonts, role, field)
+        }
+        SettingId::AnimationMode => anim.mode.label().to_string(),
+        SettingId::AnimationSpeed => format!("{:.1}×", anim.clamped_speed_scale()),
+        SettingId::PanelTransitions => on_off(anim.panel_transitions),
+        SettingId::ModalTransitions => on_off(anim.modal_transitions),
+        SettingId::SmoothScroll => on_off(anim.smooth_scroll),
+        SettingId::LandingHighlight => on_off(anim.landing_highlight),
+        SettingId::TuiSpinners => on_off(anim.tui_spinners),
+        SettingId::ContextLines => format!("{} lines", config.diff.context_lines),
+        SettingId::IgnoreWhitespace => on_off(config.diff.ignore_whitespace),
+        SettingId::SoftWrap => on_off(config.diff.soft_wrap),
+        SettingId::SideBySideMinCols => format!("{} cols", config.diff.side_by_side_min_cols),
+        SettingId::Preview(class) => config.diff.preview.mode(class).label().to_string(),
+        SettingId::EditorCommand => config
+            .editor
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string(),
+        SettingId::Provider(kind, field) => {
+            let value = providers.get(kind).value(field).trim();
+            if value.is_empty() { "unset" } else { value }.to_string()
+        }
+        SettingId::Assistant(field) => {
+            let value = assistant_setup::value(&config.assistant, field);
+            if value.trim().is_empty() {
+                "unset".to_string()
+            } else {
+                value
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AnimationMode, McpServerConfig};
+    use crate::preview::PreviewMode;
+    use crate::provider_setup::ConnectionMethod;
+    use crate::theme::ThemeOverride;
+
+    const CODE_SIZE: SettingId = SettingId::Font(FontRole::Code, FontField::Size);
+    const CODE_FAMILY: SettingId = SettingId::Font(FontRole::Code, FontField::Family);
+    const GH_METHOD: SettingId = SettingId::Provider(ProviderKind::GitHub, SetupField::Method);
+    const GH_HOST: SettingId = SettingId::Provider(ProviderKind::GitHub, SetupField::GitHubHost);
+
+    /// Tracker for a dialog opened on `saved` with no session state.
+    fn opened_on(saved: &AppConfig) -> (ChangeTracker, AppConfig, ProviderSetups) {
+        (
+            ChangeTracker::new(saved, saved),
+            saved.clone(),
+            ProviderSetups::from_config(saved),
+        )
+    }
+
+    fn state_of(
+        tracker: &ChangeTracker,
+        draft: &AppConfig,
+        providers: &ProviderSetups,
+        id: SettingId,
+    ) -> SettingState {
+        let from_changes = tracker.changes(draft, providers).state(id);
+        assert_eq!(from_changes, tracker.state(draft, providers, id), "{id}");
+        from_changes
+    }
+
+    /// Walks one setting through Default → Unsaved → Modified → pending reset → Default.
+    fn assert_lifecycle(id: SettingId, edit: impl Fn(&mut AppConfig, &mut ProviderSetups)) {
+        let (tracker, mut draft, mut providers) = opened_on(&AppConfig::default());
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, id),
+            SettingState::Default,
+            "{id}"
+        );
+
+        edit(&mut draft, &mut providers);
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, id),
+            SettingState::Unsaved(Unsaved::Edit),
+            "{id}"
+        );
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(
+            changes.total(),
+            Counts {
+                modified: 0,
+                unsaved: 1
+            },
+            "{id}"
+        );
+        assert_eq!(changes.counts(id.section()).unsaved, 1, "{id}");
+        assert!(changes.has_unsaved());
+        assert!(
+            tracker
+                .hint(id, SettingState::Unsaved(Unsaved::Edit))
+                .starts_with("Unsaved · was ")
+        );
+
+        // Saving turns the edit into a saved customisation.
+        let saved = draft.clone();
+        let tracker = ChangeTracker::new(&saved, &saved);
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, id),
+            SettingState::Modified,
+            "{id}"
+        );
+        assert_eq!(
+            tracker.changes(&draft, &providers).total(),
+            Counts {
+                modified: 1,
+                unsaved: 0
+            },
+            "{id}"
+        );
+
+        // Resetting only that setting is a pending reset until it is saved.
+        tracker.reset_to_default(&mut draft, &mut providers, id);
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, id),
+            SettingState::Unsaved(Unsaved::PendingReset),
+            "{id}"
+        );
+
+        // Reverting restores the saved value instead.
+        tracker.revert_to_saved(&mut draft, &mut providers, id);
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, id),
+            SettingState::Modified,
+            "{id}"
+        );
+
+        tracker.reset_to_default(&mut draft, &mut providers, id);
+        let tracker = ChangeTracker::new(&draft, &draft);
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, id),
+            SettingState::Default,
+            "{id}"
+        );
+        assert_eq!(
+            tracker.changes(&draft, &providers).total(),
+            Counts::default(),
+            "{id}"
+        );
+    }
+
+    #[test]
+    fn default_config_has_no_changes() {
+        let (tracker, draft, providers) = opened_on(&AppConfig::default());
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.total(), Counts::default());
+        assert!(!changes.has_unsaved());
+        assert_eq!(changes.summary(), "0 modified · 0 unsaved");
+        for section in Section::ALL {
+            assert_eq!(changes.counts(section), Counts::default());
+            assert_eq!(changes.entries(section).count(), 0);
+        }
+    }
+
+    #[test]
+    fn every_setting_type_goes_through_all_three_states() {
+        // bool
+        assert_lifecycle(SettingId::InspectorOpen, |d, _| d.ui.inspector_open = true);
+        assert_lifecycle(SettingId::RememberRecent, |d, _| {
+            d.ui.remember_recent_repositories = false
+        });
+        assert_lifecycle(SettingId::TuiSpinners, |d, _| {
+            d.ui.animations.tui_spinners = false
+        });
+        // enum
+        assert_lifecycle(SettingId::AnimationMode, |d, _| {
+            d.ui.animations.mode = AnimationMode::Off;
+        });
+        assert_lifecycle(SettingId::Preview(PreviewClass::Markdown), |d, _| {
+            d.diff.preview.markdown = PreviewMode::Preview;
+        });
+        assert_lifecycle(SettingId::Preview(PreviewClass::Image), |d, _| {
+            d.diff.preview.image = PreviewMode::Source;
+        });
+        // integer
+        assert_lifecycle(SettingId::ContextLines, |d, _| d.diff.context_lines = 8);
+        assert_lifecycle(SettingId::SideBySideMinCols, |d, _| {
+            d.diff.side_by_side_min_cols = 140
+        });
+        // float
+        assert_lifecycle(CODE_SIZE, |d, _| d.ui.fonts.code.size = 14.0);
+        assert_lifecycle(SettingId::AnimationSpeed, |d, _| {
+            d.ui.animations.speed_scale = 0.5
+        });
+        // text
+        assert_lifecycle(SettingId::Theme, |d, _| d.ui.theme = "light".to_string());
+        assert_lifecycle(CODE_FAMILY, |d, _| {
+            d.ui.fonts.code.family = "Menlo".to_string()
+        });
+        // optional text
+        assert_lifecycle(SettingId::EditorCommand, |d, _| {
+            d.editor.command = Some("code --goto {path}:{line}".to_string());
+        });
+        // provider row
+        assert_lifecycle(GH_HOST, |d, p| {
+            p.github
+                .set_value(SetupField::GitHubHost, "ghe.example.com");
+            p.github.apply(d);
+        });
+        assert_lifecycle(GH_METHOD, |d, p| {
+            p.github.method = ConnectionMethod::Mcp;
+            p.github.apply(d);
+        });
+    }
+
+    #[test]
+    fn assistant_rows_follow_the_chosen_backend() {
+        use crate::config::AssistantBackend;
+        let backend = SettingId::Assistant(AssistantField::Backend);
+        let model = SettingId::Assistant(AssistantField::ClaudeModel);
+
+        // A row of the assistant form goes through the same states as any other.
+        assert_lifecycle(backend, |d, _| {
+            d.assistant.backend = AssistantBackend::ClaudeCode
+        });
+        let mut saved = AppConfig::default();
+        saved.assistant.backend = AssistantBackend::ClaudeCode;
+        saved.assistant.claude_code.model = Some("opus".to_string());
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.state(backend), SettingState::Modified);
+        assert_eq!(changes.state(model), SettingState::Modified);
+        assert_eq!(
+            changes.counts(Section::Assistant),
+            Counts {
+                modified: 2,
+                unsaved: 0
+            }
+        );
+        assert_eq!(model.to_string(), "assistant.claude_model");
+        assert_eq!(tracker.saved_value_label(model), "opus");
+
+        // Switching backend hides the Claude rows: one unsaved row, no leftovers.
+        draft.assistant.backend = AssistantBackend::Off;
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.state(model), SettingState::Default);
+        assert_eq!(
+            tracker.state(&draft, &providers, model),
+            SettingState::Default
+        );
+        assert_eq!(
+            changes.counts(Section::Assistant),
+            Counts {
+                modified: 0,
+                unsaved: 1
+            }
+        );
+
+        // And back: what we started with.
+        tracker.revert_to_saved(&mut draft, &mut providers, backend);
+        assert_eq!(draft, saved);
+
+        tracker.reset_section(&mut draft, &mut providers, Section::Assistant);
+        assert_eq!(draft.assistant, AssistantConfig::default());
+    }
+
+    #[test]
+    fn floats_compare_with_a_tolerance_after_clamping() {
+        let mut saved = AppConfig::default();
+        // A value that went through a text round trip.
+        saved.ui.fonts.interface.line_height = 1.360_000_1;
+        saved.ui.animations.speed_scale = 0.999_999_9;
+        // Out of range values are used clamped, so they equal the bound.
+        saved.ui.fonts.code.size = 99.0;
+        let (tracker, mut draft, providers) = opened_on(&saved);
+        let line_height = SettingId::Font(FontRole::Interface, FontField::LineHeight);
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, line_height),
+            SettingState::Default
+        );
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, SettingId::AnimationSpeed),
+            SettingState::Default
+        );
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, CODE_SIZE),
+            SettingState::Modified
+        );
+
+        draft.ui.fonts.code.size = crate::config::MAX_CODE_FONT_SIZE;
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, CODE_SIZE),
+            SettingState::Modified
+        );
+
+        // A real step is still a change.
+        draft.ui.fonts.interface.line_height = 1.41;
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, line_height),
+            SettingState::Unsaved(Unsaved::Edit)
+        );
+    }
+
+    #[test]
+    fn text_is_trimmed_and_empty_equals_absent() {
+        let mut saved = AppConfig::default();
+        saved.ui.fonts.code.family = "Menlo".to_string();
+        let (tracker, mut draft, providers) = opened_on(&saved);
+
+        draft.ui.fonts.code.family = "  Menlo ".to_string();
+        draft.editor.command = Some("   ".to_string());
+        draft.ui.theme = " DARK ".to_string();
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.state(CODE_FAMILY), SettingState::Modified);
+        assert_eq!(
+            changes.state(SettingId::EditorCommand),
+            SettingState::Default
+        );
+        assert_eq!(changes.state(SettingId::Theme), SettingState::Default);
+        assert_eq!(
+            changes.total(),
+            Counts {
+                modified: 1,
+                unsaved: 0
+            }
+        );
+    }
+
+    #[test]
+    fn switching_a_provider_method_and_back_leaves_no_phantom_changes() {
+        let mut saved = AppConfig::default();
+        saved.github.host = Some("ghe.example.com".to_string());
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+        let before = tracker.changes(&draft, &providers).total();
+        assert_eq!(
+            before,
+            Counts {
+                modified: 1,
+                unsaved: 0
+            }
+        );
+
+        // To MCP: one unsaved row (the method); the host row is hidden, not counted.
+        providers.github.method = ConnectionMethod::Mcp;
+        providers.github.apply(&mut draft);
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(
+            changes.state(GH_METHOD),
+            SettingState::Unsaved(Unsaved::Edit)
+        );
+        assert_eq!(changes.state(GH_HOST), SettingState::Default);
+        assert_eq!(
+            changes.total(),
+            Counts {
+                modified: 0,
+                unsaved: 1
+            }
+        );
+
+        // Typing a server adds its own row.
+        providers
+            .github
+            .set_value(SetupField::McpServer, "github-mcp-server stdio");
+        providers.github.apply(&mut draft);
+        assert_eq!(tracker.changes(&draft, &providers).total().unsaved, 2);
+
+        // And back: exactly the counts we started with.
+        providers.github.method = ConnectionMethod::GhCli;
+        providers.github.apply(&mut draft);
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.total(), before);
+        assert_eq!(changes.state(GH_HOST), SettingState::Modified);
+        assert_eq!(changes.entries(Section::Providers).count(), 0);
+    }
+
+    #[test]
+    fn provider_rows_loaded_from_config_are_modified() {
+        let mut saved = AppConfig::default();
+        saved.atlassian.base_url = Some("https://acme.atlassian.net".to_string());
+        saved.atlassian.email = Some("dev@example.com".to_string());
+        saved.atlassian.backend = crate::config::AtlassianBackend::Rest;
+        let (tracker, draft, providers) = opened_on(&saved);
+        let changes = tracker.changes(&draft, &providers);
+        let row = |field| changes.state(SettingId::Provider(ProviderKind::Atlassian, field));
+        assert_eq!(row(SetupField::Method), SettingState::Modified);
+        assert_eq!(row(SetupField::BaseUrl), SettingState::Modified);
+        assert_eq!(row(SetupField::Email), SettingState::Modified);
+        assert_eq!(row(SetupField::Token), SettingState::Default);
+        assert_eq!(
+            changes.counts(Section::Providers),
+            Counts {
+                modified: 3,
+                unsaved: 0
+            }
+        );
+    }
+
+    #[test]
+    fn map_entries_count_once_each_and_owned_servers_are_not_double_counted() {
+        let mut saved = AppConfig::default();
+        saved
+            .themes
+            .insert("oceanic".to_string(), ThemeOverride::default());
+        saved
+            .themes
+            .insert("sand".to_string(), ThemeOverride::default());
+        saved.ui.theme_overrides = Some(ThemeOverride::default());
+        saved.mcp_servers.insert(
+            "linear".to_string(),
+            McpServerConfig::Stdio {
+                command: "linear-mcp".to_string(),
+                args: vec!["--stdio".to_string(), "--verbose".to_string()],
+                env: Default::default(),
+            },
+        );
+        // The GitHub form owns this one and reports it as its own rows.
+        saved.github.backend = crate::config::GitHubBackend::Mcp;
+        saved.mcp_servers.insert(
+            "github".to_string(),
+            McpServerConfig::Stdio {
+                command: "github-mcp-server".to_string(),
+                args: vec!["stdio".to_string()],
+                env: Default::default(),
+            },
+        );
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+
+        let changes = tracker.changes(&draft, &providers);
+        let appearance: Vec<_> = changes.entries(Section::Appearance).collect();
+        assert_eq!(appearance.len(), 3);
+        assert!(appearance.iter().all(|e| e.state == SettingState::Modified));
+        assert_eq!(appearance[1].label(), "Custom theme \"oceanic\"");
+        let servers: Vec<_> = changes.entries(Section::Providers).collect();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].label(), "MCP server \"linear\"");
+        assert_eq!(
+            changes.counts(Section::Appearance),
+            Counts {
+                modified: 3,
+                unsaved: 0
+            }
+        );
+        // Method + server row from the form, plus the unowned `linear` entry.
+        assert_eq!(
+            changes.counts(Section::Providers),
+            Counts {
+                modified: 3,
+                unsaved: 0
+            }
+        );
+
+        // Removing an entry is one pending removal; reverting brings it back.
+        tracker.reset_entry(&mut draft, EntryTable::Themes, "oceanic");
+        let changes = tracker.changes(&draft, &providers);
+        let removed = changes
+            .entries(Section::Appearance)
+            .find(|e| e.name == "oceanic")
+            .unwrap();
+        assert_eq!(removed.state, SettingState::Unsaved(Unsaved::PendingReset));
+        assert_eq!(removed.hint(), "Unsaved · will be removed on save");
+        assert_eq!(
+            changes.counts(Section::Appearance),
+            Counts {
+                modified: 2,
+                unsaved: 1
+            }
+        );
+        tracker.revert_entry(&mut draft, EntryTable::Themes, "oceanic");
+        assert_eq!(draft, saved);
+
+        // Resetting a section clears its settings and its entries, and nothing else.
+        tracker.reset_section(&mut draft, &mut providers, Section::Providers);
+        assert!(draft.mcp_servers.is_empty());
+        assert_eq!(draft.themes, saved.themes);
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(
+            changes.counts(Section::Appearance),
+            Counts {
+                modified: 3,
+                unsaved: 0
+            }
+        );
+        assert_eq!(changes.counts(Section::Providers).modified, 0);
+        assert!(changes.counts(Section::Providers).unsaved >= 2);
+    }
+
+    #[test]
+    fn session_overrides_are_unsaved_until_the_user_edits_them() {
+        let mut saved = AppConfig::default();
+        saved.diff.context_lines = 5;
+        // Launched with `--theme light` and `w` pressed before opening Settings.
+        let mut opened = saved.clone();
+        opened.ui.theme = "light".to_string();
+        opened.diff.ignore_whitespace = true;
+        let tracker = ChangeTracker::new(&saved, &opened);
+        let mut draft = opened.clone();
+        let mut providers = ProviderSetups::from_config(&draft);
+
+        let changes = tracker.changes(&draft, &providers);
+        let session = SettingState::Unsaved(Unsaved::SessionOverride);
+        assert_eq!(changes.state(SettingId::Theme), session);
+        assert_eq!(changes.state(SettingId::IgnoreWhitespace), session);
+        assert_eq!(
+            changes.state(SettingId::ContextLines),
+            SettingState::Modified
+        );
+        // Save would write them, so they count as unsaved.
+        assert_eq!(
+            changes.total(),
+            Counts {
+                modified: 1,
+                unsaved: 2
+            }
+        );
+        assert_eq!(
+            tracker.hint(SettingId::Theme, session),
+            "Session override · saved is dark"
+        );
+
+        // Editing the row makes it an ordinary unsaved edit.
+        draft.ui.theme = "nord".to_string();
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, SettingId::Theme),
+            SettingState::Unsaved(Unsaved::Edit)
+        );
+
+        // Reverting to saved drops the override for that row only.
+        tracker.revert_to_saved(&mut draft, &mut providers, SettingId::Theme);
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.state(SettingId::Theme), SettingState::Default);
+        assert_eq!(changes.state(SettingId::IgnoreWhitespace), session);
+    }
+
+    #[test]
+    fn section_reset_touches_only_its_own_settings() {
+        let mut saved = AppConfig::default();
+        saved.ui.fonts.code.size = 14.0;
+        saved.ui.fonts.interface.family = "Inter".to_string();
+        saved.diff.context_lines = 9;
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+
+        tracker.reset_section(&mut draft, &mut providers, Section::Fonts);
+        assert_eq!(draft.ui.fonts, FontConfig::default());
+        assert_eq!(draft.diff.context_lines, 9);
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(
+            changes.counts(Section::Fonts),
+            Counts {
+                modified: 0,
+                unsaved: 2
+            }
+        );
+        assert_eq!(
+            changes.counts(Section::Diff),
+            Counts {
+                modified: 1,
+                unsaved: 0
+            }
+        );
+        assert_eq!(
+            changes.state(CODE_SIZE),
+            SettingState::Unsaved(Unsaved::PendingReset)
+        );
+        assert_eq!(
+            SettingState::Unsaved(Unsaved::PendingReset).label(),
+            "Unsaved · will reset to default on save"
+        );
+    }
+
+    #[test]
+    fn the_patterns_section_is_outside_the_draft() {
+        // Every other section tracks changes; patterns live in the repository's database.
+        for section in Section::ALL {
+            assert_eq!(section.tracks_changes(), section != Section::Patterns);
+        }
+
+        let mut saved = AppConfig::default();
+        saved.ui.fonts.code.size = 14.0;
+        saved.github.host = Some("ghe.example.com".to_string());
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+        draft.diff.context_lines = 9;
+
+        // No row of it is ever counted, whatever the draft holds.
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.counts(Section::Patterns), Counts::default());
+        assert_eq!(changes.entries(Section::Patterns).count(), 0);
+
+        // Resetting it changes nothing in the draft or the provider forms.
+        let before = (draft.clone(), providers.clone());
+        tracker.reset_section(&mut draft, &mut providers, Section::Patterns);
+        assert_eq!((draft, providers), before);
+    }
+
+    #[test]
+    fn keys_are_config_paths_and_states_are_searchable_without_color() {
+        assert_eq!(SettingId::Theme.to_string(), "ui.theme");
+        assert_eq!(SettingId::ContextLines.to_string(), "diff.context_lines");
+        assert_eq!(CODE_SIZE.to_string(), "ui.fonts.code.size");
+        assert_eq!(
+            SettingId::Font(FontRole::Interface, FontField::LineHeight).to_string(),
+            "ui.fonts.interface.line_height"
+        );
+        assert_eq!(GH_HOST.to_string(), "github.host");
+
+        let unsaved = SettingState::Unsaved(Unsaved::Edit);
+        assert_ne!(SettingState::Modified.marker(), unsaved.marker());
+        assert_eq!(SettingState::Default.marker(), " ");
+        assert!(
+            SettingState::Modified
+                .search_keywords()
+                .contains("modified")
+        );
+        assert!(!SettingState::Modified.search_keywords().contains("unsaved"));
+        assert!(unsaved.search_keywords().contains("unsaved"));
+        assert!(unsaved.search_keywords().contains("changed"));
+        assert!(SettingState::Default.search_keywords().is_empty());
+    }
+
+    #[test]
+    fn was_labels_reuse_the_row_value_formatting() {
+        let mut saved = AppConfig::default();
+        saved.ui.fonts.code.size = 12.0;
+        let (tracker, _, _) = opened_on(&saved);
+        assert_eq!(tracker.saved_value_label(CODE_SIZE), "12 pt");
+        assert_eq!(
+            tracker.saved_value_label(SettingId::ContextLines),
+            "3 lines"
+        );
+        assert_eq!(tracker.saved_value_label(SettingId::SoftWrap), "Off");
+        assert_eq!(tracker.saved_value_label(SettingId::EditorCommand), "auto");
+        assert_eq!(tracker.saved_value_label(GH_HOST), "unset");
+        assert_eq!(
+            tracker.hint(CODE_SIZE, SettingState::Unsaved(Unsaved::Edit)),
+            "Unsaved · was 12 pt"
+        );
+        assert_eq!(tracker.hint(CODE_SIZE, SettingState::Modified), "Modified");
+        assert_eq!(tracker.hint(CODE_SIZE, SettingState::Default), "");
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "glintdiff-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI and TUI entry point for GlintDiff"
+
+[[bin]]
+name = "glintdiff"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+glintdiff-core = { path = "../glintdiff-core", features = ["cli"] }
+glintdiff-mcp = { path = "../glintdiff-mcp" }
+glintdiff-tui = { path = "../glintdiff-tui" }
+serde_json.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+tempfile.workspace = true
+
+# The build script embeds the Windows icon and version information; other hosts build nothing extra.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource.workspace = true

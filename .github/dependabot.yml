@@ -1,0 +1,94 @@
+version: 2
+
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 2
+      semver-patch-days: 45
+    open-pull-requests-limit: 6
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      gitoxide:
+        patterns:
+          - "gix"
+          - "gix-*"
+      tree-sitter:
+        patterns:
+          - "tree-sitter"
+          - "tree-sitter-*"
+      ratatui:
+        patterns:
+          - "ratatui"
+          - "ratatui-*"
+          - "crossterm"
+      sqlite:
+        patterns:
+          - "rusqlite"
+          - "libsqlite3-sys"
+      http:
+        patterns:
+          - "reqwest"
+          - "hyper*"
+          - "rustls*"
+      rust-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "cargo"
+    directory: "/crates/glintdiff-gui"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 2
+      semver-patch-days: 45
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "build(deps-gui)"
+    ignore:
+      # Anomaly Rune and its [patch.crates-io] crates are pinned to a coordinated Git rev;
+      # bump them intentionally rather than via automated bot PRs.
+      - dependency-name: "rune"
+      - dependency-name: "rune-kit"
+      - dependency-name: "wgpu-hal"
+      - dependency-name: "naga"
+      - dependency-name: "winit"
+      - dependency-name: "sctk-adwaita"
+      - dependency-name: "parley_engine"
+      - dependency-name: "accesskit_*"
+    groups:
+      desktop-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 2
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

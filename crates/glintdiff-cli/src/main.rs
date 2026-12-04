@@ -1,0 +1,726 @@
+//! `glintdiff` — terminal branch review UI and CLI.
+//!
+//! - Bare `glintdiff` launches the interactive `ratatui` TUI.
+//! - `--pr <PR>` reviews a pull request without checking it out, in the TUI and every subcommand.
+//! - `glintdiff summary` prints branch progress, triage counts, and changed files.
+//! - `glintdiff export` emits structured Markdown, AI-prompt, or JSON review feedback.
+//! - `glintdiff sync` fetches GitHub PR metadata and linked Jira/Confluence issues into SQLite cache.
+//! - `glintdiff autolink` manages the repository's issue tracker patterns (autolink references).
+//! - `glintdiff issue` shows, pins or clears the review's primary issue.
+//! - `glintdiff ask` / `glintdiff review` put a question to the configured review assistant.
+//! - `glintdiff mcp` runs the stdio MCP server for coding-agent review handoff.
+#![forbid(unsafe_code)]
+
+use std::io::{self, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::assistant::{
+    AssistantEvent, PromptContext, QuickAction, mcp_server_command, run_configured_turn,
+};
+use glintdiff_core::autolinks::{self, Autolink, Upsert};
+use glintdiff_core::cli_args::{self, ReviewArgs, ReviewSelection};
+use glintdiff_core::config::AppConfig;
+use glintdiff_core::config_paths::ConfigPaths;
+use glintdiff_core::crash;
+use glintdiff_core::export::{ExportFormat, ExportOptions, render_export};
+use glintdiff_core::git::DiffTarget;
+use glintdiff_core::providers::ExternalReviewContext;
+use glintdiff_core::pull_request::{open_pull_request, review_branch, review_phrase, review_title};
+use glintdiff_core::references::IssuePin;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "glintdiff",
+    version = glintdiff_core::APP_VERSION,
+    about = "Fast, low-memory Git branch code review for the terminal"
+)]
+struct Cli {
+    /// The switches shared with `glintdiff-gui`; they are defined once, in `cli_args`.
+    #[command(flatten)]
+    review: ReviewArgs,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliExportFormat {
+    Markdown,
+    AiPrompt,
+    Json,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Print branch review progress, triage buckets, and changed file stats.
+    Summary {
+        /// Output machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export review comments and branch summary (Markdown, AI prompt, or JSON).
+    Export {
+        #[arg(long, value_enum, default_value_t = CliExportFormat::Markdown)]
+        format: CliExportFormat,
+
+        /// Include already-resolved comments in the export.
+        #[arg(long)]
+        include_resolved: bool,
+
+        /// Write export to a file path instead of stdout.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+    /// Sync GitHub PR metadata (checks, threads) and linked Atlassian issues into SQLite cache.
+    Sync {
+        /// Output machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask the configured review assistant a question about the current branch.
+    Ask {
+        /// The question to ask.
+        #[arg(required = true)]
+        question: Vec<String>,
+
+        /// Focus the question on one changed file (repo-relative path).
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Have the review assistant review the branch (or one file) and propose draft comments.
+    Review {
+        /// Review only this changed file (repo-relative path).
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Manage the issue tracker patterns (autolink references) of this repository: a key
+    /// prefix plus a URL template, as in GitHub's repository settings.
+    Autolink {
+        #[command(subcommand)]
+        command: AutolinkCommands,
+    },
+    /// Show the issue this review belongs to, or pin, clear or re-deduce it.
+    Issue {
+        #[command(subcommand)]
+        command: Option<IssueCommands>,
+    },
+    /// Run the stdio MCP server for coding-agent review handoff.
+    Mcp,
+}
+
+#[derive(Subcommand, Debug)]
+enum AutolinkCommands {
+    /// List the patterns stored for the repository
+    List {
+        /// Output machine-readable JSON (the format GitHub's API uses) instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a pattern, or update the one with the same prefix
+    Add {
+        /// Text before the reference, e.g. `PROJ-` (1-32 characters, no whitespace)
+        prefix: String,
+
+        /// Link target, an http(s) URL containing `<num>` where the reference goes,
+        /// e.g. https://jira.example.com/browse/PROJ-<num>
+        url_template: String,
+
+        /// The reference may contain letters as well as digits (default: digits only)
+        #[arg(long)]
+        alphanumeric: bool,
+    },
+    /// Remove the pattern with this prefix
+    Remove {
+        /// Prefix of the pattern to remove
+        prefix: String,
+    },
+    /// Import patterns from GitHub's repository settings, or from a file in the format
+    /// GitHub's API returns
+    Import {
+        /// JSON file holding the array that GitHub's list-autolinks endpoint returns
+        #[arg(
+            value_name = "FILE",
+            conflicts_with = "github",
+            required_unless_present = "github"
+        )]
+        file: Option<PathBuf>,
+
+        /// Read the autolink references of the repository's GitHub remote, with the GitHub
+        /// credentials glintdiff already uses (needs admin access to the repository)
+        #[arg(long)]
+        github: bool,
+
+        /// Make the stored set equal the imported one (default: merge by prefix)
+        #[arg(long)]
+        replace: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum IssueCommands {
+    /// Show the primary issue and every other reference, with links and sources (default)
+    Show {
+        /// Output machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make this key the review's primary issue, whatever was found
+    Pin {
+        /// Issue key, e.g. `PROJ-1234` or `#37`
+        key: String,
+    },
+    /// Say the review has no primary issue, whatever was found
+    Clear,
+    /// Go back to deducing the primary issue from the branch, the pull request and the commits
+    Auto,
+}
+
+/// `KEY  title [status]  url  (origin)`: one reference as a line of plain text. The URL is
+/// printed in full so a terminal can open it.
+fn reference_line(
+    external: &ExternalReviewContext,
+    key: &str,
+    url: Option<&str>,
+    origin: &str,
+) -> String {
+    let mut line = key.to_string();
+    if let Some(issue) = external.issue(key) {
+        line.push_str(&format!(
+            "  {} [{}] ({})",
+            issue.title,
+            issue.status,
+            issue.kind_label()
+        ));
+    }
+    if let Some(url) = url {
+        line.push_str(&format!("  {url}"));
+    }
+    line.push_str(&format!("  ({origin})"));
+    line
+}
+
+/// The review's primary issue and its other references, one per line, each with its link and
+/// the source it was found in.
+fn issue_lines(external: &ExternalReviewContext) -> Vec<String> {
+    let mut lines = Vec::new();
+    match (&external.primary_issue, &external.issue_pin) {
+        (Some(primary), _) => lines.push(format!(
+            "Issue: {}",
+            reference_line(
+                external,
+                &primary.key,
+                primary.url.as_deref(),
+                &primary.origin_label()
+            )
+        )),
+        (None, IssuePin::Cleared) => lines.push("Issue: none (cleared by you)".to_string()),
+        (None, _) => {}
+    }
+    for (idx, r) in external.related_references().enumerate() {
+        let label = if idx == 0 { "Related:" } else { "        " };
+        lines.push(format!(
+            "{label} {}",
+            reference_line(external, &r.key, r.url.as_deref(), &r.sources_label())
+        ));
+    }
+    lines
+}
+
+/// Reads the user's settings for a subcommand. When they still come from where macOS kept them
+/// before, that is said on stderr, once per run, so stdout stays what the subcommand prints.
+fn load_config() -> glintdiff_core::error::Result<AppConfig> {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let paths = ConfigPaths::resolve();
+    if let Some(notice) = paths.moved_notice() {
+        SAID.call_once(|| eprintln!("note: {notice}"));
+    }
+    paths.load()
+}
+
+/// Reads the user's settings for a step before the terminal UI opens. The UI reads them again
+/// and says in its status line when they still come from the old macOS file, so nothing is
+/// said here: the same sentence would be left on the terminal a second time.
+fn load_config_for_tui() -> glintdiff_core::error::Result<AppConfig> {
+    ConfigPaths::resolve().load()
+}
+
+fn run_autolink(repo_path: &Path, command: AutolinkCommands) -> Result<()> {
+    let ws = ReviewWorkspace::open(repo_path, None, DiffTarget::BranchAndWorkingTree)?;
+    match command {
+        AutolinkCommands::List { json } => {
+            let links = ws.store.list_autolinks()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&links)?);
+            } else if links.is_empty() {
+                println!(
+                    "No autolink patterns are stored. Add one with `glintdiff autolink add`, \
+                     or copy them from GitHub with `glintdiff autolink import --github`."
+                );
+            } else {
+                let width = links
+                    .iter()
+                    .map(|l| l.key_prefix.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .max("PREFIX".len());
+                println!("{:<width$}  {:<12}  URL TEMPLATE", "PREFIX", "REFERENCE");
+                for link in &links {
+                    let kind = if link.is_alphanumeric {
+                        "alphanumeric"
+                    } else {
+                        "numeric"
+                    };
+                    let note = match autolinks::invalid_reason(link) {
+                        Some(reason) => format!("  (ignored: {reason})"),
+                        None => String::new(),
+                    };
+                    println!(
+                        "{:<width$}  {kind:<12}  {}{note}",
+                        link.key_prefix, link.url_template
+                    );
+                }
+            }
+        }
+        AutolinkCommands::Add {
+            prefix,
+            url_template,
+            alphanumeric,
+        } => {
+            let link = Autolink {
+                key_prefix: prefix,
+                url_template,
+                is_alphanumeric: alphanumeric,
+            };
+            let verb = match ws.store.upsert_autolink(&link)? {
+                Upsert::Added => "Added",
+                Upsert::Updated => "Updated",
+                Upsert::Unchanged => "Already stored:",
+            };
+            println!(
+                "{verb} autolink {} -> {}",
+                link.key_prefix, link.url_template
+            );
+        }
+        AutolinkCommands::Remove { prefix } => {
+            if !ws.store.remove_autolink(&prefix)? {
+                bail!("no autolink with the prefix '{prefix}' is stored");
+            }
+            println!("Removed autolink {prefix}");
+        }
+        AutolinkCommands::Import {
+            file,
+            github,
+            replace,
+        } => {
+            let (count, stats, source) = match (file, github) {
+                (Some(path), false) => {
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+                    let links = autolinks::parse_github_json(&text)?;
+                    let stats = ws.store.import_autolinks(&links, replace)?;
+                    (links.len(), stats, path.display().to_string())
+                }
+                (None, true) => {
+                    let config = load_config().unwrap_or_default();
+                    let (repo, links, stats) = ws.import_github_autolinks(&config, replace)?;
+                    (
+                        links.len(),
+                        stats,
+                        format!("GitHub {}/{}", repo.owner, repo.repo),
+                    )
+                }
+                _ => bail!("give either a FILE or --github"),
+            };
+            println!(
+                "Imported {count} autolinks from {source}: {} added, {} updated, {} unchanged, {} removed",
+                stats.added, stats.updated, stats.unchanged, stats.removed
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_issue(
+    repo_path: &Path,
+    cli_base: Option<&str>,
+    target: DiffTarget,
+    command: IssueCommands,
+) -> Result<()> {
+    let ws = ReviewWorkspace::open(repo_path, cli_base, target)?;
+    let json = match command {
+        IssueCommands::Show { json } => json,
+        IssueCommands::Pin { key } => {
+            if key.trim().is_empty() {
+                bail!("the issue key to pin is empty");
+            }
+            // Store the key as the patterns spell it (`proj-12` becomes `PROJ-12`).
+            let external = ws.load_cached_external_context()?;
+            let key = external.links.resolve_key(&key).key;
+            ws.set_issue_pin(&IssuePin::Pinned(key))?;
+            false
+        }
+        IssueCommands::Clear => {
+            ws.set_issue_pin(&IssuePin::Cleared)?;
+            false
+        }
+        IssueCommands::Auto => {
+            ws.set_issue_pin(&IssuePin::Auto)?;
+            false
+        }
+    };
+    let external = ws.load_cached_external_context()?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "branch": review_branch(&ws.context, external.pull_request.as_ref()),
+                "primary_issue": external.primary_issue,
+                "issue_pin": external.issue_pin,
+                "references": external.references,
+                "issues": external.issues,
+            }))?
+        );
+        return Ok(());
+    }
+    let lines = issue_lines(&external);
+    if lines.is_empty() {
+        println!(
+            "No issue reference found in {}, its commits or its pull request.",
+            review_phrase(&ws.context)
+        );
+    }
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// Puts one question to the configured assistant, streaming the answer to stdout and tool
+/// activity to stderr. Draft comments it proposes are saved for the reviewer to decide on.
+fn run_assistant(
+    repo_path: &Path,
+    cli_base: Option<&str>,
+    target: DiffTarget,
+    question: Option<String>,
+    file: Option<String>,
+) -> Result<()> {
+    let config = load_config()?;
+    let ws = ReviewWorkspace::open(repo_path, cli_base, target.clone())?;
+    let external = ws.load_cached_external_context().unwrap_or_default();
+    let context = PromptContext {
+        branch: review_title(&ws.context, external.pull_request.as_ref()).to_string(),
+        base_ref: ws.context.base_ref.clone(),
+        target_label: ws.target.label(),
+        files_on_disk_differ: !ws.target.is_checked_out(),
+        focused_path: file,
+        primary_issue: external.primary_issue_line(),
+        issue_keys: external.issue_keys,
+        ..PromptContext::default()
+    };
+    let question = match question {
+        Some(q) => q,
+        None => QuickAction::ReviewFile.prompt(&context).unwrap_or_else(|| {
+            "Review this branch. Look for bugs, missed edge cases, and error handling or \
+             concurrency problems, and propose comments for what you find."
+                .to_string()
+        }),
+    };
+
+    let exe = std::env::current_exe()?;
+    let mcp_command = mcp_server_command(&exe, &ws.context.workdir, cli_base, &target, "mcp");
+    let cancel = AtomicBool::new(false);
+    let mut stdout = io::stdout();
+    let result = run_configured_turn(
+        &config.assistant,
+        &ws,
+        &mcp_command,
+        &mut None,
+        &mut Vec::new(),
+        context.question(&question),
+        &cancel,
+        &mut |event| match event {
+            AssistantEvent::TextDelta(text) => {
+                let _ = write!(stdout, "{text}");
+                let _ = stdout.flush();
+            }
+            AssistantEvent::ToolCallStarted { summary, .. } => eprintln!("  · {summary}"),
+            AssistantEvent::Notice(text) => eprintln!("note: {text}"),
+            _ => {}
+        },
+    );
+    println!();
+    match result {
+        Ok(summary) => {
+            if summary.proposals_changed {
+                eprintln!(
+                    "Draft comments were proposed. Open glintdiff to accept or dismiss them."
+                );
+            }
+            Ok(())
+        }
+        Err(e) => bail!("{e}"),
+    }
+}
+
+fn main() -> Result<()> {
+    let (cli, selection) = cli_args::parse_from(std::env::args_os(), |cli: &Cli| &cli.review)
+        .unwrap_or_else(|err| err.exit());
+    // Only the terminal UI keeps crash reports: a subcommand's panic is said on stderr, where a
+    // script or an agent reads it, and one that only met a closed pipe (`summary | head`) is no
+    // crash to offer the next time. The TUI gives the terminal back before anything is printed.
+    if cli.command.is_none() {
+        let paths = ConfigPaths::resolve();
+        crash::install(
+            glintdiff_tui::CRASH_APP,
+            paths.crash_dir().map(Path::to_path_buf),
+            Some(glintdiff_tui::restore_terminal_after_panic),
+        );
+        crash::note_repository_path(&selection.repo_path());
+    }
+    let repo_path = selection.repo_path();
+    // Naming every field makes a switch added to the shared definition a compile error here
+    // until this app uses it.
+    let ReviewSelection {
+        repo: _,
+        base,
+        target,
+        pr,
+        theme,
+    } = selection;
+
+    // `--pr`: look the pull request up and fetch it, then review it like any other target.
+    // Progress goes to stderr, so `mcp` and the JSON outputs keep stdout to themselves.
+    let mut startup_notice = None;
+    let target = match pr {
+        Some(reference) => {
+            let config = if cli.command.is_none() {
+                load_config_for_tui()
+            } else {
+                load_config()
+            }
+            .unwrap_or_default();
+            eprintln!("Fetching pull request {reference}...");
+            let opened =
+                open_pull_request(&repo_path, &reference, &config, &AtomicBool::new(false))?;
+            eprintln!("{}", opened.summary());
+            startup_notice = Some(opened.summary());
+            opened.target
+        }
+        None => target,
+    };
+
+    match cli.command {
+        None => {
+            glintdiff_tui::run_tui(&repo_path, base, target, theme, startup_notice)?;
+            // It ended normally: a panic it had was caught, and is no crash.
+            crash::discard_reports_of_this_run();
+        }
+        Some(Commands::Summary { json }) => {
+            let ws = ReviewWorkspace::open(&repo_path, base.as_deref(), target)?;
+            let (entries, summary) = ws.load_file_entries()?;
+            let external = ws.load_cached_external_context().unwrap_or_default();
+            if json {
+                let payload = serde_json::json!({
+                    // For a pull request review this is the pull request's head branch.
+                    "branch": review_branch(&ws.context, external.pull_request.as_ref()),
+                    "base_ref": ws.context.base_ref,
+                    "target": ws.target.label(),
+                    "total_files": summary.total_files,
+                    "reviewed_files": summary.reviewed_files,
+                    "stale_files": summary.stale_files,
+                    "flagged_files": summary.flagged_files,
+                    "open_comments": summary.open_comments,
+                    "addressed_comments": summary.addressed_comments,
+                    "additions": summary.total_additions,
+                    "deletions": summary.total_deletions,
+                    "pull_request": external.pull_request,
+                    "primary_issue": external.primary_issue,
+                    "references": external.references,
+                    "issue_keys": external.issue_keys,
+                    "issues": external.issues,
+                    "files": entries.iter().map(|e| e.summary_json()).collect::<Vec<_>>()
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "GlintDiff — {} -> {} [{}]",
+                    ws.context.branch_name,
+                    ws.context.base_ref,
+                    ws.target.label()
+                );
+                if let Some(ref pr) = external.pull_request {
+                    println!(
+                        "PR #{}: {} [{}] ({} checks · {} threads) {}",
+                        pr.number,
+                        pr.title,
+                        pr.state,
+                        pr.checks.len(),
+                        pr.threads.len(),
+                        pr.url
+                    );
+                }
+                for line in issue_lines(&external) {
+                    println!("{line}");
+                }
+                println!(
+                    "Progress: {}/{} reviewed · {} stale · {} flagged · {} open / {} addressed notes (+{} -{})",
+                    summary.reviewed_files,
+                    summary.total_files,
+                    summary.stale_files,
+                    summary.flagged_files,
+                    summary.open_comments,
+                    summary.addressed_comments,
+                    summary.total_additions,
+                    summary.total_deletions
+                );
+                for entry in &entries {
+                    // A submodule pointer has no lines to count: its row says where the
+                    // pointer went. A file that shares its path with one says both.
+                    let lines = format!("+{} -{}", entry.stat.additions, entry.stat.deletions);
+                    let change = match entry.stat.submodule_summary() {
+                        Some(pointer) if entry.stat.is_submodule() => pointer,
+                        Some(pointer) => format!("{lines} ({pointer})"),
+                        None => lines,
+                    };
+                    println!(
+                        "  [{}] {} {:<30} {:<40} {}",
+                        entry.status.badge(),
+                        entry.stat.kind.badge(),
+                        entry.effective_bucket.label(),
+                        entry.stat.path,
+                        change
+                    );
+                }
+            }
+        }
+        Some(Commands::Sync { json }) => {
+            let config = load_config().unwrap_or_default();
+            let ws = ReviewWorkspace::open(&repo_path, base.as_deref(), target)?;
+            let report = ws.sync_external_context(&config)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "GlintDiff Sync — {} -> {}",
+                    ws.context.branch_name, ws.context.base_ref
+                );
+                match &report.context.pull_request {
+                    Some(pr) => {
+                        println!(
+                            "  PR #{}: {} [{}] ({} checks, {} threads) {}",
+                            pr.number,
+                            pr.title,
+                            pr.state,
+                            pr.checks.len(),
+                            pr.threads.len(),
+                            pr.url
+                        );
+                    }
+                    None => println!("  PR: none found for {}", review_phrase(&ws.context)),
+                }
+                let lines = issue_lines(&report.context);
+                if lines.is_empty() {
+                    println!("  Issues: none detected in branch, commits or pull request");
+                }
+                for line in lines {
+                    println!("  {line}");
+                }
+                for warn in &report.warnings {
+                    eprintln!("warning: {warn}");
+                }
+            }
+        }
+        Some(Commands::Export {
+            format,
+            include_resolved,
+            output,
+        }) => {
+            let ws = ReviewWorkspace::open(&repo_path, base.as_deref(), target)?;
+            let (entries, _) = ws.load_file_entries()?;
+            let comments = ws.store.list_comments(ws.session.id, None)?;
+            let external = ws.load_cached_external_context().unwrap_or_default();
+            let file_pairs: Vec<_> = entries.iter().map(|e| (&e.stat, e.status)).collect();
+            let opts = ExportOptions {
+                format: match format {
+                    CliExportFormat::Markdown => ExportFormat::Markdown,
+                    CliExportFormat::AiPrompt => ExportFormat::AiPrompt,
+                    CliExportFormat::Json => ExportFormat::Json,
+                },
+                include_resolved,
+                include_file_summary: true,
+            };
+            let rendered = render_export(&ws.context, &file_pairs, &comments, &external, &opts)?;
+            if let Some(out_path) = output {
+                std::fs::write(&out_path, rendered)?;
+            } else {
+                print!("{rendered}");
+            }
+        }
+        Some(Commands::Ask { question, file }) => {
+            run_assistant(
+                &repo_path,
+                base.as_deref(),
+                target,
+                Some(question.join(" ")),
+                file,
+            )?;
+        }
+        Some(Commands::Review { file }) => {
+            run_assistant(&repo_path, base.as_deref(), target, None, file)?;
+        }
+        Some(Commands::Autolink { command }) => {
+            run_autolink(&repo_path, command)?;
+        }
+        Some(Commands::Issue { command }) => {
+            run_issue(
+                &repo_path,
+                base.as_deref(),
+                target,
+                command.unwrap_or(IssueCommands::Show { json: false }),
+            )?;
+        }
+        Some(Commands::Mcp) => {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            glintdiff_mcp::run_stdio_server(
+                &repo_path,
+                base.as_deref(),
+                &target,
+                BufReader::new(stdin.lock()),
+                stdout.lock(),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    use glintdiff_core::cli_args::conformance;
+
+    use super::*;
+
+    fn select(args: &[&str]) -> Result<ReviewSelection, clap::Error> {
+        let argv = std::iter::once("glintdiff").chain(args.iter().copied());
+        cli_args::parse_from(argv, |cli: &Cli| &cli.review).map(|(_, selection)| selection)
+    }
+
+    #[test]
+    fn shared_switches_conform_to_the_shared_definition() {
+        conformance::check(&Cli::command(), select);
+    }
+
+    #[test]
+    fn shared_switches_mean_the_same_after_a_subcommand() {
+        conformance::check(&Cli::command(), |args| {
+            select(&[&["summary"], args].concat())
+        });
+    }
+}

@@ -1,0 +1,310 @@
+//! Desktop color palettes and typography helpers for `glintdiff-gui`,
+//! derived directly from `glintdiff_core::theme::Theme`.
+
+use glintdiff_core::font_settings::{ResolvedFonts, TextMetrics};
+use glintdiff_core::markdown::AlertKind;
+use glintdiff_core::store::{CommentTag, DerivedStatus};
+use glintdiff_core::theme::{Rgb, SyntaxPalette, Theme};
+use rune::{Color, TextStyle};
+use rune_kit::{Kit, PaletteSeed, ScrollBarStyle};
+
+fn srgb_u8(v: u8) -> f32 {
+    let c = v as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Construct an opaque linear-light `Color` from a 24-bit sRGB `0xRRGGBB` hex literal.
+pub fn rgb(hex: u32) -> Color {
+    from_rgb(Rgb::from_hex(hex))
+}
+
+/// Convert a core `Rgb` color into an opaque linear-light Rune `Color`.
+pub fn from_rgb(c: Rgb) -> Color {
+    Color {
+        r: srgb_u8(c.r),
+        g: srgb_u8(c.g),
+        b: srgb_u8(c.b),
+        a: 1.0,
+    }
+}
+
+/// Semantic desktop palette supporting built-in presets, accessibility palettes, and custom themes.
+#[derive(Clone, Debug)]
+pub struct GuiTheme {
+    pub id: String,
+    pub label: String,
+    pub short_label: String,
+    pub dark: bool,
+
+    pub bg: Color,
+    pub panel: Color,
+    pub bar: Color,
+    pub border: Color,
+    pub border_subtle: Color,
+    pub border_focus: Color,
+    /// Background of the line the cursor of the main pane is on.
+    pub cursor_bg: Color,
+    pub ink: Color,
+    pub ink_secondary: Color,
+    pub muted: Color,
+    pub hover: Color,
+    pub selected_bg: Color,
+    pub accent: Color,
+    pub accent_secondary: Color,
+    pub on_accent: Color,
+    pub good: Color,
+    pub warn: Color,
+    pub crit: Color,
+    pub info: Color,
+
+    pub add_bg: Color,
+    pub add_emph_bg: Color,
+    pub add_sign: Color,
+    pub del_bg: Color,
+    pub del_emph_bg: Color,
+    pub del_sign: Color,
+    pub hunk_bg: Color,
+    pub hunk_fg: Color,
+    pub comment_bg: Color,
+    pub scrim: Color,
+
+    pub status_unreviewed: Color,
+    pub status_reviewed: Color,
+    pub status_stale: Color,
+    pub status_flagged: Color,
+    pub status_question: Color,
+
+    pub tag_blocker: Color,
+    pub tag_change: Color,
+    pub tag_question: Color,
+    pub tag_nit: Color,
+    /// The colour of each kind of Markdown alert, in the order of `AlertKind::ALL`.
+    alert_colors: [Color; 5],
+
+    pub syntax: SyntaxPalette,
+
+    /// Text metrics from `[ui.fonts]`; the default reproduces the built-in look.
+    pub fonts: ResolvedFonts,
+}
+
+impl GuiTheme {
+    /// Builds a desktop `GuiTheme` from a resolved `glintdiff_core::theme::Theme`.
+    pub fn from_core(theme: &Theme) -> Self {
+        let dark = theme.is_dark();
+        let scrim_alpha = if dark { 0.55 } else { 0.35 };
+        Self {
+            id: theme.id.clone(),
+            label: theme.label.clone(),
+            short_label: theme.short_label().to_string(),
+            dark,
+
+            bg: from_rgb(theme.chrome.bg),
+            panel: from_rgb(theme.chrome.panel),
+            bar: from_rgb(theme.chrome.bar),
+            border: from_rgb(theme.chrome.border),
+            border_subtle: from_rgb(theme.chrome.border_subtle),
+            border_focus: from_rgb(theme.chrome.border_focus),
+            cursor_bg: from_rgb(theme.diff.cursor_bg),
+            ink: from_rgb(theme.chrome.ink),
+            ink_secondary: from_rgb(theme.chrome.ink_secondary),
+            muted: from_rgb(theme.chrome.muted),
+            hover: from_rgb(theme.chrome.hover),
+            selected_bg: from_rgb(theme.chrome.selected_bg),
+            accent: from_rgb(theme.chrome.accent),
+            accent_secondary: from_rgb(theme.chrome.accent_secondary),
+            on_accent: from_rgb(theme.chrome.on_accent),
+            good: from_rgb(theme.chrome.good),
+            warn: from_rgb(theme.chrome.warn),
+            crit: from_rgb(theme.chrome.crit),
+            info: from_rgb(theme.chrome.info),
+
+            add_bg: from_rgb(theme.diff.add_bg),
+            add_emph_bg: from_rgb(theme.diff.add_emph_bg),
+            add_sign: from_rgb(theme.diff.add_sign),
+            del_bg: from_rgb(theme.diff.del_bg),
+            del_emph_bg: from_rgb(theme.diff.del_emph_bg),
+            del_sign: from_rgb(theme.diff.del_sign),
+            hunk_bg: from_rgb(theme.diff.hunk_bg),
+            hunk_fg: from_rgb(theme.diff.hunk_fg),
+            comment_bg: from_rgb(theme.diff.comment_bg),
+            scrim: from_rgb(theme.chrome.scrim).alpha(scrim_alpha),
+
+            status_unreviewed: from_rgb(theme.status.unreviewed),
+            status_reviewed: from_rgb(theme.status.reviewed),
+            status_stale: from_rgb(theme.status.stale),
+            status_flagged: from_rgb(theme.status.flagged),
+            status_question: from_rgb(theme.status.question),
+
+            tag_blocker: from_rgb(theme.tags.blocker),
+            tag_change: from_rgb(theme.tags.change),
+            tag_question: from_rgb(theme.tags.question),
+            tag_nit: from_rgb(theme.tags.nit),
+            alert_colors: AlertKind::ALL.map(|kind| from_rgb(theme.alert_color(kind))),
+
+            syntax: theme.syntax,
+
+            fonts: ResolvedFonts::default(),
+        }
+    }
+
+    /// Renders text with `fonts` instead of the built-in metrics.
+    pub fn with_fonts(mut self, fonts: ResolvedFonts) -> Self {
+        self.fonts = fonts;
+        self
+    }
+
+    pub fn for_appearance(dark: bool) -> Self {
+        if dark { Self::dark() } else { Self::light() }
+    }
+
+    pub fn dark() -> Self {
+        Self::from_core(&Theme::dark())
+    }
+
+    pub fn light() -> Self {
+        Self::from_core(&Theme::light())
+    }
+
+    pub const fn status_color(&self, status: DerivedStatus) -> Color {
+        match status {
+            DerivedStatus::Unreviewed => self.status_unreviewed,
+            DerivedStatus::Reviewed => self.status_reviewed,
+            DerivedStatus::Stale => self.status_stale,
+            DerivedStatus::Flagged => self.status_flagged,
+            DerivedStatus::Question => self.status_question,
+        }
+    }
+
+    pub const fn tag_color(&self, tag: CommentTag) -> Color {
+        match tag {
+            CommentTag::Blocker => self.tag_blocker,
+            CommentTag::Change => self.tag_change,
+            CommentTag::Question => self.tag_question,
+            CommentTag::Nit => self.tag_nit,
+        }
+    }
+
+    /// The colour a Markdown alert of `kind` is marked with: its bar, icon and title.
+    pub const fn alert_color(&self, kind: AlertKind) -> Color {
+        self.alert_colors[kind as usize]
+    }
+
+    pub fn kit(&self) -> Kit {
+        let mut k = Kit::from_palette(PaletteSeed {
+            bg: self.bg,
+            fg: self.ink,
+            accent: self.accent,
+        });
+        k.c.page = self.bar;
+        k.c.bg_base = self.bg;
+        k.c.bg_deep = self.bar;
+        k.c.layer_01 = self.panel;
+        k.c.layer_02 = self.bar;
+        k.c.layer_03 = self.hover;
+        k.c.text_base = self.ink;
+        k.c.text_muted = self.muted;
+        k.c.text_accent = self.accent;
+        k.c.border_base = self.border;
+        k.c.border_muted = self.border_subtle;
+        k.c.border_weak = self.border_subtle;
+        k.c.border_focus = self.border_focus;
+        k.c.hover = self.hover;
+        k.c.bg_accent = self.accent;
+        k.c.text_contrast = self.on_accent;
+        k.c.scrim = self.scrim;
+        k.radius.sm = 4.0;
+        k.radius.md = 6.0;
+        if self.fonts != ResolvedFonts::default() {
+            self.scale_kit_type(&mut k);
+        }
+        k
+    }
+
+    /// Carries the configured sizes and letter spacing into the type tokens `rune-kit` widgets
+    /// draw their own text with (inputs, switches, segmented controls), so they follow the
+    /// interface font instead of staying at their built-in size.
+    fn scale_kit_type(&self, k: &mut Kit) {
+        let fonts = &self.fonts;
+        let scaled = |style: &mut TextStyle, scale: f32, spacing: f32| {
+            style.size *= scale;
+            if style.line_height > 0.0 {
+                style.line_height = (style.line_height * scale).round().max(style.size.ceil());
+            }
+            style.tracking += spacing;
+        };
+        let ty = &mut k.ty;
+        for style in [
+            &mut ty.ui,
+            &mut ty.ui_medium,
+            &mut ty.ui_compact,
+            &mut ty.small,
+            &mut ty.small_medium,
+            &mut ty.body,
+            &mut ty.body_medium,
+            &mut ty.text_small,
+            &mut ty.text_small_medium,
+            &mut ty.text_xsmall,
+            &mut ty.text_xsmall_medium,
+        ] {
+            scaled(style, fonts.interface_scale, fonts.interface_letter_spacing);
+        }
+        scaled(&mut ty.mono, fonts.code_scale(), fonts.code_letter_spacing);
+    }
+
+    fn styled(base: TextStyle, metrics: TextMetrics) -> TextStyle {
+        TextStyle {
+            size: metrics.size,
+            line_height: metrics.line_height,
+            ..base
+        }
+    }
+
+    // `k` is this theme's own `kit()`, whose type tokens already carry the letter spacing.
+
+    pub fn ui(&self, k: &Kit) -> TextStyle {
+        Self::styled(k.ty.ui, self.fonts.ui)
+    }
+
+    pub fn ui_semibold(&self, k: &Kit) -> TextStyle {
+        TextStyle {
+            weight: 600.0,
+            ..Self::styled(k.ty.ui_medium, self.fonts.ui)
+        }
+    }
+
+    pub fn small(&self, k: &Kit) -> TextStyle {
+        Self::styled(k.ty.text_small, self.fonts.small)
+    }
+
+    pub fn section_heading(&self, k: &Kit) -> TextStyle {
+        TextStyle {
+            weight: 600.0,
+            tracking: 0.7 + self.fonts.interface_letter_spacing,
+            ..Self::styled(k.ty.ui_medium, self.fonts.section_heading)
+        }
+    }
+
+    pub fn mono(&self, k: &Kit) -> TextStyle {
+        Self::styled(k.ty.mono, self.fonts.mono)
+    }
+
+    pub fn mono_small(&self, k: &Kit) -> TextStyle {
+        Self::styled(k.ty.mono, self.fonts.mono_small)
+    }
+
+    pub fn scrollbar(&self, k: &Kit) -> ScrollBarStyle {
+        ScrollBarStyle::from_kit(k)
+            .thumb(if self.dark {
+                self.muted.alpha(0.55)
+            } else {
+                self.muted.alpha(0.42)
+            })
+            .thumb_hover(self.ink_secondary.alpha(0.8))
+            .always_visible()
+            .track_inset(3.0)
+    }
+}

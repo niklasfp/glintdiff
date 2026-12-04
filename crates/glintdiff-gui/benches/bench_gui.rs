@@ -1,0 +1,706 @@
+//! End-to-end GUI benchmark process: runs one scenario against one repository without a window
+//! and prints the measurements for `glintdiff-bench run` to collect.
+//!
+//! It drives the real application state, key handler, background worker and view through a
+//! headless `rune::Runtime`: every frame runs the `poll` hook, the view, layout and paint-list
+//! building, but nothing is rasterised on the GPU. (`glintdiff-bench run --gui-app` times the real executable with a
+//! headless `--snap` launch for that part.) It is not a test and never runs under `cargo test`;
+//! see `docs/benchmarks/README.md`.
+//!
+//! ```bash
+//! cargo bench --manifest-path crates/glintdiff-gui/Cargo.toml --bench bench_gui -- \
+//!   --repo <PATH> --scenario startup|interactions|session [--base <REF>] [--mode <MODE>]
+//! ```
+#![forbid(unsafe_code)]
+
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use glintdiff_bench::report::{Recorder, ScenarioReport, emit};
+use glintdiff_bench::scenario::{
+    BARE_CARGO_BENCH_HINT, SCENARIO_INTERACTIONS, SCENARIO_SESSION, SCENARIO_STARTUP, ScenarioArgs,
+    started_by_bare_cargo_bench,
+};
+use glintdiff_core::config::AppConfig;
+use glintdiff_core::focus::FocusPane;
+use glintdiff_core::git::FlatTreeRow;
+use glintdiff_core::theme::ThemeRegistry;
+use glintdiff_gui::{
+    AppState, DiffLayoutMode, GuiConfig, InspectorTab, MainViewMode, NavScope, NavViewMode,
+    handle_key, poll_state, view,
+};
+use rune::{Env, Key, KeyEvent, Mods, Runtime, Tx};
+
+/// Window size and scale every scenario renders at (the size the README screenshots use).
+const SIZE: (f32, f32) = (1320.0, 820.0);
+const SCALE: f32 = 2.0;
+/// Animation time advanced per frame.
+const DT: f64 = 1.0 / 60.0;
+/// A point inside the diff pane, where wheel events are sent.
+const DIFF_POINT: (f32, f32) = (760.0, 430.0);
+/// Wheel deltas that scroll down by one notch and by one page, in logical points (a negative
+/// delta moves the content up, which is scrolling down).
+const WHEEL_NOTCH: f32 = -60.0;
+const WHEEL_PAGE: f32 = -700.0;
+/// Most pages the scroll-through loop turns before it gives up finding the end.
+const MAX_PAGES: usize = 20_000;
+
+/// Longest wait for the worker to answer one input before the scenario gives up.
+const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Upper bound on the time one loop of repeated operations may take, so a pathological input
+/// cannot stall the whole run. Each loop still takes at least one sample.
+const LOOP_BUDGET: Duration = Duration::from_secs(20);
+
+fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if started_by_bare_cargo_bench(&raw) {
+        eprintln!("bench_gui {BARE_CARGO_BENCH_HINT}");
+        return ExitCode::SUCCESS;
+    }
+    let args = match ScenarioArgs::parse(raw) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("bench_gui: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = match args.scenario.as_str() {
+        SCENARIO_STARTUP => startup(&args),
+        SCENARIO_INTERACTIONS => interactions(&args),
+        SCENARIO_SESSION => session(&args),
+        other => Err(format!(
+            "bench_gui has no '{other}' scenario (expected startup, interactions or session)"
+        )),
+    };
+    match result {
+        Ok((report, gui)) => {
+            emit(&report);
+            // Exit while the application is still alive: tearing down the widget tree, the
+            // watcher and the database connection is not part of what the runner should time.
+            let _alive = gui;
+            std::process::exit(0);
+        }
+        Err(message) => {
+            eprintln!("bench_gui: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Gui {
+    rt: Runtime<AppState>,
+}
+
+/// Opens the repository and builds the first frame the way the application does, recording
+/// each step as a phase. The configuration file is read (and timed) like at a real start, but
+/// the built-in defaults are what the scenario then runs with, so results do not depend on the
+/// settings of whoever runs the benchmark.
+fn open_gui(args: &ScenarioArgs, rec: &mut Recorder) -> Result<Gui, String> {
+    rec.set_viewport(format!("{}x{}@{}", SIZE.0, SIZE.1, SCALE));
+    let _user_config = rec.phase("config_load", || {
+        AppConfig::load_default().unwrap_or_default()
+    });
+    let app_config = AppConfig::default();
+    let themes = rec.phase("theme_load", || ThemeRegistry::load(&app_config, None));
+    // Fields this benchmark does not set keep their defaults, also ones added later.
+    #[allow(clippy::needless_update)]
+    let config = GuiConfig {
+        repo_path: args.repo.clone(),
+        cli_base: args.base.clone(),
+        target: args.target.clone(),
+        cli_theme: Some("dark".to_string()),
+        ..GuiConfig::default()
+    };
+    let state = rec.phase("state_init", || {
+        // As in the window: the worker is asked for the change list and nothing is waited
+        // for. The windowed application starts the file watcher; so does the benchmark.
+        AppState::from_config_with_app_config_in_background(config, app_config, themes, true)
+    });
+    if let Some(error) = &state.startup_error {
+        return Err(format!("could not open {}: {error}", args.repo.display()));
+    }
+
+    let mut rt = rec.phase("runtime_new", || {
+        Runtime::new(state, view, SIZE, Env::new(true, SCALE))
+    });
+    // The application's `poll` hook takes the worker's answers at the start of a frame.
+    rt.poll = Some(poll_state);
+    // Keys are delivered as the window delivers them.
+    rt.on_key = Some(handle_key);
+    rec.phase("first_frame", || {
+        rt.frame(0.0);
+    });
+    // The first frame is out: that is where startup ends. What follows arrives after it.
+    rec.stop_clock();
+    let mut gui = Gui { rt };
+    let frame_out = Instant::now();
+    gui.settle_until(rec, |state| !state.is_listing_changes());
+    let listed = frame_out.elapsed();
+    rec.add_phase("changes_listed", listed);
+    gui.settle(rec);
+    rec.add_phase("file_and_stats", frame_out.elapsed().saturating_sub(listed));
+
+    rec.counter("changed_files", gui.rt.state.entries.len());
+    rec.counter("first_file_diff_rows", diff_rows(&gui.rt.state));
+    Ok(gui)
+}
+
+/// Rows the diff pane lays out for the focused file in the current layout.
+fn diff_rows(state: &AppState) -> usize {
+    let Some(focused) = &state.focused else {
+        return 0;
+    };
+    focused
+        .diff
+        .hunks
+        .iter()
+        .map(|h| match state.diff_layout {
+            DiffLayoutMode::SideBySide => h.side_by_side.len(),
+            DiffLayoutMode::Unified => h.lines.len(),
+        })
+        .sum()
+}
+
+/// Runs `step` up to `max` times, stopping early once [`LOOP_BUDGET`] is used up or `step`
+/// returns `false`. Returns how many times it ran.
+fn repeat(max: usize, mut step: impl FnMut() -> bool) -> usize {
+    let started = Instant::now();
+    let mut done = 0;
+    while done < max {
+        let again = step();
+        done += 1;
+        if !again || started.elapsed() > LOOP_BUDGET {
+            break;
+        }
+    }
+    done
+}
+
+impl Gui {
+    /// Applies a state change and builds the next frame; records the whole as `ui:<name>`:
+    /// how long the UI thread was busy before the frame was out. When the change started
+    /// background work, also records `settled:<name>`: until the result of that work was on
+    /// screen.
+    fn act(&mut self, rec: &mut Recorder, name: &str, change: impl FnOnce(&mut AppState, &mut Tx)) {
+        let start = Instant::now();
+        self.rt.update(change);
+        self.rt.frame(DT);
+        rec.sample(&format!("ui:{name}"), start.elapsed());
+        if self.rt.state.is_loading() {
+            self.settle(rec);
+            rec.sample(&format!("settled:{name}"), start.elapsed());
+        }
+    }
+
+    /// Waits until the worker has answered everything it was asked. Each time answers have
+    /// arrived they are applied and a frame is built, as the window does when the worker
+    /// wakes it; that is recorded as `ui:apply_<kind>`, the time the UI thread is busy with
+    /// an answer.
+    fn settle(&mut self, rec: &mut Recorder) {
+        self.settle_until(rec, |_| false);
+    }
+
+    /// [`Self::settle`], stopping early once `done` says so.
+    fn settle_until(&mut self, rec: &mut Recorder, done: impl Fn(&AppState) -> bool) {
+        let started = Instant::now();
+        while self.rt.state.is_loading() && !done(&self.rt.state) {
+            let kind = if self.rt.state.pending_load().is_some() {
+                "file_loaded"
+            } else if self.rt.state.is_listing_repo_files() {
+                "repo_files_loaded"
+            } else {
+                "other"
+            };
+            let apply = Instant::now();
+            let mut applied = false;
+            self.rt.update(|s, _| applied = s.poll_worker());
+            if applied {
+                self.rt.frame(DT);
+                rec.sample(&format!("ui:apply_{kind}"), apply.elapsed());
+            } else if started.elapsed() > WORKER_TIMEOUT {
+                rec.note(format!(
+                    "the worker did not answer within {} s; later numbers are not valid",
+                    WORKER_TIMEOUT.as_secs()
+                ));
+                return;
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+    }
+
+    /// Sends a key press as the window delivers it: the frame takes the answers of the worker
+    /// and then routes the key, which is the order the application's key handler counts on.
+    /// Recorded like [`Self::act`].
+    fn key(&mut self, rec: &mut Recorder, name: &str, key: Key, mods: Mods) {
+        self.key_as(rec, key, mods, |_| name);
+    }
+
+    /// [`Self::key`] for a key whose step is named by what the key did.
+    fn key_as<'a>(
+        &mut self,
+        rec: &mut Recorder,
+        key: Key,
+        mods: Mods,
+        name: impl FnOnce(&AppState) -> &'a str,
+    ) {
+        let start = Instant::now();
+        self.rt.key(KeyEvent { key, mods });
+        self.rt.frame(DT);
+        let busy = start.elapsed();
+        let name = name(&self.rt.state);
+        rec.sample(&format!("ui:{name}"), busy);
+        if self.rt.state.is_loading() {
+            self.settle(rec);
+            rec.sample(&format!("settled:{name}"), start.elapsed());
+        }
+    }
+
+    fn text_key(&mut self, rec: &mut Recorder, name: &str, text: &str) {
+        self.key(rec, name, Key::Text(text.into()), Mods::default());
+    }
+
+    /// Frames of an unchanged view: `frame:idle_<name>` (nothing invalidated, so the view is
+    /// not re-run) and `frame:rebuild_<name>` (the view re-runs and the tree is laid out again,
+    /// which is what any state change costs).
+    fn frames(&mut self, rec: &mut Recorder, name: &str, count: usize) {
+        let idle = format!("frame:idle_{name}");
+        repeat(count, || {
+            let start = Instant::now();
+            self.rt.frame(DT);
+            rec.sample(&idle, start.elapsed());
+            true
+        });
+        let rebuild = format!("frame:rebuild_{name}");
+        repeat(count, || {
+            let start = Instant::now();
+            self.rt.invalidate();
+            self.rt.frame(DT);
+            rec.sample(&rebuild, start.elapsed());
+            true
+        });
+    }
+
+    /// One wheel event over the diff pane, and the frame that shows the result.
+    fn wheel(&mut self, rec: &mut Recorder, name: &str, distance: f32) {
+        let start = Instant::now();
+        self.rt.wheel(DIFF_POINT.0, DIFF_POINT.1, distance);
+        self.rt.frame(DT);
+        rec.sample(&format!("ui:{name}"), start.elapsed());
+    }
+
+    fn scroll_key(&self) -> &'static str {
+        match self.rt.state.main_view_mode {
+            MainViewMode::Diff => "diff-scroll",
+            MainViewMode::Source => "source-scroll",
+        }
+    }
+
+    /// The changed text file with the most changed lines: the large diff of this repository.
+    fn largest_diff_path(&self) -> Option<String> {
+        self.rt
+            .state
+            .entries
+            .iter()
+            .filter(|e| !e.stat.is_binary)
+            .max_by_key(|e| e.stat.additions + e.stat.deletions)
+            .map(|e| e.stat.path.clone())
+    }
+}
+
+/// What a scenario hands back: its measurements, and the application to keep alive until exit.
+type Outcome = Result<(ScenarioReport, Gui), String>;
+
+fn startup(args: &ScenarioArgs) -> Outcome {
+    let mut rec = Recorder::new("gui", SCENARIO_STARTUP, &args.label);
+    let gui = open_gui(args, &mut rec)?;
+    rec.note(
+        "application state, view, layout and paint list of the first frame in a headless \
+         runtime; no window and no GPU work (see the gui-app row for the real executable)",
+    );
+    Ok((rec.finish(), gui))
+}
+
+fn interactions(args: &ScenarioArgs) -> Outcome {
+    let mut rec = Recorder::new("gui", SCENARIO_INTERACTIONS, &args.label);
+    let mut gui = open_gui(args, &mut rec)?;
+    rec.memory("after_open");
+
+    // Frame time of the first file in both layouts.
+    gui.frames(&mut rec, "split_first_file", 60);
+    gui.text_key(&mut rec, "toggle_layout_first_file", "s");
+    gui.frames(&mut rec, "unified_first_file", 60);
+    gui.text_key(&mut rec, "toggle_layout_first_file", "s");
+
+    // Open the largest diff of the change set.
+    if let Some(path) = gui.largest_diff_path() {
+        let target = path.clone();
+        gui.act(&mut rec, "open_largest_diff", move |s, _| {
+            s.select_file(&target);
+        });
+        if let Some(focused) = &gui.rt.state.focused {
+            rec.counter("largest_diff_additions", focused.diff.additions);
+            rec.counter("largest_diff_deletions", focused.diff.deletions);
+            rec.counter("largest_diff_hunks", focused.diff.hunks.len());
+            rec.counter("largest_diff_new_bytes", focused.blobs.new_text.len());
+        }
+        rec.counter("largest_diff_rows_split", diff_rows(&gui.rt.state));
+        rec.note(format!("largest diff: {path}"));
+    }
+    rec.memory("after_large_diff");
+
+    gui.frames(&mut rec, "split_large_diff", 30);
+    gui.text_key(&mut rec, "toggle_layout_large_diff", "s");
+    rec.counter("largest_diff_rows_unified", diff_rows(&gui.rt.state));
+    gui.frames(&mut rec, "unified_large_diff", 30);
+    gui.text_key(&mut rec, "toggle_layout_large_diff", "s");
+
+    // Scrolling: by wheel notch, then page by page to the end of the diff.
+    repeat(300, || {
+        gui.wheel(&mut rec, "scroll_wheel", WHEEL_NOTCH);
+        true
+    });
+    let scroll_key = gui.scroll_key();
+    let mut pages = 0usize;
+    let mut at_end = Some(false);
+    repeat(MAX_PAGES, || {
+        gui.wheel(&mut rec, "scroll_page_through_diff", WHEEL_PAGE);
+        pages += 1;
+        at_end = gui.rt.scroll_at_bottom(scroll_key);
+        at_end == Some(false)
+    });
+    rec.counter("pages_scrolled_through_diff", pages);
+    match at_end {
+        Some(true) => {}
+        Some(false) => rec.note(format!(
+            "scrolling through the largest diff stopped after {pages} pages (limits: {} s, \
+             {MAX_PAGES} pages), before the end",
+            LOOP_BUDGET.as_secs()
+        )),
+        None => rec.note(format!(
+            "the scroll view '{scroll_key}' was not found: scrolling through the diff was not measured"
+        )),
+    }
+    rec.memory("after_scroll_end_to_end");
+
+    // The keyboard in the diff pane: to the top and the bottom, the cursor line by line, and
+    // from hunk to hunk. The keys that move go to the pane that has the keyboard.
+    let opened_on = gui.rt.state.active_diff_cursor;
+    gui.act(&mut rec, "focus_diff_pane", |s, tx| {
+        s.focus_pane(FocusPane::Diff, tx)
+    });
+    // `gg`: the first key only arms the chord, the second one jumps.
+    gui.text_key(&mut rec, "g_prefix", "g");
+    gui.text_key(&mut rec, "jump_top", "g");
+    repeat(300, || {
+        gui.text_key(&mut rec, "scroll_line", "j");
+        true
+    });
+    gui.text_key(&mut rec, "jump_bottom", "G");
+    gui.text_key(&mut rec, "g_prefix", "g");
+    gui.text_key(&mut rec, "jump_top", "g");
+    for (name, key) in [("next_hunk", "n"), ("prev_hunk", "p")] {
+        repeat(200, || {
+            let before = gui.rt.state.cursor_line();
+            gui.text_key(&mut rec, name, key);
+            gui.rt.state.cursor_line() != before
+        });
+    }
+    // The steps below start where the file opened: at its top, the cursor on its first change.
+    gui.text_key(&mut rec, "g_prefix", "g");
+    gui.text_key(&mut rec, "jump_top", "g");
+    gui.rt.update(|s, _| s.active_diff_cursor = opened_on);
+    gui.rt.frame(DT);
+
+    // A selection of the whole diff, most of it in rows that are not built: selecting it,
+    // frames and scrolling while it lasts, and copying it. The copy goes to a clipboard in
+    // memory, never the system's.
+    let clipboard = rune::clipboard::memory();
+    gui.rt.use_clipboard(&clipboard);
+    let command = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    gui.key(&mut rec, "select_all", Key::Command('a'), command);
+    if gui.rt.selected_text().is_none() {
+        rec.note("select all selected nothing in the diff: the selection was not measured");
+    }
+    gui.frames(&mut rec, "selected_large_diff", 30);
+    repeat(100, || {
+        gui.wheel(&mut rec, "scroll_wheel_selected", WHEEL_NOTCH);
+        true
+    });
+    gui.key(&mut rec, "copy_selection", Key::Command('c'), command);
+    rec.counter(
+        "copied_lines",
+        clipboard.text().map_or(0, |text| text.lines().count()),
+    );
+    gui.act(&mut rec, "clear_selection", |_, tx| {
+        tx.clear_text_selection()
+    });
+
+    // The options that recompute the diff. Each pair of toggles ends where it started, also
+    // when the loop budget cuts it short.
+    repeat(2, || {
+        gui.text_key(&mut rec, "toggle_whitespace", "w");
+        true
+    });
+    if gui.rt.state.diff_opts.ignore_whitespace {
+        gui.text_key(&mut rec, "toggle_whitespace", "w");
+    }
+    repeat(5, || {
+        gui.act(&mut rec, "expand_context", |s, _| s.expand_gap(0));
+        true
+    });
+    repeat(2, || {
+        gui.act(&mut rec, "toggle_full_context", |s, _| {
+            s.toggle_full_context()
+        });
+        true
+    });
+    if gui.rt.state.diff_opts.expand_all_context {
+        gui.act(&mut rec, "toggle_full_context", |s, _| {
+            s.toggle_full_context()
+        });
+    }
+
+    // Go to definition from the first changed line: first with an empty symbol index.
+    for lookup in 0..6 {
+        let name = if lookup == 0 {
+            "peek_definition_first"
+        } else {
+            "peek_definition"
+        };
+        gui.text_key(&mut rec, name, "K");
+        gui.key(&mut rec, "close_overlay", Key::Escape, Mods::default());
+    }
+
+    // A file over the load cap: opening it shows the notice, "load anyway" reads and diffs it.
+    let over_cap = gui
+        .rt
+        .state
+        .entries
+        .iter()
+        .find(|e| e.stat.truncated)
+        .map(|e| e.stat.path.clone());
+    if let Some(path) = over_cap {
+        let (open, load) = (path.clone(), path.clone());
+        gui.act(&mut rec, "open_file_over_cap", move |s, _| {
+            s.select_file(&open);
+        });
+        gui.act(&mut rec, "load_anyway", move |s, _| {
+            s.load_whole(&load, MainViewMode::Diff);
+        });
+        rec.counter("over_cap_diff_rows", diff_rows(&gui.rt.state));
+        rec.note(format!("file over the load cap: {path}"));
+    }
+
+    // File switching with `j` in the triage list, which has to have the keyboard. The cursor
+    // rests on the heading of a group on its way, where no file is opened.
+    gui.act(&mut rec, "focus_navigator", |s, tx| {
+        s.focus_pane(FocusPane::Files, tx)
+    });
+    repeat(100, || {
+        let file = gui.rt.state.selected_path.clone();
+        let heading = gui.rt.state.nav_cursor.clone();
+        gui.key_as(&mut rec, Key::Text("j".into()), Mods::default(), |s| {
+            if s.selected_path != file {
+                "file_switch"
+            } else {
+                "navigator_heading"
+            }
+        });
+        gui.rt.state.selected_path != file || gui.rt.state.nav_cursor != heading
+    });
+
+    // Navigator modes and collapsing folders in the directory tree.
+    repeat(5, || {
+        gui.text_key(&mut rec, "cycle_nav_mode", "t");
+        true
+    });
+    gui.act(&mut rec, "show_directory_tree", |s, _| {
+        s.nav_mode = NavViewMode::DirectoryTree;
+    });
+    let folders: Vec<String> = gui
+        .rt
+        .state
+        .visible_tree_rows()
+        .into_iter()
+        .filter_map(|row| match row {
+            FlatTreeRow::Dir { dir_path, .. } => Some(dir_path),
+            FlatTreeRow::File { .. } => None,
+        })
+        .take(20)
+        .collect();
+    let mut folders = folders.into_iter();
+    repeat(20, || {
+        let Some(folder) = folders.next() else {
+            return false;
+        };
+        let (collapse, expand) = (folder.clone(), folder);
+        gui.act(&mut rec, "tree_collapse", move |s, _| {
+            s.toggle_dir_collapsed(&collapse)
+        });
+        gui.act(&mut rec, "tree_expand", move |s, _| {
+            s.toggle_dir_collapsed(&expand)
+        });
+        true
+    });
+
+    // The whole repository tree, and viewing unchanged source files from it.
+    gui.text_key(&mut rec, "show_all_files", "a");
+    rec.counter("repo_files", gui.rt.state.repo_files.len());
+    let changed: std::collections::HashSet<String> = gui
+        .rt
+        .state
+        .entries
+        .iter()
+        .map(|e| e.stat.path.clone())
+        .collect();
+    let step = (gui.rt.state.repo_files.len() / 40).max(1);
+    let sources: Vec<String> = gui
+        .rt
+        .state
+        .repo_files
+        .iter()
+        .step_by(step)
+        .filter(|p| !changed.contains(*p))
+        .take(40)
+        .cloned()
+        .collect();
+    let mut sources = sources.into_iter();
+    repeat(40, || {
+        let Some(path) = sources.next() else {
+            return false;
+        };
+        gui.act(&mut rec, "open_source_file", move |s, _| {
+            s.open_repo_file(&path, true);
+        });
+        true
+    });
+    if gui.rt.state.main_view_mode == MainViewMode::Source {
+        gui.frames(&mut rec, "source_view", 30);
+
+        // The symbol list of that file: show it, narrow the outline as typed, jump to the
+        // first match. The drawer is put back for the steps that follow.
+        let (inspector_open, inspector_tab) =
+            (gui.rt.state.inspector_open, gui.rt.state.inspector_tab);
+        rec.counter("symbol_rows", gui.rt.state.symbols.rows().len());
+        gui.act(&mut rec, "symbols_open", |s, _| {
+            s.inspector_open = true;
+            s.inspector_tab = InspectorTab::AstSymbols;
+        });
+        let mut typed = String::new();
+        for ch in "new".chars() {
+            typed.push(ch);
+            let text = typed.clone();
+            gui.act(&mut rec, "symbols_filter_type", move |s, _| {
+                s.set_symbol_filter(&text);
+            });
+        }
+        gui.act(&mut rec, "symbols_jump", |s, tx| {
+            s.activate_selected_symbol(Some(tx));
+        });
+        gui.act(&mut rec, "symbols_filter_clear", |s, _| {
+            s.set_symbol_filter("")
+        });
+        gui.rt.update(move |s, _| {
+            s.inspector_open = inspector_open;
+            s.inspector_tab = inspector_tab;
+        });
+    }
+    gui.text_key(&mut rec, "show_changed_files", "a");
+    debug_assert_eq!(gui.rt.state.nav_scope, NavScope::Changed);
+
+    // A pull request with a long description: show the PR tab and rebuild it. The review's
+    // own context and the drawer are put back for the steps that follow.
+    {
+        let (inspector_open, inspector_tab) =
+            (gui.rt.state.inspector_open, gui.rt.state.inspector_tab);
+        let own = gui.rt.state.external.clone();
+        let mut context = glintdiff_core::providers::sample_description_context();
+        if let Some(pr) = &mut context.pull_request {
+            pr.body = pr.body.repeat(40);
+            rec.counter("pr_description_bytes", pr.body.len());
+        }
+        gui.act(&mut rec, "pr_description_open", move |s, _| {
+            s.set_external(context);
+            s.inspector_open = true;
+            s.inspector_tab = InspectorTab::PrAndIssues;
+        });
+        gui.frames(&mut rec, "pr_description", 30);
+        gui.rt.update(move |s, _| {
+            s.set_external(own);
+            s.inspector_open = inspector_open;
+            s.inspector_tab = inspector_tab;
+        });
+    }
+
+    // The command palette: open, type, pick.
+    let command = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    gui.key(&mut rec, "palette_open", Key::Command('k'), command);
+    for ch in "src/mod".chars() {
+        gui.act(&mut rec, "palette_type", move |s, _| {
+            s.palette_query.text.push(ch);
+            s.palette_index = 0;
+        });
+    }
+    gui.act(&mut rec, "palette_confirm", |s, _| {
+        s.execute_selected_palette_entry();
+        s.palette_open = false;
+    });
+
+    rec.memory("end");
+    Ok((rec.finish(), gui))
+}
+
+/// A long review session: step through the visible files forward and back, looking at each
+/// one, and read memory at intervals. Growth between the passes points at a leak or a cache
+/// that is never trimmed.
+fn session(args: &ScenarioArgs) -> Outcome {
+    const FILES_PER_PASS: usize = 300;
+    const MEMORY_EVERY: usize = 100;
+
+    let mut rec = Recorder::new("gui", SCENARIO_SESSION, &args.label);
+    let mut gui = open_gui(args, &mut rec)?;
+    rec.memory("after_open");
+
+    gui.act(&mut rec, "show_flat_list", |s, _| {
+        s.nav_mode = NavViewMode::FlatPath;
+    });
+    let steps = FILES_PER_PASS.min(gui.rt.state.ordered_visible_paths().len().saturating_sub(1));
+    rec.counter("files_per_pass", steps);
+
+    let mut opened = 0usize;
+    for pass in 1..=3 {
+        let delta: isize = if pass % 2 == 1 { 1 } else { -1 };
+        let started = Instant::now();
+        for step in 1..=steps {
+            if started.elapsed() > LOOP_BUDGET * 3 {
+                rec.note(format!(
+                    "pass {pass} stopped after {} s at file {step} of {steps}",
+                    (LOOP_BUDGET * 3).as_secs()
+                ));
+                break;
+            }
+            gui.act(&mut rec, "file_switch", move |s, _| {
+                s.select_adjacent_file(delta)
+            });
+            opened += 1;
+            // Look at each file a little, as a reviewer would.
+            for _ in 0..3 {
+                gui.wheel(&mut rec, "scroll_wheel", WHEEL_NOTCH * 4.0);
+            }
+            if step % MEMORY_EVERY == 0 {
+                rec.memory(&format!("pass_{pass}_after_{step}_files"));
+            }
+        }
+        rec.memory(&format!("pass_{pass}_end"));
+    }
+    rec.counter("files_opened", opened);
+    Ok((rec.finish(), gui))
+}

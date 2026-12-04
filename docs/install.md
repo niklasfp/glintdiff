@@ -1,0 +1,97 @@
+# Installing and starting
+
+The short version is in the [README](../README.md#install). This page holds what each platform
+needs beyond that.
+
+- [Release archives](#release-archives)
+- [First run on macOS](#first-run-on-macos)
+- [Shell environment](#shell-environment)
+- [Linux desktop entry and icon](#linux-desktop-entry-and-icon)
+
+## Release archives
+
+The first release will carry these archives, where `<tag>` is the release (such as
+`v0.1.0`), and a `SHA256SUMS.txt` to check them against. Until then, build from source as the
+[README](../README.md#install-from-source) describes.
+
+| Platform | Desktop app | Terminal UI + CLI + MCP server |
+| --- | --- | --- |
+| macOS, Apple silicon | `glintdiff-gui-<tag>-aarch64-apple-darwin.zip` (holds `GlintDiff.app`) | `glintdiff-<tag>-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | [from source](../README.md#install-from-source) | `glintdiff-<tag>-x86_64-apple-darwin.tar.gz` |
+| Linux, x86_64 | `glintdiff-gui-<tag>-x86_64-unknown-linux-gnu.tar.gz` | `glintdiff-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, arm64 | [from source](../README.md#install-from-source) | `glintdiff-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows, x86_64 | `glintdiff-gui-<tag>-x86_64-pc-windows-msvc.zip` | `glintdiff-<tag>-x86_64-pc-windows-msvc.zip` |
+
+- **macOS:** unzip the desktop archive and drag `GlintDiff.app` to Applications. The app is not notarized, so macOS refuses to open a downloaded copy the first time; [First run on macOS](#first-run-on-macos) shows how to allow it and how to start it for a repository. For the terminal UI, unpack the `.tar.gz` and move `glintdiff` to a directory on your `PATH`.
+- **Linux:** unpack the archive and move `glintdiff` or `glintdiff-gui` to a directory on your `PATH`, such as `~/.local/bin/`. [Linux desktop entry and icon](#linux-desktop-entry-and-icon) adds the desktop app to the application menu.
+- **Windows:** unzip the archive and run `glintdiff-gui.exe`, or put `glintdiff.exe` in a directory on your `PATH`. The executables are not code-signed, so SmartScreen shows "Windows protected your PC" the first time: choose **More info**, then **Run anyway**.
+
+## First run on macOS
+
+`GlintDiff.app` is signed ad hoc and not notarized by Apple, so macOS refuses to open a downloaded copy the first time. Allow it once, in either way:
+
+- Open GlintDiff, dismiss the warning, then go to **System Settings → Privacy & Security**, scroll down to the message about GlintDiff and choose **Open Anyway**.
+- Or remove the download flag in a terminal: `xattr -dr com.apple.quarantine /Applications/GlintDiff.app`
+
+Right-click → Open no longer gets past the warning on macOS 15 and later. A `glintdiff` binary unpacked from an archive that a browser downloaded is held back the same way: `xattr -d com.apple.quarantine glintdiff`.
+
+Started from Finder or the Dock, the app opens on its start page where you can choose a repository (**Open Repository…**, `⌘O`, or drop a folder onto the window), open a pull request by URL (`#`), or pick a recent repository. The **File** menu carries the same actions plus **Close Repository** to return to the start page. You can also name a repository when starting from a terminal:
+
+```bash
+# Review the repository you are in (the path must be absolute)
+open -n -a GlintDiff --args --repo "$PWD"
+
+# The same switches as glintdiff-gui follow --args
+open -n -a GlintDiff --args --repo ~/src/example-app --base origin/main
+```
+
+`-n` starts a new GlintDiff. Without it, `open` only brings an already running GlintDiff to the front and drops the switches.
+
+Started from Finder or the Dock, the app still finds the tools, `$EDITOR` and API keys your shell sets up: see [Shell environment](#shell-environment).
+
+## Shell environment
+
+A desktop session starts apps with its own environment, not your shell's. On macOS that is `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and nothing from `~/.zprofile` or `~/.zshrc`; on Linux, an application-menu start can lack what your shell's startup files add, such as `~/.cargo/bin`.
+
+So when `glintdiff-gui` is started without a terminal (Finder, the Dock, Spotlight, a Linux application menu), it first asks your login shell for its environment and starts over with it. Tools on your shell's `PATH` (`gh`, the assistant's command, stdio MCP servers), `$VISUAL` / `$EDITOR`, and API keys held in environment variables are then found as they are in a terminal.
+
+- **Which shell:** `$SHELL` (`/bin/zsh` on macOS and `/bin/sh` on Linux when it is not set), run as an interactive login shell, so both its login and its interactive startup files are read (csh and tcsh: the interactive ones only).
+- **Precedence:** what the shell reports wins over what the desktop session gave the app; variables the shell does not report keep their value.
+- **Cost:** the window appears after the shell has answered, which takes as long as opening a new terminal tab does. A shell that has not answered after 5 seconds is stopped; the app then starts with the environment it has and says so in the status bar.
+- **Privacy:** the environment goes to the restarted app and nowhere else. It is not logged and not written to `config.toml` or `.git/glintdiff.db`.
+- **From a terminal nothing changes:** a start from a terminal, `open` included, uses the environment it is given and runs no shell. The same goes for `--mcp` and the headless renders. Windows is not affected: Explorer starts apps with your user environment.
+
+To turn it off, for example when your shell's startup files misbehave without a terminal, set `GLINTDIFF_LOGIN_ENV=0` where the app is started from:
+
+```bash
+# macOS: for apps started from Finder or the Dock, until you log out
+launchctl setenv GLINTDIFF_LOGIN_ENV 0
+
+# Linux: in ~/.local/share/applications/glintdiff-gui.desktop
+Exec=env GLINTDIFF_LOGIN_ENV=0 glintdiff-gui
+```
+
+## Linux desktop entry and icon
+
+A Linux executable cannot carry its own icon. The desktop shows one when it finds a desktop entry named after the window's application ID (`glintdiff-gui`) and an icon of the same name in the icon theme. The Linux `glintdiff-gui` release archive holds both under `share/`, laid out like `~/.local/share`:
+
+| In the archive | Install to |
+| --- | --- |
+| `glintdiff-gui` | a directory on your `PATH`, such as `~/.local/bin/` |
+| `share/applications/glintdiff-gui.desktop` | `~/.local/share/applications/` |
+| `share/icons/hicolor/scalable/apps/glintdiff-gui.svg` | `~/.local/share/icons/hicolor/scalable/apps/` |
+| `share/icons/hicolor/256x256/apps/glintdiff-gui.png` | `~/.local/share/icons/hicolor/256x256/apps/` |
+| `share/icons/hicolor/512x512/apps/glintdiff-gui.png` | `~/.local/share/icons/hicolor/512x512/apps/` |
+
+```bash
+# From the unpacked release archive
+install -Dm755 glintdiff-gui ~/.local/bin/glintdiff-gui
+cp -R share/. ~/.local/share/
+
+# Or from a source checkout, after `cargo install`
+install -Dm644 packaging/linux/glintdiff-gui.desktop ~/.local/share/applications/glintdiff-gui.desktop
+install -Dm644 assets/glintdiff-icon.svg ~/.local/share/icons/hicolor/scalable/apps/glintdiff-gui.svg
+install -Dm644 assets/glintdiff-icon-256.png ~/.local/share/icons/hicolor/256x256/apps/glintdiff-gui.png
+```
+
+Use `/usr/local/share` in place of `~/.local/share` to install for every user. Log out and back in if the icon does not appear at once, or if the application menu cannot start GlintDiff: the entry runs `glintdiff-gui` from the desktop session's `PATH`, which may not yet include a `~/.local/bin` that was just created, and does not include `~/.cargo/bin` on every distribution. To avoid depending on `PATH`, put the full path in the entry's `Exec=` line. Started from the application menu, GlintDiff opens on its start page where you can open a repository or a pull request (or pass `--repo` from a terminal).

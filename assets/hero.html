@@ -1,0 +1,142 @@
+<!doctype html>
+<!--
+  Source of assets/hero.png (1600x900) and assets/social-preview.png (1280x640): the app icon,
+  the name, and two of the screenshots under assets/screenshots/. tools/screenshots/render.sh
+  draws both images from this page with a headless Chromium-based browser; the layout follows
+  the window size. Nothing is loaded from the network, and the fonts are the system's.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GlintDiff</title>
+<style>
+  :root {
+    /* The colours of assets/glintdiff-icon.svg. */
+    --ink: #f1f5f9;
+    --muted: #9fb0c8;
+    --teal: #2dd4bf;
+    --blue: #3b82f6;
+    --unit: calc(100vw / 1600);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    overflow: hidden;
+    /* The windows are tilted towards each other; this is how far away the viewer stands. */
+    perspective: calc(2600 * var(--unit));
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    background:
+      radial-gradient(60% 70% at 78% 8%, rgba(45, 212, 191, 0.20), transparent 70%),
+      radial-gradient(55% 60% at 8% 100%, rgba(59, 130, 246, 0.20), transparent 70%),
+      linear-gradient(180deg, #111c2e 0%, #070c16 100%);
+  }
+  header {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(40 * var(--unit));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: calc(26 * var(--unit));
+  }
+  header img {
+    width: calc(132 * var(--unit));
+    height: calc(132 * var(--unit));
+    /* The icon has Apple's margin around its rounded square; pull the text closer. */
+    margin: calc(-12 * var(--unit));
+    margin-right: calc(-4 * var(--unit));
+  }
+  h1 {
+    margin: 0;
+    font-size: calc(68 * var(--unit));
+    line-height: 1;
+    font-weight: 750;
+    letter-spacing: -0.03em;
+  }
+  h1 span {
+    background: linear-gradient(90deg, #5eead4, var(--teal) 45%, var(--blue));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  p {
+    margin: calc(12 * var(--unit)) 0 0;
+    font-size: calc(27 * var(--unit));
+    font-weight: 450;
+    color: var(--muted);
+    letter-spacing: -0.005em;
+  }
+  .window {
+    position: absolute;
+    border-radius: calc(12 * var(--unit));
+    overflow: hidden;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    box-shadow:
+      0 calc(30 * var(--unit)) calc(80 * var(--unit)) rgba(0, 0, 0, 0.55),
+      0 calc(4 * var(--unit)) calc(14 * var(--unit)) rgba(0, 0, 0, 0.4);
+    background: #0d1117;
+  }
+  .window img { display: block; width: 100%; }
+  /* The terminal frame has its own title bar; the desktop render is the window's content. */
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: calc(8 * var(--unit));
+    height: calc(30 * var(--unit));
+    padding: 0 calc(13 * var(--unit));
+    background: #1b2130;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+    font-size: calc(12.5 * var(--unit));
+    color: var(--muted);
+  }
+  .bar i {
+    width: calc(11 * var(--unit));
+    height: calc(11 * var(--unit));
+    border-radius: 50%;
+    background: #ff5f56;
+  }
+  .bar i:nth-child(2) { background: #ffbd2e; }
+  .bar i:nth-child(3) { background: #27c93f; margin-right: calc(8 * var(--unit)); }
+  .tui {
+    left: calc(40 * var(--unit));
+    top: calc(232 * var(--unit));
+    width: calc(900 * var(--unit));
+    transform: rotateY(14deg) rotateX(3deg);
+    transform-origin: left center;
+  }
+  .gui {
+    left: calc(560 * var(--unit));
+    top: calc(250 * var(--unit));
+    width: calc(1010 * var(--unit));
+    transform: rotateY(-12deg) rotateX(3deg);
+    transform-origin: right center;
+  }
+
+  /* The social preview is 2:1 and is shown small: a larger name, the windows cut lower. */
+  @media (min-aspect-ratio: 19/10) {
+    header { top: calc(34 * var(--unit)); }
+    header img { width: calc(150 * var(--unit)); height: calc(150 * var(--unit)); }
+    h1 { font-size: calc(80 * var(--unit)); }
+    p { font-size: calc(31 * var(--unit)); }
+    .tui { top: calc(250 * var(--unit)); }
+    .gui { top: calc(268 * var(--unit)); }
+  }
+</style>
+</head>
+<body>
+  <header>
+    <img src="glintdiff-icon.svg" alt="">
+    <div>
+      <h1><span>GlintDiff</span></h1>
+      <p>Git branch review for the terminal and the desktop</p>
+    </div>
+  </header>
+  <div class="window tui"><img src="screenshots/tui-split.png" alt=""></div>
+  <div class="window gui">
+    <div class="bar"><i></i><i></i><i></i>GlintDiff</div>
+    <img src="screenshots/gui-diff-dark.png" alt="">
+  </div>
+</body>
+</html>

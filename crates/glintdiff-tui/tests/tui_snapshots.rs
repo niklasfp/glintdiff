@@ -1,0 +1,8980 @@
+//! Deterministic `ratatui::backend::TestBackend` test suite for `glintdiff-tui`.
+
+use std::path::Path;
+use std::process::Command;
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::ast::tokenize_lines;
+use glintdiff_core::config::{AppConfig, FontConfig};
+use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
+use glintdiff_core::font_settings;
+use glintdiff_core::git::DiffTarget;
+use glintdiff_core::providers::PullRequestInfo;
+use glintdiff_core::pull_request::{OpenedPullRequest, PullRequestKey, PullRequestRef};
+use glintdiff_core::store::ReviewStatus;
+use glintdiff_tui::symbols_view::SymbolFilterMsg;
+use glintdiff_tui::{
+    AppModel, ColorSupport, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, Msg,
+    NavFilter, NavRow, NavViewMode, Overlay, render, update,
+};
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn setup_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+
+    std::fs::write(
+        repo.join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("Cargo.lock"), "version = 4\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    git(repo, &["checkout", "-b", "feat/tui-test"]);
+    std::fs::write(
+        repo.join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("tests/calc_test.rs"),
+        "#[test]\nfn adds_safely() {\n    assert_eq!(1 + 1, 2);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("Cargo.lock"), "version = 4\n# updated\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "feat: saturating add"]);
+
+    dir
+}
+
+fn render_to_string(model: &mut AppModel, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(model, f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut lines = Vec::with_capacity(height as usize);
+    for y in 0..height {
+        let mut row = String::with_capacity(width as usize);
+        for x in 0..width {
+            row.push_str(buf[(x, y)].symbol());
+        }
+        lines.push(row);
+    }
+    lines.join("\n")
+}
+
+fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut ReviewWorkspace) {
+    for eff in effects {
+        match eff {
+            Effect::RequestReload => {
+                ws.target = model.target.clone();
+                ws.reload(model.cli_base.as_deref()).unwrap();
+                let (entries, summary) = ws.load_file_entries().unwrap();
+                let all_comments = ws.store.list_comments(ws.session.id, None).unwrap();
+                let external = ws.load_cached_external_context().unwrap_or_default();
+                let next = update(
+                    model,
+                    Msg::WorkerReloaded {
+                        seq: model.reload_seq,
+                        context: Box::new(ws.context.clone()),
+                        session_id: ws.session.id,
+                        entries,
+                        summary,
+                        all_comments,
+                        external: Box::new(external),
+                    },
+                );
+                apply_effects_sync(next, model, ws);
+            }
+            Effect::RequestStats { seq, mut stats } => {
+                let error = ws.complete_stats(&mut stats).err().map(|e| e.to_string());
+                let next = update(model, Msg::WorkerStatsCompleted { seq, stats, error });
+                apply_effects_sync(next, model, ws);
+            }
+            Effect::RequestRepoFiles => {
+                ws.target = model.target.clone();
+                let files = ws.list_repo_files().unwrap();
+                let _ = update(model, Msg::WorkerRepoFilesLoaded(files));
+            }
+            Effect::RequestLoadSource { path, allow_large } => {
+                ws.target = model.target.clone();
+                let sv = ws.load_source_file(&path, allow_large).unwrap();
+                let syn = tokenize_lines(&sv.path, &sv.blob.text);
+                let _ = update(
+                    model,
+                    Msg::WorkerSourceLoaded {
+                        seq: model.file_seq,
+                        source: Box::new(sv),
+                        syntax: syn,
+                    },
+                );
+            }
+            Effect::RequestLoadFile { stat, allow_large } => {
+                ws.target = model.target.clone();
+                let focused = ws
+                    .load_focused_file(&stat, &model.diff_opts, allow_large)
+                    .unwrap();
+                let old_syn = tokenize_lines(&focused.stat.path, &focused.blobs.old_text);
+                let new_syn = tokenize_lines(&focused.stat.path, &focused.blobs.new_text);
+                let next = update(
+                    model,
+                    Msg::WorkerFileLoaded {
+                        seq: model.file_seq,
+                        focused: Box::new(focused),
+                        old_syntax: old_syn,
+                        new_syntax: new_syn,
+                    },
+                );
+                apply_effects_sync(next, model, ws);
+            }
+            Effect::PersistFileStatus { stat, status } => {
+                let diff_ref = model
+                    .focused
+                    .as_ref()
+                    .filter(|f| f.stat.path == stat.path)
+                    .map(|f| &f.diff);
+                let snap = model
+                    .focused
+                    .as_ref()
+                    .filter(|f| f.stat.path == stat.path)
+                    .and_then(|f| f.blobs.new_bytes.as_deref());
+                ws.mark_file_status(&stat, diff_ref, snap, status).unwrap();
+                model.reload_seq += 1;
+                apply_effects_sync(vec![Effect::RequestReload], model, ws);
+            }
+            Effect::PersistHunkStatus {
+                stat,
+                hunk_index,
+                status,
+            } => {
+                let focused = model.focused.as_ref().unwrap();
+                ws.mark_hunk_status(
+                    &stat,
+                    &focused.diff,
+                    hunk_index,
+                    focused.blobs.new_bytes.as_deref(),
+                    status,
+                )
+                .unwrap();
+                model.reload_seq += 1;
+                apply_effects_sync(vec![Effect::RequestReload], model, ws);
+            }
+            Effect::PersistNewComment { comment } => {
+                ws.store.add_comment(&comment).unwrap();
+                model.reload_seq += 1;
+                apply_effects_sync(vec![Effect::RequestReload], model, ws);
+            }
+            Effect::ResolveComment { comment_id } => {
+                ws.store.resolve_comment_by_human(comment_id).unwrap();
+                model.reload_seq += 1;
+                apply_effects_sync(vec![Effect::RequestReload], model, ws);
+            }
+            Effect::ReopenComment { comment_id } => {
+                ws.store.reopen_comment(comment_id).unwrap();
+                model.reload_seq += 1;
+                apply_effects_sync(vec![Effect::RequestReload], model, ws);
+            }
+            Effect::ResolveDefinition {
+                seq,
+                line,
+                col,
+                side,
+                peek_only,
+            } => {
+                if let Some(focused) = model.focused.clone() {
+                    let changed_stats: Vec<_> =
+                        model.entries.iter().map(|e| e.stat.clone()).collect();
+                    let (q, matches) = ws
+                        .resolve_definitions(&focused, &changed_stats, line, col, side)
+                        .unwrap();
+                    let query_name = q.map(|q| q.identifier.name).unwrap_or_default();
+                    let initial_snippet =
+                        if matches.len() == 1 && (peek_only || !matches[0].is_changed_file) {
+                            ws.load_peek_snippet(&focused, &matches[0], 5, 15)
+                                .ok()
+                                .map(Box::new)
+                        } else {
+                            None
+                        };
+                    let next = update(
+                        model,
+                        Msg::WorkerDefinitionResolved {
+                            seq,
+                            query_name,
+                            matches,
+                            peek_only,
+                            initial_snippet,
+                        },
+                    );
+                    apply_effects_sync(next, model, ws);
+                }
+            }
+            Effect::LoadPeekSnippet { seq, target } => {
+                if let Some(focused) = model.focused.clone() {
+                    let snippet = ws.load_peek_snippet(&focused, &target, 5, 15).unwrap();
+                    let next = update(
+                        model,
+                        Msg::WorkerPeekSnippetLoaded {
+                            seq,
+                            snippet: Box::new(snippet),
+                        },
+                    );
+                    apply_effects_sync(next, model, ws);
+                }
+            }
+            Effect::AcceptProposal { id } => {
+                ws.store.accept_comment_proposal(id).unwrap();
+                let proposals = ws
+                    .store
+                    .list_comment_proposals(ws.session.id, true)
+                    .unwrap();
+                model.set_assistant_proposals(proposals);
+                model.reload_seq += 1;
+                apply_effects_sync(vec![Effect::RequestReload], model, ws);
+            }
+            Effect::DismissProposal { id } => {
+                ws.store.dismiss_comment_proposal(id).unwrap();
+                let proposals = ws
+                    .store
+                    .list_comment_proposals(ws.session.id, true)
+                    .unwrap();
+                model.set_assistant_proposals(proposals);
+            }
+            Effect::SetIssuePin(pin) => {
+                ws.store.set_issue_pin(model.session_id, &pin).unwrap();
+                model.reload_seq += 1;
+                apply_effects_sync(vec![Effect::RequestReload], model, ws);
+            }
+            Effect::LoadPatterns => model.load_patterns(&ws.store),
+            Effect::ApplyPatternChange(change) => {
+                if model.commit_pattern_change(&ws.store, &change) {
+                    model.reload_seq += 1;
+                    apply_effects_sync(vec![Effect::RequestReload], model, ws);
+                }
+            }
+            // A network request on the worker thread: never run by a test.
+            Effect::ImportPatterns
+            | Effect::OpenInEditor { .. }
+            | Effect::OpenUrl(_)
+            | Effect::OpenPullRequest { .. }
+            | Effect::CancelOpenPullRequest
+            | Effect::SwitchReview { .. }
+            | Effect::CopyText(_)
+            | Effect::CopyCrashReport(_)
+            | Effect::OpenCrashIssue(_)
+            | Effect::MarkCrashReportsRead(_)
+            | Effect::SyncExternal
+            | Effect::PublishPrReview { .. }
+            | Effect::SaveConfig(_)
+            | Effect::AssistantSend { .. }
+            | Effect::AssistantCancel
+            | Effect::AssistantClear
+            | Effect::Quit => {}
+        }
+    }
+}
+
+#[test]
+fn responsive_split_vs_unified_layout_and_triage_groups() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Wide viewport (diff pane >= 120 cols) -> Side-by-Side ("Split")
+    let wide = render_to_string(&mut model, 180, 36);
+    assert!(wide.contains("GlintDiff"));
+    assert!(wide.contains("feat/tui-test"));
+    assert!(wide.contains("[Split]"));
+    assert!(wide.contains("Source (1)"));
+    assert!(wide.contains("Tests (1)"));
+    // Generated / Lockfiles / Binary starts collapsed by default!
+    assert!(wide.contains("▸ Generated / Lockfiles / Binary (1)"));
+    assert!(wide.contains("saturating_add"));
+
+    // Narrow viewport (diff pane < 120 cols) -> auto-collapses to Unified
+    let narrow = render_to_string(&mut model, 100, 30);
+    assert!(narrow.contains("[Unified]"));
+
+    // Manual layout cycle `s`
+    let _ = update(&mut model, Msg::CycleDiffLayout);
+    assert_eq!(model.diff_layout, DiffLayoutPref::SideBySide);
+    let _ = update(&mut model, Msg::CycleDiffLayout);
+    assert_eq!(model.diff_layout, DiffLayoutPref::Unified);
+}
+
+#[test]
+fn review_marking_inline_comment_inspector_and_dirty_banner() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Switch focus to Diff pane and move onto a diff line.
+    let _ = update(&mut model, Msg::NextPane);
+    assert_eq!(model.focus, FocusPane::Diff);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let saved_cursor = model.diff_cursor;
+
+    // Trigger watcher dirty signal -> banner appears, scroll/cursor is NOT shifted!
+    let _ = update(&mut model, Msg::WatcherDirty);
+    assert!(model.dirty_banner);
+    assert_eq!(model.diff_cursor, saved_cursor);
+    let with_banner = render_to_string(&mut model, 140, 32);
+    assert!(with_banner.contains("Changes detected — press r to reload"));
+
+    // Open comment composer (`c`), cycle tag (`Tab`), type body, confirm (`Enter`)
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    assert!(matches!(model.overlay, Overlay::CommentComposer { .. }));
+    let _ = update(&mut model, Msg::OverlayTab); // Change -> Question
+    for ch in "Check overflow behavior".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let composer_screen = render_to_string(&mut model, 140, 32);
+    assert!(composer_screen.contains("Check overflow behavior"));
+
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.all_comments.len(), 1);
+
+    // Inline comment is rendered directly in the diff pane!
+    let with_comment = render_to_string(&mut model, 140, 32);
+    assert!(with_comment.contains("Check overflow behavior"));
+
+    // Toggle right inspector drawer (`i`) -> AST Symbols tab shows modified `add`
+    let _ = update(&mut model, Msg::ToggleInspector);
+    assert!(model.inspector_open);
+    let with_ast = render_to_string(&mut model, 150, 32);
+    assert!(with_ast.contains("AST Symbols"));
+    assert!(with_ast.contains("add"));
+
+    // Switch inspector to Comments Rollup (`]`) -> shows persisted comment
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    let with_comments_tab = render_to_string(&mut model, 150, 32);
+    assert!(with_comments_tab.contains("Check overflow behavior"));
+
+    // Mark file reviewed (`v`) and verify progress updates
+    let effects = update(&mut model, Msg::ToggleFileReviewed);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.summary.reviewed_files, 1);
+
+    // Unreviewed filter (`u`) hides the reviewed file
+    let _ = update(&mut model, Msg::ToggleFilterUnreviewed);
+    assert_eq!(model.nav_filter, NavFilter::UnreviewedOnly);
+    assert!(
+        model
+            .entries
+            .iter()
+            .any(|e| e.stat.path == "src/calc.rs" && e.status.badge() == "✓")
+    );
+}
+
+#[test]
+fn fuzzy_jump_moves_its_selection_with_arrows_tab_and_ctrl_n_p() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Keys go through the key map, as the event loop sends them.
+    let key = |model: &mut AppModel, code: KeyCode, modifiers: KeyModifiers| {
+        let msg = glintdiff_tui::runtime::map_key(KeyEvent::new(code, modifiers), model, 10)
+            .unwrap_or_else(|| panic!("{code:?} is not mapped in the fuzzy jump"));
+        let _ = update(model, msg);
+    };
+    let selection = |model: &AppModel| match &model.overlay {
+        Overlay::FuzzyJump {
+            query,
+            selected,
+            items,
+        } => (query.clone(), *selected, items.len()),
+        other => panic!("fuzzy jump is not open: {other:?}"),
+    };
+
+    key(&mut model, KeyCode::Char('/'), KeyModifiers::NONE);
+    let (_, selected, rows) = selection(&model);
+    assert_eq!(selected, 0);
+    assert!(rows >= 3, "the fixture needs three rows to move through");
+
+    key(&mut model, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(selection(&model).1, 1);
+    key(&mut model, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(selection(&model).1, 2, "Tab is the next result");
+    key(&mut model, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(selection(&model).1, 1, "Shift+Tab is the previous result");
+    key(&mut model, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(selection(&model).1, 0);
+    key(&mut model, KeyCode::Char('n'), KeyModifiers::CONTROL);
+    assert_eq!(selection(&model).1, 1, "Ctrl+N is the next result");
+    key(&mut model, KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert_eq!(selection(&model).1, 0, "Ctrl+P is the previous result");
+
+    // None of them typed into the query, and the selection stops at the last row.
+    for _ in 0..rows + 2 {
+        key(&mut model, KeyCode::Tab, KeyModifiers::NONE);
+    }
+    assert_eq!(selection(&model), (String::new(), rows - 1, rows));
+
+    // Typing still filters and starts again at the first row.
+    key(&mut model, KeyCode::Char('a'), KeyModifiers::NONE);
+    let (query, selected, _) = selection(&model);
+    assert_eq!((query.as_str(), selected), ("a", 0));
+
+    // The keymap lists the keys.
+    key(&mut model, KeyCode::Esc, KeyModifiers::NONE);
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help = render_to_string(&mut model, 170, 44);
+    assert!(
+        help.contains("Tab/Shift-Tab or Ctrl-n/p Move the selection"),
+        "{help}"
+    );
+}
+
+#[test]
+fn side_panel_wording_and_header_indicator() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert!(model.nav_open && !model.inspector_open);
+
+    // The right end of the header names both panels with their keys: a filled square for the
+    // open one, a hollow one for the hidden one.
+    let header = |model: &mut AppModel, width: u16| {
+        render_to_string(model, width, 32)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let closed = header(&mut model, 140);
+    assert!(closed.ends_with("b:files ■  i:side panel □ "), "{closed}");
+
+    let _ = update(&mut model, Msg::ToggleInspector);
+    let open = header(&mut model, 140);
+    assert!(open.ends_with("b:files ■  i:side panel ■ "), "{open}");
+    let _ = update(&mut model, Msg::ToggleNavPane);
+    let no_files = header(&mut model, 140);
+    assert!(
+        no_files.ends_with("b:files □  i:side panel ■ "),
+        "{no_files}"
+    );
+    let _ = update(&mut model, Msg::ToggleNavPane);
+
+    // It is left out where it would run into the header's text.
+    let narrow = header(&mut model, 110);
+    assert!(!narrow.contains("b:files"), "{narrow}");
+    assert!(narrow.contains("notes"), "{narrow}");
+
+    // The panel, the footer, the keymap and Settings all call it the side panel.
+    let screen = render_to_string(&mut model, 150, 32);
+    assert!(screen.contains("Side panel: [AST Symbols]"), "{screen}");
+    assert!(screen.contains("i:side panel  s:split"), "{screen}");
+    assert!(!screen.to_lowercase().contains("inspector"), "{screen}");
+
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help = render_to_string(&mut model, 150, 40);
+    assert!(help.contains("i Toggle side panel"), "{help}");
+    assert!(!help.to_lowercase().contains("inspector"), "{help}");
+    let _ = update(&mut model, Msg::ToggleHelp);
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    let settings = render_to_string(&mut model, 150, 40);
+    assert!(settings.contains("Side panel open"), "{settings}");
+    assert!(!settings.to_lowercase().contains("inspector"), "{settings}");
+}
+
+#[test]
+fn mode_switcher_fuzzy_jump_nav_modes_and_help_modal() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Cycle nav view modes (`t`): Triage -> Tree -> Flat:Churn -> Flat:Path -> Flat:Unreviewed
+    let _ = update(&mut model, Msg::CycleNavMode);
+    assert_eq!(model.nav_mode, NavViewMode::DirectoryTree);
+    let tree_screen = render_to_string(&mut model, 130, 30);
+    assert!(tree_screen.contains("[Tree|All]"));
+
+    let _ = update(&mut model, Msg::CycleNavMode);
+    assert_eq!(model.nav_mode, NavViewMode::FlatChurn);
+
+    // Fuzzy jump (`/`) searches both file paths and changed AST symbols
+    let _ = update(&mut model, Msg::OpenFuzzyJump);
+    for ch in "add".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let fuzzy_screen = render_to_string(&mut model, 130, 30);
+    assert!(fuzzy_screen.contains("Fuzzy Jump"));
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.overlay, Overlay::None);
+
+    // Mode switcher (`m`) -> switch to Committed Only
+    let _ = update(&mut model, Msg::OpenModeSwitcher);
+    let _ = update(&mut model, Msg::MoveDown);
+    let mode_screen = render_to_string(&mut model, 130, 30);
+    assert!(mode_screen.contains("Diff Mode Switcher"));
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.target, DiffTarget::CommittedOnly);
+
+    // Help modal (`?`)
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help_screen = render_to_string(&mut model, 130, 30);
+    assert!(help_screen.contains("GlintDiff Keymap"));
+    // Every key of the main key map has a row, also the ones that only move or fold.
+    let help_screen = render_to_string(&mut model, 156, 36);
+    for row in [
+        "h/l Collapse / expand a group or folder, go to the pane beside",
+        "Enter / Space Activate row",
+        "b / [ Toggle files",
+        "R Resolve   o Reopen the selected comment",
+    ] {
+        assert!(help_screen.contains(row), "{row}\n{help_screen}");
+    }
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(model.overlay, Overlay::None);
+
+    // Editor effect (`e`) produces exact path + line
+    let effects = update(&mut model, Msg::OpenInEditor);
+    assert!(matches!(effects.as_slice(), [Effect::OpenInEditor { .. }]));
+
+    // Verify ReviewStatus export stays clean
+    let _ = ReviewStatus::Reviewed;
+}
+
+#[test]
+fn hunk_review_expand_context_whitespace_and_keymap_mapping() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_tui::runtime::map_key_event;
+    use glintdiff_tui::worker::{WorkerHandle, WorkerReq, WorkerResp};
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Move focus to diff pane and mark hunk 0 reviewed (`x`)
+    let _ = update(&mut model, Msg::NextPane);
+    let effects = update(&mut model, Msg::ToggleHunkReviewed);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        model.focused.as_ref().unwrap().hunk_progress.reviewed_hunks,
+        1
+    );
+
+    // Toggle whitespace ignore (`w`) and full-file context (`F`)
+    let effects = update(&mut model, Msg::ToggleIgnoreWhitespace);
+    assert!(model.diff_opts.ignore_whitespace);
+    apply_effects_sync(effects, &mut model, &mut ws);
+
+    let effects = update(&mut model, Msg::ToggleFullFileContext);
+    assert!(model.diff_opts.expand_all_context);
+    apply_effects_sync(effects, &mut model, &mut ws);
+
+    // Verify Vim-native keymap mappings in normal & overlay modes
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::MoveDown)
+    ));
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &Overlay::None,
+            12
+        ),
+        Some(Msg::HalfPageDown(12))
+    ));
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::ToggleHunkReviewed)
+    ));
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::ToggleHelp)
+    ));
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &Overlay::Help,
+            10
+        ),
+        Some(Msg::OverlayCancel)
+    ));
+
+    // Verify background worker handles Reload and LoadFile asynchronously
+    let worker = WorkerHandle::spawn(
+        dir.path().to_path_buf(),
+        None,
+        DiffTarget::BranchAndWorkingTree,
+    );
+    worker.send(WorkerReq::Reload {
+        seq: 1,
+        cli_base: None,
+        target: DiffTarget::BranchAndWorkingTree,
+    });
+    let mut got_reload = false;
+    for _ in 0..100 {
+        if let Some(WorkerResp::Reloaded { seq, entries, .. }) = worker.try_recv() {
+            assert_eq!(seq, 1);
+            assert!(!entries.is_empty());
+            got_reload = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        got_reload,
+        "background worker should return Reloaded response"
+    );
+}
+
+#[test]
+fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
+    use chrono::Utc;
+    use glintdiff_core::providers::{
+        CiCheck, IssueInfo, LinkedDocument, PrReviewThread, PrThreadComment, PullRequestInfo,
+        ReviewVerdict,
+    };
+    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+
+    let dir = setup_repo();
+    git(dir.path(), &["checkout", "-b", "feat/PROJ-303-review-ui"]);
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // Seed cached PR + Jira + one local open line comment.
+    ws.store
+        .upsert_pr_cache(
+            ws.session.id,
+            &PullRequestInfo {
+                provider: "github".into(),
+                number: 108,
+                url: "https://github.com/acme/repo/pull/108".into(),
+                title: "PROJ-303: Add saturating arithmetic".into(),
+                body: String::new(),
+                base_ref: "main".into(),
+                head_ref: "feat/PROJ-303-review-ui".into(),
+                state: "open".into(),
+                checks: vec![
+                    CiCheck {
+                        name: "cargo test".into(),
+                        status: "completed".into(),
+                        conclusion: Some("success".into()),
+                        details_url: None,
+                    },
+                    CiCheck {
+                        name: "clippy".into(),
+                        status: "completed".into(),
+                        conclusion: Some("failure".into()),
+                        details_url: None,
+                    },
+                ],
+                threads: vec![PrReviewThread {
+                    id: "PRRT_1".into(),
+                    path: "src/calc.rs".into(),
+                    line: Some(2),
+                    side: DiffSide::New,
+                    is_resolved: false,
+                    comments: vec![PrThreadComment {
+                        id: "PRRC_1".into(),
+                        author: "alice".into(),
+                        body: "Consider checked_add instead.".into(),
+                        created_at: Utc::now(),
+                    }],
+                }],
+                fetched_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    ws.store
+        .upsert_issue_cache(&IssueInfo {
+            key: "PROJ-303".into(),
+            provider: "atlassian-mcp".into(),
+            url: "https://acme.atlassian.net/browse/PROJ-303".into(),
+            title: "Prevent integer overflow in calculator".into(),
+            status: "In Review".into(),
+            description_md: "Prevent overflow.".into(),
+            acceptance_criteria_md: Some("- Saturate on overflow".into()),
+            linked_docs: vec![LinkedDocument {
+                title: "Overflow RFC".into(),
+                url: "https://acme.atlassian.net/wiki/pages/303".into(),
+                excerpt_md: Some("Use saturating arithmetic.".into()),
+            }],
+            fetched_at: Utc::now(),
+        })
+        .unwrap();
+    ws.store
+        .add_comment(&NewComment {
+            session_id: ws.session.id,
+            path: Some("src/calc.rs".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(2),
+            end_line: Some(2),
+            hunk_hash: None,
+            tag: CommentTag::Change,
+            body: "Add doc comment for saturating_add".into(),
+            snippet: None,
+        })
+        .unwrap();
+
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Open inspector (`i`) and cycle `]` twice to reach PR & Jira tab.
+    let _ = update(&mut model, Msg::ToggleInspector);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    assert_eq!(model.inspector_tab, InspectorTab::PrAndIssues);
+
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("PR #108"));
+    assert!(screen.contains("cargo test"));
+    assert!(screen.contains("clippy"));
+    assert!(screen.contains("alice"));
+    assert!(screen.contains("PROJ-303"));
+    assert!(screen.contains("Overflow RFC"));
+
+    // Pressing `S` requests an explicit background external sync.
+    let sync_effects = update(&mut model, Msg::SyncExternal);
+    assert_eq!(sync_effects, vec![Effect::SyncExternal]);
+    assert!(model.syncing_external);
+
+    // Pressing `P` opens the explicit human-confirmation publish modal (no immediate write!).
+    let open_effects = update(&mut model, Msg::OpenPublishReview);
+    assert!(open_effects.is_empty());
+    assert!(matches!(model.overlay, Overlay::PublishReview { .. }));
+
+    let _ = update(&mut model, Msg::OverlayTab); // Comment -> Approve
+    let _ = update(&mut model, Msg::OverlayTab); // Approve -> RequestChanges
+    for ch in "Please add docs.".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let modal_screen = render_to_string(&mut model, 160, 36);
+    assert!(modal_screen.contains("Confirm Publish Review -> PR #108"));
+    assert!(modal_screen.contains("[REQUEST CHANGES]"));
+    assert!(modal_screen.contains("1 open inline comment(s)"));
+    assert!(modal_screen.contains("Please add docs."));
+
+    // Cancel with Esc produces zero side effects.
+    let cancel_effects = update(&mut model, Msg::OverlayCancel);
+    assert!(cancel_effects.is_empty());
+    assert_eq!(model.overlay, Overlay::None);
+
+    // Re-open, cycle to Approve, and explicitly confirm with Enter.
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let publish_effects = update(&mut model, Msg::OverlayConfirm);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(publish_effects.len(), 1);
+    match &publish_effects[0] {
+        Effect::PublishPrReview { request } => {
+            assert_eq!(request.pr_number, 108);
+            assert_eq!(request.verdict, ReviewVerdict::Approve);
+            assert_eq!(request.comments.len(), 1);
+            assert_eq!(request.comments[0].path, "src/calc.rs");
+            assert_eq!(request.comments[0].line, 2);
+        }
+        other => panic!("expected PublishPrReview effect, got {other:?}"),
+    }
+}
+
+#[test]
+fn themes_live_picker_color_tiers_and_scroll_preservation() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::theme::Rgb;
+    use glintdiff_tui::ColorSupport;
+    use glintdiff_tui::runtime::map_key_event;
+    use ratatui::style::Color;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // 1. Custom theme file + `[ui] theme` resolution.
+    // The directory is found through the resolver, as at a real start.
+    let config_home = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_env(&PathEnv {
+        platform: Platform::Unix,
+        xdg_config_home: Some(config_home.path().into()),
+        ..PathEnv::default()
+    });
+    let themes_dir = paths.themes_dir().unwrap();
+    std::fs::create_dir_all(themes_dir).unwrap();
+    std::fs::write(
+        themes_dir.join("oceanic.toml"),
+        r##"
+extends = "dark"
+label = "Oceanic Deep"
+
+[chrome]
+bg = "#102030"
+accent = "#40c0ff"
+"##,
+    )
+    .unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.ui.theme = "oceanic".to_string();
+
+    let mut model = AppModel::from_workspace_with_theme(
+        &ws,
+        cfg,
+        None,
+        None,
+        true,
+        ColorSupport::TrueColor,
+        &paths,
+    )
+    .unwrap();
+    assert_eq!(model.theme.id, "oceanic");
+    assert_eq!(model.theme.chrome.bg, Rgb::from_hex(0x102030));
+    assert_eq!(model.tui_theme.bg, Color::Rgb(0x10, 0x20, 0x30));
+
+    // Render and verify actual painted background cells match the custom theme.
+    let backend = TestBackend::new(140, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(&mut model, f)).unwrap();
+    assert_eq!(
+        terminal.backend().buffer()[(50, 10)].bg,
+        Color::Rgb(0x10, 0x20, 0x30)
+    );
+
+    // 2. Move diff cursor/scroll and verify live ThemePicker preview + Esc rollback preserves scroll.
+    let _ = update(&mut model, Msg::NextPane);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let saved_cursor = model.diff_cursor;
+    let saved_scroll = model.diff_scroll;
+
+    // `T` maps to OpenThemePicker.
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::OpenThemePicker)
+    ));
+    let _ = update(&mut model, Msg::OpenThemePicker);
+    assert!(matches!(model.overlay, Overlay::ThemePicker { .. }));
+    let picker_screen = render_to_string(&mut model, 140, 32);
+    assert!(picker_screen.contains("Theme Picker"));
+    assert!(picker_screen.contains("High Contrast Dark"));
+    assert!(picker_screen.contains("Colorblind Safe Dark"));
+    assert!(picker_screen.contains("Oceanic Deep"));
+
+    // Preview another theme with Up/Down, then cancel with Esc -> reverts cleanly!
+    let _ = update(&mut model, Msg::MoveUp);
+    assert_ne!(model.theme.id, "oceanic");
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.theme.id, "oceanic");
+    assert_eq!(model.diff_cursor, saved_cursor);
+    assert_eq!(model.diff_scroll, saved_scroll);
+
+    // Re-open picker, pick `light`, confirm with Enter -> applies light background!
+    let _ = update(&mut model, Msg::OpenThemePicker);
+    if let Overlay::ThemePicker {
+        selected, options, ..
+    } = &mut model.overlay
+    {
+        *selected = options.iter().position(|(id, _)| id == "light").unwrap();
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    assert_eq!(model.theme.id, "light");
+    assert!(!model.theme.is_dark());
+    assert_eq!(model.tui_theme.bg, Color::Rgb(0xff, 0xff, 0xff));
+    assert_eq!(model.diff_cursor, saved_cursor);
+    assert_eq!(model.diff_scroll, saved_scroll);
+
+    // Render light theme and confirm light background cells.
+    let backend_light = TestBackend::new(140, 32);
+    let mut term_light = Terminal::new(backend_light).unwrap();
+    term_light.draw(|f| render(&mut model, f)).unwrap();
+    assert_eq!(
+        term_light.backend().buffer()[(50, 10)].bg,
+        Color::Rgb(0xff, 0xff, 0xff)
+    );
+
+    // 3. High-contrast dark & colorblind dark render cleanly.
+    model.status_message = None;
+    model.apply_theme_spec("high-contrast-dark");
+    assert_eq!(model.theme.id, "high-contrast-dark");
+    let hc_screen = render_to_string(&mut model, 140, 32);
+    assert!(hc_screen.contains("HC Dark"));
+    assert_eq!(model.tui_theme.bg, Color::Rgb(0, 0, 0));
+
+    model.apply_theme_spec("colorblind-dark");
+    assert_eq!(model.theme.id, "colorblind-dark");
+    let cb_screen = render_to_string(&mut model, 140, 32);
+    assert!(cb_screen.contains("CB Dark"));
+
+    // 4. `auto` resolves using `terminal_dark`.
+    let light_auto = AppModel::from_workspace_with_theme(
+        &ws,
+        AppConfig::default(),
+        None,
+        Some("auto".into()),
+        false,
+        ColorSupport::TrueColor,
+        &ConfigPaths::default(),
+    )
+    .unwrap();
+    assert_eq!(light_auto.theme.id, "light");
+
+    // 5. NO_COLOR leaves all cell fg/bg at Color::Reset while still rendering text cleanly.
+    model.set_color_support(ColorSupport::NoColor);
+    let backend_nc = TestBackend::new(140, 32);
+    let mut term_nc = Terminal::new(backend_nc).unwrap();
+    term_nc.draw(|f| render(&mut model, f)).unwrap();
+    let nc_buf = term_nc.backend().buffer();
+    for y in 0..32 {
+        for x in 0..140 {
+            assert_eq!(nc_buf[(x, y)].fg, Color::Reset);
+            assert_eq!(nc_buf[(x, y)].bg, Color::Reset);
+        }
+    }
+
+    // 6. Ansi256 & Ansi16 render cleanly with quantized colors.
+    model.set_color_support(ColorSupport::Ansi256);
+    assert!(matches!(model.tui_theme.accent, Color::Indexed(_)));
+    let _ = render_to_string(&mut model, 140, 32);
+
+    model.set_color_support(ColorSupport::Ansi16);
+    assert!(!matches!(
+        model.tui_theme.accent,
+        Color::Rgb(_, _, _) | Color::Indexed(_)
+    ));
+    let _ = render_to_string(&mut model, 140, 32);
+}
+
+#[test]
+fn interactive_code_navigation_gd_peek_picker_and_jump_history() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_tui::runtime::map_key_event;
+
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "Test"]);
+    git(dir.path(), &["config", "user.email", "test@example.com"]);
+
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/utils.rs"),
+        "/// Formats totals nicely.\npub fn format_total(n: u32) -> String {\n    format!(\"${n}\")\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/a.rs"),
+        "pub struct A;\nimpl A {\n    pub fn ping(&self) -> u32 { 1 }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/b.rs"),
+        "pub struct B;\nimpl B {\n    pub fn ping(&self) -> u32 { 2 }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/main.rs"),
+        "use crate::utils::format_total;\n\npub fn entry() -> String {\n    format_total(1)\n}\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "initial"]);
+
+    git(dir.path(), &["checkout", "-b", "feat/code-nav"]);
+    std::fs::write(
+        dir.path().join("src/calc.rs"),
+        "/// Adds tax.\npub fn add_tax(x: u32) -> u32 {\n    x + 5\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/main.rs"),
+        "use crate::utils::format_total;\nuse crate::calc::add_tax;\n\npub fn entry(a: &A) -> String {\n    let v = add_tax(10);\n    let _ = a.ping();\n    format_total(v)\n}\n",
+    )
+    .unwrap();
+
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Focus src/main.rs in the Diff pane.
+    let main_entry = model
+        .entries
+        .iter()
+        .find(|e| e.stat.path == "src/main.rs")
+        .unwrap()
+        .clone();
+    let focused = ws
+        .load_focused_file(&main_entry.stat, &model.diff_opts, false)
+        .unwrap();
+    let old_syn = tokenize_lines(&focused.stat.path, &focused.blobs.old_text);
+    let new_syn = tokenize_lines(&focused.stat.path, &focused.blobs.new_text);
+    model.apply_loaded_file(focused, old_syn, new_syn, false);
+    model.focus = FocusPane::Diff;
+
+    // 1. Keymap checks for gd, Ctrl-], K, Ctrl-o, Ctrl-i.
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::PressG)
+    ));
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::PressD)
+    ));
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::GoToDefinition)
+    ));
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::PeekDefinition)
+    ));
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::JumpBack)
+    ));
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::JumpForward)
+    ));
+
+    // 2. Move cursor to line 5 (`let v = add_tax(10);`) and press `gd` -> jumps to changed file `src/calc.rs:2`!
+    assert!(model.jump_to_line(5));
+    let _ = update(&mut model, Msg::PressG);
+    assert!(model.pending_g);
+    let effs = update(&mut model, Msg::PressD);
+    apply_effects_sync(effs, &mut model, &mut ws);
+    assert_eq!(model.focused_path.as_deref(), Some("src/calc.rs"));
+    assert_eq!(
+        model
+            .highlighted_line
+            .as_ref()
+            .map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/calc.rs", 2))
+    );
+    // The cursor is on the definition, not on the row it was on in the file it came from.
+    assert_eq!(model.current_cursor_line().1, Some(2));
+    assert!(model.jump_history.can_go_back());
+
+    // 3. `Ctrl-o` pops jump history back to `src/main.rs:5`!
+    let back_effs = update(&mut model, Msg::JumpBack);
+    apply_effects_sync(back_effs, &mut model, &mut ws);
+    assert_eq!(model.focused_path.as_deref(), Some("src/main.rs"));
+    assert_eq!(model.current_cursor_line().1, Some(5));
+    assert!(model.jump_history.can_go_forward());
+
+    // 4. `Ctrl-i` goes forward to `src/calc.rs:2` and `Ctrl-o` returns again.
+    let fwd_effs = update(&mut model, Msg::JumpForward);
+    apply_effects_sync(fwd_effs, &mut model, &mut ws);
+    assert_eq!(model.focused_path.as_deref(), Some("src/calc.rs"));
+    let back_effs2 = update(&mut model, Msg::JumpBack);
+    apply_effects_sync(back_effs2, &mut model, &mut ws);
+    assert_eq!(model.focused_path.as_deref(), Some("src/main.rs"));
+
+    // 5. On line 7 (`format_total(v)`), `gd` targets unchanged repo file `src/utils.rs:2` -> opens read-only peek modal!
+    assert!(model.jump_to_line(7));
+    let peek_effs = update(&mut model, Msg::GoToDefinition);
+    apply_effects_sync(peek_effs, &mut model, &mut ws);
+    assert!(matches!(model.overlay, Overlay::DefinitionPeek { .. }));
+    let peek_screen = render_to_string(&mut model, 150, 34);
+    assert!(peek_screen.contains("Peek: format_total (src/utils.rs:2)"));
+    assert!(peek_screen.contains("Formats totals nicely."));
+    assert!(peek_screen.contains("pub fn format_total"));
+
+    // Pressing `e` inside peek modal emits OpenInEditor for `src/utils.rs:2`.
+    let ed_effs = update(&mut model, Msg::OpenInEditor);
+    assert!(ed_effs.iter().any(|e| matches!(
+        e,
+        Effect::OpenInEditor { path, line: 2 } if path.ends_with("src/utils.rs")
+    )));
+    assert_eq!(model.overlay, Overlay::None);
+
+    // 6. On line 6 (`let _ = a.ping();`), `gd` opens the disambiguation picker with both `A::ping` and `B::ping`!
+    assert!(model.jump_to_line(6));
+    let pick_effs = update(&mut model, Msg::GoToDefinition);
+    apply_effects_sync(pick_effs, &mut model, &mut ws);
+    assert!(matches!(model.overlay, Overlay::DefinitionPicker { .. }));
+    let picker_screen = render_to_string(&mut model, 150, 34);
+    assert!(picker_screen.contains("Definitions for `ping`"));
+    assert!(picker_screen.contains("src/a.rs:3"));
+    assert!(picker_screen.contains("src/b.rs:3"));
+
+    // Confirming selection in picker opens read-only peek for the selected unchanged repo file.
+    let confirm_effs = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(confirm_effs, &mut model, &mut ws);
+    assert!(matches!(model.overlay, Overlay::DefinitionPeek { .. }));
+}
+
+#[test]
+fn repo_browsing_collapsible_tree_and_source_view() {
+    let dir = setup_repo();
+    // Add an unchanged committed file on main before opening workspace so it only shows in All Files.
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // 1. Toggle navigator scope to All Files (`a`) -> enumerates repo files and renders tree.
+    let effs = update(&mut model, Msg::ToggleNavScope);
+    apply_effects_sync(effs, &mut model, &mut ws);
+    assert_eq!(model.nav_scope, glintdiff_tui::state::NavScope::AllFiles);
+    assert!(!model.repo_files.is_empty());
+
+    let tree_screen = render_to_string(&mut model, 140, 32);
+    assert!(
+        tree_screen.contains("All Files"),
+        "expected All Files scope in navigator title:\n{tree_screen}"
+    );
+    assert!(
+        tree_screen.contains("▾"),
+        "expected expanded folder chevron in tree:\n{tree_screen}"
+    );
+
+    // 2. Collapse top directory with `h` (`MoveLeft`) and expand with `l` (`MoveRight`).
+    model.nav_cursor = 0;
+    let _ = update(&mut model, Msg::MoveLeft);
+    assert!(!model.collapsed_dirs.is_empty());
+    let collapsed_screen = render_to_string(&mut model, 140, 32);
+    assert!(
+        collapsed_screen.contains("▸"),
+        "expected collapsed folder chevron:\n{collapsed_screen}"
+    );
+    let _ = update(&mut model, Msg::MoveRight);
+    assert!(model.collapsed_dirs.is_empty());
+
+    // 3. Load a read-only Source view and inspect full-file AST symbols.
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.inspector_open = true;
+    model.inspector_tab = glintdiff_tui::state::InspectorTab::AstSymbols;
+    let src_screen = render_to_string(&mut model, 140, 32);
+    assert!(
+        src_screen.contains("src/calc.rs [Source"),
+        "expected Source title in main pane:\n{src_screen}"
+    );
+    assert!(
+        !model.source_symbols().is_empty(),
+        "expected full-file AST symbols in Source view"
+    );
+
+    // 4. Toggle back to Diff view on a changed file via `O` (`ToggleDiffSource`).
+    let effs = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effs, &mut model, &mut ws);
+    assert_eq!(
+        model.main_view_mode,
+        glintdiff_tui::state::MainViewMode::Diff
+    );
+}
+
+/// The rendered Settings body between the section tab bar and the footer, right-trimmed.
+const POINTER_1: &str = "1111111111111111111111111111111111111111";
+const POINTER_2: &str = "2222222222222222222222222222222222222222";
+const POINTER_3: &str = "3333333333333333333333333333333333333333";
+
+/// Stages a submodule pointer: an index entry of mode 160000 naming a commit of another
+/// repository. No submodule is cloned, and the ids exist nowhere.
+fn gitlink(repo: &Path, path: &str, id: &str) {
+    let info = format!("160000,{id},{path}");
+    git(repo, &["update-index", "--add", "--cacheinfo", &info]);
+}
+
+/// A branch that bumps, adds and removes a submodule and replaces a file by one.
+fn setup_submodule_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn one() -> u8 {\n    1\n}\n").unwrap();
+    std::fs::write(repo.join("tool"), "#!/bin/sh\necho tool\n").unwrap();
+    git(repo, &["add", "."]);
+    gitlink(repo, "vendor/dep", POINTER_1);
+    gitlink(repo, "vendor/gone", POINTER_1);
+    git(repo, &["commit", "-m", "initial"]);
+
+    git(repo, &["checkout", "-b", "feat/deps"]);
+    std::fs::write(repo.join("src/lib.rs"), "pub fn one() -> u8 {\n    2\n}\n").unwrap();
+    git(repo, &["add", "src/lib.rs"]);
+    gitlink(repo, "vendor/dep", POINTER_2);
+    gitlink(repo, "vendor/new", POINTER_2);
+    git(repo, &["update-index", "--force-remove", "vendor/gone"]);
+    std::fs::remove_file(repo.join("tool")).unwrap();
+    git(repo, &["update-index", "--force-remove", "tool"]);
+    gitlink(repo, "tool", POINTER_1);
+    git(
+        repo,
+        &["commit", "-m", "deps: bump dep, add new, drop gone"],
+    );
+    dir
+}
+
+/// Puts the navigator cursor on the row of `path` and loads it, as moving onto it does.
+fn select_changed_row(model: &mut AppModel, ws: &mut ReviewWorkspace, path: &str) {
+    model.nav_cursor = model
+        .nav_rows
+        .iter()
+        .position(|row| match row {
+            NavRow::File { entry_idx, .. } => model.entries[*entry_idx].stat.path == path,
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("{path} has no navigator row"));
+    focus_changed_file(model, ws, path);
+    model.focus = FocusPane::Files;
+}
+
+#[test]
+fn submodule_pointers_are_navigator_rows_with_a_body_of_their_own() {
+    let dir = setup_submodule_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+
+    // One row per submodule under "Config & Build", each with its short commit ids where a
+    // file has its line counts. The file a submodule replaced keeps its counts and adds the id.
+    let screen = render_to_string(&mut model, 150, 32);
+    assert!(screen.contains("Config & Build (3)"), "{screen}");
+    assert!(screen.contains("S vendor/dep 1111111..2222222"), "{screen}");
+    assert!(screen.contains("S vendor/gone -1111111"), "{screen}");
+    assert!(screen.contains("S vendor/new +2222222"), "{screen}");
+    assert!(screen.contains("D tool +0 -2 +1111111"), "{screen}");
+    assert!(screen.contains("M src/lib.rs +1 -1"), "{screen}");
+
+    // The body of a pointer row: what happened, the path and both commit ids in full.
+    select_changed_row(&mut model, &mut ws, "vendor/dep");
+    assert!(model.shows_submodule_pointer());
+    assert!(
+        model.diff_rows.iter().all(|row| matches!(
+            row,
+            DiffVisualRow::Notice { .. }
+                | DiffVisualRow::Detail { .. }
+                | DiffVisualRow::Hint { .. }
+        )),
+        "{:?}",
+        model.diff_rows
+    );
+    let screen = render_to_string(&mut model, 150, 32);
+    assert!(screen.contains(" vendor/dep [Submodule] "), "{screen}");
+    assert!(
+        screen.contains("Submodule bumped 1111111..2222222"),
+        "{screen}"
+    );
+    assert!(screen.contains("  Submodule  vendor/dep"), "{screen}");
+    assert!(
+        screen.contains(&format!("  Was        {POINTER_1}")),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("  Now        {POINTER_2}")),
+        "{screen}"
+    );
+    assert!(screen.contains("Only the pointer is shown."), "{screen}");
+    assert!(!screen.contains("No textual diff hunks"), "{screen}");
+
+    // An added and a removed pointer say which side is missing.
+    select_changed_row(&mut model, &mut ws, "vendor/new");
+    let screen = render_to_string(&mut model, 150, 32);
+    assert!(screen.contains("Submodule added at 2222222"), "{screen}");
+    assert!(screen.contains("  Was        not a submodule"), "{screen}");
+    select_changed_row(&mut model, &mut ws, "vendor/gone");
+    let screen = render_to_string(&mut model, 150, 32);
+    assert!(
+        screen.contains("Submodule removed (was 1111111)"),
+        "{screen}"
+    );
+    assert!(screen.contains("  Now        not a submodule"), "{screen}");
+
+    // There is no file behind the row: no source view, no editor, no preview.
+    select_changed_row(&mut model, &mut ws, "vendor/dep");
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(!model.loading_file);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("A submodule has no file to show: only its pointer changed.")
+    );
+    let effects = update(&mut model, Msg::OpenInEditor);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("A submodule has no file to open in an editor.")
+    );
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(!model.preview.active);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("This file has no preview.")
+    );
+
+    // A comment on it is about the row: there is no line to anchor it to.
+    model.focus = FocusPane::Diff;
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    match &model.overlay {
+        Overlay::CommentComposer {
+            path,
+            anchor_kind,
+            start_line,
+            hunk_hash,
+            ..
+        } => {
+            assert_eq!(path.as_deref(), Some("vendor/dep"));
+            assert_eq!(*anchor_kind, glintdiff_core::store::AnchorKind::File);
+            assert_eq!((*start_line, hunk_hash.as_deref()), (None, None));
+        }
+        other => panic!("expected the comment composer, got {other:?}"),
+    }
+    for ch in "Is this the release with the fix?".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    select_changed_row(&mut model, &mut ws, "vendor/dep");
+    let screen = render_to_string(&mut model, 150, 32);
+    assert!(
+        screen.contains("Is this the release with the fix?"),
+        "{screen}"
+    );
+    // With the comment count the row has no room for both ids at this width: it names the
+    // commit the pointer went to, and a wider terminal shows both again.
+    assert!(screen.contains("S vendor/dep [1] ..2222222 "), "{screen}");
+    let wide = render_to_string(&mut model, 200, 32);
+    assert!(wide.contains("S vendor/dep [1] 1111111..2222222"), "{wide}");
+
+    // Marked reviewed like any row, and stale once the pointer moves again.
+    let effects = update(&mut model, Msg::ToggleFileReviewed);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let status = |model: &AppModel| {
+        let entry = model.entries.iter().find(|e| e.stat.path == "vendor/dep");
+        entry.unwrap().status
+    };
+    assert_eq!(
+        status(&model),
+        glintdiff_core::store::DerivedStatus::Reviewed
+    );
+    assert_eq!(model.summary.reviewed_files, 1);
+
+    gitlink(dir.path(), "vendor/dep", POINTER_3);
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    assert_eq!(status(&model), glintdiff_core::store::DerivedStatus::Stale);
+    let screen = render_to_string(&mut model, 150, 32);
+    assert!(screen.contains("Stale / Flagged (1)"), "{screen}");
+    assert!(screen.contains("S vendor/dep [1] ..3333333 "), "{screen}");
+
+    // The file a submodule replaced is the file's row: its pointer half first, then its lines.
+    select_changed_row(&mut model, &mut ws, "tool");
+    assert!(!model.shows_submodule_pointer());
+    let screen = render_to_string(&mut model, 150, 32);
+    assert!(
+        screen.contains("File deleted, submodule added at 1111111"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("  Now        {POINTER_1}")),
+        "{screen}"
+    );
+    assert!(screen.contains("#!/bin/sh"), "{screen}");
+    assert!(!screen.contains("Only the pointer is shown."), "{screen}");
+    assert!(
+        model
+            .diff_rows
+            .iter()
+            .any(|row| matches!(row, DiffVisualRow::HunkHeader { .. }))
+    );
+    // What is on disk at that path is the submodule's directory: nothing for an editor.
+    let effects = update(&mut model, Msg::OpenInEditor);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("A submodule has no file to open in an editor.")
+    );
+}
+
+/// The pointer half of a row is stated whatever its file half is: a binary file has no lines
+/// to show, but the submodule that replaced it is still named.
+#[test]
+fn a_binary_file_replaced_by_a_submodule_still_names_the_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("blob.bin"), [0u8, 159, 146, 150, 0, 1, 2, 3]).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/vendor"]);
+    std::fs::remove_file(repo.join("blob.bin")).unwrap();
+    git(repo, &["update-index", "--force-remove", "blob.bin"]);
+    gitlink(repo, "blob.bin", POINTER_1);
+    git(repo, &["commit", "-m", "vendor it"]);
+
+    let mut ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+    // A binary file starts in a bucket that is collapsed.
+    model.collapsed_buckets.clear();
+    model.rebuild_nav_rows();
+    select_changed_row(&mut model, &mut ws, "blob.bin");
+
+    let screen = render_to_string(&mut model, 150, 24);
+    assert!(
+        screen.contains("File deleted, submodule added at 1111111"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("  Now        {POINTER_1}")),
+        "{screen}"
+    );
+    assert!(screen.contains("Binary file (8 -> 0 bytes)"), "{screen}");
+    assert!(screen.contains("D blob.bin +0 -0 +1111111"), "{screen}");
+}
+
+fn settings_body_lines(screen: &str) -> Vec<String> {
+    let rows: Vec<Vec<char>> = screen.lines().map(|l| l.chars().collect()).collect();
+    let title: Vec<char> = "┌ Settings".chars().collect();
+    let (top, left) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(y, row)| {
+            row.windows(title.len())
+                .position(|w| w == title.as_slice())
+                .map(|x| (y, x))
+        })
+        .unwrap_or_else(|| panic!("no Settings modal:\n{screen}"));
+    let right = rows[top]
+        .iter()
+        .rposition(|&c| c == '┐')
+        .expect("modal top-right corner");
+
+    let inner: Vec<String> = rows[top + 1..]
+        .iter()
+        .take_while(|row| row.get(left) == Some(&'│'))
+        .map(|row| {
+            row[left + 1..right]
+                .iter()
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    let rules: Vec<usize> = inner
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.starts_with("────"))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        rules.len() >= 2,
+        "expected tab-bar and footer rules:\n{screen}"
+    );
+    let mut body: Vec<String> = inner[rules[0] + 1..rules[rules.len() - 1]].to_vec();
+    while body.last().is_some_and(|row| row.is_empty()) {
+        body.pop();
+    }
+    body
+}
+
+#[test]
+fn settings_fonts_section_snapshot_edits_and_terminal_note() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.diff_cursor = 3;
+    model.diff_scroll = 2;
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(
+        screen.contains(" Appearance   Fonts   Motion   Diff   Editor   Providers "),
+        "Fonts sits after Appearance in the tab bar:\n{screen}"
+    );
+    assert_eq!(
+        settings_body_lines(&screen),
+        [
+            "   Applies to the desktop app. Terminal font, size and ligatures are set in your terminal emulator.",
+            "",
+            "   Code · Diffs, source view and line numbers",
+            " ▸ Code font                      Default (system monospace)   family name or list; blank = system monospace · Enter to edit",
+            "   Code size                      12 pt   8–32 pt · ←/→",
+            "   Code line height               1.42 (17 px)   1.0–2.5 × size · ←/→",
+            "   Code letter spacing            0.0 pt   −1.0–3.0 pt between characters · ←/→",
+            "   Code bold weight               650   emphasised code such as Markdown headings · ←/→",
+            "",
+            "   Interface · Labels, file navigator and comments",
+            "   Interface font                 Default (Inter)   family name or list; blank = Inter · Enter to edit",
+            "   Interface size                 12.5 pt   9–24 pt · ←/→",
+            "   Interface line height          1.36 (17 px)   1.0–2.0 × size · ←/→",
+            "   Interface letter spacing       0.0 pt   −1.0–3.0 pt between characters · ←/→",
+        ],
+        "Fonts section snapshot:\n{screen}"
+    );
+
+    // ←/→ steps numbers; the family opens the inline text editor.
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveRight);
+    let _ = update(&mut model, Msg::MoveRight);
+    let _ = update(&mut model, Msg::MoveUp);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let editing = render_to_string(&mut model, 150, 36);
+    assert!(
+        editing.contains("Code font: ▏") && editing.contains("e.g. JetBrains Mono, Menlo"),
+        "expected the family editor:\n{editing}"
+    );
+    for ch in "Definitely Not Installed Mono".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+
+    let edited = render_to_string(&mut model, 150, 36);
+    let body = settings_body_lines(&edited);
+    assert!(body[3].contains("Code font") && body[3].contains("Definitely Not Installed Mono"));
+    assert!(body[4].contains("Code size") && body[4].contains("13 pt"));
+    assert!(
+        edited.contains("[2 unsaved]") && edited.contains("Config:"),
+        "a font that is not installed is neither an error nor a warning:\n{edited}"
+    );
+    assert!(!edited.contains("Validation"));
+
+    // Every numeric row stops at its bounds.
+    for _ in 0..font_settings::font_row_count() {
+        for _ in 0..80 {
+            let _ = update(&mut model, Msg::MoveLeft);
+        }
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let floor = settings_body_lines(&render_to_string(&mut model, 150, 36));
+    assert!(floor[4].contains("8 pt") && floor[5].contains("1.00 (8 px)"));
+    assert!(floor[6].contains("-1.0 pt") && floor[7].contains("Regular (400)"));
+    assert!(floor[11].contains("9 pt") && floor[12].contains("1.00 (9 px)"));
+    assert!(!render_to_string(&mut model, 150, 36).contains("Validation"));
+
+    // Searching finds font rows from any section.
+    let _ = update(&mut model, Msg::SettingsStartSearch);
+    for ch in "letter spacing".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let found = render_to_string(&mut model, 150, 36);
+    assert!(
+        found.contains("Code letter spacing") && found.contains("Interface letter spacing"),
+        "expected font rows in search results:\n{found}"
+    );
+    assert!(!found.contains("Code size"));
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // Nothing here changes how the terminal UI itself draws or where it is scrolled.
+    assert_eq!(model.diff_scroll, 2);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(model.overlay, glintdiff_tui::Overlay::None);
+    assert_eq!(model.config.ui.fonts, FontConfig::default());
+    assert_eq!(model.diff_scroll, 2);
+}
+
+/// The configuration of a Mac that saved its settings before they moved to `~/.config`: a
+/// `config.toml` and a theme in `~/Library/Application Support/glintdiff/`, under a scratch
+/// home directory. The paths are resolved for macOS on whatever host runs the test.
+#[cfg(unix)]
+fn mac_home_with_old_settings() -> (tempfile::TempDir, ConfigPaths) {
+    let home = tempfile::tempdir().unwrap();
+    let old = home.path().join("Library/Application Support/glintdiff");
+    std::fs::create_dir_all(old.join("themes")).unwrap();
+    std::fs::write(
+        old.join("config.toml"),
+        "[ui]\ntheme = \"oceanic\"\n\n[diff]\ncontext_lines = 7\n",
+    )
+    .unwrap();
+    std::fs::write(
+        old.join("themes/oceanic.toml"),
+        "extends = \"dark\"\nlabel = \"Oceanic Deep\"\n\n[chrome]\nbg = \"#102030\"\n",
+    )
+    .unwrap();
+    let paths = ConfigPaths::from_env(&PathEnv {
+        platform: Platform::MacOs,
+        home: Some(home.path().to_path_buf()),
+        ..PathEnv::default()
+    });
+    (home, paths)
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_from_before_the_move_on_macos_are_used_named_once_and_saved_to_the_new_file() {
+    use glintdiff_tui::runtime::startup_status;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let (home, paths) = mac_home_with_old_settings();
+    let old_file = home
+        .path()
+        .join("Library/Application Support/glintdiff/config.toml");
+    let old_text = std::fs::read_to_string(&old_file).unwrap();
+    let new_file = home.path().join(".config/glintdiff/config.toml");
+
+    // Nothing appears reset: the old file and the old themes directory are what the UI opens
+    // with.
+    let config = paths.load().unwrap();
+    assert_eq!(config.diff.context_lines, 7);
+    let mut model = AppModel::from_workspace_with_theme(
+        &ws,
+        config,
+        None,
+        None,
+        true,
+        ColorSupport::TrueColor,
+        &paths,
+    )
+    .unwrap();
+    assert_eq!(model.theme.id, "oceanic");
+    assert_eq!(model.theme.label, "Oceanic Deep");
+
+    // The status line says where the settings live now, in place of what `--pr` opened.
+    assert_eq!(model.status_message, None, "the theme loaded: no warning");
+    model.status_message = startup_status(
+        model.status_message.take(),
+        paths.moved_notice(),
+        Some("Opened PR #5".to_string()),
+    );
+    let screen = render_to_string(&mut model, 200, 36);
+    assert!(
+        screen.contains(
+            "Settings now live in ~/.config/glintdiff/config.toml; they are read from \
+             ~/Library/Application Support/glintdiff/config.toml until you save in Settings \
+             (the old file is kept)."
+        ),
+        "{screen}"
+    );
+    assert!(!screen.contains("Opened PR #5"));
+    // On a narrower terminal the line is cut after the two paths, not before them.
+    let narrow = render_to_string(&mut model, 130, 36);
+    assert!(
+        narrow.contains(
+            "Settings now live in ~/.config/glintdiff/config.toml; they are read from \
+             ~/Library/Application Support/glintdiff/config.toml"
+        ),
+        "{narrow}"
+    );
+
+    // Settings names the file a save writes and the directory new themes go in.
+    let _ = update(&mut model, Msg::OpenSettings);
+    let settings = render_to_string(&mut model, 200, 40);
+    assert!(
+        settings.contains("Tip: Custom themes are loaded from ~/.config/glintdiff/themes/*.toml"),
+        "{settings}"
+    );
+    assert!(
+        settings.contains("Config: ~/.config/glintdiff/config.toml "),
+        "{settings}"
+    );
+
+    // Change one setting and save: the new file is written, the old one is left as it was,
+    // and the status line says both.
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let saved = update(&mut model, Msg::SettingsSave)
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::SaveConfig(cfg) => Some(*cfg),
+            _ => None,
+        })
+        .expect("expected Effect::SaveConfig");
+    assert!(!new_file.exists(), "nothing is written before the save");
+    model.save_config(&saved);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(
+            "Saved settings to ~/.config/glintdiff/config.toml. The old file \
+             ~/Library/Application Support/glintdiff/config.toml was left in place and is no \
+             longer read."
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&old_file).unwrap(), old_text);
+    let written = AppConfig::load_from(&new_file).unwrap();
+    assert_eq!(written, saved);
+    assert_eq!(written.diff.context_lines, 7, "what was read is what moves");
+    assert_eq!(written.ui.theme, "oceanic");
+
+    // The next start reads the new file and has nothing to say about it; the theme that is
+    // still in the old directory is still found.
+    assert_eq!(paths.load().unwrap(), saved);
+    assert_eq!(paths.moved_notice(), None);
+    assert_eq!(
+        startup_status(None, paths.moved_notice(), Some("Opened PR #5".to_string())).as_deref(),
+        Some("Opened PR #5")
+    );
+    let next = AppModel::from_workspace_with_theme(
+        &ws,
+        paths.load().unwrap(),
+        None,
+        None,
+        true,
+        ColorSupport::TrueColor,
+        &paths,
+    )
+    .unwrap();
+    assert_eq!(next.theme.label, "Oceanic Deep");
+
+    // A second save says only where it wrote.
+    model.save_config(&saved);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Saved settings to ~/.config/glintdiff/config.toml")
+    );
+}
+
+#[test]
+fn the_status_line_of_a_start_never_drops_a_warning_for_the_moved_settings_notice() {
+    use glintdiff_tui::runtime::startup_status;
+
+    let warning = || Some("Theme 'oceanic' not found".to_string());
+    let moved = || Some("Settings now live in X".to_string());
+    let opened = || Some("Opened PR #5".to_string());
+
+    // A theme that could not be loaded is still said when the settings are read from the old
+    // macOS file: first the problem, then the notice.
+    assert_eq!(
+        startup_status(warning(), moved(), None).as_deref(),
+        Some("Theme 'oceanic' not found · Settings now live in X")
+    );
+    assert_eq!(
+        startup_status(warning(), moved(), opened()).as_deref(),
+        Some("Theme 'oceanic' not found · Settings now live in X")
+    );
+    assert_eq!(startup_status(None, moved(), opened()), moved());
+    // Without the notice, a start is as it was: what was opened, else the warning.
+    assert_eq!(startup_status(warning(), None, opened()), opened());
+    assert_eq!(startup_status(warning(), None, None), warning());
+    assert_eq!(startup_status(None, None, None), None);
+}
+
+/// A start draws its first frame before the change list has arrived. The notice is in the
+/// status line of that frame, and none of the answers that follow (the list, the first file,
+/// the line counts) takes it away: it goes when the reviewer presses a key, like any status.
+#[cfg(unix)]
+#[test]
+fn the_moved_settings_notice_stays_while_the_first_answers_of_a_start_arrive() {
+    use glintdiff_tui::runtime::startup_status;
+
+    const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
+                          from ~/Library/Application Support/glintdiff/config.toml until you \
+                          save in Settings (the old file is kept).";
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let (home, paths) = mac_home_with_old_settings();
+
+    // The model as the runtime builds it for a start: nothing listed, the notice set.
+    let mut model = AppModel::starting(
+        &ws,
+        paths.load().unwrap(),
+        None,
+        None,
+        true,
+        ColorSupport::TrueColor,
+        &paths,
+    )
+    .unwrap();
+    model.status_message = startup_status(model.status_message.take(), paths.moved_notice(), None);
+    assert!(model.changes_loading);
+    assert_eq!(
+        model.theme.id, "oceanic",
+        "the old themes directory is read"
+    );
+    let first = render_to_string(&mut model, 200, 30);
+    assert!(first.contains("Listing changes…"), "{first}");
+    assert!(first.contains(NOTICE), "{first}");
+
+    // The change list arrives.
+    let effects = change_list_arrives(&mut model, &ws);
+    assert!(!model.changes_loading);
+    let listed = render_to_string(&mut model, 200, 30);
+    assert!(!listed.contains("Listing changes"), "{listed}");
+    assert!(listed.contains(NOTICE), "{listed}");
+
+    // The first file and the line counts arrive.
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(model.focused.is_some());
+    assert_eq!(model.summary.pending_stats, 0);
+    let filled = render_to_string(&mut model, 200, 30);
+    assert!(filled.contains("src/calc.rs +1 -1"), "{filled}");
+    assert!(filled.contains(NOTICE), "{filled}");
+
+    // Starting wrote nothing.
+    assert!(!home.path().join(".config").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_that_fails_says_which_file_and_leaves_the_old_settings_in_effect() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let (home, paths) = mac_home_with_old_settings();
+    // `~/.config` is a file: the new location cannot be created.
+    std::fs::write(home.path().join(".config"), "in the way").unwrap();
+
+    let config = paths.load().unwrap();
+    let mut model = AppModel::from_workspace_with_theme(
+        &ws,
+        config.clone(),
+        None,
+        None,
+        true,
+        ColorSupport::TrueColor,
+        &paths,
+    )
+    .unwrap();
+    model.save_config(&config);
+    let status = model.status_message.clone().unwrap();
+    assert!(
+        status.starts_with(
+            "Failed to save settings: config error: cannot write \
+             ~/.config/glintdiff/config.toml: "
+        ),
+        "{status}"
+    );
+    assert_eq!(paths.load().unwrap(), config, "the old file is still read");
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_name_the_file_and_themes_directory_this_start_resolved() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // `XDG_CONFIG_HOME` moves both; the tip follows it instead of naming a fixed directory.
+    // Nothing exists there, and nothing is created by showing it.
+    for platform in [Platform::MacOs, Platform::Unix] {
+        let paths = ConfigPaths::from_env(&PathEnv {
+            platform,
+            home: Some("/glintdiff-test-home".into()),
+            xdg_config_home: Some("/glintdiff-test-xdg".into()),
+            ..PathEnv::default()
+        });
+        let mut model = AppModel::from_workspace_with_theme(
+            &ws,
+            AppConfig::default(),
+            None,
+            None,
+            true,
+            ColorSupport::TrueColor,
+            &paths,
+        )
+        .unwrap();
+        let _ = update(&mut model, Msg::OpenSettings);
+        let shown = render_to_string(&mut model, 240, 40);
+        assert!(
+            shown.contains(
+                "Tip: Custom themes are loaded from /glintdiff-test-xdg/glintdiff/themes/*.toml"
+            ),
+            "{platform:?}\n{shown}"
+        );
+        assert!(
+            shown.contains("Config: /glintdiff-test-xdg/glintdiff/config.toml"),
+            "{platform:?}\n{shown}"
+        );
+        assert!(!shown.contains("~/.config"), "{platform:?}\n{shown}");
+    }
+}
+
+#[test]
+fn settings_without_a_configuration_directory_claim_no_path() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // A model that was given no paths names none, and a save says what is missing.
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    let shown = render_to_string(&mut model, 240, 40);
+    assert!(!shown.contains("Custom themes are loaded from"), "{shown}");
+    assert!(!shown.contains("~/.config"), "{shown}");
+    assert!(
+        shown.contains("Config: no configuration folder (set GLINTDIFF_CONFIG) "),
+        "{shown}"
+    );
+    model.save_config(&AppConfig::default());
+    let status = model.status_message.clone().unwrap();
+    assert!(
+        status.starts_with("Failed to save settings:") && status.contains("GLINTDIFF_CONFIG"),
+        "{status}"
+    );
+}
+
+#[test]
+fn settings_save_round_trips_ui_fonts_untouched() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // A config written by the desktop app, including a font this machine does not have.
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[ui]
+theme = "light"
+
+[ui.fonts.code]
+family = "Definitely Not Installed Mono, Menlo"
+size = 15.5
+line_height = 1.6
+letter_spacing = 0.4
+bold_weight = 700
+
+[ui.fonts.interface]
+family = "Nope Sans"
+size = 14.0
+line_height = 1.45
+letter_spacing = -0.3
+"#,
+    )
+    .unwrap();
+    let loaded = AppConfig::load_from(&cfg_path).expect("font config loads");
+    let fonts = loaded.ui.fonts.clone();
+    assert_eq!(fonts.code.family, "Definitely Not Installed Mono, Menlo");
+
+    let mut model = AppModel::from_workspace(&ws, loaded, None).unwrap();
+    let startup = render_to_string(&mut model, 150, 36);
+    assert!(
+        !startup.to_lowercase().contains("font"),
+        "the TUI never mentions a configured font outside Settings:\n{startup}"
+    );
+
+    // Change something unrelated and save.
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let shown = render_to_string(&mut model, 150, 36);
+    assert!(
+        shown.contains("Definitely Not Installed Mono, Menlo") && shown.contains("15.5 pt"),
+        "Fonts section shows the configured values:\n{shown}"
+    );
+    assert!(!shown.contains("Validation"));
+
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert_eq!(model.overlay, glintdiff_tui::Overlay::None);
+    let saved = effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::SaveConfig(cfg) => Some(*cfg),
+            _ => None,
+        })
+        .expect("expected Effect::SaveConfig");
+    assert!(saved.ui.inspector_open, "the unrelated change is saved");
+    assert_eq!(saved.ui.fonts, fonts);
+
+    saved.save_to(&cfg_path).expect("save succeeds");
+    let reloaded = AppConfig::load_from(&cfg_path).expect("reload succeeds");
+    assert_eq!(reloaded.ui.fonts, fonts);
+    assert_eq!(reloaded, saved);
+}
+
+#[test]
+fn settings_can_turn_off_the_desktop_apps_recent_repositories() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert!(model.config.ui.remember_recent_repositories);
+
+    // The third row of Appearance: it says whose list it is, since the terminal has none.
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let before = render_to_string(&mut model, 150, 36);
+    assert!(
+        before.contains("Remember recent repositories")
+            && before.contains("desktop app: start page and Open Recent"),
+        "{before}"
+    );
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(
+        screen.contains("Remember recent repositories") && screen.contains("Unsaved · was On"),
+        "{screen}"
+    );
+    assert!(screen.contains(" Appearance ✱1 "), "{screen}");
+
+    let effects = update(&mut model, Msg::SettingsSave);
+    let saved = effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::SaveConfig(cfg) => Some(*cfg),
+            _ => None,
+        })
+        .expect("expected Effect::SaveConfig");
+    assert!(!saved.ui.remember_recent_repositories);
+
+    let cfg_path = dir.path().join("config.toml");
+    saved.save_to(&cfg_path).expect("save succeeds");
+    let written = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        written.contains("remember_recent_repositories = false"),
+        "{written}"
+    );
+    let reloaded = AppConfig::load_from(&cfg_path).expect("reload succeeds");
+    assert!(!reloaded.ui.remember_recent_repositories);
+}
+
+#[test]
+fn settings_overlay_renders_all_sections_live_previews_and_cancels_cleanly() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.diff_cursor = 3;
+    model.diff_scroll = 2;
+    let initial_theme = model.theme_spec.clone();
+
+    // Open Settings modal (`Msg::OpenSettings`)
+    let _ = update(&mut model, Msg::OpenSettings);
+    let appearance = render_to_string(&mut model, 150, 36);
+    assert!(
+        appearance.contains("Settings") && appearance.contains("Active theme"),
+        "expected Appearance section in Settings modal:\n{appearance}"
+    );
+
+    // Step theme -> live preview updates model.theme_spec immediately without shifting scroll.
+    let _ = update(&mut model, Msg::MoveRight);
+    assert_ne!(model.theme_spec, initial_theme);
+    assert_eq!(model.diff_scroll, 2);
+
+    // Tab to Fonts section
+    let _ = update(&mut model, Msg::OverlayTab);
+    let fonts_sec = render_to_string(&mut model, 150, 36);
+    assert!(
+        fonts_sec.contains("Code font") && fonts_sec.contains("Interface line height"),
+        "expected Fonts section:\n{fonts_sec}"
+    );
+
+    // Tab to Animations & Motion section
+    let _ = update(&mut model, Msg::OverlayTab);
+    let motion = render_to_string(&mut model, 150, 36);
+    assert!(
+        motion.contains("Master animation mode") && motion.contains("Transition speed"),
+        "expected Animations & Motion section:\n{motion}"
+    );
+
+    // Tab to Diff & Navigation section and toggle ignore whitespace
+    let _ = update(&mut model, Msg::OverlayTab);
+    let diff_sec = render_to_string(&mut model, 150, 36);
+    assert!(
+        diff_sec.contains("Default context lines") && diff_sec.contains("Side-by-side min columns"),
+        "expected Diff & Navigation section:\n{diff_sec}"
+    );
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    assert!(model.diff_opts.ignore_whitespace);
+
+    // Tab to Editor Handoff section
+    let _ = update(&mut model, Msg::OverlayTab);
+    let editor_sec = render_to_string(&mut model, 150, 36);
+    assert!(
+        editor_sec.contains("Editor command template") && editor_sec.contains("Resolved preview"),
+        "expected Editor Handoff section:\n{editor_sec}"
+    );
+
+    // Tab to Providers section
+    let _ = update(&mut model, Msg::OverlayTab);
+    let providers_sec = render_to_string(&mut model, 150, 36);
+    assert!(
+        providers_sec.contains("GitHub connection")
+            && providers_sec.contains("Atlassian connection"),
+        "expected Providers section:\n{providers_sec}"
+    );
+
+    // Esc cancels and reverts live previews while preserving diff_scroll!
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(model.overlay, glintdiff_tui::Overlay::None);
+    assert_eq!(model.theme_spec, initial_theme);
+    assert!(!model.diff_opts.ignore_whitespace);
+    assert_eq!(model.diff_scroll, 2);
+}
+
+#[test]
+fn settings_overlay_validates_raw_secret_and_emits_save_config_effect() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    // Jump directly to Providers via Shift-Tab (BackTab): past the Assistant and the issue
+    // tracker patterns sections.
+    for _ in 0..3 {
+        let _ = update(&mut model, Msg::OverlayBackTab);
+    }
+    // Move to field 2: GitHub token env/keychain
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    for ch in "ghp_forbidden_raw_token".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+
+    // Attempting to save must fail validation and keep Settings open.
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert!(effects.is_empty(), "raw token must block SaveConfig effect");
+    assert!(
+        matches!(model.overlay, glintdiff_tui::Overlay::Settings(_)),
+        "Settings overlay should remain open on validation error"
+    );
+    let err_screen = render_to_string(&mut model, 150, 36);
+    assert!(
+        err_screen.contains("Validation (github.token_env)"),
+        "expected validation error banner:\n{err_screen}"
+    );
+
+    // Replace with valid env var name `GITHUB_TOKEN`
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    for _ in 0.."ghp_forbidden_raw_token".len() {
+        let _ = update(&mut model, Msg::OverlayBackspace);
+    }
+    for ch in "GITHUB_TOKEN".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+
+    // Save now emits Effect::SaveConfig and closes Settings.
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert_eq!(model.overlay, glintdiff_tui::Overlay::None);
+    let saved = effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::SaveConfig(cfg) => Some(*cfg),
+            _ => None,
+        })
+        .expect("expected Effect::SaveConfig");
+    assert_eq!(saved.github.token_env.as_deref(), Some("GITHUB_TOKEN"));
+}
+
+#[test]
+fn settings_providers_show_only_fields_for_the_chosen_connection() {
+    use glintdiff_core::config::{AtlassianBackend, McpServerConfig};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    // Shift-Tab three times: past the Assistant and the issue tracker patterns sections.
+    for _ in 0..3 {
+        let _ = update(&mut model, Msg::OverlayBackTab);
+    }
+
+    // Defaults: GitHub via gh CLI (host + token), Atlassian off (no extra fields).
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(screen.contains("gh CLI / REST") && screen.contains("Token env / keychain"));
+    assert!(!screen.contains("Toolkit server") && !screen.contains("Jira base URL"));
+
+    // Row 3 is the Atlassian connection picker; one step right selects "MCP server".
+    for _ in 0..3 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let _ = update(&mut model, Msg::MoveRight);
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(
+        screen.contains("‹ MCP server ›") && screen.contains("Enter a command or URL"),
+        "expected the MCP server field and a prompt for its value:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Email") && !screen.contains("Jira base URL"),
+        "REST-only fields must stay hidden:\n{screen}"
+    );
+
+    // A URL is a hosted server, so the bearer token field appears.
+    let type_server = |model: &mut AppModel, value: &str, clear: usize| {
+        let _ = update(model, Msg::OverlayConfirm);
+        for _ in 0..clear {
+            let _ = update(model, Msg::OverlayBackspace);
+        }
+        for ch in value.chars() {
+            let _ = update(model, Msg::OverlayChar(ch));
+        }
+        let _ = update(model, Msg::OverlayConfirm);
+    };
+    let url = "https://mcp.atlassian.com/v1/mcp";
+    let _ = update(&mut model, Msg::MoveDown);
+    type_server(&mut model, url, 0);
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(
+        screen.contains("Bearer token env / keychain") && !screen.contains("Enter a command"),
+        "expected the bearer token field for a URL:\n{screen}"
+    );
+
+    // A command is a local stdio server: no token field.
+    type_server(
+        &mut model,
+        "docker mcp gateway run --servers atlassian",
+        url.len(),
+    );
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(
+        !screen.contains("Bearer token env / keychain"),
+        "a command needs no bearer token:\n{screen}"
+    );
+
+    let effects = update(&mut model, Msg::SettingsSave);
+    let saved = effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::SaveConfig(cfg) => Some(*cfg),
+            _ => None,
+        })
+        .expect("expected Effect::SaveConfig");
+    assert_eq!(saved.atlassian.backend, AtlassianBackend::Mcp);
+    match saved.mcp_servers.get("atlassian") {
+        Some(McpServerConfig::Stdio { command, args, .. }) => {
+            assert_eq!(command, "docker");
+            assert_eq!(args, &["mcp", "gateway", "run", "--servers", "atlassian"]);
+        }
+        other => panic!("expected docker gateway stdio entry, got {other:?}"),
+    }
+}
+
+/// A branch with enough changed files and a long enough diff to overflow every pane.
+fn setup_overflowing_repo() -> tempfile::TempDir {
+    let dir = setup_repo();
+    let repo = dir.path();
+    for i in 0..40 {
+        std::fs::write(
+            repo.join(format!("src/mod_{i:02}.rs")),
+            format!("pub fn f{i}() -> u32 {{\n    {i}\n}}\n"),
+        )
+        .unwrap();
+    }
+    let long: String = (0..120)
+        .map(|i| format!("pub const C{i}: u32 = {i};\n"))
+        .collect();
+    std::fs::write(repo.join("src/aaa_long.rs"), long).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "feat: many files"]);
+    dir
+}
+
+fn draw(model: &mut AppModel, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| render(model, f)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+/// Rows (top to bottom) of column `x` that hold the scrollbar thumb.
+fn thumb_rows(buf: &ratatui::buffer::Buffer, x: u16) -> Vec<u16> {
+    (0..buf.area.height)
+        .filter(|&y| buf[(x, y)].symbol() == "█")
+        .collect()
+}
+
+#[test]
+fn cursor_row_is_painted_across_every_span_in_all_color_tiers() {
+    use glintdiff_tui::ColorSupport;
+    use ratatui::style::Modifier;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    for support in [
+        ColorSupport::TrueColor,
+        ColorSupport::Ansi256,
+        ColorSupport::Ansi16,
+        ColorSupport::NoColor,
+    ] {
+        let mut model = AppModel::from_workspace_with_theme(
+            &ws,
+            AppConfig::default(),
+            None,
+            Some("dark".to_string()),
+            true,
+            support,
+            &ConfigPaths::default(),
+        )
+        .unwrap();
+        model.inspector_open = false;
+        let t = model.tui_theme;
+
+        // Navigator: the cursor row is filled edge to edge inside the pane.
+        let buf = draw(&mut model, 120, 30);
+        let nav_y = 2 + (model.nav_cursor - model.nav_scroll) as u16;
+        let nav_right = (0..120u16)
+            .skip(1)
+            .find(|&x| buf[(x, 1)].symbol() == "┐")
+            .expect("navigator right border");
+        for x in 1..nav_right {
+            let cell = &buf[(x, nav_y)];
+            if t.cursor_reversed {
+                assert!(
+                    cell.modifier.contains(Modifier::REVERSED),
+                    "{support:?} nav x={x}"
+                );
+            } else {
+                assert_eq!(cell.bg, t.cursor_bg, "{support:?} nav x={x}");
+            }
+        }
+
+        // Diff pane: put the cursor on an added line, whose spans carry `add_bg`.
+        model.nav_open = false;
+        let _ = update(&mut model, Msg::NextPane);
+        assert_eq!(model.focus, FocusPane::Diff);
+        // Rows are rebuilt for the new pane width on the next frame.
+        let _ = draw(&mut model, 120, 30);
+        let added = model
+            .diff_rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    DiffVisualRow::UnifiedLine { line, .. }
+                        if line.kind == glintdiff_core::diff::DiffLineKind::Added
+                )
+            })
+            .expect("an added line");
+        model.diff_cursor = added;
+        let buf = draw(&mut model, 120, 30);
+        let y = 2 + (model.diff_cursor - model.diff_scroll) as u16;
+        let row_text: String = (1..119u16).map(|x| buf[(x, y)].symbol()).collect();
+        assert!(row_text.contains("+ "), "{row_text}");
+        for x in 1..119u16 {
+            let cell = &buf[(x, y)];
+            if t.cursor_reversed {
+                assert!(
+                    cell.modifier.contains(Modifier::REVERSED),
+                    "{support:?} diff x={x}"
+                );
+            } else {
+                assert_eq!(cell.bg, t.cursor_bg, "{support:?} diff x={x}");
+                assert_ne!(cell.bg, t.add_bg);
+                assert_ne!(cell.bg, t.bg);
+            }
+        }
+        // The row above keeps its own colors.
+        if !t.cursor_reversed && y > 2 {
+            assert_ne!(buf[(60, y - 1)].bg, t.cursor_bg);
+        }
+    }
+}
+
+#[test]
+fn scrollbars_appear_only_on_overflowing_panes_and_track_the_scroll_position() {
+    let dir = setup_overflowing_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let mut ws = ws;
+    model.inspector_open = false;
+    let _ = update(&mut model, Msg::CycleNavMode);
+    let _ = update(&mut model, Msg::CycleNavMode);
+    assert_eq!(model.nav_mode, NavViewMode::FlatChurn);
+    assert!(model.nav_rows.len() > 40);
+
+    // Navigator overflows at 20 rows: thumb at the top of its border track.
+    let (w, h) = (120u16, 20u16);
+    let buf = draw(&mut model, w, h);
+    let nav_right = (1..w)
+        .find(|&x| buf[(x, 1)].symbol() == "┐")
+        .expect("navigator right border");
+    let track_top = 2u16;
+    let track_bottom = h - 3;
+    let thumb = thumb_rows(&buf, nav_right);
+    assert!(!thumb.is_empty(), "navigator scrollbar missing");
+    assert_eq!(thumb[0], track_top);
+    assert!(*thumb.last().unwrap() < track_bottom);
+    // The corners of the border are left alone.
+    assert_eq!(buf[(nav_right, 1)].symbol(), "┐");
+    assert_eq!(buf[(nav_right, h - 2)].symbol(), "┘");
+
+    // Jumping to the last file moves the thumb to the end of the track.
+    let _ = update(&mut model, Msg::JumpBottom);
+    let buf = draw(&mut model, w, h);
+    let thumb = thumb_rows(&buf, nav_right);
+    assert_eq!(*thumb.last().unwrap(), track_bottom);
+    assert!(thumb[0] > track_top);
+
+    // Open the long file: the diff pane overflows and gets its own scrollbar.
+    let long_idx = model
+        .nav_rows
+        .iter()
+        .position(|row| match row {
+            NavRow::File { entry_idx, .. } => {
+                model.entries[*entry_idx].stat.path == "src/aaa_long.rs"
+            }
+            _ => false,
+        })
+        .expect("long file row");
+    model.nav_cursor = long_idx;
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(model.diff_rows.len() > 100);
+    let buf = draw(&mut model, w, h);
+    let diff_thumb = thumb_rows(&buf, w - 1);
+    assert!(!diff_thumb.is_empty(), "diff scrollbar missing");
+    assert_eq!(diff_thumb[0], track_top);
+
+    model.focus = FocusPane::Diff;
+    let _ = update(&mut model, Msg::JumpBottom);
+    let buf = draw(&mut model, w, h);
+    assert_eq!(*thumb_rows(&buf, w - 1).last().unwrap(), track_bottom);
+
+    // Fuzzy jump lists every match; the selection scrolls into view with a scrollbar.
+    let _ = update(&mut model, Msg::OpenFuzzyJump);
+    for _ in 0..30 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let screen = render_to_string(&mut model, w, 30);
+    assert!(
+        screen.contains(" ▸ "),
+        "selected fuzzy row scrolled out of view"
+    );
+    let buf = draw(&mut model, w, 30);
+    let popup_right = (0..w)
+        .rev()
+        .find(|&x| (0..30u16).any(|y| buf[(x, y)].symbol() == "┐") && x < w - 1)
+        .expect("popup border");
+    assert!(!thumb_rows(&buf, popup_right).is_empty());
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // Nothing overflows on a tall terminal with a short diff: no thumb anywhere.
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let screen = render_to_string(&mut model, 160, 50);
+    assert!(!screen.contains('█'), "{screen}");
+}
+
+#[test]
+fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::settings_changes::Counts;
+    use glintdiff_tui::runtime::map_key_event;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // A fresh default config: no markers, no counts, nothing to save.
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    let fresh = render_to_string(&mut model, 150, 36);
+    assert!(
+        fresh.contains("┌ Settings  (Tab"),
+        "no unsaved tag:\n{fresh}"
+    );
+    assert!(fresh.contains("0 modified · 0 unsaved") && fresh.contains("Nothing to save"));
+    assert!(fresh.contains(" Appearance   Fonts   Motion   Diff   Editor   Providers "));
+    assert!(!fresh.contains('●') && !fresh.contains('✱'), "{fresh}");
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // A config with saved customisations shows them as Modified on open, in every section.
+    let mut cfg = AppConfig::default();
+    cfg.ui.fonts.code.family = "JetBrains Mono".to_string();
+    cfg.ui.fonts.interface.size = 13.5;
+    cfg.diff.side_by_side_min_cols = 140;
+    cfg.github.host = Some("ghe.example.com".to_string());
+    let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(
+        screen.contains(" Appearance   Fonts 2   Motion   Diff 1   Editor   Providers 1 "),
+        "tab counts:\n{screen}"
+    );
+    assert!(screen.contains("4 modified · 0 unsaved") && screen.contains("Nothing to save"));
+    let body = settings_body_lines(&screen);
+    assert_eq!(
+        body[3],
+        "●▸ Code font                      JetBrains Mono   Modified"
+    );
+    assert_eq!(
+        body[4],
+        "   Code size                      12 pt   8–32 pt · ←/→"
+    );
+    assert_eq!(
+        body[11],
+        "●  Interface size                 13.5 pt   Modified"
+    );
+
+    // Editing a row marks it Unsaved and updates tab, title and Save counts at once.
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveRight);
+    let _ = update(&mut model, Msg::MoveRight);
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
+    assert!(screen.contains(" Fonts 2 ✱1 "), "{screen}");
+    assert!(screen.contains("4 modified · 1 unsaved") && screen.contains("[s: Save (1)]"));
+    let body = settings_body_lines(&screen);
+    assert_eq!(
+        body[4],
+        "✱▸ Code size                      13 pt   Unsaved · was 12 pt"
+    );
+
+    // `u` reverts only the focused setting to its saved value.
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
+            &model.overlay,
+            10
+        ),
+        Some(Msg::SettingsRevertField)
+    ));
+    let _ = update(&mut model, Msg::SettingsRevertField);
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("settings closed");
+    };
+    assert_eq!(st.draft, cfg);
+    assert!(!st.dirty);
+
+    // `d` resets only the focused setting to its default: a pending reset until saved.
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &model.overlay,
+            10
+        ),
+        Some(Msg::SettingsResetField)
+    ));
+    let _ = update(&mut model, Msg::MoveUp);
+    let _ = update(&mut model, Msg::SettingsResetField);
+    let screen = render_to_string(&mut model, 150, 36);
+    let body = settings_body_lines(&screen);
+    assert_eq!(
+        body[3],
+        "✱▸ Code font                      Default (system monospace)   Unsaved · will reset to default on save"
+    );
+    assert_eq!(
+        body[11],
+        "●  Interface size                 13.5 pt   Modified"
+    );
+    assert!(screen.contains(" Fonts 1 ✱1 ") && screen.contains("3 modified · 1 unsaved"));
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("settings closed");
+    };
+    assert_eq!(st.draft.ui.fonts.interface.size, 13.5);
+    assert_eq!(st.draft.diff.side_by_side_min_cols, 140);
+
+    // Searching `unsaved` finds exactly the unsaved row; `modified` finds every changed row.
+    let search = |model: &mut AppModel, query: &str| {
+        let _ = update(model, Msg::SettingsStartSearch);
+        for ch in query.chars() {
+            let _ = update(model, Msg::OverlayChar(ch));
+        }
+        let _ = update(model, Msg::OverlayConfirm);
+        let found = render_to_string(model, 150, 36);
+        let _ = update(model, Msg::OverlayCancel);
+        found
+    };
+    let found = search(&mut model, "unsaved");
+    assert!(
+        found.contains("Code font") && !found.contains("Interface size"),
+        "{found}"
+    );
+    let found = search(&mut model, "changed");
+    assert!(
+        found.contains("Code font")
+            && found.contains("Interface size")
+            && found.contains("Side-by-side min columns")
+            && found.contains("ghe.example.com")
+            && !found.contains("Code line height"),
+        "{found}"
+    );
+
+    // `D` resets the whole section and nothing outside it.
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            &model.overlay,
+            10
+        ),
+        Some(Msg::SettingsResetSection)
+    ));
+    let _ = update(&mut model, Msg::SettingsResetSection);
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("settings closed");
+    };
+    assert_eq!(st.draft.ui.fonts, FontConfig::default());
+    assert_eq!(st.draft.github.host.as_deref(), Some("ghe.example.com"));
+    let changes = st.changes();
+    assert_eq!(
+        changes.counts(glintdiff_core::settings_changes::Section::Fonts),
+        Counts {
+            modified: 0,
+            unsaved: 2
+        }
+    );
+    assert_eq!(
+        changes.total(),
+        Counts {
+            modified: 2,
+            unsaved: 2
+        }
+    );
+
+    // Esc still discards every unsaved edit.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.config, cfg);
+}
+
+#[test]
+fn settings_label_session_overrides_and_keep_them_unsaved() {
+    use glintdiff_core::settings_changes::{SettingId, SettingState, Unsaved};
+    use glintdiff_tui::ColorSupport;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // Launched with `--theme light`, then `w` pressed before opening Settings.
+    let mut model = AppModel::from_workspace_with_theme(
+        &ws,
+        AppConfig::default(),
+        None,
+        Some("light".to_string()),
+        true,
+        ColorSupport::TrueColor,
+        &ConfigPaths::default(),
+    )
+    .unwrap();
+    let mut ws = ws;
+    let effects = update(&mut model, Msg::ToggleIgnoreWhitespace);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(model.diff_opts.ignore_whitespace);
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    let screen = render_to_string(&mut model, 150, 36);
+    // Saving would write both, so they count as unsaved, but they are not called edits.
+    assert!(screen.contains("┌ Settings [2 unsaved]"), "{screen}");
+    assert!(
+        screen.contains(" Appearance ✱1 ") && screen.contains(" Diff ✱1 "),
+        "{screen}"
+    );
+    let body = settings_body_lines(&screen);
+    assert!(
+        body[0].starts_with("✱▸ Active theme")
+            && body[0].ends_with("Session override · saved is dark"),
+        "{}",
+        body[0]
+    );
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("settings closed");
+    };
+    let session = SettingState::Unsaved(Unsaved::SessionOverride);
+    assert_eq!(st.changes().state(SettingId::Theme), session);
+    assert_eq!(st.changes().state(SettingId::IgnoreWhitespace), session);
+
+    // Changing the row in the dialog turns it into an ordinary unsaved edit.
+    let _ = update(&mut model, Msg::MoveRight);
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("settings closed");
+    };
+    assert_eq!(
+        st.changes().state(SettingId::Theme),
+        SettingState::Unsaved(Unsaved::Edit)
+    );
+    assert_eq!(st.changes().state(SettingId::IgnoreWhitespace), session);
+
+    // Reverting it to the saved value drops the override for that row only.
+    let _ = update(&mut model, Msg::SettingsRevertField);
+    assert_eq!(model.theme_spec, "dark");
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
+    assert!(!screen.contains(" Appearance ✱"), "{screen}");
+}
+
+#[test]
+fn assistant_tab_streams_answers_tool_pills_drafts_and_citations_without_moving_the_diff() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::assistant::{AssistantError, AssistantEvent, TurnSummary};
+    use glintdiff_core::config::AssistantBackend;
+    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+    use glintdiff_tui::runtime::map_key_event;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // With the assistant off, `A` explains how to enable it instead of opening the question box.
+    let mut off = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut off, Msg::OpenAssistantPrompt);
+    assert_eq!(off.overlay, Overlay::None);
+    assert_eq!(off.inspector_tab, InspectorTab::Assistant);
+    assert!(
+        off.status_message
+            .as_deref()
+            .unwrap()
+            .contains("assistant is off")
+    );
+    let off_frame = render_to_string(&mut off, 160, 36);
+    assert!(off_frame.contains("Side panel: [Assistant]"), "{off_frame}");
+    assert!(
+        off_frame.contains("The review assistant is off."),
+        "{off_frame}"
+    );
+
+    let mut config = AppConfig::default();
+    config.assistant.backend = AssistantBackend::ClaudeCode;
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    model.diff_cursor = 2;
+    model.diff_scroll = 1;
+
+    // `A` opens the question box; Tab fills in a quick action for what is focused.
+    let none = Overlay::None;
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert!(matches!(
+        map_key_event(press(KeyCode::Char('A')), &none, 10),
+        Some(Msg::OpenAssistantPrompt)
+    ));
+    assert!(matches!(
+        map_key_event(press(KeyCode::Esc), &none, 10),
+        Some(Msg::AssistantCancel)
+    ));
+    let _ = update(&mut model, Msg::OpenAssistantPrompt);
+    assert!(matches!(
+        map_key_event(press(KeyCode::Char('q')), &model.overlay, 10),
+        Some(Msg::OverlayChar('q'))
+    ));
+    let prompt_frame = render_to_string(&mut model, 220, 36);
+    assert!(
+        prompt_frame.contains("Ask the review assistant"),
+        "{prompt_frame}"
+    );
+    assert!(prompt_frame.contains("Quick actions:"), "{prompt_frame}");
+    assert!(prompt_frame.contains("Check against Jira spec  (not available here)"));
+    let _ = update(&mut model, Msg::OverlayTab);
+    match &model.overlay {
+        Overlay::AssistantPrompt { input, quick } => {
+            assert!(quick.is_some());
+            assert!(input.contains("src/calc.rs"), "{input}");
+        }
+        other => panic!("expected assistant prompt, got {other:?}"),
+    }
+
+    // Typing a question and confirming starts a background turn with the review context.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    let _ = update(&mut model, Msg::OpenAssistantPrompt);
+    for ch in "Why saturating?".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(model.assistant.busy);
+    match &effects[..] {
+        [Effect::AssistantSend { message }] => {
+            assert_eq!(message.display_text(), "Why saturating?");
+            let sent = message.text();
+            assert!(sent.contains("Branch: feat/tui-test"), "{sent}");
+            assert!(sent.contains("Focused file: src/calc.rs"), "{sent}");
+        }
+        other => panic!("expected AssistantSend, got {other:?}"),
+    }
+    // A second question cannot start while the first is still being answered.
+    let _ = update(&mut model, Msg::OpenAssistantPrompt);
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(matches!(
+        update(&mut model, Msg::AssistantCancel)[..],
+        [Effect::AssistantCancel]
+    ));
+
+    // Streamed progress shows up in the drawer while the diff stays exactly where it was,
+    // even with a modal open.
+    let _ = update(&mut model, Msg::ToggleHelp);
+    for event in [
+        AssistantEvent::Thinking,
+        AssistantEvent::ToolCallStarted {
+            id: "t1".into(),
+            name: "get_file_diff".into(),
+            summary: "get_file_diff src/calc.rs".into(),
+        },
+    ] {
+        assert!(update(&mut model, Msg::AssistantEvent(event)).is_empty());
+    }
+    assert_eq!(model.overlay, Overlay::Help);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    let working = render_to_string(&mut model, 220, 36);
+    assert!(working.contains("… get_file_diff src/calc.rs"), "{working}");
+    assert!(
+        working.contains("Using review tools…  Esc: stop"),
+        "{working}"
+    );
+
+    for event in [
+        AssistantEvent::ToolCallFinished {
+            id: "t1".into(),
+            is_error: false,
+        },
+        AssistantEvent::TextDelta("Overflow is avoided, ".into()),
+        AssistantEvent::TextDelta("see src/calc.rs:2.".into()),
+    ] {
+        let _ = update(&mut model, Msg::AssistantEvent(event));
+    }
+    assert_eq!((model.diff_cursor, model.diff_scroll), (2, 1));
+
+    // The assistant proposed a draft comment; it is not a review comment yet.
+    let proposal = ws
+        .store
+        .add_comment_proposal(
+            &NewComment {
+                session_id: ws.session.id,
+                path: Some("src/calc.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(2),
+                end_line: Some(2),
+                hunk_hash: None,
+                tag: CommentTag::Question,
+                body: "Should sub saturate too?".into(),
+                snippet: None,
+            },
+            "assistant",
+        )
+        .unwrap();
+    model.set_assistant_proposals(
+        ws.store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap(),
+    );
+    let effects = update(
+        &mut model,
+        Msg::AssistantFinished(Ok(TurnSummary {
+            proposals_changed: true,
+            ..TurnSummary::default()
+        })),
+    );
+    assert!(effects.is_empty());
+    assert!(!model.assistant.busy);
+    assert!(model.all_comments.is_empty());
+
+    let answered = render_to_string(&mut model, 220, 36);
+    assert!(answered.contains("› Why saturating?"), "{answered}");
+    assert!(
+        answered.contains("✓ get_file_diff src/calc.rs"),
+        "{answered}"
+    );
+    assert!(
+        answered.contains("Overflow is avoided, see src/calc.rs:2."),
+        "{answered}"
+    );
+    assert!(
+        answered.contains("Drafts (1) · Enter: accept"),
+        "{answered}"
+    );
+    assert!(
+        answered.contains("[question] src/calc.rs:2: Should sub"),
+        "{answered}"
+    );
+    assert!(answered.contains("↪ src/calc.rs:2"), "{answered}");
+    assert!(
+        answered.contains("A ask · C clear · ^u/^d scroll"),
+        "{answered}"
+    );
+
+    // Enter on the draft promotes it to a local review comment (one keypress, human decision).
+    model.focus = FocusPane::Inspector;
+    model.inspector_cursor = 0;
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    assert_eq!(effects, vec![Effect::AcceptProposal { id: proposal.id }]);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(model.assistant.proposals.is_empty());
+    assert_eq!(model.all_comments.len(), 1);
+    assert_eq!(model.all_comments[0].body, "Should sub saturate too?");
+    assert_eq!(model.all_comments[0].tag, CommentTag::Question);
+
+    // With no drafts left, Enter jumps to the cited line in the diff.
+    model.focus = FocusPane::Inspector;
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.focus, FocusPane::Diff);
+    assert_eq!(model.focused_path.as_deref(), Some("src/calc.rs"));
+    assert_eq!(model.current_cursor_line().1, Some(2));
+
+    // `x` dismisses a draft without creating a comment.
+    let second = ws
+        .store
+        .add_comment_proposal(
+            &NewComment {
+                session_id: ws.session.id,
+                path: Some("src/calc.rs".into()),
+                anchor_kind: AnchorKind::File,
+                side: DiffSide::New,
+                start_line: None,
+                end_line: None,
+                hunk_hash: None,
+                tag: CommentTag::Nit,
+                body: "Rename add?".into(),
+                snippet: None,
+            },
+            "assistant",
+        )
+        .unwrap();
+    model.set_assistant_proposals(
+        ws.store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap(),
+    );
+    model.focus = FocusPane::Inspector;
+    model.inspector_cursor = 0;
+    let effects = update(&mut model, Msg::ToggleHunkReviewed);
+    assert_eq!(effects, vec![Effect::DismissProposal { id: second.id }]);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(model.assistant.proposals.is_empty());
+    assert_eq!(model.all_comments.len(), 1);
+
+    // Failures are shown in the transcript, and the conversation can be cleared.
+    model.assistant.begin_turn("again");
+    let _ = update(
+        &mut model,
+        Msg::AssistantFinished(Err(AssistantError::Agent(
+            "Invalid API key · Please run /login".into(),
+        ))),
+    );
+    let failed = render_to_string(&mut model, 220, 36);
+    assert!(failed.contains("✗ Invalid API key"), "{failed}");
+    model.focus = FocusPane::Inspector;
+    let effects = update(&mut model, Msg::AssistantClear);
+    assert_eq!(effects, vec![Effect::AssistantClear]);
+    assert!(model.assistant.entries.is_empty());
+    let cleared = render_to_string(&mut model, 220, 36);
+    assert!(
+        cleared.contains("Ask the review assistant about this diff."),
+        "{cleared}"
+    );
+    assert!(cleared.contains("Backend: Claude Code"), "{cleared}");
+}
+
+#[test]
+fn settings_assistant_section_offers_acp_agents_with_presets() {
+    use glintdiff_core::config::AssistantBackend;
+    use glintdiff_tui::SettingsSection;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayBackTab);
+    // Off → Claude Code → Anthropic → OpenAI → ACP.
+    for _ in 0..4 {
+        let _ = update(&mut model, Msg::MoveRight);
+    }
+    let acp = render_to_string(&mut model, 160, 40);
+    assert!(acp.contains("‹ ACP agent ›"), "{acp}");
+    assert!(acp.contains("‹ Custom ›"), "{acp}");
+    assert!(acp.contains("Agent command"), "{acp}");
+    assert!(acp.contains("Agent Client Protocol"), "{acp}");
+    assert!(
+        acp.contains("! Pick an agent or enter the command that starts it in ACP mode."),
+        "{acp}"
+    );
+
+    // Picking a preset fills in the command; Custom wraps round to the first preset.
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveRight);
+    let agy = render_to_string(&mut model, 160, 40);
+    assert!(agy.contains("‹ agy ›"), "{agy}");
+    assert!(agy.contains("agy acp"), "{agy}");
+    assert!(!agy.contains("! Pick an agent"), "{agy}");
+    let _ = update(&mut model, Msg::MoveRight);
+
+    // The model row is free text.
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    for ch in "gemini-4-neon".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("settings overlay should stay open");
+    };
+    assert_eq!(st.section, SettingsSection::Assistant);
+    assert_eq!(st.draft.assistant.backend, AssistantBackend::Acp);
+    assert_eq!(st.draft.assistant.acp.command, "opencode acp");
+    assert_eq!(
+        st.draft.assistant.acp.model.as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert!(st.validation_errors.is_empty());
+}
+
+/// GitHub Copilot is offered where GlintDiff can start it outside the repository: the preset
+/// comes from the shared form, with the flag that leaves it the review tools only.
+#[cfg(unix)]
+#[test]
+fn settings_assistant_section_offers_the_copilot_preset() {
+    use glintdiff_core::config::{AssistantBackend, COPILOT_ACP_COMMAND};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayBackTab);
+    for _ in 0..4 {
+        let _ = update(&mut model, Msg::MoveRight);
+    }
+    // The agent row starts at Custom; the preset before it is the last one, GitHub Copilot.
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveLeft);
+    let copilot = render_to_string(&mut model, 160, 40);
+    assert!(copilot.contains("‹ GitHub Copilot ›"), "{copilot}");
+    assert!(
+        copilot.contains("copilot --acp --stdio --available-tools=glintdiff"),
+        "{copilot}"
+    );
+    assert!(!copilot.contains("! Pick an agent"), "{copilot}");
+
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("settings overlay should stay open");
+    };
+    assert_eq!(st.draft.assistant.backend, AssistantBackend::Acp);
+    assert_eq!(st.draft.assistant.acp.command, COPILOT_ACP_COMMAND);
+    assert_eq!(st.draft.assistant.summary(), "ACP · GitHub Copilot");
+    assert!(st.validation_errors.is_empty());
+}
+
+#[test]
+fn settings_assistant_section_renders_the_shared_setup_form() {
+    use glintdiff_core::config::{AssistantBackend, OpenAiApi};
+    use glintdiff_tui::SettingsSection;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    // Assistant is the last section: one Shift-Tab back from the first.
+    let _ = update(&mut model, Msg::OverlayBackTab);
+    let off = render_to_string(&mut model, 160, 40);
+    assert!(off.contains(" Assistant "), "{off}");
+    assert!(off.contains("Backend"), "{off}");
+    assert!(off.contains("‹ Off ›"), "{off}");
+    assert!(
+        off.contains("The assistant is off. Nothing is sent anywhere."),
+        "{off}"
+    );
+
+    // Cycling the backend swaps in that backend's rows.
+    let _ = update(&mut model, Msg::MoveRight);
+    let claude = render_to_string(&mut model, 160, 40);
+    assert!(claude.contains("‹ Claude Code (CLI) ›"), "{claude}");
+    assert!(claude.contains("Claude Code command"), "{claude}");
+    assert!(claude.contains("claude -p"), "{claude}");
+
+    let _ = update(&mut model, Msg::MoveRight);
+    let anthropic = render_to_string(&mut model, 160, 40);
+    assert!(anthropic.contains("‹ Anthropic API ›"), "{anthropic}");
+    assert!(anthropic.contains("API key env / keychain"), "{anthropic}");
+    assert!(anthropic.contains("(ANTHROPIC_API_KEY)"), "{anthropic}");
+    assert!(anthropic.contains("Reasoning effort"), "{anthropic}");
+    assert!(anthropic.contains("never stored"), "{anthropic}");
+
+    let _ = update(&mut model, Msg::MoveRight);
+    let openai = render_to_string(&mut model, 160, 40);
+    assert!(openai.contains("‹ OpenAI-compatible API ›"), "{openai}");
+    assert!(
+        openai.contains("! Enter the model name to finish setup."),
+        "{openai}"
+    );
+
+    // Row 1 is the API style (a choice), row 2 the model (free text).
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    for ch in "llama3.3".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+
+    // A raw key typed into the secret-reference field is rejected by validation.
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    for ch in "sk-raw-secret".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("settings overlay should stay open");
+    };
+    assert_eq!(st.section, SettingsSection::Assistant);
+    assert_eq!(st.draft.assistant.backend, AssistantBackend::OpenAi);
+    assert_eq!(st.draft.assistant.openai.api, OpenAiApi::Responses);
+    assert_eq!(st.draft.assistant.openai.model, "llama3.3");
+    assert!(
+        st.validation_errors
+            .iter()
+            .any(|e| e.field == "assistant.openai.api_key_env")
+    );
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert!(effects.is_empty(), "invalid settings must not be saved");
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("Cannot save")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// File previews: rendered Markdown and images
+// ---------------------------------------------------------------------------------------------
+
+/// A solid-colour PNG of the given pixel size.
+fn png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let pixels: Vec<u8> = rgba
+        .iter()
+        .copied()
+        .cycle()
+        .take((width * height * 4) as usize)
+        .collect();
+    glintdiff_core::preview::encode_png(width, height, &pixels).unwrap()
+}
+
+const GUIDE_MD: &str = "# Guide\n\nIntro paragraph with **bold** text and a [link](docs/other.md).\n\n## Tasks\n\n- [x] done\n- [ ] todo\n\n| Name | Size |\n|:-----|-----:|\n| a.png | 12 |\n\n```rust\nfn main() {}\n```\n\n> quoted\n";
+
+/// A repository with a changed Markdown file, a changed image, an added image and a file that
+/// is named like an image but is not one.
+fn setup_preview_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::create_dir_all(repo.join("assets")).unwrap();
+    std::fs::write(repo.join("GUIDE.md"), "# Guide\n\nIntro paragraph.\n").unwrap();
+    std::fs::write(repo.join("NOTES.md"), "# Notes\n\nUnchanged.\n").unwrap();
+    std::fs::write(
+        repo.join("assets/logo.png"),
+        png_bytes(4, 2, [255, 0, 0, 255]),
+    )
+    .unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    git(repo, &["checkout", "-b", "feat/preview"]);
+    std::fs::write(repo.join("GUIDE.md"), GUIDE_MD).unwrap();
+    std::fs::write(
+        repo.join("assets/logo.png"),
+        png_bytes(8, 4, [0, 0, 255, 255]),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("assets/new.png"),
+        png_bytes(16, 16, [0, 255, 0, 255]),
+    )
+    .unwrap();
+    std::fs::write(repo.join("assets/broken.png"), b"\0\0not really a png\0").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "feat: docs and images"]);
+    dir
+}
+
+fn preview_model(dir: &tempfile::TempDir) -> (ReviewWorkspace, AppModel) {
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    (ws, model)
+}
+
+/// Focuses the changed file at `path` in the diff view, as selecting it in the navigator does.
+fn focus_changed_file(model: &mut AppModel, ws: &mut ReviewWorkspace, path: &str) {
+    let stat = model
+        .entries
+        .iter()
+        .find(|e| e.stat.path == path)
+        .unwrap_or_else(|| panic!("{path} is not a changed file"))
+        .stat
+        .clone();
+    model.file_seq += 1;
+    apply_effects_sync(
+        vec![Effect::RequestLoadFile {
+            stat,
+            allow_large: false,
+        }],
+        model,
+        ws,
+    );
+    model.focus = FocusPane::Diff;
+}
+
+#[test]
+fn markdown_source_view_toggles_to_a_rendered_preview_and_back() {
+    let dir = setup_preview_repo();
+    let (ws, mut model) = preview_model(&dir);
+    model.load_source_sync(&ws, "GUIDE.md", false).unwrap();
+    model.focus = FocusPane::Diff;
+
+    // Markdown opens as source by default.
+    assert!(!model.preview.active);
+    let source = render_to_string(&mut model, 120, 30);
+    assert!(source.contains("# Guide"), "{source}");
+    assert!(source.contains("[Source · "), "{source}");
+
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(model.preview.active);
+    let rendered = render_to_string(&mut model, 120, 30);
+    assert!(
+        rendered.contains("GUIDE.md [Preview · Markdown]"),
+        "{rendered}"
+    );
+    // Structure is rendered, not shown as markup.
+    assert!(!rendered.contains("# Guide"), "{rendered}");
+    assert!(!rendered.contains("**bold**"), "{rendered}");
+    assert!(
+        rendered.contains("Guide") && rendered.contains("═════"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Intro paragraph with bold text and a link (docs/other.md)."));
+    assert!(
+        rendered.contains("[x] done") && rendered.contains("[ ] todo"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Name  │ Size"), "{rendered}");
+    assert!(rendered.contains("a.png │   12"), "{rendered}");
+    assert!(rendered.contains("fn main() {}"), "{rendered}");
+    assert!(rendered.contains("▎ quoted"), "{rendered}");
+
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(!model.preview.active);
+    assert!(render_to_string(&mut model, 120, 30).contains("# Guide"));
+}
+
+#[test]
+fn alerts_in_a_markdown_file_are_titled_callouts_in_the_preview() {
+    let dir = setup_preview_repo();
+    std::fs::write(
+        dir.path().join("ALERTS.md"),
+        glintdiff_core::markdown::SAMPLE_ALERTS,
+    )
+    .unwrap();
+    let (ws, mut model) = preview_model(&dir);
+    model.load_source_sync(&ws, "ALERTS.md", false).unwrap();
+    model.focus = FocusPane::Diff;
+
+    // The source view shows the file as it is written.
+    let source = render_to_string(&mut model, 120, 50);
+    assert!(source.contains("> [!NOTE]"), "{source}");
+
+    let _ = update(&mut model, Msg::TogglePreview);
+    let rendered = render_to_string(&mut model, 120, 50);
+    assert!(
+        rendered.contains("ALERTS.md [Preview · Markdown]"),
+        "{rendered}"
+    );
+    for title in [
+        "▎ ● Note",
+        "▎ ✦ Tip",
+        "▎ ◆ Important",
+        "▎ ▲ Warning",
+        "▎ ✖ Caution",
+    ] {
+        assert!(rendered.contains(title), "missing {title:?} in\n{rendered}");
+    }
+    assert!(
+        rendered.contains("▎ Useful information a reader should know, even when skimming."),
+        "{rendered}"
+    );
+    // The line that names the kind is not shown; a quote that is no alert keeps its line.
+    for marker in ["[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"] {
+        assert!(!rendered.contains(marker), "{marker:?} in\n{rendered}");
+    }
+    assert!(
+        rendered.contains("▎ [!DANGER] A kind that is not"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("▎ [!NOTE] Alerts stand at the top level"),
+        "{rendered}"
+    );
+
+    // The bar and the title are in the colour of the kind.
+    let buf = draw(&mut model, 120, 50);
+    let t = model.tui_theme;
+    let mut seen = 0;
+    for y in 0..buf.area.height {
+        let row: String = (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect();
+        for kind in glintdiff_core::markdown::AlertKind::ALL {
+            let title = format!("▎ {} {}", t.alert_mark(kind), kind.title());
+            let Some(at) = row.find(&title) else { continue };
+            let x = row[..at].chars().count() as u16;
+            assert_eq!(buf[(x, y)].fg, t.alert_color(kind), "{kind:?} bar");
+            assert_eq!(buf[(x + 2, y)].fg, t.alert_color(kind), "{kind:?} title");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 5);
+}
+
+#[test]
+fn markdown_front_matter_is_a_block_of_properties_above_the_preview() {
+    let dir = setup_preview_repo();
+    let mut skill = "---\nname: verify\ndescription: Use when changes need checking before a \
+                     commit, a push, or marking a pull request ready for review.\ntags:\n  \
+                     - checks\n  - ci\nhome: https://example.com/verify\n---\n\n# Verify\n\n"
+        .to_string();
+    for step in 1..=30 {
+        skill.push_str(&format!("Step {step} of the checks.\n\n"));
+    }
+    std::fs::write(dir.path().join("SKILL.md"), &skill).unwrap();
+    let (ws, mut model) = preview_model(&dir);
+    model.load_source_sync(&ws, "SKILL.md", false).unwrap();
+    model.focus = FocusPane::Diff;
+
+    // The source view shows the file as it is written.
+    let source = render_to_string(&mut model, 100, 24);
+    assert!(source.contains("description: Use when changes"), "{source}");
+
+    let _ = update(&mut model, Msg::TogglePreview);
+    let rendered = render_to_string(&mut model, 100, 24);
+    assert!(
+        rendered.contains("SKILL.md [Preview · Markdown]"),
+        "{rendered}"
+    );
+    let row = |needle: &str| {
+        rendered
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no row with {needle:?} in\n{rendered}"))
+    };
+    // One row per key, the key on the left and its value on the right. The block is the
+    // first thing in the pane: no rule above it and no heading made of its keys.
+    assert!(
+        rendered.lines().nth(2).unwrap().contains("name"),
+        "{rendered}"
+    );
+    assert!(row("name").contains("verify"));
+    assert!(row("description").contains("Use when changes need checking"));
+    assert!(row("tags").contains("checks, ci"));
+    assert!(row("home").contains("https://example.com/verify"));
+    // The long value wraps under itself, not under its key.
+    let pane = |line: &str| line.rsplit("││").next().unwrap().to_string();
+    let wrapped = pane(row("ready for review."));
+    assert!(!wrapped.contains("description"), "{rendered}");
+    assert_eq!(
+        wrapped.find("or marking"),
+        pane(row("description")).find("Use when"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("name: verify"), "{rendered}");
+    let pane_rows = |frame: &str| -> Vec<String> {
+        frame
+            .lines()
+            .filter(|l| l.contains("││"))
+            .map(pane)
+            .collect()
+    };
+    assert!(
+        pane_rows(&rendered)
+            .iter()
+            .all(|l| !l.contains("---") && !l.contains('─')),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Verify") && rendered.contains("══════"),
+        "{rendered}"
+    );
+
+    // Lines are those of the file: the block's first row is its first key, on line 2, and
+    // leaving the preview from the document lands on the line the reader was on.
+    assert_eq!(model.preview.top_source_line(), Some(2));
+    for _ in 0..9 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let _ = render_to_string(&mut model, 100, 24);
+    let top = model.preview.top_source_line().unwrap();
+    assert!(top > 9, "scrolled into the document, line {top}");
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(matches!(
+        model.diff_rows[model.diff_cursor],
+        DiffVisualRow::SourceLine { line_no, .. } if line_no == top
+    ));
+    assert!(
+        skill
+            .lines()
+            .nth(top as usize - 1)
+            .unwrap()
+            .starts_with("Step")
+    );
+
+    // A file that only starts with a horizontal rule keeps it.
+    std::fs::write(
+        dir.path().join("RULE.md"),
+        "---\n\n# Title\n\n---\n\nBody\n",
+    )
+    .unwrap();
+    model.load_source_sync(&ws, "RULE.md", false).unwrap();
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(model.preview.active);
+    let rule = render_to_string(&mut model, 100, 24);
+    let rules = pane_rows(&rule);
+    assert!(rules[0].contains("─────"), "{rule}");
+    assert_eq!(
+        rules.iter().filter(|l| l.contains("─────")).count(),
+        2,
+        "{rule}"
+    );
+}
+
+#[test]
+fn the_preview_choice_is_remembered_per_kind_of_file() {
+    let dir = setup_preview_repo();
+    let (ws, mut model) = preview_model(&dir);
+    model.load_source_sync(&ws, "GUIDE.md", false).unwrap();
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(model.preview.active);
+
+    // The next Markdown file opens the way the last one was left.
+    model.load_source_sync(&ws, "NOTES.md", false).unwrap();
+    assert!(model.preview.active, "Markdown stays in preview");
+    assert!(render_to_string(&mut model, 120, 30).contains("NOTES.md [Preview · Markdown]"));
+
+    let _ = update(&mut model, Msg::TogglePreview);
+    model.load_source_sync(&ws, "GUIDE.md", false).unwrap();
+    assert!(!model.preview.active, "and in source once switched back");
+
+    // The configured default decides how the first one opens.
+    let mut config = AppConfig::default();
+    config.diff.preview.markdown = glintdiff_core::preview::PreviewMode::Preview;
+    let mut configured = AppModel::from_workspace(&ws, config, None).unwrap();
+    configured.load_source_sync(&ws, "NOTES.md", false).unwrap();
+    assert!(configured.preview.active);
+}
+
+#[test]
+fn the_preview_opens_where_the_reader_was_and_hands_the_position_back() {
+    let dir = setup_repo();
+    let mut body = String::new();
+    for section in 1..=40 {
+        body.push_str(&format!(
+            "## Section {section}\n\nBody of section {section}.\n\n"
+        ));
+    }
+    std::fs::write(dir.path().join("LONG.md"), &body).unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.load_source_sync(&ws, "LONG.md", false).unwrap();
+    model.focus = FocusPane::Diff;
+
+    // Reading "## Section 21": source line 81 (four lines per section).
+    model.diff_scroll = 80;
+    model.diff_cursor = 82;
+    let _ = update(&mut model, Msg::TogglePreview);
+    let rendered = render_to_string(&mut model, 100, 20);
+    assert_eq!(model.preview.top_source_line(), Some(81));
+    let first_row = rendered.lines().nth(2).unwrap();
+    assert!(first_row.contains("Section 21"), "{rendered}");
+
+    // Scrolling moves the preview, not the hidden text cursor.
+    for _ in 0..8 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let _ = render_to_string(&mut model, 100, 20);
+    assert_eq!(model.diff_cursor, 82);
+    let top = model.preview.top_source_line().unwrap();
+    assert!(top > 81, "scrolled down to line {top}");
+
+    // Leaving the preview puts the text view on that line.
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(matches!(
+        model.diff_rows[model.diff_cursor],
+        DiffVisualRow::SourceLine { line_no, .. } if line_no == top
+    ));
+    assert_eq!(model.diff_scroll, model.diff_cursor);
+
+    // Top and bottom are reachable, and the bottom never scrolls past the last page.
+    let _ = update(&mut model, Msg::TogglePreview);
+    let _ = update(&mut model, Msg::JumpBottom);
+    let bottom = render_to_string(&mut model, 100, 20);
+    assert!(bottom.contains("Body of section 40."), "{bottom}");
+    // 20 rows less the header, the footer and the pane border leave a 16-row page.
+    assert_eq!(model.preview.scroll + 16, model.preview.line_count());
+    let _ = update(&mut model, Msg::JumpTop);
+    assert!(render_to_string(&mut model, 100, 20).contains("Section 1"));
+    assert_eq!(model.preview.scroll, 0);
+}
+
+#[test]
+fn a_changed_markdown_file_previews_only_with_the_whole_file() {
+    let dir = setup_preview_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    focus_changed_file(&mut model, &mut ws, "GUIDE.md");
+
+    // The text diff is the primary view, whatever the remembered choice.
+    model.preview.modes.markdown = glintdiff_core::preview::PreviewMode::Preview;
+    focus_changed_file(&mut model, &mut ws, "GUIDE.md");
+    assert!(!model.preview.active);
+
+    // A hunk-only diff stays text and says how to get a preview.
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(!model.preview.active);
+    let hint = model.status_message.clone().unwrap();
+    assert!(hint.contains("needs the whole file"), "{hint}");
+    assert!(hint.contains("F for full-file context"), "{hint}");
+
+    // With full-file context the new side renders.
+    let effects = update(&mut model, Msg::ToggleFullFileContext);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(model.preview.active);
+    let rendered = render_to_string(&mut model, 120, 30);
+    assert!(
+        rendered.contains("GUIDE.md [Preview · Markdown]"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("[x] done"), "{rendered}");
+
+    // Marking the file reviewed reloads it; the preview stays up.
+    focus_changed_file(&mut model, &mut ws, "GUIDE.md");
+    assert!(
+        model.preview.active,
+        "a reload of the same file keeps the preview"
+    );
+
+    // Folding the context away again ends it.
+    let effects = update(&mut model, Msg::ToggleFullFileContext);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!model.preview.active);
+}
+
+#[test]
+fn an_image_without_terminal_graphics_keeps_the_placeholder_with_its_facts() {
+    let dir = setup_preview_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+
+    // Changed image in the diff: both sides and the change between them.
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    assert!(!model.preview.active, "no graphics protocol, no preview");
+    let diff = render_to_string(&mut model, 150, 30);
+    assert!(diff.contains("Binary file ("), "{diff}");
+    assert!(diff.contains("Old: PNG image · 4×2 · "), "{diff}");
+    assert!(diff.contains("New: PNG image · 8×4 · "), "{diff}");
+    assert!(diff.contains("Change: 4×2 → 8×4 · "), "{diff}");
+    assert!(
+        diff.contains("No image preview: this terminal has no graphics protocol"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("Press e to open the file in your editor."),
+        "{diff}"
+    );
+
+    // Added image: one side.
+    focus_changed_file(&mut model, &mut ws, "assets/new.png");
+    let added = render_to_string(&mut model, 150, 30);
+    assert!(added.contains("Added: PNG image · 16×16 · "), "{added}");
+
+    // Source view of an image.
+    model
+        .load_source_sync(&ws, "assets/logo.png", false)
+        .unwrap();
+    let source = render_to_string(&mut model, 150, 30);
+    assert!(source.contains("Binary file ("), "{source}");
+    assert!(source.contains("PNG image · 8×4 · "), "{source}");
+
+    // The toggle explains itself instead of doing nothing.
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(!model.preview.active);
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("no graphics protocol"),
+        "{:?}",
+        model.status_message
+    );
+}
+
+#[test]
+fn an_undecodable_image_falls_back_to_the_placeholder_with_a_reason() {
+    let dir = setup_preview_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    // Even on a terminal that can draw images.
+    model.preview.graphics = Some(glintdiff_tui::graphics::GraphicsProtocol::Kitty);
+
+    focus_changed_file(&mut model, &mut ws, "assets/broken.png");
+    assert!(!model.preview.active);
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(screen.contains("Binary file ("), "{screen}");
+    assert!(screen.contains("Added: PNG image · "), "{screen}");
+    assert!(
+        screen.contains("No image preview: not a readable PNG image"),
+        "{screen}"
+    );
+    assert!(model.preview.image_slots.is_empty());
+}
+
+#[test]
+fn a_changed_image_previews_old_and_new_side_by_side_on_a_graphics_terminal() {
+    use glintdiff_tui::graphics::GraphicsProtocol;
+    use glintdiff_tui::preview::{ImageKey, Picture, PictureSide, image_bytes, prepare_image};
+
+    let dir = setup_preview_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    model.preview.graphics = Some(GraphicsProtocol::Kitty);
+
+    // Images open as a preview by default.
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    assert!(model.preview.active);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(
+        screen.contains("assets/logo.png [Preview · PNG]"),
+        "{screen}"
+    );
+    assert!(screen.contains("Change: 4×2 → 8×4 · "), "{screen}");
+    assert!(screen.contains("Old · PNG image · 4×2 · "), "{screen}");
+    assert!(screen.contains("New · PNG image · 8×4 · "), "{screen}");
+    assert!(screen.contains("Rendering image…"), "{screen}");
+
+    // The frame reserved one area per side, left and right, clear of each other.
+    let slots = model.preview.image_slots.clone();
+    assert_eq!(
+        slots.iter().map(|s| s.picture).collect::<Vec<_>>(),
+        [
+            Picture::Side(PictureSide::Old),
+            Picture::Side(PictureSide::New)
+        ]
+    );
+    assert!(slots[0].area.right() <= slots[1].area.left(), "{slots:?}");
+    assert!(
+        slots
+            .iter()
+            .all(|s| s.area.width > 10 && s.area.height > 10)
+    );
+
+    // The worker's answer for each side replaces the "rendering" note with the picture.
+    for slot in &slots {
+        let Picture::Side(side) = slot.picture else {
+            panic!("{slot:?}");
+        };
+        let (path, bytes) = image_bytes(&model, side).unwrap();
+        let key = ImageKey {
+            generation: model.preview.generation,
+            picture: slot.picture,
+            columns: slot.area.width,
+            rows: slot.area.height,
+        };
+        let result = prepare_image(
+            &path,
+            &bytes,
+            key.columns,
+            key.rows,
+            None,
+            GraphicsProtocol::Kitty,
+            [0, 0, 0],
+        );
+        let prepared = result.clone().unwrap();
+        assert!(prepared.payload.starts_with(b"\x1b_Ga=T,f=100,q=2,C=1,"));
+        assert!(prepared.placement.columns <= key.columns);
+        let _ = update(&mut model, Msg::WorkerImagePrepared { key, result });
+    }
+    let ready = render_to_string(&mut model, 150, 30);
+    assert!(!ready.contains("Rendering image…"), "{ready}");
+    // The terminal draws the image itself: its cells hold a blank marker, never the image.
+    assert!(
+        !ready.contains("\x1b"),
+        "no escape sequence goes through the cell buffer"
+    );
+    let marker = glintdiff_tui::preview::IMAGE_CELL;
+    let reserved: usize = slots
+        .iter()
+        .map(|s| usize::from(s.area.width) * usize::from(s.area.height))
+        .sum();
+    assert_eq!(
+        ready.matches(marker).count(),
+        reserved,
+        "every reserved cell is marked"
+    );
+
+    // An overlay takes the cells back, so the terminal diff erases the images under it.
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let covered = render_to_string(&mut model, 150, 30);
+    assert!(!covered.contains(marker), "{covered}");
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(
+        render_to_string(&mut model, 150, 30)
+            .matches(marker)
+            .count(),
+        reserved
+    );
+    // So does the frame the runtime draws before it replaces the images.
+    model.preview.blank_images = true;
+    assert!(!render_to_string(&mut model, 150, 30).contains(marker));
+    model.preview.blank_images = false;
+
+    // Preparations for pane sizes no longer shown do not pile up.
+    for columns in 1..=20 {
+        model.preview.remember_prepared(
+            ImageKey {
+                generation: model.preview.generation,
+                picture: Picture::Side(PictureSide::New),
+                columns,
+                rows: 3,
+            },
+            Err("resized".to_string()),
+        );
+    }
+    assert!(
+        model.preview.prepared.len() <= 6,
+        "{}",
+        model.preview.prepared.len()
+    );
+
+    // An answer for a file that is no longer shown is dropped.
+    focus_changed_file(&mut model, &mut ws, "assets/new.png");
+    let stale = ImageKey {
+        generation: model.preview.generation - 1,
+        picture: Picture::Side(PictureSide::New),
+        columns: 10,
+        rows: 10,
+    };
+    let _ = update(
+        &mut model,
+        Msg::WorkerImagePrepared {
+            key: stale,
+            result: Err("late".to_string()),
+        },
+    );
+    assert!(model.preview.prepared.is_empty());
+    let added = render_to_string(&mut model, 150, 30);
+    assert!(added.contains("Added · PNG image · 16×16 · "), "{added}");
+    assert_eq!(model.preview.image_slots.len(), 1);
+
+    // M switches back to the placeholder, and images then open as source.
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(!model.preview.active);
+    let placeholder = render_to_string(&mut model, 150, 30);
+    assert!(placeholder.contains("Binary file ("), "{placeholder}");
+    assert!(
+        placeholder.contains("Press M to preview the image."),
+        "{placeholder}"
+    );
+    assert!(model.preview.image_slots.is_empty());
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    assert!(!model.preview.active);
+}
+
+/// Answers every image the frame just rendered asked for, as the worker does, and says what
+/// each answer was.
+fn prepare_slots(
+    model: &mut AppModel,
+) -> Vec<(
+    glintdiff_tui::preview::ImageSlot,
+    glintdiff_tui::preview::PreparedImage,
+)> {
+    use glintdiff_tui::graphics::GraphicsProtocol;
+    use glintdiff_tui::preview::{ImageKey, image_source, prepare};
+
+    let slots = model.preview.image_slots.clone();
+    let mut prepared = Vec::new();
+    for slot in slots {
+        let key = ImageKey {
+            generation: model.preview.generation,
+            picture: slot.picture,
+            columns: slot.area.width,
+            rows: slot.area.height,
+        };
+        let source = image_source(model, slot.picture).unwrap();
+        let result = prepare(
+            source,
+            key.columns,
+            key.rows,
+            None,
+            GraphicsProtocol::Kitty,
+            [0, 0, 0],
+        );
+        prepared.push((slot, result.clone().unwrap()));
+        let _ = update(model, Msg::WorkerImagePrepared { key, result });
+    }
+    prepared
+}
+
+/// The row of `screen` that holds `needle`.
+fn row_of(screen: &str, needle: &str) -> usize {
+    screen
+        .lines()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("no row holds {needle:?}:\n{screen}"))
+}
+
+#[test]
+fn a_changed_image_flips_between_old_and_new_in_place_and_shows_its_difference() {
+    use crossterm::event::KeyCode;
+    use glintdiff_tui::graphics::GraphicsProtocol;
+    use glintdiff_tui::preview::{CompareMode, IMAGE_CELL, Picture, PictureSide};
+
+    let dir = setup_preview_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    model.preview.graphics = Some(GraphicsProtocol::Kitty);
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+
+    // A changed image opens side by side, and the pane names the other ways to compare it.
+    let screen = render_to_string(&mut model, 200, 30);
+    assert!(
+        screen.contains("Compare: [Side by side] │ Flip │ Difference   I next mode"),
+        "{screen}"
+    );
+    let side_by_side = model.preview.image_slots.clone();
+    assert_eq!(side_by_side.len(), 2);
+    assert!(side_by_side.iter().all(|slot| !slot.hidden));
+
+    // I: one picture at a time, the new one first, over the width of the pane. The other one
+    // is prepared for the same cells without being drawn.
+    press(&mut model, &mut ws, KeyCode::Char('I'));
+    assert_eq!(model.preview.compare, CompareMode::Flip);
+    let screen = render_to_string(&mut model, 200, 30);
+    assert!(
+        screen.contains("Side by side │ [Flip] │ Difference   I next mode · < old · > new (shown)"),
+        "{screen}"
+    );
+    assert!(screen.contains("New · PNG image · 8×4 · "), "{screen}");
+    assert!(!screen.contains("Old · PNG image"), "{screen}");
+    let flip = model.preview.image_slots.clone();
+    assert_eq!(
+        flip.iter()
+            .map(|slot| (slot.picture, slot.hidden))
+            .collect::<Vec<_>>(),
+        [
+            (Picture::Flip(PictureSide::New), false),
+            (Picture::Flip(PictureSide::Old), true)
+        ]
+    );
+    assert_eq!(flip[0].area, flip[1].area);
+    assert!(flip[0].area.width > side_by_side[0].area.width);
+    assert_eq!(flip[0].area.y, side_by_side[0].area.y);
+
+    // Both are at the size they are stored in: the old one is half as wide and half as tall.
+    let prepared = prepare_slots(&mut model);
+    let (new, old) = (&prepared[0].1.placement, &prepared[1].1.placement);
+    assert_eq!((new.pixel_width, new.pixel_height), (8, 4));
+    assert_eq!((old.pixel_width, old.pixel_height), (4, 2));
+    // Only the picture that shows has its cells marked.
+    let screen = render_to_string(&mut model, 200, 30);
+    assert_eq!(
+        screen.matches(IMAGE_CELL).count(),
+        usize::from(flip[0].area.width) * usize::from(flip[0].area.height)
+    );
+
+    // < puts the old picture in the same cells, > the new one again.
+    press(&mut model, &mut ws, KeyCode::Char('<'));
+    assert_eq!(model.preview.flip_side, PictureSide::Old);
+    let screen = render_to_string(&mut model, 200, 30);
+    assert!(screen.contains("Old · PNG image · 4×2 · "), "{screen}");
+    assert!(!screen.contains("New · PNG image"), "{screen}");
+    assert!(screen.contains("< old (shown) · > new"), "{screen}");
+    assert!(
+        !screen.contains("Rendering image…"),
+        "it was ready: {screen}"
+    );
+    let flipped = model.preview.image_slots.clone();
+    assert_eq!(
+        (flipped[0].picture, flipped[0].hidden, flipped[0].area),
+        (Picture::Flip(PictureSide::Old), false, flip[0].area)
+    );
+    press(&mut model, &mut ws, KeyCode::Char('>'));
+    assert_eq!(model.preview.flip_side, PictureSide::New);
+
+    // I again: the pixels that differ. The count is part of the caption once it is known,
+    // and it says what a change of size does to it.
+    press(&mut model, &mut ws, KeyCode::Char('I'));
+    assert_eq!(model.preview.compare, CompareMode::Difference);
+    let screen = render_to_string(&mut model, 200, 30);
+    assert!(
+        screen.contains("Side by side │ Flip │ [Difference]   I next mode"),
+        "{screen}"
+    );
+    assert!(screen.contains("Comparing the pixels…"), "{screen}");
+    let waiting = model.preview.image_slots.clone();
+    assert_eq!(
+        waiting.iter().map(|slot| slot.picture).collect::<Vec<_>>(),
+        [Picture::Difference]
+    );
+    let prepared = prepare_slots(&mut model);
+    assert_eq!(
+        prepared[0].1.note.as_deref(),
+        Some(
+            "32 of 32 pixels differ (100.0%), within 8×4 px at 0,0; the area only one image \
+             covers counts as differing"
+        )
+    );
+    let screen = render_to_string(&mut model, 200, 30);
+    assert!(
+        screen.contains(
+            "Difference · 32 of 32 pixels differ (100.0%), within 8×4 px at 0,0; the area only \
+             one image covers counts as differing"
+        ),
+        "{screen}"
+    );
+    assert!(!screen.contains("Comparing the pixels…"), "{screen}");
+    // The picture stays where it was while the count was not known.
+    assert_eq!(model.preview.image_slots, waiting);
+    // < and > belong to the flip.
+    press(&mut model, &mut ws, KeyCode::Char('<'));
+    assert_eq!(model.preview.flip_side, PictureSide::New);
+
+    // The mode is kept from file to file; an added image has nothing to compare with.
+    focus_changed_file(&mut model, &mut ws, "assets/new.png");
+    let screen = render_to_string(&mut model, 200, 30);
+    assert!(!screen.contains("Compare:"), "{screen}");
+    assert_eq!(
+        model
+            .preview
+            .image_slots
+            .iter()
+            .map(|slot| slot.picture)
+            .collect::<Vec<_>>(),
+        [Picture::Side(PictureSide::New)]
+    );
+    press(&mut model, &mut ws, KeyCode::Char('I'));
+    assert_eq!(model.preview.compare, CompareMode::Difference);
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    let screen = render_to_string(&mut model, 200, 30);
+    assert!(screen.contains("[Difference]"), "{screen}");
+    assert!(
+        model.preview.prepared.is_empty(),
+        "nothing of the file before is kept"
+    );
+
+    // I once more is side by side again.
+    press(&mut model, &mut ws, KeyCode::Char('I'));
+    assert_eq!(model.preview.compare, CompareMode::SideBySide);
+    render_to_string(&mut model, 200, 30);
+    assert_eq!(model.preview.image_slots, side_by_side);
+}
+
+#[test]
+fn flipped_pictures_of_different_sizes_share_one_scale() {
+    use glintdiff_tui::graphics::{CellSize, GraphicsProtocol};
+    use glintdiff_tui::preview::{ImageSource, prepare};
+
+    // An area of 4×4 pixels for an old picture of 4×2 and a new one of 8×4: the two together
+    // are 8×4, which fits at half size. Alone, the old one would fit as it is and be drawn
+    // twice as large as the new one beside it shows it.
+    let cell = Some(CellSize {
+        width: 4,
+        height: 4,
+    });
+    let side = |width: u32, height: u32| ImageSource::Paired {
+        path: "logo.png".to_string(),
+        bytes: png_bytes(width, height, [9, 9, 9, 255]),
+        size: (width, height),
+        shared: (8, 4),
+    };
+    let place = |source| {
+        let image = prepare(source, 1, 1, cell, GraphicsProtocol::Kitty, [0, 0, 0]).unwrap();
+        (image.placement.pixel_width, image.placement.pixel_height)
+    };
+    assert_eq!(place(side(8, 4)), (4, 2));
+    assert_eq!(place(side(4, 2)), (2, 1));
+    assert_eq!(
+        place(ImageSource::Alone {
+            path: "logo.png".to_string(),
+            bytes: png_bytes(4, 2, [9, 9, 9, 255]),
+        }),
+        (4, 2)
+    );
+
+    // A difference image is fitted the same way, and a difference of one pixel is still in
+    // it after it was scaled down.
+    let mut changed = vec![9u8; 64 * 64 * 4];
+    changed[(40 * 64 + 21) * 4] = 200;
+    let difference = ImageSource::Difference {
+        old_path: "shot.png".to_string(),
+        old_bytes: png_bytes(64, 64, [9, 9, 9, 9]),
+        new_path: "shot.png".to_string(),
+        new_bytes: glintdiff_core::preview::encode_png(64, 64, &changed).unwrap(),
+    };
+    let image = prepare(difference, 2, 2, cell, GraphicsProtocol::Kitty, [0, 0, 0]).unwrap();
+    assert_eq!(
+        (image.placement.pixel_width, image.placement.pixel_height),
+        (8, 8)
+    );
+    assert_eq!(
+        image.note.as_deref(),
+        Some("1 of 4,096 pixels differ (<0.1%), within 1×1 px at 21,40")
+    );
+
+    // Two images that are too large together are refused before a pixel is decoded.
+    let err = prepare(
+        ImageSource::Difference {
+            old_path: "wide.png".to_string(),
+            old_bytes: png_bytes(8000, 4, [0, 0, 0, 255]),
+            new_path: "wide.png".to_string(),
+            new_bytes: png_bytes(4, 8000, [0, 0, 0, 255]),
+        },
+        2,
+        2,
+        cell,
+        GraphicsProtocol::Kitty,
+        [0, 0, 0],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "the two images together span 8000×8000 px; a difference image is limited to 24 \
+         megapixels"
+    );
+}
+
+#[test]
+fn the_comparison_keeps_the_comments_note_and_its_keys_are_text_in_a_field() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::store::{AnchorKind, DiffSide};
+    use glintdiff_tui::graphics::GraphicsProtocol;
+    use glintdiff_tui::preview::{CompareMode, PictureSide};
+
+    let dir = setup_preview_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    model.preview.graphics = Some(GraphicsProtocol::Kitty);
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    comment_as_anchored(
+        &mut model,
+        &mut ws,
+        "too large for an icon",
+        (AnchorKind::File, DiffSide::New, None),
+    );
+
+    // The note about the comments and the row of modes are on the same rows in every mode.
+    let screen = render_to_string(&mut model, 200, 30);
+    let note_row = row_of(&screen, "1 comment on this file · M to read");
+    let modes_row = row_of(&screen, "Compare: ");
+    for mode in [CompareMode::Flip, CompareMode::Difference] {
+        press(&mut model, &mut ws, KeyCode::Char('I'));
+        assert_eq!(model.preview.compare, mode);
+        let screen = render_to_string(&mut model, 200, 30);
+        assert_eq!(
+            row_of(&screen, "1 comment on this file · M to read"),
+            note_row,
+            "{mode:?}"
+        );
+        assert_eq!(row_of(&screen, "Compare: "), modes_row, "{mode:?}");
+    }
+    press(&mut model, &mut ws, KeyCode::Char('I'));
+    press(&mut model, &mut ws, KeyCode::Char('I'));
+    assert_eq!(model.preview.compare, CompareMode::Flip);
+
+    // In the comment composer the three keys are text.
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    for key in ['I', '<', '>'] {
+        press(&mut model, &mut ws, KeyCode::Char(key));
+    }
+    let Overlay::CommentComposer { body, .. } = &model.overlay else {
+        panic!("no composer: {:?}", model.status_message);
+    };
+    assert_eq!(body, "I<>");
+    assert_eq!(
+        (model.preview.compare, model.preview.flip_side),
+        (CompareMode::Flip, PictureSide::New)
+    );
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // So they are in the fuzzy jump.
+    let _ = update(&mut model, Msg::OpenFuzzyJump);
+    for key in ['I', '<', '>'] {
+        press(&mut model, &mut ws, KeyCode::Char(key));
+    }
+    let Overlay::FuzzyJump { query, .. } = &model.overlay else {
+        panic!("no fuzzy jump: {:?}", model.status_message);
+    };
+    assert_eq!(query, "I<>");
+    assert_eq!(model.preview.compare, CompareMode::Flip);
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // Shown as its placeholder, the image has nothing to compare: the keys do nothing, and
+    // say nothing.
+    press(&mut model, &mut ws, KeyCode::Char('M'));
+    assert!(!model.preview.active);
+    model.status_message = None;
+    for key in ['I', '<', '>'] {
+        press(&mut model, &mut ws, KeyCode::Char(key));
+    }
+    assert_eq!(
+        (model.preview.compare, model.preview.flip_side),
+        (CompareMode::Flip, PictureSide::New)
+    );
+    assert_eq!(model.status_message, None);
+
+    // Neither do they in a text diff.
+    focus_changed_file(&mut model, &mut ws, "GUIDE.md");
+    let before = render_to_string(&mut model, 200, 30);
+    for key in ['I', '<', '>'] {
+        press(&mut model, &mut ws, KeyCode::Char(key));
+    }
+    assert_eq!(render_to_string(&mut model, 200, 30), before);
+    assert_eq!(model.preview.compare, CompareMode::Flip);
+
+    // The help overlay lists them.
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help = render_to_string(&mut model, 200, 40);
+    assert!(
+        help.contains("I Compare a changed image (Side by side / Flip / Difference)"),
+        "{help}"
+    );
+    assert!(help.contains("< / > Old / new in Flip"), "{help}");
+}
+
+#[test]
+fn sixel_needs_the_terminal_cell_size_and_says_so() {
+    use glintdiff_tui::graphics::{CellSize, GraphicsProtocol};
+    use glintdiff_tui::preview::prepare_image;
+
+    let png = png_bytes(32, 32, [9, 9, 9, 255]);
+    let err = prepare_image(
+        "a.png",
+        &png,
+        20,
+        10,
+        None,
+        GraphicsProtocol::Sixel,
+        [0, 0, 0],
+    )
+    .unwrap_err();
+    assert!(err.contains("cell size"), "{err}");
+
+    let cell = CellSize {
+        width: 8,
+        height: 16,
+    };
+    let ok = prepare_image(
+        "a.png",
+        &png,
+        20,
+        10,
+        Some(cell),
+        GraphicsProtocol::Sixel,
+        [0, 0, 0],
+    )
+    .unwrap();
+    assert_eq!((ok.placement.columns, ok.placement.rows), (4, 2));
+    assert!(ok.payload.starts_with(b"\x1bP"));
+
+    // An image that cannot be decoded is an error with the decoder's reason.
+    let bad = prepare_image(
+        "a.png",
+        b"junk",
+        20,
+        10,
+        Some(cell),
+        GraphicsProtocol::Kitty,
+        [0; 3],
+    )
+    .unwrap_err();
+    assert!(bad.contains("not a readable PNG image"), "{bad}");
+}
+
+#[test]
+fn svg_stays_source_in_the_terminal() {
+    let dir = setup_repo();
+    std::fs::write(
+        dir.path().join("icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>\n",
+    )
+    .unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.preview.graphics = Some(glintdiff_tui::graphics::GraphicsProtocol::Kitty);
+    model.load_source_sync(&ws, "icon.svg", false).unwrap();
+
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(!model.preview.active);
+    let message = model.status_message.clone().unwrap();
+    assert!(message.contains("SVG as source"), "{message}");
+    assert!(render_to_string(&mut model, 120, 20).contains("<svg"));
+}
+
+#[test]
+fn preview_key_and_settings_rows() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::preview::PreviewMode;
+
+    assert!(matches!(
+        glintdiff_tui::runtime::map_key_event(
+            KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::TogglePreview)
+    ));
+
+    let dir = setup_repo();
+    std::fs::write(dir.path().join("README.md"), "# Readme\n").unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Settings → Diff lists how each kind of previewable file opens.
+    let _ = update(&mut model, Msg::OpenSettings);
+    for _ in 0..3 {
+        let _ = update(&mut model, Msg::OverlayTab);
+    }
+    let diff_section = render_to_string(&mut model, 150, 36);
+    assert!(diff_section.contains("Images open as"), "{diff_section}");
+    assert!(diff_section.contains("SVG opens as"), "{diff_section}");
+    assert!(diff_section.contains("Markdown opens as"), "{diff_section}");
+
+    // Stepping the Markdown row edits the draft; the session keeps its choice until Save.
+    for _ in 0..6 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let _ = update(&mut model, Msg::MoveRight);
+    let Overlay::Settings(settings) = &model.overlay else {
+        panic!("Settings should be open");
+    };
+    assert_eq!(settings.draft.diff.preview.markdown, PreviewMode::Preview);
+    assert_eq!(model.preview.modes.markdown, PreviewMode::Source);
+
+    // Saving makes it how Markdown opens from now on.
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert!(
+        effects.iter().any(
+            |e| matches!(e, Effect::SaveConfig(cfg) if cfg.diff.preview.markdown == PreviewMode::Preview)
+        ),
+        "{effects:?}"
+    );
+    assert_eq!(model.preview.modes.markdown, PreviewMode::Preview);
+    model.load_source_sync(&ws, "README.md", false).unwrap();
+    assert!(model.preview.active, "Markdown now opens rendered");
+
+    // The key is on the help overlay.
+    assert_eq!(model.overlay, Overlay::None);
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help = render_to_string(&mut model, 170, 40);
+    assert!(help.contains("M Source / Preview"), "{help}");
+}
+
+#[test]
+fn resizing_across_the_split_threshold_keeps_the_source_view_rows() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert!(model.focused.is_some(), "a changed file was focused first");
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    let rows = model.diff_rows.len();
+    model.diff_cursor = rows - 1;
+
+    // Wide, then narrow: the diff layout flips, the Source view has nothing to rebuild.
+    let _ = render_to_string(&mut model, 200, 30);
+    let narrow = render_to_string(&mut model, 90, 30);
+    assert_eq!(model.diff_rows.len(), rows);
+    assert_eq!(model.diff_cursor, rows - 1);
+    assert!(
+        model
+            .diff_rows
+            .iter()
+            .all(|r| matches!(r, DiffVisualRow::SourceLine { .. })),
+        "source rows were replaced by diff rows"
+    );
+    assert!(narrow.contains("[Source · "), "{narrow}");
+}
+
+/// Text and URL of every hyperlink of the frame last rendered.
+fn frame_links(model: &AppModel) -> Vec<(String, String)> {
+    model
+        .links
+        .frame
+        .iter()
+        .map(|l| (l.text(), l.url.clone()))
+        .collect()
+}
+
+fn has_link(model: &AppModel, text: &str, url: &str) -> bool {
+    frame_links(model)
+        .iter()
+        .any(|(t, u)| t == text && u == url)
+}
+
+/// `setup_repo` on `feature/proj-1234-fix-login` with a GitHub remote, a `PROJ-` pattern, a commit
+/// that says `Fixes #37`, and a cached pull request whose description names more issues.
+fn issue_repo() -> (tempfile::TempDir, ReviewWorkspace) {
+    use chrono::Utc;
+    use glintdiff_core::autolinks::Autolink;
+    use glintdiff_core::providers::{IssueInfo, PullRequestInfo};
+
+    let dir = setup_repo();
+    let repo = dir.path();
+    git(
+        repo,
+        &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
+    );
+    git(repo, &["checkout", "-b", "feature/proj-1234-fix-login"]);
+    std::fs::write(repo.join("tests/calc_test.rs"), "// decoded\n").unwrap();
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &["commit", "-m", "Decode UTF-8 input (#5)", "-m", "Fixes #37"],
+    );
+    let ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    ws.store
+        .upsert_autolink(&Autolink {
+            key_prefix: "PROJ-".into(),
+            url_template: "https://jira.example.com/browse/PROJ-<num>".into(),
+            is_alphanumeric: false,
+        })
+        .unwrap();
+    ws.store
+        .upsert_pr_cache(
+            ws.session.id,
+            &PullRequestInfo {
+                provider: "github".into(),
+                number: 108,
+                url: "https://github.com/acme/widgets/pull/108".into(),
+                title: "PROJ-1234: fix the login loop".into(),
+                body: "Closes #37.\nSee PROJ-9 for background.".into(),
+                base_ref: "main".into(),
+                head_ref: "feature/proj-1234-fix-login".into(),
+                state: "open".into(),
+                checks: Vec::new(),
+                threads: Vec::new(),
+                fetched_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    ws.store
+        .upsert_issue_cache(&IssueInfo {
+            key: "#37".into(),
+            provider: "github".into(),
+            url: "https://github.com/acme/widgets/issues/37".into(),
+            title: "Login loops on an expired session".into(),
+            status: "open".into(),
+            description_md: String::new(),
+            acceptance_criteria_md: None,
+            linked_docs: Vec::new(),
+            fetched_at: Utc::now(),
+        })
+        .unwrap();
+    (dir, ws)
+}
+
+const JIRA_1234: &str = "https://jira.example.com/browse/PROJ-1234";
+const GITHUB_37: &str = "https://github.com/acme/widgets/issues/37";
+const PR_108: &str = "https://github.com/acme/widgets/pull/108";
+
+#[test]
+fn the_header_and_the_pr_tab_link_the_pull_request_and_every_issue() {
+    let (_dir, ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Header: the review's own pull request and its primary issue, both links.
+    let screen = render_to_string(&mut model, 170, 40);
+    let header = screen.lines().next().unwrap();
+    assert!(
+        header.contains("PR #108") && header.contains("PROJ-1234"),
+        "{header}"
+    );
+    assert!(
+        has_link(&model, "PR #108", PR_108),
+        "{:?}",
+        frame_links(&model)
+    );
+    assert!(has_link(&model, "PROJ-1234", JIRA_1234));
+    assert!(
+        model.links.frame.iter().all(|l| l.y == 0),
+        "only the header links yet"
+    );
+
+    let _ = update(&mut model, Msg::ToggleInspector);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    assert_eq!(model.inspector_tab, InspectorTab::PrAndIssues);
+    let screen = render_to_string(&mut model, 170, 44);
+    for expected in [
+        "Primary issue",
+        "from the branch name",
+        "Related (3)",
+        "#37 [open] issue",
+        "Login loops on an expired session",
+        "PR description, commit message",
+        "PROJ-9",
+        "Enter: open",
+    ] {
+        assert!(
+            screen.contains(expected),
+            "missing {expected:?} in\n{screen}"
+        );
+    }
+    // `UTF-8` in the commit subject is not an issue once a pattern is stored.
+    assert!(!screen.contains("UTF-8"), "{screen}");
+    // References in the PR title and description are links, and so is every issue row.
+    assert!(has_link(&model, "#37", GITHUB_37));
+    assert!(has_link(
+        &model,
+        "PROJ-9",
+        "https://jira.example.com/browse/PROJ-9"
+    ));
+    assert!(has_link(
+        &model,
+        "#5",
+        "https://github.com/acme/widgets/issues/5"
+    ));
+    let proj_links = frame_links(&model)
+        .iter()
+        .filter(|(text, _)| text == "PROJ-1234")
+        .count();
+    assert!(
+        proj_links >= 3,
+        "header, PR title and issue row: {proj_links}"
+    );
+}
+
+#[test]
+fn a_reference_can_be_opened_copied_pinned_and_cleared_from_the_pr_tab() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::references::IssuePin;
+    use glintdiff_tui::runtime::map_key_event;
+
+    let (dir, mut ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // The keys do nothing but explain themselves until a reference has the cursor.
+    assert!(update(&mut model, Msg::CopyLink).is_empty());
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("PR & Jira tab")
+    );
+
+    let _ = update(&mut model, Msg::ToggleInspector);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    while model.focus != FocusPane::Inspector {
+        let _ = update(&mut model, Msg::NextPane);
+    }
+
+    // Row 0 is the pull request: Enter opens it, y copies its address.
+    assert_eq!(
+        update(&mut model, Msg::SelectOrActivate),
+        vec![Effect::OpenUrl(PR_108.to_string())]
+    );
+    assert_eq!(
+        update(&mut model, Msg::CopyLink),
+        vec![Effect::CopyText(PR_108.to_string())]
+    );
+
+    // Row 1 is the primary issue, row 2 the first related one.
+    let _ = update(&mut model, Msg::MoveDown);
+    assert_eq!(
+        update(&mut model, Msg::SelectOrActivate),
+        vec![Effect::OpenUrl(JIRA_1234.to_string())]
+    );
+    let _ = update(&mut model, Msg::MoveDown);
+    assert_eq!(
+        update(&mut model, Msg::CopyLink),
+        vec![Effect::CopyText(GITHUB_37.to_string())]
+    );
+
+    // `*` pins the issue under the cursor; it moves to the top and says who chose it.
+    let effects = update(&mut model, Msg::PinIssue);
+    assert_eq!(
+        effects,
+        vec![Effect::SetIssuePin(IssuePin::Pinned("#37".into()))]
+    );
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let primary = model.external.primary_issue.clone().unwrap();
+    assert_eq!((primary.key.as_str(), primary.pinned), ("#37", true));
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(screen.contains("★ #37"), "{screen}");
+    assert!(screen.contains("pinned by you"), "{screen}");
+    assert!(
+        screen.lines().next().unwrap().contains("#37"),
+        "the header follows"
+    );
+
+    // The pin is stored: a fresh start still has it.
+    let reopened =
+        ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let restarted = AppModel::from_workspace(&reopened, AppConfig::default(), None).unwrap();
+    assert_eq!(restarted.external.primary_issue.unwrap().key, "#37");
+
+    // `*` on the pinned issue goes back to deducing it.
+    let _ = update(&mut model, Msg::MoveUp);
+    let effects = update(&mut model, Msg::PinIssue);
+    assert_eq!(effects, vec![Effect::SetIssuePin(IssuePin::Auto)]);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        model.external.primary_issue.as_ref().unwrap().key,
+        "PROJ-1234"
+    );
+
+    // `-` says the review has no primary issue; the references stay listed.
+    let effects = update(&mut model, Msg::ClearIssue);
+    assert_eq!(effects, vec![Effect::SetIssuePin(IssuePin::Cleared)]);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(model.external.primary_issue.is_none());
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(
+        screen.contains("No primary issue (cleared by you"),
+        "{screen}"
+    );
+    assert!(screen.contains("Related (4)"), "{screen}");
+    assert!(!screen.lines().next().unwrap().contains("PROJ-1234"));
+    let effects = update(&mut model, Msg::ClearIssue);
+    assert_eq!(effects, vec![Effect::SetIssuePin(IssuePin::Auto)]);
+
+    // The bindings, and their line on the help overlay.
+    for (key, expected) in [('y', "CopyLink"), ('*', "PinIssue"), ('-', "ClearIssue")] {
+        let msg = map_key_event(
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+            &Overlay::None,
+            10,
+        );
+        assert_eq!(format!("{:?}", msg.unwrap()), expected);
+    }
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help = render_to_string(&mut model, 170, 44);
+    assert!(
+        help.contains("y Copy link") && help.contains("* Pin as primary issue"),
+        "{help}"
+    );
+}
+
+#[test]
+fn commit_subjects_and_assistant_answers_link_their_references() {
+    use glintdiff_core::assistant::AssistantEvent;
+
+    let (_dir, ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // The diff mode switcher lists the branch commits by subject.
+    let _ = update(&mut model, Msg::OpenModeSwitcher);
+    let screen = render_to_string(&mut model, 170, 40);
+    assert!(screen.contains("Decode UTF-8 input (#5)"), "{screen}");
+    assert!(has_link(
+        &model,
+        "#5",
+        "https://github.com/acme/widgets/issues/5"
+    ));
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // The assistant's answer.
+    model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+    let _ = update(&mut model, Msg::ToggleInspector);
+    model.inspector_tab = InspectorTab::Assistant;
+    model.assistant.begin_turn("Which issue is this?");
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(AssistantEvent::TextDelta(
+            "It implements PROJ-1234 and closes #37; UTF-8 is not an issue.".into(),
+        )),
+    );
+    model.assistant.finish(None);
+    let screen = render_to_string(&mut model, 170, 40);
+    assert!(screen.contains("It implements PROJ-1234"), "{screen}");
+    let on_answer_row = |text: &str, url: &str| {
+        model
+            .links
+            .frame
+            .iter()
+            .any(|l| l.y > 0 && l.text() == text && l.url == url)
+    };
+    assert!(
+        on_answer_row("PROJ-1234", JIRA_1234),
+        "{:?}",
+        frame_links(&model)
+    );
+    assert!(on_answer_row("#37", GITHUB_37));
+}
+
+#[test]
+fn a_key_without_a_pattern_or_a_known_address_stays_plain_text() {
+    let dir = setup_repo();
+    git(dir.path(), &["checkout", "-b", "feat/PROJ-303-review-ui"]);
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::ToggleInspector);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    let screen = render_to_string(&mut model, 170, 40);
+    assert!(screen.contains("PROJ-303"), "{screen}");
+    assert!(
+        screen.contains("from the branch name · no link"),
+        "{screen}"
+    );
+    assert!(model.links.frame.is_empty(), "{:?}", frame_links(&model));
+
+    // Enter says why nothing opens, instead of guessing an address.
+    while model.focus != FocusPane::Inspector {
+        let _ = update(&mut model, Msg::NextPane);
+    }
+    assert!(update(&mut model, Msg::SelectOrActivate).is_empty());
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("PROJ-303 has no link")
+    );
+}
+
+#[test]
+fn the_cursor_row_stays_in_view_when_the_pr_tab_wraps() {
+    use chrono::Utc;
+    use glintdiff_core::providers::PullRequestInfo;
+
+    let (_dir, ws) = issue_repo();
+    // A description of long lines: in a narrow drawer each wraps over several rows.
+    let long_line = "The session cookie is refreshed before the redirect so the login page is \
+                     not shown twice, and the state parameter is decoded as UTF-8 first.";
+    ws.store
+        .upsert_pr_cache(
+            ws.session.id,
+            &PullRequestInfo {
+                provider: "github".into(),
+                number: 108,
+                url: PR_108.into(),
+                title: "PROJ-1234: fix the login loop".into(),
+                body: [long_line; 6].join("\n"),
+                base_ref: "main".into(),
+                head_ref: "feature/proj-1234-fix-login".into(),
+                state: "open".into(),
+                checks: Vec::new(),
+                threads: Vec::new(),
+                fetched_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::ToggleInspector);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    while model.focus != FocusPane::Inspector {
+        let _ = update(&mut model, Msg::NextPane);
+    }
+    // Rows: the pull request, PROJ-1234 (primary), #37. Go to the last one.
+    let _ = update(&mut model, Msg::JumpBottom);
+    assert_eq!(model.focused_reference().unwrap().0, "#37");
+
+    let screen = render_to_string(&mut model, 100, 20);
+    let row = screen
+        .lines()
+        .find(|l| l.contains("#37 [open] issue"))
+        .unwrap_or_else(|| panic!("the focused issue row is off screen:\n{screen}"));
+    assert!(!row.is_empty());
+    // The top of the tab scrolled away to make room.
+    assert!(!screen.contains("PR #108 [OPEN]"), "{screen}");
+}
+
+/// `issue_repo` whose cached pull request has `body` as its description, opened on the PR tab
+/// with the side panel focused and terminal hyperlinks on.
+fn pr_tab_with_description(body: &str) -> (tempfile::TempDir, ReviewWorkspace, AppModel) {
+    let (dir, ws) = issue_repo();
+    ws.store
+        .upsert_pr_cache(
+            ws.session.id,
+            &PullRequestInfo {
+                provider: "github".into(),
+                number: 108,
+                url: PR_108.into(),
+                title: "PROJ-1234: fix the login loop".into(),
+                body: body.into(),
+                base_ref: "main".into(),
+                head_ref: "feature/proj-1234-fix-login".into(),
+                state: "open".into(),
+                checks: Vec::new(),
+                threads: Vec::new(),
+                fetched_at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.links.enabled = true;
+    let _ = update(&mut model, Msg::ToggleInspector);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    assert_eq!(model.inspector_tab, InspectorTab::PrAndIssues);
+    while model.focus != FocusPane::Inspector {
+        let _ = update(&mut model, Msg::NextPane);
+    }
+    (dir, ws, model)
+}
+
+const MARKDOWN_DESCRIPTION: &str = "\
+<!-- Template: describe the change. -->
+## Summary
+
+Closes #37. Refreshed **before** the redirect, see the
+[design note](https://example.com/design) and PROJ-9.
+
+- [x] Refresh the cookie
+- [ ] Remove the old route
+
+| Case | After |
+|------|-------|
+| Expired | one redirect |
+
+```rust
+fn redirect() {}
+```
+
+<details>
+<summary>How to test</summary>
+
+Open https://staging.example.com/account.
+
+</details>
+
+![Login screen](https://img.example.com/login.png)
+";
+
+#[test]
+fn the_pr_tab_renders_the_description_as_markdown() {
+    let (_dir, _ws, mut model) = pr_tab_with_description(MARKDOWN_DESCRIPTION);
+    let screen = render_to_string(&mut model, 170, 60);
+
+    // Formatted, not markup: the heading, the task boxes, the table, the code and the
+    // summary of the details block.
+    for expected in [
+        "Summary",
+        "Closes #37. Refreshed before the",
+        "[x] Refresh the cookie",
+        "[ ] Remove the old route",
+        "Case    │ After",
+        "Expired │ one redirect",
+        "fn redirect() {}",
+        "▸ How to test",
+        "[image: Login screen]",
+    ] {
+        assert!(
+            screen.contains(expected),
+            "missing {expected:?} in\n{screen}"
+        );
+    }
+    for markup in [
+        "## Summary",
+        "**before**",
+        "- [x]",
+        "|---",
+        "```",
+        "<!--",
+        "Template",
+        "<details>",
+        "<summary>",
+        "![Login",
+        "](https://",
+    ] {
+        assert!(
+            !screen.contains(markup),
+            "{markup:?} is shown as markup in\n{screen}"
+        );
+    }
+    // The rest of the tab follows the description.
+    assert!(screen.contains("Primary issue"), "{screen}");
+
+    // References, Markdown links, written-out addresses and the image are hyperlinks, and
+    // a destination is not spelled out next to its text.
+    for (text, url) in [
+        ("#37", GITHUB_37),
+        ("PROJ-9", "https://jira.example.com/browse/PROJ-9"),
+        ("design note", "https://example.com/design"),
+        (
+            "https://staging.example.com/account",
+            "https://staging.example.com/account",
+        ),
+        ("[image: Login screen]", "https://img.example.com/login.png"),
+    ] {
+        assert!(
+            has_link(&model, text, url),
+            "{text:?} is not a link to {url}: {:?}",
+            frame_links(&model)
+        );
+    }
+    assert!(!screen.contains("(https://example.com/design)"), "{screen}");
+
+    // A terminal that is sent no hyperlinks gets the destinations written out instead. A key
+    // is shown alone, as in the rest of the tab: its address is on the issue's row.
+    model.links.enabled = false;
+    let screen = render_to_string(&mut model, 170, 60);
+    assert!(screen.contains("(https://example.com/design)"), "{screen}");
+    assert!(
+        screen.contains("Closes #37. Refreshed before the"),
+        "{screen}"
+    );
+    assert!(!screen.contains("(https://github.com/acme"), "{screen}");
+    assert!(!screen.contains("(https://jira.example.com"), "{screen}");
+    assert!(
+        screen.contains("(https://img.example.com/login.png)"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn alerts_in_a_description_are_titled_callouts_in_the_pr_tab() {
+    let body = "Intro.\n\n> [!WARNING]\n> Breaks #9, see the [runbook](https://example.com/runbook).\n\n> [!tip]\n> - first\n> - second\n\n> [!NOTE] not alone\n> on its line\n\n> plain quote\n";
+    let (_dir, _ws, mut model) = pr_tab_with_description(body);
+    let screen = render_to_string(&mut model, 170, 60);
+    for expected in [
+        "▎ ▲ Warning",
+        "▎ Breaks #9, see the runbook.",
+        "▎ ✦ Tip",
+        "▎ • first",
+        "▎ • second",
+        // Not alerts: shown as the quotes they are.
+        "▎ [!NOTE] not alone on its line",
+        "▎ plain quote",
+    ] {
+        assert!(
+            screen.contains(expected),
+            "missing {expected:?} in\n{screen}"
+        );
+    }
+    assert!(!screen.contains("[!WARNING]"), "{screen}");
+    assert!(!screen.contains("[!tip]"), "{screen}");
+    // What an alert says is linked like the rest of the description.
+    for (text, url) in [
+        ("#9", "https://github.com/acme/widgets/issues/9"),
+        ("runbook", "https://example.com/runbook"),
+    ] {
+        assert!(
+            has_link(&model, text, url),
+            "{text:?} is not a link to {url}: {:?}",
+            frame_links(&model)
+        );
+    }
+}
+
+#[test]
+fn a_description_link_never_borrows_or_lends_the_text_of_a_key() {
+    // The author's link text reads like the review's own pull request and like an issue.
+    let (_dir, _ws, mut model) = pr_tab_with_description(
+        "[PR #108](https://elsewhere.example/a) and [#37](https://elsewhere.example/b)\n\n\
+         [local](../../etc/passwd) [script](javascript:alert(1)) [file](file:///etc/passwd)\n",
+    );
+    let screen = render_to_string(&mut model, 170, 50);
+    assert!(screen.contains("local script file"), "{screen}");
+
+    // Wherever the application drew a key, it still goes where the application says.
+    let header = model
+        .links
+        .frame
+        .iter()
+        .find(|l| l.y == 0 && l.text() == "PR #108")
+        .expect("the header links the pull request");
+    assert_eq!(header.url, PR_108);
+    let issue_rows: Vec<&str> = model
+        .links
+        .frame
+        .iter()
+        .filter(|l| l.text() == "#37" && l.url == GITHUB_37)
+        .map(|l| l.url.as_str())
+        .collect();
+    assert!(!issue_rows.is_empty(), "{:?}", frame_links(&model));
+    // The author's links go where the description says, on the cells they were drawn on.
+    assert!(has_link(&model, "PR #108", "https://elsewhere.example/a"));
+    assert!(has_link(&model, "#37", "https://elsewhere.example/b"));
+    let authored = model
+        .links
+        .frame
+        .iter()
+        .filter(|l| l.url.starts_with("https://elsewhere.example/"))
+        .count();
+    assert_eq!(authored, 2, "{:?}", frame_links(&model));
+    // Nothing that is not a web address became a link.
+    for link in &model.links.frame {
+        assert!(link.url.starts_with("https://"), "{link:?}");
+    }
+    for text in ["local", "script", "file"] {
+        assert!(
+            !frame_links(&model).iter().any(|(t, _)| t == text),
+            "{text} is a link"
+        );
+    }
+}
+
+#[test]
+fn an_oversized_description_is_shown_as_plain_text_with_a_note() {
+    use glintdiff_core::description::MAX_DESCRIPTION_BYTES;
+
+    let line = "## Title [a](https://example.com/x)\n";
+    let body = line.repeat(MAX_DESCRIPTION_BYTES / line.len() + 1);
+    let (_dir, _ws, mut model) = pr_tab_with_description(&body);
+    let screen = render_to_string(&mut model, 170, 40);
+    assert!(
+        screen.contains("This description is larger than 256.0"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Showing the first 64.0 KiB as plain"),
+        "{screen}"
+    );
+    // The text is shown as written, and nothing in it is a link.
+    assert!(
+        screen.contains("## Title [a](https://example.com/x)"),
+        "{screen}"
+    );
+    assert!(
+        !frame_links(&model)
+            .iter()
+            .any(|(_, url)| url == "https://example.com/x"),
+        "{:?}",
+        frame_links(&model)
+    );
+}
+
+#[test]
+fn a_long_description_is_read_by_scrolling_the_pr_tab() {
+    let paragraphs: Vec<String> = (1..=60).map(|n| format!("Paragraph number {n}.")).collect();
+    let (_dir, _ws, mut model) = pr_tab_with_description(&paragraphs.join("\n\n"));
+    let rows = |model: &mut AppModel| render_to_string(model, 100, 20);
+
+    let top = rows(&mut model);
+    assert!(top.contains("PR #108 [OPEN]"), "{top}");
+    assert!(top.contains("Paragraph number 1."), "{top}");
+    assert!(!top.contains("Paragraph number 20."), "{top}");
+    assert_eq!(model.pr_tab.scroll, 0);
+    // Laid out once: drawing again, or setting the same context again, parses nothing and
+    // keeps the layout.
+    let laid_out = model.pr_tab.description_rows();
+    assert!(laid_out > 100, "{laid_out}");
+    let same = model.external.clone();
+    model.set_external(same);
+    assert_eq!(rows(&mut model), top);
+    assert_eq!(model.pr_tab.description_rows(), laid_out);
+
+    // The next row the cursor can rest on is far below: `j` scrolls a row at a time and the
+    // cursor stays on the pull request.
+    for _ in 0..6 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    assert_eq!(model.pr_tab.scroll, 6);
+    assert_eq!(model.focused_reference().unwrap().0, "PR #108");
+    let scrolled = rows(&mut model);
+    assert!(!scrolled.contains("PR #108 [OPEN]"), "{scrolled}");
+    assert!(scrolled.contains("Paragraph number 5."), "{scrolled}");
+    let _ = update(&mut model, Msg::MoveUp);
+    assert_eq!(model.pr_tab.scroll, 5);
+
+    // Half pages move the view, not the cursor, while nothing to rest on comes into view.
+    let _ = update(&mut model, Msg::HalfPageDown(9));
+    assert_eq!(model.pr_tab.scroll, 14);
+    assert_eq!(model.focused_reference().unwrap().0, "PR #108");
+    assert!(rows(&mut model).contains("Paragraph number 9."));
+
+    // A new context keeps the reading position.
+    let mut synced = model.external.clone();
+    if let Some(pr) = &mut synced.pull_request {
+        pr.body.push_str("\n\nOne more paragraph.");
+    }
+    model.set_external(synced);
+    let _ = rows(&mut model);
+    assert_eq!(model.pr_tab.scroll, 14);
+
+    // The end of the tab: the issues below the description, with the cursor on the last.
+    let _ = update(&mut model, Msg::JumpBottom);
+    let bottom = rows(&mut model);
+    assert_eq!(model.focused_reference().unwrap().0, "#37");
+    assert!(bottom.contains("#37 [open] issue"), "{bottom}");
+    assert!(!bottom.contains("Paragraph number 1."), "{bottom}");
+    // Going up moves through the rows in view first, then scrolls again.
+    let at_bottom = model.pr_tab.scroll;
+    for _ in 0..2 {
+        let _ = update(&mut model, Msg::MoveUp);
+    }
+    assert_eq!(model.focused_reference().unwrap().0, "PROJ-1234");
+    assert_eq!(model.pr_tab.scroll, at_bottom);
+    let _ = update(&mut model, Msg::MoveUp);
+    let _ = update(&mut model, Msg::MoveUp);
+    assert_eq!(model.pr_tab.scroll, at_bottom - 2);
+    assert_eq!(model.focused_reference().unwrap().0, "PROJ-1234");
+
+    let _ = update(&mut model, Msg::JumpTop);
+    assert_eq!(rows(&mut model), top);
+}
+
+#[test]
+fn a_pull_request_opened_by_number_shows_its_description_formatted() {
+    let (dir, key) = setup_fetched_pull_request();
+    let ws = ReviewWorkspace::open(dir.path(), None, key.target()).unwrap();
+    ws.store
+        .upsert_pr_cache(
+            ws.session.id,
+            &PullRequestInfo {
+                body: "## Why\n\n- [x] **Saturating** add\n".into(),
+                ..pull_request_info()
+            },
+        )
+        .unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::ToggleInspector);
+    model.inspector_tab = InspectorTab::PrAndIssues;
+    let screen = render_to_string(&mut model, 150, 34);
+    assert!(screen.contains("PR #7"), "{screen}");
+    assert!(screen.contains("[x] Saturating add"), "{screen}");
+    assert!(!screen.contains("## Why"), "{screen}");
+}
+
+#[test]
+fn a_link_cut_at_the_edge_or_still_arriving_is_not_a_link() {
+    use glintdiff_core::assistant::AssistantEvent;
+
+    let (_dir, ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // A terminal too narrow for the whole header: wherever the row is cut, what is linked is
+    // a whole key, never the start of one.
+    let full = render_to_string(&mut model, 170, 30);
+    let header = full.lines().next().unwrap();
+    let issue_at = header.find("PROJ-1234").unwrap() as u16;
+    for width in issue_at..issue_at + 9 {
+        let _ = render_to_string(&mut model, width.max(60), 30);
+        for (text, _) in frame_links(&model) {
+            assert!(
+                ["PR #108", "PROJ-1234"].contains(&text.as_str()),
+                "width {width}: {text:?} is not a whole key"
+            );
+        }
+    }
+
+    // An answer that is still streaming may end in half a key: nothing in it is linked yet.
+    model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+    let _ = update(&mut model, Msg::ToggleInspector);
+    model.inspector_tab = InspectorTab::Assistant;
+    model.assistant.begin_turn("Which issue?");
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(AssistantEvent::TextDelta("It implements PROJ-12".into())),
+    );
+    let screen = render_to_string(&mut model, 170, 30);
+    assert!(screen.contains("It implements PROJ-12"), "{screen}");
+    assert!(
+        model.links.frame.iter().all(|l| l.y == 0),
+        "{:?}",
+        frame_links(&model)
+    );
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(AssistantEvent::TextDelta("34.".into())),
+    );
+    model.assistant.finish(None);
+    let _ = render_to_string(&mut model, 170, 30);
+    assert!(
+        model
+            .links
+            .frame
+            .iter()
+            .any(|l| l.y > 0 && l.text() == "PROJ-1234" && l.url == JIRA_1234)
+    );
+}
+
+/// The test repository with pull request #7 of `origin` already fetched: its head is the
+/// feature commit, its base is `main`, and `main` is what is checked out, with a local edit.
+fn setup_fetched_pull_request() -> (tempfile::TempDir, PullRequestKey) {
+    let dir = setup_repo();
+    let repo = dir.path();
+    let key = PullRequestKey::new("origin", 7).unwrap();
+    git(
+        repo,
+        &["update-ref", &key.head_ref(), "refs/heads/feat/tui-test"],
+    );
+    git(repo, &["update-ref", &key.base_ref(), "refs/heads/main"]);
+    git(repo, &["checkout", "main"]);
+    std::fs::write(repo.join("src/calc.rs"), "// local work in progress\n").unwrap();
+
+    // What the host said about it, as a fetch leaves it in the review database.
+    let ws = ReviewWorkspace::open(repo, None, key.target()).unwrap();
+    ws.store
+        .upsert_pr_cache(ws.session.id, &pull_request_info())
+        .unwrap();
+    (dir, key)
+}
+
+fn pull_request_info() -> PullRequestInfo {
+    PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        url: "https://github.com/acme/app/pull/7".into(),
+        title: "feat: saturating add".into(),
+        body: "Use saturating arithmetic.".into(),
+        base_ref: "main".into(),
+        head_ref: "feat/tui-test".into(),
+        state: "open".into(),
+        checks: Vec::new(),
+        threads: Vec::new(),
+        fetched_at: chrono::Utc::now(),
+    }
+}
+
+#[test]
+fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // `#` opens the prompt, and typing goes into it rather than to the keymap.
+    let key = |ch: char| crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char(ch));
+    assert!(matches!(
+        glintdiff_tui::runtime::map_key_event(key('#'), &model.overlay, 10),
+        Some(Msg::OpenPullRequestPrompt)
+    ));
+    let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+    assert!(matches!(
+        glintdiff_tui::runtime::map_key_event(key('q'), &model.overlay, 10),
+        Some(Msg::OverlayChar('q'))
+    ));
+    let screen = render_to_string(&mut model, 130, 30);
+    assert!(
+        screen.contains("Open pull request (Enter: open · Esc: cancel)"),
+        "{screen}"
+    );
+    assert!(screen.contains("Review a pull request without checking it out."));
+    assert!(screen.contains("Its number (123), owner/repo#123, or its URL."));
+
+    // Text that is not a pull request is refused on the spot, with what to type instead.
+    for ch in "feature/branch".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert!(effects.is_empty());
+    let screen = render_to_string(&mut model, 130, 30);
+    assert!(screen.contains("> feature/branch"), "{screen}");
+    assert!(screen.contains("✗ 'feature/branch' is not a pull request: give its number"));
+    assert!(
+        screen.contains("(https://github.com/owner/repo/pull/123)"),
+        "{screen}"
+    );
+
+    // Editing clears the complaint.
+    for _ in 0.."feature/branch".len() {
+        let _ = update(&mut model, Msg::OverlayBackspace);
+    }
+    assert!(!render_to_string(&mut model, 130, 30).contains('✗'));
+
+    // A reference starts the background fetch and the prompt waits for it.
+    for ch in "acme/app#7".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    let reference: PullRequestRef = "acme/app#7".parse().unwrap();
+    assert_eq!(effects, [Effect::OpenPullRequest { reference }]);
+    let screen = render_to_string(&mut model, 130, 30);
+    assert!(screen.contains("Open pull request (Esc: stop)"), "{screen}");
+    assert!(
+        screen.contains("◔ Fetching pull request acme/app#7..."),
+        "{screen}"
+    );
+    // Typing does nothing while it is fetched.
+    assert!(update(&mut model, Msg::OverlayChar('x')).is_empty());
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+
+    // The host does not know it: the prompt stays, says why, and takes another try.
+    let not_found = "PR #7 was not found in acme/app. Check the number. If the repository is \
+                     private, sign in first: run `gh auth login`, or set GITHUB_TOKEN to a token \
+                     that can read it.";
+    let effects = update(
+        &mut model,
+        Msg::PullRequestOpened(Box::new(Err(not_found.to_string()))),
+    );
+    assert!(effects.is_empty());
+    let screen = render_to_string(&mut model, 130, 30);
+    assert!(screen.contains("> acme/app#7"), "{screen}");
+    assert!(
+        screen.contains("✗ PR #7 was not found in acme/app. Check the number."),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("that can read it."),
+        "the whole message is shown: {screen}"
+    );
+    // A narrow terminal still shows all of it.
+    let narrow = render_to_string(&mut model, 60, 24);
+    assert!(narrow.contains("that can read it."), "{narrow}");
+
+    // Esc while fetching stops the fetch and closes the prompt.
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenPullRequest { .. }]
+    ));
+    let effects = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(effects, [Effect::CancelOpenPullRequest]);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Stopped fetching the pull request.")
+    );
+    // A fetch that was stopped has no say any more, even if it had just finished: the review
+    // on screen stays.
+    let late = OpenedPullRequest {
+        key: PullRequestKey::new("origin", 7).unwrap(),
+        target: PullRequestKey::new("origin", 7).unwrap().target(),
+        pull_request: pull_request_info(),
+        head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        head_in_fork: false,
+        notices: Vec::new(),
+    };
+    let effects = update(&mut model, Msg::PullRequestOpened(Box::new(Ok(late))));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(model.overlay, Overlay::None);
+    // A failure that still arrives goes to the status line, the prompt being gone.
+    let _ = update(
+        &mut model,
+        Msg::PullRequestOpened(Box::new(Err("Fetching PR #7 was cancelled.".to_string()))),
+    );
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Fetching PR #7 was cancelled.")
+    );
+
+    // Esc with nothing in progress just closes it.
+    let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+    assert!(update(&mut model, Msg::OverlayCancel).is_empty());
+    assert_eq!(model.overlay, Overlay::None);
+}
+
+#[test]
+fn an_opened_pull_request_switches_the_review() {
+    let (dir, key) = setup_fetched_pull_request();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+    let _ = update(&mut model, Msg::OverlayChar('7'));
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let opened = OpenedPullRequest {
+        key: key.clone(),
+        target: key.target(),
+        pull_request: pull_request_info(),
+        head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        head_in_fork: true,
+        notices: Vec::new(),
+    };
+    let effects = update(&mut model, Msg::PullRequestOpened(Box::new(Ok(opened))));
+    assert_eq!(
+        effects,
+        [Effect::SwitchReview {
+            target: key.target(),
+            notice: Some("Reviewing PR #7 from a fork: feat: saturating add [open]".into()),
+        }]
+    );
+    assert_eq!(model.overlay, Overlay::None);
+    // The review on screen is untouched until the runtime opens the other one.
+    assert_eq!(model.target, DiffTarget::BranchAndWorkingTree);
+}
+
+#[test]
+fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
+    let (dir, key) = setup_fetched_pull_request();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, key.target()).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // The header shows the pull request's head branch and its base, as for a checked-out
+    // pull request branch, names the mode, and links the pull request itself.
+    let screen = render_to_string(&mut model, 150, 34);
+    let header = screen.lines().next().unwrap();
+    assert!(header.contains("feat/tui-test -> main"), "{header}");
+    assert!(header.contains("[Pull Request #7]"), "{header}");
+    assert!(header.contains("PR #7"), "{header}");
+    assert!(
+        !header.contains("(origin)"),
+        "the session name is not a branch: {header}"
+    );
+    // The diff is the pull request's, not the local edit to the same file.
+    assert!(screen.contains("saturating_add"), "{screen}");
+    assert!(!screen.contains("local work in progress"), "{screen}");
+
+    // Full-file view reads the pull request's version as well.
+    let focused = model.focused_path.clone().expect("a focused file");
+    assert_eq!(focused, "src/calc.rs");
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let source = render_to_string(&mut model, 150, 34);
+    assert!(source.contains("saturating_add"), "{source}");
+    assert!(!source.contains("local work in progress"), "{source}");
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+
+    // `e` would open the checked-out branch's copy: it is refused and says why.
+    let effects = update(&mut model, Msg::OpenInEditor);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(
+            "No editor in a pull request review: the files on disk are the checked-out branch, \
+             not the reviewed commit."
+        )
+    );
+
+    // The mode switcher offers the pull request and the way back to the checked-out branch,
+    // and none of the pull request's commits.
+    let _ = update(&mut model, Msg::OpenModeSwitcher);
+    let Overlay::ModeSwitcher { selected, options } = &model.overlay else {
+        panic!("mode switcher expected");
+    };
+    assert_eq!(*selected, 0);
+    let labels: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Pull Request #7 (this review)",
+            "Checked-out branch: Branch + Working Tree (default)",
+            "Checked-out branch: Committed Only (merge-base..HEAD)",
+            "Checked-out branch: Uncommitted Only (HEAD -> WT)",
+            "Checked-out branch: Since Last Review Pass (interdiff)",
+        ]
+    );
+    let switcher = render_to_string(&mut model, 150, 34);
+    assert!(
+        switcher.contains("▸ Pull Request #7 (this review)"),
+        "{switcher}"
+    );
+
+    // Choosing the pull request again changes nothing; a branch mode leaves the review.
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert_eq!(effects, [Effect::RequestReload]);
+    let _ = update(&mut model, Msg::OpenModeSwitcher);
+    let _ = update(&mut model, Msg::MoveDown);
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert_eq!(
+        effects,
+        [Effect::SwitchReview {
+            target: DiffTarget::BranchAndWorkingTree,
+            notice: None,
+        }]
+    );
+    assert_eq!(
+        model.target,
+        key.target(),
+        "the switch is the runtime's to make"
+    );
+
+    // The prompt starts with the pull request under review: `#` and Enter fetches it again.
+    let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+    let Overlay::OpenPullRequest { input, .. } = &model.overlay else {
+        panic!("the prompt expected");
+    };
+    assert_eq!(input, "https://github.com/acme/app/pull/7");
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenPullRequest { .. }]
+    ));
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // From the checked-out branch the switcher is as before: modes and commits, in place.
+    let branch_ws =
+        ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut branch = AppModel::from_workspace(&branch_ws, AppConfig::default(), None).unwrap();
+    let effects = update(&mut branch, Msg::OpenInEditor);
+    assert!(matches!(effects.as_slice(), [Effect::OpenInEditor { .. }]));
+    let _ = update(&mut branch, Msg::OpenModeSwitcher);
+    let _ = update(&mut branch, Msg::MoveDown);
+    assert_eq!(
+        update(&mut branch, Msg::OverlayConfirm),
+        [Effect::RequestReload]
+    );
+    assert_eq!(branch.target, DiffTarget::CommittedOnly);
+}
+
+#[test]
+fn the_help_overlay_lists_the_open_pull_request_key() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help = render_to_string(&mut model, 150, 40);
+    assert!(
+        help.contains("# Open a pull request by number or URL (reviewed without checking it out)"),
+        "{help}"
+    );
+}
+
+const TRACKER: &str = "https://tracker.example.com/browse/PROJ-<num>";
+
+/// Opens Settings on its issue tracker patterns section, applying the effects on the way.
+fn open_patterns_section(model: &mut AppModel, ws: &mut ReviewWorkspace) {
+    let effects = update(model, Msg::OpenSettings);
+    assert_eq!(effects, vec![Effect::LoadPatterns]);
+    apply_effects_sync(effects, model, ws);
+    for _ in 0..2 {
+        let effects = update(model, Msg::OverlayBackTab);
+        apply_effects_sync(effects, model, ws);
+    }
+    assert_eq!(
+        settings_state(model).section,
+        glintdiff_tui::SettingsSection::Patterns
+    );
+}
+
+fn settings_state(model: &AppModel) -> &glintdiff_tui::SettingsOverlayState {
+    match &model.overlay {
+        Overlay::Settings(st) => st,
+        _ => panic!("Settings is not open"),
+    }
+}
+
+/// The inline text editor's label, text and hint.
+fn settings_prompt(model: &AppModel) -> (String, String, String) {
+    let edit = settings_state(model)
+        .editing
+        .as_ref()
+        .expect("the inline editor is open");
+    (edit.label.clone(), edit.buffer.clone(), edit.hint.clone())
+}
+
+/// Replaces the text of the inline editor and presses Enter.
+fn retype_and_confirm(model: &mut AppModel, text: &str) -> Vec<Effect> {
+    for _ in 0..settings_prompt(model).1.chars().count() {
+        let _ = update(model, Msg::OverlayBackspace);
+    }
+    for ch in text.chars() {
+        let _ = update(model, Msg::OverlayChar(ch));
+    }
+    update(model, Msg::OverlayConfirm)
+}
+
+fn stored_patterns(ws: &ReviewWorkspace) -> Vec<(String, String, bool)> {
+    ws.store
+        .list_autolinks()
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.key_prefix, l.url_template, l.is_alphanumeric))
+        .collect()
+}
+
+#[test]
+fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::autolink_settings::PatternChange;
+    use glintdiff_core::autolinks::Autolink;
+    use glintdiff_tui::runtime::map_key_event;
+
+    let jira = "https://jira.example.com/browse/PROJ-<num>";
+    let (_dir, mut ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    open_patterns_section(&mut model, &mut ws);
+
+    // The section: where patterns live, the stored pattern, the two actions, no change marks.
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(
+        screen.contains(" Providers   Patterns   Assistant "),
+        "{screen}"
+    );
+    let body = settings_body_lines(&screen);
+    assert_eq!(
+        body[..9],
+        [
+            "   Patterns belong to this repository, not to config.toml.",
+            "   A change here applies at once: Save, Cancel and the reset actions do not touch patterns.",
+            "",
+            " ▸ PROJ-                          https://jira.example.com/browse/PROJ-<num>   Numeric",
+            "     Enter: edit · ←/→: numeric or alphanumeric · d: remove (asks first)",
+            "",
+            "   Add pattern                    [Enter]   key prefix, then URL template",
+            "   Import from GitHub             [Enter]   copies the autolink references of this repository on GitHub; needs admin access there",
+            "",
+        ],
+        "{screen}"
+    );
+    assert!(
+        screen.contains("0 modified · 0 unsaved") && screen.contains("[d: Remove pattern]"),
+        "{screen}"
+    );
+    assert!(!screen.contains("[D: Reset section]"), "{screen}");
+    assert!(!screen.contains('●') && !screen.contains('✱'), "{screen}");
+
+    // Add: Enter on "Add pattern" asks for the key prefix, then for the URL template.
+    let _ = update(&mut model, Msg::MoveDown);
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+    let (label, text, hint) = settings_prompt(&model);
+    assert_eq!(label, "Add a pattern · Key prefix");
+    assert_eq!(text, "");
+    assert!(hint.ends_with("e.g. PROJ-"), "{hint}");
+
+    // A prefix that cannot be stored is refused where it is typed.
+    assert!(retype_and_confirm(&mut model, "SR E-").is_empty());
+    let (label, text, hint) = settings_prompt(&model);
+    assert_eq!(label, "Add a pattern · Key prefix");
+    assert_eq!(text, "SR E-");
+    assert_eq!(hint, "The key prefix must not contain whitespace.");
+
+    assert!(retype_and_confirm(&mut model, "SRE-").is_empty());
+    assert_eq!(settings_prompt(&model).0, "Add a pattern · URL template");
+
+    // An invalid template is refused with the reason: no effect, nothing stored.
+    assert!(retype_and_confirm(&mut model, "ftp://ops.example.com/<num>").is_empty());
+    let (_, text, hint) = settings_prompt(&model);
+    assert_eq!(text, "ftp://ops.example.com/<num>");
+    assert_eq!(
+        hint,
+        "The URL template must be an absolute http or https URL."
+    );
+    let refused = render_to_string(&mut model, 170, 44);
+    assert!(
+        refused.contains("The URL template must be an absolute http or https URL.  [Enter: apply"),
+        "{refused}"
+    );
+    assert_eq!(stored_patterns(&ws).len(), 1);
+
+    // A valid one is stored at once and listed.
+    let effects = retype_and_confirm(&mut model, "https://ops.example.com/t/<num>");
+    assert_eq!(
+        effects,
+        vec![Effect::ApplyPatternChange(PatternChange::Store {
+            link: Autolink {
+                key_prefix: "SRE-".into(),
+                url_template: "https://ops.example.com/t/<num>".into(),
+                is_alphanumeric: false,
+            },
+            replaces: None,
+        })]
+    );
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(settings_state(&model).editing.is_none());
+    assert_eq!(
+        stored_patterns(&ws),
+        [
+            ("PROJ-".to_string(), jira.to_string(), false),
+            (
+                "SRE-".to_string(),
+                "https://ops.example.com/t/<num>".to_string(),
+                false
+            ),
+        ]
+    );
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(
+        screen.contains("✓ Added pattern SRE- → https://ops.example.com/t/<num> (numeric)."),
+        "{screen}"
+    );
+    assert!(screen.contains("┌ Settings  (Tab"), "nothing unsaved");
+
+    // Esc in the editor drops what was typed and stores nothing.
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+    assert_eq!(settings_prompt(&model).1, "", "a stored draft is cleared");
+    for ch in "TMP-".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    assert!(update(&mut model, Msg::OverlayCancel).is_empty());
+    assert!(settings_state(&model).patterns.draft.is_blank());
+    assert_eq!(stored_patterns(&ws).len(), 2);
+
+    // Edit: Enter on a pattern goes through the same two steps, filled in.
+    let _ = update(&mut model, Msg::MoveUp);
+    let _ = update(&mut model, Msg::MoveUp);
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+    assert_eq!(
+        settings_prompt(&model),
+        (
+            "Edit pattern PROJ- · Key prefix".to_string(),
+            "PROJ-".to_string(),
+            "what a reference starts with: 1 to 32 characters, no spaces · e.g. PROJ-".to_string()
+        )
+    );
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+    assert_eq!(settings_prompt(&model).1, jira);
+    let effects = retype_and_confirm(&mut model, TRACKER);
+    assert_eq!(
+        effects,
+        vec![Effect::ApplyPatternChange(PatternChange::Store {
+            link: Autolink {
+                key_prefix: "PROJ-".into(),
+                url_template: TRACKER.into(),
+                is_alphanumeric: false,
+            },
+            replaces: Some(Autolink {
+                key_prefix: "PROJ-".into(),
+                url_template: jira.into(),
+                is_alphanumeric: false,
+            }),
+        })]
+    );
+    // Before the change, the review's issue links to the old tracker.
+    assert_eq!(
+        model
+            .external
+            .primary_issue
+            .as_ref()
+            .unwrap()
+            .url
+            .as_deref(),
+        Some(JIRA_1234)
+    );
+    apply_effects_sync(effects, &mut model, &mut ws);
+
+    // The review's links and primary issue follow without a restart.
+    let moved = "https://tracker.example.com/browse/PROJ-1234";
+    let primary = model.external.primary_issue.clone().unwrap();
+    assert_eq!(
+        (primary.key.as_str(), primary.url.as_deref()),
+        ("PROJ-1234", Some(moved))
+    );
+    let _ = render_to_string(&mut model, 170, 44);
+    assert!(
+        has_link(&model, "PROJ-1234", moved),
+        "{:?}",
+        frame_links(&model)
+    );
+
+    // ←/→ makes the pattern under the cursor numeric or alphanumeric.
+    let effects = update(&mut model, Msg::MoveRight);
+    assert_eq!(
+        effects,
+        vec![Effect::ApplyPatternChange(PatternChange::SetReference {
+            prefix: "PROJ-".into(),
+            alphanumeric: true,
+        })]
+    );
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let screen = render_to_string(&mut model, 170, 44);
+    assert_eq!(
+        settings_body_lines(&screen)[3],
+        " ▸ PROJ-                          https://tracker.example.com/browse/PROJ-<num>   Alphanumeric"
+    );
+    assert!(
+        screen.contains("✓ Pattern PROJ- now matches alphanumeric references."),
+        "{screen}"
+    );
+
+    // Remove: `d` only asks. Nothing is removed until Enter, and no other key answers.
+    let key = |code, overlay: &Overlay| {
+        map_key_event(KeyEvent::new(code, KeyModifiers::NONE), overlay, 10)
+    };
+    assert!(matches!(
+        key(KeyCode::Char('d'), &model.overlay),
+        Some(Msg::SettingsResetField)
+    ));
+    assert!(update(&mut model, Msg::SettingsResetField).is_empty());
+    assert_eq!(
+        settings_state(&model).confirm_remove.as_deref(),
+        Some("PROJ-")
+    );
+    let asking = render_to_string(&mut model, 170, 44);
+    assert!(
+        asking.contains(
+            "Remove pattern PROJ- → https://tracker.example.com/browse/PROJ-<num> (alphanumeric)?"
+        ),
+        "{asking}"
+    );
+    assert!(
+        asking.contains("[Enter: remove · Esc: keep]")
+            && asking.contains("A removal is stored at once and Cancel does not bring it back."),
+        "{asking}"
+    );
+    // In a narrow terminal the question wraps instead of losing its end or its keys.
+    let narrow = render_to_string(&mut model, 80, 30);
+    let flat: String = narrow
+        .lines()
+        .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for part in [
+        "Remove pattern PROJ- →",
+        "(alphanumeric)?",
+        "[Enter: remove · Esc: keep]",
+        "Cancel does not bring it back.",
+    ] {
+        assert!(
+            flat.contains(part),
+            "missing {part:?} at 80 columns:\n{narrow}"
+        );
+    }
+    for code in [KeyCode::Char('d'), KeyCode::Char('j'), KeyCode::Char('s')] {
+        let msg = key(code, &model.overlay).unwrap();
+        assert!(matches!(msg, Msg::OverlayChar(_)), "{msg:?}");
+        assert!(update(&mut model, msg).is_empty());
+    }
+    assert!(settings_state(&model).confirm_remove.is_some());
+    assert!(matches!(
+        key(KeyCode::Esc, &model.overlay),
+        Some(Msg::OverlayCancel)
+    ));
+    assert!(update(&mut model, Msg::OverlayCancel).is_empty());
+    assert!(settings_state(&model).confirm_remove.is_none());
+    assert!(
+        matches!(model.overlay, Overlay::Settings(_)),
+        "Esc keeps the pattern, it does not close Settings"
+    );
+    assert_eq!(stored_patterns(&ws).len(), 2);
+
+    // `d`, then Enter, removes it, and the message names what is gone in full.
+    let _ = update(&mut model, Msg::SettingsResetField);
+    assert!(matches!(
+        key(KeyCode::Enter, &model.overlay),
+        Some(Msg::OverlayConfirm)
+    ));
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert_eq!(
+        effects,
+        vec![Effect::ApplyPatternChange(PatternChange::Remove {
+            prefix: "PROJ-".into(),
+        })]
+    );
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        stored_patterns(&ws),
+        [(
+            "SRE-".to_string(),
+            "https://ops.example.com/t/<num>".to_string(),
+            false
+        )]
+    );
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(
+        screen.contains(
+            "✓ Removed pattern PROJ- → https://tracker.example.com/browse/PROJ-<num> (alphanumeric). It is kept in the add form: add it"
+        ),
+        "{screen}"
+    );
+    assert_ne!(
+        model
+            .external
+            .primary_issue
+            .as_ref()
+            .and_then(|p| p.url.as_deref()),
+        Some(moved),
+        "the review's issue no longer links through the removed pattern"
+    );
+
+    // Undo: "Add pattern" continues with the removed pattern; Enter twice stores it again,
+    // as it was, alphanumeric included.
+    let body = settings_body_lines(&screen);
+    assert_eq!(
+        body[6],
+        "   Add pattern                    [Enter]   continues with PROJ- → https://tracker.example.com/browse/PROJ-<num>"
+    );
+    assert_eq!(settings_state(&model).field_index, 0, "cursor on SRE-");
+    let _ = update(&mut model, Msg::MoveDown);
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+    assert_eq!(settings_prompt(&model).1, "PROJ-");
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+    assert_eq!(settings_prompt(&model).1, TRACKER);
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        stored_patterns(&ws)[0],
+        ("PROJ-".to_string(), TRACKER.to_string(), true)
+    );
+    assert_eq!(
+        model
+            .external
+            .primary_issue
+            .as_ref()
+            .unwrap()
+            .url
+            .as_deref(),
+        Some(moved)
+    );
+
+    // The cursor stayed on "Add pattern" although a row was added above it. Adding a prefix
+    // that is stored in another case says which pattern it replaces.
+    assert_eq!(settings_state(&model).field_index, 2);
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+    assert!(retype_and_confirm(&mut model, "sre-").is_empty());
+    assert_eq!(
+        settings_prompt(&model).2,
+        "This replaces the stored pattern SRE- → https://ops.example.com/t/<num>."
+    );
+    let effects = retype_and_confirm(&mut model, "https://ops.example.com/o/<num>");
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        stored_patterns(&ws)[1],
+        (
+            "sre-".to_string(),
+            "https://ops.example.com/o/<num>".to_string(),
+            false
+        )
+    );
+    assert_eq!(stored_patterns(&ws).len(), 2);
+
+    // `d` away from a pattern has nothing to remove.
+    assert!(update(&mut model, Msg::SettingsResetField).is_empty());
+    assert!(settings_state(&model).confirm_remove.is_none());
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Move to a pattern to remove it with d.")
+    );
+}
+
+#[test]
+fn settings_patterns_import_is_requested_only_when_activated() {
+    use glintdiff_core::autolink_settings::ImportReport;
+    use glintdiff_core::autolinks::Autolink;
+
+    let (_dir, mut ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Opening Settings, entering the section, moving and toggling: the store is read and
+    // written, the import is never asked for.
+    let mut seen = update(&mut model, Msg::OpenSettings);
+    for _ in 0..8 {
+        seen.extend(update(&mut model, Msg::OverlayTab));
+    }
+    for _ in 0..2 {
+        seen.extend(update(&mut model, Msg::OverlayBackTab));
+    }
+    apply_effects_sync(seen.clone(), &mut model, &mut ws);
+    for msg in [Msg::MoveRight, Msg::MoveLeft, Msg::MoveDown, Msg::MoveUp] {
+        seen.extend(update(&mut model, msg));
+    }
+    seen.extend(update(&mut model, Msg::SettingsResetField));
+    seen.extend(update(&mut model, Msg::OverlayCancel));
+    assert!(
+        !seen.contains(&Effect::ImportPatterns),
+        "the import ran without being activated: {seen:?}"
+    );
+    assert!(seen.contains(&Effect::LoadPatterns));
+    assert!(!settings_state(&model).patterns.importing);
+
+    // Enter on "Import from GitHub" asks for it, once.
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    assert_eq!(
+        update(&mut model, Msg::OverlayConfirm),
+        vec![Effect::ImportPatterns]
+    );
+    assert!(settings_state(&model).patterns.importing);
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(
+        screen.contains("Import from GitHub             Importing patterns from GitHub…"),
+        "{screen}"
+    );
+    assert!(
+        update(&mut model, Msg::OverlayConfirm).is_empty(),
+        "an import that is running is not started again"
+    );
+
+    // Closing and reopening Settings neither hides the running import nor allows a second.
+    assert!(model.pattern_import_running);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    let effects = update(&mut model, Msg::OpenSettings);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    for _ in 0..2 {
+        let effects = update(&mut model, Msg::OverlayBackTab);
+        apply_effects_sync(effects, &mut model, &mut ws);
+    }
+    assert!(settings_state(&model).patterns.importing);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+
+    // A failure is said in plain words in the section, and nothing is reloaded.
+    let failure = "Nothing was imported: reading autolinks needs admin access to acme/widgets on \
+                   GitHub. Patterns can be added here by hand.";
+    let effects = update(
+        &mut model,
+        Msg::WorkerPatternsImported {
+            outcome: Err(failure.to_string()),
+        },
+    );
+    assert_eq!(effects, vec![Effect::LoadPatterns]);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!settings_state(&model).patterns.importing && !model.pattern_import_running);
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(screen.contains(&format!("! {failure}")), "{screen}");
+    assert_eq!(stored_patterns(&ws).len(), 1);
+
+    // An import that changed nothing says so, reloads nothing, and leaves Cancel with
+    // nothing to say about patterns.
+    assert_eq!(
+        update(&mut model, Msg::OverlayConfirm),
+        vec![Effect::ImportPatterns]
+    );
+    let same = "Imported 1 pattern from acme/widgets on GitHub: 0 added, 0 updated, 1 unchanged.";
+    let effects = update(
+        &mut model,
+        Msg::WorkerPatternsImported {
+            outcome: Ok(ImportReport {
+                message: same.to_string(),
+                changed: false,
+            }),
+        },
+    );
+    assert_eq!(effects, vec![Effect::LoadPatterns]);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!settings_state(&model).patterns.changed);
+
+    // A success: what the worker stored is listed and the review's links are read again.
+    assert_eq!(
+        update(&mut model, Msg::OverlayConfirm),
+        vec![Effect::ImportPatterns]
+    );
+    ws.store
+        .import_autolinks(
+            &[Autolink {
+                key_prefix: "PROJ-".into(),
+                url_template: TRACKER.into(),
+                is_alphanumeric: false,
+            }],
+            false,
+        )
+        .unwrap();
+    let done = "Imported 1 pattern from acme/widgets on GitHub: 0 added, 1 updated, 0 unchanged.";
+    let effects = update(
+        &mut model,
+        Msg::WorkerPatternsImported {
+            outcome: Ok(ImportReport {
+                message: done.to_string(),
+                changed: true,
+            }),
+        },
+    );
+    assert_eq!(effects, vec![Effect::LoadPatterns, Effect::RequestReload]);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(screen.contains(&format!("✓ {done}")), "{screen}");
+    assert!(
+        screen.contains("https://tracker.example.com/browse/PROJ-<num>   Numeric"),
+        "{screen}"
+    );
+    assert_eq!(
+        model
+            .external
+            .primary_issue
+            .as_ref()
+            .unwrap()
+            .url
+            .as_deref(),
+        Some("https://tracker.example.com/browse/PROJ-1234")
+    );
+
+    // Cancel says that what was imported stays.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(
+            "Settings canceled (changes reverted). Issue tracker patterns changed here were already stored and stay."
+        )
+    );
+
+    // An outcome that arrives after Settings was closed goes to the status line.
+    let effects = update(
+        &mut model,
+        Msg::WorkerPatternsImported {
+            outcome: Err(failure.to_string()),
+        },
+    );
+    assert!(effects.is_empty());
+    assert_eq!(model.status_message.as_deref(), Some(failure));
+}
+
+#[test]
+fn settings_patterns_are_outside_save_cancel_and_the_resets() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::autolinks::Autolink;
+    use glintdiff_core::settings_changes::{Counts, Section};
+    use glintdiff_tui::runtime::map_key_event;
+
+    let jira = "https://jira.example.com/browse/PROJ-<num>";
+    let (_dir, mut ws) = issue_repo();
+    let mut cfg = AppConfig::default();
+    cfg.diff.side_by_side_min_cols = 140;
+    let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
+
+    // One unsaved config edit (Fonts), then a pattern change.
+    let effects = update(&mut model, Msg::OpenSettings);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveRight);
+    for _ in 0..3 {
+        let effects = update(&mut model, Msg::OverlayBackTab);
+        apply_effects_sync(effects, &mut model, &mut ws);
+    }
+    assert_eq!(
+        settings_state(&model).section,
+        glintdiff_tui::SettingsSection::Patterns
+    );
+    let effects = update(&mut model, Msg::MoveRight);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        stored_patterns(&ws),
+        [("PROJ-".to_string(), jira.to_string(), true)]
+    );
+
+    // The pattern change is stored, not unsaved: only the font edit is counted, and the
+    // section never has a count of its own.
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
+    assert!(
+        screen.contains(" Fonts ✱1 ") && screen.contains(" Diff 1 "),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(" Providers   Patterns   Assistant "),
+        "{screen}"
+    );
+    assert!(screen.contains("1 modified · 1 unsaved") && screen.contains("[s: Save (1)]"));
+    assert_eq!(
+        settings_state(&model).changes().counts(Section::Patterns),
+        Counts::default()
+    );
+
+    // `D` (reset section) and `u` (revert) say why they do nothing here, and do nothing.
+    let draft_before = settings_state(&model).draft.clone();
+    for (code, message) in [
+        (
+            KeyCode::Char('D'),
+            "Issue tracker patterns are not reset from here; remove them one at a time.",
+        ),
+        (
+            KeyCode::Char('u'),
+            "Issue tracker patterns have no saved value to go back to: a change here is stored at once.",
+        ),
+    ] {
+        let msg =
+            map_key_event(KeyEvent::new(code, KeyModifiers::NONE), &model.overlay, 10).unwrap();
+        assert!(update(&mut model, msg).is_empty());
+        assert_eq!(model.status_message.as_deref(), Some(message));
+    }
+    assert_eq!(settings_state(&model).draft, draft_before);
+    assert_eq!(stored_patterns(&ws).len(), 1);
+
+    // `R` resets the whole config draft; the patterns are not part of it.
+    assert!(update(&mut model, Msg::SettingsResetDefaults).is_empty());
+    assert_eq!(settings_state(&model).draft, AppConfig::default());
+    assert_eq!(
+        stored_patterns(&ws),
+        [("PROJ-".to_string(), jira.to_string(), true)]
+    );
+    assert_eq!(settings_state(&model).patterns.rows().len(), 1);
+
+    // Another process changes the patterns while Settings is open on another section:
+    // entering the section reads them again.
+    let _ = update(&mut model, Msg::OverlayTab);
+    ws.store
+        .upsert_autolink(&Autolink {
+            key_prefix: "SRE-".into(),
+            url_template: "https://ops.example.com/t/<num>".into(),
+            is_alphanumeric: false,
+        })
+        .unwrap();
+    assert_eq!(settings_state(&model).patterns.rows().len(), 1, "stale");
+    let effects = update(&mut model, Msg::OverlayBackTab);
+    assert_eq!(effects, vec![Effect::LoadPatterns]);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(settings_state(&model).patterns.rows().len(), 2);
+
+    // Every search term of the section finds its rows.
+    for query in ["autolink", "issue", "tracker", "pattern", "jira", "link"] {
+        let _ = update(&mut model, Msg::SettingsStartSearch);
+        for ch in query.chars() {
+            let _ = update(&mut model, Msg::OverlayChar(ch));
+        }
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let found = render_to_string(&mut model, 170, 44);
+        let _ = update(&mut model, Msg::OverlayCancel);
+        assert!(
+            found.contains(" Issue Tracker Patterns ")
+                && found.contains("https://jira.example.com/browse/PROJ-<num>")
+                && found.contains("Import from GitHub"),
+            "{query}:\n{found}"
+        );
+    }
+
+    // Save writes the config and nothing else: one effect, the patterns as they were.
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert_eq!(effects.len(), 1, "{effects:?}");
+    assert!(matches!(&effects[0], Effect::SaveConfig(saved) if **saved == AppConfig::default()));
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(stored_patterns(&ws).len(), 2);
+
+    // Cancel reverts the config draft and leaves a pattern change in place.
+    let effects = update(&mut model, Msg::OpenSettings);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    for _ in 0..2 {
+        let effects = update(&mut model, Msg::OverlayBackTab);
+        apply_effects_sync(effects, &mut model, &mut ws);
+    }
+    let effects = update(&mut model, Msg::MoveRight);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.config, AppConfig::default());
+    assert_eq!(
+        stored_patterns(&ws)[0],
+        ("PROJ-".to_string(), jira.to_string(), false),
+        "the toggle made before Cancel is still stored"
+    );
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .unwrap()
+            .ends_with("were already stored and stay.")
+    );
+
+    // A Cancel with no pattern change says nothing about patterns.
+    let effects = update(&mut model, Msg::OpenSettings);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Settings canceled (changes reverted).")
+    );
+
+    // The section's keys have a line on the help overlay.
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help = render_to_string(&mut model, 170, 44);
+    assert!(
+        help.contains(
+            "Issue tracker patterns: Enter Edit / add / import   ←/→ Numeric or alphanumeric   d Remove (asks first)"
+        ),
+        "{help}"
+    );
+}
+
+const SHAPES_BASE: &str = "pub struct Shape {\n    pub sides: u32,\n}\n\npub fn area(w: u32, h: u32) -> u32 {\n    w * h\n}\n\npub fn perimeter(w: u32, h: u32) -> u32 {\n    2 * (w + h)\n}\n\npub fn legacy_scale(v: u32) -> u32 {\n    v * 2\n}\n";
+const SHAPES_BRANCH: &str = "pub struct Shape {\n    pub sides: u32,\n}\n\npub fn area(w: u32, h: u32) -> u32 {\n    w.saturating_mul(h)\n}\n\npub fn perimeter(w: u32, h: u32) -> u32 {\n    2 * (w + h)\n}\n\npub fn diagonal_squared(w: u32, h: u32) -> u32 {\n    w * w + h * h\n}\n";
+
+/// A file the branch does not touch: `first` on line 1, `second` on 5, `third` on 9.
+const STABLE: &str = "pub fn first() -> u32 {\n    1\n}\n\npub fn second() -> u32 {\n    2\n}\n\npub fn third() -> u32 {\n    3\n}\n";
+
+/// A branch that modifies `area`, removes `legacy_scale` and adds `diagonal_squared` in
+/// `src/shapes.rs`, and adds `src/many.rs` with sixty functions. `src/stable.rs` is unchanged.
+fn setup_symbols_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/shapes.rs"), SHAPES_BASE).unwrap();
+    std::fs::write(repo.join("src/stable.rs"), STABLE).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    git(repo, &["checkout", "-b", "feat/symbols"]);
+    std::fs::write(repo.join("src/shapes.rs"), SHAPES_BRANCH).unwrap();
+    let many: String = (0..60)
+        .map(|i| format!("pub fn item_{i:02}() -> u32 {{\n    {i}\n}}\n\n"))
+        .collect();
+    std::fs::write(repo.join("src/many.rs"), many).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "feat: shapes"]);
+    dir
+}
+
+/// The model with the AST Symbols tab open on `path` in the diff view.
+fn symbols_model(dir: &tempfile::TempDir, path: &str) -> (ReviewWorkspace, AppModel) {
+    let (mut ws, mut model) = preview_model(dir);
+    focus_changed_file(&mut model, &mut ws, path);
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::AstSymbols;
+    (ws, model)
+}
+
+/// Presses `code` the way the event loop does: mapped for what has the keyboard, then applied.
+fn press(model: &mut AppModel, ws: &mut ReviewWorkspace, code: crossterm::event::KeyCode) {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    let key = KeyEvent::new(code, KeyModifiers::NONE);
+    if let Some(msg) = glintdiff_tui::runtime::map_key(key, model, 10) {
+        let effects = update(model, msg);
+        apply_effects_sync(effects, model, ws);
+    }
+}
+
+fn type_text(model: &mut AppModel, ws: &mut ReviewWorkspace, text: &str) {
+    for ch in text.chars() {
+        press(model, ws, crossterm::event::KeyCode::Char(ch));
+    }
+}
+
+fn visible_symbol_names(model: &AppModel) -> Vec<String> {
+    (0..model.symbols.rows().len())
+        .map(|row| model.symbols.item(row).unwrap().name.clone())
+        .collect()
+}
+
+#[test]
+fn symbol_rows_jump_to_their_code_in_both_views_and_back_returns() {
+    use glintdiff_core::store::DiffSide;
+    use glintdiff_tui::state::MainViewMode;
+
+    let dir = setup_symbols_repo();
+    let (mut ws, mut model) = symbols_model(&dir, "src/shapes.rs");
+
+    // Diff view lists the changed symbols, and the row above them says what the keys do.
+    assert_eq!(
+        visible_symbol_names(&model),
+        ["area", "diagonal_squared", "legacy_scale"]
+    );
+    model.focus = FocusPane::Inspector;
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(
+        screen.contains("/ Filter   Enter Jump to symbol"),
+        "{screen}"
+    );
+    assert!(screen.contains("~ fn area L5"), "{screen}");
+    assert!(screen.contains("+ fn diagonal_squared L13"), "{screen}");
+    assert!(screen.contains("- fn legacy_scale L13"), "{screen}");
+
+    // Enter on an added symbol goes to its line on the new side.
+    let start = model.current_cursor_line();
+    let _ = update(&mut model, Msg::MoveDown);
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.focus, FocusPane::Diff);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(13)));
+    assert_eq!(
+        model.highlighted_line,
+        Some(("src/shapes.rs".to_string(), 13, DiffSide::New))
+    );
+    // The list marks the symbol the reader is now in.
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("•+ fn diagonal_squared L13"), "{screen}");
+    assert!(!screen.contains("•~ fn area"), "{screen}");
+
+    // A removed symbol exists on the old side only: that is where its row goes.
+    model.focus = FocusPane::Inspector;
+    let _ = update(&mut model, Msg::JumpBottom);
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.current_cursor_line(), (DiffSide::Old, Some(13)));
+
+    // Back returns through both jumps to where the reader was.
+    let effects = update(&mut model, Msg::JumpBack);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(13)));
+    let effects = update(&mut model, Msg::JumpBack);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.current_cursor_line(), start);
+
+    // Source view lists the outline of the whole file.
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+    let names = visible_symbol_names(&model);
+    assert!(names.contains(&"Shape".to_string()), "{names:?}");
+    assert!(names.contains(&"perimeter".to_string()), "{names:?}");
+    assert!(!names.contains(&"legacy_scale".to_string()), "{names:?}");
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(1)));
+
+    // Space on the last row jumps to its first line and stays in Source view.
+    model.focus = FocusPane::Inspector;
+    let _ = update(&mut model, Msg::JumpBottom);
+    assert_eq!(model.symbols.selected().unwrap().name, "diagonal_squared");
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char(' '));
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+    assert_eq!(model.focus, FocusPane::Diff);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(13)));
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Jumped to src/shapes.rs:13")
+    );
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("•fn diagonal_squared L13"), "{screen}");
+
+    // Back and forward work in Source view too.
+    let effects = update(&mut model, Msg::JumpBack);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(1)));
+    let effects = update(&mut model, Msg::JumpForward);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(13)));
+
+    // Moving the reading position moves the mark: line 6 is inside `area`.
+    assert!(model.jump_to_line(6));
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("•fn area L5"), "{screen}");
+}
+
+#[test]
+fn back_returns_to_a_symbol_of_a_file_that_is_not_in_the_diff() {
+    use glintdiff_core::store::DiffSide;
+    use glintdiff_tui::state::MainViewMode;
+
+    let dir = setup_symbols_repo();
+    let (mut ws, mut model) = symbols_model(&dir, "src/shapes.rs");
+
+    // The outline of an unchanged file, and two jumps in it: to `second`, then to `third`.
+    model.load_source_sync(&ws, "src/stable.rs", false).unwrap();
+    assert_eq!(visible_symbol_names(&model), ["first", "second", "third"]);
+    for _ in 0..2 {
+        model.focus = FocusPane::Inspector;
+        let _ = update(&mut model, Msg::MoveDown);
+        let effects = update(&mut model, Msg::SelectOrActivate);
+        apply_effects_sync(effects, &mut model, &mut ws);
+    }
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(9)));
+
+    // From a changed file, back opens the unchanged one in Source view at the line left.
+    focus_changed_file(&mut model, &mut ws, "src/shapes.rs");
+    assert_eq!(model.main_view_mode, MainViewMode::Diff);
+    let effects = update(&mut model, Msg::JumpBack);
+    assert!(
+        effects.iter().any(
+            |e| matches!(e, Effect::RequestLoadSource { path, .. } if path == "src/stable.rs")
+        ),
+        "{effects:?}"
+    );
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.focused_path.as_deref(), Some("src/stable.rs"));
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(5)));
+    assert_eq!(model.symbols.path(), Some("src/stable.rs"));
+    assert_eq!(model.pending_jump, None);
+}
+
+#[test]
+fn back_to_a_line_of_the_old_side_leaves_the_source_view_for_the_diff() {
+    use glintdiff_core::store::DiffSide;
+    use glintdiff_tui::state::MainViewMode;
+
+    let dir = setup_symbols_repo();
+    let (mut ws, mut model) = symbols_model(&dir, "src/shapes.rs");
+    // Unified rows: a split row pairs old line 13 with new line 13 and reports the new side.
+    model.diff_layout = DiffLayoutPref::Unified;
+    model.rebuild_diff_rows();
+
+    // Jump to the removed `legacy_scale` (old line 13), then on to `area`.
+    model.focus = FocusPane::Inspector;
+    let _ = update(&mut model, Msg::JumpBottom);
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.current_cursor_line(), (DiffSide::Old, Some(13)));
+    model.focus = FocusPane::Inspector;
+    let _ = update(&mut model, Msg::JumpTop);
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+
+    // In Source view there is no old line 13: line 13 there is another symbol. Back goes to
+    // the diff, where the removed line is.
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+    let effects = update(&mut model, Msg::JumpBack);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.main_view_mode, MainViewMode::Diff);
+    assert_eq!(model.current_cursor_line(), (DiffSide::Old, Some(13)));
+}
+
+#[test]
+fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::store::DiffSide;
+
+    let dir = setup_symbols_repo();
+    let (mut ws, mut model) = symbols_model(&dir, "src/shapes.rs");
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let total = model.symbols.rows().len();
+
+    // `/` is the fuzzy jump everywhere but on the list of this tab.
+    model.focus = FocusPane::Diff;
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    assert!(matches!(model.overlay, Overlay::FuzzyJump { .. }));
+    press(&mut model, &mut ws, KeyCode::Esc);
+    assert_eq!(model.overlay, Overlay::None);
+
+    model.focus = FocusPane::Inspector;
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(model.symbol_filter_has_keyboard());
+
+    // Typing narrows the list and leaves the main pane where it was. Letters that are keys
+    // elsewhere (`r` reloads, `e` opens the editor) are typed.
+    let reading = (model.diff_cursor, model.diff_scroll);
+    type_text(&mut model, &mut ws, "per");
+    assert_eq!(model.symbols.query(), "per");
+    assert_eq!(visible_symbol_names(&model), ["perimeter"]);
+    assert_eq!((model.diff_cursor, model.diff_scroll), reading);
+    assert_eq!(model.focus, FocusPane::Inspector);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("/ per_"), "{screen}");
+    assert!(screen.contains(&format!("1 of {total}")), "{screen}");
+    assert!(screen.contains("fn perimeter L9"), "{screen}");
+    assert!(!screen.contains("fn area L5"), "{screen}");
+
+    // Enter jumps to the first match. The filter stays; the keyboard goes to the code.
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.focus, FocusPane::Diff);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(9)));
+    assert!(!model.symbol_filter_has_keyboard());
+    assert_eq!(model.symbols.query(), "per");
+
+    // Back on the list, Esc clears the filter.
+    model.focus = FocusPane::Inspector;
+    press(&mut model, &mut ws, KeyCode::Esc);
+    assert_eq!(model.symbols.query(), "");
+    assert_eq!(model.symbols.rows().len(), total);
+
+    // The arrows move through the matches while the field has the keyboard; `j` is typed.
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    type_text(&mut model, &mut ws, "a");
+    let matches = visible_symbol_names(&model);
+    assert!(matches.len() > 1, "{matches:?}");
+    press(&mut model, &mut ws, KeyCode::Down);
+    assert_eq!(model.symbols.cursor(), 1);
+    press(&mut model, &mut ws, KeyCode::Up);
+    assert_eq!(model.symbols.cursor(), 0);
+    type_text(&mut model, &mut ws, "j");
+    assert_eq!(model.symbols.query(), "aj");
+    press(&mut model, &mut ws, KeyCode::Backspace);
+    assert_eq!(model.symbols.query(), "a");
+
+    // Esc in the field clears it and hands the keyboard back to the list.
+    press(&mut model, &mut ws, KeyCode::Esc);
+    assert_eq!(model.symbols.query(), "");
+    assert!(!model.symbol_filter_has_keyboard());
+    assert!(model.symbol_list_focused());
+
+    // A kind prefix keeps the rows of that kind.
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    type_text(&mut model, &mut ws, "fn:");
+    assert_eq!(
+        visible_symbol_names(&model),
+        ["area", "perimeter", "diagonal_squared"]
+    );
+    press(&mut model, &mut ws, KeyCode::Esc);
+
+    // The filter is cleared when another file is focused.
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    type_text(&mut model, &mut ws, "area");
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.symbols.query(), "area");
+    focus_changed_file(&mut model, &mut ws, "src/many.rs");
+    assert_eq!(model.symbols.query(), "");
+    assert_eq!(model.symbols.rows().len(), 60);
+}
+
+/// A C# class whose members are of the kinds that have their own label: a constructor on
+/// line 3, a destructor on 4, a property on 5 and a method on 6.
+const INVOICE_CS: &str = "namespace Acme.Platform {\n    class Invoice {\n        public Invoice(int id) {}\n        ~Invoice() {}\n        public decimal Total { get; set; }\n        public void Send() {}\n    }\n}\n";
+
+#[test]
+fn members_are_indented_under_their_type_and_filter_and_jump_by_their_kind() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::store::DiffSide;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("README.md"), "# PROJ-1\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feature/invoice"]);
+    std::fs::write(repo.join("src/Invoice.cs"), INVOICE_CS).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "feat: invoice"]);
+
+    let (mut ws, mut model) = symbols_model(&dir, "src/Invoice.cs");
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        visible_symbol_names(&model),
+        ["Invoice", "Invoice", "~Invoice", "Total", "Send"]
+    );
+
+    // The outline indents the members under their class.
+    let screen = render_to_string(&mut model, 150, 30);
+    let column = |row: &str| {
+        screen
+            .lines()
+            .find_map(|line| line.find(row).map(|byte| line[..byte].chars().count()))
+            .unwrap_or_else(|| panic!("no row {row:?} in\n{screen}"))
+    };
+    let class = column("class Invoice L2");
+    for member in [
+        "ctor Invoice L3",
+        "dtor ~Invoice L4",
+        "prop Total L5",
+        "method Send L6",
+    ] {
+        assert_eq!(column(member), class + 2, "{member}\n{screen}");
+    }
+
+    // A kind prefix keeps the members of that kind, each named with its class, and Enter
+    // jumps to the first.
+    model.focus = FocusPane::Inspector;
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    type_text(&mut model, &mut ws, "prop:");
+    assert_eq!(visible_symbol_names(&model), ["Total"]);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("prop Invoice.Total L5"), "{screen}");
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(5)));
+
+    model.focus = FocusPane::Inspector;
+    press(&mut model, &mut ws, KeyCode::Esc);
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    type_text(&mut model, &mut ws, "dtor:");
+    assert_eq!(visible_symbol_names(&model), ["~Invoice"]);
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(4)));
+
+    model.focus = FocusPane::Inspector;
+    press(&mut model, &mut ws, KeyCode::Esc);
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    type_text(&mut model, &mut ws, "ctor:");
+    assert_eq!(visible_symbol_names(&model), ["Invoice"]);
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(3)));
+}
+
+#[test]
+fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_symbols_repo();
+    let (mut ws, mut model) = symbols_model(&dir, "src/shapes.rs");
+    model.focus = FocusPane::Inspector;
+    let reading = (model.diff_cursor, model.diff_scroll);
+
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    type_text(&mut model, &mut ws, "zzz");
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("No symbols match \"zzz\"."), "{screen}");
+    assert!(screen.contains("0 of 3"), "{screen}");
+    assert!(!screen.contains("fn area L5"), "{screen}");
+
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert!(model.symbol_filter_has_keyboard());
+    assert_eq!(model.focus, FocusPane::Inspector);
+    assert_eq!((model.diff_cursor, model.diff_scroll), reading);
+
+    press(&mut model, &mut ws, KeyCode::Esc);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("~ fn area L5"), "{screen}");
+
+    // A file without symbols says that instead.
+    let effects = update(&mut model, Msg::SymbolFilter(SymbolFilterMsg::Clear));
+    apply_effects_sync(effects, &mut model, &mut ws);
+    model.symbols.show_changed("src/shapes.rs", &[]);
+    // The sentence is longer than the drawer is wide: it wraps instead of being cut.
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(
+        screen.contains("No changed AST symbols in this"),
+        "{screen}"
+    );
+    assert!(screen.contains("│ file."), "{screen}");
+}
+
+#[test]
+fn a_long_symbol_list_draws_the_rows_around_the_cursor() {
+    let dir = setup_symbols_repo();
+    let (_ws, mut model) = symbols_model(&dir, "src/many.rs");
+    assert_eq!(model.symbols.rows().len(), 60);
+    model.focus = FocusPane::Inspector;
+
+    let top = render_to_string(&mut model, 150, 20);
+    assert!(top.contains("fn item_00 L1"), "{top}");
+    assert!(!top.contains("fn item_59 L237"), "{top}");
+
+    let _ = update(&mut model, Msg::JumpBottom);
+    assert_eq!(model.symbols.cursor(), 59);
+    let bottom = render_to_string(&mut model, 150, 20);
+    assert!(bottom.contains("fn item_59 L237"), "{bottom}");
+    assert!(!bottom.contains("fn item_00 L1"), "{bottom}");
+    // The filter row stays above the scrolled list.
+    assert!(
+        bottom.contains("/ Filter   Enter Jump to symbol"),
+        "{bottom}"
+    );
+
+    let _ = update(&mut model, Msg::HalfPageUp(10));
+    assert_eq!(model.symbols.cursor(), 49);
+    let _ = update(&mut model, Msg::JumpTop);
+    assert_eq!(model.symbols.cursor(), 0);
+    let _ = update(&mut model, Msg::HalfPageDown(10));
+    assert_eq!(model.symbols.cursor(), 10);
+}
+
+#[test]
+fn the_help_overlay_lists_the_symbol_list_keys() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help = render_to_string(&mut model, 150, 40);
+    assert!(
+        help.contains(
+            "AST Symbols:  Enter Jump to symbol   / Filter the list (fn: struct: by kind)   Esc Clear filter"
+        ),
+        "{help}"
+    );
+}
+
+// ---- The first frame before the change list, and stats that arrive later -------------------
+
+fn starting_model(ws: &ReviewWorkspace) -> AppModel {
+    AppModel::starting(
+        ws,
+        AppConfig::default(),
+        None,
+        None,
+        true,
+        glintdiff_tui::ColorSupport::TrueColor,
+        &ConfigPaths::default(),
+    )
+    .unwrap()
+}
+
+/// The change list as the worker sends it: rows first, stats still to come.
+fn change_list_arrives(model: &mut AppModel, ws: &ReviewWorkspace) -> Vec<Effect> {
+    let (entries, summary) = ws.load_change_list().unwrap();
+    assert!(
+        summary.pending_stats > 0,
+        "the scenario needs rows without stats"
+    );
+    model.reload_seq += 1;
+    update(
+        model,
+        Msg::WorkerReloaded {
+            seq: model.reload_seq,
+            context: Box::new(ws.context.clone()),
+            session_id: ws.session.id,
+            entries,
+            summary,
+            all_comments: Vec::new(),
+            external: Box::default(),
+        },
+    )
+}
+
+#[test]
+fn the_first_frame_comes_before_the_change_list_and_stats_fill_in_place() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // Nothing is listed, diffed or highlighted to build the model: the first frame says so.
+    let mut model = starting_model(&ws);
+    assert!(model.changes_loading);
+    assert!(model.entries.is_empty() && model.focused.is_none());
+    let first = render_to_string(&mut model, 140, 30);
+    assert!(first.contains("Listing changes…"), "{first}");
+    assert!(!first.contains("calc.rs"));
+
+    // The list arrives: rows with a mark where their line counts will be, the first file
+    // asked for, then the stats of the rows in view.
+    let effects = change_list_arrives(&mut model, &ws);
+    assert!(!model.changes_loading);
+    assert!(matches!(
+        &effects[..],
+        [Effect::RequestLoadFile { stat, .. }, Effect::RequestStats { stats, .. }]
+            if stat.path == "src/calc.rs" && stats.len() == model.entries.len()
+    ));
+    assert_eq!(model.selected_path(), Some("src/calc.rs"));
+    let listed = render_to_string(&mut model, 140, 30);
+    assert!(listed.contains("src/calc.rs …"), "{listed}");
+    assert!(listed.contains("tests/calc_test.rs …"), "{listed}");
+    assert!(listed.contains("+0 -0 …"), "{listed}");
+    assert!(!listed.contains("Listing changes"));
+
+    // The answers arrive. No row moves, appears or disappears, and the cursor stays.
+    let rows = model.nav_rows.clone();
+    let cursor = (model.nav_cursor, model.nav_scroll);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.summary.pending_stats, 0);
+    assert_eq!(model.nav_rows, rows);
+    assert_eq!((model.nav_cursor, model.nav_scroll), cursor);
+
+    // What is on screen now is what a start that waited for everything shows.
+    let filled = render_to_string(&mut model, 140, 30);
+    let mut waited = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert_eq!(filled, render_to_string(&mut waited, 140, 30));
+    assert!(filled.contains("src/calc.rs +1 -1"), "{filled}");
+}
+
+#[test]
+fn stats_of_another_list_are_dropped_and_a_failed_batch_is_not_asked_again() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = starting_model(&ws);
+    let effects = change_list_arrives(&mut model, &ws);
+    let Some(Effect::RequestStats { seq, stats }) = effects.into_iter().last() else {
+        panic!("the stats are asked for");
+    };
+    let mut done = stats.clone();
+    ws.complete_stats(&mut done).unwrap();
+
+    // An answer to the request of an earlier list changes nothing.
+    let effects = update(
+        &mut model,
+        Msg::WorkerStatsCompleted {
+            seq: seq - 1,
+            stats: done.clone(),
+            error: None,
+        },
+    );
+    assert!(effects.is_empty());
+    assert_eq!(model.summary.pending_stats, stats.len());
+
+    // An answer with a row that could not be read: the rows that could are filled in, the
+    // reviewer is told, and the same rows are not asked for again.
+    let mut partly = done.clone();
+    partly[0] = stats[0].clone();
+    let effects = update(
+        &mut model,
+        Msg::WorkerStatsCompleted {
+            seq,
+            stats: partly,
+            error: Some("permission denied".into()),
+        },
+    );
+    assert!(effects.is_empty());
+    assert_eq!(model.summary.pending_stats, 1);
+    let message = model.status_message.clone().unwrap();
+    assert!(message.contains("permission denied"), "{message}");
+}
+
+#[test]
+fn a_file_is_marked_with_the_row_of_what_is_loaded_never_a_pending_one() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = starting_model(&ws);
+    let effects = change_list_arrives(&mut model, &ws);
+
+    // The cursor's file is neither loaded nor counted yet: marking waits, and says so.
+    assert!(update(&mut model, Msg::ToggleFileReviewed).is_empty());
+    let message = model.status_message.take().unwrap();
+    assert!(
+        message.contains("Still counting the changes of src/calc.rs"),
+        "{message}"
+    );
+    assert!(update(&mut model, Msg::CycleFileStatus).is_empty());
+    assert!(model.status_message.take().is_some());
+
+    // The file arrives; the list's row for it is still pending. Marking uses the row of the
+    // view, which has the stats of what was loaded.
+    let load: Vec<Effect> = effects
+        .into_iter()
+        .filter(|e| matches!(e, Effect::RequestLoadFile { .. }))
+        .collect();
+    apply_effects_sync(load, &mut model, &mut ws);
+    let listed = model.selected_entry().unwrap().stat.clone();
+    assert!(listed.stats_pending);
+    let effects = update(&mut model, Msg::ToggleFileReviewed);
+    let [Effect::PersistFileStatus { stat, status }] = &effects[..] else {
+        panic!("the file is marked: {effects:?}");
+    };
+    assert_eq!(*status, ReviewStatus::Reviewed);
+    assert!(!stat.stats_pending);
+    assert_eq!(stat.net_diff_hash.len(), 64);
+
+    // Stored and listed again: reviewed.
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let entry = model
+        .entries
+        .iter()
+        .find(|e| e.stat.path == "src/calc.rs")
+        .unwrap();
+    assert_eq!(entry.status, glintdiff_core::store::DerivedStatus::Reviewed);
+}
+
+#[test]
+fn the_order_by_size_of_change_is_settled_once_when_all_stats_are_in() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = starting_model(&ws);
+    let effects = change_list_arrives(&mut model, &ws);
+    model.nav_mode = NavViewMode::FlatChurn;
+    model.rebuild_nav_rows();
+    let paths = |model: &AppModel| -> Vec<String> {
+        model
+            .nav_rows
+            .iter()
+            .filter_map(|row| match row {
+                NavRow::File { entry_idx, .. } => Some(model.entries[*entry_idx].stat.path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    // Without stats every file is as large as the next: the order is by path.
+    assert_eq!(
+        paths(&model),
+        ["Cargo.lock", "src/calc.rs", "tests/calc_test.rs"]
+    );
+    let last = model.nav_rows.len() - 1;
+    model.nav_cursor = last;
+    assert_eq!(model.selected_path(), Some("tests/calc_test.rs"));
+
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.summary.pending_stats, 0);
+    assert_eq!(
+        paths(&model),
+        ["tests/calc_test.rs", "src/calc.rs", "Cargo.lock"]
+    );
+    // The cursor is on the file it was on.
+    assert_eq!(model.selected_path(), Some("tests/calc_test.rs"));
+}
+
+#[test]
+fn a_list_loaded_again_keeps_its_line_counts_on_screen() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = starting_model(&ws);
+    let effects = change_list_arrives(&mut model, &ws);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let settled = render_to_string(&mut model, 140, 30);
+    assert!(settled.contains("src/calc.rs +1 -1"), "{settled}");
+
+    // The list is loaded again, as after every mark and comment. Its rows arrive without
+    // stats again, and keep showing what they had: nothing blinks to a placeholder.
+    let effects = change_list_arrives(&mut model, &ws);
+    assert!(model.entries.iter().all(|e| e.stat.stats_pending));
+    let reloaded = render_to_string(&mut model, 140, 30);
+    assert!(reloaded.contains("src/calc.rs +1 -1"), "{reloaded}");
+    assert!(reloaded.contains("tests/calc_test.rs +4 -0"), "{reloaded}");
+    assert!(reloaded.contains("+6 -1 "), "{reloaded}");
+    assert!(!reloaded.contains('…'), "{reloaded}");
+    // They are still asked for, and a row in that state is not marked.
+    assert!(matches!(effects.last(), Some(Effect::RequestStats { stats, .. }) if stats.len() == 3));
+
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.summary.pending_stats, 0);
+    assert_eq!(render_to_string(&mut model, 140, 30), settled);
+}
+
+#[test]
+fn a_start_whose_change_list_fails_stops_saying_that_it_is_listing() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = starting_model(&ws);
+    assert!(render_to_string(&mut model, 140, 30).contains("Listing changes…"));
+
+    let _ = update(&mut model, Msg::WorkerError("database is locked".into()));
+    let frame = render_to_string(&mut model, 140, 30);
+    assert!(!frame.contains("Listing changes…"), "{frame}");
+    assert!(frame.contains("database is locked"), "{frame}");
+}
+
+#[test]
+fn a_row_that_keeps_its_counts_while_they_are_computed_again_is_not_marked() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = starting_model(&ws);
+    let effects = change_list_arrives(&mut model, &ws);
+    apply_effects_sync(effects, &mut model, &mut ws);
+
+    // Loaded again: the rows show the counts they had and are pending. The cursor moves to
+    // a file that is not the one in the pane.
+    let _ = change_list_arrives(&mut model, &ws);
+    let other = model
+        .nav_rows
+        .iter()
+        .position(|row| matches!(row, NavRow::File { entry_idx, .. } if model.entries[*entry_idx].stat.path == "tests/calc_test.rs"))
+        .expect("the test file's row");
+    model.nav_cursor = other;
+    let row = model.selected_entry().unwrap().stat.clone();
+    assert!(row.stats_pending && row.has_counts());
+    assert_eq!(model.focused.as_ref().unwrap().stat.path, "src/calc.rs");
+
+    // The hash it shows is the one from before: it is not stored.
+    assert!(update(&mut model, Msg::ToggleFileReviewed).is_empty());
+    let message = model.status_message.take().unwrap();
+    assert!(
+        message.contains("Still counting the changes of tests/calc_test.rs"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_hunk_comment_sits_under_the_header_of_the_hunk_whose_hash_it_carries() {
+    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let focused = model.focused.as_ref().unwrap();
+    assert_eq!(focused.stat.path, "src/calc.rs");
+    let hunk_hash = focused.diff.hunks[0].hunk_hash.clone();
+
+    // A comment on a hunk as a whole: no line, the hash of the hunk. No gesture of either app
+    // stores one (`c` on a hunk's header stores a comment on the hunk's first line), so they
+    // are written to the store here.
+    let add = |hash: &str, body: &str| {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("src/calc.rs".into()),
+                anchor_kind: AnchorKind::Hunk,
+                side: DiffSide::New,
+                start_line: None,
+                end_line: None,
+                hunk_hash: Some(hash.into()),
+                tag: CommentTag::Question,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap()
+            .id
+    };
+    let on_hunk = add(&hunk_hash, "Why saturate here?");
+    let on_no_hunk = add(
+        "the hash of no hunk of this file",
+        "About a hunk that is gone",
+    );
+
+    // The comments in the pane, each with the row above it.
+    let in_pane = |model: &AppModel| -> Vec<(i64, bool)> {
+        let rows = &model.diff_rows;
+        (0..rows.len())
+            .filter_map(|at| match &rows[at] {
+                DiffVisualRow::InlineComment { comment } => Some((
+                    comment.id,
+                    at > 0 && matches!(rows[at - 1], DiffVisualRow::HunkHeader { .. }),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Under the header of its hunk in both layouts. A comment whose hash no hunk has is not
+    // in the pane; it is still a comment of the review.
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    for layout in [DiffLayoutPref::SideBySide, DiffLayoutPref::Unified] {
+        model.diff_layout = layout;
+        model.rebuild_diff_rows();
+        assert_eq!(in_pane(&model), [(on_hunk, true)], "{layout:?}");
+    }
+    let listed: Vec<i64> = model.all_comments.iter().map(|c| c.id).collect();
+    assert!(listed.contains(&on_hunk) && listed.contains(&on_no_hunk));
+    model.inspector_open = false;
+    let screen = render_to_string(&mut model, 150, 32);
+    assert!(screen.contains("Why saturate here?"), "{screen}");
+    assert!(!screen.contains("About a hunk that is gone"), "{screen}");
+
+    // The hunk is edited: its lines are other lines, so its hash is another one and the
+    // comment has no hunk to sit under. It stays a comment of the review.
+    std::fs::write(
+        dir.path().join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a.wrapping_add(b)\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+    )
+    .unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert_eq!(model.focused.as_ref().unwrap().stat.path, "src/calc.rs");
+    assert_ne!(
+        model.focused.as_ref().unwrap().diff.hunks[0].hunk_hash,
+        hunk_hash
+    );
+    assert_eq!(in_pane(&model), []);
+    assert!(model.all_comments.iter().any(|c| c.id == on_hunk));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Comments on a file without lines, and where a new comment is anchored
+// ---------------------------------------------------------------------------------------------
+
+/// Opens the composer as `c` does, checks where the comment will be anchored, types `text`
+/// and saves it.
+fn comment_as_anchored(
+    model: &mut AppModel,
+    ws: &mut ReviewWorkspace,
+    text: &str,
+    expected: (
+        glintdiff_core::store::AnchorKind,
+        glintdiff_core::store::DiffSide,
+        Option<u32>,
+    ),
+) {
+    let _ = update(model, Msg::OpenCommentComposer);
+    let Overlay::CommentComposer {
+        anchor_kind,
+        side,
+        start_line,
+        ..
+    } = &model.overlay
+    else {
+        panic!("no composer: {:?}", model.status_message);
+    };
+    assert_eq!((*anchor_kind, *side, *start_line), expected, "{text}");
+    for ch in text.chars() {
+        let _ = update(model, Msg::OverlayChar(ch));
+    }
+    let effects = update(model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, model, ws);
+}
+
+/// How often `needle` is on screen.
+fn times_shown(screen: &str, needle: &str) -> usize {
+    screen.matches(needle).count()
+}
+
+#[test]
+fn a_file_without_lines_lists_its_comments_under_the_notice_and_is_commented_as_a_file() {
+    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+
+    let dir = setup_preview_repo();
+    // A text file over the size cap.
+    let big: String = (0..30_000)
+        .map(|i| format!("line {i:05} {}\n", "x".repeat(70)))
+        .collect();
+    assert!(big.len() > glintdiff_core::MAX_FILE_BYTES);
+    std::fs::write(dir.path().join("big.txt"), big).unwrap();
+    let (mut ws, mut model) = preview_model(&dir);
+    // What an earlier version stored when `c` was pressed on such a file: line 1.
+    for path in ["assets/broken.png", "big.txt"] {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some(path.into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(1),
+                end_line: Some(1),
+                hunk_hash: None,
+                tag: CommentTag::Nit,
+                body: format!("stored on line 1 of {path}"),
+                snippet: None,
+            })
+            .unwrap();
+    }
+    let file = (AnchorKind::File, DiffSide::New, None);
+
+    // A binary file: the comment is about the file, and all of its comments are listed.
+    focus_changed_file(&mut model, &mut ws, "assets/broken.png");
+    comment_as_anchored(&mut model, &mut ws, "on the binary file", file);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("Binary file ("), "{screen}");
+    assert_eq!(times_shown(&screen, "on the binary file"), 1, "{screen}");
+    assert_eq!(
+        times_shown(&screen, "stored on line 1 of assets/broken.png"),
+        1,
+        "{screen}"
+    );
+    // With the cursor on a comment the next one is about the file too.
+    model.diff_cursor = model.diff_rows.len() - 1;
+    assert!(model.diff_rows[model.diff_cursor].is_comment());
+    comment_as_anchored(&mut model, &mut ws, "a second one", file);
+
+    // A file over the size cap, before it is loaded whole: the same.
+    focus_changed_file(&mut model, &mut ws, "big.txt");
+    comment_as_anchored(&mut model, &mut ws, "on the large file", file);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("Large file truncated"), "{screen}");
+    assert_eq!(times_shown(&screen, "on the large file"), 1, "{screen}");
+    assert_eq!(
+        times_shown(&screen, "stored on line 1 of big.txt"),
+        1,
+        "{screen}"
+    );
+    assert!(!screen.contains("on the binary file"), "{screen}");
+
+    // Loaded whole it has lines: the file comment is above them, the other under line 1.
+    let effects = update(&mut model, Msg::ForceLoadLargeFile);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let body = |row: &DiffVisualRow| match row {
+        DiffVisualRow::InlineComment { comment } => Some(comment.body.clone()),
+        _ => None,
+    };
+    let rows = &model.diff_rows;
+    assert_eq!(body(&rows[0]).as_deref(), Some("on the large file"));
+    let line_1 = rows
+        .iter()
+        .position(|row| {
+            matches!(row, DiffVisualRow::UnifiedLine { line, .. } if line.new_line == Some(1))
+                || matches!(row, DiffVisualRow::SplitRow { row, .. }
+                    if row.right.as_ref().and_then(|l| l.new_line) == Some(1))
+        })
+        .expect("line 1 has a row");
+    assert_eq!(
+        body(&rows[line_1 + 1]).as_deref(),
+        Some("stored on line 1 of big.txt")
+    );
+    assert_eq!(rows.iter().filter_map(body).count(), 2);
+}
+
+/// A repository whose branch edits lines 10 and 40 of a 60-line file: two hunks, with hidden
+/// lines before, between and after them.
+fn setup_two_hunk_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let text = |edited: bool| -> String {
+        (1..=60)
+            .map(|n| {
+                if edited && (n == 10 || n == 40) {
+                    format!("changed {n}\n")
+                } else {
+                    format!("line {n}\n")
+                }
+            })
+            .collect()
+    };
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("notes.txt"), text(false)).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/anchors"]);
+    std::fs::write(repo.join("notes.txt"), text(true)).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "edit two lines"]);
+    dir
+}
+
+#[test]
+fn a_comment_is_anchored_to_the_line_its_row_belongs_to_never_to_line_1() {
+    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+
+    let dir = setup_two_hunk_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+    let hunk_hashes: Vec<String> = model
+        .focused
+        .as_ref()
+        .unwrap()
+        .diff
+        .hunks
+        .iter()
+        .map(|h| h.hunk_hash.clone())
+        .collect();
+    assert_eq!(hunk_hashes.len(), 2);
+    let second_hunk_start = model.focused.as_ref().unwrap().diff.hunks[1].new_start;
+    assert!(second_hunk_start > 1);
+
+    // One comment of each kind a row can show: on the file, on a hunk, on a line of the new
+    // side and on a line of the old side.
+    let store = |anchor_kind, side, line: Option<u32>, hunk: Option<usize>, body: &str| {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("notes.txt".into()),
+                anchor_kind,
+                side,
+                start_line: line,
+                end_line: line,
+                hunk_hash: hunk.map(|h| hunk_hashes[h].clone()),
+                tag: CommentTag::Change,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap();
+    };
+    store(
+        AnchorKind::File,
+        DiffSide::New,
+        None,
+        None,
+        "about the file",
+    );
+    store(
+        AnchorKind::Hunk,
+        DiffSide::New,
+        None,
+        Some(1),
+        "about hunk 2",
+    );
+    store(
+        AnchorKind::Line,
+        DiffSide::New,
+        Some(41),
+        Some(1),
+        "on new 41",
+    );
+    store(
+        AnchorKind::Line,
+        DiffSide::Old,
+        Some(40),
+        Some(1),
+        "on old 40",
+    );
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+
+    let comment_row = |model: &AppModel, body: &str| {
+        model
+            .diff_rows
+            .iter()
+            .position(|row| {
+                matches!(row, DiffVisualRow::InlineComment { comment } if comment.body == body)
+            })
+            .unwrap_or_else(|| panic!("no row for {body:?}"))
+    };
+    let gaps = |model: &AppModel| -> Vec<usize> {
+        model
+            .diff_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| matches!(row, DiffVisualRow::ExpandGap { .. }))
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let hunk_of = |model: &AppModel| match &model.overlay {
+        Overlay::CommentComposer { hunk_hash, .. } => hunk_hash.clone(),
+        _ => None,
+    };
+    let anchor_at = |model: &mut AppModel, row: usize| {
+        model.diff_cursor = row;
+        let _ = update(model, Msg::OpenCommentComposer);
+        let Overlay::CommentComposer {
+            anchor_kind,
+            side,
+            start_line,
+            ..
+        } = &model.overlay
+        else {
+            panic!("no composer");
+        };
+        let anchor = (*anchor_kind, *side, *start_line);
+        let hunk = hunk_of(model);
+        let _ = update(model, Msg::OverlayCancel);
+        (anchor, hunk)
+    };
+
+    let at_comment = |model: &mut AppModel, body: &str| {
+        let row = comment_row(model, body);
+        anchor_at(model, row)
+    };
+
+    for layout in [DiffLayoutPref::Unified, DiffLayoutPref::SideBySide] {
+        model.diff_layout = layout;
+        model.rebuild_diff_rows();
+        let label = format!("{layout:?}");
+
+        // A file comment at the top belongs to the file.
+        assert_eq!(
+            at_comment(&mut model, "about the file"),
+            ((AnchorKind::File, DiffSide::New, None), None),
+            "{label}"
+        );
+        // A comment on a hunk belongs to the hunk's header: the hunk's first line.
+        assert_eq!(
+            at_comment(&mut model, "about hunk 2"),
+            (
+                (AnchorKind::Line, DiffSide::New, Some(second_hunk_start)),
+                Some(hunk_hashes[1].clone())
+            ),
+            "{label}"
+        );
+        // A comment under a line belongs to that line, on its side.
+        assert_eq!(
+            at_comment(&mut model, "on new 41"),
+            (
+                (AnchorKind::Line, DiffSide::New, Some(41)),
+                Some(hunk_hashes[1].clone())
+            ),
+            "{label}"
+        );
+        assert_eq!(
+            at_comment(&mut model, "on old 40"),
+            (
+                (AnchorKind::Line, DiffSide::Old, Some(40)),
+                Some(hunk_hashes[1].clone())
+            ),
+            "{label}"
+        );
+
+        // The rows that expand hidden lines: the first line of the hunk below, and for the
+        // one after the last hunk the last line above it.
+        let gaps = gaps(&model);
+        assert_eq!(
+            gaps.len(),
+            3,
+            "{label}: before, between and after the hunks"
+        );
+        let hunks = model.focused.as_ref().unwrap().diff.hunks.clone();
+        let first_line = |h: usize| hunks[h].new_start;
+        let last_line = |h: usize| hunks[h].new_start + hunks[h].new_count - 1;
+        assert_eq!(
+            anchor_at(&mut model, gaps[0]),
+            (
+                (AnchorKind::Line, DiffSide::New, Some(first_line(0))),
+                Some(hunk_hashes[0].clone())
+            ),
+            "{label}"
+        );
+        assert_eq!(
+            anchor_at(&mut model, gaps[1]),
+            (
+                (AnchorKind::Line, DiffSide::New, Some(first_line(1))),
+                Some(hunk_hashes[1].clone())
+            ),
+            "{label}"
+        );
+        assert_eq!(
+            anchor_at(&mut model, gaps[2]),
+            (
+                (AnchorKind::Line, DiffSide::New, Some(last_line(1))),
+                Some(hunk_hashes[1].clone())
+            ),
+            "{label}"
+        );
+        assert!(first_line(0) > 1, "none of these is line 1");
+
+        // A line and a hunk header are what they were.
+        let header = model
+            .diff_rows
+            .iter()
+            .position(|row| matches!(row, DiffVisualRow::HunkHeader { hunk_index: 1, .. }))
+            .unwrap();
+        assert_eq!(
+            anchor_at(&mut model, header),
+            (
+                (AnchorKind::Line, DiffSide::New, Some(second_hunk_start)),
+                Some(hunk_hashes[1].clone())
+            ),
+            "{label}"
+        );
+        assert_eq!(
+            anchor_at(&mut model, header + 1).0,
+            (AnchorKind::Line, DiffSide::New, Some(second_hunk_start)),
+            "{label}: the row after a header is its first line or its comment"
+        );
+    }
+
+    // In the Source view a line is a line of the file.
+    model.load_source_sync(&ws, "notes.txt", false).unwrap();
+    assert_eq!(
+        anchor_at(&mut model, 6),
+        ((AnchorKind::Line, DiffSide::New, Some(7)), None)
+    );
+}
+
+#[test]
+fn an_image_preview_says_that_the_file_has_comments_and_keeps_the_count() {
+    use glintdiff_core::store::{AnchorKind, DiffSide};
+    use glintdiff_tui::graphics::GraphicsProtocol;
+
+    let dir = setup_preview_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    model.preview.graphics = Some(GraphicsProtocol::Kitty);
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    assert!(model.preview.active);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(!screen.contains("on this file"), "{screen}");
+    let slots_without_note = model.preview.image_slots.clone();
+
+    // A comment written from the preview is about the file, and the preview stays up.
+    comment_as_anchored(
+        &mut model,
+        &mut ws,
+        "too large for an icon",
+        (AnchorKind::File, DiffSide::New, None),
+    );
+    assert!(model.preview.active);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(
+        screen.contains("1 comment on this file · M to read"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("too large for an icon"),
+        "the preview shows the picture only: {screen}"
+    );
+    // The note takes a row of its own; the pictures keep clear of it.
+    let slots = model.preview.image_slots.clone();
+    assert_eq!(slots.len(), slots_without_note.len());
+    for (with, without) in slots.iter().zip(&slots_without_note) {
+        assert_eq!(with.area.y, without.area.y + 1);
+        assert_eq!(with.area.bottom(), without.area.bottom());
+    }
+
+    // The count follows the comments: addressed is still a comment, resolved is said, and a
+    // second comment is counted.
+    let first = model.all_comments[0].id;
+    ws.store.mark_comment_addressed(first).unwrap();
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    assert!(model.preview.active);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(
+        screen.contains("1 comment on this file · M to read"),
+        "{screen}"
+    );
+    apply_effects_sync(
+        vec![Effect::ResolveComment { comment_id: first }],
+        &mut model,
+        &mut ws,
+    );
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(
+        screen.contains("1 comment on this file, 1 resolved · M to read"),
+        "{screen}"
+    );
+    comment_as_anchored(
+        &mut model,
+        &mut ws,
+        "and the old one was red",
+        (AnchorKind::File, DiffSide::New, None),
+    );
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(
+        screen.contains("2 comments on this file, 1 resolved · M to read"),
+        "{screen}"
+    );
+
+    // `M` leads to them: the placeholder, with both under it.
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(!model.preview.active);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("Binary file ("), "{screen}");
+    assert_eq!(times_shown(&screen, "too large for an icon"), 1, "{screen}");
+    assert_eq!(
+        times_shown(&screen, "and the old one was red"),
+        1,
+        "{screen}"
+    );
+    assert!(!screen.contains("on this file"), "{screen}");
+
+    // The Source view shows a file without its comments in either form: no note there.
+    let _ = update(&mut model, Msg::TogglePreview);
+    model
+        .load_source_sync(&ws, "assets/logo.png", false)
+        .unwrap();
+    assert!(model.preview.active);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(!screen.contains("on this file"), "{screen}");
+}
+
+#[test]
+fn a_comment_is_refused_while_the_pane_still_shows_another_file() {
+    use glintdiff_core::store::{AnchorKind, DiffSide};
+
+    let dir = setup_preview_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    focus_changed_file(&mut model, &mut ws, "GUIDE.md");
+    // The cursor on a line of the file in the pane.
+    model.diff_cursor = model
+        .diff_rows
+        .iter()
+        .rposition(|row| {
+            matches!(
+                row,
+                DiffVisualRow::UnifiedLine { .. } | DiffVisualRow::SplitRow { .. }
+            )
+        })
+        .expect("the diff has line rows");
+    let (_, line, _) = model.comment_anchor();
+    assert!(line.is_some_and(|n| n > 1), "{line:?}");
+
+    // The selection moves at once; the pane follows when the worker has answered.
+    model.focus = FocusPane::Files;
+    model.nav_mode = NavViewMode::FlatPath;
+    model.rebuild_nav_rows();
+    let mut pending = update(&mut model, Msg::JumpTop);
+    for _ in 0..model.nav_rows.len() {
+        if model.focused_path.as_deref() != Some("GUIDE.md") {
+            break;
+        }
+        pending = update(&mut model, Msg::MoveDown);
+    }
+    let selected = model.focused_path.clone().expect("a file is selected");
+    assert_ne!(selected, "GUIDE.md");
+    assert_eq!(model.shown_path(), Some("GUIDE.md"));
+
+    // The line under the cursor is a line of GUIDE.md: no comment on the selected file.
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(format!("Still loading {selected}.").as_str())
+    );
+    assert!(
+        ws.store
+            .list_comments(ws.session.id, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Once the file is in the pane the comment is anchored in it.
+    apply_effects_sync(pending, &mut model, &mut ws);
+    assert_eq!(model.shown_path(), Some(selected.as_str()));
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    let Overlay::CommentComposer {
+        path,
+        anchor_kind,
+        side,
+        start_line,
+        ..
+    } = &model.overlay
+    else {
+        panic!("no composer: {:?}", model.status_message);
+    };
+    assert_eq!(path.as_deref(), Some(selected.as_str()));
+    // The files beside GUIDE.md are images: no lines, so the comment is about the file.
+    assert_eq!(
+        (*anchor_kind, *side, *start_line),
+        (AnchorKind::File, DiffSide::New, None)
+    );
+}
+
+#[test]
+fn a_comment_on_the_hunk_of_a_deleted_file_is_on_a_line_of_the_old_side() {
+    use glintdiff_core::store::{AnchorKind, DiffSide};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("gone.txt"), "first\nsecond\nthird\n").unwrap();
+    std::fs::write(repo.join("kept.txt"), "kept\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/remove"]);
+    git(repo, &["rm", "gone.txt"]);
+    git(repo, &["commit", "-m", "remove a file"]);
+
+    let (mut ws, mut model) = preview_model(&dir);
+    for layout in [DiffLayoutPref::Unified, DiffLayoutPref::SideBySide] {
+        focus_changed_file(&mut model, &mut ws, "gone.txt");
+        model.diff_layout = layout;
+        model.rebuild_diff_rows();
+        let hunk = model.focused.as_ref().unwrap().diff.hunks[0].clone();
+        // The new side of the hunk has no line: line 1 there is a line no row shows.
+        assert_eq!((hunk.new_start, hunk.new_count), (0, 0));
+
+        model.diff_cursor = model
+            .diff_rows
+            .iter()
+            .position(|row| matches!(row, DiffVisualRow::HunkHeader { .. }))
+            .expect("the hunk has a header");
+        let body = format!("why is this gone ({layout:?})");
+        comment_as_anchored(
+            &mut model,
+            &mut ws,
+            &body,
+            (AnchorKind::Line, DiffSide::Old, Some(1)),
+        );
+        // It is shown in the diff, under the line it is on.
+        let rows = &model.diff_rows;
+        let at = rows
+            .iter()
+            .position(
+                |row| matches!(row, DiffVisualRow::InlineComment { comment } if comment.body == body),
+            )
+            .unwrap_or_else(|| panic!("{body:?} has no row"));
+        let about = rows[..at]
+            .iter()
+            .rev()
+            .find(|row| !row.is_comment())
+            .unwrap();
+        let old_line = match about {
+            DiffVisualRow::UnifiedLine { line, .. } => line.old_line,
+            DiffVisualRow::SplitRow { row, .. } => row.left.as_ref().and_then(|l| l.old_line),
+            other => panic!("the comment follows {other:?}"),
+        };
+        assert_eq!(old_line, Some(1), "{layout:?}");
+    }
+}
+
+#[test]
+fn a_comment_from_another_pane_is_on_the_line_a_markdown_preview_shows() {
+    use glintdiff_core::store::{AnchorKind, DiffSide};
+
+    let dir = setup_preview_repo();
+    let mut long = String::from("# Long\n\n");
+    for n in 1..=60 {
+        long.push_str(&format!("Paragraph {n}.\n\n"));
+    }
+    std::fs::write(dir.path().join("LONG.md"), &long).unwrap();
+    let (ws, mut model) = preview_model(&dir);
+    model.load_source_sync(&ws, "LONG.md", false).unwrap();
+    model.focus = FocusPane::Diff;
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(model.preview.active);
+    let _ = render_to_string(&mut model, 120, 30);
+    // The reader scrolls the preview; the cursor of the text it covers stays where it was.
+    for _ in 0..3 {
+        let _ = update(&mut model, Msg::HalfPageDown(10));
+    }
+    let _ = render_to_string(&mut model, 120, 30);
+    let top = model.preview.top_source_line().expect("a Markdown preview");
+    assert!(top > 20, "{top}");
+    let (_, hidden_cursor_line, _) = model.comment_anchor();
+    assert_ne!(hidden_cursor_line, Some(top));
+
+    // `c` with the keyboard in the file navigator: the line at the top of the preview, not
+    // the line the hidden cursor was left on.
+    model.focus = FocusPane::Files;
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    let Overlay::CommentComposer {
+        anchor_kind,
+        side,
+        start_line,
+        ..
+    } = &model.overlay
+    else {
+        panic!("no composer: {:?}", model.status_message);
+    };
+    assert_eq!(
+        (*anchor_kind, *side, *start_line),
+        (AnchorKind::Line, DiffSide::New, Some(top))
+    );
+}
+
+// ----- "Load anyway" holds through reloads ---------------------------------------------------
+
+/// The text of a file over the load limit: numbered lines, with `marks` written into the lines
+/// of those numbers.
+fn large_text(marks: &[(usize, &str)]) -> String {
+    let lines = glintdiff_core::MAX_FILE_BYTES / 40 + 2_000;
+    let mut text = String::with_capacity(lines * 42);
+    for n in 1..=lines {
+        match marks.iter().find(|(line, _)| *line == n) {
+            Some((_, mark)) => text.push_str(&format!("line {n:07} {mark}\n")),
+            None => text.push_str(&format!("line {n:07} of a file over the load limit\n")),
+        }
+    }
+    assert!(text.len() > glintdiff_core::MAX_FILE_BYTES);
+    text
+}
+
+/// A repository whose branch changes two files over the load limit (`big.txt` in two places
+/// far apart, `other.txt`) and a small one, next to a file over the limit it does not touch
+/// (`untouched.txt`).
+fn setup_large_file_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("big.txt"), large_text(&[])).unwrap();
+    std::fs::write(repo.join("other.txt"), large_text(&[])).unwrap();
+    std::fs::write(repo.join("untouched.txt"), large_text(&[])).unwrap();
+    std::fs::write(repo.join("small.txt"), "one\ntwo\nthree\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    git(repo, &["checkout", "-b", "feat/large"]);
+    std::fs::write(
+        repo.join("big.txt"),
+        large_text(&[(100, "changed near the top"), (40_000, "changed far down")]),
+    )
+    .unwrap();
+    std::fs::write(repo.join("other.txt"), large_text(&[(7, "changed")])).unwrap();
+    std::fs::write(repo.join("small.txt"), "one\n2\nthree\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "feat: change the large files"]);
+    dir
+}
+
+/// Whether the main pane shows the notice of a file that was cut off at the load limit.
+fn pane_is_truncated(model: &AppModel) -> bool {
+    model
+        .diff_rows
+        .iter()
+        .any(|row| matches!(row, DiffVisualRow::Notice { text } if text.contains("load anyway")))
+}
+
+/// Opens the large-file repository with `big.txt` in the diff pane, loaded whole with `L`, and
+/// the cursor on its second hunk, some rows below the top of the pane.
+fn large_file_loaded_whole(dir: &tempfile::TempDir) -> (ReviewWorkspace, AppModel) {
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+    select_changed_row(&mut model, &mut ws, "big.txt");
+    model.focus = FocusPane::Diff;
+    assert!(pane_is_truncated(&model), "{:?}", model.diff_rows);
+
+    let effects = update(&mut model, Msg::ForceLoadLargeFile);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!pane_is_truncated(&model));
+    assert_eq!(model.focused.as_ref().unwrap().diff.hunks.len(), 2);
+
+    // Onto a line of the second hunk, with the pane scrolled so it is not the top row.
+    let second_hunk = model
+        .diff_rows
+        .iter()
+        .position(|row| matches!(row, DiffVisualRow::HunkHeader { hunk_index: 1, .. }))
+        .unwrap();
+    model.diff_cursor = second_hunk + 4;
+    model.diff_scroll = second_hunk + 2;
+    assert_eq!(model.current_hunk_index(), Some(1));
+    (ws, model)
+}
+
+/// Where the reader is in the main pane: the cursor's row, the top row of the pane, and what
+/// the cursor's row shows.
+fn reading_position(model: &AppModel) -> (usize, usize, String) {
+    (
+        model.diff_cursor,
+        model.diff_scroll,
+        format!("{:?}", model.diff_rows[model.diff_cursor]),
+    )
+}
+
+#[test]
+fn load_anyway_holds_through_a_comment_a_resolve_and_a_mark() {
+    let dir = setup_large_file_repo();
+    let (mut ws, mut model) = large_file_loaded_whole(&dir);
+    let rows = model.diff_rows.len();
+    let before = reading_position(&model);
+
+    // A comment on the cursor's line. Storing it reloads the review.
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    for ch in "Why here?".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.all_comments.len(), 1);
+    assert!(!pane_is_truncated(&model), "after a comment");
+    // The comment is two more rows (its heading and its one line of text), below the cursor's
+    // line: the reader's rows are where they were.
+    assert_eq!(model.diff_rows.len(), rows + 2);
+    assert_eq!(reading_position(&model), before, "after a comment");
+    // It is under its line, as in any file that has lines, and not listed under a notice.
+    assert!(matches!(
+        &model.diff_rows[model.diff_cursor + 1],
+        DiffVisualRow::InlineComment { comment } if comment.body == "Why here?"
+    ));
+
+    // Resolving it, from the Comments tab.
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.inspector_cursor = 0;
+    model.focus = FocusPane::Inspector;
+    let effects = update(&mut model, Msg::ResolveSelectedComment);
+    assert!(!effects.is_empty());
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!pane_is_truncated(&model), "after resolving a comment");
+    assert_eq!(
+        reading_position(&model),
+        before,
+        "after resolving a comment"
+    );
+
+    // Marking the cursor's hunk, then the file.
+    model.focus = FocusPane::Diff;
+    let effects = update(&mut model, Msg::ToggleHunkReviewed);
+    assert!(!effects.is_empty());
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!pane_is_truncated(&model), "after marking a hunk");
+    assert_eq!(model.diff_cursor, before.0, "after marking a hunk");
+    assert_eq!(model.diff_scroll, before.1, "after marking a hunk");
+
+    let effects = update(&mut model, Msg::ToggleFileReviewed);
+    assert!(!effects.is_empty());
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!pane_is_truncated(&model), "after marking the file");
+    assert_eq!(model.diff_cursor, before.0, "after marking the file");
+    assert_eq!(model.diff_scroll, before.1, "after marking the file");
+}
+
+#[test]
+fn load_anyway_holds_through_r_and_a_reload_the_watcher_prompted() {
+    let dir = setup_large_file_repo();
+    let (mut ws, mut model) = large_file_loaded_whole(&dir);
+
+    for layout in [DiffLayoutPref::Unified, DiffLayoutPref::SideBySide] {
+        model.diff_layout = layout;
+        model.rebuild_diff_rows();
+        let before = reading_position(&model);
+
+        let effects = update(&mut model, Msg::RequestReload);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert!(!pane_is_truncated(&model), "{layout:?}: after r");
+        assert_eq!(reading_position(&model), before, "{layout:?}: after r");
+
+        // Something changed on disk: the banner, and the reload the reviewer asks for.
+        std::fs::write(dir.path().join("small.txt"), format!("{layout:?}\n")).unwrap();
+        let _ = update(&mut model, Msg::WatcherDirty);
+        assert!(model.dirty_banner);
+        assert_eq!(reading_position(&model), before, "{layout:?}: the banner");
+        let effects = update(&mut model, Msg::RequestReload);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert!(!pane_is_truncated(&model), "{layout:?}: after the watcher");
+        assert_eq!(
+            reading_position(&model),
+            before,
+            "{layout:?}: after the watcher"
+        );
+    }
+}
+
+#[test]
+fn load_anyway_holds_when_the_diff_is_computed_again() {
+    let dir = setup_large_file_repo();
+    let (mut ws, mut model) = large_file_loaded_whole(&dir);
+
+    for (what, msg) in [
+        ("whitespace", Msg::ToggleIgnoreWhitespace),
+        ("more context", Msg::ExpandContext20),
+        ("full context", Msg::ToggleFullFileContext),
+        ("hunks again", Msg::ToggleFullFileContext),
+    ] {
+        let effects = update(&mut model, msg);
+        assert!(!effects.is_empty(), "{what}");
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert!(!pane_is_truncated(&model), "{what}");
+    }
+
+    // Settings previews another context width and Cancel takes it back.
+    let effects = update(&mut model, Msg::OpenSettings);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let mut draft = model.config.clone();
+    draft.diff.context_lines += 2;
+    let mut effects = Vec::new();
+    model.apply_settings_preview(&draft, &mut effects);
+    assert!(!effects.is_empty());
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!pane_is_truncated(&model), "settings preview");
+}
+
+#[test]
+fn load_anyway_holds_for_the_file_in_the_other_view_and_after_another_file() {
+    let dir = setup_large_file_repo();
+    let (mut ws, mut model) = large_file_loaded_whole(&dir);
+
+    // Its Source view: the same file, whole.
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(
+        model
+            .source_view
+            .as_ref()
+            .is_some_and(|sv| !sv.blob.truncated)
+    );
+    assert!(!pane_is_truncated(&model), "source view");
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!pane_is_truncated(&model), "back in the diff");
+
+    // Another file and back.
+    select_changed_row(&mut model, &mut ws, "small.txt");
+    assert!(!pane_is_truncated(&model));
+    model.nav_cursor = model
+        .nav_rows
+        .iter()
+        .position(|row| match row {
+            NavRow::File { entry_idx, .. } => model.entries[*entry_idx].stat.path == "big.txt",
+            _ => false,
+        })
+        .unwrap();
+    model.focus = FocusPane::Files;
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    assert!(!effects.is_empty());
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.focused.as_ref().unwrap().stat.path, "big.txt");
+    assert!(!pane_is_truncated(&model), "selected again");
+
+    // Another mode of the same review that still has the file.
+    model.target = DiffTarget::CommittedOnly;
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    assert_eq!(model.focused.as_ref().unwrap().stat.path, "big.txt");
+    assert!(!pane_is_truncated(&model), "another mode");
+}
+
+#[test]
+fn only_the_file_asked_for_is_loaded_over_the_limit() {
+    let dir = setup_large_file_repo();
+    let (mut ws, mut model) = large_file_loaded_whole(&dir);
+
+    // Another changed file over the limit is cut off, also after a reload.
+    select_changed_row(&mut model, &mut ws, "other.txt");
+    assert!(pane_is_truncated(&model), "other.txt");
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.focused.as_ref().unwrap().stat.path, "other.txt");
+    assert!(pane_is_truncated(&model), "other.txt after r");
+
+    // Computing its diff again does not load it either: not for whitespace, and not for a
+    // setting that is being previewed or taken back.
+    model.focus = FocusPane::Diff;
+    let effects = update(&mut model, Msg::ToggleIgnoreWhitespace);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(pane_is_truncated(&model), "other.txt, whitespace");
+
+    let effects = update(&mut model, Msg::OpenSettings);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let mut draft = model.config.clone();
+    draft.diff.context_lines += 2;
+    let mut effects = Vec::new();
+    model.apply_settings_preview(&draft, &mut effects);
+    assert!(!effects.is_empty());
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(pane_is_truncated(&model), "other.txt, settings preview");
+    let effects = update(&mut model, Msg::OverlayCancel);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(pane_is_truncated(&model), "other.txt, settings canceled");
+
+    // And a file of the repository that is not in the change set, in Source view.
+    model.load_source_sync(&ws, "untouched.txt", false).unwrap();
+    assert!(pane_is_truncated(&model), "untouched.txt");
+}
+
+#[test]
+fn load_anyway_is_forgotten_when_the_file_leaves_the_change_set() {
+    let dir = setup_large_file_repo();
+    let (mut ws, mut model) = large_file_loaded_whole(&dir);
+    assert!(model.whole_files.allows("big.txt"));
+
+    // A mode of this review the file is no change of: nothing of it is uncommitted.
+    std::fs::write(dir.path().join("small.txt"), "uncommitted\n").unwrap();
+    model.target = DiffTarget::UncommittedOnly;
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    let listed: Vec<&str> = model.entries.iter().map(|e| e.stat.path.as_str()).collect();
+    assert_eq!(listed, ["small.txt"]);
+    assert!(model.whole_files.is_empty());
+
+    // Back in the mode that has it: it is cut off until it is asked for again.
+    model.target = DiffTarget::BranchAndWorkingTree;
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    select_changed_row(&mut model, &mut ws, "big.txt");
+    assert!(pane_is_truncated(&model));
+}
+
+#[test]
+fn load_anyway_holds_for_a_file_that_grew() {
+    let dir = setup_large_file_repo();
+    let (mut ws, mut model) = large_file_loaded_whole(&dir);
+    let size = model.focused.as_ref().unwrap().blobs.new_size;
+
+    let mut grown = large_text(&[(100, "changed near the top"), (40_000, "changed far down")]);
+    grown.push_str(&"one more line at the end\n".repeat(20_000));
+    std::fs::write(dir.path().join("big.txt"), &grown).unwrap();
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+
+    let focused = model.focused.as_ref().unwrap();
+    assert_eq!(focused.blobs.new_size, grown.len() as u64);
+    assert!(focused.blobs.new_size > size);
+    assert!(!pane_is_truncated(&model));
+}
+
+#[test]
+fn load_anyway_in_source_view_holds_through_a_reload_and_keeps_the_row() {
+    let dir = setup_large_file_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+
+    // A file that is not in the change set, opened from the list of all files.
+    let effects = update(&mut model, Msg::ToggleNavScope);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    model.nav_cursor = model
+        .nav_rows
+        .iter()
+        .position(|row| matches!(row, NavRow::RepoFile { path, .. } if path == "untouched.txt"))
+        .expect("untouched.txt is listed");
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.focused_path.as_deref(), Some("untouched.txt"));
+    assert!(pane_is_truncated(&model));
+
+    let effects = update(&mut model, Msg::ForceLoadLargeFile);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(!pane_is_truncated(&model));
+    let rows = model.diff_rows.len();
+    assert!(rows > 40_000);
+
+    model.diff_cursor = 30_000;
+    model.diff_scroll = 29_990;
+    let before = reading_position(&model);
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.focused_path.as_deref(), Some("untouched.txt"));
+    assert!(!pane_is_truncated(&model), "after r");
+    assert_eq!(model.diff_rows.len(), rows);
+    assert_eq!(reading_position(&model), before, "after r");
+}
+
+#[test]
+fn a_reload_while_another_files_diff_is_on_its_way_opens_that_diff() {
+    use glintdiff_tui::state::MainViewMode;
+
+    let dir = setup_large_file_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+
+    // The Source view of a file that is not a change.
+    let effects = update(&mut model, Msg::ToggleNavScope);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let row_of = |model: &AppModel, wanted: &str| {
+        model
+            .nav_rows
+            .iter()
+            .position(|row| matches!(row, NavRow::RepoFile { path, .. } if path == wanted))
+            .expect("the file is listed")
+    };
+    model.nav_cursor = row_of(&model, "untouched.txt");
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+
+    // A changed file is selected; its diff is asked for and has not arrived.
+    model.focus = FocusPane::Files;
+    model.nav_cursor = row_of(&model, "small.txt");
+    let on_its_way = update(&mut model, Msg::SelectOrActivate);
+    assert!(
+        on_its_way.iter().any(|effect| matches!(
+            effect,
+            Effect::RequestLoadFile { stat, .. } if stat.path == "small.txt"
+        )),
+        "{on_its_way:?}"
+    );
+    assert_eq!(model.focused_path.as_deref(), Some("small.txt"));
+    assert_eq!(
+        model.main_view_mode,
+        MainViewMode::Source,
+        "the pane still shows the other file"
+    );
+
+    // A reload overtakes it: the file that was asked for still opens as its diff, not as the
+    // Source view the pane happened to be in.
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.main_view_mode, MainViewMode::Diff);
+    assert_eq!(
+        model.focused.as_ref().map(|f| f.stat.path.as_str()),
+        Some("small.txt")
+    );
+}
+
+// ----- The reader's row belongs to the file in the pane
+
+/// Opens the changed file at `path` from the navigator the way `Enter` does, and applies the
+/// worker's answer.
+fn open_from_navigator(model: &mut AppModel, ws: &mut ReviewWorkspace, path: &str) {
+    model.focus = FocusPane::Files;
+    model.nav_cursor = model
+        .nav_rows
+        .iter()
+        .position(|row| match row {
+            NavRow::File { entry_idx, .. } => model.entries[*entry_idx].stat.path == path,
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("{path} has no navigator row"));
+    // (No request when the pane already shows its diff.)
+    let effects = update(model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, model, ws);
+    assert_eq!(model.shown_path(), Some(path));
+}
+
+#[test]
+fn another_file_opens_at_its_top() {
+    use glintdiff_tui::state::MainViewMode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+
+    // From the diff of one file to the diff of another.
+    open_from_navigator(&mut model, &mut ws, "src/calc.rs");
+    assert!(model.diff_rows.len() > 4, "{:?}", model.diff_rows);
+    model.diff_cursor = 4;
+    model.diff_scroll = 2;
+    open_from_navigator(&mut model, &mut ws, "tests/calc_test.rs");
+    assert_eq!((model.diff_cursor, model.diff_scroll), (0, 0));
+
+    // From the Source view of one file to the diff of another.
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+    model.diff_cursor = 3;
+    model.diff_scroll = 1;
+    open_from_navigator(&mut model, &mut ws, "src/calc.rs");
+    assert_eq!(model.main_view_mode, MainViewMode::Diff);
+    assert_eq!((model.diff_cursor, model.diff_scroll), (0, 0));
+
+    // And the diff of the file whose Source view was shown: its rows are other rows.
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+    model.diff_cursor = 5;
+    model.diff_scroll = 3;
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.main_view_mode, MainViewMode::Diff);
+    assert_eq!((model.diff_cursor, model.diff_scroll), (0, 0));
+}
+
+#[test]
+fn the_file_in_the_pane_read_again_keeps_the_readers_row() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+
+    open_from_navigator(&mut model, &mut ws, "src/calc.rs");
+    model.focus = FocusPane::Diff;
+    model.diff_cursor = 4;
+    model.diff_scroll = 2;
+    let before = reading_position(&model);
+
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(reading_position(&model), before, "after r");
+
+    let effects = update(&mut model, Msg::ToggleIgnoreWhitespace);
+    assert!(!effects.is_empty());
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(reading_position(&model), before, "after w");
+
+    let effects = update(&mut model, Msg::ToggleFileReviewed);
+    assert!(!effects.is_empty());
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(reading_position(&model), before, "after a mark");
+}
+
+#[test]
+fn a_jump_to_a_comment_in_another_file_lands_on_its_line() {
+    use glintdiff_core::store::DiffSide;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // A comment on line 5 of src/calc.rs, written with the composer.
+    open_from_navigator(&mut model, &mut ws, "src/calc.rs");
+    model.focus = FocusPane::Diff;
+    assert!(model.jump_to_line(5));
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    for ch in "Why here?".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.all_comments.len(), 1);
+    assert_eq!(model.all_comments[0].start_line, Some(5));
+
+    // The reader is in another file, which has no line 5 on screen where that one has it.
+    open_from_navigator(&mut model, &mut ws, "tests/calc_test.rs");
+    model.focus = FocusPane::Diff;
+    model.diff_cursor = 1;
+
+    // `Enter` on the comment in the Comments tab.
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.inspector_cursor = 0;
+    model.focus = FocusPane::Inspector;
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    assert!(!effects.is_empty());
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.shown_path(), Some("src/calc.rs"));
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(5)));
+    assert_eq!(model.pending_jump, None);
+    assert_eq!(model.focus, FocusPane::Diff);
+}
+
+#[test]
+fn a_preview_of_another_file_opens_at_its_top() {
+    // Two long Markdown files that are not changes, read in Source view.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    let mut body = String::new();
+    for section in 1..=40 {
+        body.push_str(&format!(
+            "## Section {section}\n\nBody of section {section}.\n\n"
+        ));
+    }
+    std::fs::write(repo.join("ONE.md"), &body).unwrap();
+    std::fs::write(repo.join("TWO.md"), &body).unwrap();
+    std::fs::write(repo.join("code.txt"), "one\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/docs"]);
+    std::fs::write(repo.join("code.txt"), "two\n").unwrap();
+    git(repo, &["commit", "-am", "feat: change"]);
+
+    let mut ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let effects = update(&mut model, Msg::ToggleNavScope);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let open = |model: &mut AppModel, ws: &mut ReviewWorkspace, wanted: &str| {
+        model.focus = FocusPane::Files;
+        model.nav_cursor = model
+            .nav_rows
+            .iter()
+            .position(|row| matches!(row, NavRow::RepoFile { path, .. } if path == wanted))
+            .expect("the file is listed");
+        let effects = update(model, Msg::SelectOrActivate);
+        apply_effects_sync(effects, model, ws);
+        assert_eq!(model.shown_path(), Some(wanted));
+    };
+
+    // The rendered preview of the first, scrolled down.
+    open(&mut model, &mut ws, "ONE.md");
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(model.preview.active);
+    let _ = render_to_string(&mut model, 100, 20);
+    for _ in 0..8 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let _ = render_to_string(&mut model, 100, 20);
+    assert!(model.preview.scroll > 0);
+
+    // The other file opens rendered too, as chosen for Markdown, and at its top.
+    open(&mut model, &mut ws, "TWO.md");
+    assert!(model.preview.active);
+    assert_eq!(model.preview.scroll, 0);
+    let rendered = render_to_string(&mut model, 100, 20);
+    assert!(rendered.contains("Section 1"), "{rendered}");
+
+    // Read again, it keeps its place.
+    for _ in 0..8 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let _ = render_to_string(&mut model, 100, 20);
+    let scrolled = model.preview.scroll;
+    assert!(scrolled > 0);
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(model.preview.active);
+    assert_eq!(model.preview.scroll, scrolled);
+}
+
+/// `setup_repo` with `src/calc.rs` in the pane, the canned Markdown comments on it, and the
+/// Comments tab open.
+fn markdown_comments_model() -> (tempfile::TempDir, AppModel) {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let focused = model.focused.as_mut().expect("a file in the pane");
+    let comments = glintdiff_core::store::sample_markdown_comments(&focused.stat.path);
+    focused.comments.extend(comments.iter().cloned());
+    model.all_comments.extend(comments);
+    model.rebuild_diff_rows();
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    (dir, model)
+}
+
+#[test]
+fn comment_and_reply_bodies_are_markdown_in_the_diff_and_the_comments_tab() {
+    let (_dir, mut model) = markdown_comments_model();
+    model.links.enabled = true;
+    let screen = render_to_string(&mut model, 200, 50);
+    for (expected, times) in [
+        ("Rename parse to parse_config:", 2),
+        ("• it reads the file and checks it", 2),
+        ("▲ Warning", 2),
+        // The side panel is narrower: the sentence wraps there.
+        ("▎ Plugins still call the old name; see #37.", 1),
+        ("▎ Plugins still call the old name; see", 2),
+        ("↳ assistant (agent)", 2),
+        ("pub fn parse_config(text: &str) -> Conf", 2),
+    ] {
+        assert_eq!(
+            times_shown(&screen, expected),
+            times,
+            "{expected:?} in\n{screen}"
+        );
+    }
+    // The marks of the Markdown are not shown as text.
+    for written in ["`parse`", "**and**", "[!WARNING]", "```", "](https"] {
+        assert!(!screen.contains(written), "{written:?} in\n{screen}");
+    }
+    // Links are terminal hyperlinks on the text they were drawn on, nothing more.
+    assert!(has_link(&model, "the guide", "https://example.com/guide"));
+    assert!(
+        frame_links(&model)
+            .iter()
+            .all(|(_, url)| url.starts_with("https://")),
+        "{:?}",
+        frame_links(&model)
+    );
+}
+
+#[test]
+fn comment_links_are_written_out_where_the_terminal_cannot_follow_them() {
+    let (_dir, mut model) = markdown_comments_model();
+    model.links.enabled = false;
+    model.rebuild_diff_rows();
+    let screen = render_to_string(&mut model, 200, 50);
+    assert!(
+        screen.contains("• see the guide (https://example.com/guide)"),
+        "{screen}"
+    );
+    assert!(frame_links(&model).is_empty());
+}
+
+#[test]
+fn a_stored_comment_is_rendered_and_untrusted_markup_stays_inert() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.focus = FocusPane::Diff;
+    model.diff_cursor = model
+        .diff_rows
+        .iter()
+        .position(|row| {
+            matches!(
+                row,
+                DiffVisualRow::UnifiedLine { .. } | DiffVisualRow::SplitRow { .. }
+            )
+        })
+        .unwrap();
+    // The composer takes plain text; the stored text is shown as Markdown.
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    for ch in "Use `checked_add` <script>x</script> ![logo](https://e.com/l.png)".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.all_comments.len(), 1);
+    // Exports and the store keep the text as written.
+    assert!(
+        model.all_comments[0]
+            .body
+            .contains("`checked_add` <script>")
+    );
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(
+        screen.contains("Use checked_add x [image: logo]"),
+        "{screen}"
+    );
+    assert!(!screen.contains("<script>"), "{screen}");
+}
+
+#[test]
+fn an_oversized_comment_is_shown_as_plain_text_under_a_note() {
+    let (_dir, mut model) = markdown_comments_model();
+    let body = format!(
+        "**not bold**\n{}",
+        "filler line of a comment\n"
+            .repeat(glintdiff_core::description::MAX_DESCRIPTION_BYTES / 20)
+    );
+    let focused = model.focused.as_mut().unwrap();
+    focused.comments[0].body = body.clone();
+    model.all_comments[0].body = body;
+    model.inspector_open = false;
+    model.rebuild_diff_rows();
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(
+        screen.contains("This comment is larger than 256.0 KiB, which is too large to format."),
+        "{screen}"
+    );
+    assert!(screen.contains("**not bold**"), "{screen}");
+}
+
+#[test]
+fn a_narrower_pane_rewraps_comments_without_moving_the_reading_line() {
+    let (_dir, mut model) = markdown_comments_model();
+    model.inspector_open = false;
+    model.focus = FocusPane::Diff;
+    // One layout at both widths: only the comments' rows change.
+    model.diff_layout = DiffLayoutPref::Unified;
+    model.sync_diff_width(150);
+    let line_row = model
+        .diff_rows
+        .iter()
+        .rposition(|row| matches!(row, DiffVisualRow::UnifiedLine { .. }))
+        .unwrap();
+    model.diff_cursor = line_row;
+    model.diff_scroll = line_row - 3;
+    let line_before = model.current_cursor_line();
+    let rows_before = model.diff_rows.len();
+    model.sync_diff_width(40);
+    assert!(
+        model.diff_rows.len() > rows_before,
+        "the comment wraps to more rows"
+    );
+    assert_eq!(model.current_cursor_line(), line_before, "the same line");
+    assert_eq!(
+        model.diff_cursor - model.diff_scroll,
+        3,
+        "at the same height"
+    );
+}
+
+#[test]
+fn a_reload_with_a_new_reply_above_keeps_the_reading_line() {
+    let (_dir, mut model) = markdown_comments_model();
+    model.inspector_open = false;
+    model.focus = FocusPane::Diff;
+    model.sync_diff_width(150);
+    let line_row = model
+        .diff_rows
+        .iter()
+        .rposition(|row| !row.is_comment())
+        .unwrap();
+    model.diff_cursor = line_row;
+    model.diff_scroll = line_row - 3;
+    let line_before = model.current_cursor_line();
+    // The file comment, above the line, gets a reply while the file is read again.
+    let mut focused = model.focused.clone().unwrap();
+    let mut reply = focused.comments[0].replies[0].clone();
+    reply.body = "One more thing:\n\n- and another".to_string();
+    focused.comments[0].replies.push(reply);
+    let (old_syntax, new_syntax) = (model.old_syntax.clone(), model.new_syntax.clone());
+    model.apply_loaded_file(focused, old_syntax, new_syntax, true);
+    assert_eq!(
+        model.diff_cursor,
+        line_row + 4,
+        "the reply's rows are above"
+    );
+    assert_eq!(model.current_cursor_line(), line_before, "the same line");
+    assert_eq!(
+        model.diff_cursor - model.diff_scroll,
+        3,
+        "at the same height"
+    );
+}
+
+#[test]
+fn a_comment_row_stands_for_the_line_it_is_shown_under() {
+    use glintdiff_core::store::{AnchorKind, DiffSide};
+    let (_dir, mut model) = markdown_comments_model();
+    model.diff_layout = DiffLayoutPref::Unified;
+    model.rebuild_diff_rows();
+    let line = model
+        .diff_rows
+        .iter()
+        .find_map(|row| match row {
+            DiffVisualRow::UnifiedLine { line, .. } => line.new_line,
+            _ => None,
+        })
+        .unwrap();
+    for list in [
+        &mut model.all_comments,
+        &mut model.focused.as_mut().unwrap().comments,
+    ] {
+        let comment = list.last_mut().unwrap();
+        comment.anchor_kind = AnchorKind::Line;
+        comment.start_line = Some(line);
+        comment.end_line = Some(line);
+    }
+    model.rebuild_diff_rows();
+    model.diff_cursor = model
+        .diff_rows
+        .iter()
+        .position(|row| matches!(row, DiffVisualRow::CommentText { .. }))
+        .unwrap();
+    assert_eq!(model.current_cursor_line(), (DiffSide::New, Some(line)));
+}
+
+#[test]
+fn a_comment_taller_than_the_side_panel_is_read_by_scrolling_through_it() {
+    let (_dir, mut model) = markdown_comments_model();
+    model.focus = FocusPane::Inspector;
+    // The place under the heading, which only the tab writes (the diff pane has its own).
+    const TAB_HEADING: &str = "src/calc.rs · file comment";
+    let screen = render_to_string(&mut model, 200, 12);
+    assert!(screen.contains(TAB_HEADING), "the heading first:\n{screen}");
+    assert!(!screen.contains("pub fn parse_config"), "{screen}");
+    let mut screen = screen;
+    for _ in 0..20 {
+        let _ = update(&mut model, Msg::MoveDown);
+        screen = render_to_string(&mut model, 200, 12);
+    }
+    assert_eq!(model.inspector_cursor, 0, "still the one comment");
+    assert!(
+        !screen.contains(TAB_HEADING),
+        "scrolled past the heading:\n{screen}"
+    );
+    assert!(
+        screen.contains("pub fn parse_config"),
+        "the reply's end:\n{screen}"
+    );
+    for _ in 0..20 {
+        let _ = update(&mut model, Msg::MoveUp);
+        screen = render_to_string(&mut model, 200, 12);
+    }
+    assert!(
+        screen.contains(TAB_HEADING),
+        "back at the heading:\n{screen}"
+    );
+}
+
+#[test]
+fn review_thread_bodies_are_markdown_in_the_pr_tab() {
+    let (_dir, ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.set_external(glintdiff_core::providers::sample_threads_context());
+    model.links.enabled = true;
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::PrAndIssues;
+    let screen = render_to_string(&mut model, 200, 60);
+    for expected in [
+        "src/session.rs:42  @reviewer",
+        "Should MAX_AGE be a setting?",
+        "✦ Tip",
+        "▎ A constant is fine until PROJ-1180",
+        "• redirect checked",
+    ] {
+        assert!(screen.contains(expected), "{expected:?} in\n{screen}");
+    }
+    assert!(!screen.contains("[!TIP]"), "{screen}");
+    assert!(
+        has_link(
+            &model,
+            "PROJ-1180",
+            "https://jira.example.com/browse/PROJ-1180"
+        ),
+        "{:?}",
+        frame_links(&model)
+    );
+}
+
+// ----- Crash guard: the notice about a crash of an earlier run -----------------------------------
+
+#[test]
+fn a_crash_report_is_offered_shown_copied_reported_and_dismissed() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::crash::{self, CrashNotice};
+    use glintdiff_tui::runtime::map_key_event;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let crashes = state.path().join("crashes");
+    let report_text: String =
+        std::iter::once("GlintDiff crash report\n\nApp: glintdiff 1.0\n".to_string())
+            .chain((0..80).map(|i| format!("  {i}: frame_{i}\n")))
+            .collect();
+    crash::write_report(
+        &crashes,
+        glintdiff_tui::CRASH_APP,
+        &report_text,
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    // The desktop app's reports are not this one's to offer.
+    crash::write_report(&crashes, "glintdiff-gui", "gui", chrono::Utc::now()).unwrap();
+    model.crash = CrashNotice::new(crash::unread_reports(&crashes, glintdiff_tui::CRASH_APP));
+    assert!(model.crash.is_some());
+
+    // The banner names the key; showing it marks nothing.
+    let screen = render_to_string(&mut model, 140, 30);
+    assert!(
+        screen.contains("! Crash report  ·  GlintDiff hit an unexpected error last time."),
+        "{screen}"
+    );
+    assert!(
+        crash::unread_reports(&crashes, glintdiff_tui::CRASH_APP)
+            .newest
+            .is_some()
+    );
+
+    let key = |c: KeyCode, model: &AppModel| {
+        map_key_event(KeyEvent::new(c, KeyModifiers::NONE), &model.overlay, 10)
+            .expect("a mapped key")
+    };
+    let apply = |effects: Vec<Effect>| {
+        for effect in &effects {
+            if let Effect::MarkCrashReportsRead(paths) = effect {
+                for p in paths {
+                    crash::mark_read(p).unwrap();
+                }
+            }
+        }
+        effects
+    };
+
+    // `!` shows the report and marks it read.
+    let msg = key(KeyCode::Char('!'), &model);
+    let effects = apply(update(&mut model, msg));
+    assert!(matches!(model.overlay, Overlay::CrashReport { scroll: 0 }));
+    assert_eq!(effects.len(), 1, "{effects:?}");
+    assert_eq!(
+        crash::unread_reports(&crashes, glintdiff_tui::CRASH_APP),
+        Default::default()
+    );
+    assert!(
+        crash::unread_reports(&crashes, "glintdiff-gui")
+            .newest
+            .is_some()
+    );
+    let screen = render_to_string(&mut model, 140, 30);
+    assert!(screen.contains("Crash report — y Copy · o Report on GitHub · d Dismiss · Esc Close"));
+    assert!(screen.contains("App: glintdiff 1.0"));
+    assert!(screen.contains("Home folder, repository paths"), "{screen}");
+    // Only the lines in view are drawn; `G` scrolls to the last.
+    assert!(!screen.contains("frame_79"));
+    let msg = key(KeyCode::Char('G'), &model);
+    let _ = update(&mut model, msg);
+    let screen = render_to_string(&mut model, 140, 30);
+    assert!(screen.contains("frame_79"), "{screen}");
+
+    // `y` copies the report, `o` opens an issue with it; neither marks again.
+    let msg = key(KeyCode::Char('y'), &model);
+    assert_eq!(
+        update(&mut model, msg),
+        vec![Effect::CopyCrashReport(report_text.clone())]
+    );
+    let msg = key(KeyCode::Char('o'), &model);
+    let effects = update(&mut model, msg);
+    assert!(
+        matches!(&effects[..], [Effect::OpenCrashIssue(url)]
+            if url.starts_with("https://github.com/niklasfp/glintdiff/issues/new?title=")),
+        "{effects:?}"
+    );
+
+    // `Esc` closes the report; the banner stays until `d`.
+    let msg = key(KeyCode::Esc, &model);
+    let _ = update(&mut model, msg);
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(render_to_string(&mut model, 140, 30).contains("! Crash report"));
+    let msg = key(KeyCode::Char('!'), &model);
+    assert!(update(&mut model, msg).is_empty(), "marked once only");
+    let msg = key(KeyCode::Char('d'), &model);
+    let _ = update(&mut model, msg);
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(model.crash.is_none());
+    assert!(!render_to_string(&mut model, 140, 30).contains("Crash report"));
+    // Without a notice `!` does nothing.
+    let msg = key(KeyCode::Char('!'), &model);
+    assert!(update(&mut model, msg).is_empty());
+    assert_eq!(model.overlay, Overlay::None);
+}
+
+#[test]
+fn dismissing_the_crash_banner_without_opening_marks_every_report() {
+    use glintdiff_core::crash::{self, CrashNotice};
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    for text in ["first", "second"] {
+        crash::write_report(
+            state.path(),
+            glintdiff_tui::CRASH_APP,
+            text,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    }
+    model.crash = CrashNotice::new(crash::unread_reports(
+        state.path(),
+        glintdiff_tui::CRASH_APP,
+    ));
+    assert!(render_to_string(&mut model, 140, 30).contains("last time (and once before)."));
+    let _ = update(&mut model, Msg::OpenCrashReport);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    // Opened through `!` the reports were asked to be marked; here, `d` straight from the
+    // overlay asks once and only once.
+    let mut fresh = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    fresh.crash = CrashNotice::new(crash::unread_reports(
+        state.path(),
+        glintdiff_tui::CRASH_APP,
+    ));
+    fresh.overlay = Overlay::CrashReport { scroll: 0 };
+    let effects = update(&mut fresh, Msg::DismissCrashNotice);
+    match &effects[..] {
+        [Effect::MarkCrashReportsRead(paths)] => assert_eq!(paths.len(), 2),
+        other => panic!("{other:?}"),
+    }
+    assert!(fresh.crash.is_none());
+}
+
+/// `notes.txt` edited on lines 10 and 40 of 60 and `other.txt` edited on line 5 of 20.
+fn setup_comment_jump_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let text = |lines: u32, edits: &[u32], edited: bool| -> String {
+        (1..=lines)
+            .map(|n| {
+                if edited && edits.contains(&n) {
+                    format!("changed {n}\n")
+                } else {
+                    format!("line {n}\n")
+                }
+            })
+            .collect()
+    };
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("notes.txt"), text(60, &[10, 40], false)).unwrap();
+    std::fs::write(repo.join("other.txt"), text(20, &[5], false)).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feature/proj-109-jump"]);
+    std::fs::write(repo.join("notes.txt"), text(60, &[10, 40], true)).unwrap();
+    std::fs::write(repo.join("other.txt"), text(20, &[5], true)).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "edit"]);
+    dir
+}
+
+#[test]
+fn enter_on_a_comment_goes_to_its_line_or_says_why_not() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+
+    let dir = setup_comment_jump_repo();
+    let (mut ws, model) = preview_model(&dir);
+    let other_hunk = ws.load_focused_file(
+        &model
+            .entries
+            .iter()
+            .find(|e| e.stat.path == "other.txt")
+            .unwrap()
+            .stat,
+        &glintdiff_core::diff::DiffOptions::default(),
+        false,
+    );
+    let other_hunk = other_hunk.unwrap().diff.hunks[0].hunk_hash.clone();
+    let add = |path: Option<&str>,
+               anchor_kind,
+               side,
+               lines: Option<(u32, u32)>,
+               hunk_hash: Option<String>,
+               body: &str| {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: path.map(str::to_string),
+                anchor_kind,
+                side,
+                start_line: lines.map(|l| l.0),
+                end_line: lines.map(|l| l.1),
+                hunk_hash,
+                tag: CommentTag::Change,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap();
+    };
+    let new = DiffSide::New;
+    add(
+        Some("notes.txt"),
+        AnchorKind::Line,
+        new,
+        Some((40, 40)),
+        None,
+        "on 40",
+    );
+    add(
+        Some("notes.txt"),
+        AnchorKind::Range,
+        DiffSide::Old,
+        Some((10, 11)),
+        None,
+        "on old 10",
+    );
+    add(
+        Some("other.txt"),
+        AnchorKind::Hunk,
+        new,
+        None,
+        Some(other_hunk),
+        "on a hunk",
+    );
+    add(
+        Some("other.txt"),
+        AnchorKind::File,
+        new,
+        None,
+        None,
+        "about other",
+    );
+    add(
+        Some("notes.txt"),
+        AnchorKind::Line,
+        new,
+        Some((500, 500)),
+        None,
+        "past the end",
+    );
+    add(
+        Some("gone.txt"),
+        AnchorKind::Line,
+        new,
+        Some((3, 3)),
+        None,
+        "gone file",
+    );
+    add(None, AnchorKind::Branch, new, None, None, "on the branch");
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.focus = FocusPane::Inspector;
+
+    // Each card says where its comment is, and the one outside the changes is marked.
+    let screen = render_to_string(&mut model, 160, 60);
+    for place in [
+        "notes.txt:40",
+        "notes.txt:10–11 (old)",
+        "other.txt · hunk",
+        "other.txt · file comment",
+        "branch comment",
+        "gone.txt:3",
+        "(open) · not in this diff",
+        "[change] (open)",
+    ] {
+        assert!(screen.contains(place), "{place} in\n{screen}");
+    }
+
+    let enter_on = |model: &mut AppModel, ws: &mut ReviewWorkspace, body: &str| {
+        model.focus = FocusPane::Inspector;
+        model.inspector_cursor = model
+            .all_comments
+            .iter()
+            .position(|c| c.body == body)
+            .unwrap();
+        press(model, ws, KeyCode::Enter);
+    };
+    let at = |model: &AppModel| {
+        let loc = model.current_jump_location().unwrap();
+        (loc.path, loc.side, loc.line)
+    };
+    // The comment's card is among the rows the diff pane shows, its heading included.
+    let card_in_view = |model: &mut AppModel, body: &str| {
+        let _ = render_to_string(model, 160, 40);
+        let card = model
+            .diff_rows
+            .iter()
+            .position(|row| matches!(row, DiffVisualRow::InlineComment { comment } if comment.body == body))
+            .expect("the card is in the diff");
+        card >= model.diff_scroll && card < model.diff_scroll + 20
+    };
+
+    enter_on(&mut model, &mut ws, "on 40");
+    assert_eq!(at(&model), ("notes.txt".to_string(), DiffSide::New, 40));
+    assert!(card_in_view(&mut model, "on 40"));
+
+    enter_on(&mut model, &mut ws, "on old 10");
+    assert_eq!(at(&model), ("notes.txt".to_string(), DiffSide::Old, 10));
+
+    enter_on(&mut model, &mut ws, "on a hunk");
+    assert_eq!(at(&model), ("other.txt".to_string(), DiffSide::New, 5));
+    assert!(
+        card_in_view(&mut model, "on a hunk"),
+        "the card above the hunk is in view"
+    );
+
+    // Not there any more: said, and the cursor does not move.
+    enter_on(&mut model, &mut ws, "past the end");
+    let said = model.status_message.clone().unwrap_or_default();
+    assert!(said.contains("Line 500"), "{said}");
+
+    enter_on(&mut model, &mut ws, "on the branch");
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::comment_location::BRANCH_COMMENT_MESSAGE)
+    );
+    let before = (model.focused_path.clone(), model.diff_cursor);
+    enter_on(&mut model, &mut ws, "gone file");
+    let said = model.status_message.clone().unwrap_or_default();
+    assert!(said.contains("gone.txt"), "{said}");
+    assert_eq!((model.focused_path.clone(), model.diff_cursor), before);
+
+    // `Ctrl-o` goes back to where the reader was before.
+    enter_on(&mut model, &mut ws, "on 40");
+    enter_on(&mut model, &mut ws, "about other");
+    assert_eq!(model.focused_path.as_deref(), Some("other.txt"));
+    let effects = update(&mut model, Msg::JumpBack);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(at(&model), ("notes.txt".to_string(), DiffSide::New, 40));
+}
+
+#[test]
+fn enter_on_a_pull_request_thread_goes_where_it_maps_and_says_why_not() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::providers::{PrReviewThread, PrThreadComment, PullRequestInfo};
+    use glintdiff_core::store::DiffSide;
+
+    let dir = setup_comment_jump_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    let thread = |path: &str, line: Option<u32>, side: DiffSide| PrReviewThread {
+        id: format!("PRRT_{path}"),
+        path: path.into(),
+        line,
+        side,
+        is_resolved: false,
+        comments: vec![PrThreadComment {
+            id: "PRRC_1".into(),
+            author: "reviewer".into(),
+            body: "A remark.".into(),
+            created_at: chrono::Utc::now(),
+        }],
+    };
+    let mut context = model.external.clone();
+    context.pull_request = Some(PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        url: "https://github.com/acme/platform/pull/7".into(),
+        title: "PROJ-7: Notes".into(),
+        body: String::new(),
+        base_ref: "main".into(),
+        head_ref: "feature/proj-109-jump".into(),
+        state: "open".into(),
+        checks: Vec::new(),
+        threads: vec![
+            thread("notes.txt", Some(10), DiffSide::Old),
+            thread("notes.txt", Some(900), DiffSide::New),
+            thread("src/elsewhere.rs", Some(3), DiffSide::New),
+            thread("other.txt", None, DiffSide::New),
+        ],
+        fetched_at: chrono::Utc::now(),
+    });
+    model.set_external(context);
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::PrAndIssues;
+    // The first item of the tab is the pull request; its threads follow.
+    let enter_on = |model: &mut AppModel, ws: &mut ReviewWorkspace, thread: usize| {
+        model.focus = FocusPane::Inspector;
+        model.inspector_cursor = 1 + thread;
+        press(model, ws, KeyCode::Enter);
+    };
+    // The line the jump landed on and highlights.
+    let at = |model: &AppModel| {
+        let (path, line, side) = model.highlighted_line.clone().unwrap();
+        (path, side, line)
+    };
+
+    // A line of the old side: that line, not the new side's line of that number.
+    enter_on(&mut model, &mut ws, 0);
+    assert_eq!(at(&model), ("notes.txt".to_string(), DiffSide::Old, 10));
+
+    enter_on(&mut model, &mut ws, 1);
+    assert_eq!(at(&model), ("notes.txt".to_string(), DiffSide::Old, 10));
+    let said = model.status_message.clone().unwrap_or_default();
+    assert!(said.contains("Line 900"), "{said}");
+
+    enter_on(&mut model, &mut ws, 2);
+    assert_eq!(model.focused_path.as_deref(), Some("notes.txt"));
+    let said = model.status_message.clone().unwrap_or_default();
+    assert!(said.contains("src/elsewhere.rs"), "{said}");
+
+    enter_on(&mut model, &mut ws, 3);
+    assert_eq!(model.focused_path.as_deref(), Some("other.txt"));
+
+    // A citation of a line the file does not have, while the file is open in Source view:
+    // said there too, and the cursor stays.
+    enter_on(&mut model, &mut ws, 0);
+    let effects = update(&mut model, Msg::ToggleDiffSource);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        model.main_view_mode,
+        glintdiff_tui::state::MainViewMode::Source
+    );
+    let before = model.diff_cursor;
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(glintdiff_core::assistant::AssistantEvent::TextDelta(
+            "See notes.txt:900.".into(),
+        )),
+    );
+    assert_eq!(model.assistant_citations().len(), 1);
+    model.status_message = None;
+    model.inspector_tab = InspectorTab::Assistant;
+    model.focus = FocusPane::Inspector;
+    model.inspector_cursor = 0;
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.diff_cursor, before);
+    let said = model.status_message.clone().unwrap_or_default();
+    assert!(said.contains("Line 900"), "{said}");
+}

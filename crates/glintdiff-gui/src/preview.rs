@@ -1,0 +1,1255 @@
+//! Preview mode for the main pane: a previewable file rendered as what it is instead of as
+//! text. Images are decoded by Rune's image cache (off the UI thread) and shown on a zoomable
+//! stage; Markdown is laid out by `rune_kit::Markdown` from native text and layout widgets.
+//!
+//! The preview takes the place of the file body in a full-file view: the Source view, or a
+//! diff with Full File context. A binary diff has no hunks, so a changed image is always whole.
+//!
+//! Nothing here reaches the network. Images a Markdown file links to are read from the
+//! repository at the reviewed revision through `glintdiff-core`; any other link shows its alt
+//! text.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use glintdiff_core::markdown::{
+    MdBlock, MdBlockKind, MdSpan, alert_segments, parse_markdown_file, resolve_repo_link,
+};
+use glintdiff_core::preview::{
+    BlobPreview, PreviewDefaults, PreviewKind, PreviewMode, inspect_blob,
+};
+use glintdiff_core::store::DiffSide;
+use rune::{
+    Color, Cursor, El, Icon, Image, ImageCache, ImageFilter, Pixels, ScrollPos, ScrollSource,
+    ScrollSpec, TextStyle, Tx, Waker, col, el, row, text,
+};
+use rune_kit::syntax::SyntaxTheme;
+use rune_kit::{Kit, Markdown, MarkdownStyle, Stage, StageZoom};
+
+use crate::compare_ui::{self, CompareUi};
+use crate::front_matter_ui::{self, FrontMatterCard};
+use crate::markdown_ui;
+use crate::theme::GuiTheme;
+use crate::{AppState, MainViewMode};
+
+/// Scroll viewport of the rendered Markdown preview.
+pub const PREVIEW_SCROLL_KEY: &str = "preview-scroll";
+/// Scroll viewport of the Source view's text.
+pub const SOURCE_SCROLL_KEY: &str = "source-scroll";
+/// Scroll viewport of the diff.
+pub const DIFF_SCROLL_KEY: &str = "diff-scroll";
+/// Element key of the note a picture preview shows when the file has comments.
+pub const COMMENTS_NOTE_KEY: &str = "preview-comments-note";
+
+/// Most images of one Markdown file that are read from the repository, and most bytes read
+/// for them. A document linking more shows the rest as their alt text.
+const MAX_MARKDOWN_IMAGES: usize = 32;
+const MAX_MARKDOWN_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Longest side, in points, an image inside a Markdown preview or an SVG is rasterised to.
+const INLINE_IMAGE_POINTS: f32 = 2048.0;
+
+/// Size in points of one square of the checkerboard behind a transparent image.
+const CHECKER_SQUARE: f32 = 8.0;
+
+pub(crate) static ZOOM_IN: Icon = Icon {
+    name: "glintdiff-zoom-in",
+    view: 20.0,
+    body: r#"<path d="M10 5V15M5 10H15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
+};
+pub(crate) static ZOOM_OUT: Icon = Icon {
+    name: "glintdiff-zoom-out",
+    view: 20.0,
+    body: r#"<path d="M5 10H15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
+};
+pub(crate) static ZOOM_FIT: Icon = Icon {
+    name: "glintdiff-zoom-fit",
+    view: 20.0,
+    body: r#"<path d="M5 8V5H8M12 5H15V8M15 12V15H12M8 15H5V12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// What the focused file can be previewed as in the current view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewSubject {
+    pub kind: PreviewKind,
+    /// Why no preview can be shown right now. `None` when one can.
+    pub unavailable: Option<String>,
+}
+
+/// One decoded (or decoding) picture of the focused file.
+pub struct Picture {
+    pub image: Image,
+    /// The pixel size read from the file's header; an SVG's comes from the decoded drawing.
+    header_size: Option<[f32; 2]>,
+    /// An SVG has no pixels of its own, so fitting it may enlarge it.
+    pub scalable: bool,
+}
+
+impl Picture {
+    /// The picture's own size in points: one point per image pixel.
+    pub fn natural_size(&self) -> Option<[f32; 2]> {
+        self.header_size
+            .or_else(|| self.image.intrinsic_size())
+            .or_else(|| self.image.size().map(|[w, h]| [w as f32, h as f32]))
+    }
+}
+
+/// A step of the image stage's zoom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoomStep {
+    In,
+    Out,
+    Fit,
+    ActualSize,
+}
+
+/// What the Markdown preview of the focused file was found to hold when it loaded.
+struct MarkdownPreview {
+    /// Length of the text this was read from. The text of another length is another text,
+    /// and is drawn whole until it has been read.
+    source_len: usize,
+    /// The front matter the file opens with, drawn above the document.
+    front_matter: Option<FrontMatterCard>,
+    /// Where the document starts in the file: after its front matter.
+    body_start: usize,
+    /// The document cut at its alerts.
+    document: markdown_ui::Document,
+    /// Images the document shows, by link as written in the file.
+    images: Rc<HashMap<String, Image>>,
+}
+
+/// Preview state of the main pane.
+pub struct PreviewUi {
+    /// The mode each class of file opens in, as last chosen this session.
+    pub modes: PreviewDefaults,
+    /// Whether the main pane shows the preview now.
+    pub active: bool,
+
+    waker: Option<Waker>,
+    /// Shared with the thread that compares two pictures, which hands its result to it.
+    cache: Option<Arc<ImageCache>>,
+    pub old: Option<Picture>,
+    pub new: Option<Picture>,
+    pub old_zoom: StageZoom,
+    pub new_zoom: StageZoom,
+    /// Laid-out size in points of the old and the new image stage.
+    pub stage_sizes: [[f32; 2]; 2],
+    /// How the two pictures of a changed image are compared.
+    pub compare: CompareUi,
+    /// The Markdown preview of the focused file, once it was loaded: the file is parsed
+    /// for it once, not in every frame.
+    markdown: Option<MarkdownPreview>,
+    /// Decoded images counted at the last poll, to notice when one finishes.
+    ready_seen: usize,
+
+    /// Where the text view and the preview are scrolled to, reported by their viewports.
+    text_scroll: Rc<Cell<ScrollPos>>,
+    preview_scroll: Rc<Cell<ScrollPos>>,
+    /// Whether the reader's hand was what last moved the diff or source view.
+    text_moved_by_hand: Rc<Cell<bool>>,
+    /// A viewport to scroll to a fraction of its height once it has been laid out.
+    pending_scroll: Option<(&'static str, f32)>,
+}
+
+impl PreviewUi {
+    pub fn new(modes: PreviewDefaults) -> Self {
+        Self {
+            modes,
+            active: false,
+            waker: None,
+            cache: None,
+            old: None,
+            new: None,
+            old_zoom: StageZoom::default(),
+            new_zoom: StageZoom::default(),
+            stage_sizes: [[0.0; 2]; 2],
+            compare: CompareUi::default(),
+            markdown: None,
+            ready_seen: 0,
+            text_scroll: Rc::default(),
+            preview_scroll: Rc::default(),
+            text_moved_by_hand: Rc::default(),
+            pending_scroll: None,
+        }
+    }
+
+    /// How far down the diff or source view is scrolled, as its viewport last reported.
+    #[cfg(test)]
+    pub(crate) fn text_scroll_offset(&self) -> f32 {
+        self.text_scroll.get().offset[1]
+    }
+
+    /// Whether the diff or source view was last moved by the reader (wheel, scroll bar,
+    /// drag) and not by a key, a click or a jump that showed a line.
+    pub(crate) fn text_moved_by_hand(&self) -> bool {
+        self.text_moved_by_hand.get()
+    }
+
+    /// How wide the diff or source view is, as its viewport last reported: 0 before it has
+    /// been laid out.
+    pub(crate) fn text_viewport_width(&self) -> f32 {
+        self.text_scroll.get().viewport[0]
+    }
+
+    /// Offset, range and height of the diff or source view, as its viewport last reported.
+    pub(crate) fn text_scroll_pos(&self) -> ScrollPos {
+        self.text_scroll.get()
+    }
+
+    /// Offset, range and height of the rendered document, as its viewport last reported.
+    pub(crate) fn preview_scroll_pos(&self) -> ScrollPos {
+        self.preview_scroll.get()
+    }
+
+    /// Hands over the waker decoder threads use to ask for a frame when an image is ready.
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+        // A cache made before the window existed cannot wake it.
+        self.cache = None;
+    }
+
+    fn cache(&mut self) -> &ImageCache {
+        let waker = self.waker.clone();
+        self.cache.get_or_insert_with(|| {
+            Arc::new(ImageCache::new(waker.unwrap_or_else(|| Arc::new(|| {}))))
+        })
+    }
+
+    /// The image cache, for a thread that makes an image of its own.
+    pub(crate) fn shared_cache(&mut self) -> Arc<ImageCache> {
+        self.cache();
+        self.cache.clone().expect("the cache was just made")
+    }
+
+    /// The waker a background thread asks for a frame with, once the window has handed it over.
+    pub(crate) fn waker(&self) -> Option<Waker> {
+        self.waker.clone()
+    }
+
+    fn images(&self) -> impl Iterator<Item = &Image> {
+        self.old
+            .iter()
+            .chain(self.new.iter())
+            .map(|p| &p.image)
+            .chain(self.compare.image())
+            .chain(self.markdown.iter().flat_map(|m| m.images.values()))
+    }
+
+    /// Whether an image finished decoding since the last call, so the view shows it.
+    pub fn poll(&mut self) -> bool {
+        // A comparison of two pictures answers from its own thread.
+        let compared = self.compare.poll();
+        let ready = self.images().filter(|i| i.is_ready()).count();
+        let changed = ready != self.ready_seen;
+        self.ready_seen = ready;
+        changed || compared
+    }
+
+    /// Blocks until every image of the preview is decoded. For headless frames and tests,
+    /// where no window is there to be woken.
+    pub fn wait_for_images(&mut self) {
+        self.compare.wait();
+        for image in self.images() {
+            let _ = image.wait();
+        }
+        self.ready_seen = self.images().filter(|i| i.is_ready()).count();
+    }
+
+    /// Number of repository images the Markdown preview shows.
+    pub fn markdown_image_count(&self) -> usize {
+        self.markdown.as_ref().map_or(0, |m| m.images.len())
+    }
+
+    /// The front matter the previewed Markdown file opens with, if it has any.
+    pub fn front_matter(&self) -> Option<&glintdiff_core::front_matter::FrontMatter> {
+        let card = self.markdown.as_ref()?.front_matter.as_ref()?;
+        Some(card.front_matter())
+    }
+
+    /// What was loaded for the Markdown preview of `source`. `None` for any other text.
+    fn markdown_of(&self, source: &str) -> Option<&MarkdownPreview> {
+        self.markdown
+            .as_ref()
+            .filter(|m| m.source_len == source.len() && source.is_char_boundary(m.body_start))
+    }
+
+    fn clear_file(&mut self) {
+        self.old = None;
+        self.new = None;
+        self.old_zoom = StageZoom::default();
+        self.new_zoom = StageZoom::default();
+        self.markdown = None;
+        self.ready_seen = 0;
+        self.pending_scroll = None;
+    }
+
+    /// Scrolls a freshly shown viewport to where the one it replaced was, once it knows its
+    /// own height. Returns whether a scroll was requested.
+    pub fn apply_pending_scroll(&mut self, tx: &mut Tx) -> bool {
+        let Some((key, fraction)) = self.pending_scroll else {
+            return false;
+        };
+        let pos = if key == PREVIEW_SCROLL_KEY {
+            self.preview_scroll.get()
+        } else {
+            self.text_scroll.get()
+        };
+        // Not laid out yet: its viewport reports a size once it is.
+        if pos.viewport[1] <= 0.0 {
+            return false;
+        }
+        self.pending_scroll = None;
+        if pos.max[1] <= 0.0 {
+            return false;
+        }
+        tx.scroll_to_instant(key, 0.0, fraction * pos.max[1]);
+        true
+    }
+
+    /// The fraction of its height the pending scroll will move a viewport to, if one waits.
+    pub fn pending_scroll(&self) -> Option<(&'static str, f32)> {
+        self.pending_scroll
+    }
+}
+
+/// The scale that fits a picture of `natural` points into a stage of `size` points, as the
+/// stage computes it: with room to spare, and never enlarging a picture made of pixels.
+fn fit_scale([w, h]: [f32; 2], size: [f32; 2], scalable: bool) -> f32 {
+    let limit = if scalable { f32::INFINITY } else { 1.0 };
+    limit
+        .min((size[0] - 48.0).max(1.0) / w.max(1.0))
+        .min((size[1] - 48.0).max(1.0) / h.max(1.0))
+}
+
+/// How far down a viewport is scrolled, from 0 (top) to 1 (bottom).
+fn scroll_fraction(pos: ScrollPos) -> f32 {
+    if pos.max[1] > 0.0 {
+        (pos.offset[1] / pos.max[1]).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+impl AppState {
+    /// What the focused file can be previewed as in the current view, if anything.
+    pub fn preview_subject(&self) -> Option<PreviewSubject> {
+        match self.main_view_mode {
+            MainViewMode::Source => {
+                let preview = self.source_view.as_ref()?.preview.as_ref()?;
+                Some(PreviewSubject {
+                    kind: preview.kind,
+                    unavailable: preview.unavailable.clone(),
+                })
+            }
+            MainViewMode::Diff => {
+                let focused = self.focused.as_ref()?;
+                let kind = focused.preview.kind()?;
+                let unavailable = if !kind.has_source_form() {
+                    // A binary diff has no hunks: a changed image is always whole.
+                    focused.preview.unavailable().map(str::to_string)
+                } else if focused.preview.new.is_none() {
+                    Some("the file is deleted, so there is nothing to render".to_string())
+                } else if !self.diff_opts.expand_all_context {
+                    Some(
+                        "it needs the whole file (turn on Full File, or open the Source view)"
+                            .to_string(),
+                    )
+                } else {
+                    focused
+                        .preview
+                        .new
+                        .as_ref()
+                        .and_then(|p| p.unavailable.clone())
+                };
+                Some(PreviewSubject { kind, unavailable })
+            }
+        }
+    }
+
+    /// Whether loading `path` into `mode` reloads the file whose preview is showing, which
+    /// keeps the preview showing. Call before the load changes the selection.
+    pub fn preview_kept(&self, path: &str, mode: MainViewMode) -> bool {
+        self.preview.active && self.main_view_mode == mode && self.shown_path() == Some(path)
+    }
+
+    /// Settles the preview after a file was loaded into the main pane.
+    pub fn sync_preview_after_load(&mut self, kept: bool) {
+        // Of the same file, the pictures of a comparison stay until the ones of the new load
+        // are asked for: the image cache then hands back those whose content is unchanged
+        // instead of decoding them again, and the comparison keeps its place.
+        let comparing = self
+            .focused
+            .as_ref()
+            .filter(|_| kept && self.main_view_mode == MainViewMode::Diff)
+            .filter(|f| f.preview.is_comparable())
+            .map(|f| (f.stat.old_oid.clone(), f.stat.new_oid.clone()));
+        let _held = comparing
+            .is_some()
+            .then(|| (self.preview.old.take(), self.preview.new.take()));
+        match &comparing {
+            Some(versions) => self.preview.compare.file_reloaded(versions),
+            None => self.preview.compare.clear_file(),
+        }
+        self.preview.clear_file();
+        let active = match self.preview_subject() {
+            Some(subject) if subject.unavailable.is_none() => {
+                // A changed Markdown file keeps its text diff as the primary view.
+                let opens_rendered = self.preview.modes.mode(subject.kind.class())
+                    == PreviewMode::Preview
+                    && (self.main_view_mode == MainViewMode::Source
+                        || !subject.kind.has_source_form());
+                kept || opens_rendered
+            }
+            _ => false,
+        };
+        self.preview.active = active;
+        if active {
+            self.load_preview_content();
+        }
+    }
+
+    /// Toggles between the source and the rendered preview of the focused file, remembering
+    /// the choice for files of the same class.
+    pub fn toggle_preview(&mut self) {
+        let Some(subject) = self.preview_subject() else {
+            self.status_message = Some("This file has no preview.".to_string());
+            return;
+        };
+        if let Some(reason) = subject.unavailable {
+            self.preview.active = false;
+            self.status_message = Some(format!("Preview unavailable: {reason}."));
+            return;
+        }
+
+        // Carry the reading position over: the new viewport opens as far down as the old one.
+        let text_key = match self.main_view_mode {
+            MainViewMode::Source => SOURCE_SCROLL_KEY,
+            MainViewMode::Diff => DIFF_SCROLL_KEY,
+        };
+        let (from, to, target) = if self.preview.active {
+            (
+                &self.preview.preview_scroll,
+                &self.preview.text_scroll,
+                text_key,
+            )
+        } else {
+            (
+                &self.preview.text_scroll,
+                &self.preview.preview_scroll,
+                PREVIEW_SCROLL_KEY,
+            )
+        };
+        let fraction = scroll_fraction(from.get());
+        // Forget the target's last report: it has to lay out again before it can be scrolled.
+        to.set(ScrollPos::default());
+
+        self.preview.active = !self.preview.active;
+        let mode = if self.preview.active {
+            PreviewMode::Preview
+        } else {
+            PreviewMode::Source
+        };
+        self.preview.modes.set_mode(subject.kind.class(), mode);
+        if self.preview.active {
+            self.load_preview_content();
+        } else {
+            // The difference image is held while it is on screen, and computed again when
+            // the preview comes back.
+            self.preview.compare.drop_difference();
+        }
+        // Pictures are fitted to the pane, not scrolled.
+        self.preview.pending_scroll =
+            (subject.kind == PreviewKind::Markdown && fraction > 0.0).then_some((target, fraction));
+    }
+
+    /// Steps the zoom of the image stages: the one both pictures share while they are
+    /// compared on one stage, else the stage of each side.
+    pub fn zoom_preview(&mut self, step: ZoomStep, tx: &mut Tx) {
+        let step_zoom = |zoom: &mut StageZoom, fit: Option<f32>, tx: &mut Tx| match step {
+            ZoomStep::In => zoom.zoom_by(1.25, tx),
+            ZoomStep::Out => zoom.zoom_by(1.0 / 1.25, tx),
+            ZoomStep::Fit => zoom.reset(tx),
+            ZoomStep::ActualSize => {
+                // From the fit, the factor that shows one image pixel per point.
+                zoom.reset(tx);
+                if let Some(fit) = fit.filter(|f| *f > 0.0) {
+                    zoom.zoom_by(1.0 / fit, tx);
+                }
+            }
+        };
+        if self.comparison_is_stacked() {
+            let fit = self.shared_stage_fit();
+            step_zoom(&mut self.preview.compare.zoom, fit, tx);
+            return;
+        }
+        let fits = [self.stage_fit(DiffSide::Old), self.stage_fit(DiffSide::New)];
+        let preview = &mut self.preview;
+        for (zoom, fit) in [&mut preview.old_zoom, &mut preview.new_zoom]
+            .into_iter()
+            .zip(fits)
+        {
+            step_zoom(zoom, fit, tx);
+        }
+    }
+
+    /// The scale that fits one side's picture into its stage, as the stage computes it.
+    fn stage_fit(&self, side: DiffSide) -> Option<f32> {
+        let (picture, size) = match side {
+            DiffSide::Old => (self.preview.old.as_ref()?, self.preview.stage_sizes[0]),
+            DiffSide::New => (self.preview.new.as_ref()?, self.preview.stage_sizes[1]),
+        };
+        Some(fit_scale(picture.natural_size()?, size, picture.scalable))
+    }
+
+    /// The scale that fits both pictures together into the stage they share.
+    fn shared_stage_fit(&self) -> Option<f32> {
+        let (old, new) = (self.preview.old.as_ref()?, self.preview.new.as_ref()?);
+        Some(fit_scale(
+            compare_ui::canvas_size(old.natural_size()?, new.natural_size()?),
+            self.preview.compare.stage_size,
+            old.scalable && new.scalable,
+        ))
+    }
+
+    /// Whether a rendered Markdown document is what the main pane shows (so the keys that
+    /// move the line cursor scroll it instead).
+    pub fn markdown_preview_showing(&self) -> bool {
+        self.preview.active
+            && self
+                .preview_subject()
+                .is_some_and(|s| !s.kind.is_picture() && s.unavailable.is_none())
+    }
+
+    /// Whether the picture preview is what the main pane shows (so zoom keys apply).
+    pub fn picture_preview_showing(&self) -> bool {
+        self.preview.active
+            && self
+                .preview_subject()
+                .is_some_and(|s| s.kind.is_picture() && s.unavailable.is_none())
+    }
+
+    /// Loads what the active preview draws: the pictures of the focused file, or the images
+    /// a Markdown file links to.
+    fn load_preview_content(&mut self) {
+        let Some(subject) = self.preview_subject() else {
+            return;
+        };
+        if subject.kind.is_picture() {
+            let (old, new) = self.picture_sources();
+            self.preview.old = old.and_then(|(bytes, info)| self.load_picture(bytes, &info));
+            self.preview.new = new.and_then(|(bytes, info)| self.load_picture(bytes, &info));
+            self.load_comparison();
+        } else if self.preview.markdown.is_none() {
+            self.load_markdown_preview();
+        }
+    }
+
+    /// The bytes and preview facts of each side of the focused picture that can be shown.
+    #[allow(clippy::type_complexity)]
+    fn picture_sources(
+        &self,
+    ) -> (
+        Option<(Vec<u8>, BlobPreview)>,
+        Option<(Vec<u8>, BlobPreview)>,
+    ) {
+        let side = |bytes: Option<&Vec<u8>>, preview: Option<&BlobPreview>| {
+            let preview = preview.filter(|p| p.is_available())?;
+            Some((bytes?.clone(), preview.clone()))
+        };
+        match self.main_view_mode {
+            MainViewMode::Source => (
+                None,
+                self.source_view
+                    .as_ref()
+                    .and_then(|sv| side(sv.blob.bytes.as_ref(), sv.preview.as_ref())),
+            ),
+            MainViewMode::Diff => match &self.focused {
+                Some(f) => (
+                    side(f.blobs.old_bytes.as_ref(), f.preview.old.as_ref()),
+                    side(f.blobs.new_bytes.as_ref(), f.preview.new.as_ref()),
+                ),
+                None => (None, None),
+            },
+        }
+    }
+
+    /// Hands one picture to the image cache, which decodes it off the UI thread. `info` has
+    /// already passed the byte and pixel caps in `glintdiff-core`.
+    fn load_picture(&mut self, bytes: Vec<u8>, info: &BlobPreview) -> Option<Picture> {
+        let cache = self.preview.cache();
+        match info.kind {
+            PreviewKind::Image(_) => {
+                let size = info.image?;
+                // Never enlarged, and only the first frame of an animation: the caps bound
+                // one frame, not a whole animation.
+                let side = size.width.max(size.height) as f32;
+                Some(Picture {
+                    image: cache.load_scaled(bytes, side, 1.0),
+                    header_size: Some([size.width as f32, size.height as f32]),
+                    scalable: false,
+                })
+            }
+            PreviewKind::Svg => Some(Picture {
+                image: cache.load_scaled(bytes, INLINE_IMAGE_POINTS, 1.0),
+                header_size: None,
+                scalable: true,
+            }),
+            PreviewKind::Markdown => None,
+        }
+    }
+
+    /// The Markdown the preview renders: the file in the Source view, or the new side of a
+    /// diff.
+    pub fn preview_markdown_source(&self) -> Option<(&str, &str)> {
+        match self.main_view_mode {
+            MainViewMode::Source => self
+                .source_view
+                .as_ref()
+                .map(|sv| (sv.path.as_str(), sv.blob.text.as_str())),
+            MainViewMode::Diff => self
+                .focused
+                .as_ref()
+                .map(|f| (f.stat.path.as_str(), f.blobs.new_text.as_str())),
+        }
+    }
+
+    /// The repository file a link written in the previewed Markdown file names, if it names
+    /// one. A link that resolves outside the repository, or to a path that is not one of its
+    /// files (ignored, missing, or reached through a directory symlink), names none.
+    fn repo_link_target(&mut self, link: &str) -> Option<String> {
+        let (base, _) = self.preview_markdown_source()?;
+        let path = resolve_repo_link(base, link)?;
+        self.ensure_repo_files_loaded();
+        self.repo_files.binary_search(&path).is_ok().then_some(path)
+    }
+
+    /// Reads what the Markdown preview draws besides the text: the front matter the file
+    /// opens with, and the images it links to, from the repository at the reviewed revision.
+    /// Links that are not files of the repository are left alone: the preview shows their
+    /// alt text and never fetches them.
+    fn load_markdown_preview(&mut self) {
+        let Some((_, source)) = self.preview_markdown_source() else {
+            return;
+        };
+        let source_len = source.len();
+        let doc = parse_markdown_file(source);
+        let body_start = doc.front_matter.as_ref().map_or(0, |f| f.body_start);
+        let body = &source[body_start..];
+        let document = markdown_ui::Document::new(body, alert_segments(body));
+        let mut links = Vec::new();
+        collect_image_links(&doc.blocks, &mut links);
+
+        let mut images = HashMap::new();
+        let mut budget = MAX_MARKDOWN_IMAGE_BYTES;
+        for link in links {
+            if images.len() >= MAX_MARKDOWN_IMAGES {
+                break;
+            }
+            if images.contains_key(&link) {
+                continue;
+            }
+            let Some(repo_path) = self.repo_link_target(&link) else {
+                continue;
+            };
+            let Some(ws) = &self.workspace else {
+                break;
+            };
+            let Ok(blob) = ws
+                .git
+                .read_repo_file(&ws.context, &ws.target, &repo_path, false)
+            else {
+                continue;
+            };
+            let Some(bytes) = blob.bytes else {
+                continue;
+            };
+            // Same caps as a previewed image file; anything else stays alt text.
+            let available = inspect_blob(&repo_path, Some(&bytes), blob.size, blob.truncated)
+                .is_some_and(|p| p.kind.is_picture() && p.is_available());
+            if !available || blob.size > budget {
+                continue;
+            }
+            budget -= blob.size;
+            let image = self
+                .preview
+                .cache()
+                .load_scaled(bytes, INLINE_IMAGE_POINTS, 1.0);
+            images.insert(link, image);
+        }
+        self.preview.markdown = Some(MarkdownPreview {
+            source_len,
+            front_matter: doc.front_matter.map(FrontMatterCard::new),
+            body_start,
+            document,
+            images: Rc::new(images),
+        });
+    }
+
+    /// The list of the repository's files arrived: a Markdown preview that was opened before
+    /// it could not tell which of its image links name a file, and reads them now.
+    pub(crate) fn repo_files_arrived(&mut self) {
+        let markdown = self
+            .preview_subject()
+            .is_some_and(|s| !s.kind.is_picture() && s.unavailable.is_none());
+        if self.preview.active && markdown && self.preview.markdown_image_count() == 0 {
+            self.load_markdown_preview();
+        }
+    }
+
+    /// Follows a link clicked in the Markdown preview: a file of the repository opens in the
+    /// Source view, a web address in the browser.
+    pub fn open_preview_link(&mut self, url: &str, tx: &mut Tx) {
+        let names_a_path = self
+            .preview_markdown_source()
+            .is_some_and(|(base, _)| resolve_repo_link(base, url).is_some());
+        if names_a_path && !self.repo_files_loaded {
+            // Which paths are files of the repository is not known yet.
+            self.ensure_repo_files_loaded();
+            if !self.repo_files_loaded {
+                self.status_message = Some(
+                    "Still listing the repository's files. Follow the link again in a moment."
+                        .to_string(),
+                );
+                return;
+            }
+        }
+        if let Some(repo_path) = self.repo_link_target(url) {
+            self.open_repo_file(&repo_path, true);
+        } else if url.starts_with("https://") || url.starts_with("http://") {
+            let _ = tx.open_url(url);
+        } else {
+            self.status_message = Some(format!("Not opening {url}: not a file of this repository"));
+        }
+    }
+}
+
+fn collect_image_links(blocks: &[MdBlock], out: &mut Vec<String>) {
+    fn of_spans(spans: &[MdSpan], out: &mut Vec<String>) {
+        out.extend(spans.iter().filter_map(|s| s.image.clone()));
+    }
+    for block in blocks {
+        match &block.kind {
+            MdBlockKind::Heading { text, .. } | MdBlockKind::Paragraph { text } => {
+                of_spans(text, out);
+            }
+            MdBlockKind::Table { head, rows, .. } => {
+                for cell in head.iter().chain(rows.iter().flatten()) {
+                    of_spans(cell, out);
+                }
+            }
+            MdBlockKind::List { items, .. } => {
+                for item in items {
+                    collect_image_links(&item.blocks, out);
+                }
+            }
+            MdBlockKind::Quote { blocks, .. } => collect_image_links(blocks, out),
+            MdBlockKind::CodeBlock { .. } | MdBlockKind::Rule | MdBlockKind::Html { .. } => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------------------------
+
+/// The `Source | Preview` toggle of a file header, when the focused file has a preview kind.
+pub fn toggle_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let subject = s.preview_subject()?;
+    let on = s.preview.active;
+    let available = subject.unavailable.is_none();
+    let (fill, border, ink) = if on {
+        (theme.selected_bg, theme.accent, theme.accent)
+    } else if available {
+        (theme.bar, theme.border_subtle, theme.ink)
+    } else {
+        (theme.bar, theme.border_subtle, theme.muted)
+    };
+    Some(
+        row()
+            .key("btn-toggle-preview")
+            .px(8.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(fill)
+            .border(1.0, border)
+            .cursor(Cursor::Pointer)
+            .on_press(|st: &mut AppState| st.toggle_preview())
+            .child(text("Preview").font(theme.small(kit)).color(ink)),
+    )
+}
+
+/// Facts about a previewable file shown under the binary placeholder: what each side is, how
+/// a changed image changed, and why no preview is offered when none is.
+pub fn placeholder_notes(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
+    let Some(subject) = s.preview_subject() else {
+        return Vec::new();
+    };
+    if !subject.kind.is_picture() {
+        return Vec::new();
+    }
+    let mut lines: Vec<(String, Color)> = Vec::new();
+    match s.main_view_mode {
+        MainViewMode::Source => {
+            if let Some(p) = s.source_view.as_ref().and_then(|sv| sv.preview.as_ref()) {
+                lines.push((p.describe(), theme.ink));
+            }
+        }
+        MainViewMode::Diff => {
+            if let Some(f) = &s.focused {
+                match (&f.preview.old, &f.preview.new) {
+                    (Some(old), Some(new)) => {
+                        lines.push((format!("Old: {}", old.describe()), theme.ink));
+                        lines.push((format!("New: {}", new.describe()), theme.ink));
+                        if let Some(change) = f.preview.describe_change() {
+                            lines.push((format!("Change: {change}"), theme.ink));
+                        }
+                    }
+                    (None, Some(new)) => {
+                        lines.push((format!("Added: {}", new.describe()), theme.ink))
+                    }
+                    (Some(old), None) => {
+                        lines.push((format!("Deleted: {}", old.describe()), theme.ink));
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+    if let Some(reason) = &subject.unavailable {
+        lines.push((format!("No preview: {reason}."), theme.warn));
+    }
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, (line, color))| {
+            text(line)
+                .key(format!("preview-note-{i}"))
+                .font(theme.ui(kit))
+                .color(color)
+        })
+        .collect()
+}
+
+/// A scroll viewport that reports where it is scrolled to, so toggling the preview can open
+/// the other view at the same place.
+pub fn track_text_scroll(viewport: El, s: &AppState) -> El {
+    let by_hand = s.preview.text_moved_by_hand.clone();
+    track_scroll(viewport, s, s.preview.text_scroll.clone(), move |source| {
+        match source {
+            // A report of a layout, not of a move.
+            ScrollSource::None => {}
+            ScrollSource::Programmatic => by_hand.set(false),
+            _ => by_hand.set(true),
+        }
+    })
+}
+
+/// `moved` hears what moved the viewport in each report.
+fn track_scroll(
+    viewport: El,
+    s: &AppState,
+    into: Rc<Cell<ScrollPos>>,
+    moved: impl Fn(ScrollSource) + 'static,
+) -> El {
+    // A viewport waiting to be scrolled asks for one more frame once it knows its height.
+    let wake = s
+        .preview
+        .pending_scroll
+        .and_then(|_| s.preview.waker.clone());
+    viewport.on_scroll_offset(move |pos| {
+        let first_report = into.get().viewport[1] <= 0.0;
+        into.set(pos);
+        moved(pos.source);
+        if first_report && let Some(wake) = &wake {
+            wake();
+        }
+    })
+}
+
+/// The body of the main pane while the preview shows.
+pub fn render_body(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
+    match s.preview_subject().map(|subject| subject.kind) {
+        Some(PreviewKind::Markdown) => render_markdown(s, theme, kit, syn),
+        Some(_) => render_pictures(s, theme, kit),
+        None => el().key("preview-body").grow(1.0),
+    }
+}
+
+fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
+    let (_, source) = s.preview_markdown_source().unwrap_or(("", ""));
+    // The front matter is drawn as a card of its own; the document is what follows it.
+    let loaded = s.preview.markdown_of(source);
+    let body = loaded.map_or(source, |m| &source[m.body_start..]);
+    let images = loaded.map(|m| m.images.clone()).unwrap_or_default();
+    let style = markdown_style(theme, kit, syn);
+    // A text that has not been read yet is drawn whole, its alerts as the quotes they are
+    // written as.
+    let uncut = markdown_ui::Document::default();
+    let look = markdown_ui::Look {
+        style: &style,
+        body: body_font(theme, kit),
+    };
+    let document = markdown_ui::render(
+        body,
+        loaded.map_or(&uncut, |m| &m.document),
+        &look,
+        theme,
+        kit,
+        |markdown| {
+            let images = images.clone();
+            Markdown::new(markdown)
+                .tasks_read_only()
+                .selectable(true)
+                .images(move |src| images.get(src).cloned())
+                .on_link_tx(|st: &mut AppState, url, tx| st.open_preview_link(url, tx))
+        },
+    );
+
+    // The front matter and the document are one selection: a drag runs from the properties
+    // into the text, and `⌘A` takes both.
+    let mut page = col()
+        .key("preview-markdown")
+        .w_full()
+        .max_w(920.0)
+        .px(28.0)
+        .py(20.0)
+        .selection_group(true);
+    if let Some(card) = loaded.and_then(|m| m.front_matter.as_ref()) {
+        page = page.child(front_matter_ui::render(card, theme, kit, style));
+    }
+    let viewport = col()
+        .key(PREVIEW_SCROLL_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(page.child(document.selection_group(false)));
+    kit.scroll_bar(track_scroll(
+        viewport,
+        s,
+        s.preview.preview_scroll.clone(),
+        |_| {},
+    ))
+}
+
+/// A Markdown style in the theme's colours and the configured fonts: body text in the
+/// interface font, code in the code font, headings scaled from the interface size.
+fn markdown_style(theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> MarkdownStyle {
+    let body = body_font(theme, kit);
+    let heading = |scale: f32| TextStyle {
+        size: (body.size * scale).round(),
+        line_height: (body.size * scale * 1.3).round(),
+        weight: 600.0,
+        ..body
+    };
+    MarkdownStyle::from_kit(kit)
+        .text(theme.ink)
+        .muted(theme.muted)
+        .link(theme.accent)
+        .body_font(body)
+        .heading_font(1, heading(1.7))
+        .heading_font(2, heading(1.35))
+        .heading_font(3, heading(1.15))
+        .code_block_font(theme.mono(kit))
+        .code_block(theme.panel, theme.border_subtle)
+        .rule(theme.border)
+        .syntax_theme(*syn)
+}
+
+/// The font of a previewed document's running text.
+fn body_font(theme: &GuiTheme, kit: &Kit) -> TextStyle {
+    let ui = theme.ui(kit);
+    // Prose reads better with more air than interface labels have.
+    TextStyle {
+        size: (ui.size * 1.08).round(),
+        line_height: (ui.size * 1.08 * 1.6).round(),
+        ..ui
+    }
+}
+
+fn render_pictures(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    // Facts of each side come from the file's header, so they show before it is decoded.
+    let (old_info, new_info, change) = match s.main_view_mode {
+        MainViewMode::Source => (
+            None,
+            s.source_view.as_ref().and_then(|sv| sv.preview.as_ref()),
+            None,
+        ),
+        MainViewMode::Diff => match &s.focused {
+            Some(f) => (
+                f.preview.old.as_ref(),
+                f.preview.new.as_ref(),
+                f.preview.describe_change(),
+            ),
+            None => (None, None, None),
+        },
+    };
+    let both = old_info.is_some() && new_info.is_some();
+    let label = |side: DiffSide| match (both, s.main_view_mode, side) {
+        (true, _, DiffSide::Old) => "Old",
+        (true, _, DiffSide::New) => "New",
+        (false, MainViewMode::Diff, DiffSide::Old) => "Deleted",
+        (false, MainViewMode::Diff, DiffSide::New) => "Added",
+        (false, MainViewMode::Source, _) => "",
+    };
+
+    let mut body = col()
+        .key("preview-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(theme.bg);
+
+    let mut bar = row()
+        .key("preview-image-bar")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle);
+    bar = bar.child(
+        col().grow(1.0).min_w(0.0).child(
+            text(match &change {
+                Some(change) => format!("Change: {change}"),
+                None => new_info
+                    .or(old_info)
+                    .map(BlobPreview::describe)
+                    .unwrap_or_default(),
+            })
+            .key("preview-image-facts")
+            .truncate()
+            .font(theme.small(kit))
+            .color(theme.ink_secondary),
+        ),
+    );
+    // The preview shows the picture only. The comments of the file are under the placeholder
+    // the toggle leads to, so the bar says that there are some and takes the reader there.
+    if s.main_view_mode == MainViewMode::Diff
+        && let Some(note) = s.focused.as_ref().and_then(|f| f.comments_note())
+    {
+        bar = bar.child(
+            row()
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(theme.comment_bg)
+                .border(1.0, theme.border_subtle)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState| st.toggle_preview())
+                .child(
+                    text(format!("{note} · M to read"))
+                        .key(COMMENTS_NOTE_KEY)
+                        .font(theme.small(kit))
+                        .color(theme.ink),
+                ),
+        );
+    }
+    for (key, caption, step) in [
+        ("btn-zoom-out", "−", ZoomStep::Out),
+        ("btn-zoom-in", "+", ZoomStep::In),
+        ("btn-zoom-fit", "Fit", ZoomStep::Fit),
+        ("btn-zoom-actual", "100%", ZoomStep::ActualSize),
+    ] {
+        bar = bar.child(
+            row()
+                .key(key)
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(theme.bar)
+                .border(1.0, theme.border_subtle)
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |st: &mut AppState, tx: &mut Tx| st.zoom_preview(step, tx))
+                .child(text(caption).font(theme.small(kit)).color(theme.ink)),
+        );
+    }
+    body = body.child(bar);
+
+    // A changed image with two pictures to compare has a mode switch under it. Every mode
+    // but 2-up puts both pictures on one stage, under one line that names them.
+    let comparing = s.comparison_showing();
+    if let (true, Some(old), Some(new)) = (s.comparison_is_stacked(), old_info, new_info) {
+        return body
+            .child(compare_ui::render_captions(old, new, theme, kit))
+            .child(compare_ui::render_stage(s, theme, kit))
+            .child(compare_ui::render_bar(s, theme, kit));
+    }
+
+    let mut stages = row().key("preview-stages").w_full().grow(1.0).min_h(0.0);
+    let sides = [
+        (DiffSide::Old, old_info, s.preview.old.as_ref()),
+        (DiffSide::New, new_info, s.preview.new.as_ref()),
+    ];
+    let mut first = true;
+    for (side, info, picture) in sides {
+        let Some(info) = info else {
+            continue;
+        };
+        if !first {
+            stages = stages.child(el().w(1.0).h_full().fill(theme.border_subtle));
+        }
+        first = false;
+        stages = stages.child(render_stage(
+            s,
+            side,
+            label(side),
+            info,
+            picture,
+            theme,
+            kit,
+        ));
+    }
+    body = body.child(stages);
+    if comparing {
+        body = body.child(compare_ui::render_bar(s, theme, kit));
+    }
+    body
+}
+
+/// One side of the picture preview: its caption and, under it, the zoomable image or the
+/// reason there is none.
+fn render_stage(
+    s: &AppState,
+    side: DiffSide,
+    label: &str,
+    info: &BlobPreview,
+    picture: Option<&Picture>,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let (name, index) = match side {
+        DiffSide::Old => ("old", 0),
+        DiffSide::New => ("new", 1),
+    };
+    // Old and new of a comparison are named and framed in their colours.
+    let side_color = s
+        .comparison_showing()
+        .then(|| compare_ui::side_colors(theme)[index]);
+    let mut column = col()
+        .key(format!("preview-side-{name}"))
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full();
+    if !label.is_empty() {
+        column = column.child(
+            row().w_full().px(12.0).py(5.0).gap(8.0).center_y().child(
+                text(format!("{label} · {}", info.describe()))
+                    .key(format!("preview-caption-{name}"))
+                    .truncate()
+                    .font(theme.small(kit))
+                    .color(side_color.unwrap_or(theme.ink)),
+            ),
+        );
+    }
+
+    let note = |message: String, color: Color| {
+        col()
+            .key(format!("preview-note-{name}"))
+            .w_full()
+            .grow(1.0)
+            .padding(16.0)
+            .child(text(message).font(theme.ui(kit)).color(color))
+    };
+
+    // The reason comes from the header checks, or from the decoder once it has run.
+    let failure = info.unavailable.clone().or_else(|| {
+        picture
+            .and_then(|p| p.image.error())
+            .map(|e| format!("could not decode the image ({e})"))
+    });
+    let content = match (failure, picture) {
+        (Some(reason), _) => note(format!("No preview: {reason}."), theme.warn),
+        (None, None) => note("No preview.".to_string(), theme.muted),
+        (None, Some(picture)) => match picture.natural_size() {
+            Some(natural) if picture.image.is_ready() => {
+                let size = s.preview.stage_sizes[index];
+                let (tile, tile_side) = checkerboard_tile(theme.dark);
+                let mut image = el()
+                    .key(format!("preview-image-{name}"))
+                    .pixels_tile(&tile, [tile_side, tile_side])
+                    .image_filter(ImageFilter::Nearest)
+                    .child(el().w_full().h_full().pixels(picture.image.pixels()));
+                if let Some(color) = side_color {
+                    // Around the picture, not over its outermost pixels.
+                    image = image.outline(1.0, 0.0, color);
+                }
+                if size[0] <= 0.0 || size[1] <= 0.0 {
+                    // The first frame, before layout has measured the stage: draw the
+                    // picture at its own size (or the room there is) so no frame lacks it.
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .padding(24.0)
+                        .center()
+                        .child(
+                            image
+                                .w_full()
+                                .max_w(natural[0])
+                                .aspect_ratio(natural[0] / natural[1].max(1.0)),
+                        )
+                } else {
+                    let zoom = match side {
+                        DiffSide::Old => &s.preview.old_zoom,
+                        DiffSide::New => &s.preview.new_zoom,
+                    };
+                    let stage = match side {
+                        DiffSide::Old => {
+                            Stage::new(|st: &mut AppState| &mut st.preview.old_zoom, natural, image)
+                        }
+                        DiffSide::New => {
+                            Stage::new(|st: &mut AppState| &mut st.preview.new_zoom, natural, image)
+                        }
+                    }
+                    .grows(picture.scalable)
+                    .icons(&ZOOM_IN, &ZOOM_OUT, &ZOOM_FIT)
+                    .build(zoom, kit, size);
+                    col().w_full().grow(1.0).min_h(0.0).child(stage)
+                }
+            }
+            _ => note("Decoding image…".to_string(), theme.muted),
+        },
+    };
+
+    // The stage fits the image to its own size, which only layout knows.
+    column.child(
+        col()
+            .key(format!("preview-stage-{name}"))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .on_layout(move |st: &mut AppState, [_, _, w, h]| {
+                st.preview.stage_sizes[index] = [w, h];
+            })
+            .child(content),
+    )
+}
+
+/// The checkerboard shown behind an image so its transparency is visible: a tile of two by
+/// two squares, and the side in points one copy of it is drawn at.
+pub(crate) fn checkerboard_tile(dark: bool) -> (Pixels, f32) {
+    (checkerboard(dark), CHECKER_SQUARE * 2.0)
+}
+
+fn checkerboard(dark: bool) -> Pixels {
+    thread_local! {
+        static TILES: [Pixels; 2] = [checker_tile([255, 255, 255], [214, 214, 214]),
+            checker_tile([58, 58, 58], [38, 38, 38])];
+    }
+    TILES.with(|tiles| tiles[usize::from(dark)].clone())
+}
+
+fn checker_tile(a: [u8; 3], b: [u8; 3]) -> Pixels {
+    let mut rgba = Vec::with_capacity(16);
+    for colour in [a, b, b, a] {
+        rgba.extend_from_slice(&colour);
+        rgba.push(255);
+    }
+    let pixels = Pixels::new();
+    pixels.set(2, 2, rgba);
+    pixels
+}

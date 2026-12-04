@@ -1,0 +1,1164 @@
+//! Headless TUI visual verification helper (`ratatui::backend::TestBackend`).
+//!
+//! Renders any named GlintDiff TUI scene to an SVG terminal frame and/or raw JSON cell grid
+//! without launching an interactive terminal.
+//!
+//! Example:
+//! ```bash
+//! cargo run -p glintdiff-tui --locked --example snap_tui -- \
+//!   --repo . --scene pr --cols 160 --rows 38 --svg /tmp/glintdiff-tui-pr.svg
+//! ```
+//!
+//! `tools/screenshots/svg-png.sh` turns the SVG into a PNG; it is the one converter in use.
+//!
+//! `--head <REV>` renders a scene for a review that is not the checked-out branch, such as a
+//! pull request fetched earlier with `glintdiff --pr` (`refs/glintdiff/pr/origin/123/head`).
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::CellWidth;
+use ratatui::style::{Color, Modifier};
+
+use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::config::AppConfig;
+use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
+use glintdiff_core::git::DiffTarget;
+use glintdiff_core::pull_request::PullRequestKey;
+use glintdiff_core::theme::Theme;
+use glintdiff_tui::symbols_view::SymbolFilterMsg;
+use glintdiff_tui::{AppModel, ColorSupport, DiffLayoutPref, InspectorTab, Msg, render, update};
+
+#[path = "support/demo_repo.rs"]
+mod demo_repo;
+
+/// Most repository files the symbol scenes look at for one with a full outline.
+const SYMBOL_SCENE_FILES: usize = 50;
+/// Symbols that make an outline worth showing in a scene.
+const SYMBOL_SCENE_ROWS: usize = 12;
+
+const SCENES: &[&str] = &[
+    "split",
+    "unified",
+    "inspector",
+    "symbols",
+    "symbols-filter",
+    "symbols-empty",
+    "comments",
+    "comments-cursor",
+    "pr",
+    "issues",
+    "pr-description",
+    "pr-description-plain",
+    "pr-alerts",
+    "pr-threads",
+    "comments-markdown",
+    "publish",
+    "assistant",
+    "assistant-ask",
+    "assistant-settings",
+    "assistant-acp",
+    "themes",
+    "peek",
+    "settings",
+    "settings-changes",
+    "settings-patterns",
+    "fonts",
+    "help",
+    "crash-notice",
+    "crash-report",
+    "preview-markdown",
+    "preview-front-matter",
+    "preview-alerts",
+    "preview-image",
+    "binary-comments",
+    "preview-comments",
+    "compare-flip",
+    "compare-difference",
+    "open-pr",
+    "open-pr-fetching",
+    "open-pr-error",
+    "submodule",
+    "starting",
+    "stats-pending",
+];
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut repo = PathBuf::from(".");
+    let mut scene = "split".to_string();
+    let mut theme_spec: Option<String> = None;
+    let mut color_support = ColorSupport::TrueColor;
+    let mut cols: u16 = 160;
+    let mut rows: u16 = 38;
+    let mut svg_out: Option<PathBuf> = None;
+    let mut cells_out: Option<PathBuf> = None;
+    let mut list_scenes = false;
+    // The head of a review that is not the checked-out branch: a fetched pull request's
+    // `refs/glintdiff/pr/<remote>/<number>/head`. Any scene can be rendered for it.
+    let mut head: Option<String> = None;
+    // Where to build the demo repository the documentation screenshots are rendered from. Given
+    // this, nothing is rendered.
+    let mut demo_repo_dir: Option<PathBuf> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--repo" => {
+                if let Some(v) = args.next() {
+                    repo = PathBuf::from(v);
+                }
+            }
+            "--scene" => {
+                if let Some(v) = args.next() {
+                    scene = v;
+                }
+            }
+            "--theme" => {
+                if let Some(v) = args.next() {
+                    theme_spec = Some(v);
+                }
+            }
+            "--color-support" => {
+                if let Some(v) = args.next() {
+                    color_support = ColorSupport::parse(&v)
+                        .ok_or_else(|| format!("unknown --color-support '{v}'"))?;
+                }
+            }
+            "--cols" => {
+                if let Some(v) = args.next() {
+                    cols = v.parse()?;
+                }
+            }
+            "--rows" => {
+                if let Some(v) = args.next() {
+                    rows = v.parse()?;
+                }
+            }
+            "--svg" => {
+                if let Some(v) = args.next() {
+                    svg_out = Some(PathBuf::from(v));
+                }
+            }
+            "--cells" => {
+                if let Some(v) = args.next() {
+                    cells_out = Some(PathBuf::from(v));
+                }
+            }
+            "--head" => head = args.next(),
+            "--demo-repo" => demo_repo_dir = args.next().map(PathBuf::from),
+            "--list-scenes" => list_scenes = true,
+            _ => {}
+        }
+    }
+
+    if list_scenes {
+        for s in SCENES {
+            println!("{s}");
+        }
+        return Ok(());
+    }
+
+    if let Some(dir) = demo_repo_dir {
+        demo_repo::create(&dir)?;
+        println!("wrote demo repository: {}", dir.display());
+        return Ok(());
+    }
+
+    let target = match head {
+        Some(head) => DiffTarget::Range {
+            base: PullRequestKey::from_head_ref(&head)
+                .map(|pr| pr.base_ref())
+                .unwrap_or_default(),
+            head,
+        },
+        None => DiffTarget::BranchAndWorkingTree,
+    };
+    let ws = ReviewWorkspace::open(&repo, None, target)?;
+    let scene_paths = scene_config_paths();
+    // The two scenes of a start: the first frame, drawn before anything is listed, and the
+    // change list before the line counts of its files have arrived.
+    let starting = matches!(scene.as_str(), "starting" | "stats-pending");
+    let mut model = if starting {
+        AppModel::starting(
+            &ws,
+            AppConfig::default(),
+            None,
+            theme_spec,
+            true,
+            color_support,
+            &scene_paths,
+        )?
+    } else {
+        AppModel::from_workspace_with_theme(
+            &ws,
+            AppConfig::default(),
+            None,
+            theme_spec,
+            true,
+            color_support,
+            &scene_paths,
+        )?
+    };
+
+    match scene.as_str() {
+        "split" => {
+            model.diff_layout = DiffLayoutPref::SideBySide;
+            model.inspector_open = false;
+        }
+        "unified" => {
+            model.diff_layout = DiffLayoutPref::Unified;
+            model.inspector_open = false;
+        }
+        "inspector" => {
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::AstSymbols;
+        }
+        "symbols" | "symbols-filter" | "symbols-empty" => {
+            // The outline of a whole file in Source view: the first file with enough symbols
+            // to fill the list, or failing that the one with the most.
+            let mut candidates: Vec<String> = model.focused_path.clone().into_iter().collect();
+            candidates.extend(ws.list_repo_files()?.into_iter().take(SYMBOL_SCENE_FILES));
+            let mut best: Option<(usize, &String)> = None;
+            for path in &candidates {
+                if model.load_source_sync(&ws, path, false).is_err() {
+                    continue;
+                }
+                let count = model.source_symbols().len();
+                if best.is_none_or(|(most, _)| count > most) {
+                    best = Some((count, path));
+                }
+                if count >= SYMBOL_SCENE_ROWS {
+                    break;
+                }
+            }
+            if let Some((_, path)) = best {
+                model.load_source_sync(&ws, path, false)?;
+            }
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::AstSymbols;
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+            // Jump to the third symbol, so the list marks where the reader is, then put the
+            // keyboard back on the list.
+            let _ = update(&mut model, Msg::MoveDown);
+            let _ = update(&mut model, Msg::MoveDown);
+            let name = model
+                .symbols
+                .selected()
+                .map(|symbol| symbol.name.clone())
+                .unwrap_or_default();
+            let _ = update(&mut model, Msg::SelectOrActivate);
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+            model.status_message = None;
+            let query: String = match scene.as_str() {
+                "symbols-filter" => name.chars().take(3).collect::<String>().to_lowercase(),
+                "symbols-empty" => "no-such-symbol".to_string(),
+                _ => String::new(),
+            };
+            if !query.is_empty() {
+                let _ = update(&mut model, Msg::SymbolFilter(SymbolFilterMsg::Focus));
+                for ch in query.chars() {
+                    let _ = update(&mut model, Msg::SymbolFilter(SymbolFilterMsg::Char(ch)));
+                }
+            }
+        }
+        "comments" => {
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Comments;
+        }
+        "comments-cursor" => {
+            // Canned comments anchored in each way a heading can say, one of them on a file
+            // that is not among the changes, with the cursor on the second.
+            if let Some(focused) = &model.focused {
+                let line = focused
+                    .diff
+                    .hunks
+                    .first()
+                    .and_then(|h| {
+                        h.lines
+                            .iter()
+                            .filter(|l| l.kind != glintdiff_core::diff::DiffLineKind::Context)
+                            .find_map(|l| l.new_line)
+                    })
+                    .unwrap_or(1);
+                let comments =
+                    glintdiff_core::store::sample_located_comments(&focused.stat.path, line);
+                model.all_comments.splice(0..0, comments);
+                model.refresh_comment_bodies();
+            }
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Comments;
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+            model.inspector_cursor = 1;
+        }
+        "pr" => {
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::PrAndIssues;
+        }
+        "issues" => {
+            // A canned pull request and issue references, so the links can be inspected
+            // without a synced repository: the primary issue under the cursor.
+            model.set_external(glintdiff_core::providers::sample_review_context());
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::PrAndIssues;
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+            model.inspector_cursor = 1;
+        }
+        "pr-description" | "pr-description-plain" => {
+            // A canned pull request whose description is Markdown; the plain scene shows
+            // what a description too large to format falls back to.
+            let mut context = glintdiff_core::providers::sample_description_context();
+            if scene == "pr-description-plain"
+                && let Some(pr) = &mut context.pull_request
+            {
+                let filler = "A line of a description that is far too long to format.\n";
+                let lines = glintdiff_core::description::MAX_DESCRIPTION_BYTES / filler.len();
+                pr.body.push_str(&filler.repeat(lines + 1));
+            }
+            model.set_external(context);
+            model.links.enabled = true;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::PrAndIssues;
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+        }
+        "pr-alerts" => {
+            // A canned pull request whose description holds the five kinds of alert.
+            model.set_external(glintdiff_core::providers::sample_alerts_context());
+            model.links.enabled = true;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::PrAndIssues;
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+        }
+        "pr-threads" => {
+            // A canned pull request with review threads whose bodies are Markdown.
+            model.set_external(glintdiff_core::providers::sample_threads_context());
+            model.links.enabled = true;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::PrAndIssues;
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+            model.inspector_cursor = 1;
+        }
+        "comments-markdown" => {
+            // Canned comments whose bodies are Markdown, on the file in the pane: as a card
+            // at the top of its diff and in the Comments tab.
+            model.links.enabled = true;
+            if let Some(focused) = &mut model.focused {
+                let comments = glintdiff_core::store::sample_markdown_comments(&focused.stat.path);
+                focused.comments.splice(0..0, comments.iter().cloned());
+                model.all_comments.splice(0..0, comments);
+            }
+            model.rebuild_diff_rows();
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Comments;
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+            model.inspector_cursor = 0;
+        }
+        "publish" => {
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::PrAndIssues;
+            let _ = update(&mut model, Msg::OpenPublishReview);
+            let _ = update(&mut model, Msg::OverlayTab);
+            for ch in "Looks great — tighten the clock skew check before merging.".chars() {
+                let _ = update(&mut model, Msg::OverlayChar(ch));
+            }
+        }
+        "assistant" => {
+            // A canned exchange so the tab can be inspected without calling a model.
+            use glintdiff_core::assistant::AssistantEvent;
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Assistant;
+            let path = model.focused_path.clone().unwrap_or_default();
+            model.assistant.begin_turn("Is this change safe?");
+            for event in [
+                AssistantEvent::ToolCallStarted {
+                    id: "t1".into(),
+                    name: "get_file_diff".into(),
+                    summary: format!("get_file_diff {path}"),
+                },
+                AssistantEvent::ToolCallFinished {
+                    id: "t1".into(),
+                    is_error: false,
+                },
+                AssistantEvent::TextDelta(format!(
+                    "The change looks correct. One edge case is worth a second look at {path}:2."
+                )),
+            ] {
+                let _ = update(&mut model, Msg::AssistantEvent(event));
+            }
+            model.assistant.finish(None);
+        }
+        "assistant-ask" => {
+            // The question box with a quick action selected.
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+            let _ = update(&mut model, Msg::OpenAssistantPrompt);
+            let _ = update(&mut model, Msg::OverlayTab);
+        }
+        "assistant-settings" => {
+            // Settings → Assistant with a backend that shows the full set of rows.
+            let _ = update(&mut model, Msg::OpenSettings);
+            let _ = update(&mut model, Msg::OverlayBackTab);
+            let _ = update(&mut model, Msg::MoveRight);
+            let _ = update(&mut model, Msg::MoveRight);
+        }
+        "assistant-acp" => {
+            // Settings → Assistant with the ACP backend and the opencode preset picked.
+            let _ = update(&mut model, Msg::OpenSettings);
+            let _ = update(&mut model, Msg::OverlayBackTab);
+            for _ in 0..4 {
+                let _ = update(&mut model, Msg::MoveRight);
+            }
+            let _ = update(&mut model, Msg::MoveDown);
+            let _ = update(&mut model, Msg::MoveRight);
+            let _ = update(&mut model, Msg::MoveRight);
+        }
+        "themes" => {
+            let _ = update(&mut model, Msg::OpenThemePicker);
+        }
+        "peek" => {
+            if let Some(focused) = model.focused.clone() {
+                let stats: Vec<_> = model.entries.iter().map(|e| e.stat.clone()).collect();
+                let (side, line_opt) = model.current_cursor_line();
+                if let Ok((_, matches)) =
+                    ws.resolve_definitions(&focused, &stats, line_opt.unwrap_or(1), None, side)
+                    && let Some(first) = matches.first()
+                    && let Ok(snippet) = ws.load_peek_snippet(&focused, first, 5, 14)
+                {
+                    model.overlay = glintdiff_tui::Overlay::DefinitionPeek {
+                        snippet: Box::new(snippet),
+                        scroll: 0,
+                    };
+                } else if let Some(sym) = focused.changed_symbols.first() {
+                    let target = glintdiff_core::nav::DefinitionMatch {
+                        path: focused.stat.path.clone(),
+                        line: sym.new_line.or(sym.old_line).unwrap_or(1),
+                        end_line: sym.new_line.or(sym.old_line).unwrap_or(1),
+                        name: sym.name.clone(),
+                        kind: sym.kind,
+                        container: None,
+                        signature: sym.signature.clone(),
+                        doc_comment: None,
+                        origin: glintdiff_core::nav::MatchOrigin::SameFile,
+                        is_changed_file: true,
+                        side: glintdiff_core::store::DiffSide::New,
+                        score: 800,
+                    };
+                    if let Ok(snippet) = ws.load_peek_snippet(&focused, &target, 5, 14) {
+                        model.overlay = glintdiff_tui::Overlay::DefinitionPeek {
+                            snippet: Box::new(snippet),
+                            scroll: 0,
+                        };
+                    }
+                }
+            }
+        }
+        "settings" => {
+            let _ = update(&mut model, Msg::OpenSettings);
+        }
+        "settings-changes" => {
+            // Saved customisations (Modified) plus edits made in the dialog (Unsaved).
+            model.config.ui.fonts.code.family = "JetBrains Mono".to_string();
+            model.config.ui.fonts.interface.size = 13.5;
+            model.config.diff.side_by_side_min_cols = 140;
+            let _ = update(&mut model, Msg::OpenSettings);
+            let _ = update(&mut model, Msg::OverlayTab);
+            let _ = update(&mut model, Msg::MoveDown);
+            for _ in 0..4 {
+                let _ = update(&mut model, Msg::MoveRight);
+            }
+            let _ = update(&mut model, Msg::MoveDown);
+            let _ = update(&mut model, Msg::MoveRight);
+            for _ in 0..4 {
+                let _ = update(&mut model, Msg::MoveDown);
+            }
+            let _ = update(&mut model, Msg::SettingsResetField);
+        }
+        "settings-patterns" => {
+            // Settings → Issue Tracker Patterns. The rows are set here instead of being read
+            // from the repository, so the scene shows the same patterns anywhere and never
+            // writes to the review database.
+            use glintdiff_core::autolink_settings::{PatternForm, PatternNotice};
+            use glintdiff_core::autolinks::Autolink;
+            let pattern = |prefix: &str, template: &str, alphanumeric| Autolink {
+                key_prefix: prefix.to_string(),
+                url_template: template.to_string(),
+                is_alphanumeric: alphanumeric,
+            };
+            let _ = update(&mut model, Msg::OpenSettings);
+            let _ = update(&mut model, Msg::OverlayBackTab);
+            let _ = update(&mut model, Msg::OverlayBackTab);
+            if let glintdiff_tui::Overlay::Settings(settings) = &mut model.overlay {
+                settings.patterns = PatternForm::new(vec![
+                    pattern("PROJ-", "https://jira.example.com/browse/PROJ-<num>", false),
+                    pattern("DOC-", "ftp://docs.example.com/<num>", true),
+                    pattern("TICKET-", "https://tickets.example.com/t/<num>", true),
+                ]);
+                settings.patterns.notice = Some(PatternNotice {
+                    text: "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, \
+                           0 unchanged."
+                        .to_string(),
+                    is_error: false,
+                });
+            }
+        }
+        "fonts" => {
+            let _ = update(&mut model, Msg::OpenSettings);
+            let _ = update(&mut model, Msg::OverlayTab);
+        }
+        "help" => {
+            let _ = update(&mut model, Msg::ToggleHelp);
+        }
+        "crash-notice" | "crash-report" => {
+            model.crash = Some(glintdiff_core::crash::scene_notice(
+                glintdiff_tui::CRASH_APP,
+            ));
+            if scene == "crash-report" {
+                let _ = update(&mut model, Msg::OpenCrashReport);
+            }
+        }
+        "starting" => {}
+        "stats-pending" => {
+            // The list arrives without stats and the first file is loaded; the answer with
+            // the stats is left out.
+            let (entries, summary) = ws.load_change_list()?;
+            model.reload_seq += 1;
+            let seq = model.reload_seq;
+            let effects = update(
+                &mut model,
+                Msg::WorkerReloaded {
+                    seq,
+                    context: Box::new(ws.context.clone()),
+                    session_id: ws.session.id,
+                    entries,
+                    summary,
+                    all_comments: ws.store.list_comments(ws.session.id, None)?,
+                    external: Box::new(ws.load_cached_external_context().unwrap_or_default()),
+                },
+            );
+            for effect in effects {
+                if let glintdiff_tui::Effect::RequestLoadFile { stat, allow_large } = effect {
+                    let focused = ws.load_focused_file(&stat, &model.diff_opts, allow_large)?;
+                    let old_syntax = glintdiff_core::ast::tokenize_lines(
+                        &focused.stat.path,
+                        &focused.blobs.old_text,
+                    );
+                    let new_syntax = glintdiff_core::ast::tokenize_lines(
+                        &focused.stat.path,
+                        &focused.blobs.new_text,
+                    );
+                    let seq = model.file_seq;
+                    let _ = update(
+                        &mut model,
+                        Msg::WorkerFileLoaded {
+                            seq,
+                            focused: Box::new(focused),
+                            old_syntax,
+                            new_syntax,
+                        },
+                    );
+                }
+            }
+        }
+        "preview-markdown" => {
+            // The repository's README (or its first Markdown file), rendered.
+            let files = ws.list_repo_files()?;
+            let is_markdown = |p: &&String| {
+                glintdiff_core::preview::classify(p, None)
+                    == Some(glintdiff_core::preview::PreviewKind::Markdown)
+            };
+            let target = files
+                .iter()
+                .find(|p| p.eq_ignore_ascii_case("README.md"))
+                .or_else(|| files.iter().find(is_markdown));
+            if let Some(path) = target {
+                model.load_source_sync(&ws, path, false)?;
+                let _ = update(&mut model, Msg::TogglePreview);
+            }
+        }
+        "preview-front-matter" => {
+            // A Markdown file that opens with front matter, rendered: one named for it
+            // (`front-matter.md` in a scratch repository), else an agent skill.
+            let files = ws.list_repo_files()?;
+            let is_markdown = |p: &&String| {
+                glintdiff_core::preview::classify(p, None)
+                    == Some(glintdiff_core::preview::PreviewKind::Markdown)
+            };
+            let target = files
+                .iter()
+                .filter(is_markdown)
+                .find(|p| p.contains("front-matter"))
+                .or_else(|| files.iter().find(|p| p.ends_with("SKILL.md")));
+            if let Some(path) = target {
+                model.load_source_sync(&ws, path, false)?;
+                let _ = update(&mut model, Msg::TogglePreview);
+            }
+        }
+        "preview-alerts" => {
+            // A Markdown file with the five kinds of alert, rendered: one named for them
+            // (the sample document of the core tests, in this repository).
+            let files = ws.list_repo_files()?;
+            let target = files.iter().find(|p| {
+                p.contains("alerts")
+                    && glintdiff_core::preview::classify(p, None)
+                        == Some(glintdiff_core::preview::PreviewKind::Markdown)
+            });
+            if let Some(path) = target {
+                model.load_source_sync(&ws, path, false)?;
+                let _ = update(&mut model, Msg::TogglePreview);
+            }
+        }
+        "preview-image" => {
+            // A headless frame has no graphics protocol: this is the placeholder a terminal
+            // without one shows, with the image's format, pixel size and byte size.
+            let files = ws.list_repo_files()?;
+            let is_image = |p: &&String| {
+                matches!(
+                    glintdiff_core::preview::classify(p, None),
+                    Some(glintdiff_core::preview::PreviewKind::Image(_))
+                )
+            };
+            if let Some(path) = files.iter().find(is_image) {
+                model.load_source_sync(&ws, path, false)?;
+            }
+        }
+        "binary-comments" | "preview-comments" => {
+            // A changed binary file with its comments under the notice, and a changed image
+            // in Preview mode, which shows the picture only and says that the file has
+            // comments. A file with stored comments when there is one, else the first, with
+            // canned comments so they can be inspected without writing any.
+            let preview = scene == "preview-comments";
+            model.inspector_open = false;
+            if preview {
+                // A headless frame draws no picture: the areas kept for them say so.
+                model.preview.graphics = Some(glintdiff_tui::graphics::GraphicsProtocol::Kitty);
+            }
+            let is_image = |p: &str| {
+                matches!(
+                    glintdiff_core::preview::classify(p, None),
+                    Some(glintdiff_core::preview::PreviewKind::Image(_))
+                )
+            };
+            let mut candidates: Vec<_> = model
+                .entries
+                .iter()
+                .filter(|e| e.stat.is_binary && (!preview || is_image(&e.stat.path)))
+                .map(|e| (e.open_comments + e.addressed_comments == 0, e.stat.clone()))
+                .collect();
+            candidates.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+            for (_, stat) in candidates {
+                let mut focused = ws.load_focused_file(&stat, &model.diff_opts, false)?;
+                if focused.comments.is_empty() {
+                    focused.comments = glintdiff_core::store::sample_file_comments(&stat.path);
+                }
+                model.apply_loaded_file(focused, Vec::new(), Vec::new(), false);
+                if !preview {
+                    model.preview.active = false;
+                }
+                // An image that cannot be drawn has no preview: the next one may have.
+                if model.preview.active == preview {
+                    break;
+                }
+            }
+            model.focus = glintdiff_tui::FocusPane::Diff;
+        }
+        "compare-flip" | "compare-difference" => {
+            // A changed image with an old and a new picture, compared in one of the ways a
+            // terminal has: the two in the same cells one at a time, or the pixels that
+            // differ. A headless frame draws no picture; the frame shows what is around it.
+            use glintdiff_tui::preview::CompareMode;
+            model.inspector_open = false;
+            model.preview.graphics = Some(glintdiff_tui::graphics::GraphicsProtocol::Kitty);
+            model.preview.compare = if scene == "compare-flip" {
+                CompareMode::Flip
+            } else {
+                CompareMode::Difference
+            };
+            let binaries: Vec<_> = model
+                .entries
+                .iter()
+                .filter(|e| e.stat.is_binary)
+                .map(|e| e.stat.clone())
+                .collect();
+            for stat in binaries {
+                let focused = ws.load_focused_file(&stat, &model.diff_opts, false)?;
+                if focused.preview.is_comparable() {
+                    model.apply_loaded_file(focused, Vec::new(), Vec::new(), false);
+                    break;
+                }
+            }
+            model.focus = glintdiff_tui::FocusPane::Diff;
+        }
+        "submodule" => {
+            // The first row with a submodule pointer change, in a review that has one: a
+            // scratch repository with a staged pointer (`git update-index --add --cacheinfo
+            // 160000,<commit>,<path>`) is enough, no submodule needs cloning.
+            model.inspector_open = false;
+            let row_of = |pointer_only: bool| {
+                model.nav_rows.iter().position(|row| match row {
+                    glintdiff_tui::NavRow::File { entry_idx, .. } => {
+                        let stat = &model.entries[*entry_idx].stat;
+                        stat.submodule.is_some() && (stat.is_submodule() || !pointer_only)
+                    }
+                    _ => false,
+                })
+            };
+            let row = row_of(true).or_else(|| row_of(false));
+            if let Some(row) = row {
+                model.nav_cursor = row;
+                if let Some(entry) = model.selected_entry().cloned() {
+                    let focused = ws.load_focused_file(&entry.stat, &model.diff_opts, false)?;
+                    model.apply_loaded_file(focused, Vec::new(), Vec::new(), false);
+                }
+            }
+        }
+        "open-pr" | "open-pr-fetching" | "open-pr-error" => {
+            let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+            for ch in "acme/app#128".chars() {
+                let _ = update(&mut model, Msg::OverlayChar(ch));
+            }
+            if scene != "open-pr" {
+                // The fetch itself is the runtime's: a headless frame only shows its states.
+                let _ = update(&mut model, Msg::OverlayConfirm);
+            }
+            if scene == "open-pr-error" {
+                let message = "Pull request acme/app#128 belongs to acme/app, but this \
+                               repository is github.com/niklasfp/glintdiff (remote 'origin'). \
+                               Open it from a clone of acme/app, or add that repository as a \
+                               Git remote here.";
+                let _ = update(
+                    &mut model,
+                    Msg::PullRequestOpened(Box::new(Err(message.to_string()))),
+                );
+            }
+        }
+        other => {
+            return Err(format!("unknown scene '{other}' (use --list-scenes)").into());
+        }
+    }
+
+    let backend = TestBackend::new(cols, rows);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.draw(|frame| render(&mut model, frame))?;
+    if scene.starts_with("compare-") {
+        // The worker's answers for the pictures that frame asked for: what comparing them
+        // found is part of the next frame.
+        use glintdiff_tui::preview::{ImageKey, image_source, prepare};
+        for slot in model.preview.image_slots.clone() {
+            let key = ImageKey {
+                generation: model.preview.generation,
+                picture: slot.picture,
+                columns: slot.area.width,
+                rows: slot.area.height,
+            };
+            if let Some(source) = image_source(&model, slot.picture) {
+                let protocol = glintdiff_tui::graphics::GraphicsProtocol::Kitty;
+                let result = prepare(source, key.columns, key.rows, None, protocol, [0, 0, 0]);
+                let _ = update(&mut model, Msg::WorkerImagePrepared { key, result });
+            }
+        }
+        terminal.draw(|frame| render(&mut model, frame))?;
+    }
+    let buf = terminal.backend().buffer();
+
+    let title = format!(
+        "glintdiff — {} ({scene} · {})",
+        model.context.branch_name, model.theme.label
+    );
+
+    if let Some(path) = svg_out {
+        let svg = render_buffer_svg(buf, cols, rows, &title, &model.theme);
+        std::fs::write(&path, svg)?;
+        println!("wrote SVG: {}", path.display());
+    }
+
+    if let Some(path) = cells_out {
+        let json = render_buffer_json(buf, cols, rows, &title, &model.theme);
+        std::fs::write(&path, json)?;
+        println!("wrote cells JSON: {}", path.display());
+    }
+
+    Ok(())
+}
+
+/// Where Settings says the configuration lives in a scene: this platform's paths for a home
+/// directory that does not exist, so a scene shows the real file name, reads nobody's themes
+/// and renders the same on every machine.
+fn scene_config_paths() -> ConfigPaths {
+    let home = PathBuf::from("/glintdiff-scene-home");
+    ConfigPaths::from_env(&PathEnv {
+        platform: Platform::current(),
+        system_config_dir: Some(home.join("AppData").join("Roaming")),
+        home: Some(home),
+        ..PathEnv::default()
+    })
+}
+
+fn color_rgb(c: Color, is_bg: bool, theme: &Theme) -> (u8, u8, u8) {
+    match c {
+        Color::Reset => {
+            if is_bg {
+                (theme.chrome.bg.r, theme.chrome.bg.g, theme.chrome.bg.b)
+            } else {
+                (theme.chrome.ink.r, theme.chrome.ink.g, theme.chrome.ink.b)
+            }
+        }
+        Color::Rgb(r, g, b) => (r, g, b),
+        Color::Black => (20, 24, 34),
+        Color::Red => (240, 102, 114),
+        Color::Green => (116, 209, 134),
+        Color::Yellow => (235, 198, 102),
+        Color::Blue => (108, 168, 246),
+        Color::Magenta => (199, 146, 234),
+        Color::Cyan => (98, 208, 224),
+        Color::Gray => (166, 176, 196),
+        Color::DarkGray => (106, 116, 136),
+        Color::LightRed => (255, 134, 144),
+        Color::LightGreen => (148, 232, 164),
+        Color::LightYellow => (250, 220, 138),
+        Color::LightBlue => (142, 192, 255),
+        Color::LightMagenta => (220, 174, 248),
+        Color::LightCyan => (140, 230, 242),
+        Color::White => (236, 240, 248),
+        Color::Indexed(idx) => xterm256_to_rgb(idx),
+    }
+}
+
+fn xterm256_to_rgb(idx: u8) -> (u8, u8, u8) {
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    match idx {
+        16..=231 => {
+            let n = idx - 16;
+            (
+                CUBE[(n / 36) as usize],
+                CUBE[((n / 6) % 6) as usize],
+                CUBE[(n % 6) as usize],
+            )
+        }
+        232..=255 => {
+            let v = 8 + (idx - 232) * 10;
+            (v, v, v)
+        }
+        _ => (180, 188, 204),
+    }
+}
+
+fn hex((r, g, b): (u8, u8, u8)) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Pixels per cell unit. The frame is written at twice its nominal size, so a converter draws it
+/// sharp without scaling, and every edge is on a whole pixel: a light line is two pixels thick
+/// and stands in the middle of its cell.
+const SVG_SCALE: i32 = 2;
+
+/// The font of the frame. macOS's SVG renderer (`sips`) reads only the first family, and draws a
+/// proportional font when that one is not installed, so the first is one every Mac has. DejaVu
+/// Sans Mono is the same design where there is no Menlo.
+const SVG_FONT: &str = "Menlo, 'DejaVu Sans Mono', Consolas, monospace";
+
+fn render_buffer_svg(
+    buf: &ratatui::buffer::Buffer,
+    cols: u16,
+    rows: u16,
+    title: &str,
+    theme: &Theme,
+) -> String {
+    let s = SVG_SCALE;
+    let (cell_w, cell_h) = (8 * s, 18 * s);
+    let (pad_x, header_h, pad_b) = (16 * s, 36 * s, 14 * s);
+    let width = i32::from(cols) * cell_w + pad_x * 2;
+    let height = i32::from(rows) * cell_h + header_h + pad_b;
+
+    let frame_bg = theme.chrome.bg.to_hex_string();
+    let frame_border = theme.chrome.border.to_hex_string();
+    let title_color = theme.chrome.muted.to_hex_string();
+
+    let mut svg = String::with_capacity(64 * 1024);
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" font-family="{SVG_FONT}">"#
+    );
+    let _ = writeln!(
+        svg,
+        r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="{frame_bg}" stroke="{frame_border}" stroke-width="{s}"/>"#,
+        s / 2,
+        s / 2,
+        width - s,
+        height - s,
+        10 * s
+    );
+    for (cx, color) in [(20, "#ff5f56"), (40, "#ffbd2e"), (60, "#27c93f")] {
+        let _ = write!(
+            svg,
+            r#"<circle cx="{}" cy="{}" r="{}" fill="{color}"/>"#,
+            cx * s,
+            18 * s,
+            6 * s
+        );
+    }
+    let _ = writeln!(
+        svg,
+        r#"<text x="{}" y="{}" font-size="{}" fill="{title_color}">{}</text>"#,
+        82 * s,
+        22 * s,
+        12 * s,
+        xml_escape(title)
+    );
+
+    // The cells. Every rectangle is on whole pixels; `crispEdges` keeps a renderer from
+    // smoothing them anyway.
+    let _ = writeln!(
+        svg,
+        r#"<g shape-rendering="crispEdges" font-size="{}">"#,
+        13.25 * s as f32
+    );
+    let default_bg = color_rgb(Color::Reset, true, theme);
+    for y in 0..rows {
+        let py = header_h + i32::from(y) * cell_h;
+        let baseline = py + 27 * s / 2;
+        // One rectangle per run of cells with the same background, so there is no edge between
+        // two cells of one colour. The symbols follow their row's backgrounds.
+        let mut run: Option<(i32, i32, (u8, u8, u8))> = None;
+        let mut symbols = String::new();
+        let mut x = 0;
+        while x < cols {
+            let cell = &buf[(x, y)];
+            let sym = cell.symbol();
+            // A wide character owns the cell after it, which ratatui leaves blank. The width
+            // is ratatui's own, so the frame skips exactly the cells ratatui skipped.
+            let span = cell.cell_width().clamp(1, cols - x);
+            let px = pad_x + i32::from(x) * cell_w;
+            let cell_end = px + i32::from(span) * cell_w;
+            x += span;
+
+            let bg = color_rgb(cell.bg, true, theme);
+            match &mut run {
+                Some((_, end, color)) if *color == bg => *end = cell_end,
+                _ => {
+                    svg_background(&mut svg, run, py, cell_h, default_bg);
+                    run = Some((px, cell_end, bg));
+                }
+            }
+
+            let fg = hex(color_rgb(cell.fg, false, theme));
+            // Links are underlined; draw the line so a snapshot shows them.
+            if cell.modifier.contains(Modifier::UNDERLINED) {
+                let _ = writeln!(
+                    symbols,
+                    r#"<rect x="{px}" y="{}" width="{}" height="{s}" fill="{fg}"/>"#,
+                    baseline + 2 * s,
+                    cell_end - px
+                );
+            }
+            let mut chars = sym.chars();
+            let shape = match (chars.next(), chars.next()) {
+                (Some(ch), None) => cell_shape(ch, cell_w, cell_h, s),
+                _ => None,
+            };
+            if let Some(rects) = shape {
+                for (rx, ry, rw, rh, opacity) in rects {
+                    let _ = writeln!(
+                        symbols,
+                        r#"<rect x="{}" y="{}" width="{rw}" height="{rh}" fill="{fg}" fill-opacity="{opacity}"/>"#,
+                        px + rx,
+                        py + ry
+                    );
+                }
+            } else if !sym.trim().is_empty() {
+                let weight = if cell.modifier.contains(Modifier::BOLD) {
+                    r#" font-weight="bold""#
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    symbols,
+                    r#"<text x="{px}" y="{baseline}" fill="{fg}"{weight}>{}</text>"#,
+                    xml_escape(sym)
+                );
+            }
+        }
+        svg_background(&mut svg, run, py, cell_h, default_bg);
+        svg.push_str(&symbols);
+    }
+
+    svg.push_str("</g>\n</svg>\n");
+    svg
+}
+
+/// The background of a run of cells, `start..end` in pixels, unless it is the frame's own.
+fn svg_background(
+    svg: &mut String,
+    run: Option<(i32, i32, (u8, u8, u8))>,
+    py: i32,
+    cell_h: i32,
+    default_bg: (u8, u8, u8),
+) {
+    if let Some((start, end, bg)) = run.filter(|(_, _, bg)| *bg != default_bg) {
+        let _ = writeln!(
+            svg,
+            r#"<rect x="{start}" y="{py}" width="{}" height="{cell_h}" fill="{}"/>"#,
+            end - start,
+            hex(bg)
+        );
+    }
+}
+
+/// The lines of a box drawing character towards the top, the right, the bottom and the left of
+/// its cell: 0 none, 1 light, 2 heavy.
+fn box_arms(ch: char) -> Option<[u8; 4]> {
+    Some(match ch {
+        '─' => [0, 1, 0, 1],
+        '│' => [1, 0, 1, 0],
+        '┌' => [0, 1, 1, 0],
+        '┐' => [0, 0, 1, 1],
+        '└' => [1, 1, 0, 0],
+        '┘' => [1, 0, 0, 1],
+        '├' => [1, 1, 1, 0],
+        '┤' => [1, 0, 1, 1],
+        '┬' => [0, 1, 1, 1],
+        '┴' => [1, 1, 0, 1],
+        '┼' => [1, 1, 1, 1],
+        '━' => [0, 2, 0, 2],
+        '┃' => [2, 0, 2, 0],
+        '┏' => [0, 2, 2, 0],
+        '┓' => [0, 0, 2, 2],
+        '┗' => [2, 2, 0, 0],
+        '┛' => [2, 0, 0, 2],
+        '┣' => [2, 2, 2, 0],
+        '┫' => [2, 0, 2, 2],
+        '┳' => [0, 2, 2, 2],
+        '┻' => [2, 2, 0, 2],
+        '╋' => [2, 2, 2, 2],
+        _ => return None,
+    })
+}
+
+/// A rectangle in a cell: x, y, width, height from the cell's corner, and opacity.
+type CellRect = (i32, i32, i32, i32, f32);
+
+/// A box drawing or block character as rectangles in its `w` by `h` cell, with light lines `t`
+/// thick. As glyphs they are smaller than the cell in most
+/// fonts, which leaves a gap between two cells of one line. `None` for every other character,
+/// which is drawn as text.
+fn cell_shape(ch: char, w: i32, h: i32, t: i32) -> Option<Vec<CellRect>> {
+    let (cx, cy) = (w / 2, h / 2);
+    let solid = |x, y, w, h| (x, y, w, h, 1.0);
+    if let Some([up, right, down, left]) = box_arms(ch) {
+        // Half the thickness of a line. An arm ends on the far side of the line it meets, so a
+        // corner is filled.
+        let half = |arm: u8| i32::from(arm) * t / 2;
+        let reach_x = half(up).max(half(down));
+        let reach_y = half(left).max(half(right));
+        let mut rects = Vec::new();
+        if up > 0 {
+            rects.push(solid(cx - half(up), 0, 2 * half(up), cy + reach_y));
+        }
+        if down > 0 {
+            rects.push(solid(
+                cx - half(down),
+                cy - reach_y,
+                2 * half(down),
+                h - cy + reach_y,
+            ));
+        }
+        if left > 0 {
+            rects.push(solid(0, cy - half(left), cx + reach_x, 2 * half(left)));
+        }
+        if right > 0 {
+            rects.push(solid(
+                cx - reach_x,
+                cy - half(right),
+                w - cx + reach_x,
+                2 * half(right),
+            ));
+        }
+        return Some(rects);
+    }
+    let eighths = |length: i32, n: u32| length * n as i32 / 8;
+    let n = ch as u32;
+    Some(match ch {
+        '═' => vec![solid(0, cy - 3 * t / 2, w, t), solid(0, cy + t / 2, w, t)],
+        '║' => vec![solid(cx - 3 * t / 2, 0, t, h), solid(cx + t / 2, 0, t, h)],
+        '▀' => vec![solid(0, 0, w, h / 2)],
+        // Lower one eighth to full block, then left seven eighths to one eighth.
+        '▁'..='█' => {
+            let part = eighths(h, n - 0x2580);
+            vec![solid(0, h - part, w, part)]
+        }
+        '▉'..='▏' => vec![solid(0, 0, eighths(w, 0x2590 - n), h)],
+        '▐' => vec![solid(w / 2, 0, w - w / 2, h)],
+        '░' => vec![(0, 0, w, h, 0.25)],
+        '▒' => vec![(0, 0, w, h, 0.5)],
+        '▓' => vec![(0, 0, w, h, 0.75)],
+        _ => return None,
+    })
+}
+
+fn render_buffer_json(
+    buf: &ratatui::buffer::Buffer,
+    cols: u16,
+    rows: u16,
+    title: &str,
+    theme: &Theme,
+) -> String {
+    let mut out = String::with_capacity(64 * 1024);
+    let _ = write!(
+        out,
+        "{{\"title\":\"{}\",\"cols\":{cols},\"rows\":{rows},\"cells\":[",
+        json_escape(title)
+    );
+    for y in 0..rows {
+        if y > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        for x in 0..cols {
+            if x > 0 {
+                out.push(',');
+            }
+            let cell = &buf[(x, y)];
+            let (fr, fg, fb) = color_rgb(cell.fg, false, theme);
+            let (br, bg, bb) = color_rgb(cell.bg, true, theme);
+            let bold = if cell.modifier.contains(Modifier::BOLD) {
+                1
+            } else {
+                0
+            };
+            let _ = write!(
+                out,
+                "[\"{}\",[{fr},{fg},{fb}],[{br},{bg},{bb}],{bold}]",
+                json_escape(cell.symbol())
+            );
+        }
+        out.push(']');
+    }
+    out.push_str("]}\n");
+    out
+}

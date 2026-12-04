@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "glintdiff-gui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/niklasfp/glintdiff"
+authors = ["GlintDiff Contributors"]
+description = "Native GPU-rendered desktop branch review app for GlintDiff (Rune)"
+
+[[bin]]
+name = "glintdiff-gui"
+path = "src/main.rs"
+
+[features]
+# Rune's headless tooling (`--snap`, `--scene`, ...) in release builds; debug builds always have
+# it. Off by default, so shipped binaries are unchanged. `tools/bench/run.sh` turns it on to time
+# a headless `--snap` launch of the release executable.
+tooling = ["rune/tooling"]
+
+# End-to-end scenario process started by `glintdiff-bench run` (see docs/benchmarks/README.md).
+# It is a bench target so that `cargo test` does not build and link it; it is neither a libtest
+# nor a criterion benchmark.
+[[bench]]
+name = "bench_gui"
+harness = false
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+# Parses the command line; the switches shared with `glintdiff` come from `glintdiff-core`'s `cli` feature.
+clap = { version = "4.6", features = ["derive"] }
+glintdiff-core = { path = "../glintdiff-core", features = ["cli"] }
+glintdiff-mcp = { path = "../glintdiff-mcp" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", default-features = false, features = ["syntax", "markdown"] }
+
+[dev-dependencies]
+# Shared fixtures, measurement and result model for `benches/bench_gui.rs`.
+glintdiff-bench = { path = "../glintdiff-bench" }
+serde_json = "1.0"
+tempfile = "3.20"
+
+# The build script embeds the Windows icon and version information; other hosts build nothing extra.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- GlintDiff app icon. 1024x1024 on Apple's icon grid (an 824 px rounded square).
+       Plain shapes and gradients only, so any SVG renderer draws it the same. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#16263d"/>
+      <stop offset="1" stop-color="#070c16"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="690" cy="312" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2dd4bf" stop-opacity="0.34"/>
+      <stop offset="0.55" stop-color="#3b82f6" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="del" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#fb7185"/>
+      <stop offset="1" stop-color="#e11d48"/>
+    </linearGradient>
+    <linearGradient id="add" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#34d399"/>
+      <stop offset="1" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="n" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#3a4d6b"/>
+      <stop offset="1" stop-color="#28374f"/>
+    </linearGradient>
+    <linearGradient id="glint" x1="540" y1="162" x2="840" y2="462" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="0.5" stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#3b82f6"/>
+    </linearGradient>
+    <radialGradient id="core" cx="690" cy="312" r="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="0.45" stop-color="#ffffff" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#glow)"/>
+  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="url(#rim)" stroke-width="6"/>
+
+  <!-- the diff: removed lines on the left, added lines on the right -->
+  <rect x="507" y="380" width="10" height="414" rx="5" fill="#ffffff" fill-opacity="0.10"/>
+  <rect x="190" y="396" width="250" height="64" rx="32" fill="url(#n)"/>
+  <rect x="190" y="502" width="304" height="64" rx="32" fill="url(#del)"/>
+  <rect x="190" y="608" width="210" height="64" rx="32" fill="url(#del)"/>
+  <rect x="190" y="714" width="270" height="64" rx="32" fill="url(#n)"/>
+  <rect x="542" y="502" width="292" height="64" rx="32" fill="url(#add)"/>
+  <rect x="542" y="608" width="230" height="64" rx="32" fill="url(#add)"/>
+  <rect x="542" y="714" width="180" height="64" rx="32" fill="url(#n)"/>
+
+  <!-- the glint -->
+  <path d="M690 142 Q712.1 289.9 860 312 Q712.1 334.1 690 482 Q667.9 334.1 520 312 Q667.9 289.9 690 142Z" fill="#0b1422" stroke="#0b1422" stroke-width="30" stroke-linejoin="round"/>
+  <path d="M690 142 Q712.1 289.9 860 312 Q712.1 334.1 690 482 Q667.9 334.1 520 312 Q667.9 289.9 690 142Z" fill="url(#glint)"/>
+  <path d="M690 142 Q712.1 289.9 860 312 Q712.1 334.1 690 482 Q667.9 334.1 520 312 Q667.9 289.9 690 142Z" fill="url(#core)"/>
+  <path d="M532 168 Q539.56 214.44 586 222 Q539.56 229.56 532 276 Q524.44 229.56 478 222 Q524.44 214.44 532 168Z" fill="#5eead4"/>
+  <path d="M822 164 Q827.04 194.96 858 200 Q827.04 205.04 822 236 Q816.96 205.04 786 200 Q816.96 194.96 822 164Z" fill="#60a5fa"/>
+</svg>

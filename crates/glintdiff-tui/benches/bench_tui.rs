@@ -1,0 +1,853 @@
+//! End-to-end TUI benchmark process: runs one scenario against one repository without a
+//! terminal and prints the measurements for `glintdiff-bench run` to collect.
+//!
+//! It drives the real model (`update`), the real background worker and the real renderer, with
+//! a `ratatui` `TestBackend` standing in for the terminal. It is not a test and never runs
+//! under `cargo test`; see `docs/benchmarks/README.md`.
+//!
+//! ```bash
+//! cargo bench -p glintdiff-tui --bench bench_tui -- \
+//!   --repo <PATH> --scenario startup|interactions|session [--base <REF>] [--mode <MODE>]
+//! ```
+#![forbid(unsafe_code)]
+
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+use glintdiff_bench::report::{Recorder, ScenarioReport, emit};
+use glintdiff_bench::scenario::{
+    BARE_CARGO_BENCH_HINT, SCENARIO_INTERACTIONS, SCENARIO_SESSION, SCENARIO_STARTUP, ScenarioArgs,
+    started_by_bare_cargo_bench,
+};
+use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::assistant::{AssistantChat, AssistantRunner};
+use glintdiff_core::config::AppConfig;
+use glintdiff_core::config_paths::ConfigPaths;
+use glintdiff_core::theme::ThemeRegistry;
+use glintdiff_core::watch::DirtyWatcher;
+use glintdiff_tui::graphics::GraphicsProtocol;
+use glintdiff_tui::links::detect_hyperlinks;
+use glintdiff_tui::state::{MainViewMode, NavScope};
+use glintdiff_tui::symbols_view::SymbolFilterMsg;
+use glintdiff_tui::theme::detect_terminal_dark;
+use glintdiff_tui::worker::{ImagePrepared, WorkerHandle, WorkerReq, WorkerResp};
+use glintdiff_tui::{
+    AppModel, ColorSupport, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, Msg, NavRow,
+    NavViewMode, Overlay, render, update,
+};
+
+/// Terminal size every scenario renders at: wide enough for the side-by-side layout.
+const COLS: u16 = 160;
+const ROWS: u16 = 45;
+
+/// Upper bound on the time one open-ended loop (scrolling a whole diff, walking a file list)
+/// may take, so a pathological input cannot stall the whole run.
+const LOOP_BUDGET: Duration = Duration::from_secs(20);
+
+/// How long to wait for the background worker before giving up on a response.
+const WORKER_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if started_by_bare_cargo_bench(&raw) {
+        eprintln!("bench_tui {BARE_CARGO_BENCH_HINT}");
+        return ExitCode::SUCCESS;
+    }
+    let args = match ScenarioArgs::parse(raw) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("bench_tui: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = match args.scenario.as_str() {
+        SCENARIO_STARTUP => startup(&args),
+        SCENARIO_INTERACTIONS => interactions(&args),
+        SCENARIO_SESSION => session(&args),
+        other => Err(format!(
+            "bench_tui has no '{other}' scenario (expected startup, interactions or session)"
+        )),
+    };
+    match result {
+        Ok((report, app)) => {
+            emit(&report);
+            // Exit while the application is still alive. Dropping it would join the worker
+            // thread and stop the watcher, and that teardown would be charged to the
+            // wall-clock time the runner measures.
+            let _alive = app;
+            std::process::exit(0);
+        }
+        Err(message) => {
+            eprintln!("bench_tui: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The running application minus the terminal: model, worker, and an off-screen frame buffer.
+struct App {
+    model: AppModel,
+    /// Held for the whole scenario like the runtime holds them: the workspace owns a database
+    /// connection, the watcher its event stream.
+    _workspace: ReviewWorkspace,
+    _watcher: Option<DirtyWatcher>,
+    worker: WorkerHandle,
+    terminal: Terminal<TestBackend>,
+    /// Worker requests sent that have not been answered yet.
+    pending: usize,
+}
+
+/// Opens the repository and renders the first frame the way `run_tui` does, recording each
+/// step as a phase. The configuration file is read (and timed) like at a real start, but the
+/// built-in defaults are what the scenario then runs with, so results do not depend on the
+/// settings of whoever runs the benchmark.
+fn open_app(args: &ScenarioArgs, rec: &mut Recorder) -> Result<App, String> {
+    rec.set_viewport(format!("{COLS}x{ROWS}"));
+    let user_config = rec.phase("config_load", || {
+        AppConfig::load_default().unwrap_or_default()
+    });
+    // What `run_tui` asks the environment around opening the repository: terminal background
+    // (on macOS a `defaults` process when the terminal does not say), colour depth, the user's
+    // themes, and the terminal's image and hyperlink support. Timed and then discarded in
+    // favour of fixed values (no images, no hyperlinks: the off-screen buffer shows neither).
+    rec.phase("theme_detect", || {
+        let dark = detect_terminal_dark();
+        let colors = ColorSupport::detect();
+        let themes = ThemeRegistry::load_default(&user_config);
+        let graphics = GraphicsProtocol::detect();
+        let hyperlinks = detect_hyperlinks();
+        (dark, colors, themes.warnings.len(), graphics, hyperlinks)
+    });
+    let workspace = rec
+        .phase("workspace_open", || {
+            ReviewWorkspace::open(&args.repo, args.base.as_deref(), args.target.clone())
+        })
+        .map_err(|e| e.to_string())?;
+    // The worker starts first and lists the changes while the model is built without them.
+    let worker = rec.phase("worker_spawn", || {
+        let worker = WorkerHandle::spawn(
+            workspace.context.workdir.clone(),
+            args.base.clone(),
+            args.target.clone(),
+        );
+        worker.send(WorkerReq::RefreshEntries {
+            seq: 1,
+            target: args.target.clone(),
+        });
+        worker
+    });
+    let mut model = rec
+        .phase("model_init", || {
+            AppModel::starting(
+                &workspace,
+                AppConfig::default(),
+                args.base.clone(),
+                None,
+                true,
+                ColorSupport::TrueColor,
+                &ConfigPaths::default(),
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    model.reload_seq = 1;
+    // No image protocol: the off-screen buffer cannot show pictures, so previews stay text.
+    rec.phase("preview_init", || {
+        model.preview.graphics = None;
+        model.rebuild_diff_rows();
+        glintdiff_tui::preview::on_file_loaded(&mut model, false);
+    });
+    rec.phase("assistant_load", || {
+        let runner = AssistantRunner::load(&workspace, &model.config.assistant);
+        let proposals = std::mem::take(&mut model.assistant.proposals);
+        model.assistant = AssistantChat::from_history(runner.history());
+        model.assistant.proposals = proposals;
+    });
+    let watcher = rec.phase("watcher_start", || {
+        DirtyWatcher::start(
+            workspace.git.workdir(),
+            workspace.git.git_dir(),
+            Duration::from_millis(300),
+        )
+        .ok()
+    });
+
+    // The off-screen backend has no way to fail, so there is no error to convert.
+    let mut terminal = Terminal::new(TestBackend::new(COLS, ROWS)).expect("an off-screen terminal");
+    rec.phase("first_frame", || {
+        terminal
+            .draw(|f| render(&mut model, f))
+            .expect("drawing into an off-screen buffer");
+    });
+
+    // The first frame is out: that is where startup ends. What follows arrives after it.
+    rec.stop_clock();
+    let mut app = App {
+        model,
+        _workspace: workspace,
+        _watcher: watcher,
+        worker,
+        terminal,
+        // The change list asked for when the worker was started.
+        pending: 1,
+    };
+    let frame_out = Instant::now();
+    app.settle_one(rec)?;
+    let listed = frame_out.elapsed();
+    rec.add_phase("changes_listed", listed);
+    app.settle(rec)?;
+    rec.add_phase("file_and_stats", frame_out.elapsed().saturating_sub(listed));
+
+    rec.counter("changed_files", app.model.entries.len());
+    rec.counter("nav_rows", app.model.nav_rows.len());
+    rec.counter("first_file_diff_rows", app.model.diff_rows.len());
+    Ok(app)
+}
+
+fn worker_msg(resp: WorkerResp) -> Msg {
+    match resp {
+        WorkerResp::Reloaded {
+            seq,
+            context,
+            session,
+            entries,
+            summary,
+            all_comments,
+            external,
+        } => Msg::WorkerReloaded {
+            seq,
+            context,
+            session_id: session.id,
+            entries,
+            summary,
+            all_comments,
+            external,
+        },
+        WorkerResp::FileLoaded {
+            seq,
+            focused,
+            old_syntax,
+            new_syntax,
+        } => Msg::WorkerFileLoaded {
+            seq,
+            focused,
+            old_syntax,
+            new_syntax,
+        },
+        WorkerResp::StatsCompleted { seq, stats, error } => {
+            Msg::WorkerStatsCompleted { seq, stats, error }
+        }
+        WorkerResp::RepoFilesLoaded { files } => Msg::WorkerRepoFilesLoaded(files),
+        WorkerResp::SourceLoaded {
+            seq,
+            source,
+            syntax,
+        } => Msg::WorkerSourceLoaded {
+            seq,
+            source,
+            syntax,
+        },
+        WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
+        WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
+        WorkerResp::DefinitionResolved {
+            seq,
+            query_name,
+            matches,
+            peek_only,
+            initial_snippet,
+        } => Msg::WorkerDefinitionResolved {
+            seq,
+            query_name,
+            matches,
+            peek_only,
+            initial_snippet,
+        },
+        WorkerResp::PeekSnippetLoaded { seq, snippet } => {
+            Msg::WorkerPeekSnippetLoaded { seq, snippet }
+        }
+        WorkerResp::JobDone(ImagePrepared { key, result }) => {
+            Msg::WorkerImagePrepared { key, result }
+        }
+        WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+        WorkerResp::Error { message, .. } => Msg::WorkerError(message),
+    }
+}
+
+/// Short name of a worker response, used to label the time the UI thread spends applying it.
+fn response_kind(resp: &WorkerResp) -> &'static str {
+    match resp {
+        WorkerResp::Reloaded { .. } => "reload",
+        WorkerResp::FileLoaded { .. } => "file_loaded",
+        WorkerResp::StatsCompleted { .. } => "stats_completed",
+        WorkerResp::RepoFilesLoaded { .. } => "repo_files_loaded",
+        WorkerResp::SourceLoaded { .. } => "source_loaded",
+        WorkerResp::DefinitionResolved { .. } => "definition_resolved",
+        WorkerResp::PeekSnippetLoaded { .. } => "peek_loaded",
+        WorkerResp::JobDone(_) => "image_prepared",
+        WorkerResp::ExternalSynced { .. }
+        | WorkerResp::ReviewPublished { .. }
+        | WorkerResp::PatternsImported { .. }
+        | WorkerResp::Error { .. } => "other",
+    }
+}
+
+impl App {
+    fn draw(&mut self) {
+        let model = &mut self.model;
+        let _ = self.terminal.draw(|f| render(model, f));
+    }
+
+    /// Hands the reducer's effects to the worker, like the runtime does. Effects that write
+    /// review state, start an editor, or reach the network are never produced by the inputs
+    /// these scenarios send, and are ignored if they ever are.
+    fn dispatch(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            let request = match effect {
+                Effect::RequestReload => Some(WorkerReq::Reload {
+                    seq: self.model.reload_seq,
+                    cli_base: self.model.cli_base.clone(),
+                    target: self.model.target.clone(),
+                }),
+                Effect::RequestRepoFiles => Some(WorkerReq::ListRepoFiles {
+                    target: self.model.target.clone(),
+                }),
+                Effect::RequestStats { seq, stats } => {
+                    Some(WorkerReq::CompleteStats { seq, stats })
+                }
+                Effect::RequestLoadSource { path, allow_large } => Some(WorkerReq::LoadSource {
+                    seq: self.model.file_seq,
+                    path,
+                    target: self.model.target.clone(),
+                    allow_large,
+                }),
+                Effect::RequestLoadFile { stat, allow_large } => Some(WorkerReq::LoadFile {
+                    seq: self.model.file_seq,
+                    stat: Box::new(stat),
+                    target: self.model.target.clone(),
+                    diff_opts: self.model.diff_opts.clone(),
+                    allow_large,
+                }),
+                Effect::ResolveDefinition {
+                    seq,
+                    line,
+                    col,
+                    side,
+                    peek_only,
+                } => self
+                    .model
+                    .focused
+                    .clone()
+                    .map(|focused| WorkerReq::ResolveDefinition {
+                        seq,
+                        focused: Box::new(focused),
+                        changed_stats: self.model.entries.iter().map(|e| e.stat.clone()).collect(),
+                        target: self.model.target.clone(),
+                        line,
+                        col,
+                        side,
+                        peek_only,
+                    }),
+                Effect::LoadPeekSnippet { seq, target } => {
+                    self.model
+                        .focused
+                        .clone()
+                        .map(|focused| WorkerReq::LoadPeekSnippet {
+                            seq,
+                            focused: Box::new(focused),
+                            target_mode: self.model.target.clone(),
+                            definition: target,
+                        })
+                }
+                _ => None,
+            };
+            if let Some(request) = request {
+                self.worker.send(request);
+                self.pending += 1;
+            }
+        }
+    }
+
+    /// Waits until every outstanding worker request is answered, applying each answer and
+    /// drawing a frame, and records how long the UI thread was busy with each one.
+    fn settle(&mut self, rec: &mut Recorder) -> Result<(), String> {
+        while self.pending > 0 {
+            self.settle_one(rec)?;
+        }
+        Ok(())
+    }
+
+    /// Waits for one answer, applies it and draws a frame. An answer may ask for more.
+    fn settle_one(&mut self, rec: &mut Recorder) -> Result<(), String> {
+        let started = Instant::now();
+        while self.pending > 0 {
+            match self.worker.try_recv() {
+                Some(resp) => {
+                    self.pending -= 1;
+                    let kind = response_kind(&resp);
+                    let apply = Instant::now();
+                    let effects = update(&mut self.model, worker_msg(resp));
+                    self.dispatch(effects);
+                    self.draw();
+                    rec.sample(&format!("ui:apply_{kind}"), apply.elapsed());
+                    break;
+                }
+                None => {
+                    if started.elapsed() > WORKER_TIMEOUT {
+                        return Err(format!(
+                            "the worker did not answer within {} s",
+                            WORKER_TIMEOUT.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends one input and draws the next frame. Records `ui:<name>` (how long the UI thread
+    /// was busy before the frame was out) and, when the input started background work,
+    /// `settled:<name>` (until the result of that work was on screen).
+    fn input(&mut self, rec: &mut Recorder, name: &str, msg: Msg) -> Result<(), String> {
+        let start = Instant::now();
+        let effects = update(&mut self.model, msg);
+        self.dispatch(effects);
+        self.draw();
+        rec.sample(&format!("ui:{name}"), start.elapsed());
+        if self.pending > 0 {
+            self.settle(rec)?;
+            rec.sample(&format!("settled:{name}"), start.elapsed());
+        }
+        Ok(())
+    }
+
+    /// Sends the same input up to `max` times, stopping early once [`LOOP_BUDGET`] is used up
+    /// (an input that recomputes a huge diff can take many seconds each time).
+    fn repeat(
+        &mut self,
+        rec: &mut Recorder,
+        name: &str,
+        msg: Msg,
+        max: usize,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        for _ in 0..max {
+            self.input(rec, name, msg.clone())?;
+            if started.elapsed() > LOOP_BUDGET {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::repeat`] for an input that moves the diff cursor: stops once the cursor no
+    /// longer moves, so inputs that do nothing are not counted as samples of the operation.
+    fn walk(&mut self, rec: &mut Recorder, name: &str, msg: Msg, max: usize) -> Result<(), String> {
+        let started = Instant::now();
+        for _ in 0..max {
+            let before = self.model.diff_cursor;
+            self.input(rec, name, msg.clone())?;
+            if self.model.diff_cursor == before || started.elapsed() > LOOP_BUDGET {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Redraws the unchanged view `count` times.
+    fn frames(&mut self, rec: &mut Recorder, name: &str, count: usize) {
+        for _ in 0..count {
+            let start = Instant::now();
+            self.draw();
+            rec.sample(&format!("frame:{name}"), start.elapsed());
+        }
+    }
+
+    fn set_layout(&mut self, layout: DiffLayoutPref) {
+        self.model.diff_layout = layout;
+        self.model.rebuild_diff_rows();
+    }
+
+    /// Puts the navigator cursor on `path` in the flat path list (set-up, not measured).
+    fn select_in_flat_list(&mut self, path: &str) -> bool {
+        self.model.nav_scope = NavScope::Changed;
+        self.model.nav_mode = NavViewMode::FlatPath;
+        self.model.rebuild_nav_rows();
+        let entries = &self.model.entries;
+        let row = self.model.nav_rows.iter().position(|r| {
+            matches!(r, NavRow::File { entry_idx, .. } if entries[*entry_idx].stat.path == path)
+        });
+        match row {
+            Some(row) => {
+                self.model.nav_cursor = row;
+                self.model.focus = FocusPane::Files;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The changed text file with the most changed lines: the large diff of this repository.
+    fn largest_diff_path(&self) -> Option<String> {
+        self.model
+            .entries
+            .iter()
+            .filter(|e| !e.stat.is_binary)
+            .max_by_key(|e| e.stat.additions + e.stat.deletions)
+            .map(|e| e.stat.path.clone())
+    }
+}
+
+/// What a scenario hands back: its measurements, and the application to keep alive until exit.
+type Outcome = Result<(ScenarioReport, App), String>;
+
+fn startup(args: &ScenarioArgs) -> Outcome {
+    let mut rec = Recorder::new("tui", SCENARIO_STARTUP, &args.label);
+    let app = open_app(args, &mut rec)?;
+    rec.note(
+        "same calls as run_tui in the same order, with an off-screen buffer for the terminal; \
+         the detected theme settings and the user's configuration are read but not applied",
+    );
+    Ok((rec.finish(), app))
+}
+
+fn interactions(args: &ScenarioArgs) -> Outcome {
+    let mut rec = Recorder::new("tui", SCENARIO_INTERACTIONS, &args.label);
+    let mut app = open_app(args, &mut rec)?;
+    app.settle(&mut rec)?;
+    rec.memory("after_open");
+
+    // Frame time of the first file in both layouts.
+    app.set_layout(DiffLayoutPref::SideBySide);
+    app.frames(&mut rec, "split_first_file", 100);
+    app.set_layout(DiffLayoutPref::Unified);
+    app.frames(&mut rec, "unified_first_file", 100);
+    app.set_layout(DiffLayoutPref::SideBySide);
+
+    // Open the largest diff of the change set.
+    if let Some(path) = app.largest_diff_path()
+        && app.select_in_flat_list(&path)
+    {
+        if app.model.focused_path.as_deref() == Some(path.as_str()) {
+            rec.note("the largest diff is the file already open: open_largest_diff loads nothing");
+        }
+        app.input(&mut rec, "open_largest_diff", Msg::SelectOrActivate)?;
+        if let Some(focused) = &app.model.focused {
+            rec.counter("largest_diff_additions", focused.diff.additions);
+            rec.counter("largest_diff_deletions", focused.diff.deletions);
+            rec.counter("largest_diff_hunks", focused.diff.hunks.len());
+            rec.counter("largest_diff_new_bytes", focused.blobs.new_text.len());
+        }
+        rec.counter("largest_diff_rows_split", app.model.diff_rows.len());
+        rec.note(format!("largest diff: {path}"));
+    }
+    app.model.focus = FocusPane::Diff;
+    rec.memory("after_large_diff");
+
+    app.frames(&mut rec, "split_large_diff", 100);
+    app.set_layout(DiffLayoutPref::Unified);
+    rec.counter("largest_diff_rows_unified", app.model.diff_rows.len());
+    app.frames(&mut rec, "unified_large_diff", 100);
+    app.set_layout(DiffLayoutPref::SideBySide);
+
+    // Scrolling: by line, by half page, and through the whole diff.
+    app.repeat(&mut rec, "scroll_line", Msg::MoveDown, 300)?;
+    let half_page = usize::from(ROWS / 2);
+    app.repeat(
+        &mut rec,
+        "scroll_half_page",
+        Msg::HalfPageDown(half_page),
+        100,
+    )?;
+    app.input(&mut rec, "jump_top", Msg::JumpTop)?;
+    let scroll_started = Instant::now();
+    let mut pages = 0usize;
+    loop {
+        let before = app.model.diff_cursor;
+        app.input(
+            &mut rec,
+            "scroll_page_through_diff",
+            Msg::HalfPageDown(half_page * 2),
+        )?;
+        pages += 1;
+        if app.model.diff_cursor == before {
+            break;
+        }
+        if scroll_started.elapsed() > LOOP_BUDGET {
+            rec.note(format!(
+                "scrolling through the largest diff stopped after {} s at row {} of {}",
+                LOOP_BUDGET.as_secs(),
+                app.model.diff_cursor,
+                app.model.diff_rows.len()
+            ));
+            break;
+        }
+    }
+    rec.counter("pages_scrolled_through_diff", pages);
+    rec.memory("after_scroll_end_to_end");
+    for _ in 0..20 {
+        app.input(&mut rec, "jump_top", Msg::JumpTop)?;
+        app.input(&mut rec, "jump_bottom", Msg::JumpBottom)?;
+    }
+
+    // Hunk navigation.
+    app.input(&mut rec, "jump_top", Msg::JumpTop)?;
+    app.walk(&mut rec, "next_hunk", Msg::NextHunk, 200)?;
+    app.walk(&mut rec, "prev_hunk", Msg::PrevHunk, 200)?;
+
+    // Layout, soft wrap, and the options that recompute the diff in the background.
+    app.repeat(&mut rec, "cycle_layout_large_diff", Msg::CycleDiffLayout, 6)?;
+    app.set_layout(DiffLayoutPref::SideBySide);
+    app.input(&mut rec, "toggle_soft_wrap", Msg::ToggleSoftWrap)?;
+    app.frames(&mut rec, "split_large_diff_soft_wrap", 50);
+    app.input(&mut rec, "toggle_soft_wrap", Msg::ToggleSoftWrap)?;
+    // An even number of toggles, so the options end where they started.
+    app.repeat(
+        &mut rec,
+        "toggle_whitespace",
+        Msg::ToggleIgnoreWhitespace,
+        2,
+    )?;
+    if app.model.diff_opts.ignore_whitespace {
+        app.input(&mut rec, "toggle_whitespace", Msg::ToggleIgnoreWhitespace)?;
+    }
+    app.input(&mut rec, "next_hunk", Msg::NextHunk)?;
+    app.repeat(&mut rec, "expand_context", Msg::ExpandContext20, 5)?;
+    app.repeat(
+        &mut rec,
+        "toggle_full_context",
+        Msg::ToggleFullFileContext,
+        2,
+    )?;
+    if app.model.diff_opts.expand_all_context {
+        app.input(&mut rec, "toggle_full_context", Msg::ToggleFullFileContext)?;
+    }
+
+    // Go to definition from a changed line: first with an empty symbol index, then warm.
+    app.input(&mut rec, "jump_top", Msg::JumpTop)?;
+    app.input(&mut rec, "next_hunk", Msg::NextHunk)?;
+    for lookup in 0..6 {
+        let row = app.model.diff_cursor;
+        if matches!(
+            app.model.diff_rows.get(row),
+            Some(DiffVisualRow::HunkHeader { .. })
+        ) {
+            app.input(&mut rec, "scroll_line", Msg::MoveDown)?;
+        }
+        let name = if lookup == 0 {
+            "peek_definition_first"
+        } else {
+            "peek_definition"
+        };
+        app.input(&mut rec, name, Msg::PeekDefinition)?;
+        if !matches!(app.model.overlay, Overlay::None) {
+            app.input(&mut rec, "close_overlay", Msg::OverlayCancel)?;
+        }
+    }
+
+    // A file over the load cap: opening it shows the notice, "load anyway" reads and diffs it.
+    let over_cap = app
+        .model
+        .entries
+        .iter()
+        .find(|e| e.stat.truncated)
+        .map(|e| e.stat.path.clone());
+    if let Some(path) = over_cap
+        && app.select_in_flat_list(&path)
+    {
+        app.input(&mut rec, "open_file_over_cap", Msg::SelectOrActivate)?;
+        app.input(&mut rec, "load_anyway", Msg::ForceLoadLargeFile)?;
+        rec.counter("over_cap_diff_rows", app.model.diff_rows.len());
+        rec.note(format!("file over the load cap: {path}"));
+    }
+
+    // File switching in the triage list.
+    app.model.nav_mode = NavViewMode::TriageGroups;
+    app.model.rebuild_nav_rows();
+    app.model.focus = FocusPane::Files;
+    app.model.nav_cursor = 0;
+    let switch_started = Instant::now();
+    for _ in 0..100 {
+        if app.model.nav_cursor + 1 >= app.model.nav_rows.len()
+            || switch_started.elapsed() > LOOP_BUDGET
+        {
+            break;
+        }
+        app.input(&mut rec, "file_switch", Msg::MoveDown)?;
+    }
+
+    // Navigator modes and collapsing folders in the directory tree.
+    app.repeat(&mut rec, "cycle_nav_mode", Msg::CycleNavMode, 5)?;
+    app.model.nav_mode = NavViewMode::DirectoryTree;
+    app.model.rebuild_nav_rows();
+    let mut toggled = 0usize;
+    let mut row = 0usize;
+    while toggled < 20 && row < app.model.nav_rows.len() {
+        if matches!(app.model.nav_rows[row], NavRow::DirHeader { .. }) {
+            app.model.nav_cursor = row;
+            app.input(&mut rec, "tree_collapse", Msg::SelectOrActivate)?;
+            app.input(&mut rec, "tree_expand", Msg::SelectOrActivate)?;
+            toggled += 1;
+        }
+        row += 1;
+    }
+
+    // The whole repository tree, and viewing unchanged source files from it.
+    app.input(&mut rec, "show_all_files", Msg::ToggleNavScope)?;
+    rec.counter("repo_files", app.model.repo_files.len());
+    rec.counter("repo_tree_rows", app.model.nav_rows.len());
+    app.model.nav_cursor = 0;
+    let browse_started = Instant::now();
+    for _ in 0..200 {
+        if app.model.nav_cursor + 1 >= app.model.nav_rows.len()
+            || browse_started.elapsed() > LOOP_BUDGET
+        {
+            break;
+        }
+        let name = match app.model.nav_rows.get(app.model.nav_cursor + 1) {
+            Some(NavRow::RepoFile { .. }) => "tree_move_to_file",
+            _ => "tree_move_to_folder",
+        };
+        app.input(&mut rec, name, Msg::MoveDown)?;
+    }
+    if app.model.main_view_mode == MainViewMode::Source {
+        app.frames(&mut rec, "source_view", 50);
+
+        // The symbol list of that file: open its filter, narrow the outline as typed, jump to
+        // the first match. The drawer and the focus are put back for the steps that follow.
+        let (inspector_open, inspector_tab, focus) = (
+            app.model.inspector_open,
+            app.model.inspector_tab,
+            app.model.focus,
+        );
+        rec.counter("symbol_rows", app.model.symbols.rows().len());
+        let filter = |msg: SymbolFilterMsg| Msg::SymbolFilter(msg);
+        app.input(&mut rec, "symbols_open", filter(SymbolFilterMsg::Focus))?;
+        for ch in "new".chars() {
+            app.input(
+                &mut rec,
+                "symbols_filter_type",
+                filter(SymbolFilterMsg::Char(ch)),
+            )?;
+        }
+        app.input(&mut rec, "symbols_jump", filter(SymbolFilterMsg::Confirm))?;
+        app.input(
+            &mut rec,
+            "symbols_filter_clear",
+            filter(SymbolFilterMsg::Clear),
+        )?;
+        app.model.inspector_open = inspector_open;
+        app.model.inspector_tab = inspector_tab;
+        app.model.focus = focus;
+    }
+    app.input(&mut rec, "show_changed_files", Msg::ToggleNavScope)?;
+
+    // A pull request with a long description: show the PR tab and read through it. The
+    // review's own context and the drawer are put back for the steps that follow.
+    {
+        let (inspector_open, inspector_tab, focus) = (
+            app.model.inspector_open,
+            app.model.inspector_tab,
+            app.model.focus,
+        );
+        let own = app.model.external.clone();
+        let mut context = glintdiff_core::providers::sample_description_context();
+        if let Some(pr) = &mut context.pull_request {
+            pr.body = pr.body.repeat(40);
+            rec.counter("pr_description_bytes", pr.body.len());
+        }
+        let start = Instant::now();
+        app.model.set_external(context);
+        app.model.inspector_open = true;
+        app.model.inspector_tab = glintdiff_tui::InspectorTab::PrAndIssues;
+        app.model.focus = FocusPane::Inspector;
+        app.draw();
+        rec.sample("ui:pr_description_open", start.elapsed());
+        rec.counter("pr_description_rows", app.model.pr_tab.description_rows());
+        app.repeat(&mut rec, "pr_description_scroll", Msg::MoveDown, 200)?;
+        app.repeat(
+            &mut rec,
+            "pr_description_page",
+            Msg::HalfPageDown(usize::from(ROWS / 2)),
+            40,
+        )?;
+        app.frames(&mut rec, "pr_description", 50);
+        app.model.set_external(own);
+        app.model.inspector_open = inspector_open;
+        app.model.inspector_tab = inspector_tab;
+        app.model.focus = focus;
+    }
+
+    // The fuzzy file jump (the TUI's palette): open, type, pick.
+    app.input(&mut rec, "palette_open", Msg::OpenFuzzyJump)?;
+    for ch in "src/mod".chars() {
+        app.input(&mut rec, "palette_type", Msg::OverlayChar(ch))?;
+    }
+    app.input(&mut rec, "palette_confirm", Msg::OverlayConfirm)?;
+    if !matches!(app.model.overlay, Overlay::None) {
+        app.input(&mut rec, "close_overlay", Msg::OverlayCancel)?;
+    }
+
+    app.settle(&mut rec)?;
+    rec.memory("end");
+    Ok((rec.finish(), app))
+}
+
+/// A long review session: walk the flat file list forward and back, opening every file on the
+/// way, and read memory at intervals. Growth between the passes points at a leak or a cache
+/// that is never trimmed.
+fn session(args: &ScenarioArgs) -> Outcome {
+    const FILES_PER_PASS: usize = 300;
+    const MEMORY_EVERY: usize = 100;
+
+    let mut rec = Recorder::new("tui", SCENARIO_SESSION, &args.label);
+    let mut app = open_app(args, &mut rec)?;
+    app.settle(&mut rec)?;
+    rec.memory("after_open");
+
+    app.model.nav_mode = NavViewMode::FlatPath;
+    app.model.rebuild_nav_rows();
+    app.model.focus = FocusPane::Files;
+    app.model.nav_cursor = 0;
+    let steps = FILES_PER_PASS.min(app.model.nav_rows.len().saturating_sub(1));
+    rec.counter("files_per_pass", steps);
+
+    let mut opened = 0usize;
+    for pass in 1..=3 {
+        let started = Instant::now();
+        let msg = if pass % 2 == 1 {
+            Msg::MoveDown
+        } else {
+            Msg::MoveUp
+        };
+        for step in 1..=steps {
+            if started.elapsed() > LOOP_BUDGET * 3 {
+                rec.note(format!(
+                    "pass {pass} stopped after {} s at file {step} of {steps}",
+                    (LOOP_BUDGET * 3).as_secs()
+                ));
+                break;
+            }
+            app.input(&mut rec, "file_switch", msg.clone())?;
+            opened += 1;
+            // Look at each file a little, as a reviewer would.
+            app.model.focus = FocusPane::Diff;
+            for _ in 0..3 {
+                app.input(
+                    &mut rec,
+                    "scroll_half_page",
+                    Msg::HalfPageDown(usize::from(ROWS / 2)),
+                )?;
+            }
+            app.model.focus = FocusPane::Files;
+            if step % MEMORY_EVERY == 0 {
+                rec.memory(&format!("pass_{pass}_after_{step}_files"));
+            }
+        }
+        rec.memory(&format!("pass_{pass}_end"));
+    }
+    rec.counter("files_opened", opened);
+    Ok((rec.finish(), app))
+}

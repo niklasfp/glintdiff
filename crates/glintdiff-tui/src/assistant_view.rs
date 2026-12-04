@@ -1,0 +1,438 @@
+//! Renders the review assistant inspector tab and its question box.
+//!
+//! The transcript, quick actions, and citations come from the frontend-neutral
+//! `glintdiff_core::assistant` chat model; this module only lays them out for the terminal.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use glintdiff_core::assistant::{ChatEntry, QuickAction, ToolStatus};
+
+use crate::links::link_span;
+use crate::state::{AppModel, FocusPane};
+
+/// Renders the assistant tab body: transcript on top, then draft comments and citations the
+/// reviewer can act on, then a status line. Cost is bounded by the visible height.
+pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let t = &model.tui_theme;
+    let width = area.width.saturating_sub(1) as usize;
+    let height = area.height as usize;
+    if height == 0 || width < 8 {
+        return;
+    }
+    let active = model.focus == FocusPane::Inspector;
+    let chat = &model.assistant;
+
+    // Selectable rows: pending drafts first, then citations from the latest answer.
+    let citations = model.assistant_citations();
+    let mut selectable: Vec<Line<'static>> = Vec::new();
+    for proposal in &chat.proposals {
+        selectable.push(Line::from(vec![
+            Span::styled(
+                format!(" [{}] ", proposal.tag.as_str()),
+                Style::default()
+                    .fg(t.tag_color(proposal.tag))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                clip(
+                    &format!("{}: {}", proposal.location(), one_line(&proposal.body)),
+                    width.saturating_sub(proposal.tag.as_str().len() + 4),
+                ),
+                Style::default().fg(t.ink),
+            ),
+        ]));
+    }
+    for citation in &citations {
+        selectable.push(Line::from(vec![
+            Span::styled(" ↪ ", Style::default().fg(t.info)),
+            Span::styled(
+                clip(&citation.label(), width.saturating_sub(3)),
+                Style::default().fg(t.info),
+            ),
+        ]));
+    }
+
+    let mut bottom: Vec<Line<'static>> = Vec::new();
+    if !selectable.is_empty() {
+        let header = if chat.proposals.is_empty() {
+            " Jump to (Enter)".to_string()
+        } else {
+            format!(
+                " Drafts ({}) · Enter: accept · x: dismiss",
+                chat.proposals.len()
+            )
+        };
+        bottom.push(Line::styled(
+            clip(&header, width),
+            Style::default()
+                .fg(t.ink_secondary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        // Keep the list to at most half the tab, windowed around the cursor.
+        let max_rows = (height / 2).saturating_sub(2).max(1);
+        let cursor = model.inspector_cursor.min(selectable.len() - 1);
+        let start = (cursor + 1).saturating_sub(max_rows);
+        for (idx, line) in selectable
+            .into_iter()
+            .enumerate()
+            .skip(start)
+            .take(max_rows)
+        {
+            bottom.push(if active && idx == cursor {
+                line.style(t.cursor_style())
+            } else {
+                line
+            });
+        }
+    }
+    bottom.push(status_line(model, width));
+
+    let transcript_height = height.saturating_sub(bottom.len());
+    let mut lines = if chat.entries.is_empty() {
+        empty_state(model, width)
+    } else {
+        let tail = transcript_tail(
+            model,
+            &chat.entries,
+            width,
+            transcript_height + model.assistant_scroll,
+        );
+        let scroll = model
+            .assistant_scroll
+            .min(tail.len().saturating_sub(transcript_height));
+        let end = tail.len() - scroll;
+        let start = end.saturating_sub(transcript_height);
+        tail[start..end].to_vec()
+    };
+    lines.truncate(transcript_height);
+    while lines.len() < transcript_height {
+        lines.push(Line::raw(""));
+    }
+    lines.extend(bottom);
+    frame.render_widget(Paragraph::new(lines).style(t.panel_style()), area);
+}
+
+fn status_line(model: &AppModel, width: usize) -> Line<'static> {
+    let t = &model.tui_theme;
+    let (text, style) = match model.assistant.activity() {
+        Some(activity) => (
+            format!(" {activity}  Esc: stop"),
+            Style::default().fg(t.warn),
+        ),
+        None if !model.config.assistant.is_enabled() => (
+            " Assistant off · , Settings → Assistant".to_string(),
+            Style::default().fg(t.muted),
+        ),
+        None => (
+            " A ask · C clear · ^u/^d scroll".to_string(),
+            Style::default().fg(t.muted),
+        ),
+    };
+    Line::styled(clip(&text, width), style)
+}
+
+fn empty_state(model: &AppModel, width: usize) -> Vec<Line<'static>> {
+    let t = &model.tui_theme;
+    let mut lines = Vec::new();
+    let mut push = |text: &str, style: Style| {
+        for row in wrap(text, width.saturating_sub(1)) {
+            lines.push(Line::styled(format!(" {row}"), style));
+        }
+    };
+    if model.config.assistant.is_enabled() {
+        push(
+            "Ask the review assistant about this diff.",
+            Style::default().fg(t.ink),
+        );
+        push(
+            "Press A to ask; Tab in the question box cycles quick actions.",
+            Style::default().fg(t.muted),
+        );
+        push(
+            &format!("Backend: {}", model.config.assistant.summary()),
+            Style::default().fg(t.muted),
+        );
+    } else {
+        push("The review assistant is off.", Style::default().fg(t.ink));
+        push(
+            "Press , and choose a backend under Assistant: Claude Code, the Anthropic API, or an OpenAI-compatible API.",
+            Style::default().fg(t.muted),
+        );
+    }
+    lines
+}
+
+/// Wraps transcript entries from the end until `want` lines are available.
+fn transcript_tail(
+    model: &AppModel,
+    entries: &[ChatEntry],
+    width: usize,
+    want: usize,
+) -> Vec<Line<'static>> {
+    let mut reversed: Vec<Line<'static>> = Vec::new();
+    for entry in entries.iter().rev() {
+        let mut lines = entry_lines(model, entry, width);
+        if matches!(entry, ChatEntry::User { .. }) {
+            lines.insert(0, Line::raw(""));
+        }
+        reversed.extend(lines.into_iter().rev());
+        if reversed.len() >= want {
+            break;
+        }
+    }
+    reversed.reverse();
+    reversed
+}
+
+/// The assistant's answer as wrapped lines in which issue references are links.
+///
+/// A word longer than the line is cut across rows, so a reference at a cut edge may be only
+/// part of a key. It is left as plain text rather than linked to a shorter key.
+fn answer_lines(model: &AppModel, text: &str, body_width: usize) -> Vec<Line<'static>> {
+    let base = Style::default().fg(model.tui_theme.ink);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let rows = wrap(paragraph, body_width);
+        let full = |row: &String| row.width() >= body_width;
+        for (i, row) in rows.iter().enumerate() {
+            let cut_at_end = i + 1 < rows.len() && full(row);
+            let continues = i > 0 && full(&rows[i - 1]);
+            let segments = model.external.links.segments(row);
+            let last = segments.len().saturating_sub(1);
+            let mut spans = vec![Span::raw("   ")];
+            spans.extend(
+                segments
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, segment)| match segment.url {
+                        Some(url) if !(cut_at_end && n == last) && !(continues && n == 0) => {
+                            link_span(model, segment.text, &url, base)
+                        }
+                        _ => Span::styled(segment.text.to_string(), base),
+                    }),
+            );
+            lines.push(Line::from(spans));
+        }
+    }
+    lines
+}
+
+fn entry_lines(model: &AppModel, entry: &ChatEntry, width: usize) -> Vec<Line<'static>> {
+    let t = &model.tui_theme;
+    let body_width = width.saturating_sub(3).max(4);
+    let prefixed = |text: &str, first: &str, style: Style| -> Vec<Line<'static>> {
+        text.split('\n')
+            .flat_map(|paragraph| wrap(paragraph, body_width))
+            .enumerate()
+            .map(|(i, row)| {
+                let prefix = if i == 0 { first } else { "   " };
+                Line::styled(format!("{prefix}{row}"), style)
+            })
+            .collect()
+    };
+    match entry {
+        ChatEntry::User { text } => prefixed(
+            text,
+            " › ",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ),
+        ChatEntry::Assistant { text, streaming } => {
+            // An answer still arriving may end in half a key: it is linked once complete.
+            let mut lines = if *streaming {
+                prefixed(text, "   ", Style::default().fg(t.ink))
+            } else {
+                answer_lines(model, text, body_width)
+            };
+            if *streaming && let Some(last) = lines.last_mut() {
+                last.spans
+                    .push(Span::styled("▍", Style::default().fg(t.accent)));
+            }
+            lines
+        }
+        ChatEntry::Tool {
+            summary, status, ..
+        } => {
+            let color = match status {
+                ToolStatus::Running => t.warn,
+                ToolStatus::Done => t.muted,
+                ToolStatus::Failed => t.crit,
+            };
+            vec![Line::styled(
+                clip(&format!("   {} {summary}", status.badge()), width),
+                Style::default().fg(color),
+            )]
+        }
+        ChatEntry::Notice { text } => prefixed(text, " · ", Style::default().fg(t.warn)),
+        ChatEntry::Error { text } => prefixed(text, " ✗ ", Style::default().fg(t.crit)),
+    }
+}
+
+/// Renders the question box opened with `A`.
+pub fn render_assistant_prompt(
+    model: &AppModel,
+    frame: &mut Frame<'_>,
+    popup: Rect,
+    input: &str,
+    quick: Option<usize>,
+) {
+    let t = &model.tui_theme;
+    let ctx = model.assistant_context();
+    let block = Block::default()
+        .title(" Ask the review assistant (Enter: send · Tab: quick action · Esc: cancel) ")
+        .borders(Borders::ALL)
+        .style(t.surface_style())
+        .border_style(Style::default().fg(t.border_focus));
+
+    let mut focus = match &ctx.focused_path {
+        Some(path) => path.clone(),
+        None => format!("branch {}", ctx.branch),
+    };
+    if let Some((index, _)) = &ctx.hunk {
+        focus.push_str(&format!(" · hunk {index}"));
+    }
+    if let Some((_, line)) = ctx.cursor {
+        focus.push_str(&format!(" · line {line}"));
+    }
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(" Context: ", Style::default().fg(t.muted)),
+            Span::styled(focus, Style::default().fg(t.info)),
+            Span::styled(
+                format!("   ({})", model.config.assistant.summary()),
+                Style::default().fg(t.muted),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                " > ",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{input}▏"),
+                Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::raw(""),
+        Line::styled(" Quick actions:", Style::default().fg(t.ink_secondary)),
+    ];
+    for (i, action) in QuickAction::ALL.iter().enumerate() {
+        let available = action.prompt(&ctx).is_some();
+        let selected = quick == Some(i);
+        let prefix = if selected { " ▸ " } else { "   " };
+        let mut line = Line::from(vec![
+            Span::raw(prefix),
+            Span::styled(
+                action.label(),
+                Style::default().fg(if available { t.ink } else { t.muted }),
+            ),
+            Span::styled(
+                if available {
+                    ""
+                } else {
+                    "  (not available here)"
+                },
+                Style::default().fg(t.muted),
+            ),
+        ]);
+        if selected {
+            line = line.style(t.cursor_style());
+        }
+        lines.push(line);
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " The assistant can read this review through GlintDiff's tools. It cannot edit files, and comments it suggests stay drafts until you accept them.",
+        Style::default().fg(t.muted),
+    ));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(t.surface_style())
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cuts `text` to at most `max` terminal columns, marking the cut with an ellipsis.
+fn clip(text: &str, max: usize) -> String {
+    if text.width() <= max {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w + 1 > max {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Greedy word wrap to `width` terminal columns; words longer than a line are split.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0;
+    for word in text.split(' ') {
+        let w = word.width();
+        if used > 0 && used + 1 + w > width {
+            lines.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        if w > width {
+            for ch in word.chars() {
+                let cw = ch.width().unwrap_or(0);
+                if used + cw > width {
+                    lines.push(std::mem::take(&mut current));
+                    used = 0;
+                }
+                current.push(ch);
+                used += cw;
+            }
+            continue;
+        }
+        if used > 0 {
+            current.push(' ');
+            used += 1;
+        }
+        current.push_str(word);
+        used += w;
+    }
+    lines.push(current);
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_and_clip_respect_terminal_width() {
+        assert_eq!(
+            wrap("the quick brown fox", 10),
+            vec!["the quick", "brown fox"]
+        );
+        assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap("", 10), vec![""]);
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip("a long sentence", 8), "a long …");
+        assert_eq!(one_line("a\n  b\tc"), "a b c");
+    }
+}

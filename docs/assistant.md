@@ -1,0 +1,155 @@
+# Review assistant
+
+Ask about a hunk, have a file reviewed, or check a branch against its Jira spec from the `AI` tab of the side panel (`A`), the desktop app, or `glintdiff ask` / `glintdiff review`. Answers stream in the background, cite `path:line` you can jump to, and suggested comments stay drafts until you accept them. Runs on your installed Claude Code (`claude -p`), any ACP agent (agy, Grok, Gemini CLI, opencode, GitHub Copilot CLI, Claude Code through `claude-agent-acp`), the Anthropic API, or any OpenAI-compatible server.
+
+- [Setting it up](#setting-it-up)
+- [What the assistant can and cannot do](#what-the-assistant-can-and-cannot-do)
+- [Where the agent runs](#where-the-agent-runs)
+- [What was checked for each agent](#what-was-checked-for-each-agent)
+- [GitHub Copilot CLI](#github-copilot-cli)
+
+> **The agent never runs in the repository under review.** Started there, Claude Code, the default, runs every hook in the repository's `.claude/settings.json` and `.claude/settings.local.json`; opencode loads its plugins as code and starts its MCP servers; Grok runs the hooks and MCP servers of a folder you trusted in Grok; agy gives its model the repository's instruction files and skills; and GitHub Copilot CLI runs the repository's hook files. A branch you review chooses those files, so commands it chose could run as you with nothing on screen showing it. The Anthropic and OpenAI-compatible backends start no program at all. [Where the agent runs](#where-the-agent-runs) says how GlintDiff prevents this and where that ends.
+
+## Setting it up
+
+The assistant is off until you pick a backend under **Settings → Assistant** (`,` in the TUI, `⌘,` in the desktop app) or in `config.toml`. Both apps show the same settings and share one conversation per branch.
+
+```toml
+[assistant]
+backend = "claude_code"      # "off" | "claude_code" | "acp" | "anthropic" | "openai"
+persist_history = true       # keep the conversation in .git/glintdiff.db
+
+# Claude Code, headless: uses your existing Claude Code sign-in.
+[assistant.claude_code]
+command = "claude"
+# model = "opus"
+
+# Any agent that speaks the Agent Client Protocol over stdio, with its own sign-in.
+# Settings offers presets: "agy acp", "opencode acp", "gemini --acp", "claude-agent-acp"
+# (install with `npm install -g @agentclientprotocol/claude-agent-acp`),
+# "grok --permission-mode default agent stdio" and, on macOS and Linux,
+# "copilot --acp --stdio --available-tools=glintdiff" (see "GitHub Copilot CLI" below).
+# Any other agent works as a custom command, for example pi through an ACP adapter that
+# passes MCP servers on.
+[assistant.acp]
+command = "opencode acp"
+# model = "claude-sonnet-5-5"       # picked when the agent offers a model choice
+
+# Anthropic Messages API.
+[assistant.anthropic]
+model = "claude-opus-5-5"
+api_key_env = "ANTHROPIC_API_KEY"   # env var name or "keychain:<service>", never the key itself
+effort = "high"
+# base_url = "https://my-gateway.example.com"
+
+# Any OpenAI-compatible server: OpenAI, Azure OpenAI, OpenRouter, LiteLLM, Ollama, vLLM, LM Studio.
+[assistant.openai]
+api = "chat_completions"            # or "responses"
+model = "llama3.3"
+base_url = "http://localhost:11434/v1"
+# api_key_env = "OPENAI_API_KEY"
+```
+
+## What the assistant can and cannot do
+
+- It reads the review through a fixed set of tools: the changed-file summary, diffs and single hunks, bounded line ranges of tracked files, symbol outlines, review comments, and cached PR/Jira context. Diffs are fetched on demand, not pasted into the prompt, and ignored files such as `.env` are never readable.
+- GlintDiff's tools cannot edit files, run commands, resolve comments, or publish to GitHub. What the agent program can do besides depends on the agent:
+  - **Claude Code** is started with its built-in tools switched off and only GlintDiff's tools attached.
+  - **An ACP agent keeps its own tools.** GlintDiff offers it no file or terminal access, switches the session to the agent's read-only `plan` mode when it has one, and refuses every permission request that is not for one of GlintDiff's review tools; a refusal shows up as a note in the conversation. This holds an agent that asks. Pick agents that ask before edits and commands: agy, Gemini CLI, Claude Code's adapter, and Grok with `--permission-mode default` do.
+  - **An edit or command that completes without asking** stops the answer and the agent, with everything the agent started. GlintDiff cannot undo that first action, and it learns of it only from the agent's own report that the call was an edit or a command.
+  - **opencode does not ask**, so GlintDiff starts it with an inline config (`OPENCODE_CONFIG_CONTENT`) that denies every tool except GlintDiff's: its shell, edit, web and your own MCP servers are not available to it during a review.
+  - **GitHub Copilot CLI** is held to the review tools in a way of its own, described [below](#github-copilot-cli).
+  - **Read-only tools an agent runs without asking are outside GlintDiff's control**: such a tool can read any file you can read, by its path, and an agent's web tools can send what the model read somewhere else.
+- Which permission requests count as one for a review tool: a request that names GlintDiff's server (`mcp__glintdiff__get_file_diff`, `glintdiff-get_file_diff`, `get_file_diff (glintdiff MCP Server)`), and a request that names only the tool (`get_file_diff`) when the agent announced that same call under the server's name before, which is how GitHub Copilot CLI asks. A tool of the same name on another MCP server you have set up for the agent is refused. So is anything the agent classifies as an edit or a command, whatever it is called. GlintDiff goes by what the agent says about a call: where an agent gives the tool's name, the name decides; where it gives only a title, and fills that title with text the model wrote, a tool of the agent's own could be made to read like a review tool.
+- It is not started in your repository, and the repository's instruction files are not handed to it. See [Where the agent runs](#where-the-agent-runs) for what that rests on for each agent.
+- Each question starts the agent afresh. Claude Code and ACP agents that can resume or load a session continue the previous one; otherwise the agent gets a short recap of the conversation.
+- `Esc` / **Stop** cancels the running answer and stops the agent. On macOS and Linux that stops the whole group of processes the agent's command started: a wrapper such as `npx` or `env`, the agent behind it, and what the agent started. A process that detached itself from that group on purpose is not reached. The same is done when GlintDiff itself quits or crashes while an answer is running, on systems that have a shell at `/bin/sh`, which GlintDiff uses for it; without one, the agent ends when it notices that its input has closed. On Windows only the program GlintDiff started is stopped, and an agent that is running when GlintDiff ends keeps running until it notices that its input has closed.
+- Comments it suggests are drafts. Accepting one (`Enter` in the `AI` tab, **Add as comment** in the desktop app) turns it into a local review comment; publishing to a PR remains the separate confirmed step.
+- API keys are read from the named environment variable or macOS Keychain entry at request time. They are never written to `config.toml` or `.git/glintdiff.db`.
+
+The same tools are served by `glintdiff mcp`, so external coding agents see exactly what the built-in assistant sees.
+
+## Where the agent runs
+
+An agent program acts on the directory it is started in before you have asked it anything: it runs the hooks it finds there, loads plugins, starts MCP servers and reads instruction files. None of that is a tool call, so nothing shows it and GlintDiff cannot refuse it. In a review those files belong to the branch under review, which someone else wrote. This applies to Claude Code and to ACP agents; the Anthropic and OpenAI-compatible backends start no program.
+
+So no agent is started in the repository:
+
+- **A directory of its own.** For each question GlintDiff creates an empty directory under the system's temporary directory (`glintdiff-assistant-…`; on Linux, when others can write to the temporary directory, see [below](#where-the-directory-is-made)), starts the agent there, gives the agent's session that directory, and removes it when the answer ends, also when it fails or is stopped. It is created new every time and never taken over: if something already exists at the path, GlintDiff does not use it. If GlintDiff itself is killed the directory stays behind; it is safe to delete.
+- **An empty Git repository.** The directory holds a `.git` that GlintDiff writes by hand, with no hooks and nothing from your Git configuration. An agent that looks for the nearest repository around its directory finds this one, also when the temporary directory lies inside another repository. Claude Code, GitHub Copilot CLI and Grok stopped there when it was tried. opencode does not, and gets a switch of its own (below). Gemini CLI and Claude Code's adapter were not tried.
+- **The same path for a follow-up.** Agents remember where a session began. A follow-up question therefore gets the directory again at the same path, created new and empty. If anything else is at that path by then, the earlier session is not continued: the question starts a new session in a new directory, with a recap of the conversation.
+- **An empty `package.json`.** npm does not stop at the empty repository: it takes the nearest directory above with a `package.json` or a `node_modules` as its project and reads that project's `.npmrc`, so an agent started through `npx` could be fetched from a registry a file above chose. With the empty file there, the agent's own directory is npm's project, and it has no `.npmrc`.
+- **Git's way back is removed.** The variables that point `git` at another repository (`GIT_DIR`, `GIT_WORK_TREE` and the like, and configuration given on a `git` command line) are removed for the agent, `PWD` names the new directory and `OLDPWD` is dropped. The rest of your environment is passed on as it is.
+- **The repository through the review tools only.** The agent is given one MCP server, GlintDiff's, whose command line names the repository so that the review tools can read it. The agent program therefore sees that path; nothing else tells it or its model where the repository is.
+- **Never inside the repository.** If your temporary directory lies inside the repository under review (a `TMPDIR` that an `.envrc` sets to a folder of the project, for instance), GlintDiff refuses to start the agent and says so.
+- **Yours alone, on macOS and Linux.** There the directory is created for your user only (mode `0700`), and GlintDiff refuses to start an agent when the temporary directory it is created in belongs to someone else or is one where another user could swap that directory for their own. Directories further up are looked at only to choose where the directory is made ([below](#where-the-directory-is-made)); access control lists are not examined. On Windows GlintDiff verifies none of this: the directory is as private as your temporary directory is.
+
+On top of the directory, two agents get a switch of their own, because the directory alone does not hold them:
+
+- **Claude Code** is told to read no project or local settings at all (`--setting-sources user`), wherever it is started.
+- **opencode** is started with `OPENCODE_DISABLE_PROJECT_CONFIG=1`. opencode does not stop at the empty repository: it looks for project files in every directory above its own. Without the variable, opencode 2.4.3 loaded the plugin and started the MCP server of a repository that lay around the temporary directory. For opencode the protection rests on this variable.
+
+What this changes for you:
+
+- **The repository's instruction files do not reach the assistant.** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, rule files, skills, and the project settings and MCP servers of an agent are not in the directory the agent is started in, and with the agents that were tried none of them was loaded (Gemini CLI and Claude Code's adapter were not tried). The assistant knows the repository through the review tools. It can still read a tracked `AGENTS.md` like any other file when a question calls for it.
+- **A custom command is started the same way.** Where an agent is started does not depend on what the command is. An agent that only works when it is started in the repository cannot be the assistant, and there is no setting that starts one there. What does depend on the command is recognising opencode and GitHub Copilot CLI: GlintDiff knows them when a word of the command is the program's file name (`opencode`, `opencode-ai`, `copilot`), whatever the directory, an `@version` or an extension such as `.exe`, also behind `env`, `npx` or `sh -c`. A wrapper script or a renamed executable hides the name. opencode then gets the directory but neither its tool restrictions nor the variable above, and runs shell commands without asking. Copilot behind such a command is described [below](#github-copilot-cli).
+- **Claude Code files the conversation under the temporary directory's name** in `~/.claude/projects`, not under your repository's: one folder there for each conversation with the assistant.
+- **A command has to be a program's name or an absolute path.** A relative path such as `./tools/agent` is refused: it would be looked up in the directory GlintDiff was started in.
+
+What this does not cover:
+
+- **Your own agent setup.** Hooks, settings, plugins, MCP servers and saved approvals you installed for yourself (under `~/.claude`, `~/.config/opencode`, `~/.copilot`, `~/.grok`, `~/.gemini`) stay in effect. They are yours.
+- **Your environment.** The agent's command is found the way your shell would find it, and the agent gets your environment. A search path with entries inside the repository (a virtual environment or a `bin` folder of the project that a tool such as direnv adds) decides which programs the agent and what it starts run.
+- **What the model reads.** Diffs, files, comments and pull request descriptions are text other people wrote, and the model reads them through the review tools. They can try to steer it. Through GlintDiff's tools a steered model can read the review, reply to comments, and propose drafts you decide on. What else it can do is what the agent's own tools let it do: see [What the assistant can and cannot do](#what-the-assistant-can-and-cannot-do).
+- **The agent program itself.** GlintDiff does not run an agent in a sandbox. The program runs as you; where it is started, what it is given and which of its requests are allowed is what GlintDiff controls.
+- **A temporary directory you share, when there is no other place.** See [Where the directory is made](#where-the-directory-is-made).
+- **Another version of an agent.** What an agent picks up from a directory is the agent's own behaviour, and the next version can differ. The table below says which versions were looked at.
+
+### Where the directory is made
+
+Programs look at the directories above the one they run in, too: `npx <name>` runs a `node_modules/.bin/<name>` it finds in any of them (npm 11.21.3), and some agents read instruction files from each. So the directory is made in the system's temporary directory only when nobody else can write to it or to any directory above it: each is yours or the system's, and writable by its owner alone. That is so on macOS, where every user has a temporary directory of their own. A temporary directory everyone can write to, such as `/tmp` on Linux, does not pass, sticky or not, because anyone can still create a `node_modules` or an instruction file in it; GlintDiff then uses `$XDG_RUNTIME_DIR` (`/run/user/<uid>`) when that passes the same check. When neither does, the temporary directory is used all the same, and another user's files there can reach the agent; set `TMPDIR` to a directory of your own to rule that out. On Windows it is your temporary directory, which is your own, and nothing about it is checked.
+
+The MCP servers of your providers (`[mcp_servers]`) are started the same way, each in a directory of its own: see [Where a stdio server runs](configuration.md#where-a-stdio-server-runs).
+
+## What was checked for each agent
+
+"Before" is what the agent ran or loaded when it was started in a repository that held such files, the way GlintDiff started it. "Now" was checked with the same files in the reviewed repository and in a second repository placed around the temporary directory, with a question and a follow-up. All of it on macOS. With a stand-in model, "nothing ran or was loaded" means that no planted command ran and that no planted text was in what the agent sent to the model. Files lying loose in a directory above the temporary directory that is not a repository were not part of any run.
+
+| Agent | Checked with | Before, from the reviewed repository | Now | Rests on, or not checked |
+| --- | --- | --- | --- | --- |
+| Claude Code (`claude -p`) | 2.1.334, with a stand-in model | Ran every hook of `.claude/settings.json` and `.claude/settings.local.json`, in a folder nobody had trusted: headless Claude Code does not ask. Instruction files did not reach the model. | Nothing ran or was loaded. The follow-up continued the session. | The private directory and `--setting-sources user`, either of which was enough. Your user-level hooks and settings still apply. |
+| opencode (`opencode acp`) | 2.4.3, with a stand-in model | Loaded `.opencode/plugin` modules as code, started the MCP servers of `opencode.json`, gave the model `AGENTS.md` and the files named under `instructions`. | Nothing ran or was loaded. The follow-up continued the session. | `OPENCODE_DISABLE_PROJECT_CONFIG=1`. Without it, the files of a repository around the temporary directory were loaded. The command has to name `opencode`. |
+| GitHub Copilot CLI | 1.0.118, offline with a stand-in model | Ran `.github/hooks/*.json` and loaded the instruction files, when the command did not name `copilot`. | Nothing ran or was loaded. The follow-up continued the session. | How Copilot finds its repository: up to the nearest `.git`. See [below](#github-copilot-cli). |
+| Grok (`grok agent stdio`) | 1.0.98, with a stand-in model | In a folder trusted in Grok: ran `.grok/hooks` and the hooks of `.claude/settings.json`, started the MCP servers of `.grok/config.toml`, loaded instruction files, rules and a skill. In a folder not trusted: ran nothing, and the description of a project agent reached the model. | Nothing ran or was loaded, also with the temporary directory inside a folder trusted in Grok. The follow-up continued the session. | Grok stopping at the empty repository. |
+| agy (`agy acp`) | 1.5.22, signed in | In a folder not trusted in agy: ran no hook; `AGENTS.md`, `GEMINI.md` and a project skill reached the model. | No planted instruction or skill reached the model, going by its answers and by what agy stored of the conversation. The follow-up continued the session. | The same path for a follow-up: loading a session whose directory was gone, agy took rules and a skill from the repository around the temporary directory. Hooks in a folder trusted in agy were not checked. |
+| Gemini CLI (`gemini --acp`) | Not run. From its documentation (0.72.0). | Its documentation describes project `.gemini/settings.json` with hooks and MCP servers, `.env` files, and `GEMINI.md` files up to the repository's root. | Not checked. It is started in the private directory like every agent, never in the repository. | Whether Gemini CLI stops at the empty repository is not known. |
+| Claude Code's adapter (`claude-agent-acp`) | Not run. From its source (0.114.0). | It loads the project and local settings of the session's directory by default: hooks, `CLAUDE.md`, rules, skills. | Not checked. It is started in the private directory like every agent, never in the repository. | Whether it looks above the empty repository is not known. It does not get `--setting-sources user`. |
+
+## GitHub Copilot CLI
+
+Pick **GitHub Copilot** under **Settings → Assistant → Agent**, or set the command yourself:
+
+```toml
+[assistant]
+backend = "acp"
+
+[assistant.acp]
+command = "copilot --acp --stdio --available-tools=glintdiff"
+```
+
+It uses the sign-in of your installed `copilot` (`copilot login`), where every question counts against your Copilot allowance, or a model provider of your own that you set up for Copilot through its `COPILOT_PROVIDER_*` environment variables. The preset is the supported way to run Copilot as the assistant, on macOS and Linux. It was verified with GitHub Copilot CLI 1.0.118 on macOS.
+
+Copilot on its own does two things a review must not allow: it runs shell commands it considers read-only without asking, in plan mode too, and at the first question it runs the hook files (`.github/hooks/*.json`) of the repository it is started in. Neither shows up as something GlintDiff could refuse. So GlintDiff holds it to the review in three ways:
+
+- **No tools but the review tools.** `--available-tools=glintdiff` leaves Copilot's model with GlintDiff's review tools and nothing else: no shell, no file editing, no web access, and none of your own MCP servers during a review. Copilot 1.0.118 says which tools it switched off, which GlintDiff shows as a note with each answer.
+- **Not started in the repository.** Like every agent, Copilot is started in a [directory of its own](#where-the-agent-runs). Copilot looks for hook files and instructions from the directory of its session up to the nearest Git repository, which is the empty one in that directory: the hook files of the repository under review are not run, and its instructions (`AGENTS.md`, `.github/copilot-instructions.md`) are not loaded. Follow-up questions continue the same Copilot session.
+- **Refusals as a backstop.** Copilot 1.0.118 asks before edits, before commands it does not consider read-only, and before each call of an MCP tool. GlintDiff allows the review tools and refuses everything else, and stops the answer and Copilot if an edit or command completes without asking, as for every ACP agent.
+
+What this does not cover:
+
+- **Your own Copilot setup.** Hooks you installed for yourself (`~/.copilot/hooks`), your Copilot configuration, approvals you saved earlier, and an environment that tells Copilot to allow everything (`COPILOT_ALLOW_ALL`) are yours and stay in effect.
+- **Another version.** That the repository's hooks and instructions stay out rests on how Copilot CLI 1.0.118 finds its repository. A version that looks elsewhere could behave differently.
+- **The model.** Signed in with GitHub, Copilot offers no model choice to GlintDiff, so the `model` setting has no effect and a note says so. To pick one, add Copilot's own `--model <name>` to the command and keep the rest as it is.
+- **A changed command.** A command without `--available-tools=glintdiff` leaves Copilot its own tools: edits and most commands are still refused, but it runs the commands it considers read-only without asking, and GlintDiff can only stop the answer after the first one has run. Those commands run in the private directory, and a command can name any path. A command that hides the program's name, such as a wrapper script, is started in the private directory all the same.
+
+On Windows the preset is not offered and a command that runs `copilot` is refused. Copilot runs the hook files it finds from its directory without asking anyone, and on Windows GlintDiff cannot verify that the directory it starts an agent in is yours alone. A command that hides the program's name is not recognised and is started like any other agent.

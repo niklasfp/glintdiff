@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=GlintDiff
+GenericName=Git Branch Review
+Comment=Review Git branches with a fast, low-memory diff viewer
+Exec=glintdiff-gui
+Icon=glintdiff-gui
+Terminal=false
+Categories=Development;
+Keywords=git;diff;review;branch;
+StartupNotify=true
+StartupWMClass=glintdiff-gui

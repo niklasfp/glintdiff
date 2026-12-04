@@ -1,0 +1,1092 @@
+//! Preview mode for the main pane: a previewable file rendered as what it is instead of as
+//! text. Markdown is laid out as styled terminal lines; images are drawn through a terminal
+//! graphics protocol when the terminal has one.
+//!
+//! The preview takes the place of the file body in a full-file view: the Source view, or a
+//! diff with full-file context. A binary diff has no hunks, so a changed image is always whole.
+//!
+//! A changed image has an old and a new picture, and three ways to compare them
+//! ([`CompareMode`]): side by side, one in the place of the other, and the pixels that differ.
+//! A terminal draws an image whole or not at all, so there is no divider to drag and no
+//! opacity: `<` and `>` put the old or the new picture in the same cells instead.
+
+use std::collections::{HashMap, HashSet};
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+
+use glintdiff_core::image_diff::{compare_images, difference_unavailable};
+use glintdiff_core::markdown::{MarkdownDoc, parse_markdown_file};
+use glintdiff_core::preview::{
+    BlobPreview, DiffPreview, PreviewDefaults, PreviewKind, PreviewMode, decode_image,
+};
+
+use crate::graphics::{self, CellSize, GraphicsProtocol, Placement};
+use crate::markdown_view::{MdLine, layout_markdown};
+use crate::state::{AppModel, DiffVisualRow, FocusPane, MainViewMode, Msg, Overlay};
+use crate::view::{border_track, render_scrollbar};
+
+/// What the focused file can be previewed as in the current view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewSubject {
+    pub kind: PreviewKind,
+    /// Why no preview can be shown right now. `None` when one can.
+    pub unavailable: Option<String>,
+}
+
+/// Which blob of the focused file a picture shows. The Source view only has a new side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PictureSide {
+    Old,
+    #[default]
+    New,
+}
+
+impl PictureSide {
+    fn other(self) -> Self {
+        match self {
+            Self::Old => Self::New,
+            Self::New => Self::Old,
+        }
+    }
+}
+
+/// How the two pictures of a changed image are compared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompareMode {
+    /// The old picture beside the new one, each fitted into its half of the pane.
+    #[default]
+    SideBySide,
+    /// One picture at a time in the same cells, at one scale: `<` shows the old one, `>` the
+    /// new one, and what changed is what moves.
+    Flip,
+    /// The pixels that differ, counted and marked.
+    Difference,
+}
+
+impl CompareMode {
+    pub const ALL: [Self; 3] = [Self::SideBySide, Self::Flip, Self::Difference];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SideBySide => "Side by side",
+            Self::Flip => "Flip",
+            Self::Difference => "Difference",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::SideBySide => Self::Flip,
+            Self::Flip => Self::Difference,
+            Self::Difference => Self::SideBySide,
+        }
+    }
+}
+
+/// What one prepared image shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Picture {
+    /// One side of the file, fitted into its area by itself.
+    Side(PictureSide),
+    /// One side of a changed image at the scale the two sides share, so that the other side
+    /// drawn in the same area lies exactly over it.
+    Flip(PictureSide),
+    /// The pixels in which the two sides of a changed image differ.
+    Difference,
+}
+
+/// Identifies one prepared image: a picture of the file loaded as `generation`, fitted into
+/// an area of `columns` × `rows` cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageKey {
+    pub generation: u64,
+    pub picture: Picture,
+    pub columns: u16,
+    pub rows: u16,
+}
+
+/// An image ready to be written to the terminal.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreparedImage {
+    pub placement: Placement,
+    /// The protocol's escape sequence, written with the cursor at the area's top-left cell.
+    pub payload: Vec<u8>,
+    /// What preparing the image found that the reader should be told: for a difference
+    /// image, how many pixels differ and where.
+    pub note: Option<String>,
+}
+
+/// What the worker makes an image from. It owns the bytes: the file can be replaced in the
+/// pane while it works.
+#[derive(Debug)]
+pub enum ImageSource {
+    /// One image, fitted into the area by itself.
+    Alone { path: String, bytes: Vec<u8> },
+    /// One of the two images of a changed file. `size` is its pixel size and `shared` the
+    /// pixel size of the two together (the wider width, the taller height): the image is
+    /// scaled as `shared` has to be to fit the area, so both are drawn at one scale.
+    Paired {
+        path: String,
+        bytes: Vec<u8>,
+        size: (u32, u32),
+        shared: (u32, u32),
+    },
+    /// Both images of a changed file, to be compared pixel by pixel.
+    Difference {
+        old_path: String,
+        old_bytes: Vec<u8>,
+        new_path: String,
+        new_bytes: Vec<u8>,
+    },
+}
+
+impl std::fmt::Debug for PreparedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedImage")
+            .field("placement", &self.placement)
+            .field("payload_bytes", &self.payload.len())
+            .finish()
+    }
+}
+
+/// What the cells under a drawn image hold: a no-break space, blank like the space around
+/// it but different to the terminal diff.
+pub const IMAGE_CELL: &str = "\u{a0}";
+
+/// Most image preparations waiting on the worker at once: one per side of a changed image.
+pub const MAX_IMAGE_JOBS: usize = 2;
+
+/// Rows a difference image's caption has: the count of differing pixels is a long sentence,
+/// and the picture below must not move when it arrives.
+const DIFFERENCE_CAPTION_ROWS: u16 = 2;
+
+/// Most prepared images kept for one file: a few pane sizes of both sides.
+const MAX_PREPARED_IMAGES: usize = 6;
+
+/// Cells the renderer reserved for one image this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageSlot {
+    pub picture: Picture,
+    pub area: Rect,
+    /// Prepared but not drawn: the other picture of a flip, so that the first `<` or `>`
+    /// already has it.
+    pub hidden: bool,
+}
+
+/// Preview state of the main pane.
+#[derive(Debug, Default)]
+pub struct PreviewState {
+    /// The mode each class of file opens in, as last chosen this session.
+    pub modes: PreviewDefaults,
+    /// Whether the main pane shows the preview now.
+    pub active: bool,
+    /// First laid-out Markdown line in the viewport.
+    pub scroll: usize,
+    /// The terminal's graphics protocol, detected at startup. `None` in tests and on
+    /// terminals that draw no images.
+    pub graphics: Option<GraphicsProtocol>,
+    /// Bumped whenever a file is loaded; work prepared for an earlier load is ignored.
+    pub generation: u64,
+    /// How a changed image is compared, as last chosen this session.
+    pub compare: CompareMode,
+    /// The picture [`CompareMode::Flip`] shows now.
+    pub flip_side: PictureSide,
+
+    doc: Option<MarkdownDoc>,
+    lines: Vec<MdLine>,
+    lines_width: u16,
+    /// Source line the preview should open at once it is laid out.
+    pending_line: Option<u32>,
+
+    /// Image areas of the frame just rendered.
+    pub image_slots: Vec<ImageSlot>,
+    /// Finished image preparations of the current file.
+    pub prepared: HashMap<ImageKey, Result<PreparedImage, String>>,
+    /// Preparations of the current file handed to the worker.
+    pub requested: HashSet<ImageKey>,
+    /// Preparations the worker has not answered yet, of this file or an earlier one. Capped,
+    /// so resizing or paging through images never queues more than a couple of decodes.
+    pub in_flight: usize,
+    /// Images on screen now, as the runtime last wrote them.
+    pub drawn: Vec<(ImageKey, Rect)>,
+    /// Draw the next frame with ordinary blank cells where images go, so the frame after it
+    /// rewrites those cells and erases what the terminal has there.
+    pub blank_images: bool,
+    /// Terminal size (columns, rows) the images in `drawn` were written to.
+    pub drawn_on: Option<(u16, u16)>,
+}
+
+impl PreviewState {
+    pub fn new(modes: PreviewDefaults) -> Self {
+        Self {
+            modes,
+            ..Self::default()
+        }
+    }
+
+    /// Keeps a finished image preparation. Each pane size the file is shown at has its own,
+    /// so the oldest sizes are dropped once a few have piled up (resizing, toggling panes).
+    pub fn remember_prepared(&mut self, key: ImageKey, result: Result<PreparedImage, String>) {
+        if self.prepared.len() >= MAX_PREPARED_IMAGES {
+            let shown: Vec<ImageKey> = self.drawn.iter().map(|(key, _)| *key).collect();
+            self.prepared.retain(|key, _| shown.contains(key));
+        }
+        self.prepared.insert(key, result);
+    }
+
+    /// Number of laid-out Markdown lines (0 until a Markdown preview was rendered).
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// The source line of the block at the top of the Markdown viewport.
+    pub fn top_source_line(&self) -> Option<u32> {
+        self.lines.get(self.scroll).map(|l| l.source_line)
+    }
+}
+
+/// What the focused file can be previewed as in the current view, if anything.
+pub fn subject(model: &AppModel) -> Option<PreviewSubject> {
+    let (kind, mut unavailable) = match model.main_view_mode {
+        MainViewMode::Source => {
+            let preview = model.source_view.as_ref()?.preview.as_ref()?;
+            (preview.kind, preview.unavailable.clone())
+        }
+        MainViewMode::Diff => {
+            let focused = model.focused.as_ref()?;
+            let kind = focused.preview.kind()?;
+            let unavailable = if !kind.has_source_form() {
+                // A binary diff has no hunks: a changed image is always whole.
+                focused.preview.unavailable().map(str::to_string)
+            } else if focused.preview.new.is_none() {
+                Some("the file is deleted, so there is nothing to render".to_string())
+            } else if !model.diff_opts.expand_all_context {
+                Some(
+                    "it needs the whole file (press F for full-file context or O for Source view)"
+                        .to_string(),
+                )
+            } else {
+                focused
+                    .preview
+                    .new
+                    .as_ref()
+                    .and_then(|p| p.unavailable.clone())
+            };
+            (kind, unavailable)
+        }
+    };
+
+    if unavailable.is_none() {
+        unavailable = match kind {
+            PreviewKind::Svg => {
+                Some("the terminal shows SVG as source; glintdiff-gui renders it".to_string())
+            }
+            PreviewKind::Image(_) if model.preview.graphics.is_none() => {
+                Some("this terminal has no graphics protocol (Kitty, iTerm2 or Sixel)".to_string())
+            }
+            _ => None,
+        };
+    }
+    Some(PreviewSubject { kind, unavailable })
+}
+
+/// Settles the preview after a file was loaded into the main pane. `kept` says the same file
+/// was reloaded in the same view while its preview was showing, which keeps it showing.
+pub fn on_file_loaded(model: &mut AppModel, kept: bool) {
+    let preview = &mut model.preview;
+    preview.generation += 1;
+    preview.doc = None;
+    preview.lines.clear();
+    preview.lines_width = 0;
+    preview.pending_line = None;
+    preview.image_slots.clear();
+    preview.prepared.clear();
+    preview.requested.clear();
+    if !kept {
+        preview.scroll = 0;
+        preview.flip_side = PictureSide::New;
+    }
+
+    let active = match subject(model) {
+        Some(subject) if subject.unavailable.is_none() => {
+            // A changed Markdown file keeps its text diff as the primary view.
+            let opens_rendered = model.preview.modes.mode(subject.kind.class())
+                == PreviewMode::Preview
+                && (model.main_view_mode == MainViewMode::Source
+                    || !subject.kind.has_source_form());
+            kept || opens_rendered
+        }
+        _ => false,
+    };
+    model.preview.active = active;
+}
+
+/// Toggles between the source and the rendered preview of the focused file, remembering the
+/// choice for files of the same class.
+pub fn toggle(model: &mut AppModel) {
+    let Some(subject) = subject(model) else {
+        model.status_message = Some("This file has no preview.".to_string());
+        return;
+    };
+    if let Some(reason) = subject.unavailable {
+        model.preview.active = false;
+        model.status_message = Some(format!("Preview unavailable: {reason}."));
+        return;
+    }
+
+    if model.preview.active {
+        sync_cursor_to_preview(model);
+        model.preview.active = false;
+    } else {
+        model.preview.pending_line = top_visible_source_line(model);
+        model.preview.active = true;
+    }
+    let mode = if model.preview.active {
+        PreviewMode::Preview
+    } else {
+        PreviewMode::Source
+    };
+    model.preview.modes.set_mode(subject.kind.class(), mode);
+    model.status_message = Some(format!(
+        "{}: opening as {} from now on (M toggles).",
+        subject.kind.class().label(),
+        mode.label().to_lowercase()
+    ));
+}
+
+/// Lets the preview handle a message before the ordinary reducer does. Returns `true` when
+/// the message was consumed.
+pub fn intercept(model: &mut AppModel, msg: &Msg) -> bool {
+    if matches!(msg, Msg::TogglePreview) {
+        toggle(model);
+        return true;
+    }
+    // The keys of the comparison belong to it alone: without a changed image in the preview
+    // they do nothing.
+    match msg {
+        Msg::CycleImageCompare => {
+            if comparing(model) {
+                model.preview.compare = model.preview.compare.next();
+            }
+            return true;
+        }
+        Msg::ShowImageSide(side) => {
+            if comparing(model) && model.preview.compare == CompareMode::Flip {
+                model.preview.flip_side = *side;
+            }
+            return true;
+        }
+        _ => {}
+    }
+    if !model.preview.active || model.overlay != Overlay::None {
+        return false;
+    }
+    // These act on a line, from whichever pane has the keyboard. Give them the line the
+    // reader is looking at, then let the ordinary reducer handle them.
+    if matches!(
+        msg,
+        Msg::OpenCommentComposer
+            | Msg::OpenInEditor
+            | Msg::ToggleHunkReviewed
+            | Msg::FlagHunk
+            | Msg::GoToDefinition
+            | Msg::PeekDefinition
+    ) {
+        sync_cursor_to_preview(model);
+        return false;
+    }
+    if model.focus != FocusPane::Diff {
+        return false;
+    }
+    let scroll = model.preview.scroll;
+    let scrolled = match msg {
+        Msg::MoveDown => Some(scroll.saturating_add(1)),
+        Msg::MoveUp => Some(scroll.saturating_sub(1)),
+        Msg::HalfPageDown(step) => Some(scroll.saturating_add(*step)),
+        Msg::HalfPageUp(step) => Some(scroll.saturating_sub(*step)),
+        Msg::JumpTop => Some(0),
+        // Clamped to the last page when the pane is rendered.
+        Msg::JumpBottom => Some(usize::MAX),
+        _ => None,
+    };
+    if let Some(scroll) = scrolled {
+        model.preview.scroll = scroll;
+        // The reader moved: a position still waiting to be applied no longer counts.
+        model.preview.pending_line = None;
+        return true;
+    }
+    false
+}
+
+/// The first source line shown in the text view, where a preview should open.
+fn top_visible_source_line(model: &AppModel) -> Option<u32> {
+    model.diff_rows[model.diff_scroll.min(model.diff_rows.len())..]
+        .iter()
+        .find_map(|row| match row {
+            DiffVisualRow::SourceLine { line_no, .. } => Some(*line_no),
+            DiffVisualRow::UnifiedLine { line, .. } => line.new_line,
+            DiffVisualRow::SplitRow { row, .. } => row.right.as_ref().and_then(|l| l.new_line),
+            _ => None,
+        })
+}
+
+/// Moves the text view's cursor to the source line at the top of the Markdown preview, so
+/// leaving the preview (or anchoring a comment from it) lands where the reader was.
+fn sync_cursor_to_preview(model: &mut AppModel) {
+    let Some(target) = model.preview.top_source_line() else {
+        return;
+    };
+    // The nearest row at or after the target line: a block can start on a line the text
+    // view folds away.
+    let row = model.diff_rows.iter().position(|row| match row {
+        DiffVisualRow::SourceLine { line_no, .. } => *line_no >= target,
+        DiffVisualRow::UnifiedLine { line, .. } => line.new_line.is_some_and(|n| n >= target),
+        DiffVisualRow::SplitRow { row, .. } => row
+            .right
+            .as_ref()
+            .and_then(|l| l.new_line)
+            .is_some_and(|n| n >= target),
+        _ => false,
+    });
+    if let Some(row) = row {
+        model.diff_cursor = row;
+        model.diff_scroll = row;
+    }
+}
+
+/// Extra placeholder rows for a previewable file shown as text: what it is, and why it is not
+/// (or how it can be) previewed.
+pub fn notice_rows(model: &AppModel) -> Vec<DiffVisualRow> {
+    let Some(subject) = subject(model) else {
+        return Vec::new();
+    };
+    if !subject.kind.is_picture() {
+        return Vec::new();
+    }
+    let mut rows: Vec<String> = match model.main_view_mode {
+        MainViewMode::Source => model
+            .source_view
+            .as_ref()
+            .and_then(|sv| sv.preview.as_ref())
+            .map(|p| vec![p.describe()])
+            .unwrap_or_default(),
+        MainViewMode::Diff => model
+            .focused
+            .as_ref()
+            .map(|f| describe_sides(&f.preview))
+            .unwrap_or_default(),
+    };
+    match subject.unavailable {
+        Some(reason) => {
+            rows.push(format!("No image preview: {reason}."));
+            rows.push("Press e to open the file in your editor.".to_string());
+        }
+        None => rows.push("Press M to preview the image.".to_string()),
+    }
+    rows.into_iter()
+        .map(|text| DiffVisualRow::Notice { text })
+        .collect()
+}
+
+/// Whether the preview shows a changed image with an old and a new picture to compare.
+pub fn comparing(model: &AppModel) -> bool {
+    model.preview.active
+        && model.overlay == Overlay::None
+        && model.main_view_mode == MainViewMode::Diff
+        && model
+            .focused
+            .as_ref()
+            .is_some_and(|f| f.preview.is_comparable())
+}
+
+/// What a picture preview says about the comments of the file it shows, when it has any: how
+/// many there are and the key that leads to them. Only a changed file's: the Source view
+/// shows a file without its comments in either form.
+pub fn comments_note(model: &AppModel) -> Option<String> {
+    if model.main_view_mode != MainViewMode::Diff {
+        return None;
+    }
+    let note = model.focused.as_ref()?.comments_note()?;
+    Some(format!("{note} · M to read"))
+}
+
+/// One line per existing side of a changed image, plus the change between them.
+fn describe_sides(preview: &DiffPreview) -> Vec<String> {
+    let mut rows = Vec::new();
+    match (&preview.old, &preview.new) {
+        (Some(old), Some(new)) => {
+            rows.push(format!("Old: {}", old.describe()));
+            rows.push(format!("New: {}", new.describe()));
+            if let Some(change) = preview.describe_change() {
+                rows.push(format!("Change: {change}"));
+            }
+        }
+        (None, Some(new)) => rows.push(format!("Added: {}", new.describe())),
+        (Some(old), None) => rows.push(format!("Deleted: {}", old.describe())),
+        (None, None) => {}
+    }
+    rows
+}
+
+/// The main pane's title while the preview shows.
+pub fn pane_title(model: &AppModel) -> Option<String> {
+    if !model.preview.active {
+        return None;
+    }
+    let subject = subject(model)?;
+    let path = model.focused_path.as_deref().unwrap_or("");
+    Some(format!(" {path} [Preview · {}] ", subject.kind.label()))
+}
+
+/// Renders the preview into the main pane. `area` is the pane with its border, `inner` the
+/// space inside it.
+pub fn render_preview(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, inner: Rect) {
+    match subject(model).map(|s| s.kind) {
+        Some(PreviewKind::Markdown) => render_markdown(model, frame, area, inner),
+        Some(PreviewKind::Image(_)) => render_pictures(model, frame, inner),
+        _ => {}
+    }
+}
+
+fn markdown_source(model: &AppModel) -> Option<&str> {
+    match model.main_view_mode {
+        MainViewMode::Source => model.source_view.as_ref().map(|sv| sv.blob.text.as_str()),
+        MainViewMode::Diff => model.focused.as_ref().map(|f| f.blobs.new_text.as_str()),
+    }
+}
+
+fn render_markdown(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, inner: Rect) {
+    let t = model.tui_theme;
+    if model.preview.doc.is_none() {
+        let doc = markdown_source(model)
+            .map(parse_markdown_file)
+            .unwrap_or_default();
+        model.preview.doc = Some(doc);
+        model.preview.lines_width = 0;
+    }
+    // One column of breathing room on each side of the text.
+    let text_area = Rect {
+        x: inner.x.saturating_add(1),
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    let preview = &mut model.preview;
+    if preview.lines_width != text_area.width {
+        // Re-wrapping moves every line: keep the block at the top of the viewport there.
+        let keep = preview.pending_line.or(preview.top_source_line());
+        if let Some(doc) = &preview.doc {
+            preview.lines = layout_markdown(doc, text_area.width, &t);
+        }
+        preview.lines_width = text_area.width;
+        preview.pending_line = keep;
+    }
+    if let Some(target) = preview.pending_line.take() {
+        // Open at the start of the block the reader was in: the last block that begins at
+        // or before the target line.
+        preview.scroll = preview
+            .lines
+            .iter()
+            .rposition(|l| l.source_line <= target)
+            .map(|last| {
+                let block_line = preview.lines[last].source_line;
+                preview.lines[..=last]
+                    .iter()
+                    .rposition(|l| l.source_line != block_line)
+                    .map_or(0, |before| before + 1)
+            })
+            .unwrap_or(0);
+    }
+
+    let height = usize::from(inner.height);
+    let max_scroll = preview.lines.len().saturating_sub(height);
+    preview.scroll = preview.scroll.min(max_scroll);
+    // The document's own links are underlined too, and point where the document says.
+    model.links.mark_foreign(text_area);
+
+    if preview.lines.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "This Markdown file is empty.",
+                Style::default().fg(t.muted),
+            ))
+            .style(t.surface_style()),
+            text_area,
+        );
+        return;
+    }
+
+    let end = (preview.scroll + height).min(preview.lines.len());
+    let visible: Vec<Line<'static>> = preview.lines[preview.scroll..end]
+        .iter()
+        .map(|l| l.line.clone())
+        .collect();
+    frame.render_widget(Paragraph::new(visible).style(t.surface_style()), text_area);
+    render_scrollbar(
+        frame,
+        &t,
+        border_track(area, inner),
+        preview.lines.len(),
+        height,
+        preview.scroll,
+    );
+}
+
+/// The sides of the focused file that exist, oldest first, with a label for each when there
+/// is more than one thing to tell apart.
+fn picture_sides(model: &AppModel) -> Vec<(PictureSide, &'static str, &BlobPreview)> {
+    match model.main_view_mode {
+        MainViewMode::Source => model
+            .source_view
+            .as_ref()
+            .and_then(|sv| sv.preview.as_ref())
+            .map(|p| vec![(PictureSide::New, "", p)])
+            .unwrap_or_default(),
+        MainViewMode::Diff => {
+            let Some(focused) = &model.focused else {
+                return Vec::new();
+            };
+            match (&focused.preview.old, &focused.preview.new) {
+                (Some(old), Some(new)) => {
+                    vec![
+                        (PictureSide::Old, "Old", old),
+                        (PictureSide::New, "New", new),
+                    ]
+                }
+                (None, Some(new)) => vec![(PictureSide::New, "Added", new)],
+                (Some(old), None) => vec![(PictureSide::Old, "Deleted", old)],
+                (None, None) => Vec::new(),
+            }
+        }
+    }
+}
+
+/// One picture the pane shows: its caption, and what goes in the area below it.
+struct Panel {
+    picture: Picture,
+    caption: String,
+    caption_color: Option<Color>,
+    caption_rows: u16,
+    unavailable: Option<String>,
+    /// What the area says until the picture is ready.
+    waiting: &'static str,
+    /// Another picture to prepare for the same area without drawing it.
+    warm: Option<Picture>,
+}
+
+fn render_pictures(model: &mut AppModel, frame: &mut Frame<'_>, inner: Rect) {
+    let t = model.tui_theme;
+    let muted = Style::default().fg(t.muted);
+    let change = match model.main_view_mode {
+        MainViewMode::Diff => model
+            .focused
+            .as_ref()
+            .and_then(|f| f.preview.describe_change()),
+        MainViewMode::Source => None,
+    };
+    let mode = comparing(model).then_some(model.preview.compare);
+
+    // What to draw, gathered before the frame borrows the model mutably.
+    let caption_of = |label: &str, preview: &BlobPreview| {
+        if label.is_empty() {
+            preview.describe()
+        } else {
+            format!("{label} · {}", preview.describe())
+        }
+    };
+    let side_panel = |(side, label, preview): (PictureSide, &str, &BlobPreview)| Panel {
+        picture: Picture::Side(side),
+        caption: caption_of(label, preview),
+        caption_color: None,
+        caption_rows: 1,
+        unavailable: preview.unavailable.clone(),
+        waiting: "Rendering image…",
+        warm: None,
+    };
+    let sides = picture_sides(model);
+    let panels: Vec<Panel> = match mode {
+        None | Some(CompareMode::SideBySide) => sides.into_iter().map(side_panel).collect(),
+        Some(CompareMode::Flip) => {
+            let shown = model.preview.flip_side;
+            sides
+                .into_iter()
+                .filter(|(side, _, _)| *side == shown)
+                .map(|(side, label, preview)| Panel {
+                    picture: Picture::Flip(side),
+                    caption: caption_of(label, preview),
+                    caption_color: Some(match side {
+                        PictureSide::Old => t.del_sign,
+                        PictureSide::New => t.add_sign,
+                    }),
+                    warm: Some(Picture::Flip(side.other())),
+                    ..side_panel((side, label, preview))
+                })
+                .collect()
+        }
+        Some(CompareMode::Difference) => vec![Panel {
+            picture: Picture::Difference,
+            caption: "Difference".to_string(),
+            caption_color: None,
+            caption_rows: DIFFERENCE_CAPTION_ROWS,
+            unavailable: model
+                .focused
+                .as_ref()
+                .and_then(|f| difference_unavailable(&f.preview)),
+            waiting: "Comparing the pixels…",
+            warm: None,
+        }],
+    };
+    if panels.is_empty() || inner.height == 0 {
+        return;
+    }
+
+    let mut body = inner;
+    if let Some(change) = change {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" Change: ", muted),
+                Span::styled(change, Style::default().fg(t.ink)),
+            ]))
+            .style(t.surface_style()),
+            Rect { height: 1, ..body },
+        );
+        body.y += 1;
+        body.height = body.height.saturating_sub(1);
+    }
+    // The preview shows the picture only: the comments of the file are under the placeholder
+    // that `M` leads to, so the pane says that there are some.
+    if let Some(note) = comments_note(model)
+        && body.height > 1
+    {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                format!(" {note}"),
+                Style::default().fg(t.info),
+            ))
+            .style(t.surface_style()),
+            Rect { height: 1, ..body },
+        );
+        body.y += 1;
+        body.height -= 1;
+    }
+    // The modes are named on the last row of the pane, whichever is chosen, so the rows
+    // above it stay where they are when the mode changes.
+    if let Some(mode) = mode
+        && body.height > 2
+    {
+        body.height -= 1;
+        frame.render_widget(
+            Paragraph::new(mode_line(mode, model.preview.flip_side, &t)).style(t.surface_style()),
+            Rect {
+                y: body.bottom(),
+                height: 1,
+                ..body
+            },
+        );
+    }
+
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(vec![
+            Constraint::Ratio(1, panels.len() as u32);
+            panels.len()
+        ])
+        .split(body);
+
+    let generation = model.preview.generation;
+    // An overlay is drawn in cells an image would cover, so images wait until it closes.
+    let images_shown = model.overlay == Overlay::None && !model.preview.blank_images;
+    let mut slots = Vec::new();
+    for (panel, column) in panels.iter().zip(columns.iter()) {
+        if column.height == 0 {
+            continue;
+        }
+        // A one-cell margin keeps the picture off the caption and the pane border.
+        let picture = Rect {
+            x: column.x.saturating_add(1),
+            y: column.y.saturating_add(panel.caption_rows),
+            width: column.width.saturating_sub(2),
+            height: column.height.saturating_sub(panel.caption_rows),
+        };
+        let key = ImageKey {
+            generation,
+            picture: panel.picture,
+            columns: picture.width,
+            rows: picture.height,
+        };
+        let prepared = model.preview.prepared.get(&key);
+        // What preparing the picture found is part of what it is called.
+        let caption = match prepared {
+            Some(Ok(PreparedImage {
+                note: Some(note), ..
+            })) => format!("{} · {note}", panel.caption),
+            _ => panel.caption.clone(),
+        };
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                format!(" {caption}"),
+                Style::default()
+                    .fg(panel.caption_color.unwrap_or(t.ink))
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .style(t.surface_style())
+            .wrap(Wrap { trim: false }),
+            Rect {
+                height: panel.caption_rows.min(column.height),
+                ..*column
+            },
+        );
+        if picture.width == 0 || picture.height == 0 {
+            continue;
+        }
+
+        let note = match (&panel.unavailable, prepared) {
+            (Some(reason), _) => Some((format!("No preview: {reason}."), t.warn)),
+            (None, Some(Err(reason))) => Some((format!("No preview: {reason}."), t.warn)),
+            (None, Some(Ok(_))) => None,
+            (None, None) => Some((panel.waiting.to_string(), t.muted)),
+        };
+        if panel.unavailable.is_none() {
+            slots.push(ImageSlot {
+                picture: panel.picture,
+                area: picture,
+                hidden: false,
+            });
+            slots.extend(panel.warm.map(|picture_to_warm| ImageSlot {
+                picture: picture_to_warm,
+                area: picture,
+                hidden: true,
+            }));
+        }
+        if let Some((text, color)) = note {
+            // A reason can be longer than half a pane is wide.
+            frame.render_widget(
+                Paragraph::new(Line::styled(text, Style::default().fg(color)))
+                    .style(t.surface_style())
+                    .wrap(Wrap { trim: true }),
+                picture,
+            );
+        } else if images_shown {
+            // Cells under an image hold a marker instead of a space. The terminal diff then
+            // rewrites them, erasing the image, as soon as the area shows anything else.
+            let buffer = frame.buffer_mut();
+            for y in picture.top()..picture.bottom() {
+                for x in picture.left()..picture.right() {
+                    if let Some(cell) = buffer.cell_mut((x, y)) {
+                        cell.set_symbol(IMAGE_CELL);
+                    }
+                }
+            }
+        }
+    }
+    model.preview.image_slots = slots;
+}
+
+/// The row that names the ways to compare a changed image, the chosen one marked, and the
+/// keys that act on it.
+fn mode_line(mode: CompareMode, shown: PictureSide, t: &crate::theme::TuiTheme) -> Line<'static> {
+    let muted = Style::default().fg(t.muted);
+    let mut spans = vec![Span::styled(" Compare: ", muted)];
+    for (i, candidate) in CompareMode::ALL.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" │ ", muted));
+        }
+        // Marked by more than colour: a terminal without colours shows the brackets.
+        spans.push(if candidate == mode {
+            Span::styled(
+                format!("[{}]", candidate.label()),
+                Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(candidate.label(), muted)
+        });
+    }
+    let keys = match mode {
+        CompareMode::Flip => match shown {
+            PictureSide::Old => "   I next mode · < old (shown) · > new",
+            PictureSide::New => "   I next mode · < old · > new (shown)",
+        },
+        _ => "   I next mode",
+    };
+    spans.push(Span::styled(keys, muted));
+    Line::from(spans)
+}
+
+/// The bytes of one side of the focused file, for the worker to decode.
+pub fn image_bytes(model: &AppModel, side: PictureSide) -> Option<(String, Vec<u8>)> {
+    match model.main_view_mode {
+        MainViewMode::Source => {
+            let sv = model.source_view.as_ref()?;
+            Some((sv.path.clone(), sv.blob.bytes.clone()?))
+        }
+        MainViewMode::Diff => {
+            let focused = model.focused.as_ref()?;
+            match side {
+                PictureSide::Old => Some((
+                    focused
+                        .stat
+                        .old_path
+                        .clone()
+                        .unwrap_or_else(|| focused.stat.path.clone()),
+                    focused.blobs.old_bytes.clone()?,
+                )),
+                PictureSide::New => {
+                    Some((focused.stat.path.clone(), focused.blobs.new_bytes.clone()?))
+                }
+            }
+        }
+    }
+}
+
+/// What the worker needs to prepare `picture` of the focused file: the bytes of the side or
+/// sides it is made from, and for a flip the pixel sizes that give both sides one scale.
+pub fn image_source(model: &AppModel, picture: Picture) -> Option<ImageSource> {
+    match picture {
+        Picture::Side(side) => {
+            let (path, bytes) = image_bytes(model, side)?;
+            Some(ImageSource::Alone { path, bytes })
+        }
+        Picture::Flip(side) => {
+            let (path, bytes) = image_bytes(model, side)?;
+            let preview = &model.focused.as_ref()?.preview;
+            let size_of = |side: &Option<BlobPreview>| {
+                let info = side.as_ref()?.image?;
+                Some((info.width, info.height))
+            };
+            let (old, new) = (size_of(&preview.old)?, size_of(&preview.new)?);
+            Some(ImageSource::Paired {
+                path,
+                bytes,
+                size: match side {
+                    PictureSide::Old => old,
+                    PictureSide::New => new,
+                },
+                shared: (old.0.max(new.0), old.1.max(new.1)),
+            })
+        }
+        Picture::Difference => {
+            let (old_path, old_bytes) = image_bytes(model, PictureSide::Old)?;
+            let (new_path, new_bytes) = image_bytes(model, PictureSide::New)?;
+            Some(ImageSource::Difference {
+                old_path,
+                old_bytes,
+                new_path,
+                new_bytes,
+            })
+        }
+    }
+}
+
+/// The pixel size of a terminal cell to prepare an image with.
+fn cell_size(cell: Option<CellSize>, protocol: GraphicsProtocol) -> Result<CellSize, String> {
+    match (cell, protocol) {
+        (Some(cell), _) => Ok(cell),
+        // Sixel pixels map one to one onto the screen, so a guessed cell size would draw
+        // the image over its neighbours.
+        (None, GraphicsProtocol::Sixel) => {
+            Err("the terminal does not report its cell size, which Sixel needs".into())
+        }
+        (None, _) => Ok(CellSize::ASSUMED),
+    }
+}
+
+/// Decodes an image, fits it into `columns` × `rows` cells and encodes it for `protocol`.
+/// Runs on the worker thread: decoding and encoding take tens of milliseconds.
+pub fn prepare_image(
+    path: &str,
+    bytes: &[u8],
+    columns: u16,
+    rows: u16,
+    cell: Option<CellSize>,
+    protocol: GraphicsProtocol,
+    background: [u8; 3],
+) -> Result<PreparedImage, String> {
+    prepare(
+        ImageSource::Alone {
+            path: path.to_string(),
+            bytes: bytes.to_vec(),
+        },
+        columns,
+        rows,
+        cell,
+        protocol,
+        background,
+    )
+}
+
+/// Makes the image `source` describes, fits it into `columns` × `rows` cells and encodes it
+/// for `protocol`. Runs on the worker thread. An image is decoded no larger than the area is
+/// in pixels, with one exception: a difference is found between the two images as they are
+/// stored, so both are decoded whole, within the caps of `glintdiff_core::preview`, and only
+/// the fitted difference image is kept.
+pub fn prepare(
+    source: ImageSource,
+    columns: u16,
+    rows: u16,
+    cell: Option<CellSize>,
+    protocol: GraphicsProtocol,
+    background: [u8; 3],
+) -> Result<PreparedImage, String> {
+    let cell = cell_size(cell, protocol)?;
+    let area = Rect::new(0, 0, columns, rows);
+    let (max_width, max_height) = (
+        u32::from(columns) * u32::from(cell.width),
+        u32::from(rows) * u32::from(cell.height),
+    );
+    let no_room = || "there is no room to draw the image".to_string();
+
+    let (decoded, note) = match source {
+        ImageSource::Alone { path, bytes } => {
+            (decode_image(&path, &bytes, max_width, max_height)?, None)
+        }
+        ImageSource::Paired {
+            path,
+            bytes,
+            size,
+            shared,
+        } => {
+            // The two images together are fitted into the area, and this one takes its
+            // share of that: both sides end up at one scale, each from the top-left cell.
+            let fitted = graphics::fit(shared.0, shared.1, area, cell).ok_or_else(no_room)?;
+            let share = |side: u32, of: u32, fitted: u32| {
+                (u64::from(side) * u64::from(fitted) / u64::from(of.max(1))).max(1) as u32
+            };
+            let decoded = decode_image(
+                &path,
+                &bytes,
+                share(size.0, shared.0, fitted.pixel_width),
+                share(size.1, shared.1, fitted.pixel_height),
+            )?;
+            (decoded, None)
+        }
+        ImageSource::Difference {
+            old_path,
+            old_bytes,
+            new_path,
+            new_bytes,
+        } => {
+            let difference = compare_images(&old_path, &old_bytes, &new_path, &new_bytes)?;
+            let found = difference.stats.describe();
+            (difference.fitted(max_width, max_height), Some(found))
+        }
+    };
+    let placement = graphics::fit(decoded.width, decoded.height, area, cell).ok_or_else(no_room)?;
+    let payload = graphics::encode(protocol, &decoded, placement, cell, background)?;
+    Ok(PreparedImage {
+        placement,
+        payload,
+        note,
+    })
+}
+
+/// The RGB of a theme colour, for protocols that need an opaque background.
+pub fn rgb_of(color: Color) -> [u8; 3] {
+    match color {
+        Color::Rgb(r, g, b) => [r, g, b],
+        Color::White | Color::Gray => [255, 255, 255],
+        _ => [0, 0, 0],
+    }
+}

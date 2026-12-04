@@ -1,0 +1,32 @@
+# Pull requests
+
+`glintdiff --pr 123` (or a pull request URL, in either app, or `#` inside them) looks the pull request up, fetches its head into `refs/glintdiff/` and reviews it against its base branch, straight from Git. Your working tree, index, `HEAD` and branches are not touched, so it works on a dirty tree and for pull requests from forks. Title, description, checks and review threads show as for a checked-out pull request branch, and publishing a review goes to that pull request.
+
+- [Reviewing a pull request](#reviewing-a-pull-request)
+- [The description in the `PR & Jira` tab](#the-description-in-the-pr--jira-tab)
+
+| Terminal: unified diff with the `PR & Jira` tab | Desktop: the same tab, light theme |
+| --- | --- |
+| ![GlintDiff terminal UI with a unified diff and the pull request in the side panel](../assets/screenshots/tui-pr.png) | ![GlintDiff desktop app in the light theme with the pull request, its description, checks and threads in the side panel](../assets/screenshots/gui-pr-light.png) |
+
+## Reviewing a pull request
+
+`--pr` (or `#` in either app) starts a review from a pull request instead of from what is checked out:
+
+```bash
+glintdiff --pr 123
+glintdiff-gui --pr https://github.com/owner/repo/pull/123
+```
+
+- **What it reviews.** `merge-base(base, head) -> head`, where `head` is the pull request's head commit and `base` is the commit of its base branch. `--base <REF>` chooses another base. Every file, in the diff and in the full-file and preview views, is read from the pull request's head commit.
+- **What it touches.** Nothing you work with. The pull request is fetched from the matching Git remote as `refs/pull/<N>/head`, so pull requests from forks work, into `refs/glintdiff/pr/<remote>/<N>/`. The working tree, the index, `HEAD`, `FETCH_HEAD`, tags, remote-tracking branches and your own branches stay as they are. A pull request that has not been opened for 30 days has its refs removed the next time one is opened; its review state is kept.
+- **Which repository.** A number is a pull request of the repository's `origin` (or its first remote). `owner/repo#123` and a URL must name a repository one of the remotes points to; anything else is refused with both repositories named. GitHub Enterprise hosts work. In `glintdiff-gui`, `#` / **Open Pull Request…** also works from the start page or across known repositories: a URL or `owner/repo#123` is matched against the open repository and then recent repositories (most recent first) and opens in the matching clone; if none matches, the prompt names the repository needed and offers **Choose its folder…** (cloning is out of scope). A bare number without an open repository lets you choose one of the recent repositories.
+- **Credentials.** The lookup uses the GitHub provider you have configured (`gh` login, `GITHUB_TOKEN`, or the GitHub MCP server). The fetch runs your own `git`, so the credentials, proxies and SSH setup of `git fetch` apply. It never asks for a password: if Git cannot sign in on its own, the fetch fails and says so. It needs Git 2.29 or newer, stops after two minutes, and can be stopped with `Esc` in the apps.
+- **Staying current.** Opening a pull request fetches it again, following force-pushes. A sync (`S`) refreshes its title, checks and threads and tells you when it has new commits; inside a pull request review `#` then `Enter` fetches them.
+- **Differences from a branch review.** The diff mode is the pull request; the mode switcher (`m`, the mode buttons in `glintdiff-gui`) leads back to the checked-out branch. `e` does not open an editor, because the file on disk is not the reviewed one. A merged or closed pull request can still be reviewed, and says that it is.
+
+The switch itself is described with the others in [Command line](cli.md#switches).
+
+## The description in the `PR & Jira` tab
+
+The `PR & Jira` tab shows the description of the review's pull request as the Markdown it is written in: headings, lists, task lists (read-only), tables, quotes, alerts such as `> [!NOTE]` as callouts, rules and highlighted code blocks, in both apps and by the same rules as a previewed file ([what Markdown is rendered](features.md#what-markdown-is-rendered)), for a checked-out pull request branch and for one opened with `--pr`. Issue and pull request references in it are links like everywhere else, next to its own Markdown links and written-out URLs. The description is text from the host and is treated as such: HTML is never interpreted (template comments are hidden, `<details>` and `<summary>` leave their text, a `<kbd>` key is shown as inline code, other tags are dropped), an image is never fetched and shows as `[image: alt text]` linking to its address, and only `http(s)` links stay links, so a relative path, `file:` or `javascript:` link is plain text and nothing in a description can name a file on your machine. A description over 256 KiB is shown as plain text with a note. A table too wide for the panel wraps its cells, and long code lines wrap.

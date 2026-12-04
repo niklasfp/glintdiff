@@ -1,0 +1,863 @@
+//! The start page: what the window shows while no repository is open. Open Repository, Open
+//! Pull Request and the repositories opened before, each with what can be said about it
+//! without opening its review.
+//!
+//! The list and what is said about a repository are `glintdiff_core::recent`; this module
+//! holds the page's state and lays it out with Rune.
+//!
+//! - **Nothing is invented.** A row shows the folder, the branch it is on and a line from its
+//!   review database, or that the folder is gone. A repository that has no review yet has no
+//!   such line.
+//! - **Nothing is read on the UI thread and nothing is fetched.** The repositories are looked
+//!   at on a thread of their own (`GlanceRun`), read-only, and a row is laid out with room
+//!   for what arrives, so no row moves when it does. Only Open Pull Request uses the network,
+//!   and only once the reviewer has asked for a pull request.
+//! - **The list is the window's.** A headless render and a test never read or write the list
+//!   of whoever runs them: a state keeps one only after [`AppState::with_recent_repositories`].
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use chrono::Utc;
+use glintdiff_core::recent::{
+    GlanceRun, RecentRepositories, RecentRepository, RepositoryGlance, repository_name,
+};
+use glintdiff_core::store::ReviewGlance;
+use rune::{El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::Kit;
+
+use crate::focus_ui::Move;
+use crate::repository_ui::{OPEN_REPOSITORY_KEY_LABEL, PALETTE_KEY_LABEL, SETTINGS_KEY_LABEL};
+use crate::theme::GuiTheme;
+use crate::{AppState, OPEN_PR_INPUT_KEY, PALETTE_INPUT_KEY};
+
+/// Rune key of the start page. It has the keyboard while it shows.
+pub const START_PAGE_KEY: &str = "start-page";
+/// Rune key of the Open Repository button.
+pub const START_OPEN_REPOSITORY_KEY: &str = "start-open-repository";
+/// Rune key of the Open Pull Request button.
+pub const START_OPEN_PULL_REQUEST_KEY: &str = "start-open-pull-request";
+/// Rune key of the list of repositories opened before.
+pub const START_RECENT_LIST_KEY: &str = "start-recent";
+/// Rune key of what the page says in place of the list when there is none.
+pub const START_RECENT_EMPTY_KEY: &str = "start-recent-empty";
+
+/// The command that starts the app on a repository.
+pub const OPEN_REPOSITORY_COMMAND: &str = "glintdiff-gui --repo <path>";
+
+/// Rune key of the row of the recent repository at `index`.
+pub fn recent_row_key(index: usize) -> String {
+    format!("start-recent-{index}")
+}
+
+/// Rune key of the button that takes the recent repository at `index` out of the list.
+pub fn recent_remove_key(index: usize) -> String {
+    format!("start-recent-remove-{index}")
+}
+
+/// What the cursor of the start page can rest on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartRow {
+    OpenRepository,
+    OpenPullRequest,
+    /// A repository of the list, by its place in it.
+    Recent(usize),
+}
+
+/// The start page and the list of repositories opened before. It outlives the review on
+/// screen: the File menu and the "Open pull request" prompt read the list too.
+#[derive(Default)]
+pub struct StartUi {
+    /// This window keeps a list (see the module documentation).
+    live: bool,
+    /// The list as last read from its file. Empty while the list is turned off.
+    list: RecentRepositories,
+    /// What is known about the listed repositories by now.
+    glances: HashMap<PathBuf, RepositoryGlance>,
+    /// The thread that looks at them, while it has not answered for all.
+    run: Option<GlanceRun>,
+    /// The row the cursor is on, as its place among [`AppState::start_rows`].
+    cursor: usize,
+}
+
+impl StartUi {
+    /// What is known about the listed repository at `path`. `None` until it was looked at.
+    pub fn glance(&self, path: &Path) -> Option<&RepositoryGlance> {
+        self.glances.get(path)
+    }
+}
+
+/// The app icon, drawn from its source in `assets/`.
+fn logo() -> &'static Icon {
+    static LOGO: OnceLock<Icon> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        let svg = include_str!("../../../assets/glintdiff-icon.svg");
+        // An icon is the elements inside the `<svg>` element.
+        let inner = svg
+            .find("<svg")
+            .and_then(|start| svg[start..].find('>').map(|end| start + end + 1))
+            .and_then(|from| svg.rfind("</svg>").map(|to| &svg[from..to]))
+            .unwrap_or_default();
+        Icon {
+            name: "glintdiff-app-icon",
+            view: 1024.0,
+            body: inner,
+        }
+    })
+}
+
+impl AppState {
+    // ----- The list -----------------------------------------------------------------------
+
+    /// For a start that opens a window: from now on the repositories this window opens are
+    /// remembered and offered again, unless that is turned off in Settings. The repository
+    /// the start opened is the first of them.
+    ///
+    /// When the setting is off (including when changed in the TUI or `config.toml`), any
+    /// existing `recent.json` is deleted so paths are not left behind.
+    pub fn with_recent_repositories(mut self) -> Self {
+        self.start.live = true;
+        if !self.app_config.ui.remember_recent_repositories
+            && let Some(file) = self.config_paths.recent_file()
+        {
+            let _ = RecentRepositories::clear(file);
+        }
+        self.reload_recents();
+        self.remember_open_repository();
+        if self.shows_start_page() {
+            self.show_start_page();
+        }
+        self
+    }
+
+    /// The file the list is kept in, when this window keeps one and it is not turned off.
+    fn recent_file(&self) -> Option<&Path> {
+        if !self.start.live || !self.app_config.ui.remember_recent_repositories {
+            return None;
+        }
+        self.config_paths.recent_file()
+    }
+
+    /// Owned copy of [`Self::recent_file`] for background threads.
+    pub(crate) fn recent_file_path(&self) -> Option<PathBuf> {
+        self.recent_file().map(Path::to_path_buf)
+    }
+
+    /// Applies the result of recording the opened repository on a background thread.
+    pub(crate) fn apply_recent_record(&mut self, result: Result<RecentRepositories, String>) {
+        match result {
+            Ok(list) => self.set_recents(list),
+            Err(e) => {
+                if self.status_message.is_none() {
+                    self.status_message = Some(format!(
+                        "The list of recent repositories could not be written: {e}"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Whether repositories are remembered: the start page says so when they are not.
+    pub fn remembers_repositories(&self) -> bool {
+        self.recent_file().is_some()
+    }
+
+    /// The repositories opened before, the most recent first. Empty when none are
+    /// remembered.
+    pub fn recent_repositories(&self) -> &[RecentRepository] {
+        self.start.list.entries()
+    }
+
+    /// Reads the list again: another window may have changed it.
+    fn reload_recents(&mut self) {
+        let list = match self.recent_file() {
+            Some(file) => RecentRepositories::load(file),
+            None => RecentRepositories::default(),
+        };
+        self.set_recents(list);
+    }
+
+    fn set_recents(&mut self, list: RecentRepositories) {
+        if list == self.start.list {
+            return;
+        }
+        // A crash report written from now on names none of them by path.
+        for path in list.paths() {
+            glintdiff_core::crash::note_repository_path(&path);
+        }
+        self.start
+            .glances
+            .retain(|path, _| list.entries().iter().any(|e| &e.path == path));
+        self.start.list = list;
+        // The command palette lists the repositories too.
+        self.nav_values_changed();
+        let last = self.start_rows().len().saturating_sub(1);
+        self.start.cursor = self.start.cursor.min(last);
+    }
+
+    /// Puts the open repository first in the list. Called once it has opened: a folder that
+    /// could not be opened is never listed.
+    pub(crate) fn remember_open_repository(&mut self) {
+        let (Some(file), Some(ws)) = (self.recent_file(), &self.workspace) else {
+            return;
+        };
+        let Ok(path) = std::path::absolute(ws.git.workdir()) else {
+            return;
+        };
+        match RecentRepositories::record(file, &path, Utc::now()) {
+            Ok(list) => self.set_recents(list),
+            Err(e) => {
+                // The repository is open all the same; this is said where nothing else is.
+                if self.status_message.is_none() {
+                    self.status_message = Some(format!(
+                        "The list of recent repositories could not be written: {e}"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Takes `repository` out of the list. Nothing in the repository is touched.
+    pub fn forget_recent(&mut self, repository: &Path) {
+        let Some(file) = self.recent_file() else {
+            return;
+        };
+        match RecentRepositories::forget(file, repository) {
+            Ok(list) => {
+                self.set_recents(list);
+                self.status_message = Some(format!(
+                    "Removed {} from the recent repositories.",
+                    repository_name(repository)
+                ));
+            }
+            Err(e) => {
+                self.status_message = Some(format!(
+                    "The list of recent repositories could not be written: {e}"
+                ));
+            }
+        }
+    }
+
+    /// Clear Recent: forgets every repository of the list.
+    pub fn clear_recents(&mut self) {
+        let Some(file) = self.recent_file() else {
+            return;
+        };
+        match RecentRepositories::clear(file) {
+            Ok(()) => {
+                self.set_recents(RecentRepositories::default());
+                self.start.run = None;
+                self.status_message = Some("Cleared the recent repositories.".to_string());
+            }
+            Err(e) => {
+                self.status_message = Some(format!(
+                    "The list of recent repositories could not be cleared: {e}"
+                ));
+            }
+        }
+    }
+
+    /// The setting was saved: turned off, the list is deleted and nothing of it stays on
+    /// screen; turned on, the open repository is the first to be remembered.
+    pub(crate) fn recent_setting_saved(&mut self) {
+        if !self.start.live {
+            return;
+        }
+        if self.app_config.ui.remember_recent_repositories {
+            self.reload_recents();
+            self.remember_open_repository();
+            if self.shows_start_page() {
+                self.show_start_page();
+            }
+        } else {
+            if let Some(file) = self.config_paths.recent_file()
+                && let Err(e) = RecentRepositories::clear(file)
+            {
+                self.status_message = Some(format!(
+                    "The list of recent repositories could not be deleted: {e}"
+                ));
+            }
+            self.start.run = None;
+            self.set_recents(RecentRepositories::default());
+        }
+    }
+
+    /// Opens a repository of the list. Always re-checks the folder (a stale "Missing" glance
+    /// from an unmounted drive never blocks opening it later), and requires the folder itself
+    /// to still be the repository's working tree.
+    pub fn open_recent(&mut self, repository: &Path) {
+        self.open_recent_repository(repository.to_path_buf());
+    }
+
+    // ----- The page -----------------------------------------------------------------------
+
+    /// Whether the window shows the start page: no repository is open.
+    pub fn shows_start_page(&self) -> bool {
+        self.workspace.is_none()
+    }
+
+    /// The start page comes on screen: the list is read again and its repositories are
+    /// looked at, on a thread of their own. A state that waits for its answers (a headless
+    /// render, a test) has them when this returns.
+    pub(crate) fn show_start_page(&mut self) {
+        self.reload_recents();
+        let paths = self.start.list.paths();
+        if paths.is_empty() {
+            self.start.run = None;
+            return;
+        }
+        let run = GlanceRun::start(paths, self.repository.waker());
+        if self.background.waits() {
+            self.start.glances.extend(run.wait());
+            self.start.run = None;
+        } else {
+            self.start.run = Some(run);
+        }
+    }
+
+    /// Attaches the window waker to a glance run that started before `setup`.
+    pub(crate) fn set_start_waker(&self, waker: glintdiff_core::worker::WorkerNotify) {
+        if let Some(run) = &self.start.run {
+            run.set_notify(waker);
+        }
+    }
+
+    /// Takes what the thread has found out about the listed repositories. Returns whether
+    /// there was anything.
+    pub(crate) fn poll_start_page(&mut self) -> bool {
+        let Some(run) = &self.start.run else {
+            return false;
+        };
+        let answers = run.poll();
+        if answers.is_empty() {
+            return false;
+        }
+        self.start.glances.extend(answers);
+        if self
+            .start
+            .list
+            .entries()
+            .iter()
+            .all(|e| self.start.glances.contains_key(&e.path))
+        {
+            self.start.run = None;
+        }
+        true
+    }
+
+    /// For the scenes of the start page: the window without a repository, and with `recent`
+    /// a list as a few days of reviewing leave it. The repositories are made up for the
+    /// picture; no list is read and none is written.
+    pub(crate) fn start_page_scene(&mut self, recent: bool) {
+        self.palette_open = false;
+        self.composer_open = false;
+        self.publish_open = false;
+        self.theme_picker_open = false;
+        self.about_open = false;
+        self.peek_snippet = None;
+        self.def_picker = None;
+        self.workspace = None;
+        self.entries.clear();
+        self.nav_rows_changed();
+        self.summary = Default::default();
+        self.all_comments.clear();
+        self.set_external(Default::default());
+        self.selected_path = None;
+        self.focused = None;
+        self.source_view = None;
+        self.main_file_changed();
+        self.status_message = None;
+        self.no_repository = true;
+        self.start.run = None;
+        self.start.cursor = 0;
+        self.start.glances.clear();
+        self.start.list = RecentRepositories::default();
+        self.nav_values_changed();
+        if !recent {
+            return;
+        }
+
+        let root = PathBuf::from(if cfg!(windows) {
+            r"C:\Users\dev\src"
+        } else {
+            "/home/dev/src"
+        });
+        let present = |branch: &str, review: Option<ReviewGlance>| RepositoryGlance::Present {
+            branch: branch.to_string(),
+            review,
+        };
+        let demo = [
+            (
+                "example-app",
+                present(
+                    "feature/proj-128-csv-export",
+                    Some(ReviewGlance {
+                        reviewed_files: 4,
+                        flagged_files: 1,
+                        open_comments: 2,
+                        pull_request: Some((128, "Export reports as CSV".to_string())),
+                    }),
+                ),
+            ),
+            ("platform", present("main", None)),
+            (
+                "billing-service",
+                present(
+                    "feature/proj-97-retry-webhooks",
+                    Some(ReviewGlance {
+                        reviewed_files: 7,
+                        flagged_files: 0,
+                        open_comments: 0,
+                        pull_request: None,
+                    }),
+                ),
+            ),
+            ("docs-site", RepositoryGlance::Missing),
+        ];
+        self.start.list =
+            RecentRepositories::from_entries(demo.iter().map(|(name, _)| RecentRepository {
+                path: root.join(name),
+                opened_at: Default::default(),
+            }));
+        for (name, glance) in demo {
+            self.start.glances.insert(root.join(name), glance);
+        }
+        // The cursor on the repository opened last, as after moving down to it.
+        self.set_start_cursor(StartRow::Recent(0));
+    }
+
+    /// What the cursor can rest on, from the top of the page.
+    pub fn start_rows(&self) -> Vec<StartRow> {
+        let mut rows = vec![StartRow::OpenRepository, StartRow::OpenPullRequest];
+        rows.extend((0..self.start.list.entries().len()).map(StartRow::Recent));
+        rows
+    }
+
+    /// The row the cursor is on.
+    pub fn start_cursor(&self) -> StartRow {
+        let rows = self.start_rows();
+        rows[self.start.cursor.min(rows.len() - 1)]
+    }
+
+    /// Puts the cursor on `row`, when the page has it.
+    pub fn set_start_cursor(&mut self, row: StartRow) {
+        if let Some(at) = self.start_rows().iter().position(|r| *r == row) {
+            self.start.cursor = at;
+        }
+    }
+
+    fn move_start_cursor(&mut self, step: Move, tx: &mut Tx) {
+        let last = self.start_rows().len() - 1;
+        let at = self.start.cursor.min(last);
+        self.start.cursor = match step {
+            Move::Down | Move::Right => (at + 1).min(last),
+            Move::Up | Move::Left => at.saturating_sub(1),
+            Move::Top | Move::PageUp | Move::HalfPageUp => 0,
+            Move::Bottom | Move::PageDown | Move::HalfPageDown => last,
+            Move::Activate => at,
+        };
+        match self.start_cursor() {
+            StartRow::Recent(index) => tx.scroll_into_view(recent_row_key(index)),
+            StartRow::OpenRepository | StartRow::OpenPullRequest => {
+                tx.scroll_into_view(START_OPEN_REPOSITORY_KEY);
+            }
+        }
+    }
+
+    fn activate_start_row(&mut self, row: StartRow) {
+        match row {
+            StartRow::OpenRepository => self.choose_repository(),
+            StartRow::OpenPullRequest => self.open_pull_request_prompt(),
+            StartRow::Recent(index) => {
+                if let Some(path) = self
+                    .recent_repositories()
+                    .get(index)
+                    .map(|r| r.path.clone())
+                {
+                    self.open_recent(&path);
+                }
+            }
+        }
+    }
+}
+
+/// Keys of the start page: `j` / `k` and the arrows move the cursor (`Tab` too), `Enter`
+/// opens what it is on, `x` takes a repository out of the list, `o` opens a repository and
+/// `#` a pull request.
+pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if e.mods.alt || e.mods.cmd || e.mods.ctrl {
+        return false;
+    }
+    if e.key == Key::Tab {
+        let step = if e.mods.shift { Move::Up } else { Move::Down };
+        s.move_start_cursor(step, tx);
+        return true;
+    }
+    if let Some(step) = Move::from_event(e) {
+        if step == Move::Activate {
+            let row = s.start_cursor();
+            s.activate_start_row(row);
+            focus_prompt(s, tx);
+        } else {
+            s.move_start_cursor(step, tx);
+        }
+        return true;
+    }
+    let remove = match &e.key {
+        Key::Delete | Key::Backspace => true,
+        Key::Text(t) => t == "x",
+        _ => false,
+    };
+    if remove {
+        if let StartRow::Recent(index) = s.start_cursor()
+            && let Some(path) = s.recent_repositories().get(index).map(|r| r.path.clone())
+        {
+            s.forget_recent(&path);
+        }
+        return true;
+    }
+    match &e.key {
+        Key::Text(t) => match t.as_str() {
+            "o" => s.choose_repository(),
+            "#" => {
+                s.open_pull_request_prompt();
+                focus_prompt(s, tx);
+            }
+            "T" => s.cycle_theme(true),
+            "/" => {
+                s.open_palette();
+                tx.focus_when_shown(PALETTE_INPUT_KEY, false);
+                s.pending_focus = None;
+            }
+            _ => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Puts the keyboard in the "Open pull request" prompt when a key just opened it.
+fn focus_prompt(s: &mut AppState, tx: &mut Tx) {
+    if s.open_pr.open {
+        tx.focus_when_shown(OPEN_PR_INPUT_KEY, false);
+        s.pending_focus = None;
+    }
+}
+
+/// The body of a window without a repository.
+pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let cursor = s.start_cursor();
+    let line = theme.fonts.small.line_height;
+
+    let header = row()
+        .w_full()
+        .gap(14.0)
+        .center_y()
+        .child(icon(logo(), theme.fonts.ui.line_height * 3.0).a11y_hidden())
+        .child(
+            col()
+                .gap(2.0)
+                .child(
+                    text("GlintDiff")
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.ink),
+                )
+                .child(
+                    text("Review a branch or a pull request, file by file.")
+                        .font(theme.small(kit))
+                        .color(theme.muted),
+                ),
+        );
+
+    let action = |key: &'static str,
+                  title: &'static str,
+                  about: &'static str,
+                  keys: &'static str,
+                  row_of: StartRow| {
+        let on = cursor == row_of;
+        col()
+            .key(key)
+            .role("button")
+            .label(title)
+            .checked(on)
+            .grow(1.0)
+            .min_w(0.0)
+            .padding(12.0)
+            .gap(4.0)
+            .radius(8.0)
+            .fill(if on { theme.selected_bg } else { theme.panel })
+            .border(
+                1.0,
+                if on {
+                    theme.border_focus
+                } else {
+                    theme.border_subtle
+                },
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(text(title).font(theme.ui_semibold(kit)).color(theme.accent))
+                    .child(el().grow(1.0))
+                    .child(text(keys).font(theme.mono_small(kit)).color(theme.muted)),
+            )
+            .child(
+                text(about)
+                    .wrap()
+                    .font(theme.small(kit))
+                    .color(theme.ink_secondary),
+            )
+    };
+
+    let actions = row()
+        .key("start-actions")
+        .w_full()
+        .gap(12.0)
+        .child(
+            action(
+                START_OPEN_REPOSITORY_KEY,
+                "Open Repository…",
+                "Choose the folder of a clone, or drop it on this window.",
+                OPEN_REPOSITORY_KEY_LABEL,
+                StartRow::OpenRepository,
+            )
+            .on_press(|st: &mut AppState| {
+                st.set_start_cursor(StartRow::OpenRepository);
+                st.choose_repository();
+            }),
+        )
+        .child(
+            action(
+                START_OPEN_PULL_REQUEST_KEY,
+                "Open Pull Request…",
+                "By its URL or as owner/repo#123. Nothing is checked out.",
+                "#",
+                StartRow::OpenPullRequest,
+            )
+            .on_press(|st: &mut AppState| {
+                st.set_start_cursor(StartRow::OpenPullRequest);
+                st.open_pull_request_prompt();
+            }),
+        );
+
+    let mut page = col()
+        .w_full()
+        .max_w(760.0)
+        .self_center()
+        .padding(28.0)
+        .gap(18.0)
+        .child(header);
+
+    // A repository that was named and could not be opened: said here, and the page works.
+    if !s.no_repository
+        && let Some(error) = &s.startup_error
+    {
+        page = page.child(
+            col()
+                .key("startup-error")
+                .w_full()
+                .padding(12.0)
+                .gap(6.0)
+                .radius(8.0)
+                .border(1.0, theme.crit)
+                .child(
+                    text("Unable to open Git repository")
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.crit),
+                )
+                .child(
+                    text(error.clone())
+                        .wrap()
+                        .font(theme.mono(kit))
+                        .color(theme.muted),
+                ),
+        );
+    }
+
+    page = page.child(actions);
+
+    let recents = s.recent_repositories();
+    let mut heading = row().w_full().gap(8.0).center_y().child(
+        text("RECENT REPOSITORIES")
+            .font(theme.section_heading(kit))
+            .color(theme.muted),
+    );
+    if !recents.is_empty() {
+        heading = heading.child(el().grow(1.0)).child(
+            row()
+                .key("start-recent-clear")
+                .role("button")
+                .label("Clear recent repositories")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(theme.panel)
+                .on_press(|st: &mut AppState| st.clear_recents())
+                .child(text("Clear").font(theme.small(kit)).color(theme.muted)),
+        );
+    }
+    let mut list = col()
+        .key(START_RECENT_LIST_KEY)
+        .w_full()
+        .gap(8.0)
+        .child(heading);
+
+    if recents.is_empty() {
+        list = list.child(
+            text(if s.remembers_repositories() {
+                "Repositories you open are listed here."
+            } else if s.app_config.ui.remember_recent_repositories {
+                "No repository has been opened yet."
+            } else {
+                "Recent repositories are turned off in Settings."
+            })
+            .key(START_RECENT_EMPTY_KEY)
+            .font(theme.small(kit))
+            .color(theme.muted),
+        );
+    }
+    for (index, recent) in recents.iter().enumerate() {
+        list = list.child(recent_row(s, index, recent, cursor, line, theme, kit));
+    }
+    page = page.child(list);
+
+    page = page.child(
+        col()
+            .key("start-hints")
+            .w_full()
+            .gap(4.0)
+            .child(
+                text(format!(
+                    "↑ ↓ move · Enter open · x remove from the list · {PALETTE_KEY_LABEL} \
+                     commands · {SETTINGS_KEY_LABEL} settings"
+                ))
+                .font(theme.small(kit))
+                .color(theme.muted),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text("From a terminal:")
+                            .font(theme.small(kit))
+                            .color(theme.muted),
+                    )
+                    .child(
+                        text(OPEN_REPOSITORY_COMMAND)
+                            .key("no-repository-command")
+                            .font(theme.mono_small(kit))
+                            .color(theme.ink_secondary),
+                    ),
+            ),
+    );
+
+    col()
+        .key(START_PAGE_KEY)
+        .role("group")
+        .label("Start page")
+        .focusable(true)
+        .no_focus_ring()
+        .on_key(crate::handle_key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(page)
+}
+
+/// One repository of the list: its folder and branch, where it is, and the line of its
+/// review. The row is as tall with the last two as without, so it does not move when they
+/// arrive.
+fn recent_row(
+    s: &AppState,
+    index: usize,
+    recent: &RecentRepository,
+    cursor: StartRow,
+    line: f32,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let on = cursor == StartRow::Recent(index);
+    let glance = s.start.glance(&recent.path);
+    let problem = glance.and_then(RepositoryGlance::problem);
+    let name = recent.name();
+    let shown_path = s.config_paths.display(&recent.path);
+
+    let mut title = row().w_full().gap(8.0).center_y().child(
+        text(name.clone())
+            .font(theme.ui_semibold(kit))
+            .color(if problem.is_some() {
+                theme.muted
+            } else {
+                theme.ink
+            }),
+    );
+    if let Some(RepositoryGlance::Present { branch, .. }) = glance {
+        title = title.child(
+            row().px(6.0).py(1.0).radius(4.0).fill(theme.hunk_bg).child(
+                text(branch.clone())
+                    .font(theme.mono_small(kit))
+                    .color(theme.hunk_fg),
+            ),
+        );
+    }
+    let remove_path = recent.path.clone();
+    title = title.child(el().grow(1.0)).child(
+        row()
+            .key(recent_remove_key(index))
+            .role("button")
+            .label(format!("Remove {name} from the recent repositories"))
+            .help("Remove from the list (x)")
+            .px(8.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(theme.bg)
+            .on_press(move |st: &mut AppState| st.forget_recent(&remove_path))
+            .child(text("Remove").font(theme.small(kit)).color(theme.muted)),
+    );
+
+    let detail = match (problem, glance.and_then(RepositoryGlance::progress)) {
+        (Some(problem), _) => text(problem).color(theme.warn),
+        (None, Some(progress)) => text(progress).color(theme.ink_secondary),
+        // Nothing to say, or not looked at yet: the line is kept free.
+        (None, None) => text("").color(theme.muted),
+    };
+
+    let open_path = recent.path.clone();
+    col()
+        .key(recent_row_key(index))
+        .role("button")
+        .label(format!("Open {name}, {shown_path}"))
+        .checked(on)
+        .w_full()
+        .padding(10.0)
+        .gap(3.0)
+        .radius(8.0)
+        .fill(if on { theme.selected_bg } else { theme.panel })
+        .border(
+            1.0,
+            if on {
+                theme.border_focus
+            } else {
+                theme.border_subtle
+            },
+        )
+        .on_press(move |st: &mut AppState| st.open_recent(&open_path))
+        .child(title)
+        .child(
+            text(shown_path)
+                .truncate_middle()
+                .font(theme.mono_small(kit))
+                .color(theme.muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_h(line)
+                .child(detail.truncate().font(theme.small(kit))),
+        )
+}

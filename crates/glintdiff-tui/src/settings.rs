@@ -1,0 +1,1322 @@
+//! Interactive Settings modal state and renderer for `glintdiff-tui`.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+
+use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
+use glintdiff_core::autolink_settings::{self, PatternChange, PatternField, PatternForm};
+use glintdiff_core::config::{
+    ANIMATION_SPEED_PRESETS, AnimationConfig, AppConfig, MAX_CONTEXT_LINES,
+    MAX_SIDE_BY_SIDE_MIN_COLS, MIN_CONTEXT_LINES, MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus,
+    ValidationIssue,
+};
+use glintdiff_core::diff::DiffOptions;
+use glintdiff_core::preview::PreviewClass;
+use glintdiff_core::provider_setup::{ProviderKind, ProviderSetups, SetupField};
+use glintdiff_core::settings_changes::{
+    ChangeTracker, Section, SettingId, SettingState, SettingsChanges,
+};
+
+use crate::state::AppModel;
+use crate::theme::TuiTheme;
+use crate::view::{border_track, render_scrollbar};
+
+mod fonts;
+mod patterns;
+
+pub use patterns::{PatternCursor, PatternRequest};
+
+/// Top-level sections in the interactive Settings modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Fonts,
+    Animations,
+    Diff,
+    Editor,
+    Providers,
+    /// The repository's issue tracker patterns: stored at once, outside the config draft.
+    Patterns,
+    Assistant,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 8] = [
+        Self::Appearance,
+        Self::Fonts,
+        Self::Animations,
+        Self::Diff,
+        Self::Editor,
+        Self::Providers,
+        Self::Patterns,
+        Self::Assistant,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance & UI",
+            Self::Fonts => "Fonts",
+            Self::Animations => "Animations & Motion",
+            Self::Diff => "Diff & Navigation",
+            Self::Editor => "Editor Handoff",
+            Self::Providers => "Providers",
+            Self::Patterns => autolink_settings::SECTION_LABEL,
+            Self::Assistant => "Review Assistant",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Fonts => "Fonts",
+            Self::Animations => "Motion",
+            Self::Diff => "Diff",
+            Self::Editor => "Editor",
+            Self::Providers => "Providers",
+            Self::Patterns => autolink_settings::SECTION_SHORT_LABEL,
+            Self::Assistant => "Assistant",
+        }
+    }
+
+    /// Words a search finds the whole section by, beyond its label and the text of its rows.
+    pub fn search_terms(self) -> &'static str {
+        match self {
+            Self::Patterns => autolink_settings::SEARCH_TERMS,
+            _ => "",
+        }
+    }
+
+    /// The section as the shared change model names it.
+    pub fn changes_section(self) -> Section {
+        match self {
+            Self::Appearance => Section::Appearance,
+            Self::Fonts => Section::Fonts,
+            Self::Animations => Section::Animations,
+            Self::Diff => Section::Diff,
+            Self::Editor => Section::Editor,
+            Self::Providers => Section::Providers,
+            Self::Patterns => Section::Patterns,
+            Self::Assistant => Section::Assistant,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Appearance => Self::Fonts,
+            Self::Fonts => Self::Animations,
+            Self::Animations => Self::Diff,
+            Self::Diff => Self::Editor,
+            Self::Editor => Self::Providers,
+            Self::Providers => Self::Patterns,
+            Self::Patterns => Self::Assistant,
+            Self::Assistant => Self::Appearance,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Appearance => Self::Assistant,
+            Self::Assistant => Self::Patterns,
+            Self::Patterns => Self::Providers,
+            Self::Fonts => Self::Appearance,
+            Self::Animations => Self::Fonts,
+            Self::Diff => Self::Animations,
+            Self::Editor => Self::Diff,
+            Self::Providers => Self::Editor,
+        }
+    }
+}
+
+/// Which text field is currently being edited inline inside the TUI Settings modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsEditTarget {
+    FontFamily(glintdiff_core::font_settings::FontRole),
+    EditorCommand,
+    /// A text or secret-reference row of the shared assistant setup form.
+    Assistant(AssistantField),
+    Provider {
+        kind: ProviderKind,
+        field: SetupField,
+    },
+    /// A text field of the issue tracker pattern being added or edited.
+    Pattern(PatternField),
+}
+
+/// Active inline text editor prompt inside the Settings modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsTextEdit {
+    pub label: String,
+    pub hint: String,
+    pub buffer: String,
+    pub target: SettingsEditTarget,
+}
+
+/// State of the interactive TUI Settings modal overlay.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsOverlayState {
+    pub section: SettingsSection,
+    pub field_index: usize,
+    pub search_query: String,
+    pub searching: bool,
+    pub draft: AppConfig,
+    /// Provider connection forms; every change is written through to `draft`.
+    pub providers: ProviderSetups,
+    pub original: AppConfig,
+    pub original_theme_spec: String,
+    pub original_diff_opts: DiffOptions,
+    pub original_soft_wrap: bool,
+    pub original_inspector_open: bool,
+    pub editing: Option<SettingsTextEdit>,
+    /// The repository's issue tracker patterns. Not part of `draft`: a change is stored when
+    /// it is made.
+    pub patterns: PatternForm,
+    /// Prefix of the pattern whose removal waits for `Enter`. Removing is stored at once, so
+    /// it is asked first.
+    pub confirm_remove: Option<String>,
+    pub validation_errors: Vec<ValidationIssue>,
+    /// Whether saving would write anything, as counted by `tracker`.
+    pub dirty: bool,
+    /// Defaults, the saved config and the draft as opened: the fixed sides every row is
+    /// compared against. Shared so cloning the overlay state stays cheap.
+    pub tracker: Arc<ChangeTracker>,
+}
+
+impl SettingsOverlayState {
+    pub fn from_model(model: &AppModel) -> Self {
+        let mut draft = model.config.clone();
+        draft.ui.theme = model.theme_spec.clone();
+        draft.ui.inspector_open = model.inspector_open;
+        draft.diff.context_lines = model.diff_opts.context_lines;
+        draft.diff.ignore_whitespace = model.diff_opts.ignore_whitespace;
+        draft.diff.soft_wrap = model.soft_wrap;
+
+        // The draft carries session state (a `--theme` flag, view toggles), so rows where it
+        // differs from the saved config start out as session overrides.
+        let tracker = Arc::new(ChangeTracker::new(&model.config, &draft));
+        let mut st = Self {
+            tracker,
+            section: SettingsSection::Appearance,
+            field_index: 0,
+            search_query: String::new(),
+            searching: false,
+            providers: ProviderSetups::from_config(&draft),
+            draft,
+            original: model.config.clone(),
+            original_theme_spec: model.theme_spec.clone(),
+            original_diff_opts: model.diff_opts.clone(),
+            original_soft_wrap: model.soft_wrap,
+            original_inspector_open: model.inspector_open,
+            editing: None,
+            patterns: PatternForm::default(),
+            confirm_remove: None,
+            validation_errors: Vec::new(),
+            dirty: false,
+        };
+        // An import started before Settings was last closed may still be running.
+        st.patterns.importing = model.pattern_import_running;
+        st.revalidate(model);
+        st
+    }
+
+    pub fn field_count(&self) -> usize {
+        match self.section {
+            SettingsSection::Appearance => 3,
+            SettingsSection::Fonts => glintdiff_core::font_settings::font_row_count(),
+            SettingsSection::Animations => 7,
+            SettingsSection::Diff => 4 + PreviewClass::ALL.len(),
+            SettingsSection::Editor => 1,
+            SettingsSection::Providers => self.providers.rows().len(),
+            SettingsSection::Patterns => patterns::row_count(&self.patterns),
+            SettingsSection::Assistant => {
+                assistant_setup::visible_fields(&self.draft.assistant).len()
+            }
+        }
+    }
+
+    /// The assistant setup row under the cursor, when the Assistant section is active.
+    pub fn selected_assistant_field(&self) -> Option<AssistantField> {
+        if self.section != SettingsSection::Assistant {
+            return None;
+        }
+        assistant_setup::visible_fields(&self.draft.assistant)
+            .get(self.field_index)
+            .copied()
+    }
+
+    pub fn clamp_field_index(&mut self) {
+        let count = self.field_count();
+        if count == 0 {
+            self.field_index = 0;
+        } else {
+            self.field_index = self.field_index.min(count - 1);
+        }
+    }
+
+    pub fn revalidate(&mut self, model: &AppModel) {
+        let theme_ids: Vec<&str> = model
+            .theme_registry
+            .list()
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        self.validation_errors = self.draft.validate(Some(&theme_ids));
+        self.dirty = self.changes().has_unsaved();
+    }
+
+    /// State of every row of the draft, with per-section and total counts.
+    pub fn changes(&self) -> SettingsChanges<'_> {
+        self.tracker.changes(&self.draft, &self.providers)
+    }
+
+    /// The setting under the cursor.
+    pub fn selected_setting(&self) -> Option<SettingId> {
+        self.setting_at(self.field_index)
+    }
+
+    /// The setting shown at `index` of the active section.
+    pub fn setting_at(&self, index: usize) -> Option<SettingId> {
+        const ANIMATIONS: [SettingId; 7] = [
+            SettingId::AnimationMode,
+            SettingId::AnimationSpeed,
+            SettingId::PanelTransitions,
+            SettingId::ModalTransitions,
+            SettingId::SmoothScroll,
+            SettingId::LandingHighlight,
+            SettingId::TuiSpinners,
+        ];
+        const DIFF: [SettingId; 7] = [
+            SettingId::ContextLines,
+            SettingId::IgnoreWhitespace,
+            SettingId::SoftWrap,
+            SettingId::SideBySideMinCols,
+            SettingId::Preview(PreviewClass::Image),
+            SettingId::Preview(PreviewClass::Svg),
+            SettingId::Preview(PreviewClass::Markdown),
+        ];
+        match self.section {
+            SettingsSection::Appearance => [
+                SettingId::Theme,
+                SettingId::InspectorOpen,
+                SettingId::RememberRecent,
+            ]
+            .get(index)
+            .copied(),
+            SettingsSection::Fonts => glintdiff_core::font_settings::font_rows()
+                .nth(index)
+                .map(|(role, field)| SettingId::Font(role, field)),
+            SettingsSection::Animations => ANIMATIONS.get(index).copied(),
+            SettingsSection::Diff => DIFF.get(index).copied(),
+            SettingsSection::Editor => (index == 0).then_some(SettingId::EditorCommand),
+            SettingsSection::Providers => self
+                .providers
+                .rows()
+                .get(index)
+                .map(|&(kind, field)| SettingId::Provider(kind, field)),
+            // Outside the draft: its rows are not settings.
+            SettingsSection::Patterns => None,
+            SettingsSection::Assistant => assistant_setup::visible_fields(&self.draft.assistant)
+                .get(index)
+                .map(|&field| SettingId::Assistant(field)),
+        }
+    }
+
+    /// Puts the setting under the cursor back to its default (`to_saved == false`) or to its
+    /// saved value. Returns the setting when the draft changed.
+    pub fn restore_selected_setting(
+        &mut self,
+        model: &AppModel,
+        to_saved: bool,
+    ) -> Option<SettingId> {
+        let id = self.selected_setting()?;
+        let before = (self.draft.clone(), self.providers.clone());
+        let tracker = Arc::clone(&self.tracker);
+        if to_saved {
+            tracker.revert_to_saved(&mut self.draft, &mut self.providers, id);
+        } else {
+            tracker.reset_to_default(&mut self.draft, &mut self.providers, id);
+        }
+        self.clamp_field_index();
+        self.revalidate(model);
+        (before != (self.draft.clone(), self.providers.clone())).then_some(id)
+    }
+
+    /// Resets every setting of the active section to its default.
+    pub fn reset_section(&mut self, model: &AppModel) {
+        let tracker = Arc::clone(&self.tracker);
+        tracker.reset_section(
+            &mut self.draft,
+            &mut self.providers,
+            self.section.changes_section(),
+        );
+        self.clamp_field_index();
+        self.revalidate(model);
+    }
+
+    /// The provider row under the cursor, when the Providers section is active.
+    pub fn selected_provider_row(&self) -> Option<(ProviderKind, SetupField)> {
+        if self.section != SettingsSection::Providers {
+            return None;
+        }
+        self.providers.rows().get(self.field_index).copied()
+    }
+
+    pub fn step_field(&mut self, model: &AppModel, delta: i32) {
+        match (self.section, self.field_index) {
+            (SettingsSection::Appearance, 0) => {
+                let mut options = vec!["auto".to_string()];
+                for theme in model.theme_registry.list() {
+                    options.push(theme.id.clone());
+                }
+                let cur = options
+                    .iter()
+                    .position(|id| id.eq_ignore_ascii_case(&self.draft.ui.theme))
+                    .unwrap_or(0);
+                let len = options.len() as i32;
+                let next = (cur as i32 + delta).rem_euclid(len) as usize;
+                self.draft.ui.theme = options[next].clone();
+            }
+            (SettingsSection::Appearance, 1) => {
+                self.draft.ui.inspector_open = !self.draft.ui.inspector_open;
+            }
+            (SettingsSection::Appearance, 2) => {
+                self.draft.ui.remember_recent_repositories =
+                    !self.draft.ui.remember_recent_repositories;
+            }
+            (SettingsSection::Fonts, idx) => fonts::step(&mut self.draft.ui.fonts, idx, delta),
+            (SettingsSection::Animations, 0) => {
+                self.draft.ui.animations.mode = if delta >= 0 {
+                    self.draft.ui.animations.mode.next()
+                } else {
+                    self.draft.ui.animations.mode.prev()
+                };
+            }
+            (SettingsSection::Animations, 1) => {
+                let cur = self.draft.ui.animations.clamped_speed_scale();
+                let mut idx = ANIMATION_SPEED_PRESETS
+                    .iter()
+                    .position(|(_, v)| (cur - *v).abs() < 0.05)
+                    .unwrap_or(2) as i32;
+                idx = (idx + delta).clamp(0, (ANIMATION_SPEED_PRESETS.len() - 1) as i32);
+                self.draft.ui.animations.speed_scale = ANIMATION_SPEED_PRESETS[idx as usize].1;
+            }
+            (SettingsSection::Animations, 2) => {
+                self.draft.ui.animations.panel_transitions =
+                    !self.draft.ui.animations.panel_transitions;
+            }
+            (SettingsSection::Animations, 3) => {
+                self.draft.ui.animations.modal_transitions =
+                    !self.draft.ui.animations.modal_transitions;
+            }
+            (SettingsSection::Animations, 4) => {
+                self.draft.ui.animations.smooth_scroll = !self.draft.ui.animations.smooth_scroll;
+            }
+            (SettingsSection::Animations, 5) => {
+                self.draft.ui.animations.landing_highlight =
+                    !self.draft.ui.animations.landing_highlight;
+            }
+            (SettingsSection::Animations, 6) => {
+                self.draft.ui.animations.tui_spinners = !self.draft.ui.animations.tui_spinners;
+            }
+            (SettingsSection::Diff, 0) => {
+                let cur = self.draft.diff.context_lines as i32;
+                let next = (cur + delta).clamp(MIN_CONTEXT_LINES as i32, MAX_CONTEXT_LINES as i32);
+                self.draft.diff.context_lines = next as usize;
+            }
+            (SettingsSection::Diff, 1) => {
+                self.draft.diff.ignore_whitespace = !self.draft.diff.ignore_whitespace;
+            }
+            (SettingsSection::Diff, 2) => {
+                self.draft.diff.soft_wrap = !self.draft.diff.soft_wrap;
+            }
+            (SettingsSection::Diff, 3) => {
+                let cur = self.draft.diff.side_by_side_min_cols as i32;
+                let next = (cur + delta * 10).clamp(
+                    MIN_SIDE_BY_SIDE_MIN_COLS as i32,
+                    MAX_SIDE_BY_SIDE_MIN_COLS as i32,
+                );
+                self.draft.diff.side_by_side_min_cols = next as u16;
+            }
+            (SettingsSection::Diff, row) if row < 4 + PreviewClass::ALL.len() => {
+                let class = PreviewClass::ALL[row - 4];
+                let preview = &mut self.draft.diff.preview;
+                preview.set_mode(class, preview.mode(class).toggle());
+            }
+            (SettingsSection::Providers, _) => {
+                if let Some((kind, SetupField::Method)) = self.selected_provider_row() {
+                    let setup = self.providers.get_mut(kind);
+                    setup.cycle_method(if delta >= 0 { 1 } else { -1 });
+                    setup.apply(&mut self.draft);
+                }
+            }
+            (SettingsSection::Assistant, _) => {
+                if let Some(field) = self.selected_assistant_field() {
+                    assistant_setup::cycle(
+                        &mut self.draft.assistant,
+                        field,
+                        if delta >= 0 { 1 } else { -1 },
+                    );
+                    // Changing the backend changes which rows exist.
+                    self.clamp_field_index();
+                }
+            }
+            _ => {}
+        }
+        self.revalidate(model);
+    }
+
+    pub fn activate_field(&mut self, model: &AppModel) {
+        match self.section {
+            SettingsSection::Assistant => match self.selected_assistant_field() {
+                Some(field) if matches!(field.kind(), FieldKind::Text | FieldKind::Secret) => {
+                    let info = field.info();
+                    self.editing = Some(SettingsTextEdit {
+                        label: format!("Assistant · {}", info.label),
+                        hint: format!("{} · e.g. {}", info.hint, info.placeholder),
+                        buffer: assistant_setup::value(&self.draft.assistant, field),
+                        target: SettingsEditTarget::Assistant(field),
+                    });
+                }
+                Some(_) => self.step_field(model, 1),
+                None => {}
+            },
+            SettingsSection::Appearance | SettingsSection::Animations | SettingsSection::Diff => {
+                self.step_field(model, 1);
+            }
+            SettingsSection::Fonts => {
+                self.editing = fonts::activate(&mut self.draft.ui.fonts, self.field_index);
+                self.revalidate(model);
+            }
+            SettingsSection::Editor => {
+                self.editing = Some(SettingsTextEdit {
+                    label: "Editor command template".to_string(),
+                    hint: "e.g. code --goto {path}:{line}  (leave blank for $VISUAL/$EDITOR)"
+                        .to_string(),
+                    buffer: self.draft.editor.command.clone().unwrap_or_default(),
+                    target: SettingsEditTarget::EditorCommand,
+                });
+            }
+            SettingsSection::Providers => match self.selected_provider_row() {
+                Some((_, SetupField::Method)) => self.step_field(model, 1),
+                Some((kind, field)) => {
+                    let setup = self.providers.get(kind);
+                    let info = setup.field_info(field);
+                    let hint = if info.placeholder.is_empty() {
+                        info.hint.to_string()
+                    } else {
+                        format!("{} · e.g. {}", info.hint, info.placeholder)
+                    };
+                    self.editing = Some(SettingsTextEdit {
+                        label: format!("{} · {}", kind.title(), info.label),
+                        hint,
+                        buffer: setup.value(field).to_string(),
+                        target: SettingsEditTarget::Provider { kind, field },
+                    });
+                }
+                None => {}
+            },
+            // Its rows write to the repository, which the reducer turns into effects.
+            SettingsSection::Patterns => {}
+        }
+    }
+
+    /// Applies the inline text editor. Returns the change to store when the editor was the
+    /// last step of adding or editing an issue tracker pattern.
+    pub fn commit_text_edit(&mut self, model: &AppModel) -> Option<PatternChange> {
+        let edit = self.editing.take()?;
+        let trimmed = edit.buffer.trim().to_string();
+        let opt = (!trimmed.is_empty()).then_some(trimmed.clone());
+
+        match edit.target {
+            SettingsEditTarget::FontFamily(role) => {
+                glintdiff_core::font_settings::set_family(&mut self.draft.ui.fonts, role, &trimmed);
+            }
+            SettingsEditTarget::EditorCommand => self.draft.editor.command = opt,
+            SettingsEditTarget::Assistant(field) => {
+                if let Err(message) =
+                    assistant_setup::set_text(&mut self.draft.assistant, field, &trimmed)
+                {
+                    // Keep the editor open with the reason so the value can be corrected.
+                    self.editing = Some(SettingsTextEdit {
+                        hint: message,
+                        buffer: trimmed,
+                        ..edit
+                    });
+                    return None;
+                }
+            }
+            SettingsEditTarget::Pattern(field) => {
+                return self.commit_pattern_edit(field, edit, trimmed);
+            }
+            SettingsEditTarget::Provider { kind, field } => {
+                let setup = self.providers.get_mut(kind);
+                setup.set_value(field, &trimmed);
+                setup.apply(&mut self.draft);
+            }
+        }
+        self.revalidate(model);
+        None
+    }
+
+    /// `Esc` in the inline text editor: drops what was typed. A pattern that was being added
+    /// or edited is dropped with it; nothing stored changes.
+    pub fn cancel_text_edit(&mut self) {
+        if let Some(edit) = self.editing.take()
+            && matches!(edit.target, SettingsEditTarget::Pattern(_))
+        {
+            self.patterns.clear_draft();
+        }
+    }
+
+    pub fn reset_to_defaults(&mut self, model: &AppModel) {
+        self.draft = AppConfig::default();
+        self.providers = ProviderSetups::from_config(&self.draft);
+        self.clamp_field_index();
+        self.revalidate(model);
+    }
+}
+
+/// Marks the row under the cursor, in the second cell of a row. The first cell is the
+/// change-marker column.
+const CURSOR_MARK: char = '▸';
+
+/// Whether `line` is the field row under the cursor.
+fn is_cursor_line(line: &Line<'_>) -> bool {
+    line.spans
+        .get(1)
+        .is_some_and(|span| span.content.starts_with(CURSOR_MARK))
+}
+
+/// The state a row's change marker stands for; `Default` for rows without a marker.
+fn marker_state(line: &Line<'_>) -> SettingState {
+    use glintdiff_core::settings_changes::Unsaved;
+    let marker = line.spans.first().map(|span| span.content.as_ref());
+    [SettingState::Modified, SettingState::Unsaved(Unsaved::Edit)]
+        .into_iter()
+        .find(|state| marker == Some(state.marker()))
+        .unwrap_or_default()
+}
+
+/// Color of a change marker. The marker glyph and the row's text hint carry the state on
+/// their own; color only reinforces it.
+fn state_color(t: &TuiTheme, state: SettingState) -> ratatui::style::Color {
+    match state {
+        SettingState::Default => t.muted,
+        SettingState::Modified => t.accent,
+        SettingState::Unsaved(_) => t.warn,
+    }
+}
+
+/// Renders the interactive Settings modal overlay in $O(\text{viewport})$ time.
+pub fn render_settings_overlay(
+    model: &AppModel,
+    settings: &SettingsOverlayState,
+    frame: &mut Frame<'_>,
+    area: Rect,
+) {
+    let t = &model.tui_theme;
+    let popup = centered_rect(86, 82, area);
+    frame.render_widget(Clear, popup);
+
+    let changes = settings.changes();
+    let total = changes.total();
+    let dirty_tag = if total.unsaved > 0 {
+        format!(" [{} unsaved]", total.unsaved)
+    } else {
+        String::new()
+    };
+    let title = format!(
+        " Settings{dirty_tag}  (Tab/h/l: section · /: search · j/k: field · Enter: edit/toggle · s: save · Esc: cancel) "
+    );
+    let outer = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .style(t.surface_style())
+        .border_style(Style::default().fg(t.border_focus));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    if inner.height < 6 || inner.width < 30 {
+        return;
+    }
+
+    // A pending removal asks its question in the footer. The question names the pattern in
+    // full and the keys that answer it have a line of their own, so both are wrapped to the
+    // dialog's width instead of being cut off in a narrow terminal.
+    let remove_question = settings
+        .confirm_remove
+        .as_deref()
+        .and_then(|prefix| settings.patterns.remove_question(prefix))
+        .map(|question| {
+            [
+                format!(" {question}"),
+                " [Enter: remove · Esc: keep]".to_string(),
+                format!(" {}", autolink_settings::REMOVE_WARNING),
+            ]
+        });
+    let footer_height = match &remove_question {
+        Some(lines) => {
+            let width = usize::from(inner.width.max(1));
+            let rows: usize = lines
+                .iter()
+                .map(|line| line.chars().count().div_ceil(width).max(1))
+                .sum();
+            // One more for the rule above; the section body keeps at least four rows.
+            (rows + 1).min(usize::from(inner.height.saturating_sub(6)).max(3)) as u16
+        }
+        None if settings.editing.is_some() => 3,
+        None => 2,
+    };
+
+    let show_search_bar = settings.searching || !settings.search_query.is_empty();
+    let v_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(if show_search_bar { 3 } else { 2 }),
+            Constraint::Min(4),
+            Constraint::Length(footer_height),
+        ])
+        .split(inner);
+
+    // 1. Section tab bar (+ optional search bar)
+    let mut tab_spans = Vec::new();
+    tab_spans.push(Span::raw(" "));
+    for sec in SettingsSection::ALL {
+        let active = sec == settings.section && settings.search_query.trim().is_empty();
+        // "Fonts 2 ✱1": two saved customisations and one unsaved change.
+        let counts = changes.counts(sec.changes_section());
+        let mut label = format!(" {}", sec.short_label());
+        if counts.modified > 0 {
+            label.push_str(&format!(" {}", counts.modified));
+        }
+        if counts.unsaved > 0 {
+            label.push_str(&format!(
+                " {}{}",
+                SettingState::Unsaved(glintdiff_core::settings_changes::Unsaved::Edit).marker(),
+                counts.unsaved
+            ));
+        }
+        label.push(' ');
+        if active {
+            tab_spans.push(Span::styled(label, t.badge_style()));
+        } else if counts.unsaved > 0 {
+            tab_spans.push(Span::styled(label, Style::default().fg(t.warn)));
+        } else if counts.modified > 0 {
+            tab_spans.push(Span::styled(label, Style::default().fg(t.ink_secondary)));
+        } else {
+            tab_spans.push(Span::styled(label, Style::default().fg(t.muted)));
+        }
+        tab_spans.push(Span::raw(" "));
+    }
+    let mut header_lines = vec![Line::from(tab_spans)];
+    if show_search_bar {
+        let cursor = if settings.searching { "▏" } else { "" };
+        header_lines.push(Line::from(vec![
+            Span::styled(
+                " / Search: ",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}{}", settings.search_query, cursor),
+                Style::default().fg(t.ink),
+            ),
+            Span::styled(
+                if settings.searching {
+                    "   [Enter: done · Esc: clear]"
+                } else {
+                    "   [/: edit · Esc: clear]"
+                },
+                Style::default().fg(t.muted),
+            ),
+        ]));
+    }
+    header_lines.push(Line::styled(
+        "─".repeat(v_chunks[0].width as usize),
+        Style::default().fg(t.border),
+    ));
+    frame.render_widget(
+        Paragraph::new(header_lines).style(t.surface_style()),
+        v_chunks[0],
+    );
+
+    // 2. Section body (or filtered cross-section search results)
+    let query = settings.search_query.trim().to_ascii_lowercase();
+    let body_lines = if query.is_empty() {
+        build_section_lines(model, settings, &changes)
+    } else {
+        build_search_lines(model, settings, &changes, &query)
+    };
+    let visible_height = v_chunks[1].height as usize;
+    let total_lines = body_lines.len();
+    let cursor_line = body_lines
+        .iter()
+        .position(is_cursor_line)
+        .unwrap_or(settings.field_index);
+    let scroll_offset = if cursor_line >= visible_height.saturating_sub(2) {
+        (cursor_line + 3).saturating_sub(visible_height)
+    } else {
+        0
+    };
+    let sliced: Vec<Line<'_>> = body_lines
+        .into_iter()
+        .skip(scroll_offset)
+        .take(visible_height)
+        .collect();
+    frame.render_widget(
+        Paragraph::new(sliced)
+            .style(t.surface_style())
+            .wrap(Wrap { trim: false }),
+        v_chunks[1],
+    );
+    render_scrollbar(
+        frame,
+        t,
+        border_track(popup, v_chunks[1]),
+        total_lines,
+        visible_height,
+        scroll_offset,
+    );
+
+    // 3. Footer: a removal to confirm, the active text editor, OR validation / config path
+    if let Some([question, keys, warning]) = remove_question {
+        let lines = vec![
+            Line::styled(
+                "─".repeat(v_chunks[2].width as usize),
+                Style::default().fg(t.border),
+            ),
+            Line::styled(
+                question,
+                Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                keys,
+                Style::default()
+                    .fg(t.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(warning, Style::default().fg(t.muted)),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(t.surface_style())
+                .wrap(Wrap { trim: false }),
+            v_chunks[2],
+        );
+    } else if let Some(ref edit) = settings.editing {
+        let lines = vec![
+            Line::styled(
+                "─".repeat(v_chunks[2].width as usize),
+                Style::default().fg(t.border),
+            ),
+            Line::from(vec![
+                Span::styled(
+                    format!(" {}: ", edit.label),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}▏", edit.buffer),
+                    Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::styled(
+                format!(" {}  [Enter: apply · Esc: cancel]", edit.hint),
+                Style::default().fg(t.muted),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(lines).style(t.surface_style()), v_chunks[2]);
+    } else {
+        let status_line = if let Some(first_err) = settings.validation_errors.first() {
+            Line::from(vec![
+                Span::styled(
+                    format!(" ✗ Validation ({}): ", first_err.field),
+                    Style::default().fg(t.crit).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(first_err.message.clone(), Style::default().fg(t.crit)),
+            ])
+        } else {
+            let path_display = model.config_paths.file_label();
+            // Counts and keys come first so a narrow terminal cuts off the path, not them.
+            Line::from(vec![
+                Span::styled(
+                    format!(" {}", changes.summary()),
+                    Style::default().fg(if total.unsaved > 0 { t.warn } else { t.muted }),
+                ),
+                Span::styled(
+                    format!(
+                        "   [s: {}]  {}  [Esc: Cancel]",
+                        if total.unsaved > 0 {
+                            format!("Save ({})", total.unsaved)
+                        } else {
+                            "Nothing to save".to_string()
+                        },
+                        // A section outside the draft has nothing to reset or revert.
+                        if settings.section.changes_section().tracks_changes() {
+                            "[d: Reset]  [u: Revert]  [D: Reset section]  [R: Reset all]"
+                        } else {
+                            "[d: Remove pattern]"
+                        }
+                    ),
+                    Style::default().fg(t.accent_secondary),
+                ),
+                Span::styled("   Config: ", Style::default().fg(t.muted)),
+                Span::styled(path_display, Style::default().fg(t.ink_secondary)),
+            ])
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(
+                    "─".repeat(v_chunks[2].width as usize),
+                    Style::default().fg(t.border),
+                ),
+                status_line,
+            ])
+            .style(t.surface_style()),
+            v_chunks[2],
+        );
+    }
+}
+
+fn build_search_lines<'a>(
+    model: &AppModel,
+    settings: &SettingsOverlayState,
+    changes: &SettingsChanges<'_>,
+    query: &str,
+) -> Vec<Line<'a>> {
+    let t = &model.tui_theme;
+    let mut results = Vec::new();
+    for sec in SettingsSection::ALL {
+        let mut temp = settings.clone();
+        temp.section = sec;
+        temp.field_index = usize::MAX;
+        let sec_lines = build_section_lines(model, &temp, changes);
+        let matched: Vec<Line<'a>> = sec_lines
+            .into_iter()
+            .filter(|line| {
+                // `modified`, `changed` and `unsaved` find rows by their change marker.
+                let mut text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                text.push(' ');
+                text.push_str(marker_state(line).search_keywords());
+                let lower = text.to_ascii_lowercase();
+                !lower.trim().is_empty()
+                    && query.split_whitespace().all(|tok| {
+                        lower.contains(tok)
+                            || sec.label().to_ascii_lowercase().contains(tok)
+                            || sec.search_terms().contains(tok)
+                    })
+            })
+            .collect();
+        if !matched.is_empty() {
+            results.push(Line::styled(
+                format!(" {} ", sec.label()),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ));
+            results.extend(matched);
+            results.push(Line::raw(""));
+        }
+    }
+    if results.is_empty() {
+        results.push(Line::styled(
+            format!(" No settings match \"{query}\". Press Esc to clear search."),
+            Style::default().fg(t.muted),
+        ));
+    }
+    results
+}
+
+fn build_section_lines<'a>(
+    model: &AppModel,
+    settings: &SettingsOverlayState,
+    changes: &SettingsChanges<'_>,
+) -> Vec<Line<'a>> {
+    let t = &model.tui_theme;
+    let draft = &settings.draft;
+    let mut lines = Vec::new();
+
+    // A row is: change marker, cursor mark, label, value, then its hint.
+    let field_row = |idx: usize, label: &str, value: String, hint: &str| -> Line<'a> {
+        let selected = idx == settings.field_index;
+        let state = settings
+            .setting_at(idx)
+            .map_or(SettingState::Default, |id| changes.state(id));
+        let cursor = if selected { CURSOR_MARK } else { ' ' };
+        let label_style = if selected {
+            t.cursor_style().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.ink)
+        };
+        let val_style = if selected {
+            t.cursor_style().fg(t.accent_secondary)
+        } else {
+            Style::default().fg(t.accent)
+        };
+        let hint_style = Style::default().fg(t.muted);
+        let mut spans = vec![
+            Span::styled(
+                state.marker(),
+                Style::default()
+                    .fg(state_color(t, state))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{cursor} {label:<30}"), label_style),
+            Span::styled(format!(" {value} "), val_style),
+        ];
+        // A changed row says what changed instead of repeating its usage hint, which keeps
+        // it on one line.
+        if let Some(id) = settings.setting_at(idx).filter(|_| !state.is_default()) {
+            spans.push(Span::styled(
+                format!("  {}", settings.tracker.hint(id, state)),
+                Style::default().fg(state_color(t, state)),
+            ));
+        } else if !hint.is_empty() {
+            spans.push(Span::styled(format!("  {hint}"), hint_style));
+        }
+        Line::from(spans)
+    };
+
+    // Config table entries without an editor here: shown so their counts have a row.
+    let entry_rows = |lines: &mut Vec<Line<'a>>| {
+        for entry in changes.entries(settings.section.changes_section()) {
+            let color = state_color(t, entry.state);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    entry.state.marker(),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {:<30}", entry.label()),
+                    Style::default().fg(t.ink),
+                ),
+                Span::styled(format!("  {}", entry.hint()), Style::default().fg(color)),
+            ]));
+        }
+    };
+
+    match settings.section {
+        SettingsSection::Appearance => {
+            let theme_label = if draft.ui.theme.eq_ignore_ascii_case("auto") {
+                format!("auto ({})", model.theme.label)
+            } else {
+                model
+                    .theme_registry
+                    .get(&draft.ui.theme)
+                    .map(|th| format!("{} ({})", th.label, th.id))
+                    .unwrap_or_else(|| draft.ui.theme.clone())
+            };
+            lines.push(field_row(
+                0,
+                "Active theme",
+                theme_label,
+                "live preview · ←/→ or Enter",
+            ));
+            lines.push(field_row(
+                1,
+                "Side panel open",
+                bool_badge(draft.ui.inspector_open),
+                "default state on launch",
+            ));
+            lines.push(field_row(
+                2,
+                "Remember recent repositories",
+                bool_badge(draft.ui.remember_recent_repositories),
+                "desktop app: start page and Open Recent",
+            ));
+            entry_rows(&mut lines);
+            // The directory this process loads them from, not a path written out here.
+            if let Some(theme_files) = model.config_paths.theme_files_label() {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    format!("   Tip: Custom themes are loaded from {theme_files}"),
+                    Style::default().fg(t.muted),
+                ));
+            }
+        }
+        SettingsSection::Fonts => fonts::push_lines(&mut lines, &draft.ui.fonts, t, &field_row),
+        SettingsSection::Animations => {
+            let anim = &draft.ui.animations;
+            let speed_val = format!(
+                "{} ({:.1}×)",
+                AnimationConfig::speed_preset_label(anim.clamped_speed_scale()),
+                anim.clamped_speed_scale()
+            );
+            lines.push(field_row(
+                0,
+                "Master animation mode",
+                anim.mode.label().to_string(),
+                "Auto follows OS Reduce Motion",
+            ));
+            lines.push(field_row(
+                1,
+                "Transition speed",
+                speed_val,
+                "Instant / Fast / Normal / Relaxed / Slow",
+            ));
+            lines.push(field_row(
+                2,
+                "Panel transitions",
+                bool_badge(anim.panel_transitions),
+                "navigator & side panel open/close",
+            ));
+            lines.push(field_row(
+                3,
+                "Modal & popover transitions",
+                bool_badge(anim.modal_transitions),
+                "palette, composer, theme picker",
+            ));
+            lines.push(field_row(
+                4,
+                "Smooth scroll & jump glide",
+                bool_badge(anim.smooth_scroll),
+                "wheel glide & jump-to-line",
+            ));
+            lines.push(field_row(
+                5,
+                "Landing-line highlight fade",
+                bool_badge(anim.landing_highlight),
+                "flash target line on jump",
+            ));
+            lines.push(field_row(
+                6,
+                "TUI animated indicators",
+                bool_badge(anim.tui_spinners),
+                "sync/loading spinners",
+            ));
+        }
+        SettingsSection::Diff => {
+            lines.push(field_row(
+                0,
+                "Default context lines",
+                draft.diff.context_lines.to_string(),
+                "0..=50 lines around hunks",
+            ));
+            lines.push(field_row(
+                1,
+                "Ignore whitespace by default",
+                bool_badge(draft.diff.ignore_whitespace),
+                "live preview",
+            ));
+            lines.push(field_row(
+                2,
+                "Soft wrap by default",
+                bool_badge(draft.diff.soft_wrap),
+                "live preview",
+            ));
+            lines.push(field_row(
+                3,
+                "Side-by-side min columns",
+                format!("{} cols", draft.diff.side_by_side_min_cols),
+                "60..=400 (auto-collapses narrower)",
+            ));
+            for (i, class) in PreviewClass::ALL.into_iter().enumerate() {
+                lines.push(field_row(
+                    4 + i,
+                    match class {
+                        PreviewClass::Image => "Images open as",
+                        PreviewClass::Svg => "SVG opens as",
+                        PreviewClass::Markdown => "Markdown opens as",
+                    },
+                    draft.diff.preview.mode(class).label().to_string(),
+                    match class {
+                        PreviewClass::Image => "preview needs terminal graphics",
+                        PreviewClass::Svg => "rendered in glintdiff-gui only",
+                        PreviewClass::Markdown => "M toggles per file",
+                    },
+                ));
+            }
+        }
+        SettingsSection::Editor => {
+            let cmd_display = draft
+                .editor
+                .command
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("(auto: $VISUAL → $EDITOR → vi)")
+                .to_string();
+            lines.push(field_row(
+                0,
+                "Editor command template",
+                cmd_display,
+                "Enter to edit",
+            ));
+            let (resolved_cmd, resolved_args) = draft.editor_command(Path::new("src/main.rs"), 42);
+            let preview = if resolved_args.is_empty() {
+                resolved_cmd
+            } else {
+                format!("{resolved_cmd} {}", resolved_args.join(" "))
+            };
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "   Resolved preview (src/main.rs:42): ",
+                    Style::default().fg(t.muted),
+                ),
+                Span::styled(preview, Style::default().fg(t.good)),
+            ]));
+            lines.push(Line::styled(
+                "   Placeholders: {path} and {line}. Leave blank to use $VISUAL → $EDITOR → vi.",
+                Style::default().fg(t.muted),
+            ));
+        }
+        SettingsSection::Providers => {
+            let mut idx = 0;
+            for kind in ProviderKind::ALL {
+                let setup = settings.providers.get(kind);
+                if kind != ProviderKind::ALL[0] {
+                    lines.push(Line::raw(""));
+                }
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("   {}", kind.title()),
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  {}", kind.purpose()),
+                        Style::default().fg(t.muted),
+                    ),
+                ]));
+                for field in setup.visible_fields() {
+                    let info = setup.field_info(field);
+                    let raw = setup.value(field);
+                    let (value, hint) = if field == SetupField::Method {
+                        (format!("‹ {raw} ›"), "←/→ or Enter to change".to_string())
+                    } else if field.is_secret() {
+                        let status = setup.secret_status(field);
+                        (
+                            format!(
+                                "{}  [{}]",
+                                opt_display(Some(raw), "(unset)"),
+                                status.badge()
+                            ),
+                            secret_hint(status, info.hint).to_string(),
+                        )
+                    } else {
+                        let fallback = if info.placeholder.is_empty() {
+                            "(unset)".to_string()
+                        } else {
+                            format!("(e.g. {})", info.placeholder)
+                        };
+                        (opt_display(Some(raw), &fallback), info.hint.to_string())
+                    };
+                    lines.push(field_row(idx, info.label, value, &hint));
+                    idx += 1;
+                }
+                lines.push(Line::styled(
+                    format!("     {}", setup.help()),
+                    Style::default().fg(t.muted),
+                ));
+                if let Some(problem) = setup.problem() {
+                    lines.push(Line::styled(
+                        format!("     ! {problem}"),
+                        Style::default().fg(t.crit),
+                    ));
+                }
+            }
+            if changes.entries(Section::Providers).next().is_some() {
+                lines.push(Line::raw(""));
+                entry_rows(&mut lines);
+            }
+        }
+        SettingsSection::Patterns => {
+            patterns::push_lines(&mut lines, &settings.patterns, t, &field_row);
+        }
+        SettingsSection::Assistant => {
+            let cfg = &draft.assistant;
+            for (idx, field) in assistant_setup::visible_fields(cfg).into_iter().enumerate() {
+                let info = field.info();
+                let raw = assistant_setup::value(cfg, field);
+                let (value, hint) = match field.kind() {
+                    FieldKind::Choice => {
+                        (format!("‹ {raw} ›"), "←/→ or Enter to change".to_string())
+                    }
+                    FieldKind::Toggle => (
+                        bool_badge(assistant_setup::toggle_value(cfg, field)),
+                        info.hint.to_string(),
+                    ),
+                    FieldKind::Secret => {
+                        let status = assistant_setup::secret_status(cfg, field);
+                        (
+                            format!(
+                                "{}  [{}]",
+                                opt_display(Some(&raw), &format!("({})", info.placeholder)),
+                                status.badge()
+                            ),
+                            match status {
+                                SecretStatus::Invalid => "raw keys forbidden".to_string(),
+                                _ => info.hint.to_string(),
+                            },
+                        )
+                    }
+                    FieldKind::Text => (
+                        opt_display(Some(&raw), &format!("({})", info.placeholder)),
+                        info.hint.to_string(),
+                    ),
+                };
+                lines.push(field_row(idx, info.label, value, &hint));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                format!("   {}", assistant_setup::help(cfg)),
+                Style::default().fg(t.muted),
+            ));
+            if let Some(problem) = assistant_setup::problem(cfg) {
+                lines.push(Line::styled(
+                    format!("   ! {problem}"),
+                    Style::default().fg(t.crit),
+                ));
+            }
+            lines.push(Line::styled(
+                "   API keys are read from the named environment variable or macOS Keychain entry; they are never stored.",
+                Style::default().fg(t.muted),
+            ));
+        }
+    }
+
+    lines
+}
+
+fn bool_badge(val: bool) -> String {
+    if val {
+        "[✓] On".to_string()
+    } else {
+        "[ ] Off".to_string()
+    }
+}
+
+fn opt_display(val: Option<&str>, fallback: &str) -> String {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn secret_hint(status: SecretStatus, fallback: &'static str) -> &'static str {
+    match status {
+        SecretStatus::Invalid => "raw tokens forbidden",
+        _ => fallback,
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    let horizontal = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1]);
+    horizontal[1]
+}

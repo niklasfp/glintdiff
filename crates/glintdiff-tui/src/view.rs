@@ -1,0 +1,2186 @@
+//! Pure $O(\text{viewport})$ `ratatui` renderer for `glintdiff-tui`.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+};
+
+use glintdiff_core::ast::{SyntaxSpan, SyntaxTokenKind};
+use glintdiff_core::diff::{DiffLine, DiffLineKind};
+use glintdiff_core::git::FileChangeStat;
+use glintdiff_core::pull_request::review_title;
+use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
+
+use crate::assistant_view::{render_assistant_prompt, render_assistant_tab};
+use crate::comment_view;
+use crate::links::{key_span, link_span, linked_spans, unlink_clipped};
+use crate::pr_view::render_pr_tab;
+use crate::settings::render_settings_overlay;
+use crate::state::{
+    AppModel, COMMENT_BODY_INDENT, DiffVisualRow, FocusPane, InspectorTab, MainViewMode, NavRow,
+    NavScope, Overlay, REPLY_BODY_INDENT,
+};
+use crate::symbols_view::render_symbols_tab;
+use crate::theme::TuiTheme;
+
+/// Renders the entire GlintDiff TUI frame in $O(\text{viewport})$ time.
+pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
+    let area = frame.area();
+    let t = model.tui_theme;
+    // Image areas are reserved anew by every frame that shows a picture preview.
+    model.preview.image_slots.clear();
+    // So are links: the renderers register the ones this frame shows.
+    model.links.begin_frame();
+
+    // Paint the base canvas so light, high-contrast, and custom themes stay legible
+    // regardless of the host terminal's default background color.
+    if !t.no_color {
+        frame.render_widget(Block::default().style(t.surface_style()), area);
+    }
+
+    let header_height = 1 + u16::from(model.dirty_banner) + u16::from(model.crash.is_some());
+    let v_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_height),
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    render_header(model, frame, v_chunks[0]);
+    render_workspace(model, frame, v_chunks[1]);
+    render_footer(model, frame, v_chunks[2]);
+
+    if model.overlay != Overlay::None {
+        render_overlay(model, frame, area);
+    }
+
+    // The frame is complete: note which of its cells are links.
+    model.links.end_frame(frame.buffer_mut());
+}
+
+fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let t = &model.tui_theme;
+    let s = &model.summary;
+    let mut spans = vec![
+        Span::styled(" GlintDiff ", t.badge_style()),
+        Span::raw(" "),
+        // The branch under review: for a pull request, its head branch.
+        Span::styled(
+            review_title(&model.context, model.external.pull_request.as_ref()).to_string(),
+            Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" -> ", Style::default().fg(t.muted)),
+        Span::styled(model.context.base_ref.clone(), Style::default().fg(t.warn)),
+        Span::styled("  [", Style::default().fg(t.muted)),
+        Span::styled(
+            model.target.label(),
+            Style::default().fg(t.accent_secondary),
+        ),
+        Span::styled("]  ", Style::default().fg(t.muted)),
+    ];
+    // The review's pull request and primary issue, each a link.
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    if let Some(pr) = &model.external.pull_request {
+        spans.push(link_span(
+            model,
+            format!("PR #{}", pr.number),
+            &pr.url,
+            bold,
+        ));
+        spans.push(Span::raw("  "));
+    }
+    if let Some(issue) = &model.external.primary_issue {
+        spans.push(key_span(
+            model,
+            &issue.key,
+            issue.url.as_deref(),
+            bold.fg(t.accent_secondary),
+        ));
+        spans.push(Span::raw("  "));
+    }
+    spans.extend([
+        Span::styled(
+            format!("{}/{} reviewed", s.reviewed_files, s.total_files),
+            Style::default().fg(t.good),
+        ),
+        Span::styled(" · ", Style::default().fg(t.muted)),
+        Span::styled(
+            format!("{} stale", s.stale_files),
+            if s.stale_files > 0 {
+                Style::default().fg(t.warn).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.muted)
+            },
+        ),
+        Span::styled(" · ", Style::default().fg(t.muted)),
+        Span::styled(
+            format!("{} notes", s.open_comments + s.addressed_comments),
+            if s.open_comments + s.addressed_comments > 0 {
+                Style::default().fg(t.info)
+            } else {
+                Style::default().fg(t.muted)
+            },
+        ),
+        Span::styled(
+            // While line counts are still missing the totals are of the rows that have them.
+            format!(
+                "  +{} -{}{}",
+                s.total_additions,
+                s.total_deletions,
+                if model.counts_missing { " …" } else { "" }
+            ),
+            Style::default().fg(t.ink_secondary),
+        ),
+    ]);
+
+    // The side panels and their keys go at the right end, where there is room left for them.
+    let used: usize = spans.iter().map(Span::width).sum();
+    let panels = panel_indicator(model);
+    let panels_width = u16::try_from(panels.width()).unwrap_or(u16::MAX);
+    let show_panels = used + PANEL_INDICATOR_GAP + panels.width() <= usize::from(area.width);
+
+    // The header is one row, clipped at the terminal edge: a link that does not fit is not one.
+    let mut lines = vec![unlink_clipped(Line::from(spans), area.width)];
+    if let Some(banner) = crate::crash_view::banner(model) {
+        lines.push(unlink_clipped(banner, area.width));
+    }
+    if model.dirty_banner {
+        lines.push(Line::from(vec![Span::styled(
+            " Changes detected — press r to reload ",
+            t.banner_style(),
+        )]));
+    }
+
+    frame.render_widget(Paragraph::new(lines).style(t.bar_style()), area);
+    if show_panels && area.height > 0 {
+        let at = Rect {
+            x: area.x + area.width - panels_width,
+            y: area.y,
+            width: panels_width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(panels).style(t.bar_style()), at);
+    }
+}
+
+/// Columns kept free between the header's text and the panel indicator.
+const PANEL_INDICATOR_GAP: usize = 2;
+
+/// Which side panels are open, with the key that toggles each: a filled square for an open
+/// panel, a hollow one for a hidden one, so the two differ without colour too.
+fn panel_indicator(model: &AppModel) -> Line<'static> {
+    let t = &model.tui_theme;
+    let panel = |label: &'static str, open: bool| {
+        let style = if open {
+            Style::default().fg(t.accent)
+        } else {
+            Style::default().fg(t.muted)
+        };
+        [
+            Span::styled(label, Style::default().fg(t.ink_secondary)),
+            Span::styled(if open { " \u{25a0}" } else { " \u{25a1}" }, style),
+        ]
+    };
+    let mut spans = Vec::with_capacity(6);
+    spans.extend(panel("b:files", model.nav_open));
+    spans.push(Span::raw("  "));
+    spans.extend(panel("i:side panel", model.inspector_open));
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
+fn render_workspace(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let show_inspector = model.inspector_open && area.width >= 80;
+    let show_nav = model.nav_open && area.width >= 50;
+
+    let mut constraints = Vec::new();
+    if show_nav {
+        constraints.push(Constraint::Percentage(24));
+    }
+    if show_inspector {
+        constraints.push(Constraint::Min(40));
+        constraints.push(Constraint::Percentage(24));
+    } else {
+        constraints.push(Constraint::Min(40));
+    }
+
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(area);
+
+    let mut idx = 0;
+    if show_nav {
+        render_navigator(model, frame, panes[idx]);
+        idx += 1;
+    }
+
+    let diff_area = panes[idx];
+    idx += 1;
+    let inner_diff_width = diff_area.width.saturating_sub(2);
+    model.sync_diff_width(inner_diff_width);
+    render_diff_pane(model, frame, diff_area);
+
+    if show_inspector && idx < panes.len() {
+        render_inspector(model, frame, panes[idx]);
+    }
+}
+
+fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let t = model.tui_theme;
+    let active = model.focus == FocusPane::Files;
+    let title = match model.nav_scope {
+        NavScope::AllFiles => format!(" Files [All Files · {}] ", model.repo_files.len()),
+        NavScope::Changed => format!(
+            " Files [{}|{}] ",
+            model.nav_mode.label(),
+            model.nav_filter.label()
+        ),
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .style(t.panel_style())
+        .border_style(t.border_style(active));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let height = inner.height as usize;
+    if height == 0 {
+        return;
+    }
+
+    // Keep nav_cursor within visible scroll window
+    if model.nav_cursor < model.nav_scroll {
+        model.nav_scroll = model.nav_cursor;
+    } else if model.nav_cursor >= model.nav_scroll + height {
+        model.nav_scroll = model.nav_cursor + 1 - height;
+    }
+
+    if model.nav_rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                if model.changes_loading {
+                    " Listing changes…"
+                } else {
+                    " No matching changed files"
+                },
+                Style::default().fg(t.muted),
+            ))
+            .style(t.panel_style()),
+            inner,
+        );
+        return;
+    }
+
+    let start = model.nav_scroll;
+    let end = (start + height).min(model.nav_rows.len());
+    let mut lines = Vec::with_capacity(end - start);
+
+    for (row_idx, row) in model.nav_rows[start..end].iter().enumerate() {
+        let abs_idx = start + row_idx;
+        let is_cur = abs_idx == model.nav_cursor;
+        let line = match row {
+            NavRow::GroupHeader {
+                bucket,
+                count,
+                collapsed,
+            } => {
+                let arrow = if *collapsed { "▸" } else { "▾" };
+                let color = if *bucket == glintdiff_core::classify::TriageBucket::StaleOrFlagged {
+                    t.warn
+                } else {
+                    t.info
+                };
+                Line::from(vec![Span::styled(
+                    format!("{arrow} {} ({count})", bucket.label()),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                )])
+            }
+            NavRow::DirHeader {
+                label,
+                depth,
+                collapsed,
+                has_changes,
+                file_count,
+                ..
+            } => {
+                let indent = "  ".repeat(*depth);
+                let arrow = if *collapsed { "▸" } else { "▾" };
+                let mut spans = vec![
+                    Span::raw(indent),
+                    Span::styled(format!("{arrow} "), Style::default().fg(t.muted)),
+                    Span::styled(
+                        label.clone(),
+                        Style::default().fg(if *has_changes { t.accent } else { t.ink }),
+                    ),
+                ];
+                if *has_changes {
+                    spans.push(Span::styled(" ●", Style::default().fg(t.accent)));
+                }
+                spans.push(Span::styled(
+                    format!(" ({file_count})"),
+                    Style::default().fg(t.muted),
+                ));
+                Line::from(spans)
+            }
+            NavRow::RepoFile {
+                name,
+                entry_idx,
+                depth,
+                ..
+            } => {
+                let indent = "  ".repeat(*depth + 1);
+                if let Some(idx) = entry_idx
+                    && let Some(entry) = model.entries.get(*idx)
+                {
+                    let status_color = t.status_color(entry.status);
+                    let mut spans = vec![
+                        Span::raw(indent),
+                        Span::styled(
+                            format!("{} ", entry.status.badge()),
+                            Style::default()
+                                .fg(status_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{} ", entry.stat.kind.badge()),
+                            Style::default().fg(t.accent),
+                        ),
+                        Span::styled(name.clone(), Style::default().fg(t.ink)),
+                    ];
+                    if entry.open_comments + entry.addressed_comments > 0 {
+                        spans.push(Span::styled(
+                            format!(" [{}]", entry.open_comments + entry.addressed_comments),
+                            Style::default().fg(t.info),
+                        ));
+                    }
+                    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                    let room = (inner.width as usize).saturating_sub(used);
+                    spans.extend(change_spans(&entry.stat, &t, room));
+                    Line::from(spans)
+                } else {
+                    Line::from(vec![
+                        Span::raw(indent),
+                        Span::styled("· ", Style::default().fg(t.muted)),
+                        Span::styled(name.clone(), Style::default().fg(t.muted)),
+                    ])
+                }
+            }
+            NavRow::File { entry_idx, depth } => {
+                let entry = &model.entries[*entry_idx];
+                let indent = "  ".repeat(*depth);
+                let status_color = t.status_color(entry.status);
+                let comments = entry.open_comments + entry.addressed_comments;
+                let comment_badge = if comments > 0 {
+                    format!(" [{comments}]")
+                } else {
+                    String::new()
+                };
+                // What is left of the row for the path and what changed in it: the indent,
+                // the two badges and the comment count come first.
+                let fixed = indent.chars().count() + 4 + comment_badge.chars().count();
+                let room = (inner.width as usize).saturating_sub(fixed);
+                let path_len = entry.stat.path.chars().count();
+                let change = change_spans(&entry.stat, &t, room.saturating_sub(path_len));
+                let change_width: usize = change.iter().map(|s| s.content.chars().count()).sum();
+                // A file's line counts get the room they always had; the short ids of a
+                // submodule pointer are kept whole and the path is cut to fit before them.
+                let reserved = if entry.stat.submodule.is_some() {
+                    fixed + change_width
+                } else {
+                    14
+                };
+                // At least the ellipsis: a budget of nothing would print the path whole.
+                let name = short_file_label(
+                    &entry.stat.path,
+                    (inner.width as usize).saturating_sub(reserved).max(1),
+                );
+                let mut spans = vec![
+                    Span::raw(indent),
+                    Span::styled(
+                        format!("{} ", entry.status.badge()),
+                        Style::default()
+                            .fg(status_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{} ", entry.stat.kind.badge()),
+                        Style::default().fg(t.muted),
+                    ),
+                    Span::styled(name, Style::default().fg(t.ink)),
+                ];
+                if comments > 0 {
+                    spans.push(Span::styled(comment_badge, Style::default().fg(t.info)));
+                }
+                spans.extend(change);
+                Line::from(spans)
+            }
+        };
+
+        let styled_line = if is_cur {
+            fill_row(line, t.cursor_style(), inner.width)
+        } else {
+            line
+        };
+        lines.push(styled_line);
+    }
+
+    frame.render_widget(Paragraph::new(lines).style(t.panel_style()), inner);
+    render_scrollbar(
+        frame,
+        &t,
+        border_track(area, inner),
+        model.nav_rows.len(),
+        height,
+        model.nav_scroll,
+    );
+}
+
+fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let t = model.tui_theme;
+    let active = model.focus == FocusPane::Diff;
+    let side_by_side = model.diff_layout.effective_side_by_side_with_min(
+        area.width.saturating_sub(2),
+        model.config.diff.side_by_side_min_cols,
+    );
+    let layout_tag = if side_by_side { "Split" } else { "Unified" };
+    let ws_tag = if model.diff_opts.ignore_whitespace {
+        " · -w"
+    } else {
+        ""
+    };
+
+    let title = if model.main_view_mode == MainViewMode::Source {
+        match &model.source_view {
+            Some(sv) => format!(
+                " {} [Source · {} lines] ",
+                sv.path,
+                sv.blob.text.lines().count()
+            ),
+            None => " Source ".to_string(),
+        }
+    } else {
+        match &model.focused {
+            Some(f) => {
+                let hunk_info = if f.hunk_progress.total_hunks > 0 {
+                    format!(
+                        " ({}/{} hunks · {} stale)",
+                        f.hunk_progress.reviewed_hunks,
+                        f.hunk_progress.total_hunks,
+                        f.hunk_progress.stale_hunks
+                    )
+                } else {
+                    String::new()
+                };
+                if f.stat.is_submodule() {
+                    // No lines, so no layout to name.
+                    format!(" {} [Submodule] ", f.stat.path)
+                } else {
+                    format!(" {} [{layout_tag}{ws_tag}]{hunk_info} ", f.stat.path)
+                }
+            }
+            None => format!(" Diff [{layout_tag}] "),
+        }
+    };
+    let title = crate::preview::pane_title(model).unwrap_or(title);
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .style(t.surface_style())
+        .border_style(t.border_style(active));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let height = inner.height as usize;
+    if height == 0 {
+        return;
+    }
+
+    if model.loading_file {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                " Loading diff...",
+                Style::default().fg(t.warn),
+            ))
+            .style(t.surface_style()),
+            inner,
+        );
+        return;
+    }
+
+    if model.preview.active {
+        crate::preview::render_preview(model, frame, area, inner);
+        return;
+    }
+
+    if model.diff_rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                " Select a file to inspect its diff.",
+                Style::default().fg(t.muted),
+            ))
+            .style(t.surface_style()),
+            inner,
+        );
+        return;
+    }
+
+    if model.diff_cursor < model.diff_scroll {
+        model.diff_scroll = model.diff_cursor;
+    } else if model.diff_cursor >= model.diff_scroll + height {
+        model.diff_scroll = model.diff_cursor + 1 - height;
+    }
+
+    let start = model.diff_scroll;
+    let end = (start + height).min(model.diff_rows.len());
+    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(end - start);
+    let col_width = inner.width as usize;
+
+    for (offset, row) in model.diff_rows[start..end].iter().enumerate() {
+        let abs_idx = start + offset;
+        let is_cur = active && abs_idx == model.diff_cursor;
+
+        let line = match row {
+            DiffVisualRow::ExpandGap { hidden_lines, .. } => Line::from(vec![Span::styled(
+                format!(
+                    "  ... {hidden_lines} hidden lines (press Enter/E to expand +20, F for full file) ..."
+                ),
+                Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+            )]),
+            DiffVisualRow::HunkHeader {
+                hunk_index,
+                header,
+                status,
+            } => Line::from(vec![
+                Span::styled(
+                    format!(" [{}] Hunk #{} ", status.badge(), hunk_index + 1),
+                    Style::default()
+                        .fg(t.status_color(*status))
+                        .bg(t.hunk_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{header} "),
+                    Style::default().fg(t.hunk_fg).bg(t.hunk_bg),
+                ),
+            ]),
+            DiffVisualRow::UnifiedLine { line, .. } => {
+                render_unified_line(line, &model.old_syntax, &model.new_syntax, &t)
+            }
+            DiffVisualRow::SplitRow { row, .. } => {
+                render_split_row(row, col_width, &model.old_syntax, &model.new_syntax, &t)
+            }
+            DiffVisualRow::SourceLine { line_no, content } => {
+                let syn = model
+                    .source_syntax
+                    .get(line_no.saturating_sub(1) as usize)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut spans = vec![Span::styled(
+                    format!("{line_no:>5} │ "),
+                    Style::default().fg(t.muted),
+                )];
+                spans.extend(build_highlighted_code_spans(
+                    content,
+                    &[],
+                    syn,
+                    t.bg,
+                    t.bg,
+                    None,
+                    &t,
+                ));
+                Line::from(spans)
+            }
+            DiffVisualRow::InlineComment { comment } => {
+                render_inline_comment(comment, &t, inner.width)
+            }
+            DiffVisualRow::CommentText { body, line, reply } => {
+                let indent = if *reply {
+                    REPLY_BODY_INDENT
+                } else {
+                    COMMENT_BODY_INDENT
+                };
+                let lines = comment_view::body_lines(
+                    &model.comment_bodies,
+                    body,
+                    model.diff_comment_layout(indent),
+                );
+                let background = Style::default().bg(t.comment_bg);
+                match lines.get(*line) {
+                    Some(laid_out) => {
+                        let y = inner.y + offset as u16;
+                        // Rows are where they are drawn only while no line above them wraps.
+                        if !model.soft_wrap {
+                            for link in &laid_out.links {
+                                let x = inner
+                                    .x
+                                    .saturating_add(indent as u16)
+                                    .saturating_add(link.start);
+                                model.links.place(x, y, &link.text, &link.url);
+                            }
+                            // The underlined text of a body is its writer's: only placed
+                            // links count.
+                            model.links.mark_foreign(Rect {
+                                y,
+                                height: 1,
+                                ..inner
+                            });
+                        }
+                        comment_view::card_line(&laid_out.line, indent, background, inner.width)
+                    }
+                    None => comment_view::fill(Line::default(), background, inner.width),
+                }
+            }
+            DiffVisualRow::CommentReply { author, kind } => comment_view::fill(
+                Line::from(vec![
+                    Span::styled("    ↳ ", Style::default().fg(t.muted).bg(t.comment_bg)),
+                    Span::styled(
+                        author.clone(),
+                        Style::default()
+                            .fg(t.ink_secondary)
+                            .bg(t.comment_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" ({kind})"),
+                        Style::default().fg(t.muted).bg(t.comment_bg),
+                    ),
+                ]),
+                Style::default().bg(t.comment_bg),
+                inner.width,
+            ),
+            DiffVisualRow::Notice { text } => Line::from(Span::styled(
+                format!(" {text}"),
+                Style::default().fg(t.warn),
+            )),
+            DiffVisualRow::Detail { label, value } => Line::from(vec![
+                Span::styled(format!("   {label:<10} "), Style::default().fg(t.muted)),
+                Span::styled(value.clone(), Style::default().fg(t.ink)),
+            ]),
+            DiffVisualRow::Hint { text } => Line::from(Span::styled(
+                format!(" {text}"),
+                Style::default().fg(t.muted),
+            )),
+        };
+
+        let is_highlighted = model.highlighted_line.as_ref().is_some_and(|(hp, hl, hs)| {
+            model.focused_path.as_deref() == Some(hp.as_str())
+                && match (row, *hs) {
+                    (DiffVisualRow::UnifiedLine { line, .. }, DiffSide::New) => {
+                        line.new_line == Some(*hl)
+                    }
+                    (DiffVisualRow::UnifiedLine { line, .. }, DiffSide::Old) => {
+                        line.old_line == Some(*hl)
+                    }
+                    (DiffVisualRow::SplitRow { row, .. }, DiffSide::New) => {
+                        row.right.as_ref().and_then(|l| l.new_line) == Some(*hl)
+                    }
+                    (DiffVisualRow::SplitRow { row, .. }, DiffSide::Old) => {
+                        row.left.as_ref().and_then(|l| l.old_line) == Some(*hl)
+                    }
+                    _ => false,
+                }
+        });
+
+        rendered.push(if is_cur {
+            fill_row(line, t.cursor_style(), inner.width)
+        } else if is_highlighted {
+            fill_row(
+                line,
+                Style::default().bg(t.hunk_bg).add_modifier(Modifier::BOLD),
+                inner.width,
+            )
+        } else {
+            line
+        });
+    }
+
+    let mut para = Paragraph::new(rendered).style(t.surface_style());
+    if model.soft_wrap {
+        para = para.wrap(Wrap { trim: false });
+    }
+    frame.render_widget(para, inner);
+    render_scrollbar(
+        frame,
+        &t,
+        border_track(area, inner),
+        model.diff_rows.len(),
+        height,
+        model.diff_scroll,
+    );
+}
+
+fn render_unified_line(
+    line: &DiffLine,
+    old_syntax: &[Vec<SyntaxSpan>],
+    new_syntax: &[Vec<SyntaxSpan>],
+    t: &TuiTheme,
+) -> Line<'static> {
+    let old_no = line
+        .old_line
+        .map(|n| format!("{n:>4}"))
+        .unwrap_or_else(|| "    ".to_string());
+    let new_no = line
+        .new_line
+        .map(|n| format!("{n:>4}"))
+        .unwrap_or_else(|| "    ".to_string());
+
+    let (sign, bg, emph_bg, sign_color, syn_spans) = match line.kind {
+        DiffLineKind::Context => (
+            " ",
+            t.bg,
+            t.bg,
+            t.muted,
+            line.new_line
+                .and_then(|n| new_syntax.get(n.saturating_sub(1) as usize)),
+        ),
+        DiffLineKind::Added => (
+            "+",
+            t.add_bg,
+            t.add_emph_bg,
+            t.add_sign,
+            line.new_line
+                .and_then(|n| new_syntax.get(n.saturating_sub(1) as usize)),
+        ),
+        DiffLineKind::Deleted => (
+            "-",
+            t.del_bg,
+            t.del_emph_bg,
+            t.del_sign,
+            line.old_line
+                .and_then(|n| old_syntax.get(n.saturating_sub(1) as usize)),
+        ),
+    };
+
+    let mut spans = vec![
+        Span::styled(
+            format!("{old_no} {new_no} "),
+            Style::default().fg(t.muted).bg(t.bg),
+        ),
+        Span::styled(format!("{sign} "), Style::default().fg(sign_color).bg(bg)),
+    ];
+    spans.extend(build_highlighted_code_spans(
+        &line.content,
+        &line.inline_spans,
+        syn_spans.map(Vec::as_slice).unwrap_or(&[]),
+        bg,
+        emph_bg,
+        None,
+        t,
+    ));
+    Line::from(spans)
+}
+
+fn render_split_row(
+    row: &glintdiff_core::diff::SideBySideRow,
+    total_width: usize,
+    old_syntax: &[Vec<SyntaxSpan>],
+    new_syntax: &[Vec<SyntaxSpan>],
+    t: &TuiTheme,
+) -> Line<'static> {
+    let half = total_width.saturating_sub(3) / 2;
+    let code_width = half.saturating_sub(7);
+
+    let mut spans = Vec::new();
+    render_half_cell(
+        row.left.as_ref(),
+        true,
+        code_width,
+        old_syntax,
+        t,
+        &mut spans,
+    );
+    spans.push(Span::styled(" │ ", Style::default().fg(t.border).bg(t.bg)));
+    render_half_cell(
+        row.right.as_ref(),
+        false,
+        code_width,
+        new_syntax,
+        t,
+        &mut spans,
+    );
+
+    Line::from(spans)
+}
+
+fn render_half_cell(
+    cell: Option<&DiffLine>,
+    is_left: bool,
+    code_width: usize,
+    syntax: &[Vec<SyntaxSpan>],
+    t: &TuiTheme,
+    out: &mut Vec<Span<'static>>,
+) {
+    let Some(line) = cell else {
+        out.push(Span::styled(
+            " ".repeat(code_width + 7),
+            Style::default().bg(t.panel),
+        ));
+        return;
+    };
+
+    let line_no = if is_left {
+        line.old_line
+    } else {
+        line.new_line
+    };
+    let no_str = line_no
+        .map(|n| format!("{n:>4}"))
+        .unwrap_or_else(|| "    ".to_string());
+
+    let (sign, bg, emph_bg, sign_color) = match line.kind {
+        DiffLineKind::Context => (" ", t.bg, t.bg, t.muted),
+        DiffLineKind::Added => ("+", t.add_bg, t.add_emph_bg, t.add_sign),
+        DiffLineKind::Deleted => ("-", t.del_bg, t.del_emph_bg, t.del_sign),
+    };
+
+    out.push(Span::styled(
+        format!("{no_str} "),
+        Style::default().fg(t.muted).bg(t.bg),
+    ));
+    out.push(Span::styled(
+        format!("{sign} "),
+        Style::default().fg(sign_color).bg(bg),
+    ));
+
+    let syn = line_no
+        .and_then(|n| syntax.get(n.saturating_sub(1) as usize))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let truncated = truncate_to_chars(&line.content, code_width);
+    let pad = code_width.saturating_sub(truncated.chars().count());
+    out.extend(build_highlighted_code_spans(
+        truncated,
+        &line.inline_spans,
+        syn,
+        bg,
+        emph_bg,
+        Some(truncated.len()),
+        t,
+    ));
+    if pad > 0 {
+        out.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+    }
+}
+
+/// Finds the span that covers each piece of a line, for pieces taken from left to right.
+///
+/// Spans that are in order and do not overlap, which is what the tokenizers and the word diff
+/// produce, are followed with a cursor, so a line costs its length however many spans it has.
+/// Any other set of spans is searched for every piece, as the first match in the order given.
+struct Covering<'a, T> {
+    spans: &'a [T],
+    bounds: fn(&T) -> (usize, usize),
+    in_order: bool,
+    next: usize,
+}
+
+impl<'a, T> Covering<'a, T> {
+    fn new(spans: &'a [T], bounds: fn(&T) -> (usize, usize)) -> Self {
+        let in_order = spans.iter().all(|s| bounds(s).0 <= bounds(s).1)
+            && spans.windows(2).all(|w| bounds(&w[0]).1 <= bounds(&w[1]).0);
+        Self {
+            spans,
+            bounds,
+            in_order,
+            next: 0,
+        }
+    }
+
+    /// The first span accepted by `keep` that covers `a..b`. `a` never goes down between
+    /// calls.
+    fn find(&mut self, a: usize, b: usize, keep: impl Fn(&T) -> bool) -> Option<&'a T> {
+        let bounds = self.bounds;
+        let covers = |s: &T| {
+            let (start, end) = bounds(s);
+            start <= a && end >= b
+        };
+        if !self.in_order {
+            return self.spans.iter().find(|s| keep(s) && covers(s));
+        }
+        // Spans that end at or before `a` cover nothing from here on; of the rest only the
+        // first can start at or before `a`.
+        while self.spans.get(self.next).is_some_and(|s| bounds(s).1 <= a) {
+            self.next += 1;
+        }
+        self.spans.get(self.next).filter(|s| keep(s) && covers(s))
+    }
+}
+
+pub(crate) fn build_highlighted_code_spans(
+    text: &str,
+    inline_spans: &[glintdiff_core::diff::InlineSpan],
+    syntax_spans: &[SyntaxSpan],
+    base_bg: Color,
+    emph_bg: Color,
+    byte_limit: Option<usize>,
+    t: &TuiTheme,
+) -> Vec<Span<'static>> {
+    let limit = byte_limit.unwrap_or(text.len()).min(text.len());
+    if limit == 0 {
+        return vec![Span::styled(String::new(), Style::default().bg(base_bg))];
+    }
+
+    // Collect boundary offsets from both syntax spans and intra-line emphasis spans.
+    let mut cuts = vec![0usize, limit];
+    for s in inline_spans {
+        if s.start < limit && text.is_char_boundary(s.start) {
+            cuts.push(s.start);
+        }
+        let e = s.end.min(limit);
+        if e <= limit && text.is_char_boundary(e) {
+            cuts.push(e);
+        }
+    }
+    for s in syntax_spans {
+        if s.start < limit && text.is_char_boundary(s.start) {
+            cuts.push(s.start);
+        }
+        let e = s.end.min(limit);
+        if e <= limit && text.is_char_boundary(e) {
+            cuts.push(e);
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let emph_mod = t.diff_emph_modifier();
+    let mut out = Vec::with_capacity(cuts.len());
+    let mut emphasis = Covering::new(inline_spans, |s| (s.start, s.end));
+    let mut syntax = Covering::new(syntax_spans, |s| (s.start, s.end));
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a >= b {
+            continue;
+        }
+        let emph = emphasis.find(a, b, |s| s.emphasized).is_some();
+        let syn_kind = syntax
+            .find(a, b, |_| true)
+            .map(|s| s.kind)
+            .unwrap_or(SyntaxTokenKind::Plain);
+
+        let mut style =
+            Style::default()
+                .fg(t.syntax_color(syn_kind))
+                .bg(if emph { emph_bg } else { base_bg });
+        if emph {
+            style = style.add_modifier(emph_mod);
+        }
+        out.push(Span::styled(text[a..b].to_string(), style));
+    }
+    out
+}
+
+/// The heading of a comment card: its tag and state. The body and the replies are rows of
+/// their own under it.
+fn render_inline_comment(comment: &ReviewComment, t: &TuiTheme, width: u16) -> Line<'static> {
+    let tag_color = t.tag_color(comment.tag);
+    let state_color = match comment.state {
+        CommentState::Open => t.warn,
+        CommentState::Addressed => t.info,
+        CommentState::Resolved => t.good,
+    };
+    let line = Line::from(vec![
+        Span::styled("  ● ", Style::default().fg(tag_color).bg(t.comment_bg)),
+        Span::styled(
+            format!("[{}]", comment.tag.as_str().to_uppercase()),
+            Style::default()
+                .fg(tag_color)
+                .bg(t.comment_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" ({})", comment.state.as_str()),
+            Style::default().fg(state_color).bg(t.comment_bg),
+        ),
+    ]);
+    comment_view::fill(line, Style::default().bg(t.comment_bg), width)
+}
+
+fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let t = &model.tui_theme;
+    let active = model.focus == FocusPane::Inspector;
+    let tab_title = match model.inspector_tab {
+        InspectorTab::AstSymbols => " Side panel: [AST Symbols] ",
+        InspectorTab::Comments => " Side panel: [Comments] ",
+        InspectorTab::PrAndIssues => " Side panel: [PR & Jira] ",
+        InspectorTab::Assistant => " Side panel: [Assistant] ",
+    };
+    let block = Block::default()
+        .title(tab_title)
+        .borders(Borders::ALL)
+        .style(t.panel_style())
+        .border_style(t.border_style(active));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let tab_style = |tab: InspectorTab| {
+        if model.inspector_tab == tab {
+            t.badge_style()
+        } else {
+            Style::default().fg(t.muted)
+        }
+    };
+    let tabs = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(" AST ", tab_style(InspectorTab::AstSymbols)),
+        Span::raw(" "),
+        Span::styled(" Comments ", tab_style(InspectorTab::Comments)),
+        Span::raw(" "),
+        Span::styled(" PR & Jira ", tab_style(InspectorTab::PrAndIssues)),
+        Span::raw(" "),
+        Span::styled(" AI ", tab_style(InspectorTab::Assistant)),
+    ]);
+    // The tab row stays pinned; only the list below it scrolls.
+    let tabs_area = Rect {
+        height: inner.height.min(1),
+        ..inner
+    };
+    let body = Rect {
+        y: inner.y.saturating_add(1),
+        height: inner.height.saturating_sub(1),
+        ..inner
+    };
+    frame.render_widget(Paragraph::new(tabs).style(t.panel_style()), tabs_area);
+    if model.inspector_tab == InspectorTab::Assistant {
+        // The assistant tab manages its own wrapping and scrolling below the tab bar.
+        if body.height > 0 {
+            render_assistant_tab(model, frame, body);
+        }
+        return;
+    }
+    if model.inspector_tab == InspectorTab::AstSymbols {
+        // The symbols tab pins its filter row and builds only the rows in view.
+        if body.height > 0 {
+            render_symbols_tab(model, frame, area, body);
+        }
+        return;
+    }
+    if model.inspector_tab == InspectorTab::PrAndIssues {
+        // The PR tab lays its rows out itself and scrolls by rows.
+        render_pr_tab(model, frame, area, body);
+        return;
+    }
+    if model.inspector_tab == InspectorTab::Comments {
+        // Each comment is a card of rows; only the rows in view are built.
+        render_comments_tab(model, frame, area, body);
+    }
+}
+
+/// Cells the body of a comment is indented by in the Comments tab, and the body of a reply.
+const TAB_BODY_INDENT: usize = 3;
+const TAB_REPLY_INDENT: usize = 5;
+
+/// One row of a comment card in the Comments tab.
+enum CardRow<'a> {
+    Heading(&'a ReviewComment),
+    /// Where the comment is, under its heading.
+    Location(&'a ReviewComment),
+    Text {
+        body: &'a str,
+        line: usize,
+        indent: usize,
+    },
+    Reply(&'a glintdiff_core::store::CommentReply),
+}
+
+/// The Comments tab: a card per comment, its heading (tag, state, where it is) the row the
+/// cursor rests on, then its body and its replies as Markdown. Each body was laid out once
+/// for the panel's width; only the rows in view are built.
+fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, body: Rect) {
+    let t = model.tui_theme;
+    let active = model.focus == FocusPane::Inspector;
+    let viewport = usize::from(body.height);
+    if viewport == 0 {
+        return;
+    }
+    if model.all_comments.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                " No comments yet (press c)",
+                Style::default().fg(t.muted),
+            ))
+            .style(t.panel_style()),
+            body,
+        );
+        return;
+    }
+    let layout = |indent: usize| comment_view::BodyLayout {
+        width: body.width.saturating_sub(indent as u16 + 1).max(1),
+        links: comment_view::link_display(model.links.enabled),
+        surface: crate::markdown_view::MdSurface::Panel,
+        theme: &t,
+        known: &model.external.links,
+    };
+    // How many rows each card takes, and where the card under the cursor starts and ends.
+    let rows_of = |c: &ReviewComment| {
+        let text = |body: &str, indent| {
+            comment_view::body_lines(&model.comment_bodies, body, layout(indent)).len()
+        };
+        2 + text(&c.body, TAB_BODY_INDENT)
+            + c.replies
+                .iter()
+                .map(|r| 1 + text(&r.body, TAB_REPLY_INDENT))
+                .sum::<usize>()
+    };
+    let heights: Vec<usize> = model.all_comments.iter().map(rows_of).collect();
+    let total: usize = heights.iter().sum();
+    let cursor = model.inspector_cursor.min(heights.len() - 1);
+    let card_start: usize = heights[..cursor].iter().sum();
+    let card_end = card_start + heights[cursor];
+    let scroll = model
+        .comments_tab
+        .scroll_for(cursor, card_start..card_end, viewport);
+
+    // Whether a comment's file has left the review's changes.
+    let comment_outdated = |c: &ReviewComment| {
+        use glintdiff_core::comment_location::{AnchorState, anchor_state};
+        anchor_state(c, |p: &str| model.entries.iter().any(|e| e.stat.path == p))
+            == AnchorState::NotInChanges
+    };
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(viewport);
+    let mut row = 0;
+    'cards: for (idx, c) in model.all_comments.iter().enumerate() {
+        if row + heights[idx] <= scroll {
+            row += heights[idx];
+            continue;
+        }
+        let count = |body: &str, indent| {
+            comment_view::body_lines(&model.comment_bodies, body, layout(indent)).len()
+        };
+        let mut card = vec![CardRow::Heading(c), CardRow::Location(c)];
+        card.extend(
+            (0..count(&c.body, TAB_BODY_INDENT)).map(|line| CardRow::Text {
+                body: c.body.as_str(),
+                line,
+                indent: TAB_BODY_INDENT,
+            }),
+        );
+        for reply in &c.replies {
+            card.push(CardRow::Reply(reply));
+            card.extend(
+                (0..count(&reply.body, TAB_REPLY_INDENT)).map(|line| CardRow::Text {
+                    body: reply.body.as_str(),
+                    line,
+                    indent: TAB_REPLY_INDENT,
+                }),
+            );
+        }
+        for card_row in card {
+            if row >= scroll + viewport {
+                break 'cards;
+            }
+            if row >= scroll {
+                let y = body.y + (row - scroll) as u16;
+                let line = match card_row {
+                    CardRow::Heading(c) => {
+                        // A comment whose file is not among the changes says so here, where
+                        // there is room; its place has the row under it.
+                        let marker = if comment_outdated(c) {
+                            " · not in this diff"
+                        } else {
+                            ""
+                        };
+                        let line = Line::from(vec![
+                            Span::styled(
+                                format!(" [{}] ", c.tag.as_str()),
+                                Style::default()
+                                    .fg(t.tag_color(c.tag))
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("({})", c.state.as_str()),
+                                Style::default().fg(t.muted),
+                            ),
+                            Span::styled(marker, Style::default().fg(t.warn)),
+                        ]);
+                        if active && idx == cursor {
+                            fill_row(line, t.cursor_style(), body.width)
+                        } else {
+                            line
+                        }
+                    }
+                    CardRow::Text {
+                        body: text,
+                        line,
+                        indent,
+                    } => {
+                        let lines =
+                            comment_view::body_lines(&model.comment_bodies, text, layout(indent));
+                        match lines.get(line) {
+                            Some(laid_out) => {
+                                for link in &laid_out.links {
+                                    let x = body
+                                        .x
+                                        .saturating_add(indent as u16)
+                                        .saturating_add(link.start);
+                                    model.links.place(x, y, &link.text, &link.url);
+                                }
+                                model.links.mark_foreign(Rect {
+                                    y,
+                                    height: 1,
+                                    ..body
+                                });
+                                let mut spans = vec![Span::raw(" ".repeat(indent))];
+                                spans.extend(laid_out.line.spans.iter().cloned());
+                                Line::from(spans)
+                            }
+                            None => Line::default(),
+                        }
+                    }
+                    CardRow::Location(c) => {
+                        let room = usize::from(body.width).saturating_sub(TAB_BODY_INDENT + 1);
+                        Line::from(vec![
+                            Span::raw(" ".repeat(TAB_BODY_INDENT)),
+                            Span::styled(
+                                glintdiff_core::comment_location::location_label_within(c, room),
+                                Style::default().fg(if comment_outdated(c) {
+                                    t.muted
+                                } else {
+                                    t.info
+                                }),
+                            ),
+                        ])
+                    }
+                    CardRow::Reply(reply) => Line::from(vec![
+                        Span::styled("   ↳ ", Style::default().fg(t.muted)),
+                        Span::styled(
+                            reply.author_name.clone(),
+                            Style::default()
+                                .fg(t.ink_secondary)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" ({})", reply.author_kind.as_str()),
+                            Style::default().fg(t.muted),
+                        ),
+                    ]),
+                };
+                visible.push(line);
+            }
+            row += 1;
+        }
+    }
+    frame.render_widget(Paragraph::new(visible).style(t.panel_style()), body);
+    render_scrollbar(frame, &t, border_track(area, body), total, viewport, scroll);
+}
+
+fn render_footer(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let t = &model.tui_theme;
+    let text = if let Some(ref msg) = model.status_message {
+        msg.clone()
+    } else {
+        format!(
+            " j/k:move  Tab:pane  v:review  x:hunk  c:comment  m:mode  /:jump  i:side panel  s:split  T:theme({})  ,:settings  ?:help  q:quit",
+            model.theme.short_label()
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(Line::styled(text, t.bar_style())).style(t.bar_style()),
+        area,
+    );
+}
+
+fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
+    if let Overlay::Settings(ref settings) = model.overlay {
+        render_settings_overlay(model, settings, frame, area);
+        return;
+    }
+
+    if let Overlay::OpenPullRequest {
+        input,
+        error,
+        fetching,
+    } = &model.overlay
+    {
+        render_open_pull_request(
+            model,
+            frame,
+            area,
+            input,
+            error.as_deref(),
+            fetching.as_deref(),
+        );
+        return;
+    }
+
+    let t = &model.tui_theme;
+    let popup = centered_rect(72, 65, area);
+    frame.render_widget(Clear, popup);
+
+    match &model.overlay {
+        Overlay::None | Overlay::Settings(_) | Overlay::OpenPullRequest { .. } => {}
+        Overlay::CrashReport { scroll } => {
+            crate::crash_view::render(model, frame, centered_rect(84, 80, area), *scroll);
+        }
+        Overlay::AssistantPrompt { input, quick } => {
+            render_assistant_prompt(model, frame, popup, input, *quick);
+        }
+        Overlay::Help => {
+            let block = Block::default()
+                .title(" GlintDiff Keymap (? or Esc to close) ")
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.border_focus));
+            let lines = vec![
+                Line::raw(
+                    " Navigation:   j/k Up/Down   gg/G Top/Bottom   Ctrl-d/u Half-page   n/p Next/Prev hunk",
+                ),
+                Line::raw(
+                    "               h/l Collapse / expand a group or folder, go to the pane beside   Enter / Space Activate row",
+                ),
+                Line::raw(
+                    " Code nav:     gd / Ctrl-] Go to definition   K Peek definition   Ctrl-o/i Jump back/forward",
+                ),
+                Line::raw(
+                    " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel   ] Switch tab",
+                ),
+                Line::raw(
+                    " Review:       v Toggle file Reviewed   V Cycle file status   x Toggle hunk Reviewed   X Flag hunk",
+                ),
+                Line::raw(
+                    " Diff view:    s Layout (Auto/Split/Unified)   w Ignore whitespace   W Soft wrap   E +20 ctx   F Full",
+                ),
+                Line::raw(
+                    " File view:    O Diff / Source   M Source / Preview (Markdown, images)   L Load large file",
+                ),
+                Line::raw(
+                    " Images:       I Compare a changed image (Side by side / Flip / Difference)   < / > Old / new in Flip",
+                ),
+                Line::raw(
+                    " Navigator:    t Cycle Triage/Tree/Flat   a Changed / All files   u Unreviewed only   f Flagged/Stale only",
+                ),
+                Line::raw(
+                    " Actions:      c New inline comment   m Diff mode switcher   / Fuzzy jump (files & AST)   T Theme picker",
+                ),
+                Line::raw(
+                    "               , Settings panel   e Open in $EDITOR   r Reload Git refs & working tree   q Quit",
+                ),
+                Line::raw(
+                    "               ! Crash report of the last run, when there is one (y Copy  o Report on GitHub  d Dismiss)",
+                ),
+                Line::raw(
+                    " Comments tab: Enter Jump to the comment   R Resolve   o Reopen the selected comment",
+                ),
+                Line::raw(
+                    " Fuzzy jump:   ↑/↓, Tab/Shift-Tab or Ctrl-n/p Move the selection   Enter Jump   Esc Close",
+                ),
+                Line::raw(
+                    " Providers:    S Sync GitHub PR & Atlassian Jira/Confluence   P Publish PR review (confirm modal)",
+                ),
+                Line::raw(
+                    "               # Open a pull request by number or URL (reviewed without checking it out)",
+                ),
+                Line::raw(
+                    " AST Symbols:  Enter Jump to symbol   / Filter the list (fn: struct: by kind)   Esc Clear filter",
+                ),
+                Line::raw(
+                    " PR & issues:  Enter Open link in browser   y Copy link   * Pin as primary issue   - No primary issue",
+                ),
+                Line::raw(
+                    " Assistant:    A Ask (Tab: quick actions)   Enter Accept draft / jump to citation   x Dismiss draft   Esc Stop   C Clear",
+                ),
+                Line::raw(
+                    " In Settings:  d Reset setting to default   u Revert to saved   D Reset section   R Reset all   s Save",
+                ),
+                Line::raw(
+                    "               Issue tracker patterns: Enter Edit / add / import   ←/→ Numeric or alphanumeric   d Remove (asks first)",
+                ),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .style(t.surface_style())
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
+        Overlay::ModeSwitcher { selected, options } => {
+            let block = Block::default()
+                .title(" Diff Mode Switcher (Enter to select, Esc to cancel) ")
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.accent_secondary));
+            let lines: Vec<Line<'_>> = options
+                .iter()
+                .enumerate()
+                .map(|(i, (label, _))| {
+                    let prefix = if i == *selected { " ▸ " } else { "   " };
+                    // A commit subject may name issues: they are links here too.
+                    let mut spans = vec![Span::raw(prefix)];
+                    spans.extend(linked_spans(model, label, Style::default()));
+                    // A subject too long for the popup is clipped: its link is dropped.
+                    let mut l = unlink_clipped(Line::from(spans), popup.width.saturating_sub(2));
+                    if i == *selected {
+                        l = fill_row(
+                            l,
+                            t.cursor_style().fg(t.ink).add_modifier(Modifier::BOLD),
+                            popup.width.saturating_sub(2),
+                        );
+                    }
+                    l
+                })
+                .collect();
+            frame.render_widget(
+                Paragraph::new(lines).style(t.surface_style()).block(block),
+                popup,
+            );
+        }
+        Overlay::ThemePicker {
+            selected, options, ..
+        } => {
+            let block = Block::default()
+                .title(format!(
+                    " Theme Picker ({}/{}) — j/k: preview, Enter: apply, Esc: revert ",
+                    selected.saturating_add(1).min(options.len()),
+                    options.len()
+                ))
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.border_focus));
+            let list_area = block.inner(popup);
+            let visible_h = list_area.height as usize;
+            let scroll = scroll_to_show(*selected, visible_h);
+            let end = (scroll + visible_h).min(options.len());
+            let lines: Vec<Line<'_>> = options[scroll.min(end)..end]
+                .iter()
+                .enumerate()
+                .map(|(offset, (id, label))| {
+                    let i = scroll + offset;
+                    let prefix = if i == *selected { " ▸ " } else { "   " };
+                    let mut l = Line::from(vec![
+                        Span::raw(prefix),
+                        Span::styled(label.clone(), Style::default().fg(t.ink)),
+                        Span::styled(format!("  ({id})"), Style::default().fg(t.muted)),
+                    ]);
+                    if i == *selected {
+                        l = fill_row(
+                            l,
+                            t.cursor_style().add_modifier(Modifier::BOLD),
+                            list_area.width,
+                        );
+                    }
+                    l
+                })
+                .collect();
+            frame.render_widget(
+                Paragraph::new(lines).style(t.surface_style()).block(block),
+                popup,
+            );
+            render_scrollbar(
+                frame,
+                t,
+                border_track(popup, list_area),
+                options.len(),
+                visible_h,
+                scroll,
+            );
+        }
+        Overlay::FuzzyJump {
+            query,
+            selected,
+            items,
+        } => {
+            let block = Block::default()
+                .title(" Fuzzy Jump — Files & Changed AST Symbols (↑↓/Tab move, Enter jump, Esc close) ")
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.border_focus));
+            let mut lines = vec![Line::from(vec![
+                Span::styled(
+                    " > ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(query.clone(), Style::default().fg(t.ink)),
+                Span::styled("_", Style::default().fg(t.accent)),
+            ])];
+            lines.push(Line::styled(
+                " ────────────────────────────────────────────────",
+                Style::default().fg(t.border),
+            ));
+            // The query and rule rows stay pinned above the scrolling result list.
+            let inner = block.inner(popup);
+            let list_area = Rect {
+                y: inner.y.saturating_add(2),
+                height: inner.height.saturating_sub(2),
+                ..inner
+            };
+            let visible_h = list_area.height as usize;
+            let scroll = scroll_to_show(*selected, visible_h);
+            let end = (scroll + visible_h).min(items.len());
+            for (offset, item) in items[scroll.min(end)..end].iter().enumerate() {
+                let i = scroll + offset;
+                let mut l = Line::from(vec![
+                    Span::raw(if i == *selected { " ▸ " } else { "   " }),
+                    Span::styled(item.label.clone(), Style::default().fg(t.ink)),
+                    Span::styled(format!("  {}", item.detail), Style::default().fg(t.muted)),
+                ]);
+                if i == *selected {
+                    l = fill_row(l, t.cursor_style(), list_area.width);
+                }
+                lines.push(l);
+            }
+            frame.render_widget(
+                Paragraph::new(lines).style(t.surface_style()).block(block),
+                popup,
+            );
+            render_scrollbar(
+                frame,
+                t,
+                border_track(popup, list_area),
+                items.len(),
+                visible_h,
+                scroll,
+            );
+        }
+        Overlay::CommentComposer {
+            path,
+            start_line,
+            tag,
+            body,
+            ..
+        } => {
+            let anchor = match (path, start_line) {
+                (Some(p), Some(l)) => format!("{p}:{l}"),
+                (Some(p), None) => p.clone(),
+                _ => "branch".to_string(),
+            };
+            let tag_color = t.tag_color(*tag);
+            let block = Block::default()
+                .title(format!(
+                    " New Review Comment @ {anchor} (Tab: tag, Enter: save, Esc: cancel) "
+                ))
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(tag_color));
+            let lines = vec![
+                Line::from(vec![
+                    Span::raw(" Tag: "),
+                    Span::styled(
+                        format!("[{}]", tag.as_str().to_uppercase()),
+                        Style::default().fg(tag_color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  (press Tab to cycle)", Style::default().fg(t.muted)),
+                ]),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(body.clone(), Style::default().fg(t.ink)),
+                    Span::styled("█", Style::default().fg(t.accent)),
+                ]),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .style(t.surface_style())
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
+        Overlay::PublishReview {
+            pr_number,
+            pr_title,
+            verdict,
+            summary_body,
+            draft_inline_count,
+        } => {
+            let verdict_color = match verdict {
+                glintdiff_core::providers::ReviewVerdict::Approve => t.good,
+                glintdiff_core::providers::ReviewVerdict::RequestChanges => t.crit,
+                glintdiff_core::providers::ReviewVerdict::Comment => t.info,
+            };
+            let block = Block::default()
+                .title(format!(
+                    " Confirm Publish Review -> PR #{pr_number} (Tab: verdict, Enter: publish, Esc: cancel) "
+                ))
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(verdict_color));
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(" Target PR: ", Style::default().fg(t.muted)),
+                    Span::styled(
+                        format!("#{pr_number} — {pr_title}"),
+                        Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Verdict:   ", Style::default().fg(t.muted)),
+                    Span::styled(
+                        format!("[{}]", verdict.label().to_uppercase()),
+                        Style::default()
+                            .fg(verdict_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  (Tab to cycle)", Style::default().fg(t.muted)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Drafts:    ", Style::default().fg(t.muted)),
+                    Span::styled(
+                        format!("{draft_inline_count} open inline comment(s) will be attached"),
+                        Style::default().fg(t.warn),
+                    ),
+                ]),
+                Line::raw(""),
+                Line::styled(
+                    " Summary body (optional):",
+                    Style::default().fg(t.ink_secondary),
+                ),
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(summary_body.clone(), Style::default().fg(t.ink)),
+                    Span::styled("█", Style::default().fg(t.accent)),
+                ]),
+                Line::raw(""),
+                Line::styled(
+                    " Press Enter to publish to GitHub, or Esc to keep everything local.",
+                    Style::default().fg(t.muted),
+                ),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .style(t.surface_style())
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
+        Overlay::DefinitionPicker {
+            query_name,
+            matches,
+            selected,
+            peek_only,
+        } => {
+            let action = if *peek_only { "peek" } else { "jump" };
+            let block = Block::default()
+                .title(format!(
+                    " Definitions for `{query_name}` ({}/{}) — Enter: {action}, e: $EDITOR, Esc: close ",
+                    selected.saturating_add(1).min(matches.len()),
+                    matches.len()
+                ))
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.border_focus));
+            let list_area = block.inner(popup);
+            let visible_h = list_area.height as usize;
+            let scroll = scroll_to_show(*selected, visible_h);
+            let end = (scroll + visible_h).min(matches.len());
+            let lines: Vec<Line<'_>> = matches[scroll.min(end)..end]
+                .iter()
+                .enumerate()
+                .map(|(offset, m)| {
+                    let i = scroll + offset;
+                    let prefix = if i == *selected { " ▸ " } else { "   " };
+                    let badge = if m.is_changed_file {
+                        "[diff]"
+                    } else {
+                        "[repo]"
+                    };
+                    let mut spans = vec![
+                        Span::raw(prefix),
+                        Span::styled(
+                            format!("{} ", m.kind.short_label()),
+                            Style::default().fg(t.accent),
+                        ),
+                        Span::styled(
+                            m.qualified_name(),
+                            Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("  {}:{} ", m.path, m.line),
+                            Style::default().fg(t.ink_secondary),
+                        ),
+                        Span::styled(badge, Style::default().fg(t.muted)),
+                    ];
+                    if let Some(sig) = &m.signature {
+                        spans.push(Span::styled(
+                            format!("  {}", truncate_to_chars(sig, 42)),
+                            Style::default().fg(t.muted),
+                        ));
+                    }
+                    let mut line = Line::from(spans);
+                    if i == *selected {
+                        line = fill_row(line, t.cursor_style(), list_area.width);
+                    }
+                    line
+                })
+                .collect();
+            frame.render_widget(
+                Paragraph::new(lines).style(t.surface_style()).block(block),
+                popup,
+            );
+            render_scrollbar(
+                frame,
+                t,
+                border_track(popup, list_area),
+                matches.len(),
+                visible_h,
+                scroll,
+            );
+        }
+        Overlay::DefinitionPeek { snippet, scroll } => {
+            let sym = &snippet.symbol;
+            let origin_tag = if sym.is_changed_file {
+                "diff file — Enter: jump, e: $EDITOR, Esc: close"
+            } else {
+                "repo file (read-only) — e: $EDITOR, Esc: close"
+            };
+            let block = Block::default()
+                .title(format!(
+                    " Peek: {} ({}:{}) — {origin_tag} ",
+                    sym.qualified_name(),
+                    snippet.path,
+                    snippet.target_line
+                ))
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.border_focus));
+
+            let mut out: Vec<Line<'static>> = Vec::new();
+            out.push(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", sym.kind.short_label()),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    sym.qualified_name(),
+                    Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "  ({}:{}, {})",
+                        snippet.path,
+                        snippet.target_line,
+                        sym.origin.short_label()
+                    ),
+                    Style::default().fg(t.muted),
+                ),
+            ]));
+            if let Some(doc) = &sym.doc_comment {
+                for doc_line in doc.lines().take(3) {
+                    out.push(Line::styled(
+                        format!(" // {doc_line}"),
+                        Style::default().fg(t.syn_comment),
+                    ));
+                }
+            }
+            out.push(Line::styled(
+                " ────────────────────────────────────────────────────────────",
+                Style::default().fg(t.border),
+            ));
+
+            if snippet.truncated {
+                out.push(Line::styled(
+                    " (File truncated or binary — press e to open in $EDITOR)",
+                    Style::default().fg(t.warn),
+                ));
+            } else {
+                let start_idx = (*scroll).min(snippet.lines.len());
+                for (offset, text) in snippet.lines[start_idx..].iter().enumerate() {
+                    let idx = start_idx + offset;
+                    let line_no = snippet.start_line + idx as u32;
+                    let is_target = line_no == snippet.target_line;
+                    let gutter_style = if is_target {
+                        Style::default()
+                            .fg(t.accent)
+                            .bg(t.hunk_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(t.muted)
+                    };
+                    let mut spans = vec![Span::styled(
+                        format!("{}{:>4} │ ", if is_target { "▸" } else { " " }, line_no),
+                        gutter_style,
+                    )];
+                    let syn = snippet
+                        .syntax_spans
+                        .get(idx)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let bg = if is_target { t.hunk_bg } else { t.bg };
+                    spans.extend(build_highlighted_code_spans(
+                        text,
+                        &[],
+                        syn,
+                        bg,
+                        bg,
+                        None,
+                        t,
+                    ));
+                    out.push(Line::from(spans));
+                }
+            }
+
+            frame.render_widget(
+                Paragraph::new(out).style(t.surface_style()).block(block),
+                popup,
+            );
+        }
+    }
+}
+
+/// Paints `style` across a whole row. Spans keep their own backgrounds over a line-level
+/// style, so the style is patched into every span and the row is padded to `width`.
+pub(crate) fn fill_row<'a>(mut line: Line<'a>, style: Style, width: u16) -> Line<'a> {
+    for span in &mut line.spans {
+        span.style = span.style.patch(style);
+    }
+    let used = line.width();
+    let width = width as usize;
+    if used < width {
+        line.spans
+            .push(Span::styled(" ".repeat(width - used), style));
+    }
+    line.style(style)
+}
+
+/// First visible row of a list whose scroll position follows its cursor.
+pub(crate) fn scroll_to_show(cursor: usize, viewport: usize) -> usize {
+    if viewport > 0 && cursor >= viewport {
+        cursor + 1 - viewport
+    } else {
+        0
+    }
+}
+
+/// The stretch of a block's right border that runs alongside `content`.
+pub(crate) fn border_track(block_area: Rect, content: Rect) -> Rect {
+    Rect {
+        x: block_area.right().saturating_sub(1),
+        y: content.y,
+        width: 1,
+        height: content.height,
+    }
+}
+
+/// Draws a vertical scrollbar on `track` when `total` rows do not fit in `viewport`.
+/// Costs one column of cells, independent of `total`.
+pub(crate) fn render_scrollbar(
+    frame: &mut Frame<'_>,
+    t: &TuiTheme,
+    track: Rect,
+    total: usize,
+    viewport: usize,
+    scroll: usize,
+) {
+    if total <= viewport || track.is_empty() {
+        return;
+    }
+    let max_scroll = total - viewport;
+    // The thumb reaches the end of the track exactly when the last row is in view.
+    let mut state = ScrollbarState::new(max_scroll + 1)
+        .position(scroll.min(max_scroll))
+        .viewport_content_length(viewport);
+    let (track_style, thumb_style) = if t.no_color {
+        (
+            Style::default().add_modifier(Modifier::DIM),
+            Style::default(),
+        )
+    } else {
+        (
+            Style::default().fg(t.border),
+            Style::default().fg(t.border_focus),
+        )
+    };
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("█")
+        .track_style(track_style)
+        .thumb_style(thumb_style);
+    frame.render_stateful_widget(scrollbar, track, &mut state);
+}
+
+/// What changed in a navigator row, after its name: the line counts of a file, the short
+/// ids of a submodule pointer (`abc1234..def5678`), or both for a file that shares its path
+/// with one. `room` is the width left for it: where both ids of a moved pointer do not fit,
+/// the row names the new one only (`..def5678`).
+fn change_spans(stat: &FileChangeStat, t: &TuiTheme, room: usize) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut used = 0;
+    if !stat.has_counts() {
+        // The line counts are on their way: one mark where they will be.
+        return vec![Span::styled(" …", Style::default().fg(t.muted))];
+    }
+    if !stat.is_submodule() {
+        let added = format!(" +{}", stat.additions);
+        let deleted = format!(" -{}", stat.deletions);
+        used = added.len() + deleted.len();
+        spans.push(Span::styled(added, Style::default().fg(t.add_sign)));
+        spans.push(Span::styled(deleted, Style::default().fg(t.del_sign)));
+    }
+    if let Some(pointer) = &stat.submodule {
+        let ids = pointer.compact();
+        let ids = if used + 1 + ids.len() <= room {
+            ids
+        } else {
+            pointer.compact_short()
+        };
+        spans.push(Span::styled(format!(" {ids}"), Style::default().fg(t.info)));
+    }
+    spans
+}
+
+fn short_file_label(path: &str, max_chars: usize) -> String {
+    if max_chars == 0 || path.chars().count() <= max_chars {
+        return path.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail: String = path
+        .chars()
+        .rev()
+        .take(keep)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
+fn truncate_to_chars(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// The "Open pull request" prompt (`#`): the input, or the fetch in progress, and what went
+/// wrong with the last attempt.
+fn render_open_pull_request(
+    model: &AppModel,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    input: &str,
+    error: Option<&str>,
+    fetching: Option<&str>,
+) {
+    let t = &model.tui_theme;
+    let width = area.width.saturating_sub(4).min(78);
+    let inner_width = usize::from(width.saturating_sub(4)).max(1);
+    let muted = Style::default().fg(t.muted);
+
+    let mut lines = vec![
+        Line::styled(
+            " Review a pull request without checking it out. Your working tree,",
+            Style::default().fg(t.ink_secondary),
+        ),
+        Line::styled(
+            " branches and HEAD stay exactly as they are.",
+            Style::default().fg(t.ink_secondary),
+        ),
+        Line::raw(""),
+    ];
+    let title = match fetching {
+        Some(reference) => {
+            lines.push(Line::from(vec![
+                Span::styled(" ◔ ", Style::default().fg(t.info)),
+                Span::styled(
+                    format!("Fetching pull request {reference}..."),
+                    Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                " Looking it up at its host and fetching its commits. Esc stops.",
+                muted,
+            ));
+            " Open pull request (Esc: stop) "
+        }
+        None => {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    " > ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{input}▏"),
+                    Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                " Its number (123), owner/repo#123, or its URL.",
+                muted,
+            ));
+            " Open pull request (Enter: open · Esc: cancel) "
+        }
+    };
+    if let Some(error) = error {
+        lines.push(Line::raw(""));
+        // Wrapped here rather than by the widget, so the popup can be sized to fit it.
+        for (i, chunk) in wrap_words(error, inner_width.saturating_sub(4))
+            .into_iter()
+            .enumerate()
+        {
+            let prefix = if i == 0 { " ✗ " } else { "   " };
+            lines.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(t.crit)),
+                Span::styled(chunk, Style::default().fg(t.crit)),
+            ]));
+        }
+    }
+
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .style(t.surface_style())
+        .border_style(Style::default().fg(if error.is_some() {
+            t.crit
+        } else {
+            t.border_focus
+        }));
+    frame.render_widget(
+        Paragraph::new(lines).style(t.surface_style()).block(block),
+        popup,
+    );
+}
+
+/// Breaks `text` into lines of at most `width` characters at spaces. A word longer than a line
+/// is cut.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word.to_string();
+        loop {
+            let used = current.chars().count();
+            let needed = word.chars().count() + usize::from(used > 0);
+            if used + needed <= width {
+                if used > 0 {
+                    current.push(' ');
+                }
+                current.push_str(&word);
+                break;
+            }
+            if used > 0 {
+                lines.push(std::mem::take(&mut current));
+                continue;
+            }
+            // The word alone does not fit: cut it.
+            let head: String = word.chars().take(width).collect();
+            word = word.chars().skip(width).collect();
+            lines.push(head);
+            if word.is_empty() {
+                break;
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The span found for every piece is the one a search of all spans finds, whether the
+    /// spans are in order (followed with a cursor) or not (searched).
+    #[test]
+    fn covering_spans_are_found_as_a_search_finds_them() {
+        type Bounds = (usize, usize);
+        let bounds: fn(&Bounds) -> Bounds = |s| *s;
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        for round in 0..2_000 {
+            let mut spans: Vec<Bounds> = Vec::new();
+            let mut at = 0;
+            for _ in 0..next(8) {
+                let start = at + next(4);
+                let end = start + next(5);
+                spans.push((start, end));
+                at = end;
+            }
+            if round % 3 == 0 && spans.len() > 1 {
+                // Out of order, overlapping or inverted: the search path.
+                let i = next(spans.len());
+                spans[i] = (next(20), next(20));
+            }
+            let mut cuts: Vec<usize> = spans.iter().flat_map(|s| [s.0, s.1]).collect();
+            cuts.extend([0, 40]);
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut covering = Covering::new(&spans, bounds);
+            for pair in cuts.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let keep = |s: &Bounds| s.0.is_multiple_of(2);
+                let searched = spans.iter().find(|s| keep(s) && s.0 <= a && s.1 >= b);
+                assert_eq!(covering.find(a, b, keep), searched, "{spans:?} {a}..{b}");
+            }
+        }
+    }
+
+    /// A line with a span for every other byte takes time in proportion to its length.
+    #[test]
+    fn a_line_of_many_spans_is_built_in_linear_time() {
+        let t = TuiTheme::from_core(
+            &glintdiff_core::theme::Theme::dark(),
+            crate::theme::ColorSupport::TrueColor,
+        );
+        let line = "\"\"".repeat(300_000);
+        let spans: Vec<SyntaxSpan> = (0..300_000)
+            .map(|i| SyntaxSpan {
+                start: i * 2,
+                end: i * 2 + 2,
+                kind: SyntaxTokenKind::String,
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let built = build_highlighted_code_spans(&line, &[], &spans, t.bg, t.bg, None, &t);
+        assert_eq!(built.len(), 300_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+}

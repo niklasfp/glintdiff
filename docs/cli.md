@@ -1,0 +1,83 @@
+# Command line
+
+`glintdiff` is the terminal UI, the subcommands and the MCP server in one executable;
+`glintdiff-gui` is the desktop app. Both take the same switches to choose what to review.
+
+- [Commands](#commands)
+- [Switches](#switches)
+
+## Commands
+
+Run bare, `glintdiff` opens the terminal UI. The subcommands are `summary`, `export`, `sync`,
+`autolink`, `issue`, `ask`, `review` and `mcp`; `glintdiff <command> --help` lists the options
+of each.
+
+```bash
+# Launch the interactive terminal UI in the current repository
+glintdiff
+
+# Launch the native GPU desktop app
+glintdiff-gui
+
+# Review against a specific base ref or diff mode (the same switches work with glintdiff-gui)
+glintdiff --base main --mode branch          # merge-base(base, HEAD) -> Working Tree (default)
+glintdiff --mode committed                   # merge-base(base, HEAD) -> HEAD
+glintdiff --mode uncommitted                 # HEAD -> Working Tree
+glintdiff --mode commit --commit HEAD~1      # single commit
+glintdiff --mode since-last-review           # per-file interdiff since last review pass
+glintdiff-gui --mode commit --commit HEAD~1  # the same single-commit review in the desktop app
+
+# Review a pull request without checking it out (the same switch works with glintdiff-gui)
+glintdiff --pr 123                                     # a pull request of this repository's GitHub remote
+glintdiff --pr https://github.com/owner/repo/pull/123  # by URL; /files, ?query and #fragment are fine
+glintdiff --pr owner/repo#123 summary                  # with any subcommand
+
+# Print branch review progress and triage breakdown (supports --json)
+glintdiff summary
+glintdiff summary --json
+
+# Export open review feedback as Markdown, an actionable AI prompt, or JSON
+glintdiff export --format ai-prompt
+glintdiff export --format markdown --output review.md
+
+# Issue tracker patterns (autolink references), stored per repository in .git/glintdiff.db
+glintdiff autolink add PROJ- 'https://jira.example.com/browse/PROJ-<num>'
+glintdiff autolink add T- 'https://tickets.example.com/<num>' --alphanumeric
+glintdiff autolink import --github           # copy the GitHub repository's autolink references
+glintdiff autolink import autolinks.json     # or a saved `gh api repos/OWNER/REPO/autolinks`
+glintdiff autolink list
+glintdiff autolink remove T-
+
+# The issue this review belongs to, with every other reference, its link and where it was found
+glintdiff issue
+glintdiff issue pin PROJ-1234                # choose it by hand; `clear` for none, `auto` to deduce again
+
+# Start the stdio MCP server for coding-agent review handoff
+glintdiff mcp
+
+# Ask the review assistant about the branch, or have it review and propose draft comments
+glintdiff ask "Does the retry logic handle a dropped connection?" --file src/client.rs
+glintdiff review
+```
+
+`glintdiff sync` fetches the pull request and issue context of the branch from the providers
+you have configured, as `S` does in the apps. What the issue commands find and link is
+described in [Features](features.md#issue-links-and-the-reviews-issue), the assistant behind
+`ask` and `review` in [Review assistant](assistant.md).
+
+## Switches
+
+Both apps take the same switches to choose what to review, with the same values, help text and errors. With `glintdiff` they can go before or after a subcommand.
+
+| Switch | Meaning |
+| --- | --- |
+| `--repo <PATH>` | Path inside the Git repository (defaults to the current directory) |
+| `--base <REF>` | Explicit base Git ref (overrides saved per-branch base / `origin/HEAD` / `main`) |
+| `--mode <MODE>` | Initial diff mode: `branch` (default), `committed`, `uncommitted`, `commit`, `since-last-review` |
+| `--commit <REV>` | Commit to review. Required by `--mode commit` and only valid with it |
+| `--pr <PR>` | Pull request to review without checking it out: its number (`123`, `#123`), `owner/repo#123`, or its URL. See [Reviewing a pull request](pull-requests.md#reviewing-a-pull-request) |
+| `--theme <THEME>` | Color theme for this run: `auto`, a built-in preset, or a custom theme name (see [Configuration](configuration.md)) |
+
+An unknown `--mode` value, a switch without its value, and `--commit` without `--mode commit` (or the reverse) are errors in both apps. So is `--pr` with `--commit` or with `--mode commit`, `uncommitted` or `since-last-review`: a pull request is reviewed as a whole and without the working tree.
+
+Each app also has switches of its own: `glintdiff` has its subcommands, and `glintdiff-gui` has `--mcp` (serve the review tools over stdio instead of opening a window) and passes anything it does not know, such as `--snap` and `--scene`, on to Rune. `--help` lists them.

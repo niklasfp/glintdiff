@@ -1,0 +1,13 @@
+/target
+/crates/glintdiff-gui/target
+/dist
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+.env
+.glintdiff/

@@ -1,0 +1,936 @@
+//! Domain traits, normalized DTOs, and the concrete implementations for external providers
+//! (GitHub & Atlassian / Jira + Confluence).
+//!
+//! All provider results are normalized into typed structs cached in `.git/glintdiff.db`.
+//! Secrets are never stored in SQLite; write operations (`publish_review`, `reply_to_thread`)
+//! are only executed after explicit human confirmation.
+
+pub mod atlassian;
+pub mod github;
+
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::autolinks::Autolink;
+use crate::config::{AppConfig, AtlassianBackend, GitHubBackend};
+use crate::error::{CoreError, Result};
+use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
+use crate::providers::github::{
+    GitHubIssueProvider, GitHubMcpProvider, GitHubRepoRef, GitHubRestProvider, parse_github_remote,
+};
+use crate::references::{
+    IssuePin, IssueReference, IssueRoute, LinkResolver, PrimaryIssue, is_github_host, issue_route,
+    primary_issue,
+};
+use crate::store::{AnchorKind, CommentState, DiffSide, ReviewComment};
+
+/// Review verdict when explicitly publishing a review to a pull request host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    #[default]
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+impl ReviewVerdict {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Comment => Self::Approve,
+            Self::Approve => Self::RequestChanges,
+            Self::RequestChanges => Self::Comment,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comment => "Comment",
+            Self::Approve => "Approve",
+            Self::RequestChanges => "Request Changes",
+        }
+    }
+}
+
+/// Normalized CI check status attached to a pull request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiCheck {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub details_url: Option<String>,
+}
+
+impl CiCheck {
+    /// Compact status icon suitable for TUI and GUI rendering.
+    pub fn badge(&self) -> &'static str {
+        match self.conclusion.as_deref() {
+            Some("success") => "✓",
+            Some("failure" | "timed_out" | "action_required" | "error") => "✗",
+            Some("neutral" | "skipped" | "cancelled") => "–",
+            _ => match self.status.as_str() {
+                "completed" => "✓",
+                _ => "◔",
+            },
+        }
+    }
+}
+
+/// Normalized inline review thread from a PR host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub side: DiffSide,
+    pub is_resolved: bool,
+    pub comments: Vec<PrThreadComment>,
+}
+
+/// Single comment inside a `PrReviewThread`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrThreadComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Normalized Pull Request metadata cached in `pr_cache`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestInfo {
+    pub provider: String,
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub state: String,
+    pub checks: Vec<CiCheck>,
+    pub threads: Vec<PrReviewThread>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+/// A pull request looked up by its number, with what is needed to fetch it for review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestLookup {
+    pub info: PullRequestInfo,
+    /// The commit the pull request's head is at, when the host reported it.
+    pub head_sha: Option<String>,
+    /// The commit of the base branch the pull request is compared with, when the host reported
+    /// it. For a merged pull request this is the base from before the merge.
+    pub base_sha: Option<String>,
+    /// Whether the head branch lives in a fork rather than in the repository itself.
+    pub head_in_fork: bool,
+}
+
+/// Single draft comment queued for explicit human-confirmed PR publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftPrComment {
+    pub path: String,
+    pub line: u32,
+    pub side: DiffSide,
+    pub body: String,
+}
+
+/// Explicit review publication payload (never executed without human confirmation).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishReviewRequest {
+    pub pr_number: u64,
+    pub verdict: ReviewVerdict,
+    pub summary_body: String,
+    pub comments: Vec<DraftPrComment>,
+    /// The commit the line comments were written against. A review of a fetched pull request
+    /// is a snapshot: when the author has pushed since, the host must anchor the comments to
+    /// the commit that was read, not to the newest one. `None` leaves it to the host.
+    #[serde(default)]
+    pub commit_id: Option<String>,
+}
+
+/// Normalized Pull Request provider boundary (GitHub REST / `gh` CLI / GitHub MCP).
+pub trait PullRequestProvider: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+
+    /// Fetches the open/latest PR matching `branch_name`, if any.
+    fn fetch_for_branch(&self, branch_name: &str) -> Result<Option<PullRequestInfo>>;
+
+    /// Fetches the pull request with this number, whatever its state and wherever its head
+    /// branch lives. `Ok(None)` means the repository has no such pull request.
+    fn fetch_by_number(&self, number: u64) -> Result<Option<PullRequestLookup>>;
+
+    /// Publishes an explicitly confirmed review to the PR host.
+    fn publish_review(&self, request: &PublishReviewRequest) -> Result<String>;
+
+    /// Replies to an existing PR review thread after explicit human confirmation.
+    fn reply_to_thread(&self, pr_number: u64, thread_id: &str, body: &str) -> Result<String>;
+}
+
+/// Linked Confluence or specification document attached to an issue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedDocument {
+    pub title: String,
+    pub url: String,
+    pub excerpt_md: Option<String>,
+}
+
+/// Normalized issue / ticket metadata cached in `issue_cache`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueInfo {
+    pub key: String,
+    pub provider: String,
+    pub url: String,
+    pub title: String,
+    pub status: String,
+    pub description_md: String,
+    pub acceptance_criteria_md: Option<String>,
+    pub linked_docs: Vec<LinkedDocument>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+impl IssueInfo {
+    /// Whether this is a GitHub pull request rather than an issue. GitHub numbers both in one
+    /// sequence, and the fetched page address says which one a number is.
+    pub fn is_pull_request(&self) -> bool {
+        self.provider == "github" && self.url.contains("/pull/")
+    }
+
+    /// "pull request" or "issue".
+    pub fn kind_label(&self) -> &'static str {
+        if self.is_pull_request() {
+            "pull request"
+        } else {
+            "issue"
+        }
+    }
+}
+
+/// Read-only issue tracker boundary (Atlassian MCP / Jira Cloud or Data Center REST, and
+/// GitHub for a repository's own issue numbers).
+pub trait IssueTrackerProvider: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+
+    /// Fetches normalized ticket details + linked docs for an issue key (e.g. `"PROJ-123"`).
+    fn fetch_issue(&self, issue_key: &str) -> Result<Option<IssueInfo>>;
+}
+
+/// Snapshot of cached external context for the current branch session (offline-readable).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalReviewContext {
+    pub pull_request: Option<PullRequestInfo>,
+    /// The keys of `references`, in the same order.
+    pub issue_keys: Vec<String>,
+    /// Fetched details of the references that have any.
+    pub issues: Vec<IssueInfo>,
+    /// Every issue reference found in the branch name, the pull request and the commits,
+    /// highest-priority source first, each with its link and where it was found.
+    #[serde(default)]
+    pub references: Vec<IssueReference>,
+    /// The issue the review belongs to: the reviewer's pin, or the first reference.
+    #[serde(default)]
+    pub primary_issue: Option<PrimaryIssue>,
+    /// The reviewer's own choice of primary issue for this session.
+    #[serde(default)]
+    pub issue_pin: IssuePin,
+    /// Turns references in any text of this review into links.
+    #[serde(skip)]
+    pub links: LinkResolver,
+}
+
+/// One issue of a review as both frontends list it: the primary issue first, then the other
+/// references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueRow<'a> {
+    pub key: &'a str,
+    /// The link, when a pattern, the GitHub remote or a fetched issue gives one.
+    pub url: Option<&'a str>,
+    /// Where the key came from: "from the branch name", "pinned by you", or the sources of a
+    /// related reference ("commit message, PR title").
+    pub origin: String,
+    pub primary: bool,
+    /// The primary issue, chosen by the reviewer.
+    pub pinned: bool,
+    /// Title, state and description, once sync fetched them.
+    pub details: Option<&'a IssueInfo>,
+}
+
+impl ExternalReviewContext {
+    /// Puts a review's context together from its parts: the references found, the reviewer's
+    /// pin, and the issue details fetched before (`cached` looks one up by key). Works out
+    /// the primary issue, and gives a key without a pattern the link of its fetched issue.
+    pub fn assemble(
+        mut links: LinkResolver,
+        pull_request: Option<PullRequestInfo>,
+        mut references: Vec<IssueReference>,
+        issue_pin: IssuePin,
+        mut cached: impl FnMut(&str) -> Option<IssueInfo>,
+    ) -> Self {
+        let mut keys: Vec<String> = references.iter().map(|r| r.key.clone()).collect();
+        if let IssuePin::Pinned(key) = &issue_pin {
+            let pinned = links.resolve_key(key).key;
+            if !keys.contains(&pinned) {
+                keys.push(pinned);
+            }
+        }
+        let mut issues = Vec::new();
+        for key in &keys {
+            if let Some(issue) = cached(key) {
+                links.remember_url(key, &issue.url);
+                issues.push(issue);
+            }
+        }
+        for reference in references.iter_mut().filter(|r| r.url.is_none()) {
+            reference.url = links.resolve_key(&reference.key).url;
+        }
+        let primary_issue = primary_issue(&references, &issue_pin, &links);
+        Self {
+            pull_request,
+            issue_keys: references.iter().map(|r| r.key.clone()).collect(),
+            issues,
+            references,
+            primary_issue,
+            issue_pin,
+            links,
+        }
+    }
+
+    /// The references a sync fetches details for, with the provider that answers for each:
+    /// the primary issue first (pinned or deduced), then the others in priority order. A
+    /// reference no provider knows is left out, so it takes none of the `max` places.
+    pub fn fetch_plan(&self, jira_host: Option<&str>, max: usize) -> Vec<(String, IssueRoute)> {
+        let mut plan: Vec<(String, IssueRoute)> = Vec::new();
+        let mut add = |key: &str, kind| {
+            let route = issue_route(&self.links, key, kind, jira_host);
+            if route != IssueRoute::LinkOnly && !plan.iter().any(|(k, _)| k == key) {
+                plan.push((key.to_string(), route));
+            }
+        };
+        if let Some(primary) = &self.primary_issue {
+            let kind = match self.references.iter().find(|r| r.key == primary.key) {
+                Some(found) => found.kind,
+                None => self.links.resolve_key(&primary.key).kind,
+            };
+            add(&primary.key, kind);
+        }
+        for reference in &self.references {
+            add(&reference.key, reference.kind);
+        }
+        plan.truncate(max);
+        plan
+    }
+
+    /// The issues of the review in display order: the primary issue, then every other
+    /// reference in priority order.
+    pub fn issue_rows(&self) -> Vec<IssueRow<'_>> {
+        let mut rows = Vec::new();
+        if let Some(primary) = &self.primary_issue {
+            rows.push(IssueRow {
+                key: &primary.key,
+                url: primary.url.as_deref(),
+                origin: primary.origin_label(),
+                primary: true,
+                pinned: primary.pinned,
+                details: self.issue(&primary.key),
+            });
+        }
+        rows.extend(self.related_references().map(|r| IssueRow {
+            key: &r.key,
+            url: r.url.as_deref(),
+            origin: r.sources_label(),
+            primary: false,
+            pinned: false,
+            details: self.issue(&r.key),
+        }));
+        rows
+    }
+
+    /// Fetched details of the issue with this key, if any.
+    pub fn issue(&self, key: &str) -> Option<&IssueInfo> {
+        self.issues.iter().find(|i| i.key.eq_ignore_ascii_case(key))
+    }
+
+    /// The primary issue as one line of text: `PROJ-1234 (from the branch name) <url>`.
+    pub fn primary_issue_line(&self) -> Option<String> {
+        let primary = self.primary_issue.as_ref()?;
+        let mut line = format!("{} ({})", primary.key, primary.origin_label());
+        if let Some(url) = &primary.url {
+            line.push(' ');
+            line.push_str(url);
+        }
+        Some(line)
+    }
+
+    /// The references other than the primary issue.
+    pub fn related_references(&self) -> impl Iterator<Item = &IssueReference> {
+        let primary = self.primary_issue.as_ref().map(|p| p.key.as_str());
+        self.references
+            .iter()
+            .filter(move |r| Some(r.key.as_str()) != primary)
+    }
+}
+
+/// A canned review context for headless scenes and tests: a pull request, a primary issue
+/// matched by a Jira pattern in the branch name, and GitHub and tracker references with and
+/// without fetched details.
+#[doc(hidden)]
+pub fn sample_review_context() -> ExternalReviewContext {
+    sample_context(
+        "Closes #37. Follow-up to acme/platform#12 and PROJ-1180.\n\nThe session cookie \
+         is now refreshed before the redirect.",
+    )
+}
+
+/// [`sample_review_context`] with a pull request description that uses what descriptions
+/// commonly hold: headings, a task list, a table, a code block, links, references, a
+/// template comment, a `<details>` block and an image.
+#[doc(hidden)]
+pub fn sample_description_context() -> ExternalReviewContext {
+    sample_context(SAMPLE_DESCRIPTION)
+}
+
+/// A canned pull request whose description holds the five kinds of alert and a quote that
+/// is none, for scenes and tests.
+#[doc(hidden)]
+pub fn sample_alerts_context() -> ExternalReviewContext {
+    sample_context(SAMPLE_ALERTS_DESCRIPTION)
+}
+
+/// [`sample_review_context`] with review threads whose first comments are Markdown, one of
+/// them with an alert, for scenes and tests of how a thread's body is drawn.
+#[doc(hidden)]
+pub fn sample_threads_context() -> ExternalReviewContext {
+    let mut context = sample_review_context();
+    if let Some(pr) = &mut context.pull_request {
+        let thread =
+            |id: &str, path: &str, line, resolved, author: &str, body: &str| PrReviewThread {
+                id: id.into(),
+                path: path.into(),
+                line,
+                side: DiffSide::New,
+                is_resolved: resolved,
+                comments: vec![PrThreadComment {
+                    id: format!("{id}-1"),
+                    author: author.into(),
+                    body: body.into(),
+                    created_at: pr.fetched_at,
+                }],
+            };
+        pr.threads = vec![
+            thread(
+                "t1",
+                "src/session.rs",
+                Some(42),
+                false,
+                "reviewer",
+                "Should `MAX_AGE` be a **setting**?\n\n> [!TIP]\n> A constant is fine \
+                 until PROJ-1180 lands.",
+            ),
+            thread(
+                "t2",
+                "src/login.rs",
+                None,
+                true,
+                "maintainer",
+                "Done:\n\n- redirect checked\n- cookie refreshed",
+            ),
+        ];
+    }
+    context
+}
+
+const SAMPLE_ALERTS_DESCRIPTION: &str = "\
+## Summary
+
+Closes #37. The session cookie is refreshed before the redirect.
+
+> [!NOTE]
+> The refresh happens once per request; see acme/platform#12.
+
+> [!TIP]
+> Start the review with `session.rs`.
+
+> [!IMPORTANT]
+> Deploy the migration **before** this change.
+
+> [!WARNING]
+> Sessions older than 30 days are signed out.
+
+> [!CAUTION]
+> Rolling back needs the old cookie key; see the
+> [runbook](https://example.com/runbook).
+
+> An ordinary quote stays a quote.
+";
+
+const SAMPLE_DESCRIPTION: &str = "\
+<!-- Thanks for the pull request. Describe the change below. -->
+## Summary
+
+Closes #37. The session cookie is now refreshed **before** the redirect, so an expired
+session asks once. Follow-up to acme/platform#12 and PROJ-1180; background in the
+[design note](https://example.com/design/sessions).
+
+## Checklist
+
+- [x] Refresh the cookie before redirecting
+- [x] Decode the `state` parameter as UTF-8
+- [ ] Remove the legacy `/login/loop` route
+
+## Behaviour
+
+| Case | Before | After |
+|:-----|:------:|------:|
+| Fresh session | 1 redirect | 1 redirect |
+| Expired session | loops | 1 redirect |
+
+```rust
+fn redirect_target(session: &Session) -> Option<Url> {
+    session.refresh()?;
+    session.return_to()
+}
+```
+
+> Reviewers: start with `session.rs`.
+
+<details>
+<summary>How to test</summary>
+
+Sign in with an expired cookie and open https://staging.example.com/account.
+
+</details>
+
+![Login screen after the fix](https://github.com/user-attachments/assets/login-after.png)
+";
+
+fn sample_context(description: &str) -> ExternalReviewContext {
+    use crate::references::collect_references;
+
+    let now = Utc::now();
+    let links = LinkResolver::new(
+        vec![Autolink {
+            key_prefix: "PROJ-".into(),
+            url_template: "https://jira.example.com/browse/PROJ-<num>".into(),
+            is_alphanumeric: false,
+        }],
+        Some(GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            repo: "widgets".into(),
+        }),
+    );
+    let pull_request = PullRequestInfo {
+        provider: "github".into(),
+        number: 42,
+        url: "https://github.com/acme/widgets/pull/42".into(),
+        title: "PROJ-1234: Fix login redirect loop".into(),
+        body: description.into(),
+        base_ref: "main".into(),
+        head_ref: "feature/proj-1234-fix-login".into(),
+        state: "open".into(),
+        checks: vec![CiCheck {
+            name: "cargo test".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            details_url: None,
+        }],
+        threads: Vec::new(),
+        fetched_at: now,
+    };
+    let references = collect_references(
+        &links,
+        "feature/proj-1234-fix-login",
+        Some(&pull_request.title),
+        Some(&pull_request.body),
+        &[
+            ("PROJ-1234: stop the redirect loop", "Refs: PROJ-1180"),
+            ("Decode the UTF-8 state parameter", "Fixes #37"),
+        ],
+        Some(pull_request.number),
+    );
+    let fetched = [
+        IssueInfo {
+            key: "PROJ-1234".into(),
+            provider: "atlassian-mcp".into(),
+            url: "https://jira.example.com/browse/PROJ-1234".into(),
+            title: "Login redirects forever after SSO".into(),
+            status: "In Progress".into(),
+            description_md: "Users land back on the login page after signing in.".into(),
+            acceptance_criteria_md: Some(
+                "- Signing in ends on the page the user asked for\n- An expired session asks once"
+                    .into(),
+            ),
+            linked_docs: Vec::new(),
+            fetched_at: now,
+        },
+        IssueInfo {
+            key: "#37".into(),
+            provider: "github".into(),
+            url: "https://github.com/acme/widgets/issues/37".into(),
+            title: "Redirect loop on an expired session".into(),
+            status: "open".into(),
+            description_md: String::new(),
+            acceptance_criteria_md: None,
+            linked_docs: Vec::new(),
+            fetched_at: now,
+        },
+    ];
+    ExternalReviewContext::assemble(
+        links,
+        Some(pull_request),
+        references,
+        IssuePin::Auto,
+        |key| fetched.iter().find(|i| i.key == key).cloned(),
+    )
+}
+
+/// Result returned by [`crate::ReviewWorkspace::sync_external_context`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub context: ExternalReviewContext,
+    pub warnings: Vec<String>,
+}
+
+/// Builds a [`PublishReviewRequest`] from local `Open` review comments, converting line/range
+/// comments into inline PR comments and rolling file/branch comments into the review summary.
+pub fn build_publish_request_from_comments(
+    pr_number: u64,
+    verdict: ReviewVerdict,
+    summary_body: &str,
+    local_comments: &[ReviewComment],
+) -> PublishReviewRequest {
+    let mut inline = Vec::new();
+    let mut general_notes = Vec::new();
+
+    for c in local_comments {
+        if c.state != CommentState::Open {
+            continue;
+        }
+        let tagged_body = format!("[{}] {}", c.tag.as_str(), c.body);
+        match (c.anchor_kind, c.path.as_deref(), c.start_line) {
+            (AnchorKind::Line | AnchorKind::Range, Some(path), Some(line)) if line > 0 => {
+                inline.push(DraftPrComment {
+                    path: path.to_string(),
+                    line,
+                    side: c.side,
+                    body: tagged_body,
+                });
+            }
+            (_, Some(path), _) => {
+                general_notes.push(format!("- `{path}`: {tagged_body}"));
+            }
+            _ => {
+                general_notes.push(format!("- {tagged_body}"));
+            }
+        }
+    }
+
+    let mut full_summary = summary_body.trim().to_string();
+    if !general_notes.is_empty() {
+        if !full_summary.is_empty() {
+            full_summary.push_str("\n\n");
+        }
+        full_summary.push_str("### Review Notes\n");
+        full_summary.push_str(&general_notes.join("\n"));
+    }
+
+    PublishReviewRequest {
+        pr_number,
+        verdict,
+        summary_body: full_summary,
+        comments: inline,
+        commit_id: None,
+    }
+}
+
+/// Constructs the configured GitHub [`PullRequestProvider`] for a repository remote URL.
+/// `repository` is the repository under review: an MCP server started over stdio is started
+/// outside it ([`crate::mcp_client::McpClient::connect`]).
+pub fn build_github_provider(
+    remote_url: &str,
+    config: &AppConfig,
+    repository: &Path,
+) -> Result<Box<dyn PullRequestProvider>> {
+    let repo = parse_github_remote(remote_url).ok_or_else(|| {
+        CoreError::Config(format!(
+            "cannot parse GitHub owner/repo from Git remote '{remote_url}'"
+        ))
+    })?;
+
+    match config.github.backend {
+        GitHubBackend::GhCliOrRest => Ok(Box::new(GitHubRestProvider::from_config(
+            repo,
+            &config.github,
+        )?)),
+        GitHubBackend::Mcp => {
+            let server_name = config.github.mcp_server.as_deref().unwrap_or("github");
+            let server_cfg = config.mcp_servers.get(server_name).ok_or_else(|| {
+                CoreError::Config(format!(
+                    "GitHub MCP backend selected, but `[mcp_servers.{server_name}]` is missing in config.toml"
+                ))
+            })?;
+            Ok(Box::new(GitHubMcpProvider::new(
+                repo,
+                server_cfg.clone(),
+                repository,
+            )))
+        }
+    }
+}
+
+/// The GitHub repository a remote URL names, when the remote is on GitHub: github.com, a
+/// `github.` host, or the host configured as `[github] host`.
+pub fn github_repo_for_remote(
+    remote_url: &str,
+    configured_host: Option<&str>,
+) -> Option<GitHubRepoRef> {
+    let repo = parse_github_remote(remote_url)?;
+    is_github_host(&repo.host, configured_host).then_some(repo)
+}
+
+/// Constructs the provider that reads details of the repository's own `#N` references, or
+/// `Ok(None)` when the GitHub backend is an MCP server (a number then stays a plain link).
+pub fn build_github_issue_provider(
+    remote_url: &str,
+    config: &AppConfig,
+) -> Result<Option<Box<dyn IssueTrackerProvider>>> {
+    if config.github.backend != GitHubBackend::GhCliOrRest {
+        return Ok(None);
+    }
+    let Some(repo) = parse_github_remote(remote_url) else {
+        return Ok(None);
+    };
+    Ok(Some(Box::new(GitHubIssueProvider(
+        GitHubRestProvider::from_config(repo, &config.github)?,
+    ))))
+}
+
+/// Reads the autolink references of the GitHub repository a remote URL names, with the
+/// credentials of the GitHub provider (`gh auth token`, `GITHUB_TOKEN`, or `[github]
+/// token_env`). This is a network request and runs only when the user asks for an import.
+pub fn fetch_github_autolinks(
+    remote_url: &str,
+    config: &AppConfig,
+) -> Result<(GitHubRepoRef, Vec<Autolink>)> {
+    // Credentials go to GitHub only: a remote on another host is refused before any request.
+    let repo =
+        github_repo_for_remote(remote_url, config.github.host.as_deref()).ok_or_else(|| {
+            CoreError::AutolinkImport {
+                reason: format!(
+                    "the Git remote '{remote_url}' is not on GitHub (github.com, a github.* \
+                     host, or the GitHub host set for the GitHub provider), so there are no \
+                     autolinks to import from it"
+                ),
+                cli_hint: "add patterns with `glintdiff autolink add`, or import a saved list \
+                           with `glintdiff autolink import <FILE>`"
+                    .into(),
+            }
+        })?;
+    let provider = GitHubRestProvider::from_config(repo.clone(), &config.github)?;
+    Ok((repo, provider.fetch_autolinks()?))
+}
+
+/// Constructs the configured Atlassian [`IssueTrackerProvider`], returning `Ok(None)` when
+/// neither an Atlassian MCP server nor Jira REST settings are configured. `repository` is the
+/// repository under review, as for [`build_github_provider`].
+pub fn build_atlassian_provider(
+    config: &AppConfig,
+    repository: &Path,
+) -> Result<Option<Box<dyn IssueTrackerProvider>>> {
+    match config.atlassian.backend {
+        AtlassianBackend::Mcp => {
+            let server_name = config
+                .atlassian
+                .mcp_server
+                .as_deref()
+                .unwrap_or("atlassian");
+            if let Some(server_cfg) = config.mcp_servers.get(server_name) {
+                return Ok(Some(Box::new(AtlassianMcpProvider::new(
+                    server_cfg.clone(),
+                    config.atlassian.base_url.clone(),
+                    repository,
+                ))));
+            }
+            // Fall back to direct Jira REST automatically if base_url is configured.
+            if config.atlassian.base_url.is_some() {
+                return Ok(Some(Box::new(JiraRestProvider::from_config(
+                    &config.atlassian,
+                )?)));
+            }
+            Ok(None)
+        }
+        AtlassianBackend::Rest => {
+            if config.atlassian.base_url.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(Box::new(JiraRestProvider::from_config(
+                &config.atlassian,
+            )?)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::CommentTag;
+
+    #[test]
+    fn a_sync_fetches_the_primary_issue_first_and_skips_what_no_provider_knows() {
+        use crate::references::{IssueRoute::*, primary_issue};
+        let mut ctx = sample_review_context();
+        let jira = Some("jira.example.com");
+        // `acme/platform#12` is another repository's: a link only, and it takes no place.
+        assert_eq!(
+            ctx.fetch_plan(jira, 20),
+            vec![
+                ("PROJ-1234".to_string(), Atlassian),
+                ("#37".to_string(), GitHub),
+                ("PROJ-1180".to_string(), Atlassian),
+            ]
+        );
+        // The pinned issue comes first, even one that was found last or nowhere.
+        for (pin, first) in [("PROJ-1180", "PROJ-1180"), ("proj-77", "PROJ-77")] {
+            ctx.issue_pin = IssuePin::Pinned(pin.into());
+            ctx.primary_issue = primary_issue(&ctx.references, &ctx.issue_pin, &ctx.links);
+            let plan = ctx.fetch_plan(jira, 2);
+            assert_eq!(plan.len(), 2);
+            assert_eq!(plan[0], (first.to_string(), Atlassian), "{pin}");
+        }
+        // With Jira on another host the patterns are links only.
+        ctx.issue_pin = IssuePin::Auto;
+        ctx.primary_issue = primary_issue(&ctx.references, &ctx.issue_pin, &ctx.links);
+        assert_eq!(
+            ctx.fetch_plan(Some("other.example.com"), 20),
+            vec![("#37".to_string(), GitHub)]
+        );
+    }
+
+    #[test]
+    fn autolinks_are_never_requested_from_a_host_that_is_not_github() {
+        let config = AppConfig::default();
+        for remote in [
+            "https://gitlab.com/acme/widgets.git",
+            "git@bitbucket.org:acme/widgets.git",
+            "https://git.corp.example.com/acme/widgets.git",
+        ] {
+            // Refused before a provider is built: no token is resolved, no request is sent.
+            let err = fetch_github_autolinks(remote, &config)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is not on GitHub"), "{remote}: {err}");
+            assert!(err.contains("glintdiff autolink import <FILE>"), "{err}");
+        }
+        assert!(github_repo_for_remote("git@github.com:acme/widgets.git", None).is_some());
+        assert!(
+            github_repo_for_remote(
+                "https://git.corp.example.com/acme/widgets.git",
+                Some("git.corp.example.com")
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn the_sample_context_lists_the_primary_issue_first() {
+        let ctx = sample_review_context();
+        let rows = ctx.issue_rows();
+        let shown: Vec<(&str, bool, &str, bool)> = rows
+            .iter()
+            .map(|r| (r.key, r.primary, r.origin.as_str(), r.details.is_some()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("PROJ-1234", true, "from the branch name", true),
+                ("#37", false, "PR description, commit message", true),
+                ("acme/platform#12", false, "PR description", false),
+                ("PROJ-1180", false, "PR description, commit message", false),
+            ]
+        );
+        assert!(rows.iter().all(|r| r.url.is_some()));
+        assert_eq!(
+            ctx.primary_issue_line().as_deref(),
+            Some("PROJ-1234 (from the branch name) https://jira.example.com/browse/PROJ-1234")
+        );
+        assert!(!ctx.issue("#37").unwrap().is_pull_request());
+        // The review's own pull request number is not one of its issues.
+        assert!(!ctx.issue_keys.contains(&"#42".to_string()));
+    }
+
+    #[test]
+    fn builds_publish_request_separating_inline_and_general_comments() {
+        let now = Utc::now();
+        let comments = vec![
+            ReviewComment {
+                id: 1,
+                session_id: 1,
+                path: Some("src/lib.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(12),
+                end_line: Some(12),
+                hunk_hash: None,
+                tag: CommentTag::Blocker,
+                state: CommentState::Open,
+                body: "Avoid unwrap here".into(),
+                snippet: None,
+                github_comment_id: None,
+                created_at: now,
+                updated_at: now,
+                replies: Vec::new(),
+            },
+            ReviewComment {
+                id: 2,
+                session_id: 1,
+                path: Some("README.md".into()),
+                anchor_kind: AnchorKind::File,
+                side: DiffSide::New,
+                start_line: None,
+                end_line: None,
+                hunk_hash: None,
+                tag: CommentTag::Nit,
+                state: CommentState::Open,
+                body: "Add usage note".into(),
+                snippet: None,
+                github_comment_id: None,
+                created_at: now,
+                updated_at: now,
+                replies: Vec::new(),
+            },
+            ReviewComment {
+                id: 3,
+                session_id: 1,
+                path: Some("src/lib.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(5),
+                end_line: Some(5),
+                hunk_hash: None,
+                tag: CommentTag::Change,
+                state: CommentState::Resolved,
+                body: "Already resolved".into(),
+                snippet: None,
+                github_comment_id: None,
+                created_at: now,
+                updated_at: now,
+                replies: Vec::new(),
+            },
+        ];
+
+        let req = build_publish_request_from_comments(
+            42,
+            ReviewVerdict::RequestChanges,
+            "Overall looking good.",
+            &comments,
+        );
+        assert_eq!(req.pr_number, 42);
+        assert_eq!(req.comments.len(), 1);
+        assert_eq!(req.comments[0].line, 12);
+        assert!(req.comments[0].body.contains("[blocker] Avoid unwrap here"));
+        assert!(req.summary_body.contains("Overall looking good."));
+        assert!(req.summary_body.contains("README.md"));
+        assert!(!req.summary_body.contains("Already resolved"));
+    }
+}

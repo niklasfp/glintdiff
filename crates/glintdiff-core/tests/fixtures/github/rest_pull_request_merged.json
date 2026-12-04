@@ -1,0 +1,59 @@
+{
+  "url": "https://api.github.com/repos/acme/app/pulls/43",
+  "id": 2,
+  "number": 43,
+  "state": "closed",
+  "locked": false,
+  "title": "feat(preview): render images and Markdown in full-file view with a Preview mode",
+  "user": {
+    "login": "maintainer",
+    "type": "User"
+  },
+  "body": "Renders images and Markdown in the full-file view.",
+  "created_at": "2026-12-02T07:50:19Z",
+  "updated_at": "2026-12-02T07:55:21Z",
+  "closed_at": "2026-12-02T07:55:19Z",
+  "merged_at": "2026-12-02T07:55:19Z",
+  "merge_commit_sha": "fe84bb88dce02656cec11b61945eef04628e13a6",
+  "draft": false,
+  "head": {
+    "label": "acme:feat/file-preview",
+    "ref": "feat/file-preview",
+    "sha": "ea385913c5f694615e115cedd9fc8a6c9da3aaea",
+    "user": {
+      "login": "acme"
+    },
+    "repo": {
+      "name": "app",
+      "full_name": "acme/app",
+      "private": false,
+      "fork": false,
+      "default_branch": "main"
+    }
+  },
+  "base": {
+    "label": "acme:main",
+    "ref": "main",
+    "sha": "e547f623b9ea17e156cc01cca7ae489ed6c87f6c",
+    "user": {
+      "login": "acme"
+    },
+    "repo": {
+      "name": "app",
+      "full_name": "acme/app",
+      "private": false,
+      "fork": false,
+      "default_branch": "main"
+    }
+  },
+  "author_association": "OWNER",
+  "merged": true,
+  "mergeable_state": "unknown",
+  "comments": 0,
+  "review_comments": 0,
+  "commits": 1,
+  "additions": 6876,
+  "deletions": 21,
+  "changed_files": 31,
+  "html_url": "https://github.com/acme/app/pull/43"
+}

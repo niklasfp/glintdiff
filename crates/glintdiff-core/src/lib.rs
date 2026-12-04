@@ -1,0 +1,1234 @@
+//! Core Git diffing, AST symbol analysis, file classification, persistent review state,
+//! structured export, debounced repository watching, and external provider interfaces
+//! for GlintDiff.
+#![forbid(unsafe_code)]
+
+pub mod assistant;
+pub mod assistant_setup;
+pub mod ast;
+pub mod autolink_settings;
+pub mod autolinks;
+pub mod classify;
+#[cfg(feature = "cli")]
+pub mod cli_args;
+pub mod comment_location;
+pub mod config;
+pub mod config_paths;
+pub mod crash;
+pub mod description;
+pub mod diff;
+mod emoji;
+pub mod error;
+pub mod export;
+pub mod focus;
+pub mod font_settings;
+pub mod front_matter;
+pub mod git;
+pub mod image_diff;
+pub mod markdown;
+pub mod mcp_client;
+pub mod nav;
+pub mod preview;
+pub mod provider_setup;
+pub mod providers;
+pub mod pull_request;
+pub mod recent;
+pub mod references;
+pub mod settings_changes;
+pub mod stats_fill;
+pub mod store;
+pub mod symbol_list;
+pub mod theme;
+pub mod watch;
+pub mod whole_files;
+pub mod worker;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::ast::{AstSymbol, ChangedSymbol, extract_changed_symbols, extract_symbols};
+use crate::autolinks::{Autolink, ImportStats, template_host};
+use crate::classify::{GitAttributes, TriageBucket, classify_change};
+use crate::config::AppConfig;
+use crate::diff::{DiffOptions, FileDiff, compute_file_diff, compute_interdiff};
+use crate::error::{CoreError, Result};
+use crate::git::{
+    DiffTarget, FileBlobs, FileChangeStat, GitRepository, RepoContext, SourceFileBlob,
+    is_submodule_snapshot, submodule_snapshot,
+};
+use crate::nav::{
+    DefinitionMatch, PeekSnippet, RepoSymbolCache, SymbolNavigator, SymbolQuery,
+    TreeSitterNavigator,
+};
+use crate::preview::{BlobPreview, DiffPreview, inspect_blob};
+use crate::providers::github::{GitHubRepoRef, parse_github_remote};
+use crate::providers::{
+    ExternalReviewContext, IssueTrackerProvider, PublishReviewRequest, PullRequestInfo, SyncReport,
+    build_atlassian_provider, build_github_issue_provider, build_github_provider,
+    fetch_github_autolinks,
+};
+use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey};
+use crate::references::{
+    IssuePin, IssueReference, IssueRoute, LinkResolver, collect_references, is_github_host,
+};
+use crate::store::{
+    CommentState, DerivedStatus, FileHunkProgress, FileReviewRecord, ReviewComment, ReviewSession,
+    ReviewStatus, ReviewStore, derive_file_status, derive_hunk_statuses,
+};
+
+/// Application version reported by CLI, GUI, MCP, and HTTP User-Agent headers.
+///
+/// Release builds set `GLINTDIFF_VERSION` from the Git tag (e.g. `0.1.0-alpha.1`) so prerelease
+/// binaries report their exact tag version without requiring a `Cargo.toml` bump per prerelease;
+/// local and `cargo install` builds fall back to `CARGO_PKG_VERSION`.
+pub const APP_VERSION: &str = match option_env!("GLINTDIFF_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+/// Short Git commit SHA embedded at compile time (falls back to `"dev"`).
+pub const APP_GIT_SHA: &str = match option_env!("GLINTDIFF_GIT_SHA") {
+    Some(v) if !v.is_empty() => v,
+    _ => "dev",
+};
+
+/// Repository URL for About dialogs and CLI metadata.
+pub const APP_REPO_URL: &str = "https://github.com/niklasfp/glintdiff";
+
+/// Formatted version string including short Git SHA, e.g. `"0.1.0 (abc1234)"`.
+pub fn app_version_with_sha() -> String {
+    format!("{APP_VERSION} ({APP_GIT_SHA})")
+}
+
+/// Maximum file size eligible for syntax highlighting & AST parsing (256 KiB per `AGENTS.md`).
+pub const MAX_SYNTAX_HIGHLIGHT_BYTES: usize = 256 * 1024;
+
+/// Maximum file size loaded automatically without an explicit "Load anyway" override (2 MiB).
+pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+/// The most of one line a frontend lays out as text, in characters: what follows is replaced
+/// by a note that says how much there is of it and whether it holds changes
+/// ([`diff::cut_long_line`]). A line of a megabyte (minified code) is nothing a reader reads
+/// to its end, and laying it out costs hundreds of megabytes each time it comes into view.
+pub const MAX_LINE_DISPLAY_CHARS: usize = 10_000;
+
+/// Most issue references whose details one sync fetches. Further references stay links.
+pub const MAX_SYNCED_ISSUES: usize = 20;
+
+/// Enriched file entry combining Git stats, triage bucket, review status, and comment counts.
+#[derive(Clone, Debug)]
+pub struct ReviewedFileEntry {
+    pub stat: FileChangeStat,
+    pub base_bucket: TriageBucket,
+    pub effective_bucket: TriageBucket,
+    pub status: DerivedStatus,
+    pub open_comments: usize,
+    pub addressed_comments: usize,
+    pub has_snapshot: bool,
+}
+
+impl ReviewedFileEntry {
+    /// The entry as `glintdiff summary --json` and the review tools list it. A row with a
+    /// submodule pointer change also carries the two commit ids and the sentence for it.
+    pub fn summary_json(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({
+            "path": self.stat.path,
+            "kind": self.stat.kind.badge(),
+            "bucket": self.effective_bucket.label(),
+            "status": self.status,
+            "additions": self.stat.additions,
+            "deletions": self.stat.deletions,
+            "open_comments": self.open_comments,
+            "addressed_comments": self.addressed_comments,
+        });
+        if let (Some(change), Some(summary)) = (&self.stat.submodule, self.stat.submodule_summary())
+        {
+            value["submodule"] = serde_json::json!({
+                "old_commit": change.old_commit,
+                "new_commit": change.new_commit,
+                "summary": summary,
+            });
+        }
+        value
+    }
+}
+
+/// Complete lazily-computed view data for one focused file.
+#[derive(Clone, Debug)]
+pub struct FocusedFileView {
+    pub stat: FileChangeStat,
+    pub blobs: FileBlobs,
+    pub diff: FileDiff,
+    pub hunk_statuses: Vec<DerivedStatus>,
+    pub hunk_progress: FileHunkProgress,
+    pub changed_symbols: Vec<ChangedSymbol>,
+    pub file_status: DerivedStatus,
+    pub comments: Vec<ReviewComment>,
+    /// What each side of the file can be previewed as (an image, rendered Markdown), if anything.
+    pub preview: DiffPreview,
+}
+
+impl FocusedFileView {
+    /// Whether the row has no lines to show: a binary file, a file over the size cap that was
+    /// not loaded whole, or a submodule pointer. A frontend shows a notice in place of the
+    /// lines and every comment of the row under it, whatever the comment is anchored to, and
+    /// a comment written there is about the file as a whole.
+    pub fn has_no_lines(&self) -> bool {
+        self.stat.is_submodule() || self.diff.is_binary || self.diff.truncated
+    }
+
+    /// How many comments the row has, for a view that shows the file without them (the
+    /// preview of an image): `2 comments on this file, 1 resolved`. `None` without comments.
+    pub fn comments_note(&self) -> Option<String> {
+        let total = self.comments.len();
+        if total == 0 {
+            return None;
+        }
+        let resolved = self
+            .comments
+            .iter()
+            .filter(|c| c.state == CommentState::Resolved)
+            .count();
+        let noun = if total == 1 { "comment" } else { "comments" };
+        Some(if resolved == 0 {
+            format!("{total} {noun} on this file")
+        } else {
+            format!("{total} {noun} on this file, {resolved} resolved")
+        })
+    }
+}
+
+/// Read-only view data for browsing any repository file (changed or unchanged).
+#[derive(Clone, Debug)]
+pub struct SourceFileView {
+    pub path: String,
+    pub blob: SourceFileBlob,
+    pub symbols: Vec<AstSymbol>,
+    pub comments: Vec<ReviewComment>,
+    /// What the file can be previewed as (an image, rendered Markdown), if anything.
+    pub preview: Option<BlobPreview>,
+}
+
+/// High-level summary counters displayed in the navigator header and `glintdiff summary`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReviewProgressSummary {
+    pub total_files: usize,
+    pub reviewed_files: usize,
+    pub stale_files: usize,
+    pub flagged_files: usize,
+    pub question_files: usize,
+    pub open_comments: usize,
+    pub addressed_comments: usize,
+    pub total_additions: usize,
+    pub total_deletions: usize,
+    /// Rows whose stats are still to be computed. Their lines are not in the two totals yet.
+    /// Always 0 from [`ReviewWorkspace::load_file_entries`].
+    pub pending_stats: usize,
+}
+
+/// Which rows of a change list get their stats before the list is returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatsWanted {
+    /// Every row.
+    All,
+    /// The rows whose review status depends on them: those with a saved `Reviewed` record,
+    /// which is `Reviewed` or `Stale` by the row's hash.
+    ForReviewStatus,
+}
+
+/// Resolves what `target` reviews and the review session that goes with it.
+///
+/// The modes of the checked-out branch are keyed on the branch name. A range is keyed on its
+/// head: a fetched pull request on its review name, which no branch can have.
+fn resolve_review(
+    git: &GitRepository,
+    store: &ReviewStore,
+    cli_base: Option<&str>,
+    target: &DiffTarget,
+) -> Result<(RepoContext, ReviewSession)> {
+    let context = match target {
+        DiffTarget::Range { base, head } => {
+            let key = PullRequestKey::from_head_ref(head);
+            let name = key
+                .as_ref()
+                .map_or_else(|| head.clone(), PullRequestKey::review_name);
+            let existing = store.get_session_by_branch(&name)?;
+            // The name of the base branch comes from the cached pull request.
+            let base_name = match existing.as_ref() {
+                Some(s) => store.get_pr_cache(s.id)?.map(|pr| pr.base_ref),
+                None => None,
+            };
+            git.resolve_range_context(cli_base, base, head, &name, base_name.as_deref())
+                .map_err(|e| match (&e, &key) {
+                    (CoreError::InvalidRef(rev), Some(key)) if rev == head => {
+                        CoreError::PullRequest(format!(
+                            "PR #{number} is not fetched in this repository (fetched pull \
+                             requests are removed {PRUNE_AFTER_DAYS} days after they were last \
+                             opened). Open it again to fetch it: # in the app, or --pr {number}.",
+                            number = key.number()
+                        ))
+                    }
+                    _ => e,
+                })?
+        }
+        _ => {
+            // First probe the branch name with no overrides, to look up its saved base
+            // override and cached pull request.
+            let initial_ctx = git.resolve_context(cli_base, None, None)?;
+            let existing_session = store.get_session_by_branch(&initial_ctx.branch_name)?;
+            let saved_base = existing_session
+                .as_ref()
+                .and_then(|s| s.base_ref_override.as_deref());
+            let pr_base = match existing_session.as_ref() {
+                Some(s) => store.get_pr_cache(s.id)?.map(|pr| pr.base_ref),
+                None => None,
+            };
+            if cli_base.is_none() && (saved_base.is_some() || pr_base.is_some()) {
+                git.resolve_context(None, saved_base, pr_base.as_deref())?
+            } else {
+                initial_ctx
+            }
+        }
+    };
+
+    let session = store.ensure_session(
+        &context.branch_name,
+        context.merge_base_oid.as_deref(),
+        context.head_oid.as_deref(),
+    )?;
+    Ok((context, session))
+}
+
+/// High-level facade coordinating `GitRepository`, `ReviewStore`, `GitAttributes`, and diffing.
+pub struct ReviewWorkspace {
+    pub git: GitRepository,
+    pub store: ReviewStore,
+    pub attrs: GitAttributes,
+    pub context: RepoContext,
+    pub session: ReviewSession,
+    pub target: DiffTarget,
+    pub symbol_cache: RepoSymbolCache,
+}
+
+impl ReviewWorkspace {
+    /// Opens a repository and its shared WAL SQLite review store (`.git/glintdiff.db` in
+    /// `git_common_dir`), resolves the base ref cascade, and ensures a review session exists.
+    ///
+    /// A [`DiffTarget::Range`] opens a review that is not the checked-out branch, such as a
+    /// pull request fetched by [`pull_request::open_pull_request`]. Nothing here uses the
+    /// network.
+    pub fn open(path: &Path, cli_base: Option<&str>, target: DiffTarget) -> Result<Self> {
+        let git = GitRepository::discover(path)?;
+        // A crash report written from now on names this repository `<repo>`, never by path.
+        crash::note_repository(git.workdir());
+        crash::note_repository(git.git_common_dir());
+        let db_path = ReviewStore::default_db_path(git.git_common_dir());
+        let store = ReviewStore::open(&db_path)?;
+        let (context, session) = resolve_review(&git, &store, cli_base, &target)?;
+        let attrs = git.load_gitattributes_for(&context, &target);
+
+        Ok(Self {
+            git,
+            store,
+            attrs,
+            context,
+            session,
+            target,
+            symbol_cache: RepoSymbolCache::new(),
+        })
+    }
+
+    /// Re-reads Git refs, `.gitattributes`, and session metadata (called on explicit `r` reload).
+    pub fn reload(&mut self, cli_base: Option<&str>) -> Result<()> {
+        self.symbol_cache.clear();
+        let (context, session) = resolve_review(&self.git, &self.store, cli_base, &self.target)?;
+        self.attrs = self.git.load_gitattributes_for(&context, &self.target);
+        self.context = context;
+        self.session = session;
+        Ok(())
+    }
+
+    /// Takes over a review that another workspace of the same repository resolved (the
+    /// background worker's, see [`worker`]), instead of resolving `target` a second time and
+    /// possibly ending at other commits when a ref moved in between.
+    pub fn adopt(&mut self, context: RepoContext, session: ReviewSession, target: DiffTarget) {
+        self.symbol_cache.clear();
+        self.attrs = self.git.load_gitattributes_for(&context, &target);
+        self.context = context;
+        self.session = session;
+        self.target = target;
+    }
+
+    /// Lists all changed files for the current `target`, enriched with triage buckets,
+    /// derived stale/reviewed status, and comment counts.
+    ///
+    /// Every row has its stats. Stats stored in the review database by an earlier listing are
+    /// read back; the rest are computed (on several threads) and stored.
+    pub fn load_file_entries(&self) -> Result<(Vec<ReviewedFileEntry>, ReviewProgressSummary)> {
+        self.list_entries(StatsWanted::All)
+    }
+
+    /// The change list without waiting for the stats of every file: for a caller that shows
+    /// the list first and fills the numbers in afterwards with [`Self::complete_stats`].
+    ///
+    /// Rows, their kinds, triage groups and review status are those of
+    /// [`Self::load_file_entries`]. A row may have [`FileChangeStat::stats_pending`] set;
+    /// [`ReviewProgressSummary::pending_stats`] counts them. What does not wait:
+    ///
+    /// - Review status is exact. A file with a saved `Reviewed` record gets its stats here,
+    ///   because its hash decides between `Reviewed` and `Stale`; no other status depends on
+    ///   stats. So no row changes status or moves to the stale group when stats arrive.
+    /// - Stats stored by an earlier listing are filled in for the rows that name both sides
+    ///   by blob id: every row of a listing read from the object database, and deleted files
+    ///   (one read of the review database). A row whose new side is a file on disk stays
+    ///   pending: its stored stats are found by the content of that file, which
+    ///   [`Self::complete_stats`] reads.
+    ///
+    /// One thing is decided from the path alone while a row is pending: its triage group.
+    /// A binary file whose path does not say so is in the binary group only where its row
+    /// has its stats when the list is built.
+    pub fn load_change_list(&self) -> Result<(Vec<ReviewedFileEntry>, ReviewProgressSummary)> {
+        self.list_entries(StatsWanted::ForReviewStatus)
+    }
+
+    /// Fills in the stats of the pending rows among `stats`, leaving the others as they are.
+    /// Stored stats are read back; the rest are computed on several threads and stored.
+    ///
+    /// A row says itself where its two sides are, so rows listed for another target than the
+    /// workspace has now (a mode switch that overtook the request) are still completed as
+    /// what they are. Since the files on disk are read at this moment, not when the rows
+    /// were listed, the stats are those of the working tree as it is now.
+    ///
+    /// On an error (a file that cannot be read) the rows that could be completed are, and
+    /// the first error is returned.
+    pub fn complete_stats(&self, stats: &mut [FileChangeStat]) -> Result<()> {
+        let pending: Vec<usize> = (0..stats.len())
+            .filter(|&i| stats[i].stats_pending)
+            .collect();
+        self.complete_rows(stats, &pending, false)
+    }
+
+    /// Refuses a row whose stats are pending where review state is about to be written.
+    ///
+    /// Its hash would have to be computed here, from the file as it is at this moment, which
+    /// may no longer be what the reviewer looked at: the file would then count as reviewed in
+    /// a state nobody saw. The row of the loaded file ([`FocusedFileView::stat`]) has its
+    /// stats from when the file was loaded, and [`Self::complete_stats`] fills in any other.
+    fn require_stats(stat: &FileChangeStat) -> Result<()> {
+        if stat.stats_pending {
+            return Err(CoreError::InvalidOperation(format!(
+                "the change stats of {} are not computed yet, so its review status cannot be \
+                 saved",
+                stat.path
+            )));
+        }
+        Ok(())
+    }
+
+    /// `stat` with its stats, computed now if they are pending.
+    fn completed_stat<'a>(&self, stat: &'a FileChangeStat) -> Result<Cow<'a, FileChangeStat>> {
+        if !stat.stats_pending {
+            return Ok(Cow::Borrowed(stat));
+        }
+        let mut row = [stat.clone()];
+        self.complete_stats(&mut row)?;
+        let [row] = row;
+        Ok(Cow::Owned(row))
+    }
+
+    /// Completes the rows at `indices`. `listed_keys_tried` says the caller already looked
+    /// up the stored stats of the rows that name both of their sides, so only the rows with a
+    /// file on disk are looked up here (after reading and hashing that file).
+    fn complete_rows(
+        &self,
+        stats: &mut [FileChangeStat],
+        indices: &[usize],
+        listed_keys_tried: bool,
+    ) -> Result<()> {
+        let indices: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| stats[i].stats_pending)
+            .collect();
+        if indices.is_empty() {
+            return Ok(());
+        }
+
+        let found = {
+            let rows: Vec<&FileChangeStat> = indices.iter().map(|&i| &stats[i]).collect();
+            let mut keys = self.git.stats_keys(&rows, true);
+            if listed_keys_tried {
+                let listed = self.git.stats_keys(&rows, false);
+                for (key, listed) in keys.iter_mut().zip(listed) {
+                    if listed.is_some() {
+                        *key = None;
+                    }
+                }
+            }
+            self.store.get_diff_stats(&keys)
+        };
+        let mut missing = Vec::new();
+        for (&i, found) in indices.iter().zip(found) {
+            match found {
+                Some(found) => stats[i].apply_stats(found),
+                None => missing.push(i),
+            }
+        }
+
+        let computed = {
+            let rows: Vec<&FileChangeStat> = missing.iter().map(|&i| &stats[i]).collect();
+            self.git.compute_stats(&rows)
+        };
+        let mut to_store = Vec::new();
+        let mut first_error = None;
+        for (i, computed) in missing.into_iter().zip(computed) {
+            match computed {
+                Ok(computed) => {
+                    if let Some(key) = computed.key {
+                        to_store.push((key, computed.stats.clone()));
+                    }
+                    stats[i].apply_stats(computed.stats);
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        // Best effort: stats that could not be stored are computed again next time.
+        self.store.put_diff_stats(&to_store);
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn list_entries(
+        &self,
+        wanted: StatsWanted,
+    ) -> Result<(Vec<ReviewedFileEntry>, ReviewProgressSummary)> {
+        let file_reviews = self.store.list_file_reviews(self.session.id)?;
+        let all_comments = self.store.list_comments(self.session.id, None)?;
+
+        let snapshots = if self.target == DiffTarget::SinceLastReview {
+            let mut map = HashMap::new();
+            for (path, rec) in &file_reviews {
+                if rec.has_snapshot
+                    && let Ok(Some(bytes)) = self.store.load_file_snapshot(self.session.id, path)
+                {
+                    map.insert(path.clone(), bytes);
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
+
+        let mut stats =
+            self.git
+                .list_change_rows(&self.context, &self.target, snapshots.as_ref())?;
+
+        // Stored stats of the rows that name both of their sides: one read of the review
+        // database and no file read.
+        let pending: Vec<usize> = (0..stats.len())
+            .filter(|&i| stats[i].stats_pending)
+            .collect();
+        let stored = {
+            let rows: Vec<&FileChangeStat> = pending.iter().map(|&i| &stats[i]).collect();
+            let keys = self.git.stats_keys(&rows, false);
+            self.store.get_diff_stats(&keys)
+        };
+        for (&i, stored) in pending.iter().zip(stored) {
+            if let Some(stored) = stored {
+                stats[i].apply_stats(stored);
+            }
+        }
+
+        let needed: Vec<usize> = pending
+            .into_iter()
+            .filter(|&i| match wanted {
+                StatsWanted::All => true,
+                StatsWanted::ForReviewStatus => file_reviews
+                    .get(&stats[i].path)
+                    .is_some_and(|saved| saved.status == ReviewStatus::Reviewed),
+            })
+            .collect();
+        self.complete_rows(&mut stats, &needed, true)?;
+
+        let mut open_by_path: HashMap<&str, usize> = HashMap::new();
+        let mut addressed_by_path: HashMap<&str, usize> = HashMap::new();
+        let mut total_open = 0usize;
+        let mut total_addressed = 0usize;
+
+        for c in &all_comments {
+            match c.state {
+                CommentState::Open => {
+                    total_open += 1;
+                    if let Some(p) = c.path.as_deref() {
+                        *open_by_path.entry(p).or_default() += 1;
+                    }
+                }
+                CommentState::Addressed => {
+                    total_addressed += 1;
+                    if let Some(p) = c.path.as_deref() {
+                        *addressed_by_path.entry(p).or_default() += 1;
+                    }
+                }
+                CommentState::Resolved => {}
+            }
+        }
+
+        let mut summary = ReviewProgressSummary {
+            total_files: stats.len(),
+            open_comments: total_open,
+            addressed_comments: total_addressed,
+            ..Default::default()
+        };
+
+        let mut entries = Vec::with_capacity(stats.len());
+        for stat in stats {
+            let saved = file_reviews.get(&stat.path);
+            let status = derive_file_status(saved, &stat.net_diff_hash);
+            let base_bucket = classify_change(&stat, &self.attrs);
+            let open_comments = open_by_path.get(stat.path.as_str()).copied().unwrap_or(0);
+            let addressed_comments = addressed_by_path
+                .get(stat.path.as_str())
+                .copied()
+                .unwrap_or(0);
+
+            let effective_bucket = if status.is_attention_needed() || addressed_comments > 0 {
+                TriageBucket::StaleOrFlagged
+            } else {
+                base_bucket
+            };
+
+            summary.total_additions += stat.additions;
+            summary.total_deletions += stat.deletions;
+            summary.pending_stats += usize::from(stat.stats_pending);
+            match status {
+                DerivedStatus::Reviewed => summary.reviewed_files += 1,
+                DerivedStatus::Stale => summary.stale_files += 1,
+                DerivedStatus::Flagged => summary.flagged_files += 1,
+                DerivedStatus::Question => summary.question_files += 1,
+                DerivedStatus::Unreviewed => {}
+            }
+
+            entries.push(ReviewedFileEntry {
+                has_snapshot: saved.is_some_and(|r| r.has_snapshot),
+                stat,
+                base_bucket,
+                effective_bucket,
+                status,
+                open_comments,
+                addressed_comments,
+            });
+        }
+
+        Ok((entries, summary))
+    }
+
+    /// Lazily loads blobs, computes diff hunks, extracts AST changed symbols, and merges
+    /// persisted hunk review states & inline comments for one focused file.
+    pub fn load_focused_file(
+        &self,
+        stat: &FileChangeStat,
+        diff_opts: &DiffOptions,
+        allow_large: bool,
+    ) -> Result<FocusedFileView> {
+        // The view carries the row with its stats. A row the list had pending gets them
+        // here, a moment before the content is read below.
+        let stat = self.completed_stat(stat)?;
+        let stat = stat.as_ref();
+        // A row with a submodule pointer is listed whole in "Since Last Review" (see
+        // `GitRepository::list_changes`), so its body is not an interdiff either.
+        let snapshot_bytes =
+            if self.target == DiffTarget::SinceLastReview && stat.submodule.is_none() {
+                self.store
+                    .load_file_snapshot(self.session.id, &stat.path)?
+                    // The path was a submodule when it was reviewed: that is no file content.
+                    .filter(|snapshot| !is_submodule_snapshot(snapshot))
+            } else {
+                None
+            };
+
+        // A submodule row comes back with empty blobs, read from nowhere: the diff below has
+        // no hunks, no symbols and no preview.
+        let blobs = self.git.load_file_blobs(
+            &self.context,
+            &self.target,
+            stat,
+            allow_large,
+            snapshot_bytes.as_deref(),
+        )?;
+
+        let mut file_diff = if blobs.is_binary || blobs.truncated {
+            FileDiff {
+                path: stat.path.clone(),
+                old_path: stat.old_path.clone(),
+                is_binary: blobs.is_binary,
+                truncated: blobs.truncated,
+                total_old_lines: 0,
+                total_new_lines: 0,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+                hidden_after: 0,
+            }
+        } else if self.target == DiffTarget::SinceLastReview && snapshot_bytes.is_some() {
+            compute_interdiff(&stat.path, &blobs.old_text, &blobs.new_text, diff_opts)
+        } else {
+            compute_file_diff(
+                &stat.path,
+                stat.old_path.as_deref(),
+                &blobs.old_text,
+                &blobs.new_text,
+                diff_opts,
+            )
+        };
+        file_diff.is_binary = blobs.is_binary;
+        file_diff.truncated = blobs.truncated;
+
+        let file_reviews = self.store.list_file_reviews(self.session.id)?;
+        let file_saved: Option<&FileReviewRecord> = file_reviews.get(&stat.path);
+        let saved_hunks = self.store.list_hunk_reviews(self.session.id, &stat.path)?;
+        let hunk_hashes: Vec<String> = file_diff
+            .hunks
+            .iter()
+            .map(|h| h.hunk_hash.clone())
+            .collect();
+        let (hunk_statuses, hunk_progress) =
+            derive_hunk_statuses(file_saved, &saved_hunks, &hunk_hashes);
+        let file_status = derive_file_status(file_saved, &stat.net_diff_hash);
+
+        let changed_symbols = if blobs.is_binary || blobs.truncated {
+            Vec::new()
+        } else {
+            let (old_lines, new_lines) = file_diff.changed_line_sets();
+            extract_changed_symbols(
+                &stat.path,
+                &blobs.old_text,
+                &blobs.new_text,
+                &old_lines,
+                &new_lines,
+            )
+        };
+
+        let comments = self
+            .store
+            .list_comments(self.session.id, Some(&stat.path))?;
+
+        // A side exists when its blob does: an added file has no old side to preview. A blob
+        // over the load limit has a size but no bytes, and still names what it is. Only the
+        // side that is over the limit counts as cut off: the other one was read whole.
+        let exists = |bytes: Option<&[u8]>, size: u64| bytes.is_some() || size > 0;
+        let side = |path: &str, bytes: Option<&[u8]>, size: u64| {
+            let truncated = blobs.truncated && size > MAX_FILE_BYTES as u64;
+            exists(bytes, size)
+                .then(|| inspect_blob(path, bytes, size, truncated))
+                .flatten()
+        };
+        let mut preview = DiffPreview {
+            old: side(
+                stat.old_path.as_deref().unwrap_or(&stat.path),
+                blobs.old_bytes.as_deref(),
+                blobs.old_size,
+            ),
+            new: side(&stat.path, blobs.new_bytes.as_deref(), blobs.new_size),
+        };
+        // The preview is of the file as it is now. When that is not previewable (renamed to
+        // another type, replaced by something else), what it used to be is not offered.
+        if preview.new.is_none() && exists(blobs.new_bytes.as_deref(), blobs.new_size) {
+            preview.old = None;
+        }
+
+        Ok(FocusedFileView {
+            preview,
+            stat: stat.clone(),
+            blobs,
+            diff: file_diff,
+            hunk_statuses,
+            hunk_progress,
+            changed_symbols,
+            file_status,
+            comments,
+        })
+    }
+
+    /// Lists all repository file paths visible under the active `DiffTarget`, respecting `.gitignore`.
+    pub fn list_repo_files(&self) -> Result<Vec<String>> {
+        self.git.list_repo_files(&self.context, &self.target)
+    }
+
+    /// Lazily loads a read-only source file view (full text, full-file AST symbol outline, and
+    /// any comments anchored to `path`), respecting `MAX_SYNTAX_HIGHLIGHT_BYTES` and `MAX_FILE_BYTES`.
+    pub fn load_source_file(&self, path: &str, allow_large: bool) -> Result<SourceFileView> {
+        let blob = self
+            .git
+            .read_repo_file(&self.context, &self.target, path, allow_large)?;
+        let symbols = if blob.is_binary || blob.truncated {
+            Vec::new()
+        } else {
+            extract_symbols(path, &blob.text)
+        };
+        let comments = self.store.list_comments(self.session.id, Some(path))?;
+        let preview = inspect_blob(path, blob.bytes.as_deref(), blob.size, blob.truncated);
+        Ok(SourceFileView {
+            preview,
+            path: path.to_string(),
+            blob,
+            symbols,
+            comments,
+        })
+    }
+
+    /// Marks an entire file with `status`, persisting all current hunk hashes and a compressed
+    /// blob snapshot (when marking `Reviewed`) for `Since Last Review Pass`.
+    ///
+    /// The hash stored is the one of `stat`: the file is reviewed as long as its change
+    /// hashes to that. A row whose stats are still pending is refused with an error and
+    /// nothing is stored. When the file is loaded, pass the row of its view
+    /// ([`FocusedFileView::stat`]), which always has its stats: those the list had, or, for
+    /// a row the list had pending, the ones computed right before the file's content was
+    /// read. Either way the stats are from an earlier moment than the content shown, so a
+    /// file that changed in between is stored with the earlier hash and shows as stale.
+    pub fn mark_file_status(
+        &self,
+        stat: &FileChangeStat,
+        diff: Option<&FileDiff>,
+        snapshot_bytes: Option<&[u8]>,
+        status: ReviewStatus,
+    ) -> Result<()> {
+        Self::require_stats(stat)?;
+        // A submodule row has no file content: what is kept for "Since Last Review" is the
+        // commit it pointed at.
+        let pointer = stat.submodule.as_ref().filter(|_| stat.is_submodule());
+        let pointer_snapshot = pointer.map(submodule_snapshot);
+        let snap = if status == ReviewStatus::Reviewed {
+            pointer_snapshot.as_deref().or(snapshot_bytes)
+        } else {
+            None
+        };
+        self.store.set_file_review(
+            self.session.id,
+            &stat.path,
+            status,
+            &stat.net_diff_hash,
+            stat.new_oid.as_deref(),
+            snap,
+        )?;
+
+        if let Some(d) = diff {
+            let hashes: Vec<&str> = d.hunks.iter().map(|h| h.hunk_hash.as_str()).collect();
+            self.store
+                .set_all_hunks_review(self.session.id, &stat.path, &hashes, status)?;
+        }
+        Ok(())
+    }
+
+    /// Marks a single hunk with `status`, and promotes the file to `Reviewed` automatically
+    /// if all hunks in the file are now `Reviewed`. Which row to pass is as for
+    /// [`Self::mark_file_status`].
+    pub fn mark_hunk_status(
+        &self,
+        stat: &FileChangeStat,
+        diff: &FileDiff,
+        hunk_index: usize,
+        snapshot_bytes: Option<&[u8]>,
+        status: ReviewStatus,
+    ) -> Result<()> {
+        let Some(hunk) = diff.hunks.get(hunk_index) else {
+            return Ok(());
+        };
+        Self::require_stats(stat)?;
+        self.store
+            .set_hunk_review(self.session.id, &stat.path, &hunk.hunk_hash, status)?;
+
+        // Check whether every hunk in the file is now Reviewed.
+        let saved_hunks = self.store.list_hunk_reviews(self.session.id, &stat.path)?;
+        let all_reviewed = !diff.hunks.is_empty()
+            && diff
+                .hunks
+                .iter()
+                .all(|h| saved_hunks.get(&h.hunk_hash) == Some(&ReviewStatus::Reviewed));
+        if all_reviewed {
+            self.store.set_file_review(
+                self.session.id,
+                &stat.path,
+                ReviewStatus::Reviewed,
+                &stat.net_diff_hash,
+                stat.new_oid.as_deref(),
+                snapshot_bytes,
+            )?;
+        } else if status == ReviewStatus::Flagged {
+            self.store.set_file_review(
+                self.session.id,
+                &stat.path,
+                ReviewStatus::Flagged,
+                &stat.net_diff_hash,
+                stat.new_oid.as_deref(),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The GitHub repository `#123` refers to: the primary remote, when it is on GitHub. A
+    /// remote on another host name (GitHub Enterprise) counts when it is the host configured
+    /// as `[github] host`, and from then on once a sync reached GitHub through it: the store
+    /// remembers the host, so the links do not depend on who passes the configuration.
+    fn github_repo(
+        &self,
+        pr: Option<&PullRequestInfo>,
+        configured_host: Option<&str>,
+    ) -> Option<GitHubRepoRef> {
+        let repo = parse_github_remote(&self.review_remote_url()?)?;
+        let remembered = || {
+            self.store
+                .github_remote_host()
+                .ok()
+                .flatten()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&repo.host))
+        };
+        (is_github_host(&repo.host, configured_host)
+            || pr.is_some_and(|p| p.provider.starts_with("github"))
+            || remembered())
+        .then_some(repo)
+    }
+
+    /// The resolver that recognises and links issue references in this repository: the stored
+    /// autolink patterns that pass validation, plus the GitHub remote. Reads no network.
+    pub fn link_resolver(
+        &self,
+        pr: Option<&PullRequestInfo>,
+        configured_host: Option<&str>,
+    ) -> Result<LinkResolver> {
+        Ok(LinkResolver::new(
+            self.store.list_autolinks()?,
+            self.github_repo(pr, configured_host),
+        ))
+    }
+
+    /// Every issue reference of the review, highest-priority source first: branch name, PR
+    /// title, PR description, commit subjects, commit bodies and trailers. PR sources are used
+    /// only when `pr` is given (cached or just synced).
+    pub fn review_references(
+        &self,
+        resolver: &LinkResolver,
+        pr: Option<&PullRequestInfo>,
+    ) -> Vec<IssueReference> {
+        // Commits are listed newest first; the first commit of a branch usually names its issue.
+        let commits: Vec<(&str, &str)> = self
+            .context
+            .commits
+            .iter()
+            .rev()
+            .map(|c| (c.summary.as_str(), c.body.as_str()))
+            .collect();
+        // A pull request review is named after the pull request, not after a branch: the
+        // branch that names its issues is the pull request's head branch, and its own number
+        // is known even before the host has been asked.
+        let key = self.pull_request_key();
+        let branch = match &key {
+            Some(_) => pr.map_or("", |p| p.head_ref.as_str()),
+            None => self.context.branch_name.as_str(),
+        };
+        collect_references(
+            resolver,
+            branch,
+            pr.map(|p| p.title.as_str()),
+            pr.map(|p| p.body.as_str()),
+            &commits,
+            pr.map(|p| p.number).or(key.map(|k| k.number())),
+        )
+    }
+
+    /// The keys of [`Self::review_references`], with the stored patterns and no GitHub host
+    /// override.
+    pub fn extract_branch_issue_keys(&self, pr: Option<&PullRequestInfo>) -> Vec<String> {
+        let resolver = self.link_resolver(pr, None).unwrap_or_default();
+        self.review_references(&resolver, pr)
+            .into_iter()
+            .map(|r| r.key)
+            .collect()
+    }
+
+    /// Builds the review's external context from what is stored: references, their cached
+    /// details, the primary issue and the resolver that links them.
+    fn external_context(
+        &self,
+        pull_request: Option<PullRequestInfo>,
+        configured_host: Option<&str>,
+    ) -> Result<ExternalReviewContext> {
+        let links = self.link_resolver(pull_request.as_ref(), configured_host)?;
+        let references = self.review_references(&links, pull_request.as_ref());
+        let issue_pin = self.store.get_issue_pin(self.session.id)?;
+        let mut failed = None;
+        let context =
+            ExternalReviewContext::assemble(links, pull_request, references, issue_pin, |key| {
+                match self.store.get_issue_cache(key) {
+                    Ok(issue) => issue,
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        None
+                    }
+                }
+            });
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(context),
+        }
+    }
+
+    /// Reads cached PR metadata, the review's issue references and their cached details from
+    /// `.git/glintdiff.db` without performing any network calls.
+    pub fn load_cached_external_context(&self) -> Result<ExternalReviewContext> {
+        let pull_request = self.store.get_pr_cache(self.session.id)?;
+        self.external_context(pull_request, None)
+    }
+
+    /// Pins the review's primary issue, clears it, or goes back to deducing it. The choice is
+    /// stored for this review session.
+    pub fn set_issue_pin(&self, pin: &IssuePin) -> Result<()> {
+        self.store.set_issue_pin(self.session.id, pin)
+    }
+
+    /// The URL of the remote an autolink import reads from, or why there is nothing to import
+    /// from. Reads no network.
+    pub fn autolink_import_remote(&self) -> Result<String> {
+        self.git
+            .primary_remote_url()
+            .ok_or_else(|| CoreError::AutolinkImport {
+                reason: "this repository has no Git remote to import autolinks from".into(),
+                cli_hint: "add them with `glintdiff autolink add` instead".into(),
+            })
+    }
+
+    /// Copies the autolink references of the repository's GitHub remote into the store. This
+    /// is the only place autolinks touch the network, and it runs only on request.
+    pub fn import_github_autolinks(
+        &self,
+        config: &AppConfig,
+        replace: bool,
+    ) -> Result<(GitHubRepoRef, Vec<Autolink>, ImportStats)> {
+        let remote_url = self.autolink_import_remote()?;
+        let (repo, links) = fetch_github_autolinks(&remote_url, config)?;
+        let stats = self.store.import_autolinks(&links, replace)?;
+        Ok((repo, links, stats))
+    }
+
+    /// Fetches fresh Pull Request metadata (GitHub) and the details of the review's issue
+    /// references using the providers configured in `config`, updating `.git/glintdiff.db`
+    /// cache tables. A GitHub number is read through the GitHub provider, a key whose pattern
+    /// points at the configured Jira site through the Atlassian provider; a reference of any
+    /// other pattern is a link only.
+    pub fn sync_external_context(&self, config: &AppConfig) -> Result<SyncReport> {
+        let mut warnings = Vec::new();
+        let mut pull_request = self.store.get_pr_cache(self.session.id)?;
+        // The remote that hosts what is reviewed: a pull request's own remote, else the primary.
+        let remote_url = self.review_remote_url();
+        let configured_host = config.github.host.as_deref();
+
+        // 1. Sync GitHub Pull Request metadata if a remote URL is present. A pull request
+        //    review is looked up by its number; a branch review asks for the branch's pull
+        //    request.
+        if let Some(remote_url) = remote_url.as_deref() {
+            let mut github_answered = false;
+            match build_github_provider(remote_url, config, self.git.workdir()) {
+                Ok(provider) => {
+                    let synced = match self.pull_request_key() {
+                        Some(key) => {
+                            self.sync_pull_request(&key, provider.as_ref())
+                                .map(|(pr, moved)| {
+                                    warnings.extend(moved);
+                                    Some(pr)
+                                })
+                        }
+                        None => provider
+                            .fetch_for_branch(&self.context.branch_name)
+                            .and_then(|pr| {
+                                if let Some(pr) = &pr {
+                                    self.store.upsert_pr_cache(self.session.id, pr)?;
+                                }
+                                Ok(pr)
+                            }),
+                    };
+                    match synced {
+                        Ok(found) => {
+                            pull_request = found.or(pull_request);
+                            github_answered = true;
+                        }
+                        Err(e) => warnings.push(format!("GitHub sync: {e}")),
+                    }
+                }
+                Err(e) => warnings.push(format!("GitHub provider: {e}")),
+            }
+            // Remember a GitHub host that its name does not give away, so `#123` stays a
+            // link when the context is read back without the configuration.
+            if let Some(repo) = parse_github_remote(remote_url)
+                && (github_answered || is_github_host(&repo.host, configured_host))
+                && !is_github_host(&repo.host, None)
+            {
+                self.store.set_github_remote_host(&repo.host)?;
+            }
+        }
+
+        // 2. Find the references across branch name, commits, and (newly fetched) PR text.
+        let found = self.external_context(pull_request.clone(), configured_host)?;
+        // 3. Fetch their details from the provider each one belongs to: the primary issue
+        //    first, and only references some provider can answer for.
+        let jira_host = config.atlassian.base_url.as_deref().and_then(template_host);
+        let to_fetch = found.fetch_plan(jira_host.as_deref(), MAX_SYNCED_ISSUES);
+        let for_github = |route: IssueRoute| route == IssueRoute::GitHub;
+        let for_atlassian = |route: IssueRoute| route == IssueRoute::Atlassian;
+
+        let fetch = |provider: &dyn IssueTrackerProvider,
+                     label: &str,
+                     key: &str,
+                     warnings: &mut Vec<String>| {
+            match provider.fetch_issue(key) {
+                Ok(Some(issue)) => self.store.upsert_issue_cache(&issue),
+                Ok(None) => Ok(()),
+                Err(e) => {
+                    warnings.push(format!("{label} sync ({key}): {e}"));
+                    Ok(())
+                }
+            }
+        };
+
+        if to_fetch.iter().any(|(_, route)| for_github(*route))
+            && let Some(remote_url) = remote_url.as_deref()
+        {
+            match build_github_issue_provider(remote_url, config) {
+                Ok(Some(provider)) => {
+                    for (key, _) in to_fetch.iter().filter(|(_, route)| for_github(*route)) {
+                        fetch(provider.as_ref(), "GitHub", key, &mut warnings)?;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warnings.push(format!("GitHub provider: {e}")),
+            }
+        }
+        if to_fetch.iter().any(|(_, route)| for_atlassian(*route)) {
+            match build_atlassian_provider(config, self.git.workdir()) {
+                Ok(Some(provider)) => {
+                    for (key, _) in to_fetch.iter().filter(|(_, route)| for_atlassian(*route)) {
+                        fetch(provider.as_ref(), "Atlassian", key, &mut warnings)?;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warnings.push(format!("Atlassian provider: {e}")),
+            }
+        }
+
+        // 4. Read everything back from the cache, so a failed fetch falls back to what was
+        //    stored before.
+        let context = self.external_context(pull_request, configured_host)?;
+        Ok(SyncReport { context, warnings })
+    }
+
+    /// Publishes an explicitly human-confirmed review to the configured Pull Request host.
+    pub fn publish_review_to_pr(
+        &self,
+        config: &AppConfig,
+        request: &PublishReviewRequest,
+    ) -> Result<String> {
+        let remote_url = self.review_remote_url().ok_or_else(|| {
+            CoreError::Config("repository has no Git remote configured for PR publishing".into())
+        })?;
+        let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
+        provider.publish_review(&self.pinned_publish_request(request))
+    }
+
+    /// The request as it is sent: in a review of a fetched pull request, pinned to the commit
+    /// that was read. The author may have pushed since it was fetched, and line comments
+    /// belong to the lines the reviewer saw. A branch review is left to the host, because its
+    /// local head need not be pushed.
+    pub fn pinned_publish_request(&self, request: &PublishReviewRequest) -> PublishReviewRequest {
+        let mut request = request.clone();
+        if request.commit_id.is_none() && self.pull_request_key().is_some() {
+            request.commit_id = self.context.head_oid.clone();
+        }
+        request
+    }
+
+    /// Replies to an existing PR review thread after explicit human confirmation.
+    pub fn reply_to_pr_thread(
+        &self,
+        config: &AppConfig,
+        pr_number: u64,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<String> {
+        let remote_url = self.review_remote_url().ok_or_else(|| {
+            CoreError::Config("repository has no Git remote configured for PR replies".into())
+        })?;
+        let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
+        provider.reply_to_thread(pr_number, thread_id, body)
+    }
+
+    /// Resolves candidate symbol definitions at 1-based `line` (and optional 0-based byte `col`)
+    /// inside `focused` on the requested `side`, using the lazy `tree-sitter` `SymbolNavigator`.
+    pub fn resolve_definitions(
+        &self,
+        focused: &FocusedFileView,
+        changed_entries: &[FileChangeStat],
+        line: u32,
+        col: Option<usize>,
+        side: crate::store::DiffSide,
+    ) -> Result<(Option<SymbolQuery>, Vec<DefinitionMatch>)> {
+        let nav = TreeSitterNavigator::new(
+            &self.git,
+            &self.context,
+            &self.target,
+            &self.symbol_cache,
+            &focused.stat.path,
+            &focused.blobs.old_text,
+            &focused.blobs.new_text,
+            changed_entries,
+        );
+        let Some(query) = nav.build_query(line, col, side) else {
+            return Ok((None, Vec::new()));
+        };
+        let defs = nav.definitions(&query)?;
+        Ok((Some(query), defs))
+    }
+
+    /// Resolves candidate definitions by raw symbol name across the active review snapshot.
+    pub fn resolve_definitions_by_name(
+        &self,
+        focused: &FocusedFileView,
+        changed_entries: &[FileChangeStat],
+        name: &str,
+        side: crate::store::DiffSide,
+    ) -> Result<Vec<DefinitionMatch>> {
+        let nav = TreeSitterNavigator::new(
+            &self.git,
+            &self.context,
+            &self.target,
+            &self.symbol_cache,
+            &focused.stat.path,
+            &focused.blobs.old_text,
+            &focused.blobs.new_text,
+            changed_entries,
+        );
+        nav.definitions_by_name(name, side)
+    }
+
+    /// Loads a syntax-highlighted read-only context snippet around a resolved definition match.
+    pub fn load_peek_snippet(
+        &self,
+        focused: &FocusedFileView,
+        def: &DefinitionMatch,
+        context_before: u32,
+        context_after: u32,
+    ) -> Result<PeekSnippet> {
+        let nav = TreeSitterNavigator::new(
+            &self.git,
+            &self.context,
+            &self.target,
+            &self.symbol_cache,
+            &focused.stat.path,
+            &focused.blobs.old_text,
+            &focused.blobs.new_text,
+            &[],
+        );
+        nav.load_peek_snippet(def, context_before, context_after)
+    }
+}
