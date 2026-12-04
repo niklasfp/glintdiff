@@ -10,8 +10,9 @@ needs beyond that.
 
 ## Release archives
 
-The first release will carry these archives, where `<tag>` is the release (such as
-`v0.1.0`), and a `SHA256SUMS.txt` to check them against. Until then, build from source as the
+Every release carries these archives, where `<tag>` is the release tag (such as
+`v0.1.0-alpha.1`), and a `SHA256SUMS.txt` to check them against. Get them from the
+[latest release](https://github.com/niklasfp/glintdiff/releases/latest), or build from source as the
 [README](../README.md#install-from-source) describes.
 
 | Platform | Desktop app | Terminal UI + CLI + MCP server |
