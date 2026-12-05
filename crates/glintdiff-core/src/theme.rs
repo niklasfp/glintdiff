@@ -2,7 +2,7 @@
 //! and `glintdiff-gui` (Rune desktop).
 //!
 //! Supports:
-//! - Curated built-in presets: `dark`, `light`, `high-contrast-dark`, `high-contrast-light`,
+//! - Curated built-in presets: `dark`, `black`, `light`, `high-contrast-dark`, `high-contrast-light`,
 //!   `colorblind-dark`, `colorblind-light`, `catppuccin-mocha`, `catppuccin-latte`,
 //!   `tokyo-night`, `nord`, `gruvbox-dark`, `dracula`, `solarized-dark`, and `solarized-light`
 //!   (plus `"auto"` appearance resolution).
@@ -299,6 +299,7 @@ impl Theme {
     pub fn short_label(&self) -> &str {
         match self.id.as_str() {
             "dark" => "Dark",
+            "black" => "Black",
             "light" => "Light",
             "high-contrast-dark" => "HC Dark",
             "high-contrast-light" => "HC Light",
@@ -475,7 +476,8 @@ impl Theme {
         chrome.bg = Rgb::from_hex(0x000000);
         chrome.panel = Rgb::from_hex(0x000000);
         chrome.bar = Rgb::from_hex(0x0b0c0f);
-        chrome.border = Rgb::from_hex(0x2a2e37);
+        // Panes and dialogs are black on black, so their borders carry the edges.
+        chrome.border = Rgb::from_hex(0x3a3f4a);
         chrome.border_subtle = Rgb::from_hex(0x1a1d23);
         chrome.hover = Rgb::from_hex(0x16181d);
         chrome.selected_bg = Rgb::from_hex(0x1c2d4a);
@@ -492,7 +494,7 @@ impl Theme {
             hunk_fg: theme.chrome.info,
             comment_bg: Rgb::from_hex(0x15141f),
             comment_border: Rgb::from_hex(0x595a64),
-            cursor_bg: Rgb::from_hex(0x1e2533),
+            cursor_bg: Rgb::from_hex(0x232c3d),
         };
         theme
     }
@@ -2131,6 +2133,7 @@ fn normalize_theme_id(raw: &str) -> String {
 fn normalize_builtin_alias(norm: &str) -> &str {
     match norm {
         "glint-dark" => "dark",
+        "glint-black" => "black",
         "glint-light" => "light",
         "hc-dark" | "highcontrast-dark" => "high-contrast-dark",
         "hc-light" | "highcontrast-light" => "high-contrast-light",
@@ -2500,8 +2503,19 @@ security = "#aa00aa"
         // The colours of text, labels and syntax are Glint Dark's.
         assert_eq!(black.chrome.ink, dark.chrome.ink);
         assert_eq!(black.chrome.accent, dark.chrome.accent);
+        assert_eq!(black.chrome.ink_secondary, dark.chrome.ink_secondary);
+        assert_eq!(black.chrome.border_focus, dark.chrome.border_focus);
         assert_eq!(black.tags, dark.tags);
+        assert_eq!(black.status, dark.status);
         assert_eq!(black.syntax, dark.syntax);
+        assert_eq!(black.short_label(), "Black");
+        assert_eq!(
+            ThemeRegistry::builtin()
+                .resolve("glint-black", true, None)
+                .theme
+                .id,
+            "black"
+        );
         let c = &black.chrome;
         let d = &black.diff;
         for (name, surface) in [
@@ -2523,6 +2537,15 @@ security = "#aa00aa"
                 assert_ne!(surface, c.bg, "{name} is a step above black");
             }
         }
+        // Dialogs sit on black over black: their border is what marks their edge, and the
+        // panes are told apart by theirs.
+        let border = c.border.contrast_ratio(c.bg);
+        assert!(border >= 1.9, "border on black: {border:.2}");
+        // The cursor line shows on changed lines, and changed words within them.
+        assert!(d.cursor_bg.contrast_ratio(d.add_bg) >= 1.15);
+        assert!(d.cursor_bg.contrast_ratio(d.del_bg) >= 1.15);
+        assert!(d.add_emph_bg.contrast_ratio(d.add_bg) >= 1.5);
+        assert!(d.del_emph_bg.contrast_ratio(d.del_bg) >= 1.3);
     }
 
     #[test]

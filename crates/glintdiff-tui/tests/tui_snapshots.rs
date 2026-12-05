@@ -1535,6 +1535,14 @@ accent = "#40c0ff"
         Color::Rgb(0xff, 0xff, 0xff)
     );
 
+    // Glint Black: Glint Dark on pure black, by its id and its alias.
+    model.status_message = None;
+    model.apply_theme_spec("glint-black");
+    assert_eq!(model.theme.id, "black");
+    let black_screen = render_to_string(&mut model, 140, 32);
+    assert!(black_screen.contains("Black"), "{black_screen}");
+    assert_eq!(model.tui_theme.bg, Color::Rgb(0, 0, 0));
+
     // 3. High-contrast dark & colorblind dark render cleanly.
     model.status_message = None;
     model.apply_theme_spec("high-contrast-dark");
