@@ -135,7 +135,7 @@ pub struct AppConfig {
     pub themes: BTreeMap<String, ThemeOverride>,
 }
 
-/// `[comments]`: the custom comment labels, after the four system labels.
+/// `[comments]`: the custom comment labels, after the five system labels.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommentsConfig {
@@ -147,7 +147,7 @@ pub struct CommentsConfig {
 }
 
 impl CommentsConfig {
-    /// Whether nothing is configured: the four system labels only.
+    /// Whether nothing is configured: the five system labels only.
     pub fn is_empty(&self) -> bool {
         self.labels.is_empty()
     }

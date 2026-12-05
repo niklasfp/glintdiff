@@ -16470,3 +16470,186 @@ fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
     assert!(rt.state.symbol_filter.focused);
 }
+
+/// The fixture's window with `praise` saved as a custom label, saving to a scratch file.
+fn runtime_with_saved_praise(fx: &Fixture, cfg_path: &Path) -> Runtime<AppState> {
+    use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
+    let mut config = glintdiff_core::config::AppConfig::default();
+    config.comments.labels = LabelSet::with_custom([CustomLabel {
+        name: "praise".to_string(),
+        icon: LabelIcon::Star,
+        blocking: false,
+    }])
+    .to_config();
+    let mut state = app_without_cli_theme(fx, config);
+    state.settings.config_path_override = Some(cfg_path.to_path_buf());
+    window_runtime(state)
+}
+
+/// Opens Settings on the comment labels section through the sidebar.
+fn open_comment_labels_section(rt: &mut Runtime<AppState>) {
+    rt.update(|s, _| s.open_settings());
+    settle(rt);
+    click(rt, "settings-nav-comments");
+    settle(rt);
+    assert_eq!(
+        rt.state.settings.section,
+        crate::settings::SettingsSection::Comments
+    );
+}
+
+fn custom_label_names(rt: &Runtime<AppState>) -> Vec<String> {
+    glintdiff_core::comment_label_settings::rows(&rt.state.settings.draft.comments.labels)
+        .into_iter()
+        .skip(5)
+        .map(|row| row.name)
+        .collect()
+}
+
+#[test]
+fn settings_list_the_built_in_labels_without_actions_and_refuse_to_change_them() {
+    use glintdiff_core::comment_label_settings::LabelRowId;
+    use glintdiff_core::comment_labels::SystemLabel;
+    let fx = create_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime_with_saved_praise(&fx, &dir.path().join("config.toml"));
+    open_comment_labels_section(&mut rt);
+
+    for label in SystemLabel::ALL {
+        let key = format!("settings-label-{}", label.as_str());
+        assert!(rt.find(&key).is_some(), "{key}");
+        assert!(
+            text_of_key(&rt, &format!("{key}-summary")).starts_with("built-in · "),
+            "{key}"
+        );
+        for action in ["edit", "remove", "up", "down", "blocking"] {
+            assert!(
+                rt.find(&format!("{key}-{action}")).is_none(),
+                "{key}-{action}"
+            );
+        }
+    }
+    assert_eq!(
+        text_of_key(&rt, "settings-label-blocker-summary"),
+        "built-in · blocks"
+    );
+    assert_eq!(text_of_key(&rt, "settings-label-entry-0-name"), "Praise");
+    assert!(rt.find("settings-label-entry-0-remove").is_some());
+    assert!(rt.find("settings-label-entry-0-edit").is_some());
+
+    // Asked anyway, the form refuses and says so; the draft stays as saved.
+    let saved = rt.state.settings.draft.comments.clone();
+    let nit = LabelRowId::System(SystemLabel::Nit);
+    rt.update(|s, _| s.remove_comment_label(nit));
+    settle(&mut rt);
+    assert_eq!(
+        text_of_key(&rt, "settings-labels-notice"),
+        "✗ Nit is a built-in label and cannot be removed."
+    );
+    rt.update(|s, _| s.edit_comment_label(nit));
+    rt.update(|s, _| s.move_comment_label(nit, 1));
+    rt.update(|s, _| s.set_comment_label_blocking(nit, true));
+    settle(&mut rt);
+    assert!(rt.state.settings.labels.draft.editing.is_none());
+    assert_eq!(rt.state.settings.draft.comments, saved);
+    assert!(!rt.state.settings.is_dirty());
+}
+
+#[test]
+fn settings_add_move_and_remove_comment_labels_and_a_save_reaches_the_composer() {
+    let fx = create_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let mut rt = runtime_with_saved_praise(&fx, &cfg_path);
+    open_comment_labels_section(&mut rt);
+    assert!(change_marks(&rt).contains(&"settings-labels-list-marked".to_string()));
+
+    // A name the core rules refuse is said while it is typed, and Enter adds nothing.
+    click_shown(&mut rt, crate::settings::labels::LABEL_NAME_INPUT_KEY);
+    type_keys(&mut rt, "nit");
+    assert_eq!(
+        text_of_key(&rt, "settings-label-draft-message"),
+        "nit is a built-in label: pick another name."
+    );
+    window_key(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(custom_label_names(&rt), ["praise"]);
+
+    // A valid one is added at the end; it blocks and has the flag icon.
+    rt.update(|s, _| {
+        s.settings.label_name = rune::TextEdit::new("security");
+        s.comment_label_name_changed();
+        s.settings.labels.draft.icon = glintdiff_core::comment_labels::LabelIcon::Flag;
+        s.settings.labels.draft.blocking = true;
+    });
+    settle(&mut rt);
+    click_shown(&mut rt, "settings-label-submit");
+    assert_eq!(custom_label_names(&rt), ["praise", "security"]);
+    assert_eq!(
+        text_of_key(&rt, "settings-label-entry-1-summary"),
+        "flag · blocks"
+    );
+    assert!(rt.state.settings.is_dirty());
+    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
+
+    // ↑ moves it above praise; the blocking switch of praise makes it block.
+    click_shown(&mut rt, "settings-label-entry-1-up");
+    assert_eq!(custom_label_names(&rt), ["security", "praise"]);
+    click_shown(&mut rt, "settings-label-entry-1-blocking");
+    assert_eq!(
+        text_of_key(&rt, "settings-label-entry-1-summary"),
+        "star · blocks"
+    );
+
+    // Add idea, then remove it again.
+    click_shown(&mut rt, crate::settings::labels::LABEL_NAME_INPUT_KEY);
+    for _ in 0..3 {
+        window_key(&mut rt, Key::Backspace, plain());
+    }
+    type_keys(&mut rt, "idea");
+    window_key(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(custom_label_names(&rt), ["security", "praise", "idea"]);
+    click_shown(&mut rt, "settings-label-entry-2-remove");
+    assert_eq!(custom_label_names(&rt), ["security", "praise"]);
+
+    // Save writes the list and the composer offers it at once, in that order.
+    click_shown(&mut rt, "settings-save-btn");
+    assert!(!rt.state.settings.open);
+    let written = std::fs::read_to_string(&cfg_path).unwrap();
+    let reloaded = glintdiff_core::config::AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(reloaded.comments, rt.state.app_config.comments, "{written}");
+    assert!(rt.state.comment_labels.default_blocking("praise"));
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    assert!(rt.state.composer_open);
+    let names: Vec<String> = ["comment", "security", "praise"]
+        .iter()
+        .map(|l| text_of_key(&rt, &format!("{}-label", crate::views::composer_tag_key(l))))
+        .collect();
+    assert_eq!(names, ["Comment", "Security", "Praise"]);
+}
+
+#[test]
+fn comment_label_changes_are_reverted_reset_and_dropped_by_cancel() {
+    use glintdiff_core::comment_label_settings::LabelRowId;
+    let fx = create_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime_with_saved_praise(&fx, &dir.path().join("config.toml"));
+    open_comment_labels_section(&mut rt);
+    let saved = rt.state.app_config.comments.clone();
+
+    rt.update(|s, _| s.remove_comment_label(LabelRowId::Entry(0)));
+    settle(&mut rt);
+    assert!(rt.find("settings-labels-empty").is_some());
+    click_shown(&mut rt, "settings-labels-list-revert");
+    assert_eq!(rt.state.settings.draft.comments, saved);
+    assert!(!rt.state.settings.is_dirty());
+
+    click_shown(&mut rt, "settings-reset-section-btn");
+    assert!(rt.state.settings.draft.comments.labels.is_empty());
+    assert!(rt.state.settings.is_dirty());
+
+    click_shown(&mut rt, "settings-cancel-btn");
+    assert_eq!(rt.state.app_config.comments, saved);
+    assert!(rt.state.comment_labels.contains("praise"));
+}

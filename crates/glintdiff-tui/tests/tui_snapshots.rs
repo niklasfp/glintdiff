@@ -1640,7 +1640,7 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     let _ = update(&mut model, Msg::OverlayTab);
     let screen = render_to_string(&mut model, 150, 36);
     assert!(
-        screen.contains(" Appearance   Fonts   Motion   Diff   Editor   Providers "),
+        screen.contains(" Appearance   Fonts   Motion   Diff   Labels   Editor   Providers "),
         "Fonts sits after Appearance in the tab bar:\n{screen}"
     );
     assert_eq!(
@@ -2218,6 +2218,14 @@ fn settings_overlay_renders_all_sections_live_previews_and_cancels_cleanly() {
     let _ = update(&mut model, Msg::OverlayConfirm);
     assert!(model.diff_opts.ignore_whitespace);
 
+    // Tab to Comment Labels section
+    let _ = update(&mut model, Msg::OverlayTab);
+    let labels_sec = render_to_string(&mut model, 150, 36);
+    assert!(
+        labels_sec.contains("Built-in labels") && labels_sec.contains("Add label"),
+        "expected Comment Labels section:\n{labels_sec}"
+    );
+
     // Tab to Editor Handoff section
     let _ = update(&mut model, Msg::OverlayTab);
     let editor_sec = render_to_string(&mut model, 150, 36);
@@ -2609,7 +2617,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
         "no unsaved tag:\n{fresh}"
     );
     assert!(fresh.contains("0 modified · 0 unsaved") && fresh.contains("Nothing to save"));
-    assert!(fresh.contains(" Appearance   Fonts   Motion   Diff   Editor   Providers "));
+    assert!(fresh.contains(" Appearance   Fonts   Motion   Diff   Labels   Editor   Providers "));
     assert!(!fresh.contains('●') && !fresh.contains('✱'), "{fresh}");
     let _ = update(&mut model, Msg::OverlayCancel);
 
@@ -2624,7 +2632,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     let _ = update(&mut model, Msg::OverlayTab);
     let screen = render_to_string(&mut model, 150, 36);
     assert!(
-        screen.contains(" Appearance   Fonts 2   Motion   Diff 1   Editor   Providers 1 "),
+        screen.contains(" Appearance   Fonts 2   Motion   Diff 1   Labels   Editor   Providers 1 "),
         "tab counts:\n{screen}"
     );
     assert!(screen.contains("4 modified · 0 unsaved") && screen.contains("Nothing to save"));
@@ -5946,7 +5954,7 @@ fn settings_patterns_import_is_requested_only_when_activated() {
     // Opening Settings, entering the section, moving and toggling: the store is read and
     // written, the import is never asked for.
     let mut seen = update(&mut model, Msg::OpenSettings);
-    for _ in 0..8 {
+    for _ in 0..glintdiff_tui::SettingsSection::ALL.len() {
         seen.extend(update(&mut model, Msg::OverlayTab));
     }
     for _ in 0..2 {
@@ -9483,4 +9491,206 @@ fn the_keymap_names_the_side_panel_tab_keys() {
         ),
         "{help}"
     );
+}
+
+/// Opens Settings on the Comment Labels section.
+fn open_comment_labels_settings(model: &mut AppModel) {
+    let _ = update(model, Msg::OpenSettings);
+    for _ in 0..4 {
+        let _ = update(model, Msg::OverlayTab);
+    }
+    match &model.overlay {
+        Overlay::Settings(st) => assert_eq!(st.section, glintdiff_tui::SettingsSection::Comments),
+        other => panic!("expected Settings, got {other:?}"),
+    }
+}
+
+#[test]
+fn settings_comment_labels_list_the_built_in_labels_and_refuse_to_change_them() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = model_with_custom_labels(&ws);
+    open_comment_labels_settings(&mut model);
+
+    let screen = render_to_string(&mut model, 150, 40);
+    assert!(screen.contains(" Labels "), "{screen}");
+    let body = settings_body_lines(&screen);
+    // The list is saved (praise and security), so its marker on the Add row says Modified.
+    let rows: Vec<&str> = body
+        .iter()
+        .map(|l| l.trim_start_matches(['●', ' ']))
+        .collect();
+    for expected in [
+        "Built-in labels",
+        "▸ Blocker                        built-in · blocks",
+        "Nit                            built-in · does not block",
+        "Custom labels",
+        "Praise                         star · does not block",
+        "Security                       none · blocks",
+        "Add label                      [Enter]   Modified",
+    ] {
+        assert!(
+            rows.iter().any(|row| row.starts_with(expected)),
+            "{expected:?} not in\n{}",
+            body.join("\n")
+        );
+    }
+
+    // On Nit: remove, rename, a new icon, blocking and a move are all refused, and say so.
+    for _ in 0..3 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let before = settings_state(&model).draft.clone();
+    let _ = update(&mut model, Msg::SettingsResetField);
+    let screen = render_to_string(&mut model, 150, 40);
+    assert!(
+        screen.contains("! Nit is a built-in label and cannot be removed."),
+        "{screen}"
+    );
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    assert!(settings_state(&model).editing.is_none());
+    let screen = render_to_string(&mut model, 150, 40);
+    assert!(
+        screen.contains("! Nit is a built-in label and cannot be edited."),
+        "{screen}"
+    );
+    let _ = update(&mut model, Msg::MoveRight);
+    let _ = update(&mut model, Msg::SettingsToggleBlocking);
+    let _ = update(&mut model, Msg::SettingsMoveItemDown);
+    let screen = render_to_string(&mut model, 150, 40);
+    assert!(
+        screen.contains("! Nit is a built-in label and keeps its place before the custom labels."),
+        "{screen}"
+    );
+    let st = settings_state(&model);
+    assert_eq!(st.draft, before);
+    assert!(!st.dirty);
+    assert_eq!(st.field_index, 3);
+}
+
+#[test]
+fn settings_comment_labels_are_added_changed_moved_and_removed_and_a_save_reaches_the_composer() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = model_with_custom_labels(&ws);
+    open_comment_labels_settings(&mut model);
+
+    // Add: a name the core rules refuse keeps the prompt open with the reason.
+    for _ in 0..7 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    for ch in "praise".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let edit = settings_state(&model).editing.clone().expect("still open");
+    assert_eq!(edit.hint, "There is a label called praise already.");
+    for _ in 0.."praise".len() {
+        let _ = update(&mut model, Msg::OverlayBackspace);
+    }
+    for ch in "idea".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let st = settings_state(&model);
+    assert!(st.editing.is_none());
+    // The cursor is on the new label, the last.
+    assert_eq!(st.field_index, 7);
+    assert!(st.dirty);
+
+    // Its icon steps with ←/→, `b` makes it block, `K` moves it above security.
+    let _ = update(&mut model, Msg::MoveRight);
+    let _ = update(&mut model, Msg::MoveRight);
+    let _ = update(&mut model, Msg::SettingsToggleBlocking);
+    let _ = update(&mut model, Msg::SettingsMoveItemUp);
+    assert_eq!(settings_state(&model).field_index, 6);
+    let screen = render_to_string(&mut model, 150, 40);
+    assert!(
+        screen.contains("Idea                           lightbulb · blocks"),
+        "{screen}"
+    );
+    assert!(screen.contains(" Labels ✱1 "), "{screen}");
+    assert!(screen.contains("Unsaved · was 2 custom labels"), "{screen}");
+
+    // Rename it, then remove praise.
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    for _ in 0.."idea".len() {
+        let _ = update(&mut model, Msg::OverlayBackspace);
+    }
+    for ch in "thought".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    for _ in 0..1 {
+        let _ = update(&mut model, Msg::MoveUp);
+    }
+    let _ = update(&mut model, Msg::SettingsResetField);
+    let names: Vec<String> =
+        glintdiff_core::comment_label_settings::rows(&settings_state(&model).draft.comments.labels)
+            .into_iter()
+            .skip(5)
+            .map(|row| row.name)
+            .collect();
+    assert_eq!(names, ["thought", "security"]);
+
+    // Save writes the list and the composer offers it at once.
+    let effects = update(&mut model, Msg::SettingsSave);
+    let saved = effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::SaveConfig(cfg) => Some(*cfg),
+            _ => None,
+        })
+        .expect("expected Effect::SaveConfig");
+    let cfg_path = dir.path().join("saved-config.toml");
+    saved.save_to(&cfg_path).expect("save succeeds");
+    let reloaded = AppConfig::load_from(&cfg_path).expect("reload succeeds");
+    assert_eq!(reloaded.comments, saved.comments);
+    assert!(model.comment_labels.default_blocking("thought"));
+
+    let _ = update(&mut model, Msg::NextPane);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(
+        screen.contains(" Blocker  Change  Question  Nit  Comment  Thought  Security "),
+        "{screen}"
+    );
+}
+
+#[test]
+fn settings_comment_labels_revert_reset_and_cancel_put_the_list_back() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = model_with_custom_labels(&ws);
+    let saved = model.config.comments.clone();
+    open_comment_labels_settings(&mut model);
+
+    // Remove security, then `u` from any row of the section brings the saved list back.
+    for _ in 0..6 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let _ = update(&mut model, Msg::SettingsResetField);
+    assert_eq!(settings_state(&model).draft.comments.labels.len(), 1);
+    let _ = update(&mut model, Msg::MoveUp);
+    let _ = update(&mut model, Msg::SettingsRevertField);
+    assert_eq!(settings_state(&model).draft.comments, saved);
+    assert!(!settings_state(&model).dirty);
+
+    // `D` resets the section: no custom labels, to be removed on save.
+    let _ = update(&mut model, Msg::SettingsResetSection);
+    assert!(settings_state(&model).draft.comments.labels.is_empty());
+    let screen = render_to_string(&mut model, 150, 40);
+    assert!(screen.contains("No custom labels yet."), "{screen}");
+    assert!(
+        screen.contains("Unsaved · will reset to default on save"),
+        "{screen}"
+    );
+
+    // Cancel keeps the saved labels in the composer.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(model.config.comments, saved);
+    assert!(model.comment_labels.contains("security"));
 }

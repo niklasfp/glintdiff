@@ -29,6 +29,7 @@ use crate::assistant_ui::{ASSISTANT_SEARCH_TERMS, append_assistant_groups, assis
 use crate::theme::{GuiTheme, from_rgb};
 
 pub mod fonts;
+pub mod labels;
 pub mod patterns;
 
 /// Focus key for the Settings sidebar search input (`⌘F` / `/`).
@@ -42,6 +43,8 @@ pub enum SettingsSection {
     Fonts,
     Animations,
     Diff,
+    /// Comment labels: the built-in ones, read-only, and the custom ones of the draft.
+    Comments,
     Editor,
     Providers,
     /// The repository's issue tracker patterns: stored at once, outside the config draft.
@@ -50,11 +53,12 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Appearance,
         Self::Fonts,
         Self::Animations,
         Self::Diff,
+        Self::Comments,
         Self::Editor,
         Self::Providers,
         Self::Patterns,
@@ -67,6 +71,7 @@ impl SettingsSection {
             Self::Fonts => "Fonts",
             Self::Animations => "Animations & Motion",
             Self::Diff => "Diff & Navigation",
+            Self::Comments => glintdiff_core::comment_label_settings::SECTION_LABEL,
             Self::Editor => "Editor Handoff",
             Self::Providers => "Providers",
             Self::Patterns => glintdiff_core::autolink_settings::SECTION_LABEL,
@@ -80,6 +85,7 @@ impl SettingsSection {
             Self::Fonts => "Aa",
             Self::Animations => "✦",
             Self::Diff => "⇄",
+            Self::Comments => "◆",
             Self::Editor => "✎",
             Self::Providers => "⚡",
             Self::Patterns => "#",
@@ -94,6 +100,7 @@ impl SettingsSection {
             Self::Fonts => Section::Fonts,
             Self::Animations => Section::Animations,
             Self::Diff => Section::Diff,
+            Self::Comments => Section::Comments,
             Self::Editor => Section::Editor,
             Self::Providers => Section::Providers,
             Self::Patterns => Section::Patterns,
@@ -107,6 +114,7 @@ impl SettingsSection {
             Self::Fonts => "settings-nav-fonts",
             Self::Animations => "settings-nav-animations",
             Self::Diff => "settings-nav-diff",
+            Self::Comments => "settings-nav-comments",
             Self::Editor => "settings-nav-editor",
             Self::Providers => "settings-nav-providers",
             Self::Patterns => "settings-nav-patterns",
@@ -143,6 +151,12 @@ pub struct GuiSettingsState {
 
     /// Text fields backing the shared assistant setup form's text and secret-reference rows.
     pub assistant_edits: BTreeMap<AssistantField, TextEdit>,
+
+    /// The comment label being added or edited, and what the last action did. The labels
+    /// themselves are `draft.comments.labels`.
+    pub labels: glintdiff_core::comment_label_settings::LabelForm,
+    /// Text input of the draft label's name.
+    pub label_name: TextEdit,
 }
 
 impl Default for GuiSettingsState {
@@ -164,6 +178,8 @@ impl Default for GuiSettingsState {
             providers: ProviderSetups::default(),
             provider_edits: BTreeMap::new(),
             assistant_edits: BTreeMap::new(),
+            labels: Default::default(),
+            label_name: TextEdit::default(),
         }
     }
 }
@@ -589,6 +605,7 @@ fn section_match_count(
             SettingsSection::Fonts => fonts::match_count(marks, query),
             SettingsSection::Animations => count(&ANIMATION_ROWS),
             SettingsSection::Diff => count(&DIFF_ROWS),
+            SettingsSection::Comments => labels::match_count(s, marks, query),
             SettingsSection::Editor => count(&[(SettingId::EditorCommand, EDITOR_KEYWORDS)]),
             SettingsSection::Providers => ProviderKind::ALL
                 .into_iter()
@@ -971,6 +988,9 @@ fn render_right_pane(
             SettingsSection::Diff => {
                 append_diff_groups(s, theme, kit, system_dark, "", marks, body)
             }
+            SettingsSection::Comments => {
+                labels::append_labels_groups(s, theme, kit, "", marks, body)
+            }
             SettingsSection::Editor => append_editor_groups(s, theme, kit, "", marks, body),
             SettingsSection::Providers => append_providers_groups(s, theme, kit, "", marks, body),
             SettingsSection::Patterns => {
@@ -990,7 +1010,7 @@ fn render_right_pane(
                     "No settings match \"{}\"",
                     s.settings.search_query.text.trim()
                 ),
-                "Try searching for theme, font, motion, speed, whitespace, context, editor, github, jira, mcp, pattern, or modified.",
+                "Try searching for theme, font, motion, speed, whitespace, context, editor, label, github, jira, mcp, pattern, or modified.",
             )
         };
         body = body.child(
@@ -1021,6 +1041,7 @@ fn render_right_pane(
         body = fonts::append_fonts_groups(s, theme, kit, system_dark, query, marks, body);
         body = append_animations_groups(s, theme, kit, system_reduced_motion, query, marks, body);
         body = append_diff_groups(s, theme, kit, system_dark, query, marks, body);
+        body = labels::append_labels_groups(s, theme, kit, query, marks, body);
         body = append_editor_groups(s, theme, kit, query, marks, body);
         body = append_providers_groups(s, theme, kit, query, marks, body);
         body = patterns::append_patterns_groups(s, theme, kit, query, marks, body);

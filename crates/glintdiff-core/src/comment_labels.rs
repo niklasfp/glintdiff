@@ -198,18 +198,18 @@ pub struct LabelChoice<'a> {
     pub name: &'a str,
     pub icon: LabelIcon,
     pub blocking: bool,
-    /// Whether it is one of the four system labels.
+    /// Whether it is one of the five system labels.
     pub system: bool,
 }
 
-/// The labels of the composer's row: the four system labels, then the configured ones.
+/// The labels of the composer's row: the five system labels, then the configured ones.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LabelSet {
     custom: Vec<CustomLabel>,
 }
 
 impl LabelSet {
-    /// The four system labels and nothing else: what a missing `[comments]` gives.
+    /// The five system labels and nothing else: what a missing `[comments]` gives.
     pub fn system() -> Self {
         Self::default()
     }
@@ -323,81 +323,9 @@ impl LabelSet {
     pub fn from_config(entries: &[toml::Value]) -> (Self, Vec<String>) {
         let mut set = Self::default();
         let mut warnings = Vec::new();
-        for (i, entry) in entries.iter().enumerate() {
-            let at = format!("comments.labels[{i}]");
-            let Some(table) = entry.as_table() else {
-                warnings.push(format!("{at}: not a label table, skipped"));
-                continue;
-            };
-            let Some(name) = table.get("name").and_then(toml::Value::as_str) else {
-                warnings.push(format!("{at}: no name, skipped"));
-                continue;
-            };
-            let at = format!("{at} \"{name}\"");
-            if let Some(problem) = label_name_problem(name) {
-                warnings.push(format!("{at}: {problem}, skipped"));
-                continue;
-            }
-            if SystemLabel::from_name(name).is_some() {
-                warnings.push(format!(
-                    "{at}: \"{name}\" is a built-in label and cannot be redefined, skipped"
-                ));
-                continue;
-            }
-            if name == RESERVED_COLOUR_KEY {
-                warnings.push(format!(
-                    "{at}: \"{RESERVED_COLOUR_KEY}\" is reserved for the colour of other labels, skipped"
-                ));
-                continue;
-            }
-            if set.contains(name) {
-                warnings.push(format!("{at}: the label is listed twice, skipped"));
-                continue;
-            }
-            for key in table.keys() {
-                if !matches!(key.as_str(), "name" | "icon" | "blocking") {
-                    warnings.push(format!(
-                        "{at}: unknown key \"{key}\" ignored (a label has name, icon and blocking; its colour comes from the theme)"
-                    ));
-                }
-            }
-            let blocking = match table.get("blocking") {
-                None => false,
-                Some(toml::Value::Boolean(b)) => *b,
-                Some(_) => {
-                    warnings.push(format!("{at}: blocking must be true or false, skipped"));
-                    continue;
-                }
-            };
-            let icon = match table.get("icon") {
-                None => LabelIcon::Neutral,
-                Some(value) => match value.as_str() {
-                    Some(icon) => match LabelIcon::custom_from_name(icon) {
-                        Some(icon) => icon,
-                        None if LabelIcon::is_reserved_name(icon) => {
-                            warnings.push(format!(
-                                "{at}: icon \"{icon}\" belongs to a built-in label, using the default icon"
-                            ));
-                            LabelIcon::Neutral
-                        }
-                        None => {
-                            warnings.push(format!(
-                                "{at}: unknown icon \"{icon}\", using the default icon"
-                            ));
-                            LabelIcon::Neutral
-                        }
-                    },
-                    None => {
-                        warnings.push(format!("{at}: icon must be a name, using the default icon"));
-                        LabelIcon::Neutral
-                    }
-                },
-            };
-            set.custom.push(CustomLabel {
-                name: name.to_string(),
-                icon,
-                blocking,
-            });
+        for entry in read_config_entries(entries) {
+            warnings.extend(entry.warnings);
+            set.custom.extend(entry.label);
         }
         (set, warnings)
     }
@@ -419,6 +347,112 @@ impl LabelSet {
             })
             .collect()
     }
+}
+
+/// One entry of `[comments] labels` as [`LabelSet::from_config`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigEntry {
+    /// The label it gives; `None` for an entry that is left out.
+    pub label: Option<CustomLabel>,
+    /// Why it is left out or what was changed about it, each as `comments.labels[i] …`.
+    pub warnings: Vec<String>,
+}
+
+/// Every entry of `[comments] labels`, in order, with what it gives and its warnings. An entry
+/// is read in the light of those before it: the second of two with one name is left out.
+pub fn read_config_entries(entries: &[toml::Value]) -> Vec<ConfigEntry> {
+    let mut set = LabelSet::default();
+    let mut read = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let mut warnings = Vec::new();
+        let label = read_entry(i, entry, &set, &mut warnings);
+        set.custom.extend(label.clone());
+        read.push(ConfigEntry { label, warnings });
+    }
+    read
+}
+
+/// The label entry `i` gives after the labels in `set`, with its warnings added to `warnings`.
+fn read_entry(
+    i: usize,
+    entry: &toml::Value,
+    set: &LabelSet,
+    warnings: &mut Vec<String>,
+) -> Option<CustomLabel> {
+    let at = format!("comments.labels[{i}]");
+    let Some(table) = entry.as_table() else {
+        warnings.push(format!("{at}: not a label table, skipped"));
+        return None;
+    };
+    let Some(name) = table.get("name").and_then(toml::Value::as_str) else {
+        warnings.push(format!("{at}: no name, skipped"));
+        return None;
+    };
+    let at = format!("{at} \"{name}\"");
+    if let Some(problem) = label_name_problem(name) {
+        warnings.push(format!("{at}: {problem}, skipped"));
+        return None;
+    }
+    if SystemLabel::from_name(name).is_some() {
+        warnings.push(format!(
+            "{at}: \"{name}\" is a built-in label and cannot be redefined, skipped"
+        ));
+        return None;
+    }
+    if name == RESERVED_COLOUR_KEY {
+        warnings.push(format!(
+            "{at}: \"{RESERVED_COLOUR_KEY}\" is reserved for the colour of other labels, skipped"
+        ));
+        return None;
+    }
+    if set.contains(name) {
+        warnings.push(format!("{at}: the label is listed twice, skipped"));
+        return None;
+    }
+    for key in table.keys() {
+        if !matches!(key.as_str(), "name" | "icon" | "blocking") {
+            warnings.push(format!(
+                    "{at}: unknown key \"{key}\" ignored (a label has name, icon and blocking; its colour comes from the theme)"
+                ));
+        }
+    }
+    let blocking = match table.get("blocking") {
+        None => false,
+        Some(toml::Value::Boolean(b)) => *b,
+        Some(_) => {
+            warnings.push(format!("{at}: blocking must be true or false, skipped"));
+            return None;
+        }
+    };
+    let icon = match table.get("icon") {
+        None => LabelIcon::Neutral,
+        Some(value) => match value.as_str() {
+            Some(icon) => match LabelIcon::custom_from_name(icon) {
+                Some(icon) => icon,
+                None if LabelIcon::is_reserved_name(icon) => {
+                    warnings.push(format!(
+                        "{at}: icon \"{icon}\" belongs to a built-in label, using the default icon"
+                    ));
+                    LabelIcon::Neutral
+                }
+                None => {
+                    warnings.push(format!(
+                        "{at}: unknown icon \"{icon}\", using the default icon"
+                    ));
+                    LabelIcon::Neutral
+                }
+            },
+            None => {
+                warnings.push(format!("{at}: icon must be a name, using the default icon"));
+                LabelIcon::Neutral
+            }
+        },
+    };
+    Some(CustomLabel {
+        name: name.to_string(),
+        icon,
+        blocking,
+    })
 }
 
 /// What a label prefix said: the label, and whether the comment blocks when a decoration
@@ -505,7 +539,7 @@ pub fn display_name(label: &str) -> String {
     }
 }
 
-/// The order of labels in a list: the four system labels in their order, then every other
+/// The order of labels in a list: the five system labels in their order, then every other
 /// label by name.
 pub fn label_order(a: &str, b: &str) -> std::cmp::Ordering {
     let rank =

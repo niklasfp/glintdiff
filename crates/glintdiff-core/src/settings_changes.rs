@@ -27,6 +27,8 @@ pub enum Section {
     Fonts,
     Animations,
     Diff,
+    /// Comment labels (`[comments] labels`).
+    Comments,
     Editor,
     Providers,
     /// The repository's issue tracker patterns ([`crate::autolink_settings`]). The one section
@@ -36,11 +38,12 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Appearance,
         Self::Fonts,
         Self::Animations,
         Self::Diff,
+        Self::Comments,
         Self::Editor,
         Self::Providers,
         Self::Patterns,
@@ -82,6 +85,9 @@ pub enum SettingId {
     /// The mode one class of previewable file opens in.
     Preview(PreviewClass),
     EditorCommand,
+    /// The custom comment labels, as one list: added, removed, changed or moved, it is one
+    /// change.
+    CommentLabels,
     /// A row of a provider connection form. Only rows the form currently shows have a state.
     Provider(ProviderKind, SetupField),
     /// A row of the assistant setup form. Only rows the chosen backend shows have a state.
@@ -90,7 +96,7 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 18] = [
+const PLAIN_SETTINGS: [SettingId; 19] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
@@ -108,6 +114,7 @@ const PLAIN_SETTINGS: [SettingId; 18] = [
     SettingId::Preview(PreviewClass::Image),
     SettingId::Preview(PreviewClass::Svg),
     SettingId::Preview(PreviewClass::Markdown),
+    SettingId::CommentLabels,
     SettingId::EditorCommand,
 ];
 
@@ -128,6 +135,7 @@ impl SettingId {
             | Self::SoftWrap
             | Self::SideBySideMinCols
             | Self::Preview(_) => Section::Diff,
+            Self::CommentLabels => Section::Comments,
             Self::EditorCommand => Section::Editor,
             Self::Provider(..) => Section::Providers,
             Self::Assistant(..) => Section::Assistant,
@@ -162,6 +170,7 @@ impl fmt::Display for SettingId {
             Self::SideBySideMinCols => "diff.side_by_side_min_cols",
             Self::Preview(class) => return write!(f, "diff.preview.{}", class.key()),
             Self::EditorCommand => "editor.command",
+            Self::CommentLabels => "comments.labels",
             Self::Provider(kind, field) => {
                 return write!(f, "{}.{}", kind.key(), field.key().replace('-', "_"));
             }
@@ -671,6 +680,7 @@ impl ChangeTracker {
             Section::Fonts => draft.ui.fonts = FontConfig::default(),
             Section::Animations => draft.ui.animations = AnimationConfig::default(),
             Section::Diff => draft.diff = self.default.diff.clone(),
+            Section::Comments => draft.comments = self.default.comments.clone(),
             Section::Editor => draft.editor = self.default.editor.clone(),
             Section::Providers => {
                 draft.github = self.default.github.clone();
@@ -755,6 +765,7 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         SettingId::EditorCommand => {
             same_text(a.editor.command.as_deref(), b.editor.command.as_deref())
         }
+        SettingId::CommentLabels => a.comments.labels == b.comments.labels,
         // Provider rows are compared through their forms.
         SettingId::Provider(..) => true,
         SettingId::Assistant(field) => same_assistant_field(&a.assistant, &b.assistant, field),
@@ -878,6 +889,7 @@ fn copy_setting(
                 .set_mode(class, from.diff.preview.mode(class));
         }
         SettingId::EditorCommand => draft.editor.command = from.editor.command.clone(),
+        SettingId::CommentLabels => draft.comments.labels = from.comments.labels.clone(),
         SettingId::Provider(kind, field) => {
             let source = from_providers.get(kind);
             let form = providers.get_mut(kind);
@@ -948,6 +960,11 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
             .filter(|s| !s.is_empty())
             .unwrap_or("auto")
             .to_string(),
+        SettingId::CommentLabels => match config.comments.labels.len() {
+            0 => "no custom labels".to_string(),
+            1 => "1 custom label".to_string(),
+            n => format!("{n} custom labels"),
+        },
         SettingId::Provider(kind, field) => {
             let value = providers.get(kind).value(field).trim();
             if value.is_empty() { "unset" } else { value }.to_string()
@@ -1137,6 +1154,78 @@ mod tests {
             p.github.method = ConnectionMethod::Mcp;
             p.github.apply(d);
         });
+        // a list
+        assert_lifecycle(SettingId::CommentLabels, |d, _| {
+            d.comments.labels = vec![toml::Value::Table(toml::map::Map::from_iter([(
+                "name".to_string(),
+                toml::Value::String("praise".to_string()),
+            )]))];
+        });
+    }
+
+    #[test]
+    fn comment_labels_are_one_setting_of_their_own_section() {
+        use crate::comment_label_settings::{LabelDraft, LabelForm, LabelRowId};
+
+        let mut saved = AppConfig::default();
+        let mut form = LabelForm {
+            draft: LabelDraft {
+                name: "praise".to_string(),
+                ..LabelDraft::default()
+            },
+            ..LabelForm::default()
+        };
+        assert!(form.submit(&mut saved.comments.labels));
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+        let id = SettingId::CommentLabels;
+        assert_eq!(id.to_string(), "comments.labels");
+        assert_eq!(id.section(), Section::Comments);
+        assert!(Section::Comments.tracks_changes());
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, id),
+            SettingState::Modified
+        );
+
+        // Adding, moving and changing labels is one unsaved change.
+        form.draft = LabelDraft {
+            name: "security".to_string(),
+            blocking: true,
+            ..LabelDraft::default()
+        };
+        assert!(form.submit(&mut draft.comments.labels));
+        assert!(form.move_by(&mut draft.comments.labels, LabelRowId::Entry(1), -1));
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.state(id), SettingState::Unsaved(Unsaved::Edit));
+        assert_eq!(
+            changes.counts(Section::Comments),
+            Counts {
+                modified: 0,
+                unsaved: 1
+            }
+        );
+        assert_eq!(
+            tracker.hint(id, changes.state(id)),
+            "Unsaved · was 1 custom label"
+        );
+
+        // Moving back is not the saved order yet; revert is.
+        tracker.revert_to_saved(&mut draft, &mut providers, id);
+        assert_eq!(draft.comments, saved.comments);
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, id),
+            SettingState::Modified
+        );
+
+        // The default is no custom labels, and the section reset leaves other sections.
+        draft.diff.context_lines = 9;
+        tracker.reset_section(&mut draft, &mut providers, Section::Comments);
+        assert!(draft.comments.labels.is_empty());
+        assert_eq!(draft.diff.context_lines, 9);
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, id),
+            SettingState::Unsaved(Unsaved::PendingReset)
+        );
+        assert_eq!(tracker.saved_value_label(id), "1 custom label");
     }
 
     #[test]
