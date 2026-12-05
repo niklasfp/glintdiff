@@ -1105,7 +1105,10 @@ fn a_comment_is_edited_from_its_card_and_says_when_it_was_written_and_edited() {
     rt.state.composer_body = rune::TextEdit::new("nit:");
     window_key(&mut rt, Key::Text(" more".into()), plain());
     assert_eq!(
-        (rt.state.composer_label.label(), rt.state.composer_body.text.as_str()),
+        (
+            rt.state.composer_label.label(),
+            rt.state.composer_body.text.as_str()
+        ),
         ("nit", "nit: more")
     );
 
@@ -1128,8 +1131,20 @@ fn a_comment_is_edited_from_its_card_and_says_when_it_was_written_and_edited() {
     assert!(after.edited_at.is_some());
     // Where it is, its state and its reply are as they were.
     assert_eq!(
-        (after.id, &after.path, after.anchor_kind, after.state, &after.replies),
-        (before.id, &before.path, before.anchor_kind, before.state, &before.replies)
+        (
+            after.id,
+            &after.path,
+            after.anchor_kind,
+            after.state,
+            &after.replies
+        ),
+        (
+            before.id,
+            &before.path,
+            before.anchor_kind,
+            before.state,
+            &before.replies
+        )
     );
     assert_eq!(text_of_key(&rt, &times), "5m ago · edited 5m ago");
     assert!(help_of_key(&rt, &times).unwrap().contains("\nEdited "));
@@ -1152,7 +1167,10 @@ fn u_edits_the_comment_under_the_cursor_and_esc_leaves_it_unchanged() {
     window_key(&mut rt, Key::Escape, plain());
     assert!(!rt.state.composer_open);
     let ws = rt.state.workspace.as_ref().unwrap();
-    assert_eq!(ws.store.list_comments(ws.session.id, None).unwrap()[0], before);
+    assert_eq!(
+        ws.store.list_comments(ws.session.id, None).unwrap()[0],
+        before
+    );
 
     // A new comment after an edit is a new comment again.
     rt.update(|s, _| s.focus = FocusPane::Diff);

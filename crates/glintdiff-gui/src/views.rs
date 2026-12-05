@@ -2263,11 +2263,11 @@ pub(crate) fn render_inline_comment_card(
                                     .radius(4.0)
                                     .fill(theme.panel)
                                     .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
-                                st.open_comment_editor(cid);
-                                if st.composer_open {
-                                    tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
-                                }
-                            })
+                                        st.open_comment_editor(cid);
+                                        if st.composer_open {
+                                            tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
+                                        }
+                                    })
                                     .child(text("Edit").font(theme.small(kit)).color(theme.muted))
                             })
                             .child(if c.state != CommentState::Resolved {
