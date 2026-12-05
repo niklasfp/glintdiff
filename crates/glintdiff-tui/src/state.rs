@@ -45,7 +45,7 @@ use glintdiff_core::{
 
 use crate::links::LinkState;
 use crate::preview::{ImageKey, PictureSide, PreparedImage, PreviewState};
-use crate::settings::{PatternRequest, SettingsOverlayState, SettingsSection};
+use crate::settings::{LabelCursor, PatternRequest, SettingsOverlayState, SettingsSection};
 use crate::symbols_view::SymbolFilterMsg;
 use crate::theme::{ColorSupport, TuiTheme};
 
@@ -2276,6 +2276,11 @@ pub enum Msg {
     SettingsRevertField,
     /// Reset every setting of the active section to its default.
     SettingsResetSection,
+    /// Move the entry under the cursor up (`K`) or down (`J`) in its list: a comment label.
+    SettingsMoveItemUp,
+    SettingsMoveItemDown,
+    /// Switch whether the comment label under the cursor blocks (`b`).
+    SettingsToggleBlocking,
     SettingsStartSearch,
     OpenAssistantPrompt,
     /// Ask for a pull request to review (`#`).
@@ -4174,6 +4179,37 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
                 Msg::SettingsResetSection if st.section == SettingsSection::Patterns => {
                     model.status_message = Some(autolink_settings::RESET_NOTE.to_string());
+                }
+                // The comment labels are one setting of the draft; these keys change the
+                // label under the cursor. A refusal (a built-in label) is said in the section.
+                Msg::MoveLeft | Msg::MoveRight if st.section == SettingsSection::Comments => {
+                    let delta = if matches!(msg, Msg::MoveLeft) { -1 } else { 1 };
+                    if st.step_label_icon(delta) {
+                        st.revalidate(model);
+                    }
+                }
+                Msg::SettingsToggleBlocking => {
+                    if st.toggle_label_blocking() {
+                        st.revalidate(model);
+                    }
+                }
+                Msg::SettingsMoveItemUp | Msg::SettingsMoveItemDown => {
+                    let delta = if matches!(msg, Msg::SettingsMoveItemUp) {
+                        -1
+                    } else {
+                        1
+                    };
+                    if st.move_label(delta) {
+                        st.revalidate(model);
+                    }
+                }
+                Msg::SettingsResetField
+                    if st.section == SettingsSection::Comments
+                        && st.label_cursor() != Some(LabelCursor::Add) =>
+                {
+                    if st.remove_label() == Some(true) {
+                        st.revalidate(model);
+                    }
                 }
                 Msg::MoveDown => {
                     let count = st.field_count();

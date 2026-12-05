@@ -659,6 +659,9 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
                 KeyCode::Char('d') | KeyCode::Delete => Some(Msg::SettingsResetField),
                 KeyCode::Char('u') => Some(Msg::SettingsRevertField),
                 KeyCode::Char('D') => Some(Msg::SettingsResetSection),
+                KeyCode::Char('K') => Some(Msg::SettingsMoveItemUp),
+                KeyCode::Char('J') => Some(Msg::SettingsMoveItemDown),
+                KeyCode::Char('b') => Some(Msg::SettingsToggleBlocking),
                 _ => None,
             };
         }

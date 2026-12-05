@@ -11,6 +11,7 @@ pub mod autolinks;
 pub mod classify;
 #[cfg(feature = "cli")]
 pub mod cli_args;
+pub mod comment_label_settings;
 pub mod comment_labels;
 pub mod comment_location;
 pub mod config;

@@ -20,6 +20,7 @@ Every key is optional, and both apps edit the same file under **Settings** (`,` 
 - [macOS: settings saved by an earlier version](#macos-settings-saved-by-an-earlier-version)
 - [`config.toml`](#configtoml)
 - [Comment labels](#comment-labels)
+- [Comment labels in Settings](#comment-labels-in-settings)
 - [Label colours in themes](#label-colours-in-themes)
 - [Recent repositories state](#recent-repositories-state)
 - [Issue tracker patterns in Settings](#issue-tracker-patterns-in-settings)
@@ -133,6 +134,16 @@ labels = [
 - The config never holds a colour: the theme gives every label its colour ([Label colours in themes](#label-colours-in-themes)).
 
 A missing `[comments]` means the five system labels. An entry that cannot be used is skipped, and a start never fails because of one. Each such entry gets a warning that names it and says why (`comments.labels[2] "praise": unknown icon "sparkle", using the default icon`). The status line of either app shows the first warning at start; a command that uses the labels (`export`, `mcp`, `ask`, `review`, and `glintdiff-gui --mcp`) prints every warning to stderr. An entry is skipped when it is not a table, has no `name` or an invalid one, is named after a system label (it never changes or hides that label) or `custom` (the name of the theme's colour for other labels), repeats an earlier name, or has a `blocking` that is not `true` or `false`. An unknown icon, or one of the system labels' icons (`stop`, `pencil`, `question`, `dot`, `comment`), keeps the entry with the neutral icon and a warning, and so does an unknown key such as `color`, which is ignored.
+
+## Comment labels in Settings
+
+**Settings → Comment Labels** edits `[comments] labels` in both apps. The five built-in labels are listed first, with their icons in the desktop app and whether they block; they have no actions, and asking to remove, rename or move one (`d`, `Enter`, `J` / `K` in the terminal) is refused with the reason. The custom labels follow in their order:
+
+- **Add** a label by its name; a name the rules above refuse (not a lowercase word, a built-in name, `custom`, a name already listed) is refused with the reason, and nothing is added. The desktop app's form also takes the icon and whether it blocks; in the terminal, `←` / `→` steps the icon of the label under the cursor and `b` switches its blocking.
+- **Edit** a label's name, icon and blocking, **move** it up or down, or **remove** it.
+- An entry the apps skip is listed with its warning. It can be moved or removed, not edited; correct it in `config.toml`. A change to another label never rewrites it, and a change to a label sets only the keys it is about, so a key Settings does not know stays as written.
+
+The list is one setting, like any other in the draft: a change is marked unsaved, **Save** writes it (and both apps' composers offer the new labels at once), **Cancel** drops it, **Revert** puts back the saved list and **Reset** (or **Reset Section**) leaves no custom labels. Saving writes the entries in the order shown, as `[[comments.labels]]` tables when every entry is a table and as an inline `labels = [...]` list when one is not (an entry kept as written because it cannot be used), and an empty list removes `[comments]` from the file.
 
 ## Label colours in themes
 

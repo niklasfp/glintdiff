@@ -69,6 +69,7 @@ const SCENES: &[&str] = &[
     "settings",
     "settings-changes",
     "settings-patterns",
+    "settings-comment-labels",
     "fonts",
     "help",
     "crash-notice",
@@ -550,6 +551,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     is_error: false,
                 });
             }
+        }
+        "settings-comment-labels" => {
+            // Settings → Comment Labels: praise is saved, security is being added (with the
+            // flag icon, blocking), so the list shows as an unsaved change.
+            use glintdiff_core::comment_labels::{CustomLabel, LabelIcon, LabelSet};
+            model.config.comments.labels = LabelSet::with_custom([CustomLabel {
+                name: "praise".to_string(),
+                icon: LabelIcon::Star,
+                blocking: false,
+            }])
+            .to_config();
+            model.comment_labels = model.config.comments.labels();
+            let _ = update(&mut model, Msg::OpenSettings);
+            for _ in 0..4 {
+                let _ = update(&mut model, Msg::OverlayTab);
+            }
+            for _ in 0..6 {
+                let _ = update(&mut model, Msg::MoveDown);
+            }
+            let _ = update(&mut model, Msg::OverlayConfirm);
+            for ch in "security".chars() {
+                let _ = update(&mut model, Msg::OverlayChar(ch));
+            }
+            let _ = update(&mut model, Msg::OverlayConfirm);
+            let _ = update(&mut model, Msg::MoveLeft);
+            let _ = update(&mut model, Msg::SettingsToggleBlocking);
         }
         "fonts" => {
             let _ = update(&mut model, Msg::OpenSettings);
