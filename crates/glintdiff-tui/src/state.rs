@@ -3933,7 +3933,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     };
                     model.overlay = Overlay::None;
                     effects.push(Effect::PersistCommentEdit {
-                        comment_id: comment_id,
+                        comment_id,
                         edit,
                     });
                 } else if !trimmed.is_empty() {
