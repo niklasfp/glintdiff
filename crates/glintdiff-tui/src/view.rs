@@ -982,7 +982,8 @@ pub(crate) fn build_highlighted_code_spans(
 }
 
 /// The composer's tags on one line, in the order `Tab` cycles them: the selected one bold in
-/// its colour, the others dim. Bold and dim tell them apart without colour.
+/// its colour, the others in the muted colour (dim without colours). Bold tells them apart
+/// without colour.
 fn composer_tag_line(selected: CommentTag, t: &TuiTheme) -> Line<'static> {
     let mut spans = Vec::with_capacity(CommentTag::ALL.len() * 2);
     for tag in CommentTag::ALL {
@@ -992,7 +993,13 @@ fn composer_tag_line(selected: CommentTag, t: &TuiTheme) -> Line<'static> {
                 .fg(t.tag_color(tag))
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(t.muted).add_modifier(Modifier::DIM)
+            // `muted` is the dim colour; without colours, DIM says it.
+            let style = Style::default().fg(t.muted);
+            if t.no_color {
+                style.add_modifier(Modifier::DIM)
+            } else {
+                style
+            }
         };
         spans.push(Span::styled(tag.label(), style));
         spans.push(Span::raw(" "));
@@ -1212,8 +1219,9 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                             ""
                         };
                         let line = Line::from(vec![
+                            Span::styled(" ● ", Style::default().fg(t.tag_color(c.tag))),
                             Span::styled(
-                                format!(" [{}] ", c.tag.as_str()),
+                                format!("{} ", c.tag.label()),
                                 Style::default()
                                     .fg(t.tag_color(c.tag))
                                     .add_modifier(Modifier::BOLD),

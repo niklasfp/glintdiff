@@ -19,7 +19,7 @@ use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{CommentState, CommentTag, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
     Anim, ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, KeyEvent, Phase, PointerEvent,
-    ScrollSpec, Spring, TextStyle, Tx, col, el, row, text,
+    ScrollSpec, Spring, Tx, col, el, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
@@ -2686,14 +2686,8 @@ fn render_composer_tags(selected: CommentTag, theme: &GuiTheme, kit: &Kit) -> El
             .center_y()
             .radius(4.0)
             .on_press(move |st: &mut AppState| st.composer_tag = tag);
-        let label_font = if on {
-            TextStyle {
-                weight: 600.0,
-                ..theme.small(kit)
-            }
-        } else {
-            theme.small(kit)
-        };
+        // One weight for every tag, so a change of selection moves none of them.
+        let label_font = theme.small(kit);
         segment = if on {
             segment.fill(color.alpha(0.2)).border(1.0, color)
         } else {
