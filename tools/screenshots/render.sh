@@ -2,7 +2,8 @@
 # Renders the permanent images of the repository's front page.
 #
 #   tools/screenshots/render.sh           the screenshots under assets/screenshots/
-#   tools/screenshots/render.sh --hero    only the README hero (assets/hero.png, 1600x900)
+#   tools/screenshots/render.sh --hero    only the README hero, dark and light
+#                                         (assets/hero.png, assets/hero-light.png, 1600x900)
 #                                         and the GitHub social preview
 #                                         (assets/social-preview.png, 1280x640)
 #
@@ -24,7 +25,7 @@ hero=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --hero) hero=1; shift ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "render.sh: unknown option '$1'" >&2; exit 2 ;;
     esac
 done
@@ -70,6 +71,7 @@ if [ "$hero" -eq 1 ]; then
         exit 1
     fi
     shot "$root/assets/hero.png" 1600 900 1 "file://$root/assets/hero.html"
+    shot "$root/assets/hero-light.png" 1600 900 1 "file://$root/assets/hero.html#light"
     shot "$root/assets/social-preview.png" 1280 640 1 "file://$root/assets/hero.html"
 else
     work=$(mktemp -d "${TMPDIR:-/tmp}/glintdiff-screenshots.XXXXXX")
