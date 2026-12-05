@@ -31,7 +31,9 @@ has them. `?` shows the key map inside the terminal UI.
 | `a` | Toggle navigator scope (`Changed` ↔ `All Files`) |
 | `u` / `f` | Filter `Unreviewed only` / `Flagged or Stale only` |
 | `b` (or `[` in `glintdiff`) | Toggle the file navigator on the left. In `glintdiff-gui` the icon at the left end of the title bar does the same |
-| `i` / `]` | Toggle the side panel on the right (`AST Symbols` / `Comments` / `PR & Jira` / `AI`) / switch tab. In `glintdiff-gui` the icon at the right end of the title bar toggles it too (also "Toggle Side Panel" in the command palette) |
+| `i` / `]` | Toggle the side panel on the right (`AST Symbols` / `Comments` / `PR & Jira` / `AI`) / go to the next tab. In `glintdiff-gui` the icon at the right end of the title bar toggles it too (also "Toggle Side Panel" in the command palette) |
+| `1` / `2` / `3` / `4` | Show the `AST Symbols` / `Comments` / `PR & Jira` / `AI` tab of the side panel, opening the panel when it is hidden. The keyboard stays in the pane that has it. In `glintdiff-gui`, `1` is actual size while an image preview shows |
+| `gt` / `gT` | Show the next / previous tab of the side panel, wrapping around, and open the panel when it is hidden. The keyboard stays in the pane that has it. `t` and `T` alone keep their meaning |
 | `Enter` / `Space` in the `AST Symbols` tab | Jump to the symbol under the cursor: its first line in Source view; in Diff view its line on the new side, or on the old side for a removed symbol. `Ctrl-o` returns to where you were. The symbol you are reading is marked in the list. In `glintdiff-gui` a click on a row does the same, and the list takes the keyboard when you click in it or `Tab` to it |
 | `/` in the `AST Symbols` tab | Filter the symbol list as you type: fuzzy and case-insensitive on the name, and a kind label with a colon keeps that kind (`fn:`, `struct:parse`). `↓` / `↑` move through the matches, `Enter` jumps to the first match, `Esc` clears the filter. Everywhere else `/` is the fuzzy jump |
 | `A` | Ask the review assistant (`Tab` cycles quick actions; `Esc` stops an answer, `C` clears the conversation) |
@@ -97,8 +99,8 @@ the keyboard:
   says so.
 - `e` opens the file at the cursor line. From a deleted line, which the file on disk no longer
   has, the editor opens at the line that follows it there.
-- `v`, `s`, `w`, `o`, `M`, `t`, `a`, `b`, `i`, `]`, `A`, `T`, `S`, `P`, `#`, `r` and `/` do
-  what the table says.
+- `v`, `s`, `w`, `o`, `M`, `t`, `a`, `b`, `i`, `]`, `1` / `2` / `3` / `4`, `gt` / `gT`, `A`, `T`,
+  `S`, `P`, `#`, `r` and `/` do what the table says.
 - `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
   `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘+` / `⌘-` / `⌘0`
   (code font size), and `+` (or `=`) / `-` / `0` / `1` while an image preview shows.

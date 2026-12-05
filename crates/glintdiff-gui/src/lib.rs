@@ -245,6 +245,27 @@ impl InspectorTab {
             Self::Assistant => Self::AstSymbols,
         }
     }
+
+    /// The tab before this one, in the order the tabs are shown.
+    pub fn previous(self) -> Self {
+        match self {
+            Self::AstSymbols => Self::Assistant,
+            Self::Comments => Self::AstSymbols,
+            Self::PrAndIssues => Self::Comments,
+            Self::Assistant => Self::PrAndIssues,
+        }
+    }
+
+    /// The tab a digit key picks: `1` is the first tab shown, `4` the last.
+    pub fn numbered(digit: &str) -> Option<Self> {
+        match digit {
+            "1" => Some(Self::AstSymbols),
+            "2" => Some(Self::Comments),
+            "3" => Some(Self::PrAndIssues),
+            "4" => Some(Self::Assistant),
+            _ => None,
+        }
+    }
 }
 
 /// What a key asks of a list of results that a text field filters.
@@ -957,6 +978,13 @@ impl AppState {
     pub fn assistant_citations(&self) -> Vec<Citation> {
         self.assistant
             .citations(|path| self.entries.iter().any(|e| e.stat.path == path))
+    }
+
+    /// Shows `tab` in the side panel and opens the panel when it is hidden (`1`–`4`, `gt`,
+    /// `gT`). The keyboard stays with the pane that has it, as it does for `]`.
+    pub fn show_inspector_tab(&mut self, tab: InspectorTab) {
+        self.inspector_open = true;
+        self.inspector_tab = tab;
     }
 
     /// Opens the inspector on the Assistant tab and focuses the question box.
@@ -2982,7 +3010,8 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // Two-key `g` chord (`gd` -> go to definition, `gg` -> the top of the focused pane).
+    // Two-key `g` chord (`gd` -> go to definition, `gg` -> the top of the focused pane,
+    // `gt` / `gT` -> the next / previous side panel tab).
     if let Key::Text(t) = &e.key
         && !cmd
     {
@@ -2993,12 +3022,25 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             s.pending_g = true;
-            s.status_message = Some("g... (g: top, d: go to definition)".to_string());
+            s.status_message = Some(
+                "g... (g: top, d: go to definition, t / T: next / previous side panel tab)"
+                    .to_string(),
+            );
             return true;
         }
         if t == "d" && s.pending_g {
             s.pending_g = false;
             s.code_nav_at_cursor_key(false, tx);
+            return true;
+        }
+        if (t == "t" || t == "T") && s.pending_g {
+            s.pending_g = false;
+            let tab = if t == "t" {
+                s.inspector_tab.next()
+            } else {
+                s.inspector_tab.previous()
+            };
+            s.show_inspector_tab(tab);
             return true;
         }
     }
@@ -3144,6 +3186,13 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "1" if s.picture_preview_showing() => {
                 s.zoom_preview(ZoomStep::ActualSize, tx);
+                true
+            }
+            // Elsewhere `1`–`4` pick a side panel tab.
+            "1" | "2" | "3" | "4" => {
+                if let Some(tab) = InspectorTab::numbered(t) {
+                    s.show_inspector_tab(tab);
+                }
                 true
             }
             // The comparison keys belong to a changed image while its two pictures show.

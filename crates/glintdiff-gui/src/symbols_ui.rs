@@ -250,6 +250,9 @@ pub fn render_symbols_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .role("listbox")
         .label("AST symbols")
         .focusable(true)
+        // The side panel's ring says it has the keyboard and the cursor row is outlined;
+        // the system's own ring would be a third mark, cut off by the panel's edge.
+        .no_focus_ring()
         .on_key(list_key)
         .w_full()
         .grow(1.0)

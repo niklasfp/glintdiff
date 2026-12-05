@@ -9322,3 +9322,165 @@ fn the_publish_dialog_requests_changes_for_a_blocking_comment_and_warns_on_appro
         "{screen}"
     );
 }
+
+#[test]
+fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    model.inspector_open = false;
+    model.focus = FocusPane::Diff;
+
+    for (digit, tab) in [
+        ('3', InspectorTab::PrAndIssues),
+        ('2', InspectorTab::Comments),
+        ('4', InspectorTab::Assistant),
+        ('1', InspectorTab::AstSymbols),
+    ] {
+        model.inspector_open = false;
+        press(&mut model, &mut ws, KeyCode::Char(digit));
+        assert!(model.inspector_open, "{digit} opens the side panel");
+        assert_eq!(model.inspector_tab, tab, "{digit}");
+        // Picking a tab leaves the keyboard where it was.
+        assert_eq!(model.focus, FocusPane::Diff, "{digit}");
+    }
+
+    // The same tab again keeps the panel open and the tab's cursor where it is.
+    model.inspector_cursor = 2;
+    press(&mut model, &mut ws, KeyCode::Char('1'));
+    assert!(model.inspector_open);
+    assert_eq!(model.inspector_cursor, 2);
+    press(&mut model, &mut ws, KeyCode::Char('2'));
+    assert_eq!(model.inspector_cursor, 0);
+
+    // Other digits are not keys.
+    press(&mut model, &mut ws, KeyCode::Char('5'));
+    press(&mut model, &mut ws, KeyCode::Char('0'));
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+}
+
+#[test]
+fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    model.inspector_open = false;
+    model.focus = FocusPane::Diff;
+    model.inspector_tab = InspectorTab::AstSymbols;
+    let nav_mode = model.nav_mode;
+
+    // `g` says what may follow it, `t` and `T` among them.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    let hint = model.status_message.clone().unwrap_or_default();
+    assert!(
+        hint.contains("t / T: next / previous side panel tab"),
+        "{hint}"
+    );
+    press(&mut model, &mut ws, KeyCode::Char('t'));
+    assert!(model.inspector_open, "gt opens the side panel");
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    assert_eq!(model.focus, FocusPane::Diff);
+    assert_eq!(
+        model.nav_mode, nav_mode,
+        "gt does not cycle the navigator view"
+    );
+
+    for tab in [
+        InspectorTab::PrAndIssues,
+        InspectorTab::Assistant,
+        InspectorTab::AstSymbols,
+    ] {
+        type_text(&mut model, &mut ws, "gt");
+        assert_eq!(model.inspector_tab, tab);
+    }
+
+    // `gT` goes back, wrapping from the first tab to the last, and opens a hidden panel.
+    model.inspector_open = false;
+    type_text(&mut model, &mut ws, "gT");
+    assert!(model.inspector_open);
+    assert_eq!(model.inspector_tab, InspectorTab::Assistant);
+    assert_eq!(
+        model.overlay,
+        Overlay::None,
+        "gT does not open the theme picker"
+    );
+    for tab in [
+        InspectorTab::PrAndIssues,
+        InspectorTab::Comments,
+        InspectorTab::AstSymbols,
+    ] {
+        type_text(&mut model, &mut ws, "gT");
+        assert_eq!(model.inspector_tab, tab);
+    }
+
+    // `]` still goes to the next tab, wrapping too.
+    model.inspector_tab = InspectorTab::Assistant;
+    press(&mut model, &mut ws, KeyCode::Char(']'));
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
+    press(&mut model, &mut ws, KeyCode::Char(']'));
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+
+    // Alone, `t` cycles the navigator view and `T` opens the theme picker.
+    press(&mut model, &mut ws, KeyCode::Char('t'));
+    assert_ne!(model.nav_mode, nav_mode);
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    press(&mut model, &mut ws, KeyCode::Char('T'));
+    assert!(matches!(model.overlay, Overlay::ThemePicker { .. }));
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    press(&mut model, &mut ws, KeyCode::Esc);
+
+    // A `g` followed by another key forgets the `g`: the `t` after it is `t` alone.
+    let nav_mode = model.nav_mode;
+    type_text(&mut model, &mut ws, "gjt");
+    assert_ne!(model.nav_mode, nav_mode);
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+}
+
+#[test]
+fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
+    use crossterm::event::KeyCode;
+
+    // In the comment composer digits and `gt` are text.
+    let dir = setup_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    model.inspector_open = false;
+    model.inspector_tab = InspectorTab::AstSymbols;
+    model.focus = FocusPane::Diff;
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    assert!(matches!(model.overlay, Overlay::CommentComposer { .. }));
+    type_text(&mut model, &mut ws, "1234 gt gT ]");
+    match &model.overlay {
+        Overlay::CommentComposer { body, .. } => assert_eq!(body, "1234 gt gT ]"),
+        other => panic!("the composer closed: {other:?}"),
+    }
+    assert!(!model.inspector_open);
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
+    press(&mut model, &mut ws, KeyCode::Esc);
+
+    // In the filter field of the AST Symbols tab they are typed into the filter.
+    let dir = setup_symbols_repo();
+    let (mut ws, mut model) = symbols_model(&dir, "src/shapes.rs");
+    model.focus = FocusPane::Inspector;
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    assert!(model.symbol_filter_has_keyboard());
+    type_text(&mut model, &mut ws, "2gt4");
+    assert_eq!(model.symbols.query(), "2gt4");
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
+    assert!(model.symbol_filter_has_keyboard());
+}
+
+#[test]
+fn the_keymap_names_the_side_panel_tab_keys() {
+    let dir = setup_repo();
+    let (_ws, mut model) = preview_model(&dir);
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let help = render_to_string(&mut model, 156, 40);
+    assert!(
+        help.contains(
+            "1-4 Side panel tab (Symbols, Comments, PR, AI)   ] / gt Next tab   gT Previous tab"
+        ),
+        "{help}"
+    );
+}
