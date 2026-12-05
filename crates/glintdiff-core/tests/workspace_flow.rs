@@ -931,6 +931,22 @@ fn previews_are_decided_per_side_of_a_changed_file() {
     let source = ws.load_source_file("big.txt", false).unwrap();
     assert!(source.blob.truncated && !source.blob.is_binary);
 
+    // A read that shares a budget reads no more than it has left: over it, nothing is read.
+    let within = |path: &str, max: usize| {
+        ws.git
+            .read_repo_file_within(&ws.context, &ws.target, path, max)
+            .unwrap()
+    };
+    let cut = within("big.png", 1024 * 1024);
+    assert!(cut.bytes.is_none() && cut.truncated);
+    assert_eq!(cut.size, 3 * 1024 * 1024);
+    assert_eq!(
+        within("big.png", 4 * 1024 * 1024).bytes.unwrap().len(),
+        3 * 1024 * 1024
+    );
+    // Nor more than a picture is read up to without a budget.
+    assert!(within("huge.png", usize::MAX).bytes.is_none());
+
     // The same from the object database: both sides are blobs.
     let committed = ReviewWorkspace::open(repo, None, DiffTarget::CommittedOnly).unwrap();
     let (entries, _) = committed.load_file_entries().unwrap();

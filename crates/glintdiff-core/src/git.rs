@@ -1288,8 +1288,38 @@ impl GitRepository {
         path: &str,
         allow_large: bool,
     ) -> Result<SourceFileBlob> {
+        self.read_repo_file_capped(
+            ctx,
+            target,
+            path,
+            display_read_cap(path, allow_large),
+            allow_large,
+        )
+    }
+
+    /// [`Self::read_repo_file`] reading at most `max_bytes`: a file over that, or over what
+    /// `read_repo_file` would read, has no bytes and was not read. For reads that share a
+    /// budget, such as the images a Markdown preview links to.
+    pub fn read_repo_file_within(
+        &self,
+        ctx: &RepoContext,
+        target: &DiffTarget,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<SourceFileBlob> {
+        let cap = display_read_cap(path, false).map(|cap| cap.min(max_bytes));
+        self.read_repo_file_capped(ctx, target, path, cap, false)
+    }
+
+    fn read_repo_file_capped(
+        &self,
+        ctx: &RepoContext,
+        target: &DiffTarget,
+        path: &str,
+        cap: ReadCap,
+        allow_large: bool,
+    ) -> Result<SourceFileBlob> {
         let repo = self.repo.to_thread_local();
-        let cap = display_read_cap(path, allow_large);
         let mut disk = None;
         let (bytes, size, cut) = match target {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {

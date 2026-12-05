@@ -648,7 +648,7 @@ impl AppState {
         let mut images = HashMap::new();
         let mut budget = MAX_MARKDOWN_IMAGE_BYTES;
         for link in links {
-            if images.len() >= MAX_MARKDOWN_IMAGES {
+            if images.len() >= MAX_MARKDOWN_IMAGES || budget == 0 {
                 break;
             }
             if images.contains_key(&link) {
@@ -660,9 +660,12 @@ impl AppState {
             let Some(ws) = &self.workspace else {
                 break;
             };
-            let Ok(blob) = ws
-                .git
-                .read_repo_file(&ws.context, &ws.target, &repo_path, false)
+            // Read no more than the budget has left: a file over it is not read at all, so the
+            // links of one document read at most the budget between them.
+            let within = usize::try_from(budget).unwrap_or(usize::MAX);
+            let Ok(blob) =
+                ws.git
+                    .read_repo_file_within(&ws.context, &ws.target, &repo_path, within)
             else {
                 continue;
             };
