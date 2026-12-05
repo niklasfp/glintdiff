@@ -162,6 +162,27 @@ impl InspectorTab {
             Self::Assistant => Self::AstSymbols,
         }
     }
+
+    /// The tab before this one, in the order the tabs are shown.
+    pub fn previous(self) -> Self {
+        match self {
+            Self::AstSymbols => Self::Assistant,
+            Self::Comments => Self::AstSymbols,
+            Self::PrAndIssues => Self::Comments,
+            Self::Assistant => Self::PrAndIssues,
+        }
+    }
+
+    /// The tab a digit key picks: `1` is the first tab shown, `4` the last.
+    pub fn numbered(digit: char) -> Option<Self> {
+        match digit {
+            '1' => Some(Self::AstSymbols),
+            '2' => Some(Self::Comments),
+            '3' => Some(Self::PrAndIssues),
+            '4' => Some(Self::Assistant),
+            _ => None,
+        }
+    }
 }
 
 /// File navigator scope (`Changed` diff files vs `All Files` repository tree).
@@ -2205,6 +2226,13 @@ pub enum Msg {
     ToggleNavPane,
     ToggleInspector,
     ToggleInspectorTab,
+    /// Show this side panel tab, opening the side panel when it is hidden (`1`–`4`).
+    ShowInspectorTab(InspectorTab),
+    /// Show the next / previous side panel tab, opening the side panel when it is hidden
+    /// (`gt` / `gT`).
+    StepInspectorTab {
+        forward: bool,
+    },
     OpenCommentComposer,
     OpenModeSwitcher,
     OpenFuzzyJump,
@@ -2753,7 +2781,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         return handle_overlay_msg(model, msg);
     }
 
-    // Handle `g` two-key Vim chord (`gg` -> top, `gd` -> go to definition).
+    // Handle `g` two-key Vim chord (`gg` -> top, `gd` -> go to definition, `gt` / `gT` ->
+    // next / previous side panel tab).
     let msg = match msg {
         Msg::PressG => {
             if model.pending_g {
@@ -2761,7 +2790,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 Msg::JumpTop
             } else {
                 model.pending_g = true;
-                model.status_message = Some("g... (g: top, d: go to definition)".to_string());
+                model.status_message = Some(
+                    "g... (g: top, d: go to definition, t / T: next / previous side panel tab)"
+                        .to_string(),
+                );
                 return effects;
             }
         }
@@ -2772,6 +2804,14 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 return effects;
             }
+        }
+        Msg::CycleNavMode if model.pending_g => {
+            model.pending_g = false;
+            Msg::StepInspectorTab { forward: true }
+        }
+        Msg::OpenThemePicker if model.pending_g => {
+            model.pending_g = false;
+            Msg::StepInspectorTab { forward: false }
         }
         other => {
             model.pending_g = false;
@@ -2807,6 +2847,15 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::ToggleInspectorTab => {
             model.inspector_tab = model.inspector_tab.toggle();
             model.inspector_cursor = 0;
+        }
+        Msg::ShowInspectorTab(tab) => show_inspector_tab(model, tab),
+        Msg::StepInspectorTab { forward } => {
+            let tab = if forward {
+                model.inspector_tab.toggle()
+            } else {
+                model.inspector_tab.previous()
+            };
+            show_inspector_tab(model, tab);
         }
         Msg::OpenAssistantPrompt => {
             model.inspector_open = true;
@@ -3651,6 +3700,16 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     }
 
     effects
+}
+
+/// Shows `tab` in the side panel and opens the panel when it is hidden. The keyboard stays
+/// with the pane that has it, as it does for `]`.
+fn show_inspector_tab(model: &mut AppModel, tab: InspectorTab) {
+    model.inspector_open = true;
+    if model.inspector_tab != tab {
+        model.inspector_tab = tab;
+        model.inspector_cursor = 0;
+    }
 }
 
 fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {

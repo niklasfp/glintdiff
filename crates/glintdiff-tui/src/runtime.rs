@@ -32,7 +32,7 @@ use glintdiff_core::watch::DirtyWatcher;
 use crate::graphics::{CellSize, GraphicsProtocol};
 use crate::links::{detect_hyperlinks, osc52_copy, write_hyperlinks};
 use crate::preview::{ImageKey, MAX_IMAGE_JOBS, PictureSide, image_source, rgb_of};
-use crate::state::{AppModel, Effect, Msg, Overlay, update};
+use crate::state::{AppModel, Effect, InspectorTab, Msg, Overlay, update};
 use crate::symbols_view::SymbolFilterMsg;
 use crate::theme::{ColorSupport, detect_terminal_dark};
 use crate::view::render;
@@ -708,6 +708,9 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         KeyCode::Char('b') | KeyCode::Char('[') => Some(Msg::ToggleNavPane),
         KeyCode::Char('i') => Some(Msg::ToggleInspector),
         KeyCode::Char(']') => Some(Msg::ToggleInspectorTab),
+        KeyCode::Char(digit @ '1'..='4') => {
+            InspectorTab::numbered(digit).map(Msg::ShowInspectorTab)
+        }
         KeyCode::Char('c') => Some(Msg::OpenCommentComposer),
         KeyCode::Char('m') => Some(Msg::OpenModeSwitcher),
         KeyCode::Char('/') => Some(Msg::OpenFuzzyJump),

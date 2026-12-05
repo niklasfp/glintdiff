@@ -12836,10 +12836,15 @@ fn ringed_panes(rt: &Runtime<AppState>) -> Vec<String> {
         MAIN_PANE_EMPTY_KEY,
         SIDE_PANEL_KEY,
     ];
-    rt.elements()
-        .into_iter()
-        .filter(|e| !e.exiting && e.border_color == Some(ring))
-        .filter_map(|e| e.key)
+    let elements = rt.elements();
+    elements
+        .iter()
+        .filter(|e| {
+            !e.exiting
+                && e.key.as_deref() == Some(crate::focus_ui::PANE_RING_KEY)
+                && e.border_color == Some(ring)
+        })
+        .filter_map(|ring| elements[ring.parent?].key.clone())
         .filter(|key| panes.contains(&key.as_str()))
         .collect()
 }
@@ -14017,6 +14022,44 @@ fn focus_and_keys_on_a_review_without_changes() {
     assert!(rt.state.composer_open);
     assert_eq!(rt.state.composer_line, None);
     assert!(drawn_text(&rt).contains("branch"));
+}
+
+#[test]
+fn the_focus_ring_is_drawn_over_the_whole_pane_above_what_it_holds() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = true;
+    let mut rt = runtime(state, true);
+    for (pane, key) in [
+        (FocusPane::Files, NAV_PANE_KEY),
+        (FocusPane::Diff, MAIN_PANE_KEY),
+        (FocusPane::Inspector, SIDE_PANEL_KEY),
+    ] {
+        rt.update(|s, _| s.focus = pane);
+        rest(&mut rt);
+        assert_eq!(ringed_panes(&rt), [key]);
+        let elements = rt.elements();
+        let pane_at = elements
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap();
+        let ring_at = elements
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some(crate::focus_ui::PANE_RING_KEY))
+            .unwrap();
+        let ring = &elements[ring_at];
+        assert_eq!(ring.rect, elements[pane_at].rect, "{key}");
+        // Drawn after everything else in the pane: the header and the rows with fills of
+        // their own (the file header, a hunk card) lie under it, not over it.
+        assert!(
+            elements
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.exiting && e.parent == Some(pane_at))
+                .all(|(i, _)| i <= ring_at),
+            "{key}"
+        );
+    }
 }
 
 #[test]
@@ -16219,4 +16262,211 @@ fn a_pasted_prefix_with_more_lines_leaves_no_line_break_in_the_field() {
         rt.state.composer_body.text
     );
     assert!(rt.state.composer_body.text.starts_with("first line"));
+}
+
+#[test]
+fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, _| s.focus = FocusPane::Diff);
+    rt.frame(1.0 / 60.0);
+
+    for (digit, tab) in [
+        ("3", crate::InspectorTab::PrAndIssues),
+        ("2", crate::InspectorTab::Comments),
+        ("4", crate::InspectorTab::Assistant),
+        ("1", crate::InspectorTab::AstSymbols),
+    ] {
+        rt.update(|s, _| s.inspector_open = false);
+        window_key(&mut rt, Key::Text(digit.into()), plain());
+        assert!(rt.state.inspector_open, "{digit} opens the side panel");
+        assert_eq!(rt.state.inspector_tab, tab, "{digit}");
+        // Picking a tab leaves the keyboard where it was, the AI tab's question box too.
+        assert_eq!(rt.state.focused_pane(), FocusPane::Diff, "{digit}");
+        assert!(!field_has_focus(&rt, crate::ASSISTANT_INPUT_KEY), "{digit}");
+    }
+
+    // Other digits are not tab keys.
+    window_key(&mut rt, Key::Text("5".into()), plain());
+    window_key(&mut rt, Key::Text("0".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+
+    // With the keyboard in the side panel, on the list of the AST Symbols tab, the panel
+    // keeps it through a switch of tab and back.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    settle_frames(&mut rt);
+    window_key(&mut rt, Key::Text("2".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
+    window_key(&mut rt, Key::Text("1".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
+}
+
+#[test]
+fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, _| {
+        s.focus = FocusPane::Diff;
+        s.inspector_open = false;
+        s.inspector_tab = crate::InspectorTab::AstSymbols;
+    });
+    rt.frame(1.0 / 60.0);
+    let nav_mode = rt.state.nav_mode;
+    let theme = rt.state.theme_spec.clone();
+
+    // `g` says what may follow it, `t` and `T` among them.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    let hint = rt.state.status_message.clone().unwrap_or_default();
+    assert!(
+        hint.contains("t / T: next / previous side panel tab"),
+        "{hint}"
+    );
+    window_key(&mut rt, Key::Text("t".into()), plain());
+    assert!(rt.state.inspector_open, "gt opens the side panel");
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    assert_eq!(rt.state.nav_mode, nav_mode, "gt is not t");
+
+    for tab in [
+        crate::InspectorTab::PrAndIssues,
+        crate::InspectorTab::Assistant,
+        crate::InspectorTab::AstSymbols,
+    ] {
+        window_key(&mut rt, Key::Text("g".into()), plain());
+        window_key(&mut rt, Key::Text("t".into()), plain());
+        assert_eq!(rt.state.inspector_tab, tab);
+    }
+
+    // `gT` goes back, wrapping from the first tab to the last, and opens a hidden panel.
+    rt.update(|s, _| s.inspector_open = false);
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("T".into()), shift());
+    assert!(rt.state.inspector_open);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
+    assert_eq!(rt.state.theme_spec, theme, "gT is not T");
+    for tab in [
+        crate::InspectorTab::PrAndIssues,
+        crate::InspectorTab::Comments,
+        crate::InspectorTab::AstSymbols,
+    ] {
+        window_key(&mut rt, Key::Text("g".into()), plain());
+        window_key(&mut rt, Key::Text("T".into()), shift());
+        assert_eq!(rt.state.inspector_tab, tab);
+    }
+
+    // `]` still goes to the next tab, wrapping too.
+    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::Assistant);
+    window_key(&mut rt, Key::Text("]".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    window_key(&mut rt, Key::Text("]".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+
+    // Alone, `t` cycles the navigator view and `T` the theme.
+    window_key(&mut rt, Key::Text("t".into()), plain());
+    assert_ne!(rt.state.nav_mode, nav_mode);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    window_key(&mut rt, Key::Text("T".into()), shift());
+    assert_ne!(rt.state.theme_spec, theme);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+}
+
+#[test]
+fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, _| {
+        s.focus = FocusPane::Diff;
+        s.inspector_open = true;
+        s.inspector_tab = crate::InspectorTab::AstSymbols;
+    });
+    rt.frame(1.0 / 60.0);
+
+    // The hint the `g` put in the status bar goes when the chord is done.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    assert!(rt.state.status_message.is_some());
+    window_key(&mut rt, Key::Text("t".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.status_message, None);
+
+    // A `g` before Settings opens is forgotten: after it closes, `t` is the navigator view.
+    let nav_mode = rt.state.nav_mode;
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text(",".into()), command());
+    assert!(rt.state.settings.open);
+    assert!(!rt.state.pending_g);
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.settings.open);
+    window_key(&mut rt, Key::Text("t".into()), plain());
+    assert_ne!(rt.state.nav_mode, nav_mode);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+}
+
+#[test]
+fn one_is_actual_size_while_an_image_preview_shows_and_a_tab_otherwise() {
+    let fx = create_preview_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("assets/logo.png");
+    assert!(state.preview.active, "images open as a preview");
+    state.preview.wait_for_images();
+    state.inspector_open = true;
+    state.inspector_tab = crate::InspectorTab::Comments;
+    state.focus = FocusPane::Diff;
+    let mut rt = window_runtime(state);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+
+    // The image is larger than the pane, so it opens fitted, and `1` shows it at 100%.
+    assert!(!rt.state.preview.new_zoom.zoomed());
+    window_key(&mut rt, Key::Text("1".into()), plain());
+    assert!(rt.state.preview.new_zoom.zoomed(), "1 is actual size");
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    // The other digits still pick a tab.
+    window_key(&mut rt, Key::Text("3".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::PrAndIssues);
+
+    // Without the preview, `1` is the first tab again.
+    rt.update(|s, _| s.toggle_preview());
+    settle_frames(&mut rt);
+    assert!(!rt.state.picture_preview_showing());
+    window_key(&mut rt, Key::Text("1".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+}
+
+#[test]
+fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, _| {
+        s.inspector_open = false;
+        s.inspector_tab = crate::InspectorTab::AstSymbols;
+    });
+    rt.frame(1.0 / 60.0);
+
+    // The comment composer.
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    assert!(rt.state.composer_open);
+    assert!(field_has_focus(&rt, crate::COMPOSER_INPUT_KEY));
+    for key in ["1", "2", "g", "t", "g", "T", "]", "4"] {
+        window_key(&mut rt, Key::Text(key.into()), plain());
+    }
+    assert_eq!(rt.state.composer_body.text, "12gtgT]4");
+    assert!(!rt.state.inspector_open);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.composer_open);
+
+    // The filter field of the AST Symbols tab.
+    rt.update(|s, _| s.inspector_open = true);
+    rt.frame(1.0 / 60.0);
+    rt.update(|_, tx| tx.focus(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, false));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.symbol_filter.focused);
+    for key in ["2", "g", "t", "4"] {
+        window_key(&mut rt, Key::Text(key.into()), plain());
+    }
+    assert_eq!(rt.state.symbol_filter.text, "2gt4");
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert!(rt.state.symbol_filter.focused);
 }

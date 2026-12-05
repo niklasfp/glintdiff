@@ -1391,7 +1391,10 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Code nav:     gd / Ctrl-] Go to definition   K Peek definition   Ctrl-o/i Jump back/forward",
                 ),
                 Line::raw(
-                    " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel   ] Switch tab",
+                    " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel",
+                ),
+                Line::raw(
+                    "               1-4 Side panel tab (Symbols, Comments, PR, AI)   ] / gt Next tab   gT Previous tab",
                 ),
                 Line::raw(
                     " Review:       v Toggle file Reviewed   V Cycle file status   x Toggle hunk Reviewed   X Flag hunk",
