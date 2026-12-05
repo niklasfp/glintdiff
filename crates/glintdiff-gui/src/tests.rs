@@ -1039,6 +1039,165 @@ fn each_comment_tag_has_an_icon_of_its_own() {
     assert_eq!(names.len(), all.len());
 }
 
+/// A runtime on the fixture with one stored comment on the selected file, and a reply, read
+/// against a clock five and a half minutes after they were written. Returns the comment's id.
+fn edit_runtime(fx: &Fixture) -> (Runtime<AppState>, i64) {
+    use chrono::{Duration, Utc};
+    use glintdiff_core::comment_time::Clock;
+    use glintdiff_core::store::AuthorKind;
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    let path = state.selected_path.clone().expect("a selected file");
+    let ws = state.workspace.as_ref().unwrap();
+    let id = ws
+        .store
+        .add_comment(&NewComment {
+            session_id: ws.session.id,
+            path: Some(path.clone()),
+            anchor_kind: AnchorKind::File,
+            side: DiffSide::New,
+            start_line: None,
+            end_line: None,
+            hunk_hash: None,
+            label: "nit".into(),
+            blocking: false,
+            body: "nit: spacing".into(),
+            snippet: None,
+        })
+        .unwrap()
+        .id;
+    ws.store
+        .add_reply(id, AuthorKind::Agent, "assistant", "Looked at it.")
+        .unwrap();
+    state.clock = Clock::fixed(Utc::now() + Duration::seconds(330));
+    state.refresh_entries();
+    state.select_file(&path);
+    state.inspector_open = true;
+    state.inspector_tab = crate::InspectorTab::Comments;
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+    (rt, id)
+}
+
+#[test]
+fn a_comment_is_edited_from_its_card_and_says_when_it_was_written_and_edited() {
+    let fx = create_fixture();
+    let (mut rt, id) = edit_runtime(&fx);
+    let before = rt.state.all_comments[0].clone();
+
+    // The card says when it was written, with the full time on hover, and so does the reply.
+    let times = format!("comment-times-{id}");
+    assert_eq!(text_of_key(&rt, &times), "5m ago");
+    let hover = help_of_key(&rt, &times).unwrap();
+    assert!(hover.starts_with("Written "), "{hover}");
+    assert!(!hover.contains("Edited"), "{hover}");
+    let reply = before.replies[0].id;
+    assert_eq!(text_of_key(&rt, &format!("reply-time-{reply}")), "· 5m ago");
+    assert!(help_of_key(&rt, &format!("reply-time-{reply}")).is_some());
+
+    // The Edit button opens the composer on the stored label and body. The body starts with
+    // `nit:`, and the space typed after it is text, not a new prefix.
+    click_then_frame(&mut rt, &format!("edit-btn-{id}"));
+    assert!(rt.state.composer_open);
+    assert_eq!(rt.state.composer_label.label(), "nit");
+    assert_eq!(rt.state.composer_body.text, "nit: spacing");
+    assert!(text_of_key(&rt, "composer-title").starts_with("Edit comment on "));
+    rt.state.composer_body = rune::TextEdit::new("nit:");
+    window_key(&mut rt, Key::Text(" more".into()), plain());
+    assert_eq!(
+        (rt.state.composer_label.label(), rt.state.composer_body.text.as_str()),
+        ("nit", "nit: more")
+    );
+
+    // `Ctrl-B` from the field makes it block; `Tab` picks another label.
+    window_key(&mut rt, Key::Text("b".into()), ctrl());
+    assert!(rt.state.composer_label.blocks(&rt.state.comment_labels));
+    assert_eq!(count_of_key(&rt, "composer-blocking"), 1);
+    window_key(&mut rt, Key::Tab, plain());
+    window_key(&mut rt, Key::Text("b".into()), ctrl());
+    assert_eq!(rt.state.composer_label.label(), "comment");
+    click_then_frame(&mut rt, "composer-save");
+    assert!(!rt.state.composer_open);
+    settle_frames(&mut rt);
+
+    let after = rt.state.all_comments[0].clone();
+    assert_eq!(
+        (after.label.as_str(), after.blocking, after.body.as_str()),
+        ("comment", true, "nit: more")
+    );
+    assert!(after.edited_at.is_some());
+    // Where it is, its state and its reply are as they were.
+    assert_eq!(
+        (after.id, &after.path, after.anchor_kind, after.state, &after.replies),
+        (before.id, &before.path, before.anchor_kind, before.state, &before.replies)
+    );
+    assert_eq!(text_of_key(&rt, &times), "5m ago · edited 5m ago");
+    assert!(help_of_key(&rt, &times).unwrap().contains("\nEdited "));
+}
+
+#[test]
+fn u_edits_the_comment_under_the_cursor_and_esc_leaves_it_unchanged() {
+    let fx = create_fixture();
+    let (mut rt, id) = edit_runtime(&fx);
+    let before = rt.state.all_comments[0].clone();
+    rt.update(|s, _| {
+        s.focus = FocusPane::Inspector;
+        s.comment_cursor = Some(id);
+    });
+    settle_frames(&mut rt);
+    window_key(&mut rt, Key::Text("U".into()), shift());
+    assert!(rt.state.composer_open);
+    assert_eq!(rt.state.composer_body.text, "nit: spacing");
+    window_key(&mut rt, Key::Text(" and more".into()), plain());
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.composer_open);
+    let ws = rt.state.workspace.as_ref().unwrap();
+    assert_eq!(ws.store.list_comments(ws.session.id, None).unwrap()[0], before);
+
+    // A new comment after an edit is a new comment again.
+    rt.update(|s, _| s.focus = FocusPane::Diff);
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    assert!(rt.state.composer_open);
+    assert!(rt.state.composer_editing.is_none());
+    assert!(rt.state.composer_body.text.is_empty());
+}
+
+#[test]
+fn a_comment_published_to_github_offers_no_edit_and_says_why() {
+    let fx = create_fixture();
+    let (mut rt, id) = edit_runtime(&fx);
+    {
+        let ws = rt.state.workspace.as_ref().unwrap();
+        ws.store
+            .mark_comments_published(&[id], "https://github.com/acme/platform/pull/7")
+            .unwrap();
+    }
+    rt.update(|s, _| {
+        s.refresh_entries();
+        if let Some(path) = s.selected_path.clone() {
+            s.select_file(&path);
+        }
+    });
+    settle_frames(&mut rt);
+    assert_eq!(count_of_key(&rt, &format!("edit-btn-{id}")), 0);
+    assert_eq!(
+        text_of_key(&rt, &format!("comment-locked-{id}")),
+        "published to GitHub"
+    );
+
+    // `U` on it opens nothing, and the status bar says why.
+    rt.update(|s, _| {
+        s.focus = FocusPane::Inspector;
+        s.comment_cursor = Some(id);
+    });
+    window_key(&mut rt, Key::Text("U".into()), shift());
+    assert!(!rt.state.composer_open);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(crate::PUBLISHED_LOCK_STATUS)
+    );
+}
+
 #[test]
 fn composer_shows_every_system_label_and_a_click_selects_one() {
     let fx = create_fixture();
@@ -9526,7 +9685,7 @@ fn a_binary_file_shows_its_comments_under_the_notice() {
     assert!(screen.contains("(addressed)"), "{screen}");
     // The reply's author, and under it the reply's body.
     assert!(
-        screen.contains("↳ assistant (agent)\nRemoved in the next commit."),
+        screen.contains("↳ assistant (agent)\n· just now\nRemoved in the next commit."),
         "{screen}"
     );
 
@@ -11019,7 +11178,7 @@ fn the_scenes_show_a_binary_file_with_comments_and_change_no_other_file() {
     );
     // The reply's author, and under it the reply's body.
     assert!(
-        screen.contains("↳ assistant (agent)\nAdded in the next commit."),
+        screen.contains("↳ assistant (agent)\n· 2h ago\nAdded in the next commit."),
         "{screen}"
     );
     assert!(rt.state.all_comments.is_empty());
@@ -15772,7 +15931,11 @@ fn a_click_on_a_card_goes_to_its_line_in_another_file_and_the_same_file() {
     assert_eq!((side, line), (DiffSide::New, 80));
     assert!(line_and_card_show(&rt, side, line, ids.hunk));
 
-    // A comment on a file as a whole: its card at the top of the file's diff.
+    // A comment on a file as a whole: its card at the top of the file's diff. Its card in the
+    // side panel is below the fold: scrolled to first, as a reader would.
+    let wide_card = crate::comments_ui::comment_card_key(ids.wide_file);
+    rt.update(|_, tx| tx.scroll_into_view(wide_card));
+    settle_frames(&mut rt);
     click(&mut rt, &format!("comment-location-{}", ids.wide_file));
     settle_frames(&mut rt);
     assert_eq!(focused_path(&rt.state), Some(WIDE));

@@ -45,6 +45,7 @@ use glintdiff_core::assistant::{
 use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
+use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::{AnimationConfig, AppConfig};
 use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::description::Description;
@@ -58,7 +59,8 @@ use glintdiff_core::providers::{ExternalReviewContext, PublishDefaults, ReviewVe
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{
-    AnchorKind, DerivedStatus, DiffSide, NewComment, ReviewComment, ReviewStatus,
+    AnchorKind, CommentEdit, DerivedStatus, DiffSide, EditOutcome, NewComment, ReviewComment,
+    ReviewStatus,
 };
 use glintdiff_core::symbol_list::SymbolList;
 use glintdiff_core::theme::{Theme, ThemeAppearance, ThemeRegistry};
@@ -586,6 +588,11 @@ pub struct AppState {
     pub composer_hunk_hash: Option<String>,
     pub composer_snippet: Option<String>,
     pub composer_body: TextEdit,
+    /// The stored comment the composer edits, and the file it is on; `None` writes a new one.
+    pub composer_editing: Option<EditTarget>,
+    /// Where the times of comments and replies are read against: the system clock, or a
+    /// fixed one in tests and headless scenes.
+    pub clock: Clock,
 
     pub publish_open: bool,
     pub publish_verdict: ReviewVerdict,
@@ -837,6 +844,8 @@ impl AppState {
             palette_index: 0,
             composer_open: false,
             composer_label: LabelPick::default(),
+            composer_editing: None,
+            clock: Clock::default(),
             composer_line: None,
             composer_side: DiffSide::New,
             composer_hunk_hash: None,
@@ -1662,6 +1671,7 @@ impl AppState {
         self.theme_picker_open = false;
         self.about_open = false;
         self.composer_open = true;
+        self.composer_editing = None;
         self.composer_label = LabelPick::default();
         self.composer_line = default_line;
         self.composer_hunk_hash = hunk_hash;
@@ -1670,10 +1680,76 @@ impl AppState {
         self.pending_focus = Some(COMPOSER_INPUT_KEY);
     }
 
+    /// Opens comment `comment_id` in the composer, on its stored label and body. A comment
+    /// published to GitHub is not opened: the status bar says why.
+    pub fn open_comment_editor(&mut self, comment_id: i64) {
+        if !self.acts_on_drawn_repository() {
+            return;
+        }
+        let Some(comment) = self.all_comments.iter().find(|c| c.id == comment_id) else {
+            return;
+        };
+        if comment.github_comment_id.is_some() {
+            self.status_message = Some(PUBLISHED_LOCK_STATUS.to_string());
+            return;
+        }
+        let label = LabelPick::for_edit(&comment.label, comment.blocking, &self.comment_labels);
+        let editing = EditTarget {
+            id: comment.id,
+            path: comment.path.clone(),
+        };
+        self.composer_line = comment.start_line;
+        self.composer_side = comment.side;
+        self.composer_hunk_hash = comment.hunk_hash.clone();
+        self.composer_snippet = comment.snippet.clone();
+        self.composer_body = TextEdit::new(comment.body.clone());
+        self.composer_label = label;
+        self.composer_editing = Some(editing);
+        self.palette_open = false;
+        self.publish_open = false;
+        self.theme_picker_open = false;
+        self.about_open = false;
+        self.composer_open = true;
+        self.pending_focus = Some(COMPOSER_INPUT_KEY);
+    }
+
+    /// Stores the edit in the composer. Nothing about the comment changes but its body and
+    /// its label: not what it is anchored to, its state or its replies.
+    fn submit_edit(&mut self, target: &EditTarget, body: String) {
+        if !self.acts_on_drawn_repository() {
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let edit = CommentEdit {
+            label: self.composer_label.label().to_string(),
+            blocking: self.composer_label.blocks(&self.comment_labels),
+            body,
+        };
+        let outcome = ws.store.edit_comment(target.id, &edit);
+        self.composer_open = false;
+        self.composer_editing = None;
+        self.composer_body = TextEdit::default();
+        self.status_message = Some(match outcome {
+            Ok(EditOutcome::Edited) => "Saved the edited comment.".to_string(),
+            Ok(EditOutcome::Unchanged) => "Comment unchanged.".to_string(),
+            Err(e) => format!("Edit failed: {e}"),
+        });
+        self.refresh_entries();
+        if let Some(path) = self.selected_path.clone() {
+            self.select_file(&path);
+        }
+    }
+
     /// Persists the comment from the composer modal into `.git/glintdiff.db`.
     pub fn submit_composer(&mut self) {
         let body = self.composer_body.text.trim().to_string();
         if body.is_empty() {
+            return;
+        }
+        if let Some(target) = self.composer_editing.clone() {
+            self.submit_edit(&target, body);
             return;
         }
         // Nothing changes the selection while the composer is open; if it did, the draft
@@ -2674,6 +2750,18 @@ pub fn palette_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// The stored comment the composer edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditTarget {
+    pub id: i64,
+    /// The file the comment is on (`None`: the branch), which the dialog names.
+    pub path: Option<String>,
+}
+
+/// What the status bar says when an edit of a comment published to GitHub is asked for.
+pub const PUBLISHED_LOCK_STATUS: &str =
+    "This comment was published to GitHub and cannot be edited here.";
+
 /// Keys of the comment composer: `Esc` closes it and `Tab` cycles the label. The composer
 /// installs it as its key preview too, so both work from the focused comment field, where
 /// `Esc` would otherwise only take the focus away and `Tab` would move it.
@@ -2686,6 +2774,11 @@ pub fn composer_key(s: &mut AppState, e: &KeyEvent) -> bool {
         // While an input method composes, `Tab` is its own.
         Key::Tab if s.composer_body.preedit().is_none() => {
             s.composer_label.cycle(&s.comment_labels);
+        }
+        // `Ctrl-B` (or `⌘B`) makes the comment block, or stop blocking.
+        Key::Command('b' | 'B') => s.composer_label.toggle_blocking(&s.comment_labels),
+        Key::Text(ref t) if (e.mods.ctrl || e.mods.cmd) && t.eq_ignore_ascii_case("b") => {
+            s.composer_label.toggle_blocking(&s.comment_labels);
         }
         _ => return false,
     }
@@ -3091,6 +3184,13 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.reopen_cursor_comment();
                 return true;
             }
+            "U" => {
+                s.edit_cursor_comment();
+                if s.composer_open {
+                    tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
+                }
+                return true;
+            }
             _ => {}
         }
     }
@@ -3428,6 +3528,7 @@ fn compare_scene(s: &mut AppState, mode: compare_ui::CompareMode, sizes_differ: 
 /// any. `preview` picks an image and leaves its preview showing; without it the pane shows
 /// the placeholder.
 fn commented_binary_scene(s: &mut AppState, preview: bool) {
+    s.clock = glintdiff_core::comment_time::sample_clock();
     s.palette_open = false;
     s.composer_open = false;
     s.publish_open = false;
@@ -3533,6 +3634,7 @@ pub const SCENES: &[SceneDef] = &[
         s.def_picker = None;
     }),
     ("comments-cursor", |s| {
+        s.clock = glintdiff_core::comment_time::sample_clock();
         // Canned comments anchored in each way a card can say, one of them on a file that is
         // not among the changes, with the side panel's keyboard and the cursor on the second.
         if let Some(focused) = &s.focused {
@@ -3605,6 +3707,7 @@ pub const SCENES: &[SceneDef] = &[
         show_pr_tab(s);
     }),
     ("comments-markdown", |s| {
+        s.clock = glintdiff_core::comment_time::sample_clock();
         // Canned comments whose bodies are Markdown, on the file in the pane: as a card at
         // the top of its diff and in the Comments tab.
         if let Some(focused) = &mut s.focused {
@@ -3648,6 +3751,7 @@ pub const SCENES: &[SceneDef] = &[
         }
     }),
     ("publish-blocking", |s| {
+        s.clock = glintdiff_core::comment_time::sample_clock();
         // The dialog as it opens on a review with a blocking comment (`blocker`) among the
         // open ones it sends.
         s.inspector_open = true;
@@ -3665,6 +3769,8 @@ pub const SCENES: &[SceneDef] = &[
         }
         s.open_publish_modal();
     }),
+    ("comment-edited", |s| comment_edit_scene(s, false)),
+    ("comment-edit", |s| comment_edit_scene(s, true)),
     ("composer-labels", |s| {
         // Two labels from the settings after the system labels, and one of them, which
         // blocks, picked by its prefix.
@@ -4153,6 +4259,41 @@ pub const SCENES: &[SceneDef] = &[
     }),
 ];
 
+/// An edited comment and a published one on the file in the pane, as cards in its diff and in
+/// the Comments tab, read against the scenes' fixed clock; with `composer`, the first open in
+/// the composer with its body changed.
+fn comment_edit_scene(s: &mut AppState, composer: bool) {
+    s.clock = glintdiff_core::comment_time::sample_clock();
+    if let Some(focused) = &mut s.focused {
+        let comments = glintdiff_core::store::sample_edit_comments(&focused.stat.path);
+        focused.comments.splice(0..0, comments.iter().cloned());
+        s.all_comments.splice(0..0, comments);
+        s.main_rows_changed();
+        s.refresh_comment_bodies();
+    }
+    s.comment_cursor = s.all_comments.first().map(|c| c.id);
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::Comments;
+    s.focus = FocusPane::Inspector;
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+    if composer && let Some(id) = s.comment_cursor {
+        // A scene sets the state up before its first frame: the repository is the one drawn.
+        s.repository_drawn();
+        s.open_comment_editor(id);
+        let body = s
+            .composer_body
+            .text
+            .replace("on Retina.", "on high-density screens.");
+        s.composer_body = TextEdit::new(body);
+    }
+}
+
 /// Which state of the AST Symbols tab a scene shows.
 enum SymbolsScene {
     Outline,
@@ -4215,7 +4356,7 @@ fn hunk_comment_scene(s: &mut AppState, layout: DiffLayoutMode) {
         github_comment_id: None,
         created_at: Default::default(),
         updated_at: Default::default(),
-edited_at: None,
+        edited_at: None,
         replies: vec![CommentReply {
             id: SCENE_HUNK_COMMENT_ID,
             comment_id: SCENE_HUNK_COMMENT_ID,

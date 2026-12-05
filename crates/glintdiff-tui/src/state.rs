@@ -3932,10 +3932,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         body: trimmed,
                     };
                     model.overlay = Overlay::None;
-                    effects.push(Effect::PersistCommentEdit {
-                        comment_id,
-                        edit,
-                    });
+                    effects.push(Effect::PersistCommentEdit { comment_id, edit });
                 } else if !trimmed.is_empty() {
                     let new_comment = NewComment {
                         session_id: model.session_id,

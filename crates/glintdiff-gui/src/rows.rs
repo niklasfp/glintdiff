@@ -1310,7 +1310,7 @@ mod tests {
             github_comment_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
-edited_at: None,
+            edited_at: None,
             replies: Vec::new(),
         }
     }
