@@ -247,7 +247,7 @@ everything above them, because that version changes from night to night.
 ### Nightly build artifacts
 
 A nightly also keeps what it built: at the end of each job that ran, one archive per platform,
-laid out and named like a release archive, kept for seven days. They are on the run's page under
+laid out and named like a release archive, kept for two days. They are on the run's page under
 *Artifacts*, which needs a GitHub login like the run itself. A pull request and a push build no
 release binary and upload nothing; only the scheduled night and a run started by hand as a
 nightly (`gh workflow run ci.yml --ref main -f nightly=true`) produce them, and only for the
@@ -281,7 +281,7 @@ the desktop job's release build is kept in a cache (its nightly entry, above); t
 job has no entry of its own and reuses whatever its shared one holds, so its terminal archive is
 cold whenever that entry was not written by a night.
 
-A night's archives come to about 130 MB, and seven days of them to about 0.9 GB of artifact
+A night's archives come to about 130 MB, and two days of them to about 260 MB of artifact
 storage.
 
 Each artifact carries a `SHA256SUMS.txt` next to the archive; check it with
