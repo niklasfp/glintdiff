@@ -10995,3 +10995,168 @@ fn a_click_on_a_link_opens_it_and_on_a_pr_tab_row_selects_it() {
     let effects = click(&mut model, (link.x, link.y));
     assert_eq!(effects, vec![Effect::OpenUrl(link.url.clone())]);
 }
+
+#[test]
+fn a_click_on_a_comment_card_selects_it() {
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    for (line, body) in [(1, "First note."), (2, "Second note.")] {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("src/calc.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(line),
+                end_line: Some(line),
+                hunk_hash: None,
+                label: "nit".into(),
+                blocking: false,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap();
+    }
+    let mut model = mouse_model(&ws);
+    model.focus = FocusPane::Files;
+    let _ = update(&mut model, Msg::ShowInspectorTab(InspectorTab::Comments));
+    let screen = render_to_string(&mut model, 160, 40);
+    let second = model
+        .all_comments
+        .iter()
+        .position(|c| c.body == "Second note.")
+        .unwrap();
+    let _ = click(&mut model, cell_of(&screen, "Second note.", Some("│")));
+    assert_eq!(model.focus, FocusPane::Inspector);
+    assert_eq!(model.inspector_cursor, second);
+}
+
+#[test]
+fn the_wheel_over_the_side_panel_moves_its_cursor_or_scrolls_the_assistant() {
+    let (_dir, _ws, mut model) = pr_tab_with_description("Plain text.");
+    model.focus = FocusPane::Files;
+    model.inspector_cursor = 0;
+    let screen = render_to_string(&mut model, 160, 36);
+    let panel = cell_of(&screen, "Side panel:", None);
+    let inside = (panel.0 + 4, panel.1 + 4);
+    let _ = wheel(&mut model, inside, true);
+    // Three steps, as `j` three times.
+    assert_eq!(model.inspector_cursor, 3);
+    assert_eq!(
+        model.focus,
+        FocusPane::Files,
+        "the keyboard stays where it was"
+    );
+    let _ = wheel(&mut model, inside, false);
+    assert_eq!(model.inspector_cursor, 0);
+
+    // The assistant's transcript scrolls by its half-page keys.
+    let _ = update(&mut model, Msg::ShowInspectorTab(InspectorTab::Assistant));
+    render_to_string(&mut model, 160, 36);
+    let _ = wheel(&mut model, inside, false);
+    assert_eq!(model.assistant_scroll, 3, "up: back into the transcript");
+    let _ = wheel(&mut model, inside, true);
+    assert_eq!(model.assistant_scroll, 0);
+    assert_eq!(model.focus, FocusPane::Files);
+}
+
+#[test]
+fn a_click_on_an_assistant_draft_or_citation_selects_it() {
+    use glintdiff_core::assistant::{AssistantEvent, TurnSummary};
+    use glintdiff_core::config::AssistantBackend;
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut config = AppConfig::default();
+    config.assistant.backend = AssistantBackend::ClaudeCode;
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    let _ = update(&mut model, Msg::OpenAssistantPrompt);
+    for ch in "Why?".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(AssistantEvent::TextDelta("See src/calc.rs:2.".into())),
+    );
+    ws.store
+        .add_comment_proposal(
+            &NewComment {
+                session_id: ws.session.id,
+                path: Some("src/calc.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(2),
+                end_line: Some(2),
+                hunk_hash: None,
+                label: "question".into(),
+                blocking: false,
+                body: "Should sub saturate too?".into(),
+                snippet: None,
+            },
+            "assistant",
+        )
+        .unwrap();
+    model.set_assistant_proposals(
+        ws.store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap(),
+    );
+    let _ = update(
+        &mut model,
+        Msg::AssistantFinished(Ok(TurnSummary {
+            proposals_changed: true,
+            ..TurnSummary::default()
+        })),
+    );
+    model.inspector_open = true;
+    model.focus = FocusPane::Files;
+    let screen = render_to_string(&mut model, 220, 36);
+
+    // The citation, under the draft.
+    let _ = click(&mut model, cell_of(&screen, "↪ src/calc.rs:2", None));
+    assert_eq!(model.focus, FocusPane::Inspector);
+    assert_eq!(model.inspector_cursor, 1, "{screen}");
+    // The draft, the row above it.
+    let _ = click(&mut model, cell_of(&screen, "Should sub saturate", None));
+    assert_eq!(model.inspector_cursor, 0, "{screen}");
+    // The header above the rows selects nothing.
+    let _ = click(&mut model, cell_of(&screen, "Drafts (1)", None));
+    assert_eq!(model.inspector_cursor, 0);
+    // A second click on the selected draft accepts it, as Enter does.
+    let effects = click(&mut model, cell_of(&screen, "Should sub saturate", None));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::AcceptProposal { .. })),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn the_wheel_over_the_preview_scrolls_it() {
+    let dir = setup_preview_repo();
+    let (ws, mut model) = preview_model(&dir);
+    model.load_source_sync(&ws, "GUIDE.md", false).unwrap();
+    model.focus = FocusPane::Diff;
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(model.preview.active);
+    model.focus = FocusPane::Files;
+    let (width, height) = (120, 12);
+    let screen = render_to_string(&mut model, width, height);
+    let title = cell_of(&screen, "GUIDE.md", Some("Preview"));
+    let inside = (title.0 + 2, title.1 + 2);
+    assert_eq!(model.preview.scroll, 0);
+    let _ = wheel(&mut model, inside, true);
+    assert_eq!(model.preview.scroll, 3);
+    assert_eq!(
+        model.focus,
+        FocusPane::Files,
+        "the keyboard stays where it was"
+    );
+    let _ = wheel(&mut model, inside, false);
+    assert_eq!(model.preview.scroll, 0);
+}
