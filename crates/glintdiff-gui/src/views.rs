@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use glintdiff_core::classify::TriageBucket;
-use glintdiff_core::comment_labels::{LabelIcon, LabelSet, display_name};
+use glintdiff_core::comment_labels::{LabelIcon, LabelPick, LabelSet, display_name};
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
@@ -2197,71 +2197,75 @@ pub(crate) fn render_inline_comment_card(
 ) -> El {
     let cid = c.id;
     let tag_color = tag_color(&c.label, theme);
-    let mut card = col()
-        .key(format!("inline-comment-{cid}"))
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(4.0)
-        .fill(theme.comment_bg)
-        .border_sides([1.0, 0.0, 1.0, 0.0], theme.border)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(tag_icon(
-                            s.comment_labels.icon(&c.label),
-                            tag_color,
-                            theme.ui_semibold(kit).size,
-                        ))
-                        .child(
-                            text(display_name(&c.label))
-                                .key(format!("inline-comment-tag-{cid}"))
-                                .font(theme.ui_semibold(kit))
-                                .color(tag_color),
-                        ),
-                )
-                .child(
-                    text(format!("({})", c.state.as_str()))
-                        .key(format!("inline-comment-state-{cid}"))
-                        .font(theme.small(kit))
-                        .color(theme.muted),
-                )
-                .child(el().grow(1.0))
-                .child(if c.state != CommentState::Resolved {
-                    row()
-                        .key(format!("resolve-btn-{cid}"))
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(theme.good.alpha(0.2))
-                        .on_press(move |st: &mut AppState| st.resolve_comment(cid))
-                        .child(text("Resolve").font(theme.small(kit)).color(theme.good))
-                } else {
-                    row()
-                        .key(format!("reopen-btn-{cid}"))
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(theme.panel)
-                        .on_press(move |st: &mut AppState| st.reopen_comment(cid))
-                        .child(text("Reopen").font(theme.small(kit)).color(theme.muted))
-                }),
-        )
-        .child(render_comment_body(
-            s,
-            &c.body,
-            "comment-body",
-            theme.ui(kit),
-            theme,
-            kit,
-            syn,
-        ));
+    let mut card =
+        col()
+            .key(format!("inline-comment-{cid}"))
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(4.0)
+            .fill(theme.comment_bg)
+            .border_sides([1.0, 0.0, 1.0, 0.0], theme.border)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(tag_icon(
+                                s.comment_labels.icon(&c.label),
+                                tag_color,
+                                theme.ui_semibold(kit).size,
+                            ))
+                            .child(
+                                text(display_name(&c.label))
+                                    .key(format!("inline-comment-tag-{cid}"))
+                                    .font(theme.ui_semibold(kit))
+                                    .color(tag_color),
+                            ),
+                    )
+                    .children(c.blocking.then(|| {
+                        blocking_chip(format!("inline-comment-blocking-{cid}"), theme, kit)
+                    }))
+                    .child(
+                        text(format!("({})", c.state.as_str()))
+                            .key(format!("inline-comment-state-{cid}"))
+                            .font(theme.small(kit))
+                            .color(theme.muted),
+                    )
+                    .child(el().grow(1.0))
+                    .child(if c.state != CommentState::Resolved {
+                        row()
+                            .key(format!("resolve-btn-{cid}"))
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(theme.good.alpha(0.2))
+                            .on_press(move |st: &mut AppState| st.resolve_comment(cid))
+                            .child(text("Resolve").font(theme.small(kit)).color(theme.good))
+                    } else {
+                        row()
+                            .key(format!("reopen-btn-{cid}"))
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(theme.panel)
+                            .on_press(move |st: &mut AppState| st.reopen_comment(cid))
+                            .child(text("Reopen").font(theme.small(kit)).color(theme.muted))
+                    }),
+            )
+            .child(render_comment_body(
+                s,
+                &c.body,
+                "comment-body",
+                theme.ui(kit),
+                theme,
+                kit,
+                syn,
+            ));
 
     for reply in &c.replies {
         card = card.child(
@@ -2582,6 +2586,36 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         .placeholder("Write actionable review feedback…")
         .width(None)
         .on_edit(|st: &mut AppState| &mut st.composer_body)
+        // `nit:` and the space after it, typed at the start, pick the label (`LabelPick`).
+        .on_change(|st: &mut AppState, _: &mut Tx| {
+            if st.composer_body.is_composing() {
+                return;
+            }
+            if st
+                .composer_label
+                .edited(&st.composer_body.text, &st.comment_labels)
+            {
+                st.composer_body.clear();
+            }
+        })
+        // A paste into the empty field takes the label from a prefix it starts with.
+        .on_input_paste(
+            |st: &mut AppState, content: &rune::ClipboardContent, _: &mut Tx| {
+                let Some(rest) = st.composer_label.pasted(
+                    &st.composer_body.text,
+                    content.text(),
+                    &st.comment_labels,
+                ) else {
+                    return false;
+                };
+                // `paste`, not `insert`: it cleans the text as a paste is cleaned, line breaks out
+                // of this one-line field.
+                st.composer_body.paste(rest);
+                st.composer_label
+                    .edited(&st.composer_body.text, &st.comment_labels);
+                true
+            },
+        )
         .on_submit(|st: &mut AppState, _| st.submit_composer())
         .build(kit);
 
@@ -2613,7 +2647,12 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
                     .color(theme.ink),
             ),
         )
-        .child(render_composer_tags(&s.composer_tag, theme, kit))
+        .child(render_composer_tags(
+            &s.composer_label,
+            &s.comment_labels,
+            theme,
+            kit,
+        ))
         .child(col().key(COMPOSER_INPUT_KEY).w_full().child(input))
         .child(
             row()
@@ -2662,22 +2701,27 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
     overlays.push(layer);
 }
 
-/// The composer's tags as one row of four, each its icon and its name: the selected one filled
-/// and outlined in its colour and named in it, each other one a muted word. A press selects that
-/// tag; `Tab` cycles them from the focused field (`composer_key`). The icon tells the tags apart
-/// and the fill and the outline say which is selected, where the colours do not.
-fn render_composer_tags(selected: &str, theme: &GuiTheme, kit: &Kit) -> El {
+/// The composer's labels as one row, each its icon and its name: the selected one filled and
+/// outlined in its colour and named in it, each other one a muted word, and `Blocking` after
+/// them when the comment blocks. A press selects that label; `Tab` cycles them from the focused
+/// field (`composer_key`). The icon tells the labels apart and the fill and the outline say
+/// which is selected, where the colours do not.
+fn render_composer_tags(pick: &LabelPick, labels: &LabelSet, theme: &GuiTheme, kit: &Kit) -> El {
+    let selected = pick.label();
     let mut tags = row()
         .key("composer-tags")
         .role("radiogroup")
-        .label("Comment tag")
-        // A press on a tag leaves the keyboard in the comment field.
+        .label("Comment label")
+        // A press on a label leaves the keyboard in the comment field.
         .preserve_focus_on_press(true)
+        // Labels the dialog has no room for go on the next line, never past its edge.
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
         .gap(2.0)
         .padding(2.0)
         .radius(6.0)
         .border(1.0, theme.border_subtle);
-    let labels = LabelSet::system();
     for choice in labels.choices() {
         let tag = choice.name;
         let color = tag_color(tag, theme);
@@ -2693,7 +2737,7 @@ fn render_composer_tags(selected: &str, theme: &GuiTheme, kit: &Kit) -> El {
             .gap(5.0)
             .center_y()
             .radius(4.0)
-            .on_press(move |st: &mut AppState| st.composer_tag = name.clone());
+            .on_press(move |st: &mut AppState| st.composer_label.select(&name));
         // One weight for every tag, so a change of selection moves none of them.
         let label_font = theme.small(kit);
         segment = if on {
@@ -2710,7 +2754,17 @@ fn render_composer_tags(selected: &str, theme: &GuiTheme, kit: &Kit) -> El {
         );
         tags = tags.child(segment);
     }
-    row().w_full().child(tags)
+    let mut line = row().w_full().gap(8.0).center_y().child(tags);
+    // A comment that blocks says so in words, beside the row.
+    if pick.blocks(labels) {
+        line = line.child(
+            text("Blocking")
+                .key("composer-blocking")
+                .font(theme.ui_semibold(kit))
+                .color(theme.crit),
+        );
+    }
+    line
 }
 
 /// The key of a tag's segment in the composer's row of tags.
@@ -2734,9 +2788,52 @@ pub(crate) const fn tag_icon_of(icon: LabelIcon) -> &'static rune::Icon {
         LabelIcon::Pencil => &TAG_CHANGE,
         LabelIcon::Question => &TAG_QUESTION,
         LabelIcon::Dot => &TAG_NIT,
-        _ => &TAG_NEUTRAL,
+        LabelIcon::Comment => &TAG_COMMENT,
+        LabelIcon::Star => &TAG_STAR,
+        LabelIcon::Lightbulb => &TAG_LIGHTBULB,
+        LabelIcon::Note => &TAG_NOTE,
+        LabelIcon::Check => &TAG_CHECK,
+        LabelIcon::Bookmark => &TAG_BOOKMARK,
+        LabelIcon::Flag => &TAG_FLAG,
+        LabelIcon::Neutral => &TAG_NEUTRAL,
     }
 }
+
+/// A round speech bubble with three dots: a remark. Round, where Question's is square.
+static TAG_COMMENT: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-comment",
+    r#"<path d="M8 2.25C11.6 2.25 14 4.3 14 6.9C14 9.5 11.6 11.5 8 11.5C7.2 11.5 6.5 11.4 5.8 11.2L3 13.25V10.3C2.4 9.3 2 8.15 2 6.9C2 4.3 4.4 2.25 8 2.25Z"/><circle cx="5.5" cy="6.9" r="0.55" fill="currentColor"/><circle cx="8" cy="6.9" r="0.55" fill="currentColor"/><circle cx="10.5" cy="6.9" r="0.55" fill="currentColor"/>"#
+);
+/// A five-pointed star.
+static TAG_STAR: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-star",
+    r#"<path d="M8 1.75L9.85 5.6L14 6.15L10.95 9L11.75 13.15L8 11.1L4.25 13.15L5.05 9L2 6.15L6.15 5.6Z"/>"#
+);
+/// A light bulb: an idea.
+static TAG_LIGHTBULB: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-lightbulb",
+    r#"<path d="M5.75 11.25C5.75 9.5 3.75 8.75 3.75 6A4.25 4.25 0 0 1 12.25 6C12.25 8.75 10.25 9.5 10.25 11.25Z"/><path d="M6 13.25H10"/><path d="M6.75 14.75H9.25"/>"#
+);
+/// A page with a folded corner and two lines of text.
+static TAG_NOTE: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-note",
+    r#"<path d="M3.25 1.75H9.75L12.75 4.75V14.25H3.25Z"/><path d="M9.75 1.75V4.75H12.75"/><path d="M5.5 8H10.5"/><path d="M5.5 10.75H10.5"/>"#
+);
+/// A tick in a circle.
+static TAG_CHECK: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-check",
+    r#"<circle cx="8" cy="8" r="6.25"/><path d="M5.25 8.25L7.25 10.25L10.75 6"/>"#
+);
+/// A bookmark ribbon.
+static TAG_BOOKMARK: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-bookmark",
+    r#"<path d="M4 1.75H12V14.25L8 11L4 14.25Z"/>"#
+);
+/// A flag on a pole.
+static TAG_FLAG: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-flag",
+    r#"<path d="M3.5 14.5V1.75"/><path d="M3.5 2.25H12.5L10.5 5.5L12.5 8.75H3.5"/>"#
+);
 
 /// An octagon with an exclamation mark: stop.
 static TAG_BLOCKER: rune::Icon = crate::markdown_ui::outline_icon!(
@@ -3231,6 +3328,25 @@ fn mount_publish_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
             .wrap()
             .font(theme.small(kit))
             .color(theme.muted),
+        )
+        // Why the dialog opened on its verdict, and a warning while it approves anyway.
+        .children(s.publish_defaults.reason().map(|reason| {
+            text(reason)
+                .key("publish-blocking-reason")
+                .wrap()
+                .font(theme.small(kit))
+                .color(theme.crit)
+        }))
+        .children(
+            s.publish_defaults
+                .warning(s.publish_verdict)
+                .map(|warning| {
+                    text(warning)
+                        .key("publish-approve-warning")
+                        .wrap()
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.warn)
+                }),
         )
         .child(col().key(PUBLISH_INPUT_KEY).w_full().child(input))
         .child(
@@ -3923,4 +4039,20 @@ fn derived_status_color(status: DerivedStatus, theme: &GuiTheme) -> Color {
 
 pub(crate) fn tag_color(label: &str, theme: &GuiTheme) -> Color {
     theme.tag_color(label)
+}
+
+/// "Blocking" beside a comment's label when it blocks: a blocking comment says so in words,
+/// not only by its label's colour.
+pub(crate) fn blocking_chip(key: String, theme: &GuiTheme, kit: &Kit) -> El {
+    row()
+        .px(5.0)
+        .py(1.0)
+        .radius(4.0)
+        .fill(theme.crit.alpha(0.15))
+        .child(
+            text("Blocking")
+                .key(key)
+                .font(theme.small(kit))
+                .color(theme.crit),
+        )
 }

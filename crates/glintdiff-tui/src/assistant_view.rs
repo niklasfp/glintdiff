@@ -35,16 +35,22 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
         selectable.push(Line::from(vec![
             Span::styled(" ● ", Style::default().fg(t.tag_color(&proposal.label))),
             Span::styled(
-                format!("{} ", display_name(&proposal.label)),
+                display_name(&proposal.label),
                 Style::default()
                     .fg(t.tag_color(&proposal.label))
                     .add_modifier(Modifier::BOLD),
             ),
+            crate::view::blocking_chip(proposal.blocking, t),
+            Span::raw(" "),
             Span::styled(
                 clip(
                     &format!("{}: {}", proposal.location(), one_line(&proposal.body)),
-                    // ` ● ` and the space after the label.
-                    width.saturating_sub(display_name(&proposal.label).len() + 4),
+                    // ` ● `, the label, ` · blocking` and the space after them.
+                    width.saturating_sub(
+                        display_name(&proposal.label).chars().count()
+                            + 4
+                            + if proposal.blocking { 11 } else { 0 },
+                    ),
                 ),
                 Style::default().fg(t.ink),
             ),

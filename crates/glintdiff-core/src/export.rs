@@ -326,9 +326,15 @@ fn render_markdown(
         out.push_str(&format!("### `{path}`\n\n"));
         for c in group {
             let loc = format_location(c);
+            // A plain `comment` has no prefix, and its line starts at the state.
+            let prefix = opts.labels.prefix(&c.label, c.blocking);
+            let label = if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("**{prefix}** ")
+            };
             out.push_str(&format!(
-                "- **{}** ({}) {} — {}\n",
-                opts.labels.prefix(&c.label, c.blocking),
+                "- {label}({}) {} — {}\n",
                 c.state.as_str(),
                 loc,
                 external.links.linkify_markdown(&c.body)

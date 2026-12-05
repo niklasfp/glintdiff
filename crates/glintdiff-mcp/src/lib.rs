@@ -257,7 +257,7 @@ mod tests {
         assert!(!output.contains("resolve_comment"));
         // The comment tools list the reviewer's labels.
         assert!(
-            output.contains("nit, praise. Another lowercase word"),
+            output.contains("nit, comment, praise. Another lowercase word"),
             "{output}"
         );
 

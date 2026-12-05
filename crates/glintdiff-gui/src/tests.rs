@@ -205,7 +205,7 @@ fn composer_submission_hunk_review_palette_commands_and_error_state() {
     // 1. Submit a new inline review comment via composer
     state.open_composer(Some(2), Some(0));
     assert!(state.composer_open);
-    state.composer_tag = "blocker".to_string();
+    state.composer_label.select("blocker");
     state.composer_body.text = "Handle negative discount inputs explicitly".to_string();
     state.submit_composer();
     assert!(!state.composer_open);
@@ -1001,9 +1001,12 @@ fn composer_takes_tab_and_one_escape_from_its_field() {
     assert_eq!(rt.state.composer_body.text, "needs a test");
 
     // `Tab` cycles the tag and leaves the keyboard and the text where they are.
-    let tag = rt.state.composer_tag.clone();
+    let tag = rt.state.composer_label.label().to_string();
     window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.composer_tag, LabelSet::system().next(&tag));
+    assert_eq!(
+        rt.state.composer_label.label(),
+        LabelSet::system().next(&tag)
+    );
     assert!(field_has_focus(&rt, crate::COMPOSER_INPUT_KEY));
     assert_eq!(rt.state.composer_body.text, "needs a test");
 
@@ -1019,10 +1022,25 @@ fn each_comment_tag_has_an_icon_of_its_own() {
         .map(|&t| crate::views::tag_icon_of(t.icon()).name)
         .collect();
     assert_eq!(names.len(), SystemLabel::ALL.len());
+
+    // So do the icons a custom label can have, and the neutral one, from each other and from
+    // the system labels'.
+    use glintdiff_core::comment_labels::LabelIcon;
+    let all: Vec<LabelIcon> = SystemLabel::ALL
+        .iter()
+        .map(|t| t.icon())
+        .chain(LabelIcon::CUSTOM)
+        .chain([LabelIcon::Neutral])
+        .collect();
+    let names: std::collections::BTreeSet<&str> = all
+        .iter()
+        .map(|&icon| crate::views::tag_icon_of(icon).name)
+        .collect();
+    assert_eq!(names.len(), all.len());
 }
 
 #[test]
-fn composer_shows_all_four_tags_and_a_click_selects_one() {
+fn composer_shows_every_system_label_and_a_click_selects_one() {
     let fx = create_fixture();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
 
@@ -1040,7 +1058,7 @@ fn composer_shows_all_four_tags_and_a_click_selects_one() {
             )
         })
         .collect();
-    assert_eq!(names, ["Blocker", "Change", "Question", "Nit"]);
+    assert_eq!(names, ["Blocker", "Change", "Question", "Nit", "Comment"]);
 
     // The segments ease between their looks; let them land before reading them.
     let settle_tags = |rt: &mut Runtime<AppState>| {
@@ -1063,24 +1081,26 @@ fn composer_shows_all_four_tags_and_a_click_selects_one() {
             })
             .collect()
     };
-    assert_eq!(outlined(&rt), [rt.state.composer_tag.as_str()]);
+    assert_eq!(outlined(&rt), [rt.state.composer_label.label()]);
 
     // A click selects that tag, not the next one, and the field keeps the keyboard.
     click(&mut rt, &crate::views::composer_tag_key("nit"));
     settle_tags(&mut rt);
-    assert_eq!(rt.state.composer_tag, "nit");
+    assert_eq!(rt.state.composer_label.label(), "nit");
     assert_eq!(outlined(&rt), ["nit"]);
     click(&mut rt, &crate::views::composer_tag_key("question"));
     settle_tags(&mut rt);
-    assert_eq!(rt.state.composer_tag, "question");
+    assert_eq!(rt.state.composer_label.label(), "question");
     window_key(&mut rt, Key::Text(" really".into()), plain());
     assert_eq!(rt.state.composer_body.text, "why here? really");
 
     // `Tab` cycles from there in the order of the row.
     window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.composer_tag, "nit");
+    assert_eq!(rt.state.composer_label.label(), "nit");
     window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.composer_tag, "blocker");
+    assert_eq!(rt.state.composer_label.label(), "comment");
+    window_key(&mut rt, Key::Tab, plain());
+    assert_eq!(rt.state.composer_label.label(), "blocker");
     settle_tags(&mut rt);
     assert_eq!(outlined(&rt), ["blocker"]);
 
@@ -4000,7 +4020,7 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     assert_eq!(rt.state.selected_path, focused_before);
 
     // 4. Draft comments proposed by an agent stay drafts until the reviewer accepts them.
-    let draft = |body: &str| NewComment {
+    let draft = |body: &str, blocking: bool| NewComment {
         session_id: rt.state.workspace.as_ref().unwrap().session.id,
         path: Some("src/pricing.rs".into()),
         anchor_kind: AnchorKind::Line,
@@ -4009,16 +4029,16 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
         end_line: Some(2),
         hunk_hash: None,
         label: "question".into(),
-        blocking: false,
+        blocking,
         body: body.into(),
         snippet: None,
     };
     let store = &rt.state.workspace.as_ref().unwrap().store;
     let first = store
-        .add_comment_proposal(&draft("Should this saturate?"), "assistant")
+        .add_comment_proposal(&draft("Should this saturate?", false), "assistant")
         .unwrap();
     let second = store
-        .add_comment_proposal(&draft("Rename?"), "assistant")
+        .add_comment_proposal(&draft("Rename?", true), "assistant")
         .unwrap();
     rt.update(|s, _| s.refresh_entries());
     rt.frame(1.0 / 60.0);
@@ -4037,6 +4057,15 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     assert_eq!(
         text_of_key(&rt, &format!("assistant-proposal-tag-{}", first.id)),
         "Question"
+    );
+    // Only a draft that blocks says so, in words.
+    assert!(
+        rt.find(&format!("assistant-proposal-blocking-{}", first.id))
+            .is_none()
+    );
+    assert_eq!(
+        text_of_key(&rt, &format!("assistant-proposal-blocking-{}", second.id)),
+        "Blocking"
     );
 
     rt.update(|s, _| s.accept_proposal(first.id));
@@ -15981,4 +16010,213 @@ fn a_label_the_theme_names_takes_its_colour_and_any_other_the_custom_one() {
     assert_eq!(theme.tag_color("praise"), from_rgb(Rgb::from_hex(0x123456)));
     assert_eq!(theme.tag_color("security"), theme.tag_custom);
     assert_eq!(theme.tag_color("nit"), theme.tag_nit);
+}
+
+/// Whether an element keyed `key` is on screen.
+fn key_shown(rt: &Runtime<AppState>, key: &str) -> bool {
+    rt.elements()
+        .into_iter()
+        .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+}
+
+/// The fixture's window with `praise` and `security` (which blocks) after the system labels.
+fn runtime_with_custom_labels(fx: &Fixture) -> Runtime<AppState> {
+    use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.comment_labels = LabelSet::with_custom([
+        CustomLabel {
+            name: "praise".to_string(),
+            icon: LabelIcon::Star,
+            blocking: false,
+        },
+        CustomLabel {
+            name: "security".to_string(),
+            icon: LabelIcon::Flag,
+            blocking: true,
+        },
+    ]);
+    window_runtime(state)
+}
+
+/// Types `text` one key at a time, as a person does.
+fn type_keys(rt: &mut Runtime<AppState>, text: &str) {
+    for ch in text.chars() {
+        window_key(rt, Key::Text(ch.to_string()), plain());
+    }
+}
+
+#[test]
+fn the_composer_offers_the_configured_labels_and_a_typed_prefix_picks_one() {
+    let fx = create_fixture();
+    let mut rt = runtime_with_custom_labels(&fx);
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    assert!(rt.state.composer_open);
+
+    // The custom labels follow the system labels, each with its icon.
+    let names: Vec<String> = ["blocker", "change", "question", "nit", "praise", "security"]
+        .iter()
+        .map(|l| text_of_key(&rt, &format!("{}-label", crate::views::composer_tag_key(l))))
+        .collect();
+    assert_eq!(
+        names,
+        ["Blocker", "Change", "Question", "Nit", "Praise", "Security"]
+    );
+    assert!(!key_shown(&rt, "composer-blocking"));
+
+    // `praise:` and the space after it pick the label and leave the field empty.
+    type_keys(&mut rt, "praise: ");
+    assert_eq!(rt.state.composer_label.label(), "praise");
+    assert_eq!(rt.state.composer_body.text, "");
+    assert!(!key_shown(&rt, "composer-blocking"));
+
+    // A decoration says whether it blocks, and the composer says so in words.
+    type_keys(&mut rt, "nit (blocking): ");
+    assert_eq!(rt.state.composer_label.label(), "nit");
+    assert_eq!(rt.state.composer_body.text, "");
+    assert_eq!(text_of_key(&rt, "composer-blocking"), "Blocking");
+
+    // A word the settings do not have, and a prefix after other text, stay text.
+    type_keys(&mut rt, "note: see nit: here");
+    assert_eq!(rt.state.composer_label.label(), "nit");
+    assert_eq!(rt.state.composer_body.text, "note: see nit: here");
+    window_key(&mut rt, Key::Enter, plain());
+    assert!(!rt.state.composer_open);
+    let stored = rt
+        .state
+        .workspace
+        .as_ref()
+        .unwrap()
+        .store
+        .list_comments(rt.state.workspace.as_ref().unwrap().session.id, None)
+        .unwrap();
+    let saved = stored.iter().find(|c| c.label == "nit").unwrap();
+    assert!(saved.blocking);
+    assert_eq!(saved.body, "note: see nit: here");
+
+    // The card says "Blocking" in words.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        text_of_key(&rt, &format!("inline-comment-blocking-{}", saved.id)),
+        "Blocking"
+    );
+}
+
+#[test]
+fn a_paste_into_the_empty_composer_takes_its_label_and_elsewhere_stays_text() {
+    let fx = create_fixture();
+    let mut rt = runtime_with_custom_labels(&fx);
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    rt.paste("security: The token is logged.");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.composer_label.label(), "security");
+    assert_eq!(rt.state.composer_body.text, "The token is logged.");
+    assert_eq!(text_of_key(&rt, "composer-blocking"), "Blocking");
+
+    rt.paste(" nit: also here");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.composer_label.label(), "security");
+    assert_eq!(
+        rt.state.composer_body.text,
+        "The token is logged. nit: also here"
+    );
+}
+
+#[test]
+fn the_publish_dialog_requests_changes_for_a_blocking_comment_and_warns_on_approve() {
+    use glintdiff_core::providers::ReviewVerdict;
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, _| {
+        s.set_external(glintdiff_core::providers::sample_review_context());
+        let path = s.focused.as_ref().unwrap().stat.path.clone();
+        s.all_comments.splice(
+            0..0,
+            glintdiff_core::store::sample_located_comments(&path, 1),
+        );
+        s.open_publish_modal();
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.publish_verdict, ReviewVerdict::RequestChanges);
+    assert_eq!(
+        text_of_key(&rt, "publish-blocking-reason"),
+        "1 blocking comment"
+    );
+    assert!(!key_shown(&rt, "publish-approve-warning"));
+
+    // RequestChanges -> Comment -> Approve.
+    window_key(&mut rt, Key::Tab, plain());
+    window_key(&mut rt, Key::Tab, plain());
+    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Approve);
+    assert_eq!(
+        text_of_key(&rt, "publish-approve-warning"),
+        "Approving with 1 blocking comment open."
+    );
+}
+
+#[test]
+fn many_custom_labels_wrap_inside_the_composer() {
+    use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    let names = [
+        "suggestion",
+        "todo",
+        "thought",
+        "typo",
+        "security-review-needed",
+        "performance-regression",
+    ];
+    state.comment_labels = LabelSet::with_custom(names.map(|name| CustomLabel {
+        name: name.to_string(),
+        icon: LabelIcon::Note,
+        blocking: true,
+    }));
+    let mut rt = window_runtime(state);
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    rt.update(|s, _| s.composer_label.select("typo"));
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let [dialog_x, dialog_y, dialog_w, _] = rect_of_key(&rt, "comment-composer");
+    let input_y = rect_of_key(&rt, crate::COMPOSER_INPUT_KEY)[1];
+    let mut keys: Vec<String> = SystemLabel::ALL
+        .iter()
+        .map(|l| crate::views::composer_tag_key(l.as_str()))
+        .chain(names.iter().map(|n| crate::views::composer_tag_key(n)))
+        .collect();
+    keys.push("composer-blocking".to_string());
+    for key in keys {
+        let [x, y, w, _] = rect_of_key(&rt, &key);
+        assert!(
+            x >= dialog_x && x + w <= dialog_x + dialog_w,
+            "{key} at {x}..{} is outside the dialog at {dialog_x}..{}",
+            x + w,
+            dialog_x + dialog_w
+        );
+        assert!(y > dialog_y && y < input_y, "{key} is not above the field");
+    }
+}
+
+#[test]
+fn a_pasted_prefix_with_more_lines_leaves_no_line_break_in_the_field() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    rt.paste("nit: first line\nsecond line");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.composer_label.label(), "nit");
+    assert!(
+        !rt.state.composer_body.text.contains(['\n', '\r']),
+        "{:?}",
+        rt.state.composer_body.text
+    );
+    assert!(rt.state.composer_body.text.starts_with("first line"));
 }

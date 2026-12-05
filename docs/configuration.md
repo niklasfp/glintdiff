@@ -117,7 +117,7 @@ Fonts apply to `glintdiff-gui` only: a terminal chooses its own font, size and l
 
 ## Comment labels
 
-The four system labels (`blocker`, `change`, `question`, `nit`) are not configured: they are always the first four, with their icons. `[comments] labels` adds custom labels after them, in this order ([Comment labels](features.md#comment-labels) says what a label does):
+The five system labels (`blocker`, `change`, `question`, `nit`, `comment`) are not configured: they are always the first five, with their icons. `[comments] labels` adds custom labels after them, in this order ([Comment labels](features.md#comment-labels) says what a label does):
 
 ```toml
 [comments]
@@ -132,7 +132,7 @@ labels = [
 - `blocking = true` makes a comment with the label block unless it says `(non-blocking)`. The default is `false`.
 - The config never holds a colour: the theme gives every label its colour ([Label colours in themes](#label-colours-in-themes)).
 
-A missing `[comments]` means the four system labels. An entry that cannot be used is skipped, and a start never fails because of one. Each such entry gets a warning that names it and says why (`comments.labels[2] "praise": unknown icon "sparkle", using the default icon`). The status line of either app shows the first warning at start; a command that uses the labels (`export`, `mcp`, `ask`, `review`, and `glintdiff-gui --mcp`) prints every warning to stderr. An entry is skipped when it is not a table, has no `name` or an invalid one, is named after a system label (it never changes or hides that label) or `custom` (the name of the theme's colour for other labels), repeats an earlier name, or has a `blocking` that is not `true` or `false`. An unknown icon, or one of the system labels' icons (`stop`, `pencil`, `question`, `dot`), keeps the entry with the neutral icon and a warning, and so does an unknown key such as `color`, which is ignored.
+A missing `[comments]` means the five system labels. An entry that cannot be used is skipped, and a start never fails because of one. Each such entry gets a warning that names it and says why (`comments.labels[2] "praise": unknown icon "sparkle", using the default icon`). The status line of either app shows the first warning at start; a command that uses the labels (`export`, `mcp`, `ask`, `review`, and `glintdiff-gui --mcp`) prints every warning to stderr. An entry is skipped when it is not a table, has no `name` or an invalid one, is named after a system label (it never changes or hides that label) or `custom` (the name of the theme's colour for other labels), repeats an earlier name, or has a `blocking` that is not `true` or `false`. An unknown icon, or one of the system labels' icons (`stop`, `pencil`, `question`, `dot`, `comment`), keeps the entry with the neutral icon and a warning, and so does an unknown key such as `color`, which is ignored.
 
 ## Label colours in themes
 
@@ -140,15 +140,16 @@ A theme gives comment labels their colours under `[tags]`, in a theme file (`the
 
 ```toml
 [tags]
-blocker = "#e5534b"   # the four system labels
+blocker = "#e5534b"   # the five system labels
 change = "#d4a72c"
 question = "#a371f7"
 nit = "#539bf5"
+comment = "#768390"
 custom = "#57ab5a"    # any other label
 praise = "#a6e3a1"    # a custom label by its name
 ```
 
-A label's colour is its own slot for a system label, then the theme's colour for its name, then `custom`. A key named after a system label sets that label's slot only, and a key that is not a label name is ignored; a named colour only colours a label of that name, it never adds a label. Every built-in theme has a `custom` colour apart from its four system ones. A theme that `extends` another inherits that theme's `custom`; a theme of its own that sets no `custom` (one written before labels) uses its `muted` colour there.
+A label's colour is its own slot for a system label, then the theme's colour for its name, then `custom`. A key named after a system label sets that label's slot only, and a key that is not a label name is ignored; a named colour only colours a label of that name, it never adds a label. Every built-in theme has a `custom` colour apart from its five system ones, and gives `comment` its `muted` colour. A theme that `extends` another inherits that theme's `custom` and `comment`; a theme of its own that sets no `custom` or no `comment` (one written before labels) uses its `muted` colour there.
 
 ## Recent repositories state
 

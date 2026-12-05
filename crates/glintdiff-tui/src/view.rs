@@ -9,7 +9,7 @@ use ratatui::widgets::{
 };
 
 use glintdiff_core::ast::{SyntaxSpan, SyntaxTokenKind};
-use glintdiff_core::comment_labels::{LabelSet, display_name};
+use glintdiff_core::comment_labels::{LabelPick, LabelSet, display_name};
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
@@ -982,10 +982,11 @@ pub(crate) fn build_highlighted_code_spans(
     out
 }
 
-/// The composer's tags on one line, in the order `Tab` cycles them: the selected one bold in
-/// its colour, the others in the muted colour (dim without colours). Bold tells them apart
-/// without colour.
-fn composer_tag_line(selected: &str, labels: &LabelSet, t: &TuiTheme) -> Line<'static> {
+/// The composer's labels on one line, in the order `Tab` cycles them: the selected one bold in
+/// its colour, the others in the muted colour (dim without colours), and ` · blocking` after
+/// them when the comment blocks. Bold tells them apart without colour.
+fn composer_tag_line(pick: &LabelPick, labels: &LabelSet, t: &TuiTheme) -> Line<'static> {
+    let selected = pick.label();
     let mut spans = Vec::new();
     for choice in labels.choices() {
         let tag = choice.name;
@@ -1006,7 +1007,22 @@ fn composer_tag_line(selected: &str, labels: &LabelSet, t: &TuiTheme) -> Line<'s
         spans.push(Span::styled(display_name(tag), style));
         spans.push(Span::raw(" "));
     }
+    // A comment that blocks says so in words, after the row.
+    spans.push(blocking_chip(pick.blocks(labels), t));
     Line::from(spans)
+}
+
+/// ` · blocking` after a comment's label when it blocks, in the colour of a problem: a
+/// blocking comment says so in words, not only by its label's colour. Empty otherwise.
+pub(crate) fn blocking_chip(blocking: bool, t: &TuiTheme) -> Span<'static> {
+    if blocking {
+        Span::styled(
+            " · blocking",
+            Style::default().fg(t.crit).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::raw("")
+    }
 }
 
 /// The heading of a comment card: its tag and state. The body and the replies are rows of
@@ -1027,6 +1043,7 @@ fn render_inline_comment(comment: &ReviewComment, t: &TuiTheme, width: u16) -> L
                 .bg(t.comment_bg)
                 .add_modifier(Modifier::BOLD),
         ),
+        blocking_chip(comment.blocking, t).patch_style(Style::default().bg(t.comment_bg)),
         Span::styled(
             format!(" ({})", comment.state.as_str()),
             Style::default().fg(state_color).bg(t.comment_bg),
@@ -1223,13 +1240,14 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                         let line = Line::from(vec![
                             Span::styled(" ● ", Style::default().fg(t.tag_color(&c.label))),
                             Span::styled(
-                                format!("{} ", display_name(&c.label)),
+                                display_name(&c.label),
                                 Style::default()
                                     .fg(t.tag_color(&c.label))
                                     .add_modifier(Modifier::BOLD),
                             ),
+                            blocking_chip(c.blocking, &t),
                             Span::styled(
-                                format!("({})", c.state.as_str()),
+                                format!(" ({})", c.state.as_str()),
                                 Style::default().fg(t.muted),
                             ),
                             Span::styled(marker, Style::default().fg(t.warn)),
@@ -1585,16 +1603,16 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 (Some(p), None) => p.clone(),
                 _ => "branch".to_string(),
             };
-            let tag_color = t.tag_color(label);
+            let tag_color = t.tag_color(label.label());
             let block = Block::default()
                 .title(format!(
-                    " New Review Comment @ {anchor} (Tab: tag, Enter: save, Esc: cancel) "
+                    " New Review Comment @ {anchor} (Tab: label, Enter: save, Esc: cancel) "
                 ))
                 .borders(Borders::ALL)
                 .style(t.surface_style())
                 .border_style(Style::default().fg(tag_color));
             let lines = vec![
-                composer_tag_line(label, &LabelSet::system(), t),
+                composer_tag_line(label, &model.comment_labels, t),
                 Line::raw(""),
                 Line::from(vec![
                     Span::raw(" "),
@@ -1616,6 +1634,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             verdict,
             summary_body,
             draft_inline_count,
+            defaults,
         } => {
             let verdict_color = match verdict {
                 glintdiff_core::providers::ReviewVerdict::Approve => t.good,
@@ -1629,7 +1648,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 .borders(Borders::ALL)
                 .style(t.surface_style())
                 .border_style(Style::default().fg(verdict_color));
-            let lines = vec![
+            let mut lines = vec![
                 Line::from(vec![
                     Span::styled(" Target PR: ", Style::default().fg(t.muted)),
                     Span::styled(
@@ -1670,6 +1689,21 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     Style::default().fg(t.muted),
                 ),
             ];
+            // Why the dialog opened on its verdict, and a warning while it approves anyway.
+            let mut extra = Vec::new();
+            if let Some(reason) = defaults.reason() {
+                extra.push(Line::from(vec![
+                    Span::styled(" Blocking:  ", Style::default().fg(t.muted)),
+                    Span::styled(reason, Style::default().fg(t.crit)),
+                ]));
+            }
+            if let Some(warning) = defaults.warning(*verdict) {
+                extra.push(Line::styled(
+                    format!(" {warning}"),
+                    Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.splice(2..2, extra);
             frame.render_widget(
                 Paragraph::new(lines)
                     .style(t.surface_style())

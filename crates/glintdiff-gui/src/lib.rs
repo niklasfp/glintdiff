@@ -44,7 +44,7 @@ use glintdiff_core::assistant::{
 };
 use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
 use glintdiff_core::classify::TriageBucket;
-use glintdiff_core::comment_labels::{DEFAULT_LABEL, LabelSet};
+use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::config::{AnimationConfig, AppConfig};
 use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::description::Description;
@@ -54,7 +54,7 @@ use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow, GitRepository, flatten_directory_tree};
 use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
-use glintdiff_core::providers::{ExternalReviewContext, ReviewVerdict};
+use glintdiff_core::providers::{ExternalReviewContext, PublishDefaults, ReviewVerdict};
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{
@@ -554,7 +554,7 @@ pub struct AppState {
 
     pub composer_open: bool,
     /// The label selected in the composer.
-    pub composer_tag: String,
+    pub composer_label: LabelPick,
     pub composer_line: Option<u32>,
     /// The side of the diff `composer_line` is a line of.
     pub composer_side: DiffSide,
@@ -564,6 +564,8 @@ pub struct AppState {
 
     pub publish_open: bool,
     pub publish_verdict: ReviewVerdict,
+    /// The verdict the publish dialog opened with and how many of the comments it sends block.
+    pub publish_defaults: PublishDefaults,
     pub publish_summary: TextEdit,
 
     /// Review assistant transcript and pending draft comments (shared model with the TUI).
@@ -809,7 +811,7 @@ impl AppState {
             palette_query: TextEdit::default(),
             palette_index: 0,
             composer_open: false,
-            composer_tag: DEFAULT_LABEL.to_string(),
+            composer_label: LabelPick::default(),
             composer_line: None,
             composer_side: DiffSide::New,
             composer_hunk_hash: None,
@@ -817,6 +819,7 @@ impl AppState {
             composer_body: TextEdit::default(),
             publish_open: false,
             publish_verdict: ReviewVerdict::Comment,
+            publish_defaults: PublishDefaults::for_comments(&[]),
             publish_summary: TextEdit::default(),
             assistant: AssistantChat::default(),
             assistant_runner: AssistantRunner::default(),
@@ -1214,7 +1217,8 @@ impl AppState {
             self.theme_picker_open = false;
             self.about_open = false;
             self.publish_open = true;
-            self.publish_verdict = ReviewVerdict::Comment;
+            self.publish_defaults = PublishDefaults::for_comments(&self.all_comments);
+            self.publish_verdict = self.publish_defaults.verdict;
             self.publish_summary = TextEdit::default();
             self.pending_focus = Some(PUBLISH_INPUT_KEY);
         } else {
@@ -1617,7 +1621,7 @@ impl AppState {
         self.theme_picker_open = false;
         self.about_open = false;
         self.composer_open = true;
-        self.composer_tag = DEFAULT_LABEL.to_string();
+        self.composer_label = LabelPick::default();
         self.composer_line = default_line;
         self.composer_hunk_hash = hunk_hash;
         self.composer_snippet = snippet;
@@ -1658,8 +1662,8 @@ impl AppState {
             start_line: self.composer_line,
             end_line: self.composer_line,
             hunk_hash: self.composer_hunk_hash.clone(),
-            label: self.composer_tag.clone(),
-            blocking: LabelSet::system().default_blocking(&self.composer_tag),
+            label: self.composer_label.label().to_string(),
+            blocking: self.composer_label.blocks(&self.comment_labels),
             body,
             snippet: self.composer_snippet.clone(),
         });
@@ -2628,7 +2632,7 @@ pub fn palette_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// Keys of the comment composer: `Esc` closes it and `Tab` cycles the tag. The composer
+/// Keys of the comment composer: `Esc` closes it and `Tab` cycles the label. The composer
 /// installs it as its key preview too, so both work from the focused comment field, where
 /// `Esc` would otherwise only take the focus away and `Tab` would move it.
 pub fn composer_key(s: &mut AppState, e: &KeyEvent) -> bool {
@@ -2639,7 +2643,7 @@ pub fn composer_key(s: &mut AppState, e: &KeyEvent) -> bool {
         }
         // While an input method composes, `Tab` is its own.
         Key::Tab if s.composer_body.preedit().is_none() => {
-            s.composer_tag = LabelSet::system().next(&s.composer_tag).to_string();
+            s.composer_label.cycle(&s.comment_labels);
         }
         _ => return false,
     }
@@ -3493,7 +3497,7 @@ pub const SCENES: &[SceneDef] = &[
         s.peek_snippet = None;
         s.def_picker = None;
         s.open_composer(None, None);
-        s.composer_tag = "question".to_string();
+        s.composer_label.select("question");
         s.composer_body.text = "Why saturate instead of returning an error?".to_string();
     }),
     ("pr", |s| {
@@ -3571,6 +3575,46 @@ pub const SCENES: &[SceneDef] = &[
         if s.external.pull_request.is_some() {
             s.open_publish_modal();
         }
+    }),
+    ("publish-blocking", |s| {
+        // The dialog as it opens on a review with a blocking comment (`blocker`) among the
+        // open ones it sends.
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::PrAndIssues;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.set_external(glintdiff_core::providers::sample_review_context());
+        if let Some(path) = s.focused.as_ref().map(|f| f.stat.path.clone()) {
+            let comments = glintdiff_core::store::sample_located_comments(&path, 1);
+            s.all_comments.splice(0..0, comments);
+        }
+        s.open_publish_modal();
+    }),
+    ("composer-labels", |s| {
+        // Two labels from the settings after the system labels, and one of them, which
+        // blocks, picked by its prefix.
+        use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.comment_labels = LabelSet::with_custom([
+            CustomLabel {
+                name: "praise".to_string(),
+                icon: LabelIcon::Star,
+                blocking: false,
+            },
+            CustomLabel {
+                name: "security".to_string(),
+                icon: LabelIcon::Flag,
+                blocking: true,
+            },
+        ]);
+        s.open_composer(None, None);
+        s.composer_label.select("security");
+        s.composer_body.text = "The token is logged before it is checked.".to_string();
     }),
     ("peek", |s| {
         s.palette_open = false;

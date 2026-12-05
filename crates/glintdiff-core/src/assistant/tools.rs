@@ -262,7 +262,7 @@ impl<'a> ReviewTools<'a> {
     }
 
     /// The reviewer's labels, for the tool definitions and what a proposal without a
-    /// `blocking` argument blocks by default. Without them, the four system labels.
+    /// `blocking` argument blocks by default. Without them, the five system labels.
     pub fn with_labels(mut self, labels: LabelSet) -> Self {
         self.labels = labels;
         self
@@ -1354,7 +1354,7 @@ mod tests {
             ("nit", false, "Spacing."),
             ("question", false, "Why?"),
             ("change", true, "Fix the bound."),
-            ("change", false, "Note: just text."),
+            ("comment", false, "Note: just text."),
             ("blocker", false, "Later."),
             ("nit", false, "Twice."),
             ("nit", false, "question: Kept."),
@@ -1380,7 +1380,9 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(
-            described.contains("blocker (blocking), change, question, nit, security (blocking)"),
+            described.contains(
+                "blocker (blocking), change, question, nit, comment, security (blocking)"
+            ),
             "{described}"
         );
         let names: Vec<_> = specs.iter().map(|s| s.name).collect();
