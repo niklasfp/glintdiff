@@ -1640,7 +1640,7 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     let _ = update(&mut model, Msg::OverlayTab);
     let screen = render_to_string(&mut model, 150, 36);
     assert!(
-        screen.contains(" Appearance   Fonts   Motion   Diff   Labels   Editor   Providers "),
+        screen.contains(" Appearance   Fonts   Diff   Labels   Editor   Providers "),
         "Fonts sits after Appearance in the tab bar:\n{screen}"
     );
     assert_eq!(
@@ -2199,14 +2199,6 @@ fn settings_overlay_renders_all_sections_live_previews_and_cancels_cleanly() {
         "expected Fonts section:\n{fonts_sec}"
     );
 
-    // Tab to Animations & Motion section
-    let _ = update(&mut model, Msg::OverlayTab);
-    let motion = render_to_string(&mut model, 150, 36);
-    assert!(
-        motion.contains("Master animation mode") && motion.contains("Transition speed"),
-        "expected Animations & Motion section:\n{motion}"
-    );
-
     // Tab to Diff & Navigation section and toggle ignore whitespace
     let _ = update(&mut model, Msg::OverlayTab);
     let diff_sec = render_to_string(&mut model, 150, 36);
@@ -2600,6 +2592,42 @@ fn scrollbars_appear_only_on_overflowing_panes_and_track_the_scroll_position() {
 }
 
 #[test]
+fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
+    use glintdiff_core::config::AnimationMode;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.ui.animations.mode = AnimationMode::Off;
+    cfg.ui.animations.smooth_scroll = false;
+    let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+
+    // No section of its own, and the desktop app's values are not counted as changes here.
+    for section in glintdiff_tui::SettingsSection::ALL {
+        assert!(!section.label().contains("Motion"), "{section:?}");
+    }
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(
+        screen.contains(" Appearance   Fonts   Diff   Labels   Editor   Providers "),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("0 modified · 0 unsaved") && screen.contains("Nothing to save"),
+        "{screen}"
+    );
+
+    // Reset to Defaults resets what the modal shows and keeps `[ui.animations]`.
+    let _ = update(&mut model, Msg::SettingsResetDefaults);
+    let draft = &settings_state(&model).draft;
+    assert_eq!(draft.ui.animations, cfg.ui.animations);
+    let mut expected = AppConfig::default();
+    expected.ui.animations = cfg.ui.animations.clone();
+    assert_eq!(*draft, expected);
+    assert!(!settings_state(&model).dirty);
+}
+
+#[test]
 fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use glintdiff_core::settings_changes::Counts;
@@ -2617,7 +2645,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
         "no unsaved tag:\n{fresh}"
     );
     assert!(fresh.contains("0 modified · 0 unsaved") && fresh.contains("Nothing to save"));
-    assert!(fresh.contains(" Appearance   Fonts   Motion   Diff   Labels   Editor   Providers "));
+    assert!(fresh.contains(" Appearance   Fonts   Diff   Labels   Editor   Providers "));
     assert!(!fresh.contains('●') && !fresh.contains('✱'), "{fresh}");
     let _ = update(&mut model, Msg::OverlayCancel);
 
@@ -2632,7 +2660,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     let _ = update(&mut model, Msg::OverlayTab);
     let screen = render_to_string(&mut model, 150, 36);
     assert!(
-        screen.contains(" Appearance   Fonts 2   Motion   Diff 1   Labels   Editor   Providers 1 "),
+        screen.contains(" Appearance   Fonts 2   Diff 1   Labels   Editor   Providers 1 "),
         "tab counts:\n{screen}"
     );
     assert!(screen.contains("4 modified · 0 unsaved") && screen.contains("Nothing to save"));
@@ -4397,7 +4425,7 @@ fn preview_key_and_settings_rows() {
 
     // Settings → Diff lists how each kind of previewable file opens.
     let _ = update(&mut model, Msg::OpenSettings);
-    for _ in 0..3 {
+    for _ in 0..2 {
         let _ = update(&mut model, Msg::OverlayTab);
     }
     let diff_section = render_to_string(&mut model, 150, 36);
@@ -9531,7 +9559,7 @@ fn the_keymap_names_the_side_panel_tab_keys() {
 /// Opens Settings on the Comment Labels section.
 fn open_comment_labels_settings(model: &mut AppModel) {
     let _ = update(model, Msg::OpenSettings);
-    for _ in 0..4 {
+    for _ in 0..3 {
         let _ = update(model, Msg::OverlayTab);
     }
     match &model.overlay {
