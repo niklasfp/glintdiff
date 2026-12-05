@@ -3509,7 +3509,18 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::ForceLoadLargeFile => {
-            if model.main_view_mode == MainViewMode::Source {
+            // A binary file has no text to load: reading it whole would show nothing more.
+            let binary = if model.main_view_mode == MainViewMode::Source {
+                model
+                    .source_view
+                    .as_ref()
+                    .is_some_and(|sv| sv.blob.is_binary)
+            } else {
+                model.focused.as_ref().is_some_and(|f| f.diff.is_binary)
+            };
+            if binary {
+                model.status_message = Some("Binary file: there is no text to load.".to_string());
+            } else if model.main_view_mode == MainViewMode::Source {
                 if let Some(sv) = &model.source_view
                     && sv.blob.truncated
                 {

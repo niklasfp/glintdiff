@@ -4368,6 +4368,13 @@ fn an_image_over_the_load_limit_is_a_binary_file_that_previews() {
         screen.contains("image is 17.0 MiB; previews are limited to 16.0 MiB"),
         "{screen}"
     );
+    // 'L' would read it whole and show nothing more: it is refused.
+    let effects = update(&mut model, Msg::ForceLoadLargeFile);
+    assert!(effects.is_empty());
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Binary file: there is no text to load.")
+    );
 
     // Text over the load limit keeps its notice.
     focus_changed_file(&mut model, &mut ws, "big.txt");
