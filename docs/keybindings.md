@@ -9,7 +9,7 @@ has them. `?` shows the key map inside the terminal UI.
 | `h` / `l` (`←` / `→`) | Collapse / expand a group or directory, move focus between panes |
 | `gg` / `G` (`Home` / `End`), `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp` | Jump to the top / bottom, move half a page, move a page, in the pane that has the keyboard |
 | `n` / `p` | Next / previous diff hunk, from any pane |
-| `gd` / `Ctrl-]` (`⌘+Click` / `Ctrl+Click` in GUI) | Go to definition of the identifier under the cursor |
+| `gd` / `Ctrl-]` (in the GUI also `⌘+Click` on macOS, `Ctrl+Click` on Windows and Linux) | Go to definition of the identifier under the cursor |
 | `K` | Peek definition in a popup |
 | `Ctrl-o` / `Ctrl-i` | Jump back / forward in navigation history |
 | `Tab` / `Shift-Tab` | Cycle focus (`Files` → `Diff` → side panel), skipping a pane that is hidden. In `glintdiff-gui` a click in a pane gives it the keyboard too, and the pane that has it is drawn with a ring |
@@ -99,9 +99,10 @@ the keyboard:
   cursor line.
 - `gd` / `Ctrl-]` (or `⌘]` on macOS), `K`, `Ctrl-o` / `Ctrl-i` (and `⌘I` on macOS; `⌘O` opens a
   repository) navigate code from the cursor line, which the keys above, a click or a jump set;
-  `⌘+Click` / `Ctrl+Click` on an identifier goes to its definition directly. Definitions are
-  looked up from the files the review changes: in the Source view of another file the status bar
-  says so.
+  `⌘+Click` on macOS (`Ctrl+Click` on Windows and Linux) on an identifier, in the diff or the
+  Source view, goes to its definition directly; on macOS a Control-click is a secondary click.
+  Definitions are looked up from the files the review changes: in the Source view of another
+  file the status bar says so.
 - `e` opens the file at the cursor line. From a deleted line, which the file on disk no longer
   has, the editor opens at the line that follows it there.
 - `v`, `s`, `w`, `o`, `M`, `t`, `a`, `b`, `i`, `]`, `1` / `2` / `3` / `4`, `gt` / `gT`, `A`, `T`,
