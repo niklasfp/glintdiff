@@ -426,7 +426,7 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
 
     let _ = update(&mut model, Msg::OpenCommentComposer);
     let tag = |model: &AppModel| match &model.overlay {
-        Overlay::CommentComposer { label, .. } => label.clone(),
+        Overlay::CommentComposer { label, .. } => label.label().to_string(),
         other => panic!("expected the comment composer, got {other:?}"),
     };
     assert_eq!(tag(&model), "change");
@@ -9161,4 +9161,159 @@ fn a_published_comment_is_written_with_the_configured_labels() {
         }
         other => panic!("expected PublishPrReview effect, got {other:?}"),
     }
+}
+
+/// A model whose settings add `praise` and `security` (which blocks) after the system labels.
+fn model_with_custom_labels(ws: &ReviewWorkspace) -> AppModel {
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[comments]\nlabels = [\n  { name = \"praise\", icon = \"star\" },\n  { name = \"security\", blocking = true },\n]\n",
+    )
+    .unwrap();
+    let config = AppConfig::load_from(&cfg_path).unwrap();
+    AppModel::from_workspace(ws, config, None).unwrap()
+}
+
+#[test]
+fn the_composer_offers_the_configured_labels_and_a_typed_prefix_picks_one() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = model_with_custom_labels(&ws);
+    let _ = update(&mut model, Msg::NextPane);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    let picked = |model: &AppModel| match &model.overlay {
+        Overlay::CommentComposer { label, body, .. } => (label.label().to_string(), body.clone()),
+        other => panic!("expected the comment composer, got {other:?}"),
+    };
+
+    // The custom labels follow the system labels, in the order of the settings.
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(
+        screen.contains(" Blocker  Change  Question  Nit  Praise  Security "),
+        "{screen}"
+    );
+    assert!(!screen.contains("· blocking"), "{screen}");
+
+    // `security:` and the space after it pick the label and leave the body empty; the label
+    // blocks by default, so the composer says so.
+    for ch in "security: ".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    assert_eq!(picked(&model), ("security".to_string(), String::new()));
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(screen.contains("Security  · blocking"), "{screen}");
+
+    // A label the settings do not have is text.
+    for ch in "note: check the bounds".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    assert_eq!(
+        picked(&model),
+        ("security".to_string(), "note: check the bounds".to_string())
+    );
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let stored = ws.store.list_comments(ws.session.id, None).unwrap();
+    assert_eq!(
+        (
+            stored[0].label.as_str(),
+            stored[0].blocking,
+            stored[0].body.as_str()
+        ),
+        ("security", true, "note: check the bounds")
+    );
+
+    // The card and the Comments tab say "blocking" in words.
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(screen.contains("● Security · blocking (open)"), "{screen}");
+    let _ = update(&mut model, Msg::ToggleInspector);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains(" ● Security · blocking (open)"), "{screen}");
+
+    // A decoration overrides the label's default, and a label picked by `Tab` takes its own.
+    model.focus = glintdiff_core::focus::FocusPane::Diff;
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    for ch in "nit (blocking): ".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    assert_eq!(picked(&model), ("nit".to_string(), String::new()));
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(screen.contains("Security  · blocking"), "{screen}");
+    let _ = update(&mut model, Msg::OverlayTab);
+    assert_eq!(picked(&model).0, "praise");
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(!screen.contains("Security  · blocking"), "{screen}");
+}
+
+#[test]
+fn the_publish_dialog_requests_changes_for_a_blocking_comment_and_warns_on_approve() {
+    use chrono::Utc;
+    use glintdiff_core::providers::{PullRequestInfo, ReviewVerdict};
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    ws.store
+        .upsert_pr_cache(
+            ws.session.id,
+            &PullRequestInfo {
+                provider: "github".into(),
+                number: 7,
+                url: "https://github.com/acme/platform/pull/7".into(),
+                title: "PROJ-1234: Saturate".into(),
+                body: String::new(),
+                base_ref: "main".into(),
+                head_ref: "feature/proj-1234-saturate".into(),
+                state: "open".into(),
+                checks: Vec::new(),
+                threads: Vec::new(),
+                fetched_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    for (label, blocking) in [("blocker", true), ("nit", false)] {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("src/calc.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(2),
+                end_line: Some(2),
+                hunk_hash: None,
+                label: label.into(),
+                blocking,
+                body: "Look here".into(),
+                snippet: None,
+            })
+            .unwrap();
+    }
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let verdict = |model: &AppModel| match &model.overlay {
+        Overlay::PublishReview { verdict, .. } => *verdict,
+        other => panic!("expected the publish dialog, got {other:?}"),
+    };
+
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    assert_eq!(verdict(&model), ReviewVerdict::RequestChanges);
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("[REQUEST CHANGES]"), "{screen}");
+    assert!(screen.contains("Blocking:  1 blocking comment"), "{screen}");
+    assert!(!screen.contains("Approving"), "{screen}");
+
+    // RequestChanges -> Comment -> Approve.
+    let _ = update(&mut model, Msg::OverlayTab);
+    let _ = update(&mut model, Msg::OverlayTab);
+    assert_eq!(verdict(&model), ReviewVerdict::Approve);
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(
+        screen.contains("Approving with 1 blocking comment open."),
+        "{screen}"
+    );
 }

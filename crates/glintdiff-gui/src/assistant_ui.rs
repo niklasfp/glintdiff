@@ -271,6 +271,13 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                                     .font(theme.ui_semibold(kit))
                                     .color(tag_color(&proposal.label, theme)),
                             )
+                            .children(proposal.blocking.then(|| {
+                                crate::views::blocking_chip(
+                                    format!("assistant-proposal-blocking-{id}"),
+                                    theme,
+                                    kit,
+                                )
+                            }))
                             .child(
                                 col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
                                     text(proposal.location())

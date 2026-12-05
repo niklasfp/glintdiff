@@ -11,7 +11,7 @@ use glintdiff_core::assistant::{
 use glintdiff_core::ast::{AstSymbol, ChangedSymbol, SyntaxSpan, tokenize_lines};
 use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange};
 use glintdiff_core::classify::TriageBucket;
-use glintdiff_core::comment_labels::{DEFAULT_LABEL, LabelSet};
+use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
 use glintdiff_core::config::{AppConfig, DEFAULT_SIDE_BY_SIDE_MIN_COLS};
 use glintdiff_core::config_paths::ConfigPaths;
@@ -22,7 +22,7 @@ use glintdiff_core::git::{
 };
 use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
 use glintdiff_core::providers::{
-    ExternalReviewContext, PublishReviewRequest, ReviewVerdict, SyncReport,
+    ExternalReviewContext, PublishDefaults, PublishReviewRequest, ReviewVerdict, SyncReport,
     build_publish_request_from_comments,
 };
 use glintdiff_core::pull_request::{
@@ -330,8 +330,8 @@ pub enum Overlay {
         start_line: Option<u32>,
         hunk_hash: Option<String>,
         snippet: Option<String>,
-        /// The selected label.
-        label: String,
+        /// The selected label, and what a typed prefix said about blocking.
+        label: LabelPick,
         body: String,
     },
     /// Explicit human confirmation modal before publishing a PR review to GitHub.
@@ -341,6 +341,8 @@ pub enum Overlay {
         verdict: ReviewVerdict,
         summary_body: String,
         draft_inline_count: usize,
+        /// The verdict the dialog opened with and how many of the comments block.
+        defaults: PublishDefaults,
     },
     /// Interactive theme picker with live preview and Esc rollback.
     ThemePicker {
@@ -499,6 +501,8 @@ pub enum Effect {
 /// Pure MVU state for the GlintDiff TUI.
 pub struct AppModel {
     pub config: AppConfig,
+    /// The comment labels of `[comments] labels`, read from `config` whenever it is set.
+    pub comment_labels: LabelSet,
     pub cli_base: Option<String>,
     pub context: RepoContext,
     pub session_id: i64,
@@ -891,10 +895,11 @@ impl AppModel {
             config.ui.theme_overrides.as_ref(),
         );
         let tui_theme = TuiTheme::from_core(&resolution.theme, color_support);
+        let (comment_labels, label_warnings) = config.comments.label_set();
         let initial_status = resolution
             .fallback_warning
             .or_else(|| theme_registry.warnings.first().cloned())
-            .or_else(|| config.comments.label_set().1.into_iter().next());
+            .or_else(|| label_warnings.into_iter().next());
 
         let mut model = Self {
             inspector_open: config.ui.inspector_open,
@@ -907,6 +912,7 @@ impl AppModel {
             soft_wrap: config.diff.soft_wrap,
             preview: PreviewState::new(config.diff.preview),
             config,
+            comment_labels,
             cli_base,
             context: ws.context.clone(),
             session_id: ws.session.id,
@@ -3461,7 +3467,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 start_line,
                 hunk_hash,
                 snippet,
-                label: DEFAULT_LABEL.to_string(),
+                label: LabelPick::default(),
                 body: String::new(),
             };
         }
@@ -3558,17 +3564,19 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::OpenPublishReview => {
             if let Some(ref pr) = model.external.pull_request {
+                let defaults = PublishDefaults::for_comments(&model.all_comments);
                 let preview = build_publish_request_from_comments(
                     pr.number,
                     ReviewVerdict::Comment,
                     "",
                     &model.all_comments,
-                    &model.config.comments.labels(),
+                    &model.comment_labels,
                 );
                 model.overlay = Overlay::PublishReview {
                     pr_number: pr.number,
                     pr_title: pr.title.clone(),
-                    verdict: ReviewVerdict::Comment,
+                    verdict: defaults.verdict,
+                    defaults,
                     summary_body: String::new(),
                     draft_inline_count: preview.comments.len(),
                 };
@@ -3775,10 +3783,16 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             body,
         } => match msg {
             Msg::OverlayCancel => model.overlay = Overlay::None,
-            Msg::OverlayTab => *label = LabelSet::system().next(label).to_string(),
-            Msg::OverlayChar(ch) => body.push(ch),
+            Msg::OverlayTab => label.cycle(&model.comment_labels),
+            Msg::OverlayChar(ch) => {
+                body.push(ch);
+                if label.edited(body, &model.comment_labels) {
+                    body.clear();
+                }
+            }
             Msg::OverlayBackspace => {
                 body.pop();
+                label.edited(body, &model.comment_labels);
             }
             Msg::OverlayConfirm => {
                 let trimmed = body.trim().to_string();
@@ -3791,8 +3805,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         start_line: *start_line,
                         end_line: *start_line,
                         hunk_hash: hunk_hash.clone(),
-                        blocking: LabelSet::system().default_blocking(label),
-                        label: label.clone(),
+                        blocking: label.blocks(&model.comment_labels),
+                        label: label.label().to_string(),
                         body: trimmed,
                         snippet: snippet.clone(),
                     };
@@ -3822,7 +3836,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     *verdict,
                     summary_body,
                     &model.all_comments,
-                    &model.config.comments.labels(),
+                    &model.comment_labels,
                 );
                 model.overlay = Overlay::None;
                 model.status_message = Some(format!(
@@ -4041,6 +4055,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     }
                     // Revert all live previews without shifting viewport scroll.
                     model.config = st.original;
+                    model.comment_labels = model.config.comments.labels();
                     model.apply_theme_spec(&st.original_theme_spec);
                     model.inspector_open = st.original_inspector_open;
                     model.soft_wrap = st.original_soft_wrap;
@@ -4163,6 +4178,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             model.preview.modes = saved.diff.preview;
                         }
                         model.config = saved.clone();
+                        model.comment_labels = model.config.comments.labels();
                         model.apply_settings_preview(&saved, &mut effects);
                         model.status_message = Some("Saving settings...".to_string());
                         effects.push(Effect::SaveConfig(Box::new(saved)));

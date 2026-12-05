@@ -488,6 +488,98 @@ pub fn label_order(a: &str, b: &str) -> std::cmp::Ordering {
     rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
 }
 
+/// The label of a comment being written, for both composers: picked in the row (`Tab`, a
+/// press) or by a prefix at the start of the body, with the decoration that prefix carried.
+///
+/// A prefix is taken from the body in two cases only. The body is `nit:` and the whitespace
+/// typed after the colon, and nothing else (`edited`). Or a paste lands in an empty body
+/// and starts with a prefix (`pasted`). Text already in the body is never read again, so
+/// `nit: ` left over after deleting the rest stays text. Only a label of the set is taken: an
+/// unknown word before a colon is ordinary text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelPick {
+    label: String,
+    /// What a `(blocking)` or `(non-blocking)` prefix said, until another label is picked.
+    blocking: Option<bool>,
+    /// The length of the body when it was last seen.
+    seen: usize,
+}
+
+impl Default for LabelPick {
+    fn default() -> Self {
+        Self::new(DEFAULT_LABEL)
+    }
+}
+
+impl LabelPick {
+    /// `label`, with its default blocking.
+    pub fn new(label: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            blocking: None,
+            seen: 0,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Picks `label`, with its default blocking.
+    pub fn select(&mut self, label: &str) {
+        self.label = label.to_string();
+        self.blocking = None;
+    }
+
+    /// Picks the label after this one in the row, the first after the last.
+    pub fn cycle(&mut self, labels: &LabelSet) {
+        let next = labels.next(&self.label).to_string();
+        self.select(&next);
+    }
+
+    /// Whether the comment blocks: what its prefix said, else the label's default.
+    pub fn blocks(&self, labels: &LabelSet) -> bool {
+        self.blocking
+            .unwrap_or_else(|| labels.default_blocking(&self.label))
+    }
+
+    /// Called after every change of the body. When the change typed the whitespace after a
+    /// prefix that is the whole body (`nit: `, `change (blocking): `) and its label is in
+    /// `labels`, picks that label and returns `true`: the caller then empties the body.
+    pub fn edited(&mut self, body: &str, labels: &LabelSet) -> bool {
+        let typed_space = body
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_whitespace() && body.len() == self.seen + c.len_utf8());
+        self.seen = body.len();
+        if !typed_space {
+            return false;
+        }
+        match parse_label_prefix(body) {
+            Some(prefix) if prefix.rest.is_empty() && labels.contains(prefix.label) => {
+                self.label = prefix.label.to_string();
+                self.blocking = prefix.blocking;
+                self.seen = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Called before `text` is pasted into `body`. When the body is empty and the text starts
+    /// with the prefix of a label in `labels`, picks that label and returns the text after the
+    /// prefix, which the caller pastes instead. `None` pastes `text` as it is.
+    pub fn pasted<'t>(&mut self, body: &str, text: &'t str, labels: &LabelSet) -> Option<&'t str> {
+        if !body.is_empty() {
+            return None;
+        }
+        let prefix = parse_label_prefix(text).filter(|p| labels.contains(p.label))?;
+        self.label = prefix.label.to_string();
+        self.blocking = prefix.blocking;
+        Some(prefix.rest)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,5 +784,92 @@ mod tests {
         }
         assert_eq!(&seen[..6], &LabelIcon::CUSTOM);
         assert_eq!(seen[6], LabelIcon::Neutral);
+    }
+
+    /// Types `text` into `body` one character at a time, as a composer does.
+    fn type_into(pick: &mut LabelPick, body: &mut String, text: &str, labels: &LabelSet) {
+        for ch in text.chars() {
+            body.push(ch);
+            if pick.edited(body, labels) {
+                body.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn a_typed_prefix_picks_its_label_when_the_space_after_the_colon_is_typed() {
+        let labels = LabelSet::with_custom([custom("praise", LabelIcon::Star, false)]);
+        let mut pick = LabelPick::default();
+        let mut body = String::new();
+        type_into(&mut pick, &mut body, "nit:", &labels);
+        assert_eq!((pick.label(), body.as_str()), ("change", "nit:"));
+        type_into(&mut pick, &mut body, " trailing space", &labels);
+        assert_eq!((pick.label(), body.as_str()), ("nit", "trailing space"));
+        assert!(!pick.blocks(&labels));
+
+        let mut pick = LabelPick::default();
+        let mut body = String::new();
+        type_into(&mut pick, &mut body, "praise (blocking): ", &labels);
+        assert_eq!((pick.label(), body.as_str()), ("praise", ""));
+        assert!(pick.blocks(&labels));
+
+        // A decoration belongs to the label it was typed with.
+        pick.cycle(&labels);
+        assert_eq!(pick.label(), "blocker");
+        assert!(pick.blocks(&labels));
+        pick.cycle(&labels);
+        assert!(!pick.blocks(&labels));
+    }
+
+    #[test]
+    fn text_that_is_not_a_known_prefix_at_the_start_stays_text() {
+        let labels = LabelSet::system();
+        for text in [
+            "note: unknown label",
+            "Nit: capital letter",
+            "see https://example.com",
+            "fix this nit: later",
+            " nit: leading space",
+            "change (security): unknown decoration",
+        ] {
+            let mut pick = LabelPick::default();
+            let mut body = String::new();
+            type_into(&mut pick, &mut body, text, &labels);
+            assert_eq!((pick.label(), body.as_str()), ("change", text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_left_over_after_deleting_the_rest_is_not_read_again() {
+        let labels = LabelSet::system();
+        let mut pick = LabelPick::default();
+        let mut body = String::new();
+        type_into(&mut pick, &mut body, "nit: x", &labels);
+        assert_eq!((pick.label(), body.as_str()), ("nit", "x"));
+        pick.select("question");
+        // The body is `nit: x` again, typed as a whole after the label was picked by hand.
+        body = "nit: x".to_string();
+        assert!(!pick.edited(&body, &labels));
+        body.pop();
+        assert!(!pick.edited(&body, &labels));
+        assert_eq!((pick.label(), body.as_str()), ("question", "nit: "));
+    }
+
+    #[test]
+    fn a_paste_into_an_empty_body_takes_its_prefix_and_elsewhere_stays_as_it_is() {
+        let labels = LabelSet::system();
+        let mut pick = LabelPick::default();
+        assert_eq!(
+            pick.pasted("", "blocker (non-blocking): Avoid unwrap", &labels),
+            Some("Avoid unwrap")
+        );
+        assert_eq!(pick.label(), "blocker");
+        assert!(!pick.blocks(&labels));
+
+        let mut pick = LabelPick::default();
+        assert_eq!(pick.pasted("Some text ", "nit: x", &labels), None);
+        assert_eq!(pick.pasted("", "praise: x", &labels), None);
+        assert_eq!(pick.pasted("", "Note: x", &labels), None);
+        assert_eq!(pick.label(), "change");
     }
 }

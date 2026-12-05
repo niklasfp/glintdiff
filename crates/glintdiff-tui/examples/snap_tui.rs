@@ -57,7 +57,9 @@ const SCENES: &[&str] = &[
     "pr-threads",
     "comments-markdown",
     "publish",
+    "publish-blocking",
     "composer",
+    "composer-labels",
     "assistant",
     "assistant-ask",
     "assistant-settings",
@@ -362,6 +364,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = update(&mut model, Msg::OpenPublishReview);
             let _ = update(&mut model, Msg::OverlayTab);
             for ch in "Looks great — tighten the clock skew check before merging.".chars() {
+                let _ = update(&mut model, Msg::OverlayChar(ch));
+            }
+        }
+        "publish-blocking" => {
+            // The dialog as it opens on a review with a blocking comment among those it sends.
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::PrAndIssues;
+            model.set_external(glintdiff_core::providers::sample_review_context());
+            // One blocking comment (`blocker`) among the open ones.
+            if let Some(path) = model.focused_path.clone() {
+                let comments = glintdiff_core::store::sample_located_comments(&path, 1);
+                model.all_comments.splice(0..0, comments);
+            }
+            let _ = update(&mut model, Msg::OpenPublishReview);
+        }
+        "composer-labels" => {
+            // Two labels from the settings after the system labels, and one of them, which
+            // blocks, picked by typing its prefix.
+            use glintdiff_core::comment_labels::{CustomLabel, LabelIcon, LabelSet};
+            model.comment_labels = LabelSet::with_custom([
+                CustomLabel {
+                    name: "praise".to_string(),
+                    icon: LabelIcon::Star,
+                    blocking: false,
+                },
+                CustomLabel {
+                    name: "security".to_string(),
+                    icon: LabelIcon::Flag,
+                    blocking: true,
+                },
+            ]);
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            let _ = update(&mut model, Msg::MoveDown);
+            let _ = update(&mut model, Msg::OpenCommentComposer);
+            for ch in "security: The token is logged before it is checked.".chars() {
                 let _ = update(&mut model, Msg::OverlayChar(ch));
             }
         }
