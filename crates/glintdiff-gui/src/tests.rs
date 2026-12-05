@@ -4307,7 +4307,7 @@ fn copilot_preset_fills_in_the_command() {
     });
     rt.frame(1.0 / 60.0);
 
-    // agy, opencode, Gemini, Claude, Grok, Copilot, then Custom.
+    // agy, opencode, Gemini, Claude, Grok, Copilot, Codex, then Custom.
     click(&mut rt, "settings-assistant-acp-agent/segment5");
     rt.frame(2.0 / 60.0);
     assert_eq!(
@@ -4319,8 +4319,8 @@ fn copilot_preset_fills_in_the_command() {
         "copilot --acp --stdio --available-tools=glintdiff"
     );
     assert!(rt.find("settings-assistant-problem").is_none());
-    assert!(rt.find("settings-assistant-acp-agent/segment6").is_some());
-    assert!(rt.find("settings-assistant-acp-agent/segment7").is_none());
+    assert!(rt.find("settings-assistant-acp-agent/segment7").is_some());
+    assert!(rt.find("settings-assistant-acp-agent/segment8").is_none());
 
     rt.update(|s, _| assert!(s.save_settings(true)));
     let saved = AppConfig::load_from(&cfg_path).unwrap();
@@ -4328,6 +4328,50 @@ fn copilot_preset_fills_in_the_command() {
     assert_eq!(
         rt.state.app_config.assistant.summary(),
         "ACP · GitHub Copilot"
+    );
+}
+
+/// Codex is offered through its ACP adapter where GlintDiff can start it outside the
+/// repository: the segment comes from the shared form and fills in the adapter's command.
+#[cfg(unix)]
+#[test]
+fn codex_preset_fills_in_the_adapter_command() {
+    use glintdiff_core::assistant_setup::AssistantField;
+    use glintdiff_core::config::{AppConfig, AssistantBackend, CODEX_ACP_COMMAND};
+
+    use crate::settings::SettingsSection;
+
+    let fx = create_fixture();
+    let mut cfg = AppConfig::default();
+    cfg.assistant.backend = AssistantBackend::Acp;
+    let mut rt = runtime(app_without_cli_theme(&fx, cfg), true);
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    rt.update(|s, _| {
+        s.settings.config_path_override = Some(cfg_path.clone());
+        s.open_settings();
+        s.settings.section = SettingsSection::Assistant;
+    });
+    rt.frame(1.0 / 60.0);
+
+    click(&mut rt, "settings-assistant-acp-agent/segment6");
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        rt.state.settings.draft.assistant.acp.command,
+        CODEX_ACP_COMMAND
+    );
+    assert_eq!(
+        rt.state.settings.assistant_edits[&AssistantField::AcpCommand].text,
+        "codex-acp"
+    );
+    assert!(rt.find("settings-assistant-problem").is_none());
+
+    rt.update(|s, _| assert!(s.save_settings(true)));
+    let saved = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(saved.assistant.acp.command, CODEX_ACP_COMMAND);
+    assert_eq!(
+        rt.state.app_config.assistant.summary(),
+        "ACP · Codex (ACP adapter)"
     );
 }
 

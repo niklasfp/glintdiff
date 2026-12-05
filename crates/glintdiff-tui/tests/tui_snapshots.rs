@@ -3170,8 +3170,10 @@ fn settings_assistant_section_offers_the_copilot_preset() {
     for _ in 0..4 {
         let _ = update(&mut model, Msg::MoveRight);
     }
-    // The agent row starts at Custom; the preset before it is the last one, GitHub Copilot.
+    // The agent row starts at Custom; GitHub Copilot is the second preset before it, after
+    // Codex.
     let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveLeft);
     let _ = update(&mut model, Msg::MoveLeft);
     let copilot = render_to_string(&mut model, 160, 40);
     assert!(copilot.contains("‹ GitHub Copilot ›"), "{copilot}");
@@ -3187,6 +3189,39 @@ fn settings_assistant_section_offers_the_copilot_preset() {
     assert_eq!(st.draft.assistant.backend, AssistantBackend::Acp);
     assert_eq!(st.draft.assistant.acp.command, COPILOT_ACP_COMMAND);
     assert_eq!(st.draft.assistant.summary(), "ACP · GitHub Copilot");
+    assert!(st.validation_errors.is_empty());
+}
+
+/// Codex is offered through its ACP adapter where GlintDiff can start it outside the
+/// repository: the preset comes from the shared form, with the adapter's command.
+#[cfg(unix)]
+#[test]
+fn settings_assistant_section_offers_the_codex_preset() {
+    use glintdiff_core::config::{AssistantBackend, CODEX_ACP_COMMAND};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayBackTab);
+    for _ in 0..4 {
+        let _ = update(&mut model, Msg::MoveRight);
+    }
+    // The agent row starts at Custom; the preset before it is the last one, Codex.
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveLeft);
+    let codex = render_to_string(&mut model, 160, 40);
+    assert!(codex.contains("‹ Codex (ACP adapter) ›"), "{codex}");
+    assert!(codex.contains("codex-acp"), "{codex}");
+    assert!(!codex.contains("! Pick an agent"), "{codex}");
+
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("settings overlay should stay open");
+    };
+    assert_eq!(st.draft.assistant.backend, AssistantBackend::Acp);
+    assert_eq!(st.draft.assistant.acp.command, CODEX_ACP_COMMAND);
+    assert_eq!(st.draft.assistant.summary(), "ACP · Codex (ACP adapter)");
     assert!(st.validation_errors.is_empty());
 }
 

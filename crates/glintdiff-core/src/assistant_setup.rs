@@ -639,6 +639,7 @@ mod tests {
         // Offered where GlintDiff can start it in a private directory.
         if cfg!(unix) {
             expected.push("GitHub Copilot");
+            expected.push("Codex (ACP adapter)");
         }
         expected.push("Custom");
         assert_eq!(choices(F::AcpAgent), expected);
@@ -682,6 +683,14 @@ mod tests {
                 cfg.acp.command,
                 "copilot --acp --stdio --available-tools=glintdiff"
             );
+            assert_eq!(problem(&cfg), None);
+            set_choice_index(&mut cfg, F::AcpAgent, custom);
+            assert_eq!(cfg.acp.command, "");
+
+            // So does the Codex preset, through the environment it is started with.
+            set_choice_index(&mut cfg, F::AcpAgent, 6);
+            assert_eq!(value(&cfg, F::AcpAgent), "Codex (ACP adapter)");
+            assert_eq!(cfg.acp.command, "codex-acp");
             assert_eq!(problem(&cfg), None);
             set_choice_index(&mut cfg, F::AcpAgent, custom);
             assert_eq!(cfg.acp.command, "");

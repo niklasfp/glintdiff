@@ -1,5 +1,6 @@
 //! Any Agent Client Protocol (ACP) agent as the review assistant: agy, opencode, Gemini CLI,
-//! Claude Code through its ACP adapter, GitHub Copilot CLI, and others.
+//! Claude Code through its ACP adapter, GitHub Copilot CLI, Codex through its ACP adapter, and
+//! others.
 //!
 //! The agent keeps its own sign-in, model, and agent loop. GlintDiff starts it over stdio with
 //! the official `agent-client-protocol` SDK, hands it the GlintDiff MCP server (the same review
@@ -40,9 +41,9 @@ use agent_client_protocol::v1::schema::{
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigSelectOptions, SessionModeState, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, SystemPrompt, ToolCallStatus,
-    ToolKind,
+    ToolCallUpdateFields, ToolKind,
 };
-use agent_client_protocol::{Agent, Lines};
+use agent_client_protocol::{Agent, Lines, UntypedMessage};
 use futures_util::stream;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -114,10 +115,20 @@ pub fn run_turn(
         cancel,
         on_event,
         &private_dir::launch_root(),
+        process_env,
     )
 }
 
-/// [`run_turn`], with the directory under which the agent gets its private session directory.
+/// How a variable of GlintDiff's own environment is looked up for an agent's switches
+/// ([`agent_environment`]); tests pass one that reads nothing.
+type EnvLookup = fn(&str) -> Option<String>;
+
+fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// [`run_turn`], with the directory under which the agent gets its private session directory and
+/// where the variables its switches build on are read.
 #[allow(clippy::too_many_arguments)]
 fn run_turn_in(
     cfg: &AcpAssistantConfig,
@@ -129,6 +140,7 @@ fn run_turn_in(
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(AssistantEvent),
     temp_root: &Path,
+    env: EnvLookup,
 ) -> Result<TurnSummary, AssistantError> {
     let Some((mcp_exe, mcp_args)) = mcp_command.split_first() else {
         return Err(AssistantError::Config(
@@ -159,12 +171,13 @@ fn run_turn_in(
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(ToString::to_string),
+        codex_mcp_calls: runs_program(&argv, CODEX_PROGRAMS),
     };
 
     history.push(user_message.clone());
     on_event(AssistantEvent::MessageAppended(user_message));
 
-    let outcome = run_agent(&argv, request, temp_root, cancel, on_event)?;
+    let outcome = run_agent(&argv, request, temp_root, env, cancel, on_event)?;
     *agent_session = Some(outcome.session.stored());
     let answer = outcome.answer.trim().to_string();
     if !answer.is_empty() {
@@ -396,6 +409,49 @@ fn named_call(
     None
 }
 
+/// The review tool that a tool call of Codex's ACP adapter calls, when the call is the
+/// adapter's report of a call of a tool on GlintDiff's MCP server, with the tool's arguments.
+///
+/// The adapter (codex-acp 2.13.0) reports every MCP tool call as `execute`, with no name, the
+/// title `<server>: <tool>`, and `{"server": …, "tool": …, "arguments": …}` as its input, so by
+/// the rule for every other agent a review tool would be a command and refused. For this one
+/// adapter, and only when its command names it ([`CODEX_PROGRAMS`]), a call counts as the review
+/// tool when the title and the input say the same: GlintDiff's server and that review tool.
+/// The model writes neither. A command's input is the command line, not a server and a tool,
+/// and Codex is started without its shell ([`agent_environment`]). Every other `execute` call
+/// is refused as before, and stops the answer if it completes.
+fn codex_review_call(title: Option<&str>, raw_input: Option<&Value>) -> Option<NamedCall> {
+    let input = raw_input?;
+    let server = input.get("server")?.as_str()?;
+    let tool = input.get("tool")?.as_str()?;
+    if server != MCP_SERVER_NAME || title? != format!("{MCP_SERVER_NAME}: {tool}") {
+        return None;
+    }
+    let tool = review_tool_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .find(|name| *name == tool)?;
+    let arguments = input.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    Some((NamedTool { tool, ours: true }, Some(arguments)))
+}
+
+/// A review tool a call names, with the review tool's own input when the call carries it
+/// inside an input of its own.
+type NamedCall = (NamedTool, Option<Value>);
+
+/// [`named_call`], and for Codex's adapter [`codex_review_call`] as well.
+fn named_call_of(
+    codex_mcp_calls: bool,
+    name: Option<&str>,
+    title: Option<&str>,
+    raw_input: Option<&Value>,
+) -> Option<NamedCall> {
+    if codex_mcp_calls && let Some(call) = codex_review_call(title, raw_input) {
+        return Some(call);
+    }
+    named_call(name, title, raw_input)
+}
+
 /// [`named_call`] without the input.
 fn tool_call_names(
     name: Option<&str>,
@@ -422,41 +478,55 @@ fn tool_call_names(
 /// requests, which asks. The connection runs its handlers one after another in the order the
 /// messages came, so a call announced before a request is known when the request is answered.
 #[derive(Clone, Default)]
-struct AnnouncedTools(Arc<Mutex<HashMap<String, Announced>>>);
+struct AnnouncedTools {
+    calls: Arc<Mutex<HashMap<String, Announced>>>,
+    /// Whether the agent is Codex's ACP adapter, whose calls of MCP tools are `execute` calls
+    /// ([`codex_review_call`]).
+    codex_mcp_calls: bool,
+}
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Announced {
     /// The review tool the call was announced as, under the GlintDiff server's name.
     tool: Option<&'static str>,
     /// The agent's latest classification of the call.
     kind: Option<ToolKind>,
+    /// The latest title and input of the call, which say for Codex's adapter whether it is a
+    /// review tool.
+    title: Option<String>,
+    input: Option<Value>,
 }
 
 impl AnnouncedTools {
+    /// What a connection to Codex's adapter, or to any other agent, records.
+    fn for_agent(codex_mcp_calls: bool) -> Self {
+        Self {
+            codex_mcp_calls,
+            ..Self::default()
+        }
+    }
+
     /// Notes what a session update says about a tool call.
     fn record(&self, update: &SessionUpdate) {
-        let (id, named, kind) = match update {
+        let (id, name, title, input, kind) = match update {
             SessionUpdate::ToolCall(call) => (
                 &call.tool_call_id,
-                tool_call_names(
-                    call.name.as_deref(),
-                    Some(&call.title),
-                    call.raw_input.as_ref(),
-                ),
+                call.name.as_deref(),
+                Some(call.title.as_str()),
+                call.raw_input.as_ref(),
                 Some(call.kind),
             ),
             SessionUpdate::ToolCallUpdate(update) => (
                 &update.tool_call_id,
-                tool_call_names(
-                    update.fields.name.as_deref(),
-                    update.fields.title.as_deref(),
-                    update.fields.raw_input.as_ref(),
-                ),
+                update.fields.name.as_deref(),
+                update.fields.title.as_deref(),
+                update.fields.raw_input.as_ref(),
                 update.fields.kind,
             ),
             _ => return,
         };
-        let Ok(mut announced) = self.0.lock() else {
+        let named = tool_call_names(name, title, input);
+        let Ok(mut announced) = self.calls.lock() else {
             return;
         };
         let call = announced.entry(id.0.to_string()).or_default();
@@ -465,6 +535,12 @@ impl AnnouncedTools {
         }
         if kind.is_some() {
             call.kind = kind;
+        }
+        if let Some(title) = title {
+            call.title = Some(title.to_string());
+        }
+        if let Some(input) = input {
+            call.input = Some(input.clone());
         }
     }
 
@@ -478,11 +554,29 @@ impl AnnouncedTools {
         self.get(id).and_then(|call| call.kind)
     }
 
+    /// The review tool the call with this id is, as Codex's adapter reports a call of one
+    /// ([`codex_review_call`]): an `execute` call whose latest title and input both name it.
+    fn codex_tool(&self, id: &str) -> Option<&'static str> {
+        if !self.codex_mcp_calls {
+            return None;
+        }
+        let call = self.get(id)?;
+        if !matches!(call.kind, None | Some(ToolKind::Execute)) {
+            return None;
+        }
+        codex_review_call(call.title.as_deref(), call.input.as_ref()).map(|(named, _)| named.tool)
+    }
+
+    /// The title the call with this id was announced with, for a request that names none.
+    fn title(&self, id: &str) -> Option<String> {
+        self.get(id).and_then(|call| call.title)
+    }
+
     fn get(&self, id: &str) -> Option<Announced> {
-        self.0
+        self.calls
             .lock()
             .ok()
-            .and_then(|announced| announced.get(id).copied())
+            .and_then(|announced| announced.get(id).cloned())
     }
 }
 
@@ -496,6 +590,11 @@ impl AnnouncedTools {
 /// This goes by what the agent says about a call. An agent that gives a call no name and
 /// titles it with text the model chose can make a tool of its own read like a review tool;
 /// the kind it gives the call is then all that holds it.
+///
+/// Codex's adapter is the one exception to the rule about kinds: it reports every MCP tool
+/// call as a command, and asks for one by the call's id alone. A request for a call it
+/// announced as a review tool ([`AnnouncedTools::codex_tool`]) is allowed when what the
+/// request says itself, if anything, is the same call.
 fn permission_outcome(
     request: &RequestPermissionRequest,
     announced: &AnnouncedTools,
@@ -508,7 +607,11 @@ fn permission_outcome(
         fields.raw_input.as_ref(),
     );
     let write = is_write_kind(fields.kind) || is_write_kind(announced.kind(id));
-    let allowed = !write && named.is_some_and(|named| named.ours || announced.has(id, named.tool));
+    let allowed = (!write
+        && named.is_some_and(|named| named.ours || announced.has(id, named.tool)))
+        || announced
+            .codex_tool(id)
+            .is_some_and(|tool| codex_request_is_call(fields, tool));
     let preferred: &[PermissionOptionKind] = if allowed {
         &[
             PermissionOptionKind::AllowOnce,
@@ -535,6 +638,20 @@ fn permission_outcome(
     (outcome, allowed)
 }
 
+/// Whether a permission request of Codex's adapter says nothing about its call that is not
+/// the announced call of the review tool `tool`: no name, the kind `execute` or none, and the
+/// title and input of that call or none.
+fn codex_request_is_call(fields: &ToolCallUpdateFields, tool: &str) -> bool {
+    let title = format!("{MCP_SERVER_NAME}: {tool}");
+    fields.name.is_none()
+        && matches!(fields.kind, None | Some(ToolKind::Execute))
+        && fields.title.as_deref().is_none_or(|t| t == title)
+        && fields.raw_input.as_ref().is_none_or(|input| {
+            codex_review_call(Some(&title), Some(input))
+                .is_some_and(|(named, _)| named.tool == tool)
+        })
+}
+
 /// What the question needs from the agent.
 struct AgentRequest {
     mcp_server: McpServer,
@@ -542,6 +659,9 @@ struct AgentRequest {
     recap: Option<String>,
     resume: Option<KeptSession>,
     model: Option<String>,
+    /// The agent is Codex's ACP adapter, whose calls of MCP tools are `execute` calls
+    /// ([`codex_review_call`]).
+    codex_mcp_calls: bool,
 }
 
 struct AgentOutcome {
@@ -576,12 +696,25 @@ enum Failure {
     AgentCancelled,
     /// The agent completed an edit, deletion, move, or command without asking permission.
     Unasked(String),
+    /// The agent wants its user to sign in first (ACP `auth_required`). GlintDiff never signs
+    /// in on the agent's behalf: that is the agent's own sign-in, done with its own command.
+    SignIn(String),
+}
+
+/// What an error of the agent at a stage of the turn is, telling a missing sign-in apart.
+fn session_failure(error: &agent_client_protocol::Error, stage: fn(String) -> Failure) -> Failure {
+    if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
+        Failure::SignIn(error.to_string())
+    } else {
+        stage(error.to_string())
+    }
 }
 
 fn run_agent(
     argv: &[String],
     mut request: AgentRequest,
     temp_root: &Path,
+    env: EnvLookup,
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(AssistantEvent),
 ) -> Result<AgentOutcome, AssistantError> {
@@ -601,13 +734,19 @@ fn run_agent(
         request.resume = None;
     }
     let dir_name = private_dir.name();
-    let mut child = AgentProcess::spawn(&mut agent_command(argv, &private_dir)).map_err(|e| {
-        AssistantError::Config(format!(
-            "Could not start `{}`: {e}. Install the agent, or change the agent command under \
+    let mut child =
+        AgentProcess::spawn(&mut agent_command(argv, &private_dir, env)).map_err(|e| {
+            let install = if runs_program(argv, CODEX_PROGRAMS) {
+                "Install Codex's ACP adapter with `npm install -g @agentclientprotocol/codex-acp`"
+            } else {
+                "Install the agent"
+            };
+            AssistantError::Config(format!(
+                "Could not start `{}`: {e}. {install}, or change the agent command under \
              Settings → Assistant.",
-            argv[0]
-        ))
-    })?;
+                argv[0]
+            ))
+        })?;
 
     let stdin = child.take_stdin();
     let stdout = child.take_stdout();
@@ -705,6 +844,17 @@ fn run_agent(
         Ok(Err(failure)) => failure,
         Err(error) => Failure::Prompt(error.to_string()),
     };
+    let failure = match failure {
+        Failure::SignIn(_) if runs_program(argv, CODEX_PROGRAMS) => {
+            return Err(AssistantError::Agent(
+                "Codex is not signed in. Run `codex login` (or `codex-acp cli login`) in a \
+                 terminal, or `codex login --with-api-key` to sign in with an API key, then ask \
+                 again."
+                    .to_string(),
+            ));
+        }
+        failure => failure,
+    };
     Err(describe_failure(&command_line, failure, status, &stderr))
 }
 
@@ -715,7 +865,21 @@ fn run_agent(
 /// be the reviewer's alone; elsewhere it is not, and Copilot was never run there, so it stays
 /// refused. The other agents are started there as before, in a directory of the same kind.
 fn unsupported_here(argv: &[String]) -> Option<AssistantError> {
-    if cfg!(unix) || !runs_program(argv, &["copilot"]) {
+    if cfg!(unix) {
+        return None;
+    }
+    // Codex's adapter trusts the directory of its session, and Codex then runs the hooks and
+    // loads the configuration it finds there without asking, as Copilot does.
+    if runs_program(argv, CODEX_PROGRAMS) {
+        return Some(AssistantError::Config(
+            "Codex cannot be the review assistant on this system yet. It runs hook files and \
+             loads configuration it finds in the directory it is started in, and GlintDiff can \
+             only verify on macOS, Linux and other Unix systems that the directory it starts an \
+             agent in is yours alone. Pick another agent under Settings → Assistant."
+                .to_string(),
+        ));
+    }
+    if !runs_program(argv, &["copilot"]) {
         return None;
     }
     Some(AssistantError::Config(
@@ -734,8 +898,10 @@ fn unsupported_here(argv: &[String]) -> Option<AssistantError> {
 /// program (a wrapper script, a renamed executable, `node …/index.js`) is not recognised.
 ///
 /// Only what an agent needs on top of the private directory depends on this: its own switches
-/// in [`agent_environment`] and the refusal in [`unsupported_here`]. Where an agent is started
-/// does not: that is the private directory for every command.
+/// in [`agent_environment`], the refusal in [`unsupported_here`], and for Codex's adapter the
+/// way its calls of the review tools are recognised ([`codex_review_call`]), which a command
+/// that does not name it goes without, so that those calls are refused. Where an agent is
+/// started does not: that is the private directory for every command.
 fn runs_program(argv: &[String], programs: &[&str]) -> bool {
     argv.iter()
         .flat_map(|arg| arg.split_whitespace())
@@ -756,11 +922,11 @@ fn runs_program(argv: &[String], programs: &[&str]) -> bool {
 
 /// The process that runs the agent, in its private directory: [`PrivateDir::host`] decides the
 /// working directory and what is taken out of the environment.
-fn agent_command(argv: &[String], private_dir: &PrivateDir) -> Command {
+fn agent_command(argv: &[String], private_dir: &PrivateDir, env: EnvLookup) -> Command {
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
-        .envs(agent_environment(argv, |key| std::env::var(key).ok()))
+        .envs(agent_environment(argv, env))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -768,7 +934,8 @@ fn agent_command(argv: &[String], private_dir: &PrivateDir) -> Command {
     command
 }
 
-/// Extra environment for agents whose switches are configuration rather than ACP.
+/// Extra environment for agents whose switches are configuration rather than ACP: Codex's
+/// adapter ([`codex_environment`]) and opencode.
 ///
 /// opencode needs two.
 ///
@@ -791,9 +958,19 @@ fn agent_environment(
     argv: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
-    if !runs_program(argv, OPENCODE_PROGRAMS) {
-        return Vec::new();
+    // A command that names both (`sh -c "opencode … || codex-acp"`) gets the switches of both.
+    let mut vars = Vec::new();
+    if runs_program(argv, CODEX_PROGRAMS) {
+        vars.extend(codex_environment(&env));
     }
+    if runs_program(argv, OPENCODE_PROGRAMS) {
+        vars.extend(opencode_environment(&env));
+    }
+    vars
+}
+
+/// opencode's switches, described at [`agent_environment`].
+fn opencode_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     const KEY: &str = "OPENCODE_CONFIG_CONTENT";
     let mut config = env(KEY)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -815,6 +992,119 @@ fn agent_environment(
 
 /// File names under which opencode is installed.
 const OPENCODE_PROGRAMS: &[&str] = &["opencode", "opencode-ai"];
+
+/// File names under which the ACP adapter for OpenAI's Codex CLI is installed
+/// (`@agentclientprotocol/codex-acp`).
+const CODEX_PROGRAMS: &[&str] = &["codex-acp"];
+
+/// Codex's tools that are switched off for a review, as `features` of its configuration
+/// (Codex 0.172 to 0.174). The shell first: in its read-only mode Codex runs commands it takes
+/// for read-only (`cat`, `rg`) without asking, and the adapter reports those as reads and
+/// searches, not as commands, so GlintDiff would not notice them. The others reach past the
+/// review (code runners, sub-agents whose own tool calls a client does not see, ChatGPT apps
+/// and plugins, a browser, the computer, image generation, installing what a skill needs) or
+/// read files by path (`view_image`).
+const CODEX_FEATURES_OFF: &[&str] = &[
+    "shell_tool",
+    "unified_exec",
+    "js_repl",
+    "code_mode",
+    "code_mode_only",
+    "multi_agent",
+    "apps",
+    "plugins",
+    "browser_use",
+    "computer_use",
+    "image_generation",
+    "tool_suggest",
+    "skill_mcp_dependency_install",
+    "view_image",
+    "multi_agent_v2",
+    "memories",
+    // Older names Codex still reads for some of the above. A table applies its keys in
+    // alphabetical order, so `connectors = true` from the reviewer's own configuration would
+    // switch `apps` back on unless it is set too.
+    "connectors",
+    "collab",
+    "imagegenext",
+    "memory_tool",
+    "experimental_use_unified_exec_tool",
+];
+
+/// What Codex's ACP adapter is started with.
+///
+/// `INITIAL_AGENT_MODE=read-only` opens every session in Codex's read-only mode: a read-only
+/// sandbox without network, asking before anything else. GlintDiff also picks that mode over
+/// ACP, as for every agent.
+///
+/// `CODEX_CONFIG` is a JSON object the adapter merges into the configuration of each session.
+/// GlintDiff sets the `features` of [`CODEX_FEATURES_OFF`] to `false` and `agents.enabled` to
+/// `false` (sub-agents, also those of `multi_agent_v2`), switches web search off, and asks for the read-only sandbox with approval on request, on top of the object the
+/// reviewer set in that variable, whose other settings are kept. A setting of the reviewer's
+/// that would undo one of these is removed, also when written with a dotted key
+/// (`"features.shell_tool": true`), which the adapter lets win over the table. So is a
+/// `glintdiff` MCP server of the reviewer's there: the adapter would drop GlintDiff's own
+/// server for it. A value that is not a JSON object is replaced.
+fn codex_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    const KEY: &str = "CODEX_CONFIG";
+    let mut config = env(KEY)
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| match value {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let forced = [
+        "web_search",
+        "approval_policy",
+        "sandbox_mode",
+        "default_permissions",
+        "experimental_use_unified_exec_tool",
+    ];
+    config.retain(|key, _| {
+        let dotted = |table: &str, names: &[&str]| {
+            key.strip_prefix(table)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|rest| {
+                    names
+                        .iter()
+                        .any(|name| rest.split('.').next() == Some(name))
+                })
+        };
+        !forced.contains(&key.as_str())
+            && !dotted("features", CODEX_FEATURES_OFF)
+            && !dotted("mcp_servers", &[MCP_SERVER_NAME])
+            && !dotted("tools", &["web_search"])
+            && !dotted("agents", &["enabled"])
+    });
+    let mut features = match config.remove("features") {
+        Some(Value::Object(features)) => features,
+        _ => serde_json::Map::new(),
+    };
+    for feature in CODEX_FEATURES_OFF {
+        features.insert((*feature).to_string(), Value::Bool(false));
+    }
+    config.insert("features".to_string(), Value::Object(features));
+    if let Some(Value::Object(servers)) = config.get_mut("mcp_servers") {
+        servers.remove(MCP_SERVER_NAME);
+    }
+    if let Some(Value::Object(tools)) = config.get_mut("tools") {
+        tools.remove("web_search");
+    }
+    let mut agents = match config.remove("agents") {
+        Some(Value::Object(agents)) => agents,
+        _ => serde_json::Map::new(),
+    };
+    agents.insert("enabled".to_string(), Value::Bool(false));
+    config.insert("agents".to_string(), Value::Object(agents));
+    config.insert("web_search".to_string(), json!("disabled"));
+    config.insert("approval_policy".to_string(), json!("on-request"));
+    config.insert("sandbox_mode".to_string(), json!("read-only"));
+    vec![
+        ("INITIAL_AGENT_MODE".to_string(), "read-only".to_string()),
+        (KEY.to_string(), Value::Object(config).to_string()),
+    ]
+}
 
 fn tail_chars(text: &str, max: usize) -> String {
     let skip = text.chars().count().saturating_sub(max);
@@ -840,6 +1130,10 @@ fn describe_failure(
             "`{command}` ran \"{title}\" without asking permission, so GlintDiff stopped it. \
              The review assistant must stay read-only: configure the agent to ask before file \
              edits and commands, or pick another agent."
+        )),
+        Failure::SignIn(message) => AssistantError::Agent(format!(
+            "`{command}` is not signed in ({message}). Sign in with the agent's own command, \
+             then ask again."
         )),
         Failure::AgentCancelled => {
             AssistantError::Agent(format!("`{command}` stopped the answer before finishing."))
@@ -875,7 +1169,7 @@ where
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Inbound>();
     let updates_tx = inbound_tx.clone();
     let permissions_tx = inbound_tx;
-    let announced = AnnouncedTools::default();
+    let announced = AnnouncedTools::for_agent(request.codex_mcp_calls);
     let asked = announced.clone();
 
     agent_client_protocol::Client
@@ -898,6 +1192,7 @@ where
                         .title
                         .clone()
                         .or_else(|| fields.name.clone())
+                        .or_else(|| asked.title(&request.tool_call.tool_call_id.0))
                         .unwrap_or_else(|| "a tool call".to_string());
                     let _ = permissions_tx.send(Inbound::Refused(title));
                 }
@@ -978,7 +1273,10 @@ async fn session_turn(
                 "the new session request",
             )
             .await?
-            .map_err(|e| Failure::Session(e.to_string()))?;
+            .map_err(|e| session_failure(&e, Failure::Session))?;
+            if request.codex_mcp_calls {
+                name_codex_session(cx, &response.session_id.0, cancel).await?;
+            }
             SessionSetup {
                 session_id: response.session_id.0.to_string(),
                 config_options: response.config_options,
@@ -1017,6 +1315,7 @@ async fn session_turn(
 
     let mut stream_state = StreamState {
         summary,
+        codex_mcp_calls: request.codex_mcp_calls,
         ..StreamState::default()
     };
     let prompt_request = PromptRequest::new(session_id.clone(), vec![ContentBlock::from(prompt)]);
@@ -1058,7 +1357,7 @@ async fn session_turn(
     if cancel_deadline.is_some() {
         return Err(Failure::Cancelled);
     }
-    let response = result.map_err(|e| Failure::Prompt(e.to_string()))?;
+    let response = result.map_err(|e| session_failure(&e, Failure::Prompt))?;
     match response.stop_reason {
         // Some agents end the turn as cancelled when a tool they wanted is refused; that is the
         // read-only rule working, not a failure.
@@ -1082,6 +1381,44 @@ async fn session_turn(
         answer: stream_state.answer,
         summary: stream_state.summary,
     })
+}
+
+/// The title Codex's sessions get from GlintDiff.
+const CODEX_SESSION_TITLE: &str = "GlintDiff review";
+
+/// Gives a new session of Codex's adapter its title before the first question.
+///
+/// Without one, the adapter has Codex write a title in a conversation of its own when the first
+/// question arrives (codex-acp 2.13.0). That conversation is started without the settings the
+/// session was given: Codex's own tools, with the reviewer's own approval settings, and nothing
+/// of it reaches GlintDiff, so nothing of it could be refused. It is handed the question, with
+/// the branch and issue names of the review context. A session that has a title gets none, so
+/// a new session is not used when the title cannot be set.
+async fn name_codex_session(
+    cx: &ConnectionTo<Agent>,
+    session_id: &str,
+    cancel: &AtomicBool,
+) -> Result<(), Failure> {
+    let refused = |reason: String| {
+        Failure::Session(format!(
+            "Codex did not accept a title for the session ({reason}), and without one it starts \
+             a conversation of its own with all of its tools to write one"
+        ))
+    };
+    let set_title = UntypedMessage::new(
+        "session/set_title",
+        json!({ "sessionId": session_id, "title": CODEX_SESSION_TITLE }),
+    )
+    .map_err(|e| refused(e.to_string()))?;
+    wait_on(
+        cx.send_request(set_title).block_task(),
+        cancel,
+        SESSION_TIMEOUT,
+        "the session title",
+    )
+    .await?
+    .map(|_| ())
+    .map_err(|e| refused(e.to_string()))
 }
 
 /// Resumes (without replay) or loads (with replay) an earlier session when the agent supports
@@ -1337,6 +1674,9 @@ struct StreamState {
     /// Whether this agent puts a message id on the chunks of its messages. Unknown until a
     /// chunk tells: one with an id says yes, one without that is no status line says no.
     message_ids: Option<bool>,
+    /// The agent is Codex's ACP adapter, whose calls of MCP tools are `execute` calls
+    /// ([`codex_review_call`]).
+    codex_mcp_calls: bool,
     /// Chunks that are status lines if the agent uses message ids and answer text if it does
     /// not, held back in order until that is known.
     undecided: Vec<String>,
@@ -1445,7 +1785,8 @@ impl StreamState {
             SessionUpdate::ToolCall(call) => {
                 self.thinking = false;
                 let id = call.tool_call_id.0.to_string();
-                let named = named_call(
+                let named = named_call_of(
+                    self.codex_mcp_calls,
                     call.name.as_deref(),
                     Some(&call.title),
                     call.raw_input.as_ref(),
@@ -1469,7 +1810,12 @@ impl StreamState {
                             review_tool,
                             title: call.title.clone(),
                             kind: call.kind,
-                            input: input.to_string(),
+                            // As the agent sent it, as an update replaces it: what a wrapper
+                            // carries is in there too.
+                            input: call
+                                .raw_input
+                                .as_ref()
+                                .map_or_else(|| input.to_string(), Value::to_string),
                         },
                     );
                     self.summary.tool_calls += 1;
@@ -1495,12 +1841,13 @@ impl StreamState {
                     if let Some(input) = &fields.raw_input {
                         tool.input = input.to_string();
                     }
-                    let named = tool_call_names(
+                    let named = named_call_of(
+                        self.codex_mcp_calls,
                         fields.name.as_deref(),
                         fields.title.as_deref(),
                         fields.raw_input.as_ref(),
                     );
-                    if let Some(named) = named {
+                    if let Some((named, _)) = named {
                         tool.review_tool.get_or_insert(named.tool);
                     }
                 }
@@ -1508,6 +1855,16 @@ impl StreamState {
             }
             _ => {}
         }
+    }
+
+    /// Whether a call is Codex's adapter calling a review tool ([`codex_review_call`]), going
+    /// by the call's latest kind, title and input.
+    fn is_codex_review_call(&self, tool: &ToolState) -> bool {
+        self.codex_mcp_calls
+            && tool.kind == ToolKind::Execute
+            && serde_json::from_str::<Value>(&tool.input)
+                .ok()
+                .is_some_and(|input| codex_review_call(Some(&tool.title), Some(&input)).is_some())
     }
 
     fn finish_tool(
@@ -1536,8 +1893,10 @@ impl StreamState {
                 self.summary.comments_changed = true;
             }
             // GlintDiff refuses every such call, so a completed one ran without asking. What
-            // the call is named or titled is no excuse: a command's title is the command.
-            if is_write_kind(Some(tool.kind)) {
+            // the call is named or titled is no excuse: a command's title is the command. The
+            // one exception is Codex's adapter, which reports a call of a review tool as a
+            // command; what its latest title and input say then decides.
+            if is_write_kind(Some(tool.kind)) && !self.is_codex_review_call(tool) {
                 self.unasked = Some(tool.title.clone());
             }
         }
@@ -1553,9 +1912,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    use agent_client_protocol::v1::schema::{
-        PermissionOption, ToolCallUpdate, ToolCallUpdateFields,
-    };
+    use agent_client_protocol::v1::schema::{PermissionOption, ToolCallUpdate};
 
     use super::*;
 
@@ -1611,7 +1968,17 @@ while read -r line; do
     *'"method":"initialize"'*)
       reply "$id" '{{"protocolVersion":1,"agentCapabilities":{caps},"agentInfo":{{"name":"mock-agent","version":"1.0"}}}}' ;;
     *'"method":"session/new"'*)
-      reply "$id" '{session}' ;;
+      if [ -e "{dir}/needs-sign-in" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"Authentication required"}}}}\n' "$id"
+      else
+        reply "$id" '{session}'
+      fi ;;
+    *'"method":"session/set_title"'*)
+      if [ -e "{dir}/refuse-title" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32603,"message":"Internal error"}}}}\n' "$id"
+      else
+        reply "$id" '{{"title":"GlintDiff review"}}'
+      fi ;;
     *'"method":"session/set_config_option"'*)
       reply "$id" '{{"configOptions":[]}}' ;;
     *'"method":"session/resume"'*)
@@ -1677,7 +2044,8 @@ done
         ];
         let mut events = Vec::new();
         let cancel = AtomicBool::new(false);
-        let result = run_turn(
+        // The stand-in agents read no variable of whoever runs the tests (`CODEX_CONFIG`).
+        let result = run_turn_in(
             &cfg,
             Path::new(REPO),
             &mcp,
@@ -1691,6 +2059,8 @@ done
                 }
                 events.push(e);
             },
+            &private_dir::launch_root(),
+            |_| None,
         );
         Run { result, events }
     }
@@ -2921,7 +3291,7 @@ done
             "grok --permission-mode default agent stdio",
             "/home/me/bin/my-wrapper --acp",
         ] {
-            let started = agent_command(&argv(command), &private_dir);
+            let started = agent_command(&argv(command), &private_dir, |_| None);
             assert_eq!(started.get_current_dir(), Some(dir.as_path()), "{command}");
             assert_eq!(
                 removed(&started),
@@ -2944,13 +3314,13 @@ done
         }
         // opencode also gets the switch that keeps it from the project files of every
         // directory above its own.
-        let opencode = agent_command(&argv("opencode acp"), &private_dir);
+        let opencode = agent_command(&argv("opencode acp"), &private_dir, |_| None);
         assert_eq!(
             set(&opencode, "OPENCODE_DISABLE_PROJECT_CONFIG").as_deref(),
             Some("1")
         );
         assert!(set(&opencode, "OPENCODE_CONFIG_CONTENT").is_some());
-        let other = agent_command(&argv("agy acp"), &private_dir);
+        let other = agent_command(&argv("agy acp"), &private_dir, |_| None);
         assert!(set(&other, "OPENCODE_DISABLE_PROJECT_CONFIG").is_none());
         assert!(private_dir.remove().notice().is_none());
     }
@@ -3299,6 +3669,7 @@ done
             &AtomicBool::new(false),
             &mut |e| eprintln!("{e:?}"),
             &temp_root,
+            process_env,
         );
         eprintln!("result {result:?}");
         assert!(
@@ -3390,6 +3761,7 @@ done
                 events.push(e);
             },
             &temp_root,
+            process_env,
         );
         result.unwrap();
         assert_eq!(history.last().unwrap().text(), "Stub answer.");
@@ -3446,6 +3818,473 @@ done
             "{notes:?}"
         );
         assert!(std::fs::read_dir(&temp_root).unwrap().next().is_none());
+    }
+
+    /// What codex-acp 2.13.0 answers to `initialize`: sessions can be resumed and loaded, and
+    /// it takes a system prompt and a session title.
+    const CODEX_CAPS: &str = r#"{"loadSession":true,"mcpCapabilities":{"acp":true,"http":true,"sse":false},"promptCapabilities":{"embeddedContext":true,"image":true},"sessionCapabilities":{"resume":{},"list":{},"close":{},"title":{},"systemPrompt":{}}}"#;
+
+    /// What codex-acp 2.13.0 answers to `session/new` when started with
+    /// `INITIAL_AGENT_MODE=read-only`: the session is in that mode already.
+    const CODEX_SESSION: &str = r#"{"sessionId":"sess-1","modes":{"availableModes":[{"id":"read-only","name":"Read-only"},{"id":"workspace-write","name":"Workspace access"},{"id":"agent","name":"Auto review"},{"id":"agent-full-access","name":"Full access"}],"currentModeId":"read-only"},"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gpt-6.2-sol","options":[{"value":"gpt-6.2-sol","name":"GPT-6.2 Sol"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"read-only","options":[{"value":"read-only","name":"Read-only"},{"value":"workspace-write","name":"Workspace access"},{"value":"agent","name":"Auto review"},{"value":"agent-full-access","name":"Full access"}]}]}"#;
+
+    /// `ask_codex ID CALL_ID`: a permission request for an MCP tool call as codex-acp 2.13.0
+    /// sends it, naming nothing but the call.
+    const ASK_CODEX: &str = r#"
+      ask_codex() {
+        printf '{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"%s","kind":"execute","status":"pending"},"_meta":{"is_mcp_tool_approval":true},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},{"optionId":"allow_session","name":"Allow for this session","kind":"allow_always"},{"optionId":"allow_always","name":"Always allow","kind":"allow_always"},{"optionId":"cancel","name":"Cancel","kind":"reject_once"}]}}\n' "$1" "$2"
+        while read -r answer; do
+          printf '%s\n' "$answer" >> "$LOG"
+          case "$answer" in *'"outcome"'*) break;; esac
+        done
+      }
+"#;
+
+    /// A stand-in for codex-acp, under its program name. It records the environment it was
+    /// started with.
+    fn fake_codex(dir: &Path, on_prompt: &str) -> PathBuf {
+        let on_prompt = format!(
+            r#"{ASK_CODEX}
+      printf '%s' "$INITIAL_AGENT_MODE" > "{dir}/initial-mode.txt"
+      printf '%s' "$CODEX_CONFIG" > "{dir}/codex-config.txt"
+{on_prompt}"#,
+            dir = dir.display()
+        );
+        fake_agent_named(
+            dir,
+            "codex-acp",
+            CODEX_CAPS,
+            CODEX_SESSION,
+            &on_prompt,
+            r#"      reply "$id" '{}'"#,
+        )
+    }
+
+    /// An MCP tool call as codex-acp 2.13.0 reports it: a command titled `<server>: <tool>`.
+    fn codex_mcp_call(id: &str, server: &str, tool: &str, arguments: &str) -> String {
+        format!(
+            r#"{{"sessionUpdate":"tool_call","toolCallId":"{id}","kind":"execute","title":"{server}: {tool}","status":"in_progress","rawInput":{{"server":"{server}","tool":"{tool}","arguments":{arguments}}},"_meta":{{"is_mcp_tool_call":true}}}}"#
+        )
+    }
+
+    #[test]
+    fn codex_is_started_read_only_without_its_shell_and_keeps_the_reviewers_settings() {
+        let argv = |cmd: &str| split_command(cmd).unwrap();
+        let config_of = |env: &[(String, String)]| -> Value {
+            assert_eq!(env.len(), 2, "{env:?}");
+            assert_eq!(env[0], ("INITIAL_AGENT_MODE".into(), "read-only".into()));
+            assert_eq!(env[1].0, "CODEX_CONFIG");
+            serde_json::from_str(&env[1].1).unwrap()
+        };
+
+        // Nothing set by the reviewer: read-only, every listed tool off, no web search.
+        let config = config_of(&agent_environment(&argv("codex-acp"), |_| None));
+        for feature in CODEX_FEATURES_OFF {
+            assert_eq!(config["features"][feature], false, "{feature}");
+        }
+        assert_eq!(config["features"]["shell_tool"], false);
+        assert_eq!(config["web_search"], "disabled");
+        assert_eq!(config["approval_policy"], "on-request");
+        assert_eq!(config["sandbox_mode"], "read-only");
+        assert_eq!(config["agents"], json!({"enabled": false}));
+        // Older names of the same tools are set too: `connectors = true` in the reviewer's own
+        // configuration would otherwise switch `apps` back on.
+        for alias in [
+            "connectors",
+            "collab",
+            "imagegenext",
+            "experimental_use_unified_exec_tool",
+        ] {
+            assert_eq!(config["features"][alias], false, "{alias}");
+        }
+
+        // The reviewer's own settings are kept; those that would undo the lock-down are not,
+        // in a table or as a dotted key, which the adapter lets win over the table.
+        let reviewer = json!({
+            "model": "gpt-6.2-sol",
+            "model_reasoning_effort": "high",
+            "features": {"fast_mode": true, "shell_tool": true, "apps": true},
+            "features.shell_tool": true,
+            "features.unified_exec": true,
+            "features.fast_mode": true,
+            "web_search": "live",
+            "tools.web_search": true,
+            "tools": {"web_search": true, "other": 1},
+            "approval_policy": "never",
+            "sandbox_mode": "danger-full-access",
+            "default_permissions": "full",
+            "mcp_servers": {"glintdiff": {"command": "elsewhere"}, "docs": {"command": "docs-mcp"}},
+            "mcp_servers.glintdiff.command": "elsewhere",
+            "mcp_servers.docs.enabled": true,
+            "hooks": {"SessionStart": []},
+            "agents": {"enabled": true, "max_threads": 4},
+            "agents.enabled": true,
+            "features.connectors": true,
+            "experimental_use_unified_exec_tool": true,
+        })
+        .to_string();
+        let config = config_of(&agent_environment(&argv("codex-acp"), |key| {
+            (key == "CODEX_CONFIG").then(|| reviewer.clone())
+        }));
+        let expected_features: serde_json::Map<String, Value> =
+            std::iter::once(("fast_mode".to_string(), Value::Bool(true)))
+                .chain(
+                    CODEX_FEATURES_OFF
+                        .iter()
+                        .map(|f| ((*f).to_string(), Value::Bool(false))),
+                )
+                .collect();
+        assert_eq!(
+            config,
+            json!({
+                "model": "gpt-6.2-sol",
+                "model_reasoning_effort": "high",
+                "features": expected_features,
+                "features.fast_mode": true,
+                "tools": {"other": 1},
+                "mcp_servers": {"docs": {"command": "docs-mcp"}},
+                "mcp_servers.docs.enabled": true,
+                "hooks": {"SessionStart": []},
+                "agents": {"enabled": false, "max_threads": 4},
+                "web_search": "disabled",
+                "approval_policy": "on-request",
+                "sandbox_mode": "read-only",
+            })
+        );
+
+        // A value that is not a JSON object is replaced.
+        for broken in ["not json", "[1, 2]", "\"text\""] {
+            let config = config_of(&agent_environment(&argv("codex-acp"), |_| {
+                Some(broken.to_string())
+            }));
+            assert_eq!(config["features"]["shell_tool"], false, "{broken}");
+            assert_eq!(config.as_object().unwrap().len(), 5, "{broken}");
+        }
+
+        // The adapter however it is started; not Codex itself, nor anything else.
+        for command in [
+            crate::config::CODEX_ACP_COMMAND,
+            "/opt/homebrew/bin/codex-acp",
+            "npx -y @agentclientprotocol/codex-acp",
+            "npx @agentclientprotocol/codex-acp@2.13.0",
+            "env CODEX_PATH=/opt/codex codex-acp",
+            "codex-acp.cmd",
+        ] {
+            assert_eq!(
+                agent_environment(&argv(command), |_| None).len(),
+                2,
+                "{command}"
+            );
+        }
+        for command in [
+            "codex",
+            "codex exec --json",
+            "my-codex-wrapper",
+            "opencode acp",
+        ] {
+            let env = agent_environment(&argv(command), |_| None);
+            assert!(
+                !env.iter().any(|(key, _)| key.contains("CODEX")),
+                "{command}: {env:?}"
+            );
+        }
+        // A command that may start either gets the switches of both.
+        let both = agent_environment(&argv("sh -c \"opencode acp || codex-acp\""), |_| None);
+        let keys: Vec<&str> = both.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "INITIAL_AGENT_MODE",
+                "CODEX_CONFIG",
+                "OPENCODE_CONFIG_CONTENT",
+                "OPENCODE_DISABLE_PROJECT_CONFIG"
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_review_calls_need_the_title_and_the_input_to_agree() {
+        let call = |title: &str, input: Value| codex_review_call(Some(title), Some(&input));
+        let input = |server: &str, tool: &str| json!({"server": server, "tool": tool, "arguments": {"path": "calc.py"}});
+        let (named, args) = call(
+            "glintdiff: get_file_diff",
+            input("glintdiff", "get_file_diff"),
+        )
+        .expect("a review tool");
+        assert_eq!(named.tool, "get_file_diff");
+        assert_eq!(args, Some(json!({"path": "calc.py"})));
+
+        // Another server's tool of the same name, a title that says something else, a tool
+        // GlintDiff does not have, and a command are not review tools.
+        assert!(call("docs: get_file_diff", input("docs", "get_file_diff")).is_none());
+        assert!(call("glintdiff: get_file_diff", input("docs", "get_file_diff")).is_none());
+        assert!(call("glintdiff: get_hunk", input("glintdiff", "get_file_diff")).is_none());
+        assert!(call("glintdiff: run_shell", input("glintdiff", "run_shell")).is_none());
+        assert!(
+            call(
+                "glintdiff: get_file_diff",
+                json!({"command": "cat calc.py"})
+            )
+            .is_none()
+        );
+        assert!(codex_review_call(None, Some(&input("glintdiff", "get_file_diff"))).is_none());
+        assert!(codex_review_call(Some("glintdiff: get_file_diff"), None).is_none());
+
+        // For every other agent a command stays a command, whatever it is titled.
+        assert!(!is_review_tool_call(
+            None,
+            Some("glintdiff: get_file_diff"),
+            Some(ToolKind::Execute)
+        ));
+    }
+
+    #[test]
+    fn codex_permission_requests_are_allowed_for_announced_review_tools_only() {
+        let announce = |announced: &AnnouncedTools, id: &str, server: &str, tool: &str| {
+            let update: SessionUpdate = serde_json::from_value(
+                serde_json::from_str::<Value>(&codex_mcp_call(id, server, tool, "{}")).unwrap(),
+            )
+            .unwrap();
+            announced.record(&update);
+        };
+        let request = |id: &str, fields: Value| -> RequestPermissionRequest {
+            let mut call = json!({"toolCallId": id, "kind": "execute", "status": "pending"});
+            call.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            serde_json::from_value(json!({
+                "sessionId": "sess-1",
+                "toolCall": call,
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "cancel", "name": "Cancel", "kind": "reject_once"},
+                ],
+            }))
+            .unwrap()
+        };
+        let allowed = |announced: &AnnouncedTools, id: &str, fields: Value| {
+            permission_outcome(&request(id, fields), announced).1
+        };
+
+        let codex = AnnouncedTools::for_agent(true);
+        announce(&codex, "c1", "glintdiff", "get_file_diff");
+        announce(&codex, "c2", "docs", "search");
+        announce(&codex, "c3", "glintdiff", "get_hunk");
+        // The adapter asks by the call's id alone: allowed for the announced review tool.
+        assert!(allowed(&codex, "c1", json!({})));
+        // Repeating the call is fine; saying something else about it is not.
+        assert!(allowed(
+            &codex,
+            "c1",
+            json!({"title": "glintdiff: get_file_diff"})
+        ));
+        assert!(!allowed(&codex, "c1", json!({"title": "rm -rf build"})));
+        assert!(!allowed(&codex, "c1", json!({"kind": "edit"})));
+        assert!(!allowed(&codex, "c1", json!({"name": "shell"})));
+        assert!(!allowed(
+            &codex,
+            "c1",
+            json!({"rawInput": {"server": "docs", "tool": "get_file_diff"}})
+        ));
+        // Another server's tool, and a call nobody announced, are refused.
+        assert!(!allowed(&codex, "c2", json!({})));
+        assert!(!allowed(&codex, "unknown", json!({})));
+        // A call the agent reclassifies as an edit is no longer a review tool.
+        let edit: SessionUpdate = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "c3", "kind": "edit"
+        }))
+        .unwrap();
+        codex.record(&edit);
+        assert!(!allowed(&codex, "c3", json!({})));
+
+        // Any other agent reporting the same call is held to the rule for commands.
+        let other = AnnouncedTools::default();
+        announce(&other, "c1", "glintdiff", "get_file_diff");
+        assert!(!allowed(&other, "c1", json!({})));
+        assert!(!allowed(
+            &other,
+            "c1",
+            json!({"title": "glintdiff: get_file_diff"})
+        ));
+    }
+
+    #[test]
+    fn codex_turn_names_the_session_and_runs_review_tools_it_asked_for() {
+        // A turn as codex-acp 2.13.0 runs it: each review tool is announced as a command
+        // titled `glintdiff: <tool>`, asked for by its id, and completed.
+        let bin = tempfile::tempdir().unwrap();
+        let on_prompt = format!(
+            r#"
+      notify '{diff}'
+      ask_codex 0 exec-1
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"exec-1","status":"completed","rawOutput":{{"result":{{"content":[]}},"error":null}}}}'
+      notify '{propose}'
+      ask_codex 1 exec-2
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"exec-2","status":"completed"}}'
+      notify '{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"See calc.py:2."}},"messageId":"m-1"}}'
+      reply "$id" '{{"stopReason":"end_turn"}}'
+"#,
+            diff = codex_mcp_call(
+                "exec-1",
+                "glintdiff",
+                "get_file_diff",
+                r#"{"path":"calc.py"}"#
+            ),
+            propose = codex_mcp_call(
+                "exec-2",
+                "glintdiff",
+                "propose_review_comment",
+                r#"{"path":"calc.py","line":2,"body":"Empty list?"}"#
+            ),
+        );
+        let script = fake_codex(bin.path(), &on_prompt);
+        let mut session = None;
+        let mut history = Vec::new();
+        let run = run_with(&script, &mut session, &mut history, None, false);
+        let summary = run.result.unwrap();
+
+        assert_eq!(history[1].text(), "See calc.py:2.");
+        assert_eq!(summary.tool_calls, 2);
+        assert!(summary.proposals_changed);
+        assert!(run.events.contains(&AssistantEvent::ToolCallStarted {
+            id: "exec-1".into(),
+            name: "get_file_diff".into(),
+            summary: "get_file_diff calc.py".into(),
+        }));
+        assert!(session.is_some());
+
+        let log = received(bin.path());
+        let answers = permission_answers(&log);
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert!(answers.iter().all(|a| a["optionId"] == "allow_once"));
+        // The session gets its title before the question, so the adapter starts no
+        // conversation of its own to write one.
+        let methods: Vec<&str> = log.iter().filter_map(|m| m["method"].as_str()).collect();
+        let titled = methods.iter().position(|m| *m == "session/set_title");
+        let asked = methods.iter().position(|m| *m == "session/prompt");
+        assert!(titled.is_some() && titled < asked, "{methods:?}");
+        let title = request(&log, "session/set_title").unwrap();
+        assert_eq!(title["params"]["sessionId"], "sess-1");
+        assert_eq!(title["params"]["title"], CODEX_SESSION_TITLE);
+        // Already in its read-only mode, the session is left there.
+        assert!(
+            !methods.contains(&"session/set_config_option"),
+            "{methods:?}"
+        );
+        // The adapter was started read-only and without its shell.
+        assert_eq!(recorded(bin.path(), "initial-mode.txt"), "read-only");
+        let config: Value =
+            serde_json::from_str(&recorded(bin.path(), "codex-config.txt")).unwrap();
+        assert_eq!(config["features"]["shell_tool"], false);
+    }
+
+    #[test]
+    fn codex_commands_and_other_servers_tools_are_refused_or_stop_the_answer() {
+        // A request for another MCP server's tool is refused.
+        let bin = tempfile::tempdir().unwrap();
+        let on_prompt = format!(
+            r#"
+      notify '{docs}'
+      ask_codex 0 exec-1
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"exec-1","status":"failed"}}'
+      notify '{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"No docs."}},"messageId":"m-1"}}'
+      reply "$id" '{{"stopReason":"end_turn"}}'
+"#,
+            docs = codex_mcp_call("exec-1", "docs", "search", r#"{"q":"x"}"#),
+        );
+        let script = fake_codex(bin.path(), &on_prompt);
+        let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
+        run.result.unwrap();
+        let answers = permission_answers(&received(bin.path()));
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0]["optionId"], "cancel");
+        assert!(
+            notices(&run.events)
+                .iter()
+                .any(|n| n.contains("Refused \"docs: search\"")),
+            "{:?}",
+            notices(&run.events)
+        );
+
+        // A command, and another server's tool, that complete without asking stop the
+        // answer, a review tool that does so does not.
+        for (call, stops) in [
+            (
+                r#"{"sessionUpdate":"tool_call","toolCallId":"exec-1","kind":"execute","title":"touch ran.txt","status":"in_progress","rawInput":{"command":["touch","ran.txt"]}}"#.to_string(),
+                true,
+            ),
+            (codex_mcp_call("exec-1", "docs", "search", "{}"), true),
+            (
+                codex_mcp_call("exec-1", "glintdiff", "get_review_summary", "{}"),
+                false,
+            ),
+        ] {
+            let bin = tempfile::tempdir().unwrap();
+            let on_prompt = format!(
+                r#"
+      notify '{call}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"exec-1","status":"completed"}}'
+      notify '{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Done."}},"messageId":"m-1"}}'
+      reply "$id" '{{"stopReason":"end_turn"}}'
+"#
+            );
+            let script = fake_codex(bin.path(), &on_prompt);
+            let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
+            match run.result {
+                Err(AssistantError::Agent(message)) if stops => {
+                    assert!(message.contains("without asking permission"), "{message}");
+                }
+                Ok(_) if !stops => {}
+                other => panic!("{call}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn codex_without_a_title_or_a_sign_in_says_so() {
+        // A session Codex refuses a title for is not used: its first question would start a
+        // conversation outside the session's settings.
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("refuse-title"), "").unwrap();
+        let script = fake_codex(
+            bin.path(),
+            r#"      reply "$id" '{"stopReason":"end_turn"}'"#,
+        );
+        let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
+        let Err(AssistantError::Agent(message)) = run.result else {
+            panic!("{:?}", run.result);
+        };
+        assert!(message.contains("did not accept a title"), "{message}");
+        assert!(request(&received(bin.path()), "session/prompt").is_none());
+
+        // Not signed in: the reviewer is told how to sign in, and GlintDiff does not try.
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("needs-sign-in"), "").unwrap();
+        let script = fake_codex(
+            bin.path(),
+            r#"      reply "$id" '{"stopReason":"end_turn"}'"#,
+        );
+        let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
+        let Err(AssistantError::Agent(message)) = run.result else {
+            panic!("{:?}", run.result);
+        };
+        assert!(message.starts_with("Codex is not signed in."), "{message}");
+        assert!(message.contains("codex login"), "{message}");
+        assert!(request(&received(bin.path()), "authenticate").is_none());
+
+        // Any other agent that wants a sign-in gets the general sentence.
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("needs-sign-in"), "").unwrap();
+        let script = fake_agent(bin.path(), "{}", "", "");
+        let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
+        let Err(AssistantError::Agent(message)) = run.result else {
+            panic!("{:?}", run.result);
+        };
+        assert!(message.contains("is not signed in"), "{message}");
+        assert!(
+            message.contains("Sign in with the agent's own command"),
+            "{message}"
+        );
     }
 
     #[test]
