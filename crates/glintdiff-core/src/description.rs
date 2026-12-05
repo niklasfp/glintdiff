@@ -630,7 +630,7 @@ fn key_at<'a>(source: &'a str, open: &Range<usize>) -> Option<(&'a str, Range<us
 
 /// What stands in for an image: `[image: alt]`, a link to the image's address when it has one
 /// a description may link to. `in_link` says the image is already inside a link.
-fn image_placeholder(alt: &str, src: &str, in_link: bool) -> String {
+pub(crate) fn image_placeholder(alt: &str, src: &str, in_link: bool) -> String {
     let alt = alt.split_whitespace().collect::<Vec<_>>().join(" ");
     let label = if alt.is_empty() {
         "[image]".to_string()
@@ -650,7 +650,7 @@ fn image_placeholder(alt: &str, src: &str, in_link: bool) -> String {
 
 /// `text` as Markdown that shows exactly `text`: every character Markdown could read as
 /// markup is escaped, and control characters are dropped.
-fn escape_markdown(text: &str) -> String {
+pub(crate) fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     for ch in text.chars() {
         if ch.is_ascii_punctuation() {

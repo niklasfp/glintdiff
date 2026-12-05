@@ -18,6 +18,7 @@ use crate::MAX_FILE_BYTES;
 use crate::classify::GitAttributes;
 use crate::diff::compute_diff_stats;
 use crate::error::{CoreError, Result};
+use crate::preview::{self, MAX_IMAGE_PREVIEW_BYTES, PreviewKind};
 use crate::pull_request::PullRequestKey;
 
 /// Maximum number of branch commits enumerated for single-commit selection.
@@ -908,7 +909,8 @@ impl GitRepository {
                         out.extend(row);
                         continue;
                     }
-                    let new_disk = read_workdir_bounded(&self.workdir.join(&change.path), false);
+                    let new_disk =
+                        read_workdir_bounded(&self.workdir.join(&change.path), TEXT_READ_CAP);
                     match new_disk {
                         Ok(Some((new_bytes, new_size, truncated))) => {
                             if !truncated && new_bytes == *snap_bytes {
@@ -976,7 +978,10 @@ impl GitRepository {
     }
 
     /// Lazily loads the old and new blobs for a single focused file, honoring the 2 MiB
-    /// truncation cap unless `allow_large == true`.
+    /// truncation cap unless `allow_large == true`. A file the preview shows as a picture is
+    /// read up to `MAX_IMAGE_PREVIEW_BYTES` instead (see [`display_read_cap`]). A side over its
+    /// cap has no bytes; text read whole past the load limit is still `truncated` and has no
+    /// `old_text` / `new_text`.
     pub fn load_file_blobs(
         &self,
         ctx: &RepoContext,
@@ -991,6 +996,11 @@ impl GitRepository {
             return Ok(FileBlobs::default());
         }
         let repo = self.repo.to_thread_local();
+        let old_path = stat.old_path.as_deref().unwrap_or(&stat.path);
+        let old_cap = display_read_cap(old_path, allow_large);
+        let new_cap = display_read_cap(&stat.path, allow_large);
+        // Where the new side is read from disk, which a side too large to read is sniffed at.
+        let mut new_disk = None;
 
         let (old_bytes, old_size, old_trunc) = match target {
             DiffTarget::SinceLastReview if snapshot_override.is_some() => {
@@ -1001,7 +1011,7 @@ impl GitRepository {
                 if let Some(oid_str) = stat.old_oid.as_deref() {
                     let oid = gix::ObjectId::from_hex(oid_str.as_bytes())
                         .map_err(|e| CoreError::Git(format!("bad old oid {oid_str}: {e}")))?;
-                    read_blob_bounded(&repo, oid, allow_large)?
+                    read_blob_bounded(&repo, oid, old_cap)?
                 } else {
                     let old_commit = match target {
                         DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
@@ -1023,8 +1033,7 @@ impl GitRepository {
                             }
                         }
                     };
-                    let lookup_path = stat.old_path.as_deref().unwrap_or(&stat.path);
-                    read_tree_path_bounded(&repo, old_commit, lookup_path, allow_large)?
+                    read_tree_path_bounded(&repo, old_commit, old_path, old_cap)?
                 }
             }
         };
@@ -1034,36 +1043,45 @@ impl GitRepository {
                 if let Some(oid_str) = stat.new_oid.as_deref() {
                     let oid = gix::ObjectId::from_hex(oid_str.as_bytes())
                         .map_err(|e| CoreError::Git(format!("bad new oid {oid_str}: {e}")))?;
-                    read_blob_bounded(&repo, oid, allow_large)?
+                    read_blob_bounded(&repo, oid, new_cap)?
                 } else {
                     let head_id = parse_opt_oid(ctx.head_oid.as_deref());
-                    read_tree_path_bounded(&repo, head_id, &stat.path, allow_large)?
+                    read_tree_path_bounded(&repo, head_id, &stat.path, new_cap)?
                 }
             }
             DiffTarget::SingleCommit { rev } => {
                 if let Some(oid_str) = stat.new_oid.as_deref() {
                     let oid = gix::ObjectId::from_hex(oid_str.as_bytes())
                         .map_err(|e| CoreError::Git(format!("bad new oid {oid_str}: {e}")))?;
-                    read_blob_bounded(&repo, oid, allow_large)?
+                    read_blob_bounded(&repo, oid, new_cap)?
                 } else {
                     let cid = resolve_commit_oid(&repo, rev)?;
-                    read_tree_path_bounded(&repo, Some(cid), &stat.path, allow_large)?
+                    read_tree_path_bounded(&repo, Some(cid), &stat.path, new_cap)?
                 }
             }
             DiffTarget::BranchAndWorkingTree
             | DiffTarget::UncommittedOnly
             | DiffTarget::SinceLastReview => {
                 let full_path = self.workdir.join(&stat.path);
-                match read_workdir_bounded(&full_path, allow_large)? {
-                    Some((bytes, sz, tr)) => (Some(bytes), sz, tr),
+                let read = read_workdir_bounded(&full_path, new_cap)?;
+                new_disk = Some(full_path);
+                match read {
+                    // A file over its cap has a size and no bytes, like a blob over it.
+                    Some((bytes, sz, tr)) => ((!tr).then_some(bytes), sz, tr),
                     None => (None, 0, false),
                 }
             }
         };
 
-        let truncated = old_trunc || new_trunc;
         let is_binary = old_bytes.as_deref().is_some_and(is_binary_bytes)
-            || new_bytes.as_deref().is_some_and(is_binary_bytes);
+            || new_bytes.as_deref().is_some_and(is_binary_bytes)
+            || (old_trunc && unread_side_is_binary(old_path, None))
+            || (new_trunc && unread_side_is_binary(&stat.path, new_disk.as_deref()));
+        let truncated = old_trunc
+            || new_trunc
+            || (!is_binary
+                && (text_over_limit(old_bytes.as_deref(), allow_large)
+                    || text_over_limit(new_bytes.as_deref(), allow_large)));
 
         let old_text = if is_binary || truncated {
             String::new()
@@ -1167,7 +1185,9 @@ impl GitRepository {
 
         if use_workdir {
             let full = self.workdir.join(path);
-            let Some((bytes, size, trunc)) = read_workdir_bounded(&full, allow_large)? else {
+            let Some((bytes, size, trunc)) =
+                read_workdir_bounded(&full, text_read_cap(allow_large))?
+            else {
                 return Ok(None);
             };
             let key = workdir_cache_key(&full, path, size);
@@ -1176,7 +1196,7 @@ impl GitRepository {
 
         let tree = commit_tree_or_empty(&repo, commit_id)?;
         let (oid_opt, bytes_opt, _sz, trunc) =
-            read_tree_entry_bounded(&repo, &tree, path, allow_large)?;
+            read_tree_entry_bounded(&repo, &tree, path, text_read_cap(allow_large))?;
         let Some(oid) = oid_opt else {
             return Ok(None);
         };
@@ -1258,7 +1278,9 @@ impl GitRepository {
     }
 
     /// Lazily reads a single repository file for the read-only Source viewer, honoring
-    /// `MAX_FILE_BYTES` (2 MiB) unless `allow_large` is explicitly set.
+    /// `MAX_FILE_BYTES` (2 MiB) unless `allow_large` is explicitly set. A file the preview shows
+    /// as a picture is read up to `MAX_IMAGE_PREVIEW_BYTES` instead, as in `load_file_blobs`; a
+    /// file over its cap has no bytes.
     pub fn read_repo_file(
         &self,
         ctx: &RepoContext,
@@ -1266,32 +1288,69 @@ impl GitRepository {
         path: &str,
         allow_large: bool,
     ) -> Result<SourceFileBlob> {
+        self.read_repo_file_capped(
+            ctx,
+            target,
+            path,
+            display_read_cap(path, allow_large),
+            allow_large,
+        )
+    }
+
+    /// [`Self::read_repo_file`] reading at most `max_bytes`: a file over that, or over what
+    /// `read_repo_file` would read, has no bytes and was not read. For reads that share a
+    /// budget, such as the images a Markdown preview links to.
+    pub fn read_repo_file_within(
+        &self,
+        ctx: &RepoContext,
+        target: &DiffTarget,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<SourceFileBlob> {
+        let cap = display_read_cap(path, false).map(|cap| cap.min(max_bytes));
+        self.read_repo_file_capped(ctx, target, path, cap, false)
+    }
+
+    fn read_repo_file_capped(
+        &self,
+        ctx: &RepoContext,
+        target: &DiffTarget,
+        path: &str,
+        cap: ReadCap,
+        allow_large: bool,
+    ) -> Result<SourceFileBlob> {
         let repo = self.repo.to_thread_local();
-        let (bytes, size, truncated) = match target {
+        let mut disk = None;
+        let (bytes, size, cut) = match target {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
                 let head = parse_opt_oid(ctx.head_oid.as_deref());
-                read_tree_path_bounded(&repo, head, path, allow_large)?
+                read_tree_path_bounded(&repo, head, path, cap)?
             }
             DiffTarget::SingleCommit { rev } => {
                 let oid = resolve_commit_oid(&repo, rev)?;
-                read_tree_path_bounded(&repo, Some(oid), path, allow_large)?
+                read_tree_path_bounded(&repo, Some(oid), path, cap)?
             }
             DiffTarget::BranchAndWorkingTree
             | DiffTarget::UncommittedOnly
             | DiffTarget::SinceLastReview => {
                 let abs = self.workdir.join(path);
-                match read_workdir_bounded(&abs, allow_large)? {
-                    Some((b, sz, tr)) => (Some(b), sz, tr),
+                match read_workdir_bounded(&abs, cap)? {
+                    Some((b, sz, tr)) => {
+                        disk = Some(abs);
+                        ((!tr).then_some(b), sz, tr)
+                    }
                     None => {
                         // Fall back to HEAD tree (e.g. viewing a deleted file's previous source).
                         let head = parse_opt_oid(ctx.head_oid.as_deref());
-                        read_tree_path_bounded(&repo, head, path, allow_large)?
+                        read_tree_path_bounded(&repo, head, path, cap)?
                     }
                 }
             }
         };
 
-        let is_binary = bytes.as_deref().is_some_and(is_binary_bytes);
+        let is_binary = bytes.as_deref().is_some_and(is_binary_bytes)
+            || (cut && unread_side_is_binary(path, disk.as_deref()));
+        let truncated = cut || (!is_binary && text_over_limit(bytes.as_deref(), allow_large));
         let text = if is_binary || truncated {
             String::new()
         } else {
@@ -2122,7 +2181,7 @@ fn probe_candidate(
     let same_as_base = match (candidate.base_file(), file) {
         // A file over the load cap is not compared and stays listed.
         (Some(base), Some((size, false))) if blob_size(repo, base)? == size => {
-            match read_workdir_bounded(&disk_path, false)? {
+            match read_workdir_bounded(&disk_path, TEXT_READ_CAP)? {
                 Some((bytes, _, false)) => {
                     read_binary = Some(is_binary_bytes(&bytes));
                     blob_id_of(repo, &bytes)? == base
@@ -2214,7 +2273,7 @@ fn disk_file(path: &Path) -> Result<Option<(u64, bool)>> {
 /// The blob id of the file on disk at `path`, or `None` when there is no file or it is over
 /// the load cap and therefore not read.
 fn disk_blob_id(repo: &gix::Repository, path: &Path) -> Result<Option<gix::ObjectId>> {
-    match read_workdir_bounded(path, false)? {
+    match read_workdir_bounded(path, TEXT_READ_CAP)? {
         Some((bytes, _, false)) => blob_id_of(repo, &bytes).map(Some),
         _ => Ok(None),
     }
@@ -2233,7 +2292,7 @@ fn similarity_blob(repo: &gix::Repository, oid: gix::ObjectId) -> Result<Option<
     if size == 0 || size as usize > MAX_RENAME_SIMILARITY_BYTES {
         return Ok(None);
     }
-    let (bytes, _, _) = read_blob_bounded(repo, oid, false)?;
+    let (bytes, _, _) = read_blob_bounded(repo, oid, TEXT_READ_CAP)?;
     Ok(bytes.filter(|bytes| similarity_eligible(bytes)))
 }
 
@@ -2486,7 +2545,8 @@ fn list_tree_to_workdir_changes(
             {
                 continue;
             }
-            let Some((new_bytes, _, false)) = read_workdir_bounded(&workdir.join(&a.path), false)?
+            let Some((new_bytes, _, false)) =
+                read_workdir_bounded(&workdir.join(&a.path), TEXT_READ_CAP)?
             else {
                 continue;
             };
@@ -2561,7 +2621,7 @@ struct StatSide {
 
 impl StatSide {
     fn blob(repo: &gix::Repository, oid: gix::ObjectId) -> Result<Self> {
-        let (bytes, size, truncated) = read_blob_bounded(repo, oid, false)?;
+        let (bytes, size, truncated) = read_blob_bounded(repo, oid, TEXT_READ_CAP)?;
         Ok(Self {
             present: true,
             bytes,
@@ -2572,7 +2632,7 @@ impl StatSide {
     }
 
     fn disk(repo: &gix::Repository, path: &Path) -> Result<Self> {
-        let Some((bytes, size, truncated)) = read_workdir_bounded(path, false)? else {
+        let Some((bytes, size, truncated)) = read_workdir_bounded(path, TEXT_READ_CAP)? else {
             return Ok(Self::default());
         };
         let oid = if truncated {
@@ -2755,10 +2815,10 @@ fn read_tree_path_bounded(
     repo: &gix::Repository,
     commit_id: Option<gix::ObjectId>,
     path: &str,
-    allow_large: bool,
+    cap: ReadCap,
 ) -> Result<(Option<Vec<u8>>, u64, bool)> {
     let tree = commit_tree_or_empty(repo, commit_id)?;
-    let (_, bytes, sz, trunc) = read_tree_entry_bounded(repo, &tree, path, allow_large)?;
+    let (_, bytes, sz, trunc) = read_tree_entry_bounded(repo, &tree, path, cap)?;
     Ok((bytes, sz, trunc))
 }
 
@@ -2768,10 +2828,10 @@ fn read_tree_entry_bounded(
     repo: &gix::Repository,
     tree: &gix::Tree<'_>,
     path: &str,
-    allow_large: bool,
+    cap: ReadCap,
 ) -> Result<BoundedTreeEntry> {
     let entry = tree.lookup_entry_by_path(path).ok().flatten();
-    read_entry_bounded(repo, entry.as_ref(), allow_large)
+    read_entry_bounded(repo, entry.as_ref(), cap)
 }
 
 /// Reads the blob of a tree entry that was already looked up. An entry that is no file (a
@@ -2779,26 +2839,67 @@ fn read_tree_entry_bounded(
 fn read_entry_bounded(
     repo: &gix::Repository,
     entry: Option<&gix::object::tree::Entry<'_>>,
-    allow_large: bool,
+    cap: ReadCap,
 ) -> Result<BoundedTreeEntry> {
     let Some(entry) = entry.filter(|entry| is_file_entry(entry.mode())) else {
         return Ok((None, None, 0, false));
     };
     let oid = entry.object_id();
-    let (bytes, sz, trunc) = read_blob_bounded(repo, oid, allow_large)?;
+    let (bytes, sz, trunc) = read_blob_bounded(repo, oid, cap)?;
     Ok((Some(oid), bytes, sz, trunc))
+}
+
+/// How much of a file one read may take: `None` reads it whole.
+type ReadCap = Option<usize>;
+
+/// The cap of a read that is about a file's text and nothing else: its stats, the symbols of
+/// a snapshot, a file the assistant reads.
+const TEXT_READ_CAP: ReadCap = Some(MAX_FILE_BYTES);
+
+fn text_read_cap(allow_large: bool) -> ReadCap {
+    (!allow_large).then_some(MAX_FILE_BYTES)
+}
+
+/// The cap of a read for the main pane. A file the preview shows as a picture (a raster image
+/// or an SVG, by its path) is read up to the largest image a preview decodes, so that it is
+/// shown without "Load anyway"; any other file up to the load limit. Stats are never read this
+/// way: what a row hashes to must not depend on it.
+fn display_read_cap(path: &str, allow_large: bool) -> ReadCap {
+    if allow_large {
+        return None;
+    }
+    let picture = preview::classify(path, None).is_some_and(PreviewKind::is_picture);
+    Some(if picture {
+        MAX_IMAGE_PREVIEW_BYTES
+    } else {
+        MAX_FILE_BYTES
+    })
+}
+
+/// Whether a side that was too large to read is binary, as far as can be told without reading
+/// it: a raster image by its path, or a file on disk whose first bytes are binary. A blob over
+/// the cap is not read at all, so of any other one this cannot be told.
+fn unread_side_is_binary(path: &str, disk: Option<&Path>) -> bool {
+    matches!(preview::classify(path, None), Some(PreviewKind::Image(_)))
+        || disk.is_some_and(sniff_binary)
+}
+
+/// Whether text that was read whole is over the load limit: read past it for a preview, it
+/// is still not diffed or highlighted without "Load anyway".
+fn text_over_limit(bytes: Option<&[u8]>, allow_large: bool) -> bool {
+    !allow_large && bytes.is_some_and(|b| b.len() > MAX_FILE_BYTES)
 }
 
 fn read_blob_bounded(
     repo: &gix::Repository,
     oid: gix::ObjectId,
-    allow_large: bool,
+    cap: ReadCap,
 ) -> Result<(Option<Vec<u8>>, u64, bool)> {
     let header = repo
         .find_header(oid)
         .map_err(|e| CoreError::Git(format!("find header {oid}: {e}")))?;
     let size = header.size();
-    if !allow_large && size as usize > MAX_FILE_BYTES {
+    if cap.is_some_and(|cap| size as usize > cap) {
         return Ok((None, size, true));
     }
     let mut blob = repo
@@ -2807,7 +2908,7 @@ fn read_blob_bounded(
     Ok((Some(blob.take_data()), size, false))
 }
 
-fn read_workdir_bounded(path: &Path, allow_large: bool) -> Result<Option<(Vec<u8>, u64, bool)>> {
+fn read_workdir_bounded(path: &Path, cap: ReadCap) -> Result<Option<(Vec<u8>, u64, bool)>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if is_no_file_error(&e) => return Ok(None),
@@ -2823,11 +2924,11 @@ fn read_workdir_bounded(path: &Path, allow_large: bool) -> Result<Option<(Vec<u8
         return Ok(Some((bytes, sz, false)));
     }
     let size = meta.len();
-    if !allow_large && size as usize > MAX_FILE_BYTES {
+    if cap.is_some_and(|cap| size as usize > cap) {
         return Ok(Some((Vec::new(), size, true)));
     }
     let mut file = File::open(path)?;
-    let mut buf = Vec::with_capacity((size as usize).min(MAX_FILE_BYTES));
+    let mut buf = Vec::with_capacity((size as usize).min(cap.unwrap_or(MAX_FILE_BYTES)));
     file.read_to_end(&mut buf)?;
     Ok(Some((buf, size, false)))
 }

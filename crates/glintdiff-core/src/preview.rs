@@ -377,7 +377,9 @@ pub fn classify(path: &str, bytes: Option<&[u8]>) -> Option<PreviewKind> {
 /// Decides whether and how one blob can be previewed.
 ///
 /// `bytes` is what the bounded read produced, `size` the blob's full size, and `truncated`
-/// whether the read stopped at [`MAX_FILE_BYTES`]. Returns `None` for a blob with no preview.
+/// whether the read stopped at its cap and left no bytes: [`MAX_FILE_BYTES`] for most files,
+/// [`MAX_IMAGE_PREVIEW_BYTES`] for a file named like a picture. Returns `None` for a blob with
+/// no preview.
 pub fn inspect_blob(
     path: &str,
     bytes: Option<&[u8]>,
@@ -398,11 +400,26 @@ pub fn inspect_blob(
     };
 
     let Some(bytes) = loaded else {
-        preview.unavailable = Some(format!(
-            "file is {}, over the {} load limit; load it to preview",
-            format_byte_size(size),
-            format_byte_size(MAX_FILE_BYTES as u64)
-        ));
+        // A picture is read up to the largest one a preview decodes, so one that was not read
+        // is over that; loading it whole would not make it previewable.
+        let (what, limit) = match kind {
+            PreviewKind::Image(_) => ("image", MAX_IMAGE_PREVIEW_BYTES),
+            PreviewKind::Svg => ("SVG", MAX_IMAGE_PREVIEW_BYTES),
+            PreviewKind::Markdown => ("Markdown", MAX_MARKDOWN_PREVIEW_BYTES),
+        };
+        preview.unavailable = Some(if size > limit as u64 {
+            format!(
+                "{what} is {}; previews are limited to {}",
+                format_byte_size(size),
+                format_byte_size(limit as u64)
+            )
+        } else {
+            format!(
+                "file is {}, over the {} load limit; load it to preview",
+                format_byte_size(size),
+                format_byte_size(MAX_FILE_BYTES as u64)
+            )
+        });
         return Some(preview);
     };
 
@@ -737,12 +754,23 @@ mod tests {
 
     #[test]
     fn a_truncated_blob_is_classified_but_unavailable() {
-        let preview = inspect_blob("huge.png", Some(&[]), 5 * 1024 * 1024, true).unwrap();
+        let preview = inspect_blob("huge.png", Some(&[]), 20 * 1024 * 1024, true).unwrap();
         assert_eq!(preview.kind, PreviewKind::Image(ImageFormat::Png));
-        assert_eq!(preview.byte_size, 5 * 1024 * 1024);
+        assert_eq!(preview.byte_size, 20 * 1024 * 1024);
         let reason = preview.unavailable.unwrap();
-        assert!(reason.contains("5.0 MiB"), "{reason}");
-        assert!(reason.contains("2.0 MiB load limit"), "{reason}");
+        assert_eq!(
+            reason,
+            "image is 20.0 MiB; previews are limited to 16.0 MiB"
+        );
+
+        // Markdown over the load limit is over its own, smaller preview cap too.
+        let preview = inspect_blob("big.md", None, 3 * 1024 * 1024, true).unwrap();
+        let reason = preview.unavailable.unwrap();
+        assert_eq!(
+            reason,
+            "Markdown is 3.0 MiB; previews are limited to 1.0 MiB"
+        );
+        assert!(!reason.contains("load"), "{reason}");
     }
 
     #[test]

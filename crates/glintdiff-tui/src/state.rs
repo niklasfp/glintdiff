@@ -1456,7 +1456,7 @@ impl AppModel {
         } else if source.blob.truncated {
             vec![DiffVisualRow::Notice {
                 text: format!(
-                    "Large file truncated (> 2 MiB: {} bytes). Press L to load anyway.",
+                    "Large file not loaded (> 2 MiB: {} bytes). Press L to load anyway.",
                     source.blob.size
                 ),
             }]
@@ -1577,7 +1577,7 @@ impl AppModel {
         } else if focused.diff.truncated {
             rows.push(DiffVisualRow::Notice {
                 text: format!(
-                    "Large file truncated (> 2 MiB: {} / {} bytes). Press 'L' to load anyway.",
+                    "Large file not loaded (> 2 MiB: {} / {} bytes). Press 'L' to load anyway.",
                     focused.blobs.old_size, focused.blobs.new_size
                 ),
             });
@@ -3535,7 +3535,18 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::ForceLoadLargeFile => {
-            if model.main_view_mode == MainViewMode::Source {
+            // A binary file has no text to load: reading it whole would show nothing more.
+            let binary = if model.main_view_mode == MainViewMode::Source {
+                model
+                    .source_view
+                    .as_ref()
+                    .is_some_and(|sv| sv.blob.is_binary)
+            } else {
+                model.focused.as_ref().is_some_and(|f| f.diff.is_binary)
+            };
+            if binary {
+                model.status_message = Some("Binary file: there is no text to load.".to_string());
+            } else if model.main_view_mode == MainViewMode::Source {
                 if let Some(sv) = &model.source_view
                     && sv.blob.truncated
                 {
