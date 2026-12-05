@@ -833,7 +833,7 @@ impl AppState {
             self.publish_verdict,
             &self.publish_summary.text,
             &comments,
-            &glintdiff_core::comment_labels::LabelSet::system(),
+            &self.comment_labels,
         );
         self.publish_open = false;
         self.publish_summary = rune::TextEdit::default();

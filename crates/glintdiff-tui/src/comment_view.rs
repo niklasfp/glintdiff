@@ -70,7 +70,7 @@ impl CommentBody {
             layouts.push(entry);
             return lines;
         }
-        let lines: Rc<[MdLine]> = lay_out(&self.description, &self.doc, key, known).into();
+        let lines: Rc<[MdLine]> = lay_out(&self.description, &self.doc, key.clone(), known).into();
         if layouts.len() == KEPT_LAYOUTS {
             layouts.remove(0);
         }
@@ -132,7 +132,12 @@ pub struct BodyLayout<'a> {
 /// `body` laid out as `layout` says. A body that was not prepared (it was not among the
 /// comments loaded) is shown as the plain text it is, laid out but not kept.
 pub fn body_lines(bodies: &CommentBodies, body: &str, layout: BodyLayout<'_>) -> Rc<[MdLine]> {
-    let key = (layout.width, layout.links, layout.surface, *layout.theme);
+    let key = (
+        layout.width,
+        layout.links,
+        layout.surface,
+        layout.theme.clone(),
+    );
     match bodies.get(body) {
         Some(prepared) => prepared.lines(key, layout.known),
         None => layout_markdown_with(

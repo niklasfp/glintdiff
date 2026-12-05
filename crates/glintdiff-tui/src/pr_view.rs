@@ -79,8 +79,8 @@ impl PrTabState {
     }
 
     fn lay_out(&mut self, width: u16, links: LinkDisplay, t: &TuiTheme, known: &LinkResolver) {
-        let key = (width, links, *t);
-        if self.laid_out_for == Some(key) {
+        let key = (width, links, t.clone());
+        if self.laid_out_for.as_ref() == Some(&key) {
             return;
         }
         self.laid_out_for = Some(key);
@@ -226,7 +226,7 @@ pub fn intercept(model: &mut AppModel, msg: &Msg) -> bool {
 
 /// Draws the tab into `body`, the space below the tab row of the side panel at `area`.
 pub fn render_pr_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, body: Rect) {
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Inspector;
     let viewport = usize::from(body.height);
 

@@ -1668,9 +1668,29 @@ pub struct TagPaletteOverride {
     pub question: Option<Rgb>,
     pub nit: Option<Rgb>,
     pub custom: Option<Rgb>,
-    /// Colours of custom labels by name. A key that is not a label name is ignored.
-    #[serde(flatten)]
+    /// Colours of custom labels by name. A key that is not a label name, or whose value is not
+    /// a colour, is ignored, as unknown keys of a palette always were.
+    #[serde(flatten, deserialize_with = "lenient_named_colours")]
     pub named: BTreeMap<String, Rgb>,
+}
+
+/// The named label colours of a `[tags]` table: every key whose value is a `"#rrggbb"`
+/// colour. Anything else is left out instead of failing the theme, or the whole settings
+/// file for `[ui.theme_overrides.tags]`.
+fn lenient_named_colours<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, Rgb>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, toml::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let color = Rgb::parse_hex(value.as_str()?).ok()?;
+            Some((key, color))
+        })
+        .collect())
 }
 
 impl TagPaletteOverride {
@@ -1910,7 +1930,7 @@ impl ThemeRegistry {
         // A theme of its own, extending nothing, written before label colours had a
         // `custom` slot: a label without a colour takes the theme's muted text colour,
         // rather than the colour of a preset the theme never asked for.
-        if ov.extends.is_none() && ov.tags.custom.is_none() {
+        if ov.extends.is_none() && ov.tags.custom.is_none() && base_id != id {
             theme.tags.custom = theme.chrome.muted;
         }
         theme.id = id.to_string();
@@ -2223,7 +2243,15 @@ extends = "nord"
 praise = "#00ff00"
 nit = "#0000ff"
 "Not A Label" = "#abcdef"
+broken = "green"
+listed = ["#00ff00"]
 "##,
+        )
+        .unwrap();
+        // A file that tweaks a built-in under its own name keeps that theme's `custom`.
+        std::fs::write(
+            dir.path().join("light.toml"),
+            "appearance = \"light\"\n[chrome]\naccent = \"#336699\"\n",
         )
         .unwrap();
         let cfg: AppConfig = toml::from_str(
@@ -2253,6 +2281,12 @@ security = "#aa00aa"
         assert_eq!(named.tag_color("other"), nord.tags.custom);
         assert_eq!(named.tag_color("blocker"), nord.tags.blocker);
         assert!(!named.tags.named.contains_key("Not A Label"));
+        assert!(!named.tags.named.contains_key("broken"));
+        assert!(!named.tags.named.contains_key("listed"));
+
+        let light = reg.resolve("light", false, None).theme;
+        assert_eq!(light.chrome.accent, Rgb::from_hex(0x336699));
+        assert_eq!(light.tags.custom, Theme::light().tags.custom);
 
         // Inline overrides without `custom` keep the base theme's.
         let dark = reg

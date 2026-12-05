@@ -85,6 +85,8 @@ pub struct GuiTheme {
     pub tag_nit: Color,
     /// The colour of a label that is not a system label.
     pub tag_custom: Color,
+    /// The colours the theme names for particular custom labels, by label name.
+    pub tag_named: std::collections::BTreeMap<String, Color>,
     /// The colour of each kind of Markdown alert, in the order of `AlertKind::ALL`.
     alert_colors: [Color; 5],
 
@@ -147,6 +149,12 @@ impl GuiTheme {
             tag_question: from_rgb(theme.tags.question),
             tag_nit: from_rgb(theme.tags.nit),
             tag_custom: from_rgb(theme.tags.custom),
+            tag_named: theme
+                .tags
+                .named
+                .iter()
+                .map(|(name, rgb)| (name.clone(), from_rgb(*rgb)))
+                .collect(),
             alert_colors: AlertKind::ALL.map(|kind| from_rgb(theme.alert_color(kind))),
 
             syntax: theme.syntax,
@@ -183,14 +191,18 @@ impl GuiTheme {
         }
     }
 
-    /// The colour of a comment label: a system label's own, else the colour of any other.
+    /// The colour of a comment label: a system label's own, then the colour the theme names for it, else the colour of any other.
     pub fn tag_color(&self, label: &str) -> Color {
         match SystemLabel::from_name(label) {
             Some(SystemLabel::Blocker) => self.tag_blocker,
             Some(SystemLabel::Change) => self.tag_change,
             Some(SystemLabel::Question) => self.tag_question,
             Some(SystemLabel::Nit) => self.tag_nit,
-            None => self.tag_custom,
+            None => self
+                .tag_named
+                .get(label)
+                .copied()
+                .unwrap_or(self.tag_custom),
         }
     }
 

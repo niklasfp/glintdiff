@@ -3563,7 +3563,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     ReviewVerdict::Comment,
                     "",
                     &model.all_comments,
-                    &LabelSet::system(),
+                    &model.config.comments.labels(),
                 );
                 model.overlay = Overlay::PublishReview {
                     pr_number: pr.number,
@@ -3822,7 +3822,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     *verdict,
                     summary_body,
                     &model.all_comments,
-                    &LabelSet::system(),
+                    &model.config.comments.labels(),
                 );
                 model.overlay = Overlay::None;
                 model.status_message = Some(format!(

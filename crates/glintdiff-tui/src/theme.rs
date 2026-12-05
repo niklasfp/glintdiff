@@ -353,7 +353,7 @@ fn sq_dist(a: Rgb, b: Rgb) -> u32 {
 }
 
 /// Precomputed `ratatui` palette derived from a `glintdiff_core::theme::Theme` and `ColorSupport`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TuiTheme {
     pub no_color: bool,
     pub is_dark: bool,
@@ -408,6 +408,8 @@ pub struct TuiTheme {
     pub tag_nit: Color,
     /// The colour of a label that is not a system label.
     pub tag_custom: Color,
+    /// The colours the theme names for particular custom labels, by label name.
+    pub tag_named: std::collections::BTreeMap<String, Color>,
 
     pub syn_keyword: Color,
     pub syn_string: Color,
@@ -473,6 +475,12 @@ impl TuiTheme {
             tag_question: c(theme.tags.question),
             tag_nit: c(theme.tags.nit),
             tag_custom: c(theme.tags.custom),
+            tag_named: theme
+                .tags
+                .named
+                .iter()
+                .map(|(name, rgb)| (name.clone(), c(*rgb)))
+                .collect(),
 
             syn_keyword: c(theme.syntax.keyword),
             syn_string: c(theme.syntax.string),
@@ -576,14 +584,18 @@ impl TuiTheme {
         }
     }
 
-    /// The colour of a comment label: a system label's own, else the colour of any other.
+    /// The colour of a comment label: a system label's own, then the colour the theme names for it, else the colour of any other.
     pub fn tag_color(&self, label: &str) -> Color {
         match SystemLabel::from_name(label) {
             Some(SystemLabel::Blocker) => self.tag_blocker,
             Some(SystemLabel::Change) => self.tag_change,
             Some(SystemLabel::Question) => self.tag_question,
             Some(SystemLabel::Nit) => self.tag_nit,
-            None => self.tag_custom,
+            None => self
+                .tag_named
+                .get(label)
+                .copied()
+                .unwrap_or(self.tag_custom),
         }
     }
 
@@ -634,6 +646,18 @@ impl TuiTheme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_the_theme_names_takes_its_colour_and_any_other_the_custom_one() {
+        let mut core = Theme::dark();
+        core.tags
+            .named
+            .insert("praise".into(), Rgb::from_hex(0x123456));
+        let t = TuiTheme::from_core(&core, ColorSupport::TrueColor);
+        assert_eq!(t.tag_color("praise"), Color::Rgb(0x12, 0x34, 0x56));
+        assert_eq!(t.tag_color("security"), t.tag_custom);
+        assert_eq!(t.tag_color("nit"), t.tag_nit);
+    }
 
     #[test]
     fn detects_color_support_tiers_and_no_color() {

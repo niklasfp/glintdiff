@@ -428,6 +428,8 @@ pub struct DefinitionPickerState {
 pub struct AppState {
     pub config: GuiConfig,
     pub app_config: AppConfig,
+    /// The comment labels of `[comments] labels`, read from `app_config` when it is set.
+    pub comment_labels: LabelSet,
     pub workspace: Option<ReviewWorkspace>,
     pub watcher: Option<DirtyWatcher>,
     pub startup_error: Option<String>,
@@ -708,6 +710,7 @@ impl AppState {
     /// A start and a switch to another repository both begin here, so a field that belongs
     /// to a review is as new after a switch as after a start, without a list of them.
     fn shell(config: GuiConfig, app_config: AppConfig, theme_registry: ThemeRegistry) -> Self {
+        let (comment_labels, label_warnings) = app_config.comments.label_set();
         let mut collapsed_buckets = HashSet::new();
         collapsed_buckets.insert(TriageBucket::GeneratedOrBinary);
 
@@ -722,7 +725,7 @@ impl AppState {
         let initial_status = initial_res
             .fallback_warning
             .or_else(|| theme_registry.warnings.first().cloned())
-            .or_else(|| app_config.comments.label_set().1.into_iter().next());
+            .or_else(|| label_warnings.into_iter().next());
 
         Self {
             inspector_open: app_config.ui.inspector_open,
@@ -735,6 +738,7 @@ impl AppState {
             preview: PreviewUi::new(app_config.diff.preview),
             config,
             app_config,
+            comment_labels,
             workspace: None,
             watcher: None,
             startup_error: None,
@@ -2545,6 +2549,7 @@ impl AppState {
                 let remembers = self.app_config.ui.remember_recent_repositories;
                 let remembers_changed = remembers != to_save.ui.remember_recent_repositories;
                 self.app_config = to_save;
+                self.comment_labels = self.app_config.comments.labels();
                 self.apply_settings_live_preview(system_dark);
                 self.settings.open = false;
                 self.status_message = Some(saved.message());

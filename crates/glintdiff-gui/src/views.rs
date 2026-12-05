@@ -2215,7 +2215,7 @@ pub(crate) fn render_inline_comment_card(
                         .gap(6.0)
                         .center_y()
                         .child(tag_icon(
-                            LabelSet::system().icon(&c.label),
+                            s.comment_labels.icon(&c.label),
                             tag_color,
                             theme.ui_semibold(kit).size,
                         ))
@@ -3154,7 +3154,7 @@ fn mount_publish_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
         s.publish_verdict,
         "",
         &s.all_comments,
-        &LabelSet::system(),
+        &s.comment_labels,
     );
     let verdict_color = match s.publish_verdict {
         ReviewVerdict::Approve => theme.good,

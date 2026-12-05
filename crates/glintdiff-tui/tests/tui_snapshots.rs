@@ -2438,7 +2438,7 @@ fn cursor_row_is_painted_across_every_span_in_all_color_tiers() {
         )
         .unwrap();
         model.inspector_open = false;
-        let t = model.tui_theme;
+        let t = model.tui_theme.clone();
 
         // Navigator: the cursor row is filled edge to edge inside the pane.
         let buf = draw(&mut model, 120, 30);
@@ -3433,7 +3433,7 @@ fn alerts_in_a_markdown_file_are_titled_callouts_in_the_preview() {
 
     // The bar and the title are in the colour of the kind.
     let buf = draw(&mut model, 120, 50);
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let mut seen = 0;
     for y in 0..buf.area.height {
         let row: String = (0..buf.area.width)
@@ -9097,4 +9097,68 @@ fn a_comment_label_entry_that_cannot_be_used_is_said_in_the_status_line_at_start
         model.status_message.as_deref(),
         Some("comments.labels[0] \"praise\": unknown icon \"sparkle\", using the default icon")
     );
+}
+
+#[test]
+fn a_published_comment_is_written_with_the_configured_labels() {
+    use chrono::Utc;
+    use glintdiff_core::providers::PullRequestInfo;
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    ws.store
+        .upsert_pr_cache(
+            ws.session.id,
+            &PullRequestInfo {
+                provider: "github".into(),
+                number: 7,
+                url: "https://github.com/acme/platform/pull/7".into(),
+                title: "PROJ-1234: Saturate".into(),
+                body: String::new(),
+                base_ref: "main".into(),
+                head_ref: "feature/proj-1234-saturate".into(),
+                state: "open".into(),
+                checks: Vec::new(),
+                threads: Vec::new(),
+                fetched_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    ws.store
+        .add_comment(&NewComment {
+            session_id: ws.session.id,
+            path: Some("src/calc.rs".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(2),
+            end_line: Some(2),
+            hunk_hash: None,
+            label: "security".into(),
+            blocking: true,
+            body: "Check the bounds".into(),
+            snippet: None,
+        })
+        .unwrap();
+
+    // `security` blocks by default here, so its blocking comment needs no decoration.
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[comments]\nlabels = [{ name = \"security\", blocking = true }]\n",
+    )
+    .unwrap();
+    let config = AppConfig::load_from(&cfg_path).unwrap();
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    match &effects[..] {
+        [Effect::PublishPrReview { request }] => {
+            assert_eq!(request.comments.len(), 1);
+            assert_eq!(request.comments[0].body, "security: Check the bounds");
+        }
+        other => panic!("expected PublishPrReview effect, got {other:?}"),
+    }
 }

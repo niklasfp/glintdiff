@@ -15966,3 +15966,19 @@ fn a_comment_label_entry_that_cannot_be_used_is_said_in_the_status_bar_at_start(
         )
     );
 }
+
+#[test]
+fn a_label_the_theme_names_takes_its_colour_and_any_other_the_custom_one() {
+    use crate::GuiTheme;
+    use crate::theme::from_rgb;
+    use glintdiff_core::theme::{Rgb, Theme};
+
+    let mut core = Theme::dark();
+    core.tags
+        .named
+        .insert("praise".into(), Rgb::from_hex(0x123456));
+    let theme = GuiTheme::from_core(&core);
+    assert_eq!(theme.tag_color("praise"), from_rgb(Rgb::from_hex(0x123456)));
+    assert_eq!(theme.tag_color("security"), theme.tag_custom);
+    assert_eq!(theme.tag_color("nit"), theme.tag_nit);
+}

@@ -648,7 +648,14 @@ impl<'a> ReviewTools<'a> {
             _ => None,
         };
         let (label, prefix_blocking, body) = match named {
-            Some(label) => (label, None, body),
+            // A body that starts with the label it was given would be written with it twice.
+            Some(label) => match parse_label_prefix(&body) {
+                Some(prefix) if prefix.label == label && !prefix.rest.trim().is_empty() => {
+                    let rest = prefix.rest.to_string();
+                    (label, prefix.blocking, rest)
+                }
+                _ => (label, None, body),
+            },
             None => match parse_label_prefix(&body) {
                 Some(prefix) if !prefix.rest.trim().is_empty() => (
                     prefix.label.to_string(),
@@ -1332,6 +1339,8 @@ mod tests {
         propose(json!({"path": path, "body": "Note: just text."})).unwrap();
         propose(json!({"path": path, "label": "blocker", "blocking": false, "body": "Later."}))
             .unwrap();
+        propose(json!({"path": path, "label": "nit", "body": "nit: Twice."})).unwrap();
+        propose(json!({"path": path, "label": "nit", "body": "question: Kept."})).unwrap();
         let read: Vec<_> = ws
             .store
             .list_comment_proposals(ws.session.id, true)
@@ -1347,6 +1356,8 @@ mod tests {
             ("change", true, "Fix the bound."),
             ("change", false, "Note: just text."),
             ("blocker", false, "Later."),
+            ("nit", false, "Twice."),
+            ("nit", false, "question: Kept."),
         ];
         assert_eq!(read.len(), expected.len());
         for (got, want) in read.iter().zip(expected) {

@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 /// The longest a label may be, in characters.
 pub const MAX_LABEL_CHARS: usize = 24;
 
+/// The theme's key for the colour of a label without one of its own (`[tags] custom`), which
+/// no configured label may therefore be called.
+pub const RESERVED_COLOUR_KEY: &str = "custom";
+
 /// The label a comment gets when nothing chose another.
 pub const DEFAULT_LABEL: &str = "change";
 
@@ -315,9 +319,22 @@ impl LabelSet {
                 ));
                 continue;
             }
+            if name == RESERVED_COLOUR_KEY {
+                warnings.push(format!(
+                    "{at}: \"{RESERVED_COLOUR_KEY}\" is reserved for the colour of other labels, skipped"
+                ));
+                continue;
+            }
             if set.contains(name) {
                 warnings.push(format!("{at}: the label is listed twice, skipped"));
                 continue;
+            }
+            for key in table.keys() {
+                if !matches!(key.as_str(), "name" | "icon" | "blocking") {
+                    warnings.push(format!(
+                        "{at}: unknown key \"{key}\" ignored (a label has name, icon and blocking; its colour comes from the theme)"
+                    ));
+                }
             }
             let blocking = match table.get("blocking") {
                 None => false,
@@ -596,6 +613,8 @@ mod tests {
                 { name = "sparkly", icon = "sparkle" },
                 { name = "halt", icon = "stop" },
                 { name = "odd", blocking = "yes" },
+                { name = "custom" },
+                { name = "tinted", color = "red" },
             ]"#,
         )
         .unwrap();
@@ -608,6 +627,7 @@ mod tests {
                 custom("security", LabelIcon::Lightbulb, true),
                 custom("sparkly", LabelIcon::Neutral, false),
                 custom("halt", LabelIcon::Neutral, false),
+                custom("tinted", LabelIcon::Neutral, false),
             ]
         );
         // The system label is unchanged by the entry named after it.
@@ -624,6 +644,8 @@ mod tests {
                 "comments.labels[7] \"sparkly\": unknown icon \"sparkle\", using the default icon",
                 "comments.labels[8] \"halt\": icon \"stop\" belongs to a built-in label, using the default icon",
                 "comments.labels[9] \"odd\": blocking must be true or false, skipped",
+                "comments.labels[10] \"custom\": \"custom\" is reserved for the colour of other labels, skipped",
+                "comments.labels[11] \"tinted\": unknown key \"color\" ignored (a label has name, icon and blocking; its colour comes from the theme)",
             ]
         );
         let (again, none) = LabelSet::from_config(&set.to_config());

@@ -406,14 +406,3 @@ fn status_label(status: DerivedStatus) -> &'static str {
 fn short_oid(oid: &str) -> &str {
     &oid[..oid.len().min(10)]
 }
-
-/// Counts how many comments match each tag (for quick CLI/UI summaries).
-pub fn tag_counts(comments: &[ReviewComment]) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
-    for c in comments {
-        if c.state != CommentState::Resolved {
-            *counts.entry(c.label.clone()).or_insert(0) += 1;
-        }
-    }
-    counts
-}

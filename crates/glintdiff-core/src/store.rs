@@ -2058,7 +2058,11 @@ fn add_label_columns(conn: &Connection) -> Result<()> {
         if has_label {
             continue;
         }
-        let tx = conn.unchecked_transaction()?;
+        // Immediate: the write lock is taken (waiting out `busy_timeout`) before anything is
+        // read, so a process that added the columns meanwhile is seen and not raced. A
+        // deferred transaction that reads first fails at once when another one wrote since.
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         // Another process may have added them between the check and the transaction.
         let raced = tx
             .prepare(&format!(

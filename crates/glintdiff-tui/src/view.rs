@@ -30,7 +30,7 @@ use crate::theme::TuiTheme;
 /// Renders the entire GlintDiff TUI frame in $O(\text{viewport})$ time.
 pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
     let area = frame.area();
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     // Image areas are reserved anew by every frame that shows a picture preview.
     model.preview.image_slots.clear();
     // So are links: the renderers register the ones this frame shows.
@@ -233,7 +233,7 @@ fn render_workspace(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Files;
     let title = match model.nav_scope {
         NavScope::AllFiles => format!(" Files [All Files · {}] ", model.repo_files.len()),
@@ -445,7 +445,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Diff;
     let side_by_side = model.diff_layout.effective_side_by_side_with_min(
         area.width.saturating_sub(2),
@@ -1127,7 +1127,7 @@ enum CardRow<'a> {
 /// cursor rests on, then its body and its replies as Markdown. Each body was laid out once
 /// for the panel's width; only the rows in view are built.
 fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, body: Rect) {
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Inspector;
     let viewport = usize::from(body.height);
     if viewport == 0 {
