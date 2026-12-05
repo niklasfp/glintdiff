@@ -1,0 +1,696 @@
+//! Comment labels: the word and colon a review comment starts with (`nit: trailing space`).
+//!
+//! Four system labels are always there, first and in this order: `blocker`, `change`,
+//! `question` and `nit` ([`SystemLabel`]). `blocker` is the only one that blocks. The user
+//! adds custom labels after them in `[comments] labels` ([`LabelSet::from_config`]). A comment
+//! stores its label as text and whether it blocks, so a stored comment means what it meant
+//! when it was written, whatever the configuration says later; a label that is not
+//! configured (typed in, or removed from the configuration since) is kept as written.
+//!
+//! [`parse_label_prefix`] is the one place that decides what a prefix is. Both composers,
+//! the review tools and the MCP server call it; nothing else reads a label out of text.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// The longest a label may be, in characters.
+pub const MAX_LABEL_CHARS: usize = 24;
+
+/// The theme's key for the colour of a label without one of its own (`[tags] custom`), which
+/// no configured label may therefore be called.
+pub const RESERVED_COLOUR_KEY: &str = "custom";
+
+/// The label a comment gets when nothing chose another.
+pub const DEFAULT_LABEL: &str = "change";
+
+/// One of the four labels every review has. They cannot be removed, renamed or redefined,
+/// and keep their order, icon and theme colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemLabel {
+    Blocker,
+    Change,
+    Question,
+    Nit,
+}
+
+impl SystemLabel {
+    /// The four, in the order of the composer's row.
+    pub const ALL: [Self; 4] = [Self::Blocker, Self::Change, Self::Question, Self::Nit];
+
+    /// The stored, written and published name (`question`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocker => "blocker",
+            Self::Change => "change",
+            Self::Question => "question",
+            Self::Nit => "nit",
+        }
+    }
+
+    /// The system label called `name`, if it is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.as_str() == name)
+    }
+
+    /// Whether a comment with this label blocks unless it says otherwise.
+    pub const fn blocks(self) -> bool {
+        matches!(self, Self::Blocker)
+    }
+
+    /// The icon the desktop app draws for it. Reserved: no custom label gets one of these.
+    pub const fn icon(self) -> LabelIcon {
+        match self {
+            Self::Blocker => LabelIcon::Stop,
+            Self::Change => LabelIcon::Pencil,
+            Self::Question => LabelIcon::Question,
+            Self::Nit => LabelIcon::Dot,
+        }
+    }
+}
+
+/// The icons a label can have in the desktop app. The terminal draws no icons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LabelIcon {
+    /// `blocker`'s.
+    Stop,
+    /// `change`'s.
+    Pencil,
+    /// `question`'s.
+    Question,
+    /// `nit`'s.
+    Dot,
+    Star,
+    Lightbulb,
+    Note,
+    Check,
+    Bookmark,
+    Flag,
+    /// The icon of a label without one, with an unknown one, and of a label that is not
+    /// configured.
+    #[default]
+    Neutral,
+}
+
+impl LabelIcon {
+    /// The icons a custom label may name, in the order Settings steps through them.
+    pub const CUSTOM: [Self; 6] = [
+        Self::Star,
+        Self::Lightbulb,
+        Self::Note,
+        Self::Check,
+        Self::Bookmark,
+        Self::Flag,
+    ];
+
+    /// The name written in `config.toml`. `None` for the neutral icon, which is written as
+    /// no icon at all.
+    pub const fn name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Stop => "stop",
+            Self::Pencil => "pencil",
+            Self::Question => "question",
+            Self::Dot => "dot",
+            Self::Star => "star",
+            Self::Lightbulb => "lightbulb",
+            Self::Note => "note",
+            Self::Check => "check",
+            Self::Bookmark => "bookmark",
+            Self::Flag => "flag",
+            Self::Neutral => return None,
+        })
+    }
+
+    /// The custom icon called `name`. The system labels' icons are not among them.
+    pub fn custom_from_name(name: &str) -> Option<Self> {
+        Self::CUSTOM.into_iter().find(|i| i.name() == Some(name))
+    }
+
+    /// Whether `name` is one of the system labels' icons.
+    pub fn is_reserved_name(name: &str) -> bool {
+        SystemLabel::ALL
+            .into_iter()
+            .any(|l| l.icon().name() == Some(name))
+    }
+
+    /// The next icon a custom label can have, after the last the neutral one, then the first.
+    pub fn next_custom(self) -> Self {
+        match Self::CUSTOM.iter().position(|i| *i == self) {
+            Some(i) if i + 1 < Self::CUSTOM.len() => Self::CUSTOM[i + 1],
+            Some(_) => Self::Neutral,
+            None => Self::CUSTOM[0],
+        }
+    }
+}
+
+/// Whether `name` is a label: a lowercase word of at most [`MAX_LABEL_CHARS`] characters,
+/// `[a-z][a-z0-9-]*`.
+pub fn is_label_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && name.len() <= MAX_LABEL_CHARS
+}
+
+/// Why `name` is not a label, in a sentence that says what is allowed. `None` when it is one.
+pub fn label_name_problem(name: &str) -> Option<String> {
+    if is_label_name(name) {
+        return None;
+    }
+    if name.is_empty() {
+        return Some("a label needs a name".to_string());
+    }
+    if name.len() > MAX_LABEL_CHARS {
+        return Some(format!("a label is at most {MAX_LABEL_CHARS} characters"));
+    }
+    Some("a label is a lowercase word: a letter a-z, then letters, digits or '-'".to_string())
+}
+
+/// A label the user configured, after the system labels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomLabel {
+    pub name: String,
+    pub icon: LabelIcon,
+    /// Whether a comment with this label blocks unless it says otherwise.
+    pub blocking: bool,
+}
+
+/// One label of the composer's row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabelChoice<'a> {
+    pub name: &'a str,
+    pub icon: LabelIcon,
+    pub blocking: bool,
+    /// Whether it is one of the four system labels.
+    pub system: bool,
+}
+
+/// The labels of the composer's row: the four system labels, then the configured ones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabelSet {
+    custom: Vec<CustomLabel>,
+}
+
+impl LabelSet {
+    /// The four system labels and nothing else: what a missing `[comments]` gives.
+    pub fn system() -> Self {
+        Self::default()
+    }
+
+    /// The system labels followed by `custom`. A custom label named after a system label,
+    /// or after one before it, is left out.
+    pub fn with_custom(custom: impl IntoIterator<Item = CustomLabel>) -> Self {
+        let mut set = Self::default();
+        for label in custom {
+            if is_label_name(&label.name) && !set.contains(&label.name) {
+                set.custom.push(label);
+            }
+        }
+        set
+    }
+
+    /// The configured labels, in their order.
+    pub fn custom(&self) -> &[CustomLabel] {
+        &self.custom
+    }
+
+    /// Every label of the row, the system labels first.
+    pub fn choices(&self) -> impl Iterator<Item = LabelChoice<'_>> + '_ {
+        SystemLabel::ALL
+            .into_iter()
+            .map(|l| LabelChoice {
+                name: l.as_str(),
+                icon: l.icon(),
+                blocking: l.blocks(),
+                system: true,
+            })
+            .chain(self.custom.iter().map(|c| LabelChoice {
+                name: &c.name,
+                icon: c.icon,
+                blocking: c.blocking,
+                system: false,
+            }))
+    }
+
+    /// Whether `name` is a system or configured label.
+    pub fn contains(&self, name: &str) -> bool {
+        SystemLabel::from_name(name).is_some() || self.custom.iter().any(|c| c.name == name)
+    }
+
+    /// The icon of `name`: the neutral icon for a label that is not configured.
+    pub fn icon(&self, name: &str) -> LabelIcon {
+        match SystemLabel::from_name(name) {
+            Some(system) => system.icon(),
+            None => self
+                .custom
+                .iter()
+                .find(|c| c.name == name)
+                .map_or(LabelIcon::Neutral, |c| c.icon),
+        }
+    }
+
+    /// Whether a comment labelled `name` blocks unless it says otherwise. A label that is not
+    /// configured does not.
+    pub fn default_blocking(&self, name: &str) -> bool {
+        match SystemLabel::from_name(name) {
+            Some(system) => system.blocks(),
+            None => self
+                .custom
+                .iter()
+                .find(|c| c.name == name)
+                .is_some_and(|c| c.blocking),
+        }
+    }
+
+    /// The label after `name` in the row, the first after the last. A label that is not in
+    /// the row is followed by the first.
+    pub fn next(&self, name: &str) -> &str {
+        let names: Vec<&str> = self.choices().map(|c| c.name).collect();
+        match names.iter().position(|n| *n == name) {
+            Some(i) => names[(i + 1) % names.len()],
+            None => names[0],
+        }
+    }
+
+    /// The prefix a comment is written with outside the apps (a published body, an export):
+    /// `nit:`, with `(blocking)` or `(non-blocking)` when `blocking` is not what the label
+    /// does by default.
+    pub fn prefix(&self, name: &str, blocking: bool) -> String {
+        if blocking == self.default_blocking(name) {
+            format!("{name}:")
+        } else if blocking {
+            format!("{name} (blocking):")
+        } else {
+            format!("{name} (non-blocking):")
+        }
+    }
+
+    /// `body` written with its label in front: `nit: trailing space`.
+    pub fn written(&self, name: &str, blocking: bool, body: &str) -> String {
+        format!("{} {body}", self.prefix(name, blocking))
+    }
+
+    /// The labels from `[comments] labels`, and a warning for each entry that is left out
+    /// or changed. An entry that is not a table, has no name or an invalid one, is named
+    /// after a system label, or repeats an earlier name is left out; an unknown icon, or one
+    /// of the system labels', becomes the neutral icon.
+    pub fn from_config(entries: &[toml::Value]) -> (Self, Vec<String>) {
+        let mut set = Self::default();
+        let mut warnings = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            let at = format!("comments.labels[{i}]");
+            let Some(table) = entry.as_table() else {
+                warnings.push(format!("{at}: not a label table, skipped"));
+                continue;
+            };
+            let Some(name) = table.get("name").and_then(toml::Value::as_str) else {
+                warnings.push(format!("{at}: no name, skipped"));
+                continue;
+            };
+            let at = format!("{at} \"{name}\"");
+            if let Some(problem) = label_name_problem(name) {
+                warnings.push(format!("{at}: {problem}, skipped"));
+                continue;
+            }
+            if SystemLabel::from_name(name).is_some() {
+                warnings.push(format!(
+                    "{at}: \"{name}\" is a built-in label and cannot be redefined, skipped"
+                ));
+                continue;
+            }
+            if name == RESERVED_COLOUR_KEY {
+                warnings.push(format!(
+                    "{at}: \"{RESERVED_COLOUR_KEY}\" is reserved for the colour of other labels, skipped"
+                ));
+                continue;
+            }
+            if set.contains(name) {
+                warnings.push(format!("{at}: the label is listed twice, skipped"));
+                continue;
+            }
+            for key in table.keys() {
+                if !matches!(key.as_str(), "name" | "icon" | "blocking") {
+                    warnings.push(format!(
+                        "{at}: unknown key \"{key}\" ignored (a label has name, icon and blocking; its colour comes from the theme)"
+                    ));
+                }
+            }
+            let blocking = match table.get("blocking") {
+                None => false,
+                Some(toml::Value::Boolean(b)) => *b,
+                Some(_) => {
+                    warnings.push(format!("{at}: blocking must be true or false, skipped"));
+                    continue;
+                }
+            };
+            let icon = match table.get("icon") {
+                None => LabelIcon::Neutral,
+                Some(value) => match value.as_str() {
+                    Some(icon) => match LabelIcon::custom_from_name(icon) {
+                        Some(icon) => icon,
+                        None if LabelIcon::is_reserved_name(icon) => {
+                            warnings.push(format!(
+                                "{at}: icon \"{icon}\" belongs to a built-in label, using the default icon"
+                            ));
+                            LabelIcon::Neutral
+                        }
+                        None => {
+                            warnings.push(format!(
+                                "{at}: unknown icon \"{icon}\", using the default icon"
+                            ));
+                            LabelIcon::Neutral
+                        }
+                    },
+                    None => {
+                        warnings.push(format!("{at}: icon must be a name, using the default icon"));
+                        LabelIcon::Neutral
+                    }
+                },
+            };
+            set.custom.push(CustomLabel {
+                name: name.to_string(),
+                icon,
+                blocking,
+            });
+        }
+        (set, warnings)
+    }
+
+    /// The `[comments] labels` entries that give these custom labels.
+    pub fn to_config(&self) -> Vec<toml::Value> {
+        self.custom
+            .iter()
+            .map(|c| {
+                let mut table = toml::map::Map::new();
+                table.insert("name".to_string(), toml::Value::String(c.name.clone()));
+                if let Some(icon) = c.icon.name() {
+                    table.insert("icon".to_string(), toml::Value::String(icon.to_string()));
+                }
+                if c.blocking {
+                    table.insert("blocking".to_string(), toml::Value::Boolean(true));
+                }
+                toml::Value::Table(table)
+            })
+            .collect()
+    }
+}
+
+/// What a label prefix said: the label, and whether the comment blocks when a decoration
+/// said so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelPrefix<'a> {
+    pub label: &'a str,
+    /// `Some(true)` for `(blocking)`, `Some(false)` for `(non-blocking)`, `None` without a
+    /// decoration.
+    pub blocking: Option<bool>,
+    /// The text after the prefix and the whitespace that follows it.
+    pub rest: &'a str,
+}
+
+impl LabelPrefix<'_> {
+    /// Whether the comment blocks: the decoration when there is one, else the label's default
+    /// in `labels`.
+    pub fn blocks(&self, labels: &LabelSet) -> bool {
+        self.blocking
+            .unwrap_or_else(|| labels.default_blocking(self.label))
+    }
+}
+
+/// Reads a label prefix at the very start of `text`: a label ([`is_label_name`]), then
+/// optionally spaces and `(blocking)` or `(non-blocking)`, then `:` and at least one
+/// whitespace character. Anything else is ordinary text and gives `None`: `Note: …`,
+/// `https://…`, `fn main():`, `nit:` at the end of the text, and a decoration other than
+/// those two (`change (security): …`).
+pub fn parse_label_prefix(text: &str) -> Option<LabelPrefix<'_>> {
+    let word_end = text
+        .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+        .unwrap_or(text.len());
+    let label = &text[..word_end];
+    if !is_label_name(label) {
+        return None;
+    }
+    let mut after = &text[word_end..];
+    let mut blocking = None;
+    let spaced = after.trim_start_matches(' ');
+    if let Some(inner) = spaced.strip_prefix('(') {
+        let close = inner.find(')')?;
+        blocking = Some(match &inner[..close] {
+            "blocking" => true,
+            "non-blocking" => false,
+            _ => return None,
+        });
+        after = &inner[close + 1..];
+    }
+    let after_colon = after.strip_prefix(':')?;
+    if !after_colon.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(LabelPrefix {
+        label,
+        blocking,
+        rest: after_colon.trim_start(),
+    })
+}
+
+/// A comment's label and blocking, for display: `nit` or `change · blocking`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabelText<'a> {
+    pub label: &'a str,
+    pub blocking: bool,
+}
+
+impl fmt::Display for LabelText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label)?;
+        if self.blocking {
+            f.write_str(" · blocking")?;
+        }
+        Ok(())
+    }
+}
+
+/// The name both apps show for a label: the label with its first letter in upper case
+/// (`Question`, `Praise`). Display only; the label is stored, written and published as it is.
+pub fn display_name(label: &str) -> String {
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The order of labels in a list: the four system labels in their order, then every other
+/// label by name.
+pub fn label_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let rank =
+        |name: &str| SystemLabel::from_name(name).map_or(SystemLabel::ALL.len(), |l| l as usize);
+    rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn custom(name: &str, icon: LabelIcon, blocking: bool) -> CustomLabel {
+        CustomLabel {
+            name: name.to_string(),
+            icon,
+            blocking,
+        }
+    }
+
+    #[test]
+    fn a_prefix_is_a_lowercase_word_a_colon_and_whitespace() {
+        let p = parse_label_prefix("nit: trailing space").unwrap();
+        assert_eq!(
+            (p.label, p.blocking, p.rest),
+            ("nit", None, "trailing space")
+        );
+        let p = parse_label_prefix("blocker:\n\nthis overflows").unwrap();
+        assert_eq!((p.label, p.rest), ("blocker", "this overflows"));
+        let p = parse_label_prefix("praise: nice").unwrap();
+        assert_eq!(p.label, "praise");
+        let p = parse_label_prefix("follow-up2: later").unwrap();
+        assert_eq!(p.label, "follow-up2");
+        let p = parse_label_prefix("nit: ").unwrap();
+        assert_eq!(p.rest, "");
+    }
+
+    #[test]
+    fn text_that_only_contains_a_colon_is_not_a_prefix() {
+        for text in [
+            "Note: capital letters are text",
+            "https://example.com/a:b",
+            "fn main(): the entry point",
+            "nit:",
+            "nit:no space",
+            "",
+            ":",
+            " nit: leading space",
+            "1nit: digit first",
+            "-nit: dash first",
+            "nit : space before the colon",
+            "a-very-long-label-name-xyz: twenty-five characters",
+            "ünïcode: x",
+            "time 10:30 is fine",
+        ] {
+            assert_eq!(parse_label_prefix(text), None, "{text}");
+        }
+        assert!(parse_label_prefix("a-very-long-label-name-x: 24 characters").is_some());
+    }
+
+    #[test]
+    fn blocking_and_non_blocking_decorations_are_understood_and_nothing_else() {
+        let p = parse_label_prefix("change (blocking): fix this").unwrap();
+        assert_eq!(
+            (p.label, p.blocking, p.rest),
+            ("change", Some(true), "fix this")
+        );
+        let p = parse_label_prefix("blocker(non-blocking): later").unwrap();
+        assert_eq!((p.label, p.blocking), ("blocker", Some(false)));
+        for text in [
+            "change (security): x",
+            "change (blocking, security): x",
+            "change (blocking) : x",
+            "change (blocking):x",
+            "change (blocking",
+            "change (Blocking): x",
+        ] {
+            assert_eq!(parse_label_prefix(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_row_is_the_system_labels_then_the_custom_ones_in_order() {
+        let set = LabelSet::with_custom([
+            custom("praise", LabelIcon::Star, false),
+            custom("security", LabelIcon::Lightbulb, true),
+            custom("nit", LabelIcon::Flag, true),
+        ]);
+        let names: Vec<_> = set.choices().map(|c| c.name).collect();
+        assert_eq!(
+            names,
+            ["blocker", "change", "question", "nit", "praise", "security"]
+        );
+        assert_eq!(set.icon("nit"), LabelIcon::Dot);
+        assert!(!set.default_blocking("nit"));
+        assert!(set.default_blocking("blocker"));
+        assert!(set.default_blocking("security"));
+        assert!(!set.default_blocking("unknown"));
+        assert_eq!(set.icon("unknown"), LabelIcon::Neutral);
+        assert_eq!(set.next("nit"), "praise");
+        assert_eq!(set.next("security"), "blocker");
+        assert_eq!(set.next("unknown"), "blocker");
+        assert_eq!(LabelSet::system().next("nit"), "blocker");
+    }
+
+    #[test]
+    fn the_written_prefix_carries_a_decoration_only_where_it_differs_from_the_default() {
+        let set = LabelSet::with_custom([custom("security", LabelIcon::Flag, true)]);
+        assert_eq!(set.written("blocker", true, "x"), "blocker: x");
+        assert_eq!(
+            set.written("blocker", false, "x"),
+            "blocker (non-blocking): x"
+        );
+        assert_eq!(set.written("change", true, "x"), "change (blocking): x");
+        assert_eq!(set.written("security", true, "x"), "security: x");
+        assert_eq!(set.written("other", false, "x"), "other: x");
+        assert_eq!(set.written("other", true, "x"), "other (blocking): x");
+    }
+
+    #[test]
+    fn config_entries_that_are_invalid_are_skipped_with_a_warning_naming_them() {
+        let entries: toml::Value = toml::from_str(
+            r#"labels = [
+                { name = "praise", icon = "star" },
+                { name = "nit", icon = "flag", blocking = true },
+                { name = "Bad Name" },
+                "just text",
+                { icon = "star" },
+                { name = "praise" },
+                { name = "security", icon = "lightbulb", blocking = true },
+                { name = "sparkly", icon = "sparkle" },
+                { name = "halt", icon = "stop" },
+                { name = "odd", blocking = "yes" },
+                { name = "custom" },
+                { name = "tinted", color = "red" },
+            ]"#,
+        )
+        .unwrap();
+        let entries = entries["labels"].as_array().unwrap();
+        let (set, warnings) = LabelSet::from_config(entries);
+        assert_eq!(
+            set.custom(),
+            [
+                custom("praise", LabelIcon::Star, false),
+                custom("security", LabelIcon::Lightbulb, true),
+                custom("sparkly", LabelIcon::Neutral, false),
+                custom("halt", LabelIcon::Neutral, false),
+                custom("tinted", LabelIcon::Neutral, false),
+            ]
+        );
+        // The system label is unchanged by the entry named after it.
+        assert_eq!(set.icon("nit"), LabelIcon::Dot);
+        assert!(!set.default_blocking("nit"));
+        assert_eq!(
+            warnings,
+            [
+                "comments.labels[1] \"nit\": \"nit\" is a built-in label and cannot be redefined, skipped",
+                "comments.labels[2] \"Bad Name\": a label is a lowercase word: a letter a-z, then letters, digits or '-', skipped",
+                "comments.labels[3]: not a label table, skipped",
+                "comments.labels[4]: no name, skipped",
+                "comments.labels[5] \"praise\": the label is listed twice, skipped",
+                "comments.labels[7] \"sparkly\": unknown icon \"sparkle\", using the default icon",
+                "comments.labels[8] \"halt\": icon \"stop\" belongs to a built-in label, using the default icon",
+                "comments.labels[9] \"odd\": blocking must be true or false, skipped",
+                "comments.labels[10] \"custom\": \"custom\" is reserved for the colour of other labels, skipped",
+                "comments.labels[11] \"tinted\": unknown key \"color\" ignored (a label has name, icon and blocking; its colour comes from the theme)",
+            ]
+        );
+        let (again, none) = LabelSet::from_config(&set.to_config());
+        assert_eq!(again, set);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn no_entries_are_the_four_system_labels() {
+        let (set, warnings) = LabelSet::from_config(&[]);
+        assert_eq!(set, LabelSet::system());
+        assert!(warnings.is_empty());
+        assert_eq!(set.choices().count(), 4);
+    }
+
+    #[test]
+    fn labels_show_with_a_capital_first_letter() {
+        let shown: Vec<_> = SystemLabel::ALL
+            .iter()
+            .map(|l| display_name(l.as_str()))
+            .collect();
+        assert_eq!(shown, ["Blocker", "Change", "Question", "Nit"]);
+        assert_eq!(display_name("follow-up"), "Follow-up");
+        assert_eq!(display_name(""), "");
+    }
+
+    #[test]
+    fn labels_order_system_first_then_by_name() {
+        let mut names = vec!["praise", "nit", "alpha", "blocker", "question", "change"];
+        names.sort_by(|a, b| label_order(a, b));
+        assert_eq!(
+            names,
+            ["blocker", "change", "question", "nit", "alpha", "praise"]
+        );
+    }
+
+    #[test]
+    fn custom_icons_step_through_the_set_and_the_neutral_icon() {
+        let mut icon = LabelIcon::Neutral;
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            icon = icon.next_custom();
+            seen.push(icon);
+        }
+        assert_eq!(&seen[..6], &LabelIcon::CUSTOM);
+        assert_eq!(seen[6], LabelIcon::Neutral);
+    }
+}

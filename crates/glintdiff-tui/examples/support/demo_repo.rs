@@ -18,14 +18,13 @@ use chrono::{TimeZone, Utc};
 
 use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::autolinks::Autolink;
+use glintdiff_core::comment_labels::SystemLabel;
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::providers::{
     CiCheck, IssueInfo, PrReviewThread, PrThreadComment, PullRequestInfo,
 };
-use glintdiff_core::store::{
-    AnchorKind, AuthorKind, CommentTag, DiffSide, NewComment, ReviewStatus,
-};
+use glintdiff_core::store::{AnchorKind, AuthorKind, DiffSide, NewComment, ReviewStatus};
 
 type DemoResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -136,7 +135,7 @@ fn comment_on(
     ws: &ReviewWorkspace,
     path: &str,
     needle: &str,
-    tag: CommentTag,
+    tag: SystemLabel,
     body: &str,
 ) -> DemoResult<i64> {
     let (entries, _) = ws.load_file_entries()?;
@@ -166,7 +165,8 @@ fn comment_on(
         start_line: Some(line),
         end_line: Some(line),
         hunk_hash: Some(hunk.hunk_hash.clone()),
-        tag,
+        label: tag.as_str().to_string(),
+        blocking: tag.blocks(),
         body: body.to_string(),
         snippet: Some(needle.trim().to_string()),
     })?;
@@ -178,7 +178,7 @@ fn add_comments(ws: &ReviewWorkspace) -> DemoResult<()> {
         ws,
         "src/pricing.rs",
         "let reduction",
-        CommentTag::Change,
+        SystemLabel::Change,
         "Use saturating_mul before dividing by 100 to avoid i64 overflow on large order totals.",
     )?;
     ws.store.add_reply(
@@ -193,14 +193,14 @@ fn add_comments(ws: &ReviewWorkspace) -> DemoResult<()> {
         ws,
         "src/pricing.rs",
         "/ 10_000",
-        CommentTag::Question,
+        SystemLabel::Question,
         "Should vat_cents round half-up instead of truncating?",
     )?;
     comment_on(
         ws,
         "web/cart.ts",
         "MAX_DISCOUNT_PERCENT = 100",
-        CommentTag::Nit,
+        SystemLabel::Nit,
         "Share this limit with the server instead of repeating it here.",
     )?;
     Ok(())

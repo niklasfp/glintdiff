@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::autolinks::Autolink;
+use crate::comment_labels::LabelSet;
 use crate::config::{AppConfig, AtlassianBackend, GitHubBackend};
 use crate::error::{CoreError, Result};
 use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
@@ -592,13 +593,62 @@ pub struct SyncReport {
     pub warnings: Vec<String>,
 }
 
+/// The verdict the publish dialog opens with, and why. Only the comments a publish sends
+/// count: the `Open` ones ([`build_publish_request_from_comments`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishDefaults {
+    pub verdict: ReviewVerdict,
+    /// How many of the comments to publish block.
+    pub blocking: usize,
+}
+
+impl PublishDefaults {
+    /// `Request Changes` when a comment to publish blocks, else `Comment`.
+    pub fn for_comments(comments: &[ReviewComment]) -> Self {
+        let blocking = comments
+            .iter()
+            .filter(|c| c.state == CommentState::Open && c.blocking)
+            .count();
+        let verdict = if blocking > 0 {
+            ReviewVerdict::RequestChanges
+        } else {
+            ReviewVerdict::Comment
+        };
+        Self { verdict, blocking }
+    }
+
+    /// Why the dialog chose its verdict: `2 blocking comments`. `None` without one.
+    pub fn reason(&self) -> Option<String> {
+        (self.blocking > 0).then(|| blocking_comments(self.blocking))
+    }
+
+    /// The warning the dialog shows while `verdict` approves a review with blocking comments
+    /// among those it publishes. `None` otherwise.
+    pub fn warning(&self, verdict: ReviewVerdict) -> Option<String> {
+        (verdict == ReviewVerdict::Approve && self.blocking > 0)
+            .then(|| format!("Approving with {} open.", blocking_comments(self.blocking)))
+    }
+}
+
+fn blocking_comments(n: usize) -> String {
+    if n == 1 {
+        "1 blocking comment".to_string()
+    } else {
+        format!("{n} blocking comments")
+    }
+}
+
 /// Builds a [`PublishReviewRequest`] from local `Open` review comments, converting line/range
 /// comments into inline PR comments and rolling file/branch comments into the review summary.
+/// Each body is written with its label in front (`nit: trailing space`), with a
+/// `(blocking)` or `(non-blocking)` decoration where the comment differs from its label's
+/// default in `labels`.
 pub fn build_publish_request_from_comments(
     pr_number: u64,
     verdict: ReviewVerdict,
     summary_body: &str,
     local_comments: &[ReviewComment],
+    labels: &LabelSet,
 ) -> PublishReviewRequest {
     let mut inline = Vec::new();
     let mut general_notes = Vec::new();
@@ -607,7 +657,7 @@ pub fn build_publish_request_from_comments(
         if c.state != CommentState::Open {
             continue;
         }
-        let tagged_body = format!("[{}] {}", c.tag.as_str(), c.body);
+        let tagged_body = labels.written(&c.label, c.blocking, &c.body);
         match (c.anchor_kind, c.path.as_deref(), c.start_line) {
             (AnchorKind::Line | AnchorKind::Range, Some(path), Some(line)) if line > 0 => {
                 inline.push(DraftPrComment {
@@ -774,7 +824,7 @@ pub fn build_atlassian_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::CommentTag;
+    use crate::comment_labels::{CustomLabel, LabelIcon, LabelSet};
 
     #[test]
     fn a_sync_fetches_the_primary_issue_first_and_skips_what_no_provider_knows() {
@@ -872,7 +922,8 @@ mod tests {
                 start_line: Some(12),
                 end_line: Some(12),
                 hunk_hash: None,
-                tag: CommentTag::Blocker,
+                label: "blocker".into(),
+                blocking: true,
                 state: CommentState::Open,
                 body: "Avoid unwrap here".into(),
                 snippet: None,
@@ -890,7 +941,8 @@ mod tests {
                 start_line: None,
                 end_line: None,
                 hunk_hash: None,
-                tag: CommentTag::Nit,
+                label: "nit".into(),
+                blocking: false,
                 state: CommentState::Open,
                 body: "Add usage note".into(),
                 snippet: None,
@@ -908,7 +960,8 @@ mod tests {
                 start_line: Some(5),
                 end_line: Some(5),
                 hunk_hash: None,
-                tag: CommentTag::Change,
+                label: "change".into(),
+                blocking: false,
                 state: CommentState::Resolved,
                 body: "Already resolved".into(),
                 snippet: None,
@@ -924,13 +977,104 @@ mod tests {
             ReviewVerdict::RequestChanges,
             "Overall looking good.",
             &comments,
+            &LabelSet::system(),
         );
         assert_eq!(req.pr_number, 42);
         assert_eq!(req.comments.len(), 1);
         assert_eq!(req.comments[0].line, 12);
-        assert!(req.comments[0].body.contains("[blocker] Avoid unwrap here"));
+        assert_eq!(req.comments[0].body, "blocker: Avoid unwrap here");
         assert!(req.summary_body.contains("Overall looking good."));
-        assert!(req.summary_body.contains("README.md"));
+        assert!(
+            req.summary_body
+                .contains("- `README.md`: nit: Add usage note")
+        );
         assert!(!req.summary_body.contains("Already resolved"));
+    }
+
+    fn line_comment(id: i64, label: &str, blocking: bool, state: CommentState) -> ReviewComment {
+        let now = Utc::now();
+        ReviewComment {
+            id,
+            session_id: 1,
+            path: Some("src/lib.rs".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(id as u32),
+            end_line: Some(id as u32),
+            hunk_hash: None,
+            label: label.into(),
+            blocking,
+            state,
+            body: format!("body {id}"),
+            snippet: None,
+            github_comment_id: None,
+            created_at: now,
+            updated_at: now,
+            replies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_published_body_carries_a_decoration_only_where_blocking_differs_from_the_default() {
+        let labels = LabelSet::with_custom([CustomLabel {
+            name: "security".into(),
+            icon: LabelIcon::Flag,
+            blocking: true,
+        }]);
+        let comments = [
+            line_comment(1, "blocker", false, CommentState::Open),
+            line_comment(2, "change", true, CommentState::Open),
+            line_comment(3, "security", true, CommentState::Open),
+            line_comment(4, "security", false, CommentState::Open),
+            line_comment(5, "typed-in", false, CommentState::Open),
+        ];
+        let req =
+            build_publish_request_from_comments(1, ReviewVerdict::Comment, "", &comments, &labels);
+        let bodies: Vec<_> = req.comments.iter().map(|c| c.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            [
+                "blocker (non-blocking): body 1",
+                "change (blocking): body 2",
+                "security: body 3",
+                "security (non-blocking): body 4",
+                "typed-in: body 5",
+            ]
+        );
+    }
+
+    #[test]
+    fn blocking_comments_to_publish_make_request_changes_the_default_verdict() {
+        let none =
+            PublishDefaults::for_comments(&[line_comment(1, "nit", false, CommentState::Open)]);
+        assert_eq!(none.verdict, ReviewVerdict::Comment);
+        assert_eq!(none.reason(), None);
+        assert_eq!(none.warning(ReviewVerdict::Approve), None);
+
+        // Only open comments are published, so only they count.
+        let comments = [
+            line_comment(1, "blocker", true, CommentState::Open),
+            line_comment(2, "change", true, CommentState::Open),
+            line_comment(3, "blocker", true, CommentState::Addressed),
+            line_comment(4, "blocker", true, CommentState::Resolved),
+            line_comment(5, "blocker", false, CommentState::Open),
+        ];
+        let two = PublishDefaults::for_comments(&comments);
+        assert_eq!(two.verdict, ReviewVerdict::RequestChanges);
+        assert_eq!(two.blocking, 2);
+        assert_eq!(two.reason().as_deref(), Some("2 blocking comments"));
+        assert_eq!(
+            two.warning(ReviewVerdict::Approve).as_deref(),
+            Some("Approving with 2 blocking comments open.")
+        );
+        assert_eq!(two.warning(ReviewVerdict::Comment), None);
+        assert_eq!(two.warning(ReviewVerdict::RequestChanges), None);
+
+        let one = PublishDefaults::for_comments(&comments[..1]);
+        assert_eq!(one.reason().as_deref(), Some("1 blocking comment"));
+        assert_eq!(
+            one.warning(ReviewVerdict::Approve).as_deref(),
+            Some("Approving with 1 blocking comment open.")
+        );
     }
 }

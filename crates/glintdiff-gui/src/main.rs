@@ -143,10 +143,19 @@ fn main() {
         // Headless: serve the review tools over stdio and never open a window.
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
+        let (labels, warnings) = ConfigPaths::resolve()
+            .load()
+            .unwrap_or_default()
+            .comments
+            .label_set();
+        for warning in warnings {
+            eprintln!("warning: {warning}");
+        }
         if let Err(e) = glintdiff_mcp::run_stdio_server(
             &cfg.repo_path,
             cfg.cli_base.as_deref(),
             &cfg.target,
+            &labels,
             std::io::BufReader::new(stdin.lock()),
             stdout.lock(),
         ) {

@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::ast::SyntaxTokenKind;
+use crate::comment_labels::SystemLabel;
 use crate::config::AppConfig;
 use crate::config_paths::ConfigPaths;
 use crate::error::{CoreError, Result};
 use crate::markdown::AlertKind;
-use crate::store::{CommentTag, DerivedStatus};
+use crate::store::DerivedStatus;
 
 /// Curated display ordering of built-in theme identifiers.
 pub const BUILTIN_THEME_IDS: &[&str] = &[
@@ -212,13 +213,20 @@ pub struct StatusPalette {
     pub question: Rgb,
 }
 
-/// Review comment tag colors (`blocker`, `change`, `question`, `nit`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Review comment label colors: the four system labels (`blocker`, `change`, `question`,
+/// `nit`), `custom` for any other label, and optional colours of custom labels by name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagPalette {
     pub blocker: Rgb,
     pub change: Rgb,
     pub question: Rgb,
     pub nit: Rgb,
+    /// The colour of a label that is not a system label and has no colour of its own here.
+    pub custom: Rgb,
+    /// Colours of custom labels by name (`praise = "#…"`). A system label's name here is never
+    /// used: those four have their own slots.
+    #[serde(default, flatten)]
+    pub named: BTreeMap<String, Rgb>,
 }
 
 /// Syntax highlighting palette shared between `SyntaxTokenKind` (TUI) and `rune_kit::syntax` (GUI).
@@ -313,13 +321,20 @@ impl Theme {
         }
     }
 
-    /// Resolves a comment tag badge color.
-    pub const fn tag_color(&self, tag: CommentTag) -> Rgb {
-        match tag {
-            CommentTag::Blocker => self.tags.blocker,
-            CommentTag::Change => self.tags.change,
-            CommentTag::Question => self.tags.question,
-            CommentTag::Nit => self.tags.nit,
+    /// The colour of a comment label: a system label's own slot, then the theme's colour for
+    /// that name, then `custom`.
+    pub fn tag_color(&self, label: &str) -> Rgb {
+        match SystemLabel::from_name(label) {
+            Some(SystemLabel::Blocker) => self.tags.blocker,
+            Some(SystemLabel::Change) => self.tags.change,
+            Some(SystemLabel::Question) => self.tags.question,
+            Some(SystemLabel::Nit) => self.tags.nit,
+            None => self
+                .tags
+                .named
+                .get(label)
+                .copied()
+                .unwrap_or(self.tags.custom),
         }
     }
 
@@ -414,6 +429,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0xc792ea),
@@ -488,6 +505,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0x8839ef),
@@ -562,6 +581,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0xe2b3ff),
@@ -636,6 +657,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0x5b21b6),
@@ -711,6 +734,8 @@ impl Theme {
                 change: Rgb::from_hex(0xf0e442),
                 question: Rgb::from_hex(0xcc79a7),
                 nit: Rgb::from_hex(0x56b4e9),
+                custom: Rgb::from_hex(0x009e73),
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0xcc79a7),
@@ -785,6 +810,8 @@ impl Theme {
                 change: Rgb::from_hex(0x9a6700),
                 question: Rgb::from_hex(0x9e3c78),
                 nit: Rgb::from_hex(0x0072b2),
+                custom: Rgb::from_hex(0x009e73),
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0x9e3c78),
@@ -859,6 +886,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0xcba6f7),
@@ -933,6 +962,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: Rgb::from_hex(0x209fb5),
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0x8839ef),
@@ -1007,6 +1038,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0xbb9af7),
@@ -1081,6 +1114,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.accent,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0x81a1c1),
@@ -1155,6 +1190,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.accent,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0xfb4934),
@@ -1229,6 +1266,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0xff79c6),
@@ -1303,6 +1342,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0x859900),
@@ -1377,6 +1418,8 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                custom: chrome.good,
+                named: BTreeMap::new(),
             },
             syntax: SyntaxPalette {
                 keyword: Rgb::from_hex(0x859900),
@@ -1624,6 +1667,30 @@ pub struct TagPaletteOverride {
     pub change: Option<Rgb>,
     pub question: Option<Rgb>,
     pub nit: Option<Rgb>,
+    pub custom: Option<Rgb>,
+    /// Colours of custom labels by name. A key that is not a label name, or whose value is not
+    /// a colour, is ignored, as unknown keys of a palette always were.
+    #[serde(flatten, deserialize_with = "lenient_named_colours")]
+    pub named: BTreeMap<String, Rgb>,
+}
+
+/// The named label colours of a `[tags]` table: every key whose value is a `"#rrggbb"`
+/// colour. Anything else is left out instead of failing the theme, or the whole settings
+/// file for `[ui.theme_overrides.tags]`.
+fn lenient_named_colours<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, Rgb>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, toml::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let color = Rgb::parse_hex(value.as_str()?).ok()?;
+            Some((key, color))
+        })
+        .collect())
 }
 
 impl TagPaletteOverride {
@@ -1639,6 +1706,14 @@ impl TagPaletteOverride {
         }
         if let Some(v) = self.nit {
             dst.nit = v;
+        }
+        if let Some(v) = self.custom {
+            dst.custom = v;
+        }
+        for (name, color) in &self.named {
+            if crate::comment_labels::is_label_name(name) {
+                dst.named.insert(name.clone(), *color);
+            }
         }
     }
 }
@@ -1852,6 +1927,12 @@ impl ThemeRegistry {
             .unwrap_or_else(Theme::dark);
 
         let mut theme = base.apply_override(ov);
+        // A theme of its own, extending nothing, written before label colours had a
+        // `custom` slot: a label without a colour takes the theme's muted text colour,
+        // rather than the colour of a preset the theme never asked for.
+        if ov.extends.is_none() && ov.tags.custom.is_none() && base_id != id {
+            theme.tags.custom = theme.chrome.muted;
+        }
         theme.id = id.to_string();
         if ov.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
             theme.label = title_case_slug(id);
@@ -2133,6 +2214,105 @@ bg = "#fdf6e3"
         assert_eq!(inline.theme.label, "Solar Inline");
         assert!(!inline.theme.is_dark());
         assert_eq!(inline.theme.chrome.bg, Rgb::from_hex(0xfdf6e3));
+    }
+
+    #[test]
+    fn label_colours_resolve_system_slot_then_named_colour_then_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        // A theme of its own from before label colours had `custom`.
+        std::fs::write(
+            dir.path().join("old.toml"),
+            r##"
+label = "Old"
+
+[chrome]
+muted = "#123456"
+
+[tags]
+blocker = "#ff0000"
+"##,
+        )
+        .unwrap();
+        // A theme that extends a preset inherits the preset's `custom`, and names a colour.
+        std::fs::write(
+            dir.path().join("named.toml"),
+            r##"
+extends = "nord"
+
+[tags]
+praise = "#00ff00"
+nit = "#0000ff"
+"Not A Label" = "#abcdef"
+broken = "green"
+listed = ["#00ff00"]
+"##,
+        )
+        .unwrap();
+        // A file that tweaks a built-in under its own name keeps that theme's `custom`.
+        std::fs::write(
+            dir.path().join("light.toml"),
+            "appearance = \"light\"\n[chrome]\naccent = \"#336699\"\n",
+        )
+        .unwrap();
+        let cfg: AppConfig = toml::from_str(
+            r##"
+[ui.theme_overrides.tags]
+security = "#aa00aa"
+"##,
+        )
+        .unwrap();
+        let reg = ThemeRegistry::load(&cfg, Some(dir.path()));
+        assert!(reg.warnings.is_empty(), "{:?}", reg.warnings);
+
+        let old = reg.resolve("old", true, None).theme;
+        assert_eq!(old.tag_color("blocker"), Rgb::from_hex(0xff0000));
+        assert_eq!(old.tag_color("change"), Theme::dark().tags.change);
+        assert_eq!(old.tags.custom, Rgb::from_hex(0x123456));
+        assert_eq!(old.tag_color("praise"), Rgb::from_hex(0x123456));
+
+        let named = reg
+            .resolve("named", true, cfg.ui.theme_overrides.as_ref())
+            .theme;
+        let nord = Theme::nord();
+        assert_eq!(named.tags.custom, nord.tags.custom);
+        assert_eq!(named.tag_color("praise"), Rgb::from_hex(0x00ff00));
+        assert_eq!(named.tag_color("nit"), Rgb::from_hex(0x0000ff));
+        assert_eq!(named.tag_color("security"), Rgb::from_hex(0xaa00aa));
+        assert_eq!(named.tag_color("other"), nord.tags.custom);
+        assert_eq!(named.tag_color("blocker"), nord.tags.blocker);
+        assert!(!named.tags.named.contains_key("Not A Label"));
+        assert!(!named.tags.named.contains_key("broken"));
+        assert!(!named.tags.named.contains_key("listed"));
+
+        let light = reg.resolve("light", false, None).theme;
+        assert_eq!(light.chrome.accent, Rgb::from_hex(0x336699));
+        assert_eq!(light.tags.custom, Theme::light().tags.custom);
+
+        // Inline overrides without `custom` keep the base theme's.
+        let dark = reg
+            .resolve("dark", true, cfg.ui.theme_overrides.as_ref())
+            .theme;
+        assert_eq!(dark.tags.custom, Theme::dark().tags.custom);
+        assert_eq!(dark.tag_color("security"), Rgb::from_hex(0xaa00aa));
+    }
+
+    #[test]
+    fn every_builtin_preset_has_a_custom_label_colour_apart_from_its_system_ones() {
+        for &id in BUILTIN_THEME_IDS {
+            let t = Theme::builtin(id).unwrap();
+            let system = [t.tags.blocker, t.tags.change, t.tags.question, t.tags.nit];
+            assert!(
+                !system.contains(&t.tags.custom),
+                "{id}: custom label colour equals a system label's"
+            );
+            if id.starts_with("colorblind") || id.starts_with("high-contrast") {
+                for (i, a) in system.iter().enumerate() {
+                    for b in &system[i + 1..] {
+                        assert_ne!(a, b, "{id}: two system label colours are equal");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

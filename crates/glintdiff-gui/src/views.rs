@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use glintdiff_core::classify::TriageBucket;
+use glintdiff_core::comment_labels::{LabelIcon, LabelSet, display_name};
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
@@ -16,7 +17,7 @@ use glintdiff_core::git::{DiffTarget, FlatTreeRow};
 use glintdiff_core::providers::{ReviewVerdict, build_publish_request_from_comments};
 use glintdiff_core::pull_request::review_title;
 use glintdiff_core::references::IssuePin;
-use glintdiff_core::store::{CommentState, CommentTag, DerivedStatus, DiffSide, ReviewComment};
+use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
     Anim, ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, KeyEvent, Phase, PointerEvent,
     ScrollSpec, Spring, Tx, col, el, row, text,
@@ -2195,7 +2196,7 @@ pub(crate) fn render_inline_comment_card(
     syn: &SyntaxTheme,
 ) -> El {
     let cid = c.id;
-    let tag_color = tag_color(c.tag, theme);
+    let tag_color = tag_color(&c.label, theme);
     let mut card = col()
         .key(format!("inline-comment-{cid}"))
         .w_full()
@@ -2213,9 +2214,13 @@ pub(crate) fn render_inline_comment_card(
                     row()
                         .gap(6.0)
                         .center_y()
-                        .child(tag_icon(c.tag, tag_color, theme.ui_semibold(kit).size))
+                        .child(tag_icon(
+                            s.comment_labels.icon(&c.label),
+                            tag_color,
+                            theme.ui_semibold(kit).size,
+                        ))
                         .child(
-                            text(c.tag.label())
+                            text(display_name(&c.label))
                                 .key(format!("inline-comment-tag-{cid}"))
                                 .font(theme.ui_semibold(kit))
                                 .color(tag_color),
@@ -2608,7 +2613,7 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
                     .color(theme.ink),
             ),
         )
-        .child(render_composer_tags(s.composer_tag, theme, kit))
+        .child(render_composer_tags(&s.composer_tag, theme, kit))
         .child(col().key(COMPOSER_INPUT_KEY).w_full().child(input))
         .child(
             row()
@@ -2661,7 +2666,7 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
 /// and outlined in its colour and named in it, each other one a muted word. A press selects that
 /// tag; `Tab` cycles them from the focused field (`composer_key`). The icon tells the tags apart
 /// and the fill and the outline say which is selected, where the colours do not.
-fn render_composer_tags(selected: CommentTag, theme: &GuiTheme, kit: &Kit) -> El {
+fn render_composer_tags(selected: &str, theme: &GuiTheme, kit: &Kit) -> El {
     let mut tags = row()
         .key("composer-tags")
         .role("radiogroup")
@@ -2672,20 +2677,23 @@ fn render_composer_tags(selected: CommentTag, theme: &GuiTheme, kit: &Kit) -> El
         .padding(2.0)
         .radius(6.0)
         .border(1.0, theme.border_subtle);
-    for tag in CommentTag::ALL {
+    let labels = LabelSet::system();
+    for choice in labels.choices() {
+        let tag = choice.name;
         let color = tag_color(tag, theme);
         let on = tag == selected;
+        let name = tag.to_string();
         let mut segment = row()
             .key(composer_tag_key(tag))
             .role("radio")
-            .label(tag.label())
+            .label(display_name(tag))
             .checked(on)
             .px(8.0)
             .py(3.0)
             .gap(5.0)
             .center_y()
             .radius(4.0)
-            .on_press(move |st: &mut AppState| st.composer_tag = tag);
+            .on_press(move |st: &mut AppState| st.composer_tag = name.clone());
         // One weight for every tag, so a change of selection moves none of them.
         let label_font = theme.small(kit);
         segment = if on {
@@ -2693,9 +2701,9 @@ fn render_composer_tags(selected: CommentTag, theme: &GuiTheme, kit: &Kit) -> El
         } else {
             segment.border(1.0, Color::TRANSPARENT)
         }
-        .child(tag_icon(tag, color, label_font.size))
+        .child(tag_icon(choice.icon, color, label_font.size))
         .child(
-            text(tag.label())
+            text(display_name(tag))
                 .key(format!("{}-label", composer_tag_key(tag)))
                 .font(label_font)
                 .color(if on { color } else { theme.muted }),
@@ -2706,26 +2714,27 @@ fn render_composer_tags(selected: CommentTag, theme: &GuiTheme, kit: &Kit) -> El
 }
 
 /// The key of a tag's segment in the composer's row of tags.
-pub(crate) fn composer_tag_key(tag: CommentTag) -> String {
-    format!("composer-tag-{}", tag.as_str())
+pub(crate) fn composer_tag_key(label: &str) -> String {
+    format!("composer-tag-{label}")
 }
 
 /// The icon in a tag's colour that stands before its name, `size` points square: a shape per
 /// tag, so the tags differ by more than their colour. Drawn like the alert icons of a Markdown
 /// preview.
-pub(crate) fn tag_icon(tag: CommentTag, color: Color, size: f32) -> El {
-    rune::icon(tag_icon_of(tag), size)
+pub(crate) fn tag_icon(icon: LabelIcon, color: Color, size: f32) -> El {
+    rune::icon(tag_icon_of(icon), size)
         .color(color)
         .a11y_hidden()
 }
 
 /// The shape of each tag's icon.
-pub(crate) const fn tag_icon_of(tag: CommentTag) -> &'static rune::Icon {
-    match tag {
-        CommentTag::Blocker => &TAG_BLOCKER,
-        CommentTag::Change => &TAG_CHANGE,
-        CommentTag::Question => &TAG_QUESTION,
-        CommentTag::Nit => &TAG_NIT,
+pub(crate) const fn tag_icon_of(icon: LabelIcon) -> &'static rune::Icon {
+    match icon {
+        LabelIcon::Stop => &TAG_BLOCKER,
+        LabelIcon::Pencil => &TAG_CHANGE,
+        LabelIcon::Question => &TAG_QUESTION,
+        LabelIcon::Dot => &TAG_NIT,
+        _ => &TAG_NEUTRAL,
     }
 }
 
@@ -2748,6 +2757,12 @@ static TAG_QUESTION: rune::Icon = crate::markdown_ui::outline_icon!(
 static TAG_NIT: rune::Icon = crate::markdown_ui::outline_icon!(
     "glintdiff-tag-nit",
     r#"<circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="8" r="1.6" fill="currentColor"/>"#
+);
+
+/// A tag outline: a label without an icon of its own.
+static TAG_NEUTRAL: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-neutral",
+    r#"<path d="M2.25 2.25H8.25L13.75 7.75L7.75 13.75L2.25 8.25Z"/><circle cx="5.25" cy="5.25" r="0.75" fill="currentColor"/>"#
 );
 
 fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
@@ -3134,8 +3149,13 @@ fn mount_publish_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
         return;
     };
 
-    let preview =
-        build_publish_request_from_comments(pr.number, s.publish_verdict, "", &s.all_comments);
+    let preview = build_publish_request_from_comments(
+        pr.number,
+        s.publish_verdict,
+        "",
+        &s.all_comments,
+        &s.comment_labels,
+    );
     let verdict_color = match s.publish_verdict {
         ReviewVerdict::Approve => theme.good,
         ReviewVerdict::RequestChanges => theme.crit,
@@ -3901,6 +3921,6 @@ fn derived_status_color(status: DerivedStatus, theme: &GuiTheme) -> Color {
     theme.status_color(status)
 }
 
-pub(crate) fn tag_color(tag: CommentTag, theme: &GuiTheme) -> Color {
-    theme.tag_color(tag)
+pub(crate) fn tag_color(label: &str, theme: &GuiTheme) -> Color {
+    theme.tag_color(label)
 }

@@ -16,6 +16,7 @@ use super::message::{AssistantError, ChatMessage};
 use super::session::{
     AssistantEvent, TurnSummary, load_history, persist_message, run_configured_turn,
 };
+use crate::comment_labels::LabelSet;
 
 /// Everything a background turn needs; it opens its own workspace and store connection.
 #[derive(Clone, Debug)]
@@ -24,6 +25,9 @@ pub struct TurnLaunch {
     pub cli_base: Option<String>,
     pub target: DiffTarget,
     pub config: AssistantConfig,
+    /// The reviewer's comment labels, for the review tools the model API backends run here.
+    /// Agent clients get theirs from the MCP server, which reads them from the settings.
+    pub labels: LabelSet,
     /// Executable and arguments that start the GlintDiff MCP stdio server for this repository
     /// (used by agent clients such as Claude Code).
     pub mcp_command: Vec<String>,
@@ -159,6 +163,7 @@ impl AssistantRunner {
                     let persist = launch.config.persist_history;
                     run_configured_turn(
                         &launch.config,
+                        &launch.labels,
                         &ws,
                         &launch.mcp_command,
                         &mut agent_session,
@@ -315,6 +320,7 @@ mod tests {
                 cli_base: None,
                 target: DiffTarget::BranchAndWorkingTree,
                 config: AssistantConfig::default(),
+                labels: LabelSet::system(),
                 mcp_command: Vec::new(),
                 user_message: ChatMessage::user_text("hi"),
             })

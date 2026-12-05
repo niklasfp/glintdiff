@@ -14,7 +14,7 @@ use glintdiff_core::font_settings;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::providers::PullRequestInfo;
 use glintdiff_core::pull_request::{OpenedPullRequest, PullRequestKey, PullRequestRef};
-use glintdiff_core::store::{CommentTag, ReviewStatus};
+use glintdiff_core::store::ReviewStatus;
 use glintdiff_tui::symbols_view::SymbolFilterMsg;
 use glintdiff_tui::{
     AppModel, ColorSupport, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, Msg,
@@ -426,10 +426,10 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
 
     let _ = update(&mut model, Msg::OpenCommentComposer);
     let tag = |model: &AppModel| match &model.overlay {
-        Overlay::CommentComposer { tag, .. } => *tag,
+        Overlay::CommentComposer { label, .. } => label.clone(),
         other => panic!("expected the comment composer, got {other:?}"),
     };
-    assert_eq!(tag(&model), CommentTag::Change);
+    assert_eq!(tag(&model), "change");
     let tags_line = " Blocker  Change  Question  Nit ";
     let screen = render_to_string(&mut model, 140, 32);
     assert!(screen.contains(tags_line), "{screen}");
@@ -443,7 +443,7 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
         assert!(!style(other).contains(Modifier::BOLD), "{other}");
     }
 
-    // `Tab` cycles in `CommentTag::next` order, and the bold word follows.
+    // `Tab` cycles in the order of the row, and the bold word follows.
     // Without colours the others are dim as well.
     model.set_color_support(ColorSupport::NoColor);
     let buf = draw(&mut model, 140, 32);
@@ -452,16 +452,16 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
     model.set_color_support(ColorSupport::TrueColor);
 
     let _ = update(&mut model, Msg::OverlayTab);
-    assert_eq!(tag(&model), CommentTag::Question);
+    assert_eq!(tag(&model), "question");
     let buf = draw(&mut model, 140, 32);
     assert!(word_style(&buf, tags_line, "Question").contains(Modifier::BOLD));
     assert!(!word_style(&buf, tags_line, "Change").contains(Modifier::BOLD));
-    for expected in [CommentTag::Nit, CommentTag::Blocker, CommentTag::Change] {
+    for expected in ["nit", "blocker", "change"] {
         let _ = update(&mut model, Msg::OverlayTab);
         assert_eq!(tag(&model), expected);
     }
     let _ = update(&mut model, Msg::OverlayTab);
-    assert_eq!(tag(&model), CommentTag::Question);
+    assert_eq!(tag(&model), "question");
 
     for ch in "Why saturate here?".chars() {
         let _ = update(&mut model, Msg::OverlayChar(ch));
@@ -469,7 +469,7 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
     let effects = update(&mut model, Msg::OverlayConfirm);
     apply_effects_sync(effects, &mut model, &mut ws);
     assert_eq!(model.all_comments.len(), 1);
-    assert_eq!(model.all_comments[0].tag, CommentTag::Question);
+    assert_eq!(model.all_comments[0].label, "question");
 
     // The card names the tag the same way, with its state after it.
     let screen = render_to_string(&mut model, 140, 32);
@@ -478,14 +478,15 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
 
     // The stored value, and what a published review prefixes the body with, stay lowercase.
     let stored = ws.store.list_comments(ws.session.id, None).unwrap();
-    assert_eq!(stored[0].tag.as_str(), "question");
+    assert_eq!(stored[0].label, "question");
     let request = glintdiff_core::providers::build_publish_request_from_comments(
         1,
         glintdiff_core::providers::ReviewVerdict::Comment,
         "",
         &stored,
+        &glintdiff_core::comment_labels::LabelSet::system(),
     );
-    assert_eq!(request.comments[0].body, "[question] Why saturate here?");
+    assert_eq!(request.comments[0].body, "question: Why saturate here?");
 }
 
 #[test]
@@ -767,7 +768,7 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
         CiCheck, IssueInfo, LinkedDocument, PrReviewThread, PrThreadComment, PullRequestInfo,
         ReviewVerdict,
     };
-    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
 
     let dir = setup_repo();
     git(dir.path(), &["checkout", "-b", "feat/PROJ-303-review-ui"]);
@@ -843,7 +844,8 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
             start_line: Some(2),
             end_line: Some(2),
             hunk_hash: None,
-            tag: CommentTag::Change,
+            label: "change".into(),
+            blocking: false,
             body: "Add doc comment for saturating_add".into(),
             snippet: None,
         })
@@ -2436,7 +2438,7 @@ fn cursor_row_is_painted_across_every_span_in_all_color_tiers() {
         )
         .unwrap();
         model.inspector_open = false;
-        let t = model.tui_theme;
+        let t = model.tui_theme.clone();
 
         // Navigator: the cursor row is filled edge to edge inside the pane.
         let buf = draw(&mut model, 120, 30);
@@ -2827,7 +2829,7 @@ fn assistant_tab_streams_answers_tool_pills_drafts_and_citations_without_moving_
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use glintdiff_core::assistant::{AssistantError, AssistantEvent, TurnSummary};
     use glintdiff_core::config::AssistantBackend;
-    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
     use glintdiff_tui::runtime::map_key_event;
 
     let dir = setup_repo();
@@ -2961,7 +2963,8 @@ fn assistant_tab_streams_answers_tool_pills_drafts_and_citations_without_moving_
                 start_line: Some(2),
                 end_line: Some(2),
                 hunk_hash: None,
-                tag: CommentTag::Question,
+                label: "question".into(),
+                blocking: false,
                 body: "Should sub saturate too?".into(),
                 snippet: None,
             },
@@ -3017,7 +3020,7 @@ fn assistant_tab_streams_answers_tool_pills_drafts_and_citations_without_moving_
     assert!(model.assistant.proposals.is_empty());
     assert_eq!(model.all_comments.len(), 1);
     assert_eq!(model.all_comments[0].body, "Should sub saturate too?");
-    assert_eq!(model.all_comments[0].tag, CommentTag::Question);
+    assert_eq!(model.all_comments[0].label, "question");
 
     // With no drafts left, Enter jumps to the cited line in the diff.
     model.focus = FocusPane::Inspector;
@@ -3039,7 +3042,8 @@ fn assistant_tab_streams_answers_tool_pills_drafts_and_citations_without_moving_
                 start_line: None,
                 end_line: None,
                 hunk_hash: None,
-                tag: CommentTag::Nit,
+                label: "nit".into(),
+                blocking: false,
                 body: "Rename add?".into(),
                 snippet: None,
             },
@@ -3429,7 +3433,7 @@ fn alerts_in_a_markdown_file_are_titled_callouts_in_the_preview() {
 
     // The bar and the title are in the colour of the kind.
     let buf = draw(&mut model, 120, 50);
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let mut seen = 0;
     for y in 0..buf.area.height {
         let row: String = (0..buf.area.width)
@@ -7002,7 +7006,7 @@ fn a_row_that_keeps_its_counts_while_they_are_computed_again_is_not_marked() {
 
 #[test]
 fn a_hunk_comment_sits_under_the_header_of_the_hunk_whose_hash_it_carries() {
-    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
 
     let dir = setup_repo();
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
@@ -7024,7 +7028,8 @@ fn a_hunk_comment_sits_under_the_header_of_the_hunk_whose_hash_it_carries() {
                 start_line: None,
                 end_line: None,
                 hunk_hash: Some(hash.into()),
-                tag: CommentTag::Question,
+                label: "question".into(),
+                blocking: false,
                 body: body.into(),
                 snippet: None,
             })
@@ -7125,7 +7130,7 @@ fn times_shown(screen: &str, needle: &str) -> usize {
 
 #[test]
 fn a_file_without_lines_lists_its_comments_under_the_notice_and_is_commented_as_a_file() {
-    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
 
     let dir = setup_preview_repo();
     // A text file over the size cap.
@@ -7146,7 +7151,8 @@ fn a_file_without_lines_lists_its_comments_under_the_notice_and_is_commented_as_
                 start_line: Some(1),
                 end_line: Some(1),
                 hunk_hash: None,
-                tag: CommentTag::Nit,
+                label: "nit".into(),
+                blocking: false,
                 body: format!("stored on line 1 of {path}"),
                 snippet: None,
             })
@@ -7236,7 +7242,7 @@ fn setup_two_hunk_repo() -> tempfile::TempDir {
 
 #[test]
 fn a_comment_is_anchored_to_the_line_its_row_belongs_to_never_to_line_1() {
-    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
 
     let dir = setup_two_hunk_repo();
     let (mut ws, mut model) = preview_model(&dir);
@@ -7266,7 +7272,8 @@ fn a_comment_is_anchored_to_the_line_its_row_belongs_to_never_to_line_1() {
                 start_line: line,
                 end_line: line,
                 hunk_hash: hunk.map(|h| hunk_hashes[h].clone()),
-                tag: CommentTag::Change,
+                label: "change".into(),
+                blocking: false,
                 body: body.into(),
                 snippet: None,
             })
@@ -8804,7 +8811,7 @@ fn setup_comment_jump_repo() -> tempfile::TempDir {
 #[test]
 fn enter_on_a_comment_goes_to_its_line_or_says_why_not() {
     use crossterm::event::KeyCode;
-    use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
 
     let dir = setup_comment_jump_repo();
     let (mut ws, model) = preview_model(&dir);
@@ -8834,7 +8841,8 @@ fn enter_on_a_comment_goes_to_its_line_or_says_why_not() {
                 start_line: lines.map(|l| l.0),
                 end_line: lines.map(|l| l.1),
                 hunk_hash,
-                tag: CommentTag::Change,
+                label: "change".into(),
+                blocking: false,
                 body: body.into(),
                 snippet: None,
             })
@@ -9070,4 +9078,87 @@ fn enter_on_a_pull_request_thread_goes_where_it_maps_and_says_why_not() {
     assert_eq!(model.diff_cursor, before);
     let said = model.status_message.clone().unwrap_or_default();
     assert!(said.contains("Line 900"), "{said}");
+}
+
+#[test]
+fn a_comment_label_entry_that_cannot_be_used_is_said_in_the_status_line_at_start() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[comments]\nlabels = [{ name = \"praise\", icon = \"sparkle\" }]\n",
+    )
+    .unwrap();
+    let config = AppConfig::load_from(&cfg_path).unwrap();
+    let model = AppModel::from_workspace(&ws, config, None).unwrap();
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("comments.labels[0] \"praise\": unknown icon \"sparkle\", using the default icon")
+    );
+}
+
+#[test]
+fn a_published_comment_is_written_with_the_configured_labels() {
+    use chrono::Utc;
+    use glintdiff_core::providers::PullRequestInfo;
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    ws.store
+        .upsert_pr_cache(
+            ws.session.id,
+            &PullRequestInfo {
+                provider: "github".into(),
+                number: 7,
+                url: "https://github.com/acme/platform/pull/7".into(),
+                title: "PROJ-1234: Saturate".into(),
+                body: String::new(),
+                base_ref: "main".into(),
+                head_ref: "feature/proj-1234-saturate".into(),
+                state: "open".into(),
+                checks: Vec::new(),
+                threads: Vec::new(),
+                fetched_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    ws.store
+        .add_comment(&NewComment {
+            session_id: ws.session.id,
+            path: Some("src/calc.rs".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(2),
+            end_line: Some(2),
+            hunk_hash: None,
+            label: "security".into(),
+            blocking: true,
+            body: "Check the bounds".into(),
+            snippet: None,
+        })
+        .unwrap();
+
+    // `security` blocks by default here, so its blocking comment needs no decoration.
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[comments]\nlabels = [{ name = \"security\", blocking = true }]\n",
+    )
+    .unwrap();
+    let config = AppConfig::load_from(&cfg_path).unwrap();
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    match &effects[..] {
+        [Effect::PublishPrReview { request }] => {
+            assert_eq!(request.comments.len(), 1);
+            assert_eq!(request.comments[0].body, "security: Check the bounds");
+        }
+        other => panic!("expected PublishPrReview effect, got {other:?}"),
+    }
 }

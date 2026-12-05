@@ -11,6 +11,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use glintdiff_core::assistant::{ChatEntry, QuickAction, ToolStatus};
+use glintdiff_core::comment_labels::display_name;
 
 use crate::links::link_span;
 use crate::state::{AppModel, FocusPane};
@@ -32,18 +33,18 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     let mut selectable: Vec<Line<'static>> = Vec::new();
     for proposal in &chat.proposals {
         selectable.push(Line::from(vec![
-            Span::styled(" ● ", Style::default().fg(t.tag_color(proposal.tag))),
+            Span::styled(" ● ", Style::default().fg(t.tag_color(&proposal.label))),
             Span::styled(
-                format!("{} ", proposal.tag.label()),
+                format!("{} ", display_name(&proposal.label)),
                 Style::default()
-                    .fg(t.tag_color(proposal.tag))
+                    .fg(t.tag_color(&proposal.label))
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 clip(
                     &format!("{}: {}", proposal.location(), one_line(&proposal.body)),
                     // ` ● ` and the space after the label.
-                    width.saturating_sub(proposal.tag.label().len() + 4),
+                    width.saturating_sub(display_name(&proposal.label).len() + 4),
                 ),
                 Style::default().fg(t.ink),
             ),

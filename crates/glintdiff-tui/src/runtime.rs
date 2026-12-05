@@ -971,6 +971,7 @@ fn execute_effects(
                     cli_base: model.cli_base.clone(),
                     target: model.target.clone(),
                     config: model.config.assistant.clone(),
+                    labels: model.config.comments.labels(),
                     mcp_command: mcp_server_command(
                         &exe,
                         &workspace.context.workdir,

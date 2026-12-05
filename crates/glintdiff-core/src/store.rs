@@ -21,12 +21,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::MAX_FILE_BYTES;
 use crate::autolinks::{self, Autolink, ImportStats, Replaced, Upsert};
+use crate::comment_labels::SystemLabel;
 use crate::error::{CoreError, Result};
 use crate::git::{FileStats, STATS_VERSION, StatsKey};
 use crate::providers::{IssueInfo, PullRequestInfo};
 use crate::references::IssuePin;
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 
 /// How long a statement waits for another process that holds the database's write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -208,62 +209,6 @@ impl DiffSide {
     }
 }
 
-/// Comment severity / intent tag (`change` is the default).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommentTag {
-    Blocker,
-    #[default]
-    Change,
-    Question,
-    Nit,
-}
-
-impl CommentTag {
-    /// Every tag, in the order [`Self::next`] cycles through them.
-    pub const ALL: [Self; 4] = [Self::Blocker, Self::Change, Self::Question, Self::Nit];
-
-    /// The stored and published name (`question`). Exports, the MCP tools and the prefix of a
-    /// published review body use this; it never changes for display.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Blocker => "blocker",
-            Self::Change => "change",
-            Self::Question => "question",
-            Self::Nit => "nit",
-        }
-    }
-
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "blocker" => Self::Blocker,
-            "question" => Self::Question,
-            "nit" => Self::Nit,
-            _ => Self::Change,
-        }
-    }
-
-    /// The name both apps show (`Question`): in the composer's row of tags, on a comment card and
-    /// on an assistant draft. Display only.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Blocker => "Blocker",
-            Self::Change => "Change",
-            Self::Question => "Question",
-            Self::Nit => "Nit",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Blocker => Self::Change,
-            Self::Change => Self::Question,
-            Self::Question => Self::Nit,
-            Self::Nit => Self::Blocker,
-        }
-    }
-}
-
 /// Lifecycle state of a review comment (`Open -> Addressed -> Resolved`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -341,7 +286,12 @@ pub struct ReviewComment {
     pub start_line: Option<u32>,
     pub end_line: Option<u32>,
     pub hunk_hash: Option<String>,
-    pub tag: CommentTag,
+    /// The comment's label (`nit`), without the colon. A label that is not configured is
+    /// kept as written ([`crate::comment_labels`]).
+    pub label: String,
+    /// Whether the comment blocks: the label's default when it was written, or what its
+    /// `(blocking)` / `(non-blocking)` decoration said.
+    pub blocking: bool,
     pub state: CommentState,
     pub body: String,
     pub snippet: Option<String>,
@@ -357,7 +307,7 @@ pub struct ReviewComment {
 #[doc(hidden)]
 pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
     let at = DateTime::<Utc>::UNIX_EPOCH;
-    let comment = |id: i64, tag: CommentTag, state: CommentState, body: &str| ReviewComment {
+    let comment = |id: i64, tag: SystemLabel, state: CommentState, body: &str| ReviewComment {
         id,
         session_id: 0,
         path: Some(path.to_string()),
@@ -366,7 +316,8 @@ pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
         start_line: None,
         end_line: None,
         hunk_hash: None,
-        tag,
+        label: tag.as_str().to_string(),
+        blocking: tag.blocks(),
         state,
         body: body.to_string(),
         snippet: None,
@@ -377,7 +328,7 @@ pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
     };
     let mut answered = comment(
         -2,
-        CommentTag::Change,
+        SystemLabel::Change,
         CommentState::Addressed,
         "Please export this at twice the size as well.",
     );
@@ -392,7 +343,7 @@ pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
     vec![
         comment(
             -1,
-            CommentTag::Question,
+            SystemLabel::Question,
             CommentState::Open,
             "Is this the final artwork, or a placeholder?",
         ),
@@ -415,7 +366,8 @@ pub fn sample_markdown_comments(path: &str) -> Vec<ReviewComment> {
         start_line: None,
         end_line: None,
         hunk_hash: None,
-        tag: CommentTag::Change,
+        label: "change".to_string(),
+        blocking: false,
         state: CommentState::Addressed,
         body: SAMPLE_MARKDOWN_COMMENT.to_string(),
         snippet: None,
@@ -448,7 +400,7 @@ pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
                    path: Option<&str>,
                    (anchor_kind, side): (AnchorKind, DiffSide),
                    lines: Option<(u32, u32)>,
-                   tag: CommentTag,
+                   tag: SystemLabel,
                    body: &str| ReviewComment {
         id,
         session_id: 0,
@@ -458,7 +410,8 @@ pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
         start_line: lines.map(|l| l.0),
         end_line: lines.map(|l| l.1),
         hunk_hash: None,
-        tag,
+        label: tag.as_str().to_string(),
+        blocking: tag.blocks(),
         state: CommentState::Open,
         body: body.to_string(),
         snippet: None,
@@ -474,7 +427,7 @@ pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
             Some(path),
             new_line,
             Some((line, line)),
-            CommentTag::Blocker,
+            SystemLabel::Blocker,
             "This can overflow for large inputs.",
         ),
         comment(
@@ -482,7 +435,7 @@ pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
             Some(path),
             (AnchorKind::Range, DiffSide::Old),
             Some((line, line + 2)),
-            CommentTag::Question,
+            SystemLabel::Question,
             "Why did these lines go?",
         ),
         comment(
@@ -490,7 +443,7 @@ pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
             Some(path),
             (AnchorKind::File, DiffSide::New),
             None,
-            CommentTag::Nit,
+            SystemLabel::Nit,
             "The module docs could say what this file is for.",
         ),
         comment(
@@ -498,7 +451,7 @@ pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
             Some("src/removed_since.rs"),
             new_line,
             Some((12, 12)),
-            CommentTag::Change,
+            SystemLabel::Change,
             "The file this was on is not among the changes any more.",
         ),
         comment(
@@ -506,7 +459,7 @@ pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
             None,
             (AnchorKind::Branch, DiffSide::New),
             None,
-            CommentTag::Change,
+            SystemLabel::Change,
             "Split this branch before it is merged.",
         ),
     ]
@@ -531,7 +484,12 @@ pub struct NewComment {
     pub start_line: Option<u32>,
     pub end_line: Option<u32>,
     pub hunk_hash: Option<String>,
-    pub tag: CommentTag,
+    /// The comment's label (`nit`), without the colon. A label that is not configured is
+    /// kept as written ([`crate::comment_labels`]).
+    pub label: String,
+    /// Whether the comment blocks: the label's default when it was written, or what its
+    /// `(blocking)` / `(non-blocking)` decoration said.
+    pub blocking: bool,
     pub body: String,
     pub snippet: Option<String>,
 }
@@ -579,7 +537,12 @@ pub struct CommentProposal {
     pub start_line: Option<u32>,
     pub end_line: Option<u32>,
     pub hunk_hash: Option<String>,
-    pub tag: CommentTag,
+    /// The comment's label (`nit`), without the colon. A label that is not configured is
+    /// kept as written ([`crate::comment_labels`]).
+    pub label: String,
+    /// Whether the comment blocks: the label's default when it was written, or what its
+    /// `(blocking)` / `(non-blocking)` decoration said.
+    pub blocking: bool,
     pub body: String,
     pub snippet: Option<String>,
     pub author_name: String,
@@ -815,6 +778,8 @@ impl ReviewStore {
             ) WITHOUT ROWID;
             ",
         )?;
+
+        add_label_columns(&conn)?;
 
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -1215,6 +1180,7 @@ impl ReviewStore {
 
     /// Creates a new review comment and returns the persisted `ReviewComment`.
     pub fn add_comment(&self, input: &NewComment) -> Result<ReviewComment> {
+        let label = stored_label(&input.label)?;
         let body = input.body.trim();
         if body.is_empty() {
             return Err(CoreError::InvalidOperation(
@@ -1225,8 +1191,8 @@ impl ReviewStore {
         let now_str = now.to_rfc3339();
         self.conn.execute(
             "INSERT INTO review_comments
-                (session_id, path, anchor_kind, side, start_line, end_line, hunk_hash, tag, state, body, snippet, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10, ?11, ?11)",
+                (session_id, path, anchor_kind, side, start_line, end_line, hunk_hash, tag, state, body, snippet, created_at, updated_at, label, blocking)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10, ?11, ?11, ?12, ?13)",
             params![
                 input.session_id,
                 input.path,
@@ -1235,10 +1201,12 @@ impl ReviewStore {
                 input.start_line,
                 input.end_line,
                 input.hunk_hash,
-                input.tag.as_str(),
+                legacy_tag(&label),
                 body,
                 input.snippet,
-                now_str
+                now_str,
+                label,
+                input.blocking
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -1251,7 +1219,8 @@ impl ReviewStore {
             start_line: input.start_line,
             end_line: input.end_line,
             hunk_hash: input.hunk_hash.clone(),
-            tag: input.tag,
+            label,
+            blocking: input.blocking,
             state: CommentState::Open,
             body: body.to_string(),
             snippet: input.snippet.clone(),
@@ -1343,13 +1312,15 @@ impl ReviewStore {
         let mut comments = Vec::new();
         let sql = if path_filter.is_some() {
             "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
-                    tag, state, body, snippet, github_comment_id, created_at, updated_at
+                    COALESCE(label, tag), state, body, snippet, github_comment_id, created_at,
+                    updated_at, blocking
              FROM review_comments
              WHERE session_id = ?1 AND path = ?2
              ORDER BY COALESCE(start_line, 0) ASC, id ASC"
         } else {
             "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
-                    tag, state, body, snippet, github_comment_id, created_at, updated_at
+                    COALESCE(label, tag), state, body, snippet, github_comment_id, created_at,
+                    updated_at, blocking
              FROM review_comments
              WHERE session_id = ?1
              ORDER BY path ASC, COALESCE(start_line, 0) ASC, id ASC"
@@ -1357,6 +1328,8 @@ impl ReviewStore {
 
         let mut stmt = self.conn.prepare(sql)?;
         let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ReviewComment> {
+            let label: String = row.get(8)?;
+            let blocking = stored_blocking(&label, row.get(15)?);
             Ok(ReviewComment {
                 id: row.get(0)?,
                 session_id: row.get(1)?,
@@ -1366,7 +1339,8 @@ impl ReviewStore {
                 start_line: row.get(5)?,
                 end_line: row.get(6)?,
                 hunk_hash: row.get(7)?,
-                tag: CommentTag::parse(&row.get::<_, String>(8)?),
+                label,
+                blocking,
                 state: CommentState::parse(&row.get::<_, String>(9)?),
                 body: row.get(10)?,
                 snippet: row.get(11)?,
@@ -1423,6 +1397,7 @@ impl ReviewStore {
         input: &NewComment,
         author_name: &str,
     ) -> Result<CommentProposal> {
+        let label = stored_label(&input.label)?;
         let body = input.body.trim();
         if body.is_empty() {
             return Err(CoreError::InvalidOperation(
@@ -1434,8 +1409,8 @@ impl ReviewStore {
         self.conn.execute(
             "INSERT INTO comment_proposals
                 (session_id, path, anchor_kind, side, start_line, end_line, hunk_hash, tag, body,
-                 snippet, author_name, state, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?12)",
+                 snippet, author_name, state, created_at, updated_at, label, blocking)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?12, ?13, ?14)",
             params![
                 input.session_id,
                 input.path,
@@ -1444,11 +1419,13 @@ impl ReviewStore {
                 input.start_line,
                 input.end_line,
                 input.hunk_hash,
-                input.tag.as_str(),
+                legacy_tag(&label),
                 body,
                 input.snippet,
                 author_name,
-                now_str
+                now_str,
+                label,
+                input.blocking
             ],
         )?;
         Ok(CommentProposal {
@@ -1460,7 +1437,8 @@ impl ReviewStore {
             start_line: input.start_line,
             end_line: input.end_line,
             hunk_hash: input.hunk_hash.clone(),
-            tag: input.tag,
+            label,
+            blocking: input.blocking,
             body: body.to_string(),
             snippet: input.snippet.clone(),
             author_name: author_name.to_string(),
@@ -1478,12 +1456,14 @@ impl ReviewStore {
         pending_only: bool,
     ) -> Result<Vec<CommentProposal>> {
         let sql = if pending_only {
-            "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash, tag,
-                    body, snippet, author_name, state, comment_id, created_at
+            "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
+                    COALESCE(label, tag), body, snippet, author_name, state, comment_id,
+                    created_at, blocking
              FROM comment_proposals WHERE session_id = ?1 AND state = 'pending' ORDER BY id ASC"
         } else {
-            "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash, tag,
-                    body, snippet, author_name, state, comment_id, created_at
+            "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
+                    COALESCE(label, tag), body, snippet, author_name, state, comment_id,
+                    created_at, blocking
              FROM comment_proposals WHERE session_id = ?1 ORDER BY id ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -1502,7 +1482,8 @@ impl ReviewStore {
             .conn
             .query_row(
                 "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
-                        tag, body, snippet, author_name, state, comment_id, created_at
+                        COALESCE(label, tag), body, snippet, author_name, state, comment_id,
+                        created_at, blocking
                  FROM comment_proposals WHERE id = ?1",
                 params![proposal_id],
                 map_proposal_row,
@@ -1525,7 +1506,8 @@ impl ReviewStore {
             start_line: proposal.start_line,
             end_line: proposal.end_line,
             hunk_hash: proposal.hunk_hash,
-            tag: proposal.tag,
+            label: proposal.label,
+            blocking: proposal.blocking,
             body: proposal.body,
             snippet: proposal.snippet,
         })?;
@@ -2062,6 +2044,66 @@ fn upsert_autolink_in(conn: &Connection, link: &Autolink) -> Result<Upsert> {
     }
 }
 
+/// Gives the two tables of comments their `label` and `blocking` columns when they do not
+/// have them yet, and fills them in for the rows written before: the label is what `tag`
+/// says, and a comment blocks when that is `blocker`. `tag` stays and is still written,
+/// because an older version of GlintDiff may use the same database at the same time.
+fn add_label_columns(conn: &Connection) -> Result<()> {
+    for table in ["review_comments", "comment_proposals"] {
+        let has_label = conn
+            .prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'label'"
+            ))?
+            .exists([])?;
+        if has_label {
+            continue;
+        }
+        // Immediate: the write lock is taken (waiting out `busy_timeout`) before anything is
+        // read, so a process that added the columns meanwhile is seen and not raced. A
+        // deferred transaction that reads first fails at once when another one wrote since.
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        // Another process may have added them between the check and the transaction.
+        let raced = tx
+            .prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'label'"
+            ))?
+            .exists([])?;
+        if !raced {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN label TEXT;
+                 ALTER TABLE {table} ADD COLUMN blocking INTEGER;
+                 UPDATE {table} SET label = tag, blocking = (tag = 'blocker') WHERE label IS NULL;"
+            ))?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// The label `label` is stored as: checked to be a label, so that nothing but a label is
+/// ever written.
+fn stored_label(label: &str) -> Result<String> {
+    match crate::comment_labels::label_name_problem(label) {
+        None => Ok(label.to_string()),
+        Some(problem) => Err(CoreError::InvalidOperation(format!(
+            "invalid comment label '{label}': {problem}"
+        ))),
+    }
+}
+
+/// What the `tag` column of a row with `label` holds. Versions before labels read only that
+/// column and know the four system labels, so any other label is `change` for them.
+fn legacy_tag(label: &str) -> &'static str {
+    SystemLabel::from_name(label).map_or("change", SystemLabel::as_str)
+}
+
+/// Whether a stored comment with `label` blocks. A row written by a version before labels has
+/// no `blocking` value and blocks when its label is `blocker`, as it did then.
+fn stored_blocking(label: &str, blocking: Option<bool>) -> bool {
+    blocking.unwrap_or_else(|| SystemLabel::from_name(label).is_some_and(SystemLabel::blocks))
+}
+
 fn map_proposal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommentProposal> {
     Ok(CommentProposal {
         id: row.get(0)?,
@@ -2072,7 +2114,8 @@ fn map_proposal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommentProposal
         start_line: row.get(5)?,
         end_line: row.get(6)?,
         hunk_hash: row.get(7)?,
-        tag: CommentTag::parse(&row.get::<_, String>(8)?),
+        blocking: stored_blocking(&row.get::<_, String>(8)?, row.get(15)?),
+        label: row.get(8)?,
         body: row.get(9)?,
         snippet: row.get(10)?,
         author_name: row.get(11)?,
@@ -2463,19 +2506,157 @@ fn parse_ts(s: &str) -> DateTime<Utc> {
 mod tests {
     use super::*;
 
+    /// The tables of comments as a version before labels created them.
+    const V1_COMMENT_TABLES: &str = "
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta VALUES ('schema_version', '1');
+        CREATE TABLE review_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            branch_name TEXT NOT NULL UNIQUE,
+            base_ref_override TEXT,
+            merge_base_oid TEXT,
+            last_head_oid TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO review_sessions (id, branch_name, created_at, updated_at)
+            VALUES (1, 'feature/proj-1234-labels', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        CREATE TABLE review_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            path TEXT, anchor_kind TEXT NOT NULL, side TEXT NOT NULL,
+            start_line INTEGER, end_line INTEGER, hunk_hash TEXT,
+            tag TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL, snippet TEXT,
+            github_comment_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE comment_proposals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            path TEXT, anchor_kind TEXT NOT NULL, side TEXT NOT NULL,
+            start_line INTEGER, end_line INTEGER, hunk_hash TEXT,
+            tag TEXT NOT NULL, body TEXT NOT NULL, snippet TEXT,
+            author_name TEXT NOT NULL, state TEXT NOT NULL, comment_id INTEGER,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+    ";
+
+    fn insert_v1_comment(conn: &Connection, tag: &str, body: &str) {
+        conn.execute(
+            "INSERT INTO review_comments
+                (session_id, path, anchor_kind, side, tag, state, body, created_at, updated_at)
+             VALUES (1, 'src/lib.rs', 'file', 'new', ?1, 'open', ?2,
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            params![tag, body],
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn comment_tags_show_a_sentence_case_label_and_keep_their_stored_names() {
-        // `ALL` is the order `Tab` cycles in.
-        for (i, tag) in CommentTag::ALL.iter().enumerate() {
-            assert_eq!(tag.next(), CommentTag::ALL[(i + 1) % CommentTag::ALL.len()]);
+    fn comments_stored_before_labels_read_as_labels_and_keep_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(V1_COMMENT_TABLES).unwrap();
+            for tag in ["blocker", "change", "question", "nit"] {
+                insert_v1_comment(&conn, tag, &format!("a {tag}"));
+            }
+            conn.execute(
+                "INSERT INTO comment_proposals
+                    (session_id, anchor_kind, side, tag, body, author_name, state, created_at,
+                     updated_at)
+                 VALUES (1, 'file', 'new', 'blocker', 'proposed', 'assistant', 'pending',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
         }
-        let labels: Vec<_> = CommentTag::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, ["Blocker", "Change", "Question", "Nit"]);
-        let stored: Vec<_> = CommentTag::ALL.iter().map(|t| t.as_str()).collect();
-        assert_eq!(stored, ["blocker", "change", "question", "nit"]);
-        for tag in CommentTag::ALL {
-            assert_eq!(CommentTag::parse(tag.as_str()), tag);
-        }
+
+        let store = ReviewStore::open(&db_path).unwrap();
+        let comments = store.list_comments(1, None).unwrap();
+        let read: Vec<_> = comments
+            .iter()
+            .map(|c| (c.label.as_str(), c.blocking, c.body.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("blocker", true, "a blocker"),
+                ("change", false, "a change"),
+                ("question", false, "a question"),
+                ("nit", false, "a nit"),
+            ]
+        );
+        let proposals = store.list_comment_proposals(1, false).unwrap();
+        assert_eq!(
+            (proposals[0].label.as_str(), proposals[0].blocking),
+            ("blocker", true)
+        );
+
+        // A version before labels, still running on the same database, writes only `tag`:
+        // its rows read with that label and the blocking it had then.
+        insert_v1_comment(&store.conn, "blocker", "from an older version");
+        insert_v1_comment(&store.conn, "nit", "also from an older version");
+        let comments = store.list_comments(1, None).unwrap();
+        let late: Vec<_> = comments[4..]
+            .iter()
+            .map(|c| (c.label.as_str(), c.blocking))
+            .collect();
+        assert_eq!(late, [("blocker", true), ("nit", false)]);
+
+        // Opening again changes nothing.
+        drop(store);
+        let store = ReviewStore::open(&db_path).unwrap();
+        assert_eq!(store.list_comments(1, None).unwrap(), comments);
+    }
+
+    #[test]
+    fn a_custom_label_is_stored_as_written_and_older_versions_read_it_as_change() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store
+            .ensure_session("feature/proj-1234-labels", None, None)
+            .unwrap();
+        let comment = store
+            .add_comment(&NewComment {
+                session_id: session.id,
+                path: Some("src/lib.rs".into()),
+                anchor_kind: AnchorKind::File,
+                side: DiffSide::New,
+                start_line: None,
+                end_line: None,
+                hunk_hash: None,
+                label: "praise".into(),
+                blocking: true,
+                body: "Nice and small.".into(),
+                snippet: None,
+            })
+            .unwrap();
+        let read = store.list_comments(session.id, None).unwrap();
+        assert_eq!(read, [comment]);
+        assert_eq!((read[0].label.as_str(), read[0].blocking), ("praise", true));
+        let tag: String = store
+            .conn
+            .query_row("SELECT tag FROM review_comments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tag, "change");
+
+        let refused = store.add_comment(&NewComment {
+            label: "Not A Label".into(),
+            ..NewComment {
+                session_id: session.id,
+                path: None,
+                anchor_kind: AnchorKind::Branch,
+                side: DiffSide::New,
+                start_line: None,
+                end_line: None,
+                hunk_hash: None,
+                label: String::new(),
+                blocking: false,
+                body: "x".into(),
+                snippet: None,
+            }
+        });
+        assert!(refused.is_err());
     }
 
     #[test]
@@ -2554,7 +2735,8 @@ mod tests {
             start_line: Some(42),
             end_line: Some(42),
             hunk_hash: Some("hh1".into()),
-            tag: CommentTag::Blocker,
+            label: "blocker".into(),
+            blocking: true,
             body: "  Token expiry is never checked.  ".into(),
             snippet: Some("+let exp = token.exp;".into()),
         };
@@ -2575,7 +2757,7 @@ mod tests {
 
         let comment = store.accept_comment_proposal(first.id).unwrap();
         assert_eq!(comment.state, CommentState::Open);
-        assert_eq!(comment.tag, CommentTag::Blocker);
+        assert_eq!(comment.label, "blocker");
         assert_eq!(comment.start_line, Some(42));
         assert!(store.accept_comment_proposal(first.id).is_err());
 
@@ -2787,7 +2969,8 @@ mod tests {
                 start_line: Some(42),
                 end_line: Some(42),
                 hunk_hash: Some("hh1".into()),
-                tag: CommentTag::Blocker,
+                label: "blocker".into(),
+                blocking: true,
                 body: "Missing bounds check on token expiry".into(),
                 snippet: Some("+let exp = token.exp;".into()),
             })
@@ -3149,7 +3332,8 @@ mod tests {
                     start_line: None,
                     end_line: None,
                     hunk_hash: None,
-                    tag: CommentTag::Change,
+                    label: "change".into(),
+                    blocking: false,
                     body: body.to_string(),
                     snippet: None,
                 })

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::comment_labels::LabelSet;
 use crate::config_paths::ConfigPaths;
 use crate::error::{CoreError, Result};
 use crate::preview::PreviewDefaults;
@@ -127,8 +128,40 @@ pub struct AppConfig {
     pub atlassian: AtlassianConfig,
     pub assistant: AssistantConfig,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// Review comments (`[comments]`): the custom labels.
+    #[serde(skip_serializing_if = "CommentsConfig::is_empty")]
+    pub comments: CommentsConfig,
     /// Inline named custom themes (`[themes.<name>]`) extending built-in presets.
     pub themes: BTreeMap<String, ThemeOverride>,
+}
+
+/// `[comments]`: the custom comment labels, after the four system labels.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommentsConfig {
+    /// `labels = [{ name = "praise", icon = "star", blocking = false }, …]`, kept as written:
+    /// an entry is read, and left out with a warning when it cannot be used, by
+    /// [`CommentsConfig::label_set`], so one bad entry never stops the settings from loading.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<toml::Value>,
+}
+
+impl CommentsConfig {
+    /// Whether nothing is configured: the four system labels only.
+    pub fn is_empty(&self) -> bool {
+        self.labels.is_empty()
+    }
+
+    /// The labels of the composer's row, and a warning for each entry that is left out or
+    /// changed ([`LabelSet::from_config`]).
+    pub fn label_set(&self) -> (LabelSet, Vec<String>) {
+        LabelSet::from_config(&self.labels)
+    }
+
+    /// The labels of the composer's row, without the warnings.
+    pub fn labels(&self) -> LabelSet {
+        self.label_set().0
+    }
 }
 
 /// External editor / IDE launch preferences (`e` key).
@@ -2481,5 +2514,51 @@ line_height = 1.5
         assert!(saved.contains("[diff.preview]"), "{saved}");
         let back: AppConfig = toml::from_str(&saved).unwrap();
         assert_eq!(back.diff.preview, cfg.diff.preview);
+    }
+
+    #[test]
+    fn comment_labels_load_with_invalid_entries_skipped_and_round_trip() {
+        use crate::comment_labels::LabelIcon;
+
+        let missing: AppConfig = toml::from_str("[ui]\ntheme = \"dark\"\n").unwrap();
+        let (labels, warnings) = missing.comments.label_set();
+        assert_eq!(labels, LabelSet::system());
+        assert!(warnings.is_empty());
+        assert!(!toml::to_string(&missing).unwrap().contains("[comments]"));
+
+        let cfg: AppConfig = toml::from_str(
+            r#"
+            [comments]
+            labels = [
+              { name = "praise", icon = "star" },
+              { name = "blocker", icon = "flag" },
+              { name = "security", icon = "lightbulb", blocking = true },
+              42,
+            ]
+            "#,
+        )
+        .unwrap();
+        let (labels, warnings) = cfg.comments.label_set();
+        let custom: Vec<_> = labels
+            .custom()
+            .iter()
+            .map(|c| (c.name.as_str(), c.icon, c.blocking))
+            .collect();
+        assert_eq!(
+            custom,
+            [
+                ("praise", LabelIcon::Star, false),
+                ("security", LabelIcon::Lightbulb, true)
+            ]
+        );
+        // The entry named after a system label changes nothing about it.
+        assert_eq!(labels.icon("blocker"), LabelIcon::Stop);
+        assert!(labels.default_blocking("blocker"));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+
+        // Saving keeps every entry as written, also those that are left out when read.
+        let saved = toml::to_string(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(back.comments, cfg.comments);
     }
 }

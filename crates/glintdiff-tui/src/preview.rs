@@ -560,7 +560,7 @@ fn markdown_source(model: &AppModel) -> Option<&str> {
 }
 
 fn render_markdown(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, inner: Rect) {
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     if model.preview.doc.is_none() {
         let doc = markdown_source(model)
             .map(parse_markdown_file)
@@ -678,7 +678,7 @@ struct Panel {
 }
 
 fn render_pictures(model: &mut AppModel, frame: &mut Frame<'_>, inner: Rect) {
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let muted = Style::default().fg(t.muted);
     let change = match model.main_view_mode {
         MainViewMode::Diff => model

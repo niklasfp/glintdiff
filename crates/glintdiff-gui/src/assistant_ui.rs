@@ -6,6 +6,7 @@
 
 use glintdiff_core::assistant::{ChatEntry, QuickAction, ToolStatus};
 use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
+use glintdiff_core::comment_labels::display_name;
 use glintdiff_core::config::SecretStatus;
 use glintdiff_core::store::DiffSide;
 use rune::{Cursor, El, Tx, col, el, row, text};
@@ -260,15 +261,15 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                             .gap(6.0)
                             .center_y()
                             .child(crate::views::tag_icon(
-                                proposal.tag,
-                                tag_color(proposal.tag, theme),
+                                s.comment_labels.icon(&proposal.label),
+                                tag_color(&proposal.label, theme),
                                 theme.ui_semibold(kit).size,
                             ))
                             .child(
-                                text(proposal.tag.label())
+                                text(display_name(&proposal.label))
                                     .key(format!("assistant-proposal-tag-{id}"))
                                     .font(theme.ui_semibold(kit))
-                                    .color(tag_color(proposal.tag, theme)),
+                                    .color(tag_color(&proposal.label, theme)),
                             )
                             .child(
                                 col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(

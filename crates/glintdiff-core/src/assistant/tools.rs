@@ -9,12 +9,13 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
+use crate::comment_labels::{
+    DEFAULT_LABEL, LabelSet, SystemLabel, label_name_problem, parse_label_prefix,
+};
 use crate::diff::{DiffHunk, DiffLineKind, DiffOptions, FileDiff};
 use crate::git::{DiffTarget, FileChangeStat, SubmoduleChange};
 use crate::pull_request::review_branch;
-use crate::store::{
-    AnchorKind, AuthorKind, CommentState, CommentTag, DerivedStatus, DiffSide, NewComment,
-};
+use crate::store::{AnchorKind, AuthorKind, CommentState, DerivedStatus, DiffSide, NewComment};
 use crate::{FocusedFileView, ReviewWorkspace, ReviewedFileEntry};
 
 /// Upper bound for one tool result, so a single call cannot flood the model's context.
@@ -43,8 +44,33 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
-/// The tool definitions exposed to assistants and MCP clients, in a stable order.
+/// The tool definitions exposed to assistants and MCP clients, in a stable order, for the four
+/// system labels. The names and order never depend on the labels.
 pub fn review_tool_specs() -> Vec<ToolSpec> {
+    review_tool_specs_for(&LabelSet::system())
+}
+
+/// What the `label` argument of `propose_review_comment` says: the labels of `labels`, which
+/// of them block, and that another word is kept as a label of its own.
+fn label_description(labels: &LabelSet) -> String {
+    let names: Vec<String> = labels
+        .choices()
+        .map(|c| {
+            if c.blocking {
+                format!("{} (blocking)", c.name)
+            } else {
+                c.name.to_string()
+            }
+        })
+        .collect();
+    format!(
+        "The comment's label (default {DEFAULT_LABEL}). The reviewer's labels: {}. Another lowercase word (a-z, then a-z, 0-9 or '-', at most 24 characters) is kept as a label of its own.",
+        names.join(", ")
+    )
+}
+
+/// [`review_tool_specs`] with the labels of `labels` listed where a tool takes one.
+pub fn review_tool_specs_for(labels: &LabelSet) -> Vec<ToolSpec> {
     let path_prop = json!({
         "type": "string",
         "description": "Repo-relative file path, e.g. src/lib.rs"
@@ -140,10 +166,18 @@ pub fn review_tool_specs() -> Vec<ToolSpec> {
                         "enum": ["new", "old"],
                         "description": "Whether line numbers refer to the new version (default) or the old one"
                     },
+                    "label": {
+                        "type": "string",
+                        "description": label_description(labels)
+                    },
+                    "blocking": {
+                        "type": "boolean",
+                        "description": "Whether the comment blocks the pull request; by default its label decides"
+                    },
                     "tag": {
                         "type": "string",
                         "enum": ["blocker", "change", "question", "nit"],
-                        "description": "Severity of the comment (default change)"
+                        "description": "Older name of label, for the four built-in labels only; label wins when both are given"
                     },
                     "body": { "type": "string", "description": "The comment text" }
                 }
@@ -212,6 +246,7 @@ pub struct ReviewTools<'a> {
     agent_name: String,
     entries: OnceCell<Vec<ReviewedFileEntry>>,
     repo_files: OnceCell<HashSet<String>>,
+    labels: LabelSet,
 }
 
 impl<'a> ReviewTools<'a> {
@@ -222,7 +257,20 @@ impl<'a> ReviewTools<'a> {
             agent_name: agent_name.into(),
             entries: OnceCell::new(),
             repo_files: OnceCell::new(),
+            labels: LabelSet::system(),
         }
+    }
+
+    /// The reviewer's labels, for the tool definitions and what a proposal without a
+    /// `blocking` argument blocks by default. Without them, the four system labels.
+    pub fn with_labels(mut self, labels: LabelSet) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    /// The tool definitions, with the reviewer's labels.
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        review_tool_specs_for(&self.labels)
     }
 
     /// Runs the named tool. `Ok` holds the result text (JSON or a rendered diff); `Err` holds a
@@ -566,6 +614,63 @@ impl<'a> ReviewTools<'a> {
         to_pretty(&json!({ "comments": filtered }))
     }
 
+    /// The label, blocking and body of a proposal. `label` wins over the older `tag`; without
+    /// either, a label prefix at the start of the body (`nit: …`) is taken from it, as the
+    /// composer does; without that, `change`. A label that is not configured is kept as
+    /// written, like one a person types; a word that is not a label is refused.
+    fn proposal_label(&self, args: &Value, body: String) -> Result<(String, bool, String), String> {
+        let blocking_arg = match args.get("blocking") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err("blocking must be true or false".to_string()),
+        };
+        let named = match (args.get("label"), args.get("tag")) {
+            (Some(label), _) if !label.is_null() => {
+                let label = label
+                    .as_str()
+                    .ok_or_else(|| "label must be a string".to_string())?;
+                if let Some(problem) = label_name_problem(label) {
+                    return Err(format!("Invalid label '{label}': {problem}"));
+                }
+                Some(label.to_string())
+            }
+            (_, Some(tag)) if !tag.is_null() => {
+                let tag = tag.as_str().unwrap_or_default();
+                match SystemLabel::from_name(tag) {
+                    Some(system) => Some(system.as_str().to_string()),
+                    None => {
+                        return Err(format!(
+                            "Unknown tag '{tag}'; use blocker, change, question, or nit, or give a label instead"
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
+        let (label, prefix_blocking, body) = match named {
+            // A body that starts with the label it was given would be written with it twice.
+            Some(label) => match parse_label_prefix(&body) {
+                Some(prefix) if prefix.label == label && !prefix.rest.trim().is_empty() => {
+                    let rest = prefix.rest.to_string();
+                    (label, prefix.blocking, rest)
+                }
+                _ => (label, None, body),
+            },
+            None => match parse_label_prefix(&body) {
+                Some(prefix) if !prefix.rest.trim().is_empty() => (
+                    prefix.label.to_string(),
+                    prefix.blocking,
+                    prefix.rest.to_string(),
+                ),
+                _ => (DEFAULT_LABEL.to_string(), None, body),
+            },
+        };
+        let blocking = blocking_arg
+            .or(prefix_blocking)
+            .unwrap_or_else(|| self.labels.default_blocking(&label));
+        Ok((label, blocking, body))
+    }
+
     fn propose_review_comment(&self, args: &Value) -> Result<String, String> {
         let path = required_path(args)?;
         let body = required_text(args, "body")?;
@@ -574,17 +679,7 @@ impl<'a> ReviewTools<'a> {
             "old" => DiffSide::Old,
             other => return Err(format!("Unknown side '{other}'; use new or old")),
         };
-        let tag = match args.get("tag").and_then(Value::as_str).unwrap_or("change") {
-            "blocker" => CommentTag::Blocker,
-            "change" => CommentTag::Change,
-            "question" => CommentTag::Question,
-            "nit" => CommentTag::Nit,
-            other => {
-                return Err(format!(
-                    "Unknown tag '{other}'; use blocker, change, question, or nit"
-                ));
-            }
-        };
+        let (label, blocking, body) = self.proposal_label(args, body)?;
         // A submodule pointer has no lines: a comment on it is about the row as a whole.
         let has_lines = !self
             .changed_stat(&path)
@@ -637,7 +732,8 @@ impl<'a> ReviewTools<'a> {
                     start_line,
                     end_line,
                     hunk_hash,
-                    tag,
+                    label,
+                    blocking,
                     body,
                     snippet,
                 },
@@ -1222,6 +1318,77 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_takes_a_label_the_older_tag_or_a_prefix_of_its_body() {
+        use crate::comment_labels::{CustomLabel, LabelIcon};
+
+        let (_dir, ws) = fixture();
+        let labels = LabelSet::with_custom([CustomLabel {
+            name: "security".into(),
+            icon: LabelIcon::Flag,
+            blocking: true,
+        }]);
+        let tools = ReviewTools::new(&ws, "assistant").with_labels(labels);
+        let propose = |args: Value| tools.call("propose_review_comment", &args);
+        let path = "src/lib.rs";
+
+        propose(json!({"path": path, "label": "security", "body": "Escape this."})).unwrap();
+        propose(json!({"path": path, "label": "praise", "body": "Neat."})).unwrap();
+        propose(json!({"path": path, "tag": "nit", "body": "Spacing."})).unwrap();
+        propose(json!({"path": path, "tag": "nit", "label": "question", "body": "Why?"})).unwrap();
+        propose(json!({"path": path, "body": "change (blocking): Fix the bound."})).unwrap();
+        propose(json!({"path": path, "body": "Note: just text."})).unwrap();
+        propose(json!({"path": path, "label": "blocker", "blocking": false, "body": "Later."}))
+            .unwrap();
+        propose(json!({"path": path, "label": "nit", "body": "nit: Twice."})).unwrap();
+        propose(json!({"path": path, "label": "nit", "body": "question: Kept."})).unwrap();
+        let read: Vec<_> = ws
+            .store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.label, p.blocking, p.body))
+            .collect();
+        let expected = [
+            ("security", true, "Escape this."),
+            ("praise", false, "Neat."),
+            ("nit", false, "Spacing."),
+            ("question", false, "Why?"),
+            ("change", true, "Fix the bound."),
+            ("change", false, "Note: just text."),
+            ("blocker", false, "Later."),
+            ("nit", false, "Twice."),
+            ("nit", false, "question: Kept."),
+        ];
+        assert_eq!(read.len(), expected.len());
+        for (got, want) in read.iter().zip(expected) {
+            assert_eq!((got.0.as_str(), got.1, got.2.as_str()), want);
+        }
+
+        let err = propose(json!({"path": path, "label": "Not Valid", "body": "x"})).unwrap_err();
+        assert!(err.contains("lowercase word"), "{err}");
+        let err = propose(json!({"path": path, "label": "x", "blocking": "yes", "body": "x"}))
+            .unwrap_err();
+        assert!(err.contains("blocking must be true or false"), "{err}");
+
+        let specs = tools.specs();
+        let schema = &specs
+            .iter()
+            .find(|s| s.name == "propose_review_comment")
+            .unwrap()
+            .input_schema;
+        let described = schema["properties"]["label"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            described.contains("blocker (blocking), change, question, nit, security (blocking)"),
+            "{described}"
+        );
+        let names: Vec<_> = specs.iter().map(|s| s.name).collect();
+        let system: Vec<_> = review_tool_specs().iter().map(|s| s.name).collect();
+        assert_eq!(names, system);
+    }
+
+    #[test]
     fn symbols_comments_and_proposals_respect_the_human_owned_lifecycle() {
         let (_dir, ws) = fixture();
         let tools = ReviewTools::new(&ws, "assistant");
@@ -1264,7 +1431,7 @@ mod tests {
             .list_comment_proposals(ws.session.id, true)
             .unwrap();
         assert_eq!(proposals.len(), 1);
-        assert_eq!(proposals[0].tag, CommentTag::Blocker);
+        assert_eq!(proposals[0].label, "blocker");
         assert_eq!(proposals[0].author_name, "assistant");
         assert_eq!(proposals[0].snippet.as_deref(), Some("+    3"));
         assert!(proposals[0].hunk_hash.is_some());

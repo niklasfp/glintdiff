@@ -725,7 +725,13 @@ fn publishing_from_a_pull_request_review_targets_that_pull_request_and_the_commi
         .unwrap()
         .pull_request
         .unwrap();
-    let request = build_publish_request_from_comments(pr.number, ReviewVerdict::Comment, "", &[]);
+    let request = build_publish_request_from_comments(
+        pr.number,
+        ReviewVerdict::Comment,
+        "",
+        &[],
+        &glintdiff_core::comment_labels::LabelSet::system(),
+    );
     assert_eq!(request.commit_id, None);
     let sent = ws.pinned_publish_request(&request);
     assert_eq!(sent.pr_number, 1);

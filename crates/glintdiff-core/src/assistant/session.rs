@@ -13,7 +13,8 @@ use crate::store::ReviewStore;
 use super::anthropic::INVALID_JSON_KEY;
 use super::backend::{AssistantBackend, BackendEvent, TurnRequest, build_backend};
 use super::message::{AssistantError, ChatMessage, ContentPart, Role, StopReason, Usage};
-use super::tools::{ReviewTools, describe_tool_call, review_tool_specs};
+use super::tools::{ReviewTools, describe_tool_call};
+use crate::comment_labels::LabelSet;
 
 /// Name recorded on proposals and replies written by the in-app assistant.
 pub const ASSISTANT_AUTHOR: &str = "assistant";
@@ -96,6 +97,7 @@ pub struct TurnSummary {
 #[allow(clippy::too_many_arguments)]
 pub fn run_configured_turn(
     config: &AssistantConfig,
+    labels: &LabelSet,
     ws: &ReviewWorkspace,
     mcp_command: &[String],
     agent_session: &mut Option<String>,
@@ -127,7 +129,7 @@ pub fn run_configured_turn(
         ),
         BackendKind::Off | BackendKind::Anthropic | BackendKind::OpenAi => {
             let mut backend = build_backend(config)?;
-            let tools = ReviewTools::new(ws, ASSISTANT_AUTHOR);
+            let tools = ReviewTools::new(ws, ASSISTANT_AUTHOR).with_labels(labels.clone());
             run_turn(
                 backend.as_mut(),
                 &tools,
@@ -155,7 +157,7 @@ pub fn run_turn(
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(AssistantEvent),
 ) -> Result<TurnSummary, AssistantError> {
-    let specs = review_tool_specs();
+    let specs = tools.specs();
     let mut summary = TurnSummary::default();
     let mut retried_without_thinking = false;
     let mut round = 0u32;
@@ -467,7 +469,10 @@ mod tests {
             on_event: &mut dyn FnMut(BackendEvent<'_>),
         ) -> Result<TurnOutput, AssistantError> {
             assert_eq!(request.system, SYSTEM_PROMPT);
-            assert_eq!(request.tools.len(), review_tool_specs().len());
+            assert_eq!(
+                request.tools.len(),
+                crate::assistant::review_tool_specs().len()
+            );
             self.seen.push(request.messages.to_vec());
             let next = self.script.pop_front().expect("unexpected backend call")?;
             let text = next.message.text();

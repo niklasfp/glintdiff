@@ -9,10 +9,11 @@ use ratatui::widgets::{
 };
 
 use glintdiff_core::ast::{SyntaxSpan, SyntaxTokenKind};
+use glintdiff_core::comment_labels::{LabelSet, display_name};
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
-use glintdiff_core::store::{CommentState, CommentTag, DiffSide, ReviewComment};
+use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
 
 use crate::assistant_view::{render_assistant_prompt, render_assistant_tab};
 use crate::comment_view;
@@ -29,7 +30,7 @@ use crate::theme::TuiTheme;
 /// Renders the entire GlintDiff TUI frame in $O(\text{viewport})$ time.
 pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
     let area = frame.area();
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     // Image areas are reserved anew by every frame that shows a picture preview.
     model.preview.image_slots.clear();
     // So are links: the renderers register the ones this frame shows.
@@ -232,7 +233,7 @@ fn render_workspace(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Files;
     let title = match model.nav_scope {
         NavScope::AllFiles => format!(" Files [All Files · {}] ", model.repo_files.len()),
@@ -444,7 +445,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Diff;
     let side_by_side = model.diff_layout.effective_side_by_side_with_min(
         area.width.saturating_sub(2),
@@ -984,9 +985,10 @@ pub(crate) fn build_highlighted_code_spans(
 /// The composer's tags on one line, in the order `Tab` cycles them: the selected one bold in
 /// its colour, the others in the muted colour (dim without colours). Bold tells them apart
 /// without colour.
-fn composer_tag_line(selected: CommentTag, t: &TuiTheme) -> Line<'static> {
-    let mut spans = Vec::with_capacity(CommentTag::ALL.len() * 2);
-    for tag in CommentTag::ALL {
+fn composer_tag_line(selected: &str, labels: &LabelSet, t: &TuiTheme) -> Line<'static> {
+    let mut spans = Vec::new();
+    for choice in labels.choices() {
+        let tag = choice.name;
         spans.push(Span::raw(" "));
         let style = if tag == selected {
             Style::default()
@@ -1001,7 +1003,7 @@ fn composer_tag_line(selected: CommentTag, t: &TuiTheme) -> Line<'static> {
                 style
             }
         };
-        spans.push(Span::styled(tag.label(), style));
+        spans.push(Span::styled(display_name(tag), style));
         spans.push(Span::raw(" "));
     }
     Line::from(spans)
@@ -1010,7 +1012,7 @@ fn composer_tag_line(selected: CommentTag, t: &TuiTheme) -> Line<'static> {
 /// The heading of a comment card: its tag and state. The body and the replies are rows of
 /// their own under it.
 fn render_inline_comment(comment: &ReviewComment, t: &TuiTheme, width: u16) -> Line<'static> {
-    let tag_color = t.tag_color(comment.tag);
+    let tag_color = t.tag_color(&comment.label);
     let state_color = match comment.state {
         CommentState::Open => t.warn,
         CommentState::Addressed => t.info,
@@ -1019,7 +1021,7 @@ fn render_inline_comment(comment: &ReviewComment, t: &TuiTheme, width: u16) -> L
     let line = Line::from(vec![
         Span::styled("  ● ", Style::default().fg(tag_color).bg(t.comment_bg)),
         Span::styled(
-            comment.tag.label(),
+            display_name(&comment.label),
             Style::default()
                 .fg(tag_color)
                 .bg(t.comment_bg)
@@ -1125,7 +1127,7 @@ enum CardRow<'a> {
 /// cursor rests on, then its body and its replies as Markdown. Each body was laid out once
 /// for the panel's width; only the rows in view are built.
 fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, body: Rect) {
-    let t = model.tui_theme;
+    let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Inspector;
     let viewport = usize::from(body.height);
     if viewport == 0 {
@@ -1219,11 +1221,11 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                             ""
                         };
                         let line = Line::from(vec![
-                            Span::styled(" ● ", Style::default().fg(t.tag_color(c.tag))),
+                            Span::styled(" ● ", Style::default().fg(t.tag_color(&c.label))),
                             Span::styled(
-                                format!("{} ", c.tag.label()),
+                                format!("{} ", display_name(&c.label)),
                                 Style::default()
-                                    .fg(t.tag_color(c.tag))
+                                    .fg(t.tag_color(&c.label))
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
@@ -1574,7 +1576,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         Overlay::CommentComposer {
             path,
             start_line,
-            tag,
+            label,
             body,
             ..
         } => {
@@ -1583,7 +1585,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 (Some(p), None) => p.clone(),
                 _ => "branch".to_string(),
             };
-            let tag_color = t.tag_color(*tag);
+            let tag_color = t.tag_color(label);
             let block = Block::default()
                 .title(format!(
                     " New Review Comment @ {anchor} (Tab: tag, Enter: save, Esc: cancel) "
@@ -1592,7 +1594,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 .style(t.surface_style())
                 .border_style(Style::default().fg(tag_color));
             let lines = vec![
-                composer_tag_line(*tag, t),
+                composer_tag_line(label, &LabelSet::system(), t),
                 Line::raw(""),
                 Line::from(vec![
                     Span::raw(" "),
