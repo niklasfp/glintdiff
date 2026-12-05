@@ -1880,7 +1880,8 @@ impl AppState {
             extract_line_identifiers(&focused.stat.path, &focused.blobs.new_text);
     }
 
-    /// Updates live `⌘`/`Ctrl` modifier state and lazily prepares interactive identifier spans.
+    /// Updates live `⌘` (macOS) / `Ctrl` modifier state and lazily prepares interactive
+    /// identifier spans.
     pub fn set_nav_modifier_held(&mut self, held: bool) {
         if self.nav_modifier_held == held {
             return;
@@ -4519,6 +4520,13 @@ fn register_desktop_identity() {
     // button and Alt+Tab show the default window icon.
     #[cfg(target_os = "windows")]
     rune::set_app_icon_resource(WINDOWS_ICON_RESOURCE);
+}
+
+/// The window's `App::on_modifiers` hook: identifiers can be clicked to go to their
+/// definition while the platform's primary modifier is held, `⌘` on macOS and `Ctrl`
+/// elsewhere. On macOS a Control-click is a secondary click, so `Ctrl` alone does nothing there.
+pub fn nav_modifiers(s: &mut AppState, mods: rune::Mods, _: &mut Tx) {
+    s.set_nav_modifier_held(mods.primary());
 }
 
 /// Builds the `rune::AppSpec` for `glintdiff-gui` and registers the app's desktop identity, which

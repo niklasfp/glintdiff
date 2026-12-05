@@ -107,7 +107,7 @@ pub fn syntax_theme(theme: &GuiTheme, kit: &Kit) -> SyntaxTheme {
         .with_weight(Syntax::Heading, theme.fonts.code_bold_weight)
 }
 
-/// Renders one line of code that is not a change (a line of the Source view or of a peek)
+/// Renders one line of code that is not a change and cannot be clicked (a line of a peek)
 /// with `rune_kit::syntax` token spans and intra-line emphasis.
 pub fn diff_code_el(
     line: &str,
@@ -216,7 +216,8 @@ fn code_el(
 }
 
 /// Renders one diff source line with syntax spans, intra-line emphasis, and interactive
-/// `⌘+Click` / `Ctrl+Click` identifier links (with modifier-hover underline & pointer affordance).
+/// `⌘+Click` (macOS) / `Ctrl+Click` (elsewhere) identifier links (with modifier-hover underline
+/// & pointer affordance).
 /// `rows_stamp` is `AppState::main_rows_stamp` of the rows the line is drawn for: a click that
 /// arrives after the file in the pane was replaced does nothing. `line_changed` is whether the
 /// line is an added or removed one, for the note of a line that is not drawn to its end.
@@ -254,7 +255,7 @@ pub fn diff_code_el_interactive(
     // Only what is drawn of the line can be pressed.
     let line = &line[..cut.map_or(line.len(), |cut| cut.shown_bytes)];
 
-    // Only attach per-identifier `Link` hit-boxes while `⌘`/`Ctrl` is held so normal file
+    // Only attach per-identifier `Link` hit-boxes while `⌘` (macOS) / `Ctrl` is held so normal file
     // navigation and scrolling pay zero link-layout or focus-stop overhead on large diffs.
     if !nav_modifier_held || identifiers.is_empty() {
         return el;
@@ -279,7 +280,7 @@ pub fn diff_code_el_interactive(
             let link_id = format!("{side_tag}:{ln}:{}", id.start_byte);
             let link = Link::new(id.start_byte..id.end_byte, link_id)
                 .hover(hover_paint)
-                .help(format!("⌘/Ctrl+Click to go to `{}`", id.name));
+                .help(format!("{NAV_CLICK} to go to `{}`", id.name));
             el = el.link(link);
             attached = true;
         }
@@ -293,7 +294,7 @@ pub fn diff_code_el_interactive(
                 {
                     s.active_diff_cursor = Some((clicked_side, clicked_line, Some(col_byte)));
                     let mods = tx.mods();
-                    if mods.cmd || mods.ctrl || s.nav_modifier_held {
+                    if mods.primary() || s.nav_modifier_held {
                         s.trigger_code_nav(
                             clicked_line,
                             Some(col_byte),
@@ -309,6 +310,14 @@ pub fn diff_code_el_interactive(
 
     el
 }
+
+/// The click that goes to a definition, as the help of an identifier names it: on macOS a
+/// Control-click is a secondary click, so only `⌘` goes there.
+pub const NAV_CLICK: &str = if cfg!(target_os = "macos") {
+    "⌘+Click"
+} else {
+    "Ctrl+Click"
+};
 
 fn parse_ident_link_id(id: &str) -> Option<(DiffSide, u32, usize)> {
     let mut parts = id.split(':');

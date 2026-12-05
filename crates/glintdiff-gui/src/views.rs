@@ -1813,16 +1813,22 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
             )
             .child(
                 col().grow(1.0).min_w(0.0).child(
-                    diff_code_el(
+                    diff_code_el_interactive(
                         line_text,
                         hl,
                         &[],
+                        source_line_identifiers(s, &sv.path, line_no),
+                        DiffSide::New,
+                        Some(line_no),
+                        false,
+                        s.nav_modifier_held,
+                        stamp,
+                        theme,
                         syn,
                         theme.ink,
                         theme.bg,
                         theme.mono(kit),
                     )
-                    .key(crate::copy_ui::CODE_NEW_KEY)
                     .selection_color(kit.selection())
                     .on_secondary_press(crate::copy_ui::code_menu),
                 ),
@@ -1932,6 +1938,22 @@ fn render_hunk_header(
 }
 
 /// The highlights or identifiers of line `line` (1-based) in a per-line table.
+/// The identifiers a `⌘`/`Ctrl`+click can go to on line `line` of the Source view of `path`.
+/// Go to definition reads the new side of the focused diff, so only the Source view of the
+/// selected changed file, whose lines are that side's, has any.
+fn source_line_identifiers<'a>(
+    s: &'a AppState,
+    path: &str,
+    line: u32,
+) -> &'a [glintdiff_core::ast::LineIdentifier] {
+    let of_this_file = s.focused.as_ref().is_some_and(|f| f.stat.path == path)
+        && s.selected_path.as_deref() == Some(path);
+    if !of_this_file {
+        return &[];
+    }
+    of_line(&s.new_identifiers, Some(line))
+}
+
 fn of_line<T>(per_line: &[Vec<T>], line: Option<u32>) -> &[T] {
     line.and_then(|n| per_line.get(n.saturating_sub(1) as usize))
         .map(Vec::as_slice)

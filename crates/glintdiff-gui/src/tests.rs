@@ -468,10 +468,10 @@ accent = "#88c0d0"
     assert_ne!(rt.state.resolved_theme(true).id, before);
 }
 
-#[test]
-fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path();
+/// A repository for code navigation on branch `feat/gui-nav`: `src/app.rs` and `src/calc.rs`
+/// are changed (`add_tax` on line 5 of `src/app.rs` is defined in `src/calc.rs`), and
+/// `format_total` on line 7 is defined in the unchanged `src/utils.rs`.
+fn code_nav_repo(repo: &Path) -> GuiConfig {
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .args(args)
@@ -526,14 +526,19 @@ fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
     )
     .unwrap();
 
-    let cfg = GuiConfig {
+    GuiConfig {
         repo_path: repo.to_path_buf(),
         cli_base: None,
         target: DiffTarget::BranchAndWorkingTree,
         cli_theme: None,
         open_pr: None,
-    };
-    let mut state = AppState::from_config(cfg, false);
+    }
+}
+
+#[test]
+fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
     state.select_file("src/app.rs");
     let mut rt = runtime(state, true);
 
@@ -629,6 +634,117 @@ fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
         Some(("src/calc.rs", 2))
     );
     assert!(rt.state.pending_scroll_key.is_some());
+}
+
+/// A runtime with the hooks of the window that matter to code navigation: its keys, and the
+/// modifier input that `main.rs` gives `App::on_modifiers`.
+fn window_runtime_with_modifiers(state: AppState) -> Runtime<AppState> {
+    let mut rt = rune::App::new(crate::app_spec(|| unreachable!("the state is given")))
+        .init(move || state)
+        .on_modifiers(crate::nav_modifiers)
+        .headless_runtime((1320.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+/// Holds or lets go of modifiers as the window reports them, and runs the frames that show it.
+fn hold_modifiers(rt: &mut Runtime<AppState>, mods: Mods) {
+    rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+/// Opens the Source view of `path` with `o`, as the reader does.
+fn open_source_with_o(rt: &mut Runtime<AppState>, path: &str) {
+    rt.update(|s, _| s.select_file(path));
+    settle(rt);
+    if rt.state.main_view_mode != crate::MainViewMode::Source {
+        window_key(rt, Key::Text("o".into()), plain());
+        settle(rt);
+    }
+    assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
+    assert_eq!(
+        rt.state.source_view.as_ref().map(|sv| sv.path.as_str()),
+        Some(path)
+    );
+}
+
+/// Presses identifier `name` on line `line` of the Source view while the primary modifier is
+/// held.
+fn click_source_identifier(rt: &mut Runtime<AppState>, line: u32, name: &str) {
+    let id = rt
+        .state
+        .new_identifiers
+        .get(line as usize - 1)
+        .and_then(|ids| ids.iter().find(|i| i.name == name))
+        .unwrap_or_else(|| panic!("`{name}` on line {line}"))
+        .clone();
+    let (x, y) = rt
+        .find(&format!("n:{line}:{}", id.start_byte))
+        .unwrap_or_else(|| panic!("a link on `{name}` in the Source view"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+#[test]
+fn cmd_click_in_the_source_view_jumps_to_a_changed_file_and_peeks_into_an_unchanged_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::from_config(code_nav_repo(dir.path()), false);
+    let mut rt = window_runtime_with_modifiers(state);
+    open_source_with_o(&mut rt, "src/app.rs");
+    let primary = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+
+    // Nothing can be pressed until the modifier is held.
+    assert!(rt.find("n:5:12").is_none());
+    #[cfg(target_os = "macos")]
+    {
+        // A Control-click is a secondary click on macOS: Control alone links nothing.
+        hold_modifiers(
+            &mut rt,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        assert!(!rt.state.nav_modifier_held);
+    }
+
+    // `add_tax` on line 5 is defined in `src/calc.rs`, which the review changes: a jump.
+    hold_modifiers(&mut rt, primary);
+    assert!(rt.state.nav_modifier_held);
+    click_source_identifier(&mut rt, 5, "add_tax");
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/calc.rs"));
+    assert_eq!(
+        rt.state
+            .highlighted_line
+            .as_ref()
+            .map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/calc.rs", 2))
+    );
+    assert!(rt.state.peek_snippet.is_none());
+
+    // `format_total` on line 7 is defined in `src/utils.rs`, which it does not: a peek.
+    hold_modifiers(&mut rt, Mods::default());
+    open_source_with_o(&mut rt, "src/app.rs");
+    hold_modifiers(&mut rt, primary);
+    click_source_identifier(&mut rt, 7, "format_total");
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/utils.rs")
+    );
+    assert!(rt.find("peek-definition-dialog").is_some());
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
+
+    // Letting go of the modifier takes the links away again.
+    window_key(&mut rt, Key::Escape, plain());
+    hold_modifiers(&mut rt, Mods::default());
+    assert!(!rt.state.nav_modifier_held);
+    assert!(rt.find(&format!("n:7:{}", 4)).is_none());
 }
 
 #[test]
