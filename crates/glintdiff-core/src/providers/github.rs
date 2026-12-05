@@ -22,10 +22,10 @@ use crate::config::{GitHubConfig, McpServerConfig, resolve_secret_spec};
 use crate::error::{CoreError, Result};
 use crate::mcp_client::{McpClient, McpToolInfo};
 use crate::providers::{
-    CiCheck, DiscussionCut, IssueInfo, IssueTrackerProvider, MAX_CONVERSATION_COMMENTS,
-    MAX_REVIEW_SUMMARIES, MAX_REVIEW_THREADS, MAX_THREAD_COMMENTS, PrDiscussion, PrReviewSummary,
-    PrReviewThread, PrThreadComment, PublishReviewRequest, PullRequestInfo, PullRequestLookup,
-    PullRequestProvider, ReviewState, ReviewVerdict,
+    CiCheck, IssueInfo, IssueTrackerProvider, MAX_CONVERSATION_COMMENTS, MAX_REVIEW_SUMMARIES,
+    MAX_REVIEW_THREADS, MAX_THREAD_COMMENTS, PrDiscussion, PrReviewSummary, PrReviewThread,
+    PrThreadComment, PublishReviewRequest, PullRequestInfo, PullRequestLookup, PullRequestProvider,
+    ReviewState, ReviewVerdict,
 };
 use crate::references::{clip_at_word, github_issue_number};
 use crate::store::DiffSide;
@@ -38,11 +38,15 @@ const GRAPHQL_PAGE: usize = 100;
 const REST_PAGE: usize = 100;
 /// The most review comments read over REST, which lists them flat across all threads.
 const MAX_REST_REVIEW_COMMENTS: usize = 5000;
+/// The most pages of one list read over REST without a GitHub login. GitHub allows an
+/// anonymous client 60 requests an hour; opening a pull request takes a few besides these.
+const ANONYMOUS_REST_PAGES: usize = 3;
 
-/// The fields of a review comment read over GraphQL.
+/// The fields of a review comment read over GraphQL. Its diff hunk is read once per thread,
+/// from the first comment (`firstComment` in [`THREADS_QUERY`]).
 macro_rules! comment_fields {
     () => {
-        "id url body createdAt author { login } diffHunk pullRequestReview { databaseId }"
+        "id url body createdAt author { login } pullRequestReview { databaseId }"
     };
 }
 
@@ -54,6 +58,7 @@ const THREADS_QUERY: &str = concat!(
             nodes {
                 id isResolved isOutdated path line originalLine diffSide
                 viewerCanResolve viewerCanUnresolve
+                firstComment: comments(first: 1) { nodes { diffHunk } }
                 comments(first: 100) {
                     totalCount
                     pageInfo { hasNextPage endCursor }
@@ -398,16 +403,62 @@ impl GitHubRestProvider {
     }
 
     /// Reads the review threads and the rest of a pull request's discussion, each up to its
-    /// cap. GraphQL first when there is a token, because only it says which threads are
-    /// resolved and who may resolve them; REST otherwise, or when GraphQL fails. What cannot be
-    /// read is left empty: the discussion never keeps a pull request from opening.
+    /// cap. Each part (threads, review summaries, conversation) is read on its own: GraphQL
+    /// first when there is a token, because only it says which threads are resolved and who
+    /// may resolve them, and REST when there is none or GraphQL fails. A part that cannot be
+    /// read either way is marked unread ([`PrDiscussion::unread`]), and whoever caches the
+    /// pull request keeps what an earlier fetch read of it. The discussion never keeps a pull
+    /// request from opening.
     fn fetch_discussion(&self, pr_number: u64) -> (Vec<PrReviewThread>, PrDiscussion) {
-        if self.token.is_some()
-            && let Ok(read) = self.fetch_discussion_graphql(pr_number)
-        {
-            return read;
+        let graphql = self.token.is_some();
+        let mut discussion = PrDiscussion::default();
+
+        let threads = graphql
+            .then(|| self.graphql_threads(pr_number))
+            .and_then(Result::ok)
+            .map(Ok)
+            .unwrap_or_else(|| self.rest_threads(pr_number));
+        let threads = match threads {
+            Ok((threads, threads_cut, long_threads)) => {
+                discussion.cut.threads = threads_cut;
+                discussion.cut.long_threads = long_threads;
+                threads
+            }
+            Err(_) => {
+                discussion.unread.threads = true;
+                Vec::new()
+            }
+        };
+
+        let reviews = graphql
+            .then(|| self.graphql_reviews(pr_number))
+            .and_then(Result::ok)
+            .map(Ok)
+            .unwrap_or_else(|| self.rest_reviews(pr_number));
+        match reviews {
+            Ok((reviews, cut)) => {
+                discussion.reviews = reviews;
+                discussion.cut.reviews = cut;
+            }
+            Err(_) => discussion.unread.reviews = true,
         }
-        self.fetch_discussion_rest(pr_number)
+
+        let conversation = graphql
+            .then(|| self.graphql_conversation(pr_number))
+            .and_then(Result::ok)
+            .map(Ok)
+            .unwrap_or_else(|| self.rest_conversation(pr_number));
+        match conversation {
+            Ok((conversation, cut)) => {
+                discussion.conversation = conversation;
+                discussion.cut.conversation = cut;
+            }
+            Err(_) => discussion.unread.conversation = true,
+        }
+        let cut = &mut discussion.cut;
+        // Without a login, a list stops at the page budget long before its cap.
+        cut.anonymous = !graphql && (cut.threads || cut.reviews || cut.conversation);
+        (threads, discussion)
     }
 
     /// Runs a GraphQL query, failing on an answer that carries errors.
@@ -426,7 +477,9 @@ impl GitHubRestProvider {
     }
 
     /// Reads the nodes of the connection at `connection` (a JSON pointer into the answer) page
-    /// by page, at most `cap` of them. Returns them with whether there were more.
+    /// by page, at most `cap` of them. Returns them with whether there were more. A page that
+    /// says there are more but brings nothing new (no nodes, or the cursor of the page before)
+    /// ends the reading as a cut rather than asking for it again.
     fn graphql_pages(
         &self,
         query: &str,
@@ -435,6 +488,7 @@ impl GitHubRestProvider {
         cap: usize,
     ) -> Result<(Vec<Value>, bool)> {
         let mut nodes = Vec::new();
+        let mut cursors: Vec<String> = Vec::new();
         loop {
             variables["first"] = json!(cap.saturating_sub(nodes.len()).clamp(1, GRAPHQL_PAGE));
             let resp = self.graphql(query, &variables)?;
@@ -446,6 +500,7 @@ impl GitHubRestProvider {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let empty = page.is_empty();
             nodes.extend(page);
             let more = conn
                 .pointer("/pageInfo/hasNextPage")
@@ -456,32 +511,39 @@ impl GitHubRestProvider {
                 nodes.truncate(cap);
                 return Ok((nodes, cut));
             }
+            if !more {
+                return Ok((nodes, false));
+            }
             let cursor = conn.pointer("/pageInfo/endCursor").and_then(Value::as_str);
-            match (more, cursor) {
-                (true, Some(cursor)) => variables["after"] = json!(cursor),
-                _ => return Ok((nodes, false)),
+            match cursor {
+                Some(cursor) if !empty && !cursors.iter().any(|c| c == cursor) => {
+                    cursors.push(cursor.to_string());
+                    variables["after"] = json!(cursor);
+                }
+                // More, but nothing to go on: what was read is all there is to have.
+                _ => return Ok((nodes, true)),
             }
         }
     }
 
-    fn fetch_discussion_graphql(
-        &self,
-        pr_number: u64,
-    ) -> Result<(Vec<PrReviewThread>, PrDiscussion)> {
-        let vars = json!({
+    fn graphql_vars(&self, pr_number: u64) -> Value {
+        json!({
             "owner": self.repo.owner,
             "repo": self.repo.repo,
             "number": pr_number,
-        });
-        let mut cut = DiscussionCut::default();
+        })
+    }
 
+    /// The review threads over GraphQL, with whether the thread cap cut them and how many
+    /// threads the comment cap cut.
+    fn graphql_threads(&self, pr_number: u64) -> Result<(Vec<PrReviewThread>, bool, u32)> {
         let (thread_nodes, threads_cut) = self.graphql_pages(
             THREADS_QUERY,
-            vars.clone(),
+            self.graphql_vars(pr_number),
             "/data/repository/pullRequest/reviewThreads",
             MAX_REVIEW_THREADS,
         )?;
-        cut.threads = threads_cut;
+        let mut long_threads = 0;
         let mut threads = Vec::with_capacity(thread_nodes.len());
         for node in &thread_nodes {
             let mut thread = graphql_thread(node);
@@ -514,11 +576,10 @@ impl GitHubRestProvider {
             }
             comment_nodes.truncate(MAX_THREAD_COMMENTS);
             if long {
-                cut.long_threads += 1;
+                long_threads += 1;
             }
-            thread.diff_hunk = comment_nodes
-                .first()
-                .and_then(|c| c.get("diffHunk"))
+            thread.diff_hunk = node
+                .pointer("/firstComment/nodes/0/diffHunk")
                 .and_then(Value::as_str)
                 .map(str::to_string);
             thread.comments = comment_nodes.iter().map(graphql_comment).collect();
@@ -529,15 +590,17 @@ impl GitHubRestProvider {
                 .filter(|&n| n as usize > thread.comments.len());
             threads.push(thread);
         }
+        Ok((threads, threads_cut, long_threads))
+    }
 
-        let (review_nodes, reviews_cut) = self.graphql_pages(
+    fn graphql_reviews(&self, pr_number: u64) -> Result<(Vec<PrReviewSummary>, bool)> {
+        let (nodes, cut) = self.graphql_pages(
             REVIEWS_QUERY,
-            vars.clone(),
+            self.graphql_vars(pr_number),
             "/data/repository/pullRequest/reviews",
             MAX_REVIEW_SUMMARIES,
         )?;
-        cut.reviews = reviews_cut;
-        let reviews = review_nodes
+        let reviews = nodes
             .iter()
             .filter_map(|node| {
                 review_summary(
@@ -548,33 +611,39 @@ impl GitHubRestProvider {
                 )
             })
             .collect();
+        Ok((reviews, cut))
+    }
 
-        let (conversation_nodes, conversation_cut) = self.graphql_pages(
+    fn graphql_conversation(&self, pr_number: u64) -> Result<(Vec<PrThreadComment>, bool)> {
+        let (nodes, cut) = self.graphql_pages(
             CONVERSATION_QUERY,
-            vars,
+            self.graphql_vars(pr_number),
             "/data/repository/pullRequest/comments",
             MAX_CONVERSATION_COMMENTS,
         )?;
-        cut.conversation = conversation_cut;
-        let conversation = conversation_nodes.iter().map(graphql_comment).collect();
-
-        Ok((
-            threads,
-            PrDiscussion {
-                reviews,
-                conversation,
-                cut,
-            },
-        ))
+        Ok((nodes.iter().map(graphql_comment).collect(), cut))
     }
 
-    /// Reads every page of a REST list at `url` (which has no query string), at most `cap`
-    /// items. Returns them with whether a cap stopped the reading.
+    /// The most pages of one list read over REST: without a token, few, because GitHub allows
+    /// an anonymous client only a small number of requests an hour.
+    fn rest_page_budget(&self) -> usize {
+        if self.token.is_some() {
+            usize::MAX
+        } else {
+            ANONYMOUS_REST_PAGES
+        }
+    }
+
+    /// Reads the pages of a REST list at `url` (which has no query string), at most `cap`
+    /// items and [`Self::rest_page_budget`] pages. Returns them with whether a cap or the
+    /// page budget stopped the reading. A page that fails fails the whole list.
     fn rest_pages(&self, url: &str, cap: usize) -> Result<(Vec<Value>, bool)> {
         let mut items = Vec::new();
-        for page in 1.. {
+        for page in 1..=self.rest_page_budget() {
             let batch = self.get_json(&format!("{url}?per_page={REST_PAGE}&page={page}"))?;
-            let batch = batch.as_array().cloned().unwrap_or_default();
+            let batch = batch.as_array().cloned().ok_or_else(|| {
+                CoreError::Provider(format!("GitHub did not answer {url} with a list"))
+            })?;
             let full = batch.len() >= REST_PAGE;
             items.extend(batch);
             if items.len() >= cap {
@@ -583,49 +652,50 @@ impl GitHubRestProvider {
                 return Ok((items, cut));
             }
             if !full {
-                break;
+                return Ok((items, false));
             }
         }
-        Ok((items, false))
+        // The page budget ran out on a full page: there may be more.
+        Ok((items, true))
     }
 
-    fn fetch_discussion_rest(&self, pr_number: u64) -> (Vec<PrReviewThread>, PrDiscussion) {
-        let base = format!(
+    fn rest_base(&self) -> String {
+        format!(
             "{}/repos/{}/{}",
             self.api_base_url, self.repo.owner, self.repo.repo
-        );
-        let mut cut = DiscussionCut::default();
+        )
+    }
 
-        let (comments, comments_cut) = self
-            .rest_pages(
-                &format!("{base}/pulls/{pr_number}/comments"),
-                MAX_REST_REVIEW_COMMENTS,
-            )
-            .unwrap_or_default();
+    /// The review threads over REST, which lists their comments flat, oldest first.
+    fn rest_threads(&self, pr_number: u64) -> Result<(Vec<PrReviewThread>, bool, u32)> {
+        let (comments, comments_cut) = self.rest_pages(
+            &format!("{}/pulls/{pr_number}/comments", self.rest_base()),
+            MAX_REST_REVIEW_COMMENTS,
+        )?;
         let mut threads = group_rest_pr_comments(&Value::Array(comments));
+        // A list that was cut may have left out comments of any thread, and whole threads.
+        let mut cut = comments_cut;
         if threads.len() > MAX_REVIEW_THREADS {
             threads.truncate(MAX_REVIEW_THREADS);
-            cut.threads = true;
+            cut = true;
         }
-        // The comments are listed oldest first across all threads, so a list that was cut
-        // may have left out comments of any of them.
-        cut.threads |= comments_cut;
+        let mut long_threads = 0;
         for thread in &mut threads {
             if thread.comments.len() > MAX_THREAD_COMMENTS {
                 thread.total_comments = Some(thread.comments.len() as u32);
                 thread.comments.truncate(MAX_THREAD_COMMENTS);
-                cut.long_threads += 1;
+                long_threads += 1;
             }
         }
+        Ok((threads, cut, long_threads))
+    }
 
-        let (review_items, reviews_cut) = self
-            .rest_pages(
-                &format!("{base}/pulls/{pr_number}/reviews"),
-                MAX_REVIEW_SUMMARIES,
-            )
-            .unwrap_or_default();
-        cut.reviews = reviews_cut;
-        let reviews = review_items
+    fn rest_reviews(&self, pr_number: u64) -> Result<(Vec<PrReviewSummary>, bool)> {
+        let (items, cut) = self.rest_pages(
+            &format!("{}/pulls/{pr_number}/reviews", self.rest_base()),
+            MAX_REVIEW_SUMMARIES,
+        )?;
+        let reviews = items
             .iter()
             .filter_map(|item| {
                 review_summary(
@@ -636,24 +706,15 @@ impl GitHubRestProvider {
                 )
             })
             .collect();
+        Ok((reviews, cut))
+    }
 
-        let (conversation_items, conversation_cut) = self
-            .rest_pages(
-                &format!("{base}/issues/{pr_number}/comments"),
-                MAX_CONVERSATION_COMMENTS,
-            )
-            .unwrap_or_default();
-        cut.conversation = conversation_cut;
-        let conversation = conversation_items.iter().map(rest_comment).collect();
-
-        (
-            threads,
-            PrDiscussion {
-                reviews,
-                conversation,
-                cut,
-            },
-        )
+    fn rest_conversation(&self, pr_number: u64) -> Result<(Vec<PrThreadComment>, bool)> {
+        let (items, cut) = self.rest_pages(
+            &format!("{}/issues/{pr_number}/comments", self.rest_base()),
+            MAX_CONVERSATION_COMMENTS,
+        )?;
+        Ok((items.iter().map(rest_comment).collect(), cut))
     }
 }
 
@@ -906,7 +967,7 @@ impl GitHubMcpProvider {
             {
                 let (threads, more) = parse_mcp_review_threads(&val);
                 pr.threads = threads;
-                pr.discussion.cut.threads = more;
+                pr.discussion.cut.mcp_threads = more;
             }
             return;
         }
@@ -2507,6 +2568,7 @@ mod tests {
             "diffSide": "RIGHT",
             "viewerCanResolve": true,
             "viewerCanUnresolve": false,
+            "firstComment": { "nodes": [{ "diffHunk": "@@ -1,2 +1,2 @@\n fn a() {\n+    b()" }] },
             "comments": {
                 "totalCount": comments.len() + usize::from(more.is_some()),
                 "pageInfo": { "hasNextPage": more.is_some(), "endCursor": more },
@@ -2699,5 +2761,230 @@ mod tests {
         let (threads, discussion) = rest_provider(addr, Some("t")).fetch_discussion(42);
         assert!(threads.is_empty());
         assert_eq!(discussion, PrDiscussion::default());
+    }
+
+    /// The GraphQL query a request carries, and its variables.
+    fn graphql_request(raw: &str) -> (String, Value) {
+        let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let request: Value = serde_json::from_str(body).unwrap();
+        (
+            request["query"].as_str().unwrap_or_default().to_string(),
+            request["variables"].clone(),
+        )
+    }
+
+    #[test]
+    fn a_part_that_fails_is_marked_unread_and_the_others_are_kept() {
+        let addr = serve_http(|first_line, raw| {
+            if first_line.starts_with("POST /graphql") {
+                let (query, _) = graphql_request(raw);
+                if query.contains("reviewThreads") {
+                    return (
+                        200,
+                        graphql_page(
+                            "reviewThreads",
+                            vec![graphql_thread_node(
+                                "T1",
+                                vec![graphql_comment_node("C1", None)],
+                                None,
+                            )],
+                            None,
+                        ),
+                    );
+                }
+                if query.contains("reviews(") {
+                    return (502, "{}".into());
+                }
+                return (200, graphql_page("comments", Vec::new(), None));
+            }
+            // The REST fallback for the reviews fails too.
+            (500, "{}".into())
+        });
+        let (threads, discussion) = rest_provider(addr, Some("t")).fetch_discussion(42);
+        assert_eq!(threads.len(), 1, "the threads GraphQL read are kept");
+        assert!(threads[0].viewer_can_resolve, "and stay GraphQL's");
+        assert!(discussion.unread.reviews);
+        assert!(!discussion.unread.threads && !discussion.unread.conversation);
+        assert_eq!(
+            discussion.notes(),
+            ["Could not read the review summaries from GitHub. Sync again to retry."]
+        );
+    }
+
+    #[test]
+    fn a_rest_page_that_fails_is_unread_not_empty() {
+        let addr = serve_http(|first_line, _| {
+            if first_line.contains("/pulls/42/comments?per_page=100&page=1 ") {
+                let items: Vec<Value> = (0..REST_PAGE as u64)
+                    .map(|i| json!({ "id": i + 1, "path": "a.rs", "line": 1, "body": "x" }))
+                    .collect();
+                (200, Value::Array(items).to_string())
+            } else if first_line.contains("/pulls/42/comments?per_page=100&page=2 ") {
+                (500, "{}".into())
+            } else {
+                (200, "[]".into())
+            }
+        });
+        let (threads, discussion) = rest_provider(addr, None).fetch_discussion(42);
+        assert!(threads.is_empty());
+        assert!(discussion.unread.threads);
+        assert!(!discussion.unread.reviews);
+    }
+
+    #[test]
+    fn without_a_login_only_a_few_pages_are_read_and_that_is_said() {
+        let addr = serve_http(|first_line, _| {
+            if first_line.contains("/pulls/42/comments?") {
+                let page: u64 = first_line
+                    .split("&page=")
+                    .nth(1)
+                    .and_then(|r| r.split(' ').next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap();
+                assert!(
+                    page as usize <= ANONYMOUS_REST_PAGES,
+                    "page {page} was asked for"
+                );
+                let items: Vec<Value> = (0..REST_PAGE as u64)
+                    .map(|i| json!({ "id": page * 1000 + i, "path": "a.rs", "line": 1, "body": "x" }))
+                    .collect();
+                (200, Value::Array(items).to_string())
+            } else {
+                (200, "[]".into())
+            }
+        });
+        let (threads, discussion) = rest_provider(addr, None).fetch_discussion(42);
+        assert_eq!(threads.len(), ANONYMOUS_REST_PAGES * REST_PAGE);
+        assert!(discussion.cut.threads && discussion.cut.anonymous);
+        assert!(
+            discussion
+                .cut
+                .sentence()
+                .unwrap()
+                .contains("without a GitHub login"),
+            "{:?}",
+            discussion.cut.sentence()
+        );
+    }
+
+    #[test]
+    fn a_page_that_brings_nothing_new_ends_the_reading() {
+        for repeat_cursor in [false, true] {
+            let addr = serve_http(move |_, raw| {
+                let (query, vars) = graphql_request(raw);
+                if !query.contains("reviewThreads") {
+                    return (
+                        200,
+                        graphql_page(
+                            if query.contains("reviews(") {
+                                "reviews"
+                            } else {
+                                "comments"
+                            },
+                            Vec::new(),
+                            None,
+                        ),
+                    );
+                }
+                let nodes = if repeat_cursor || vars["after"].is_null() {
+                    vec![graphql_thread_node("T1", Vec::new(), None)]
+                } else {
+                    Vec::new()
+                };
+                (200, graphql_page("reviewThreads", nodes, Some("same")))
+            });
+            let (threads, discussion) = rest_provider(addr, Some("t")).fetch_discussion(42);
+            assert!(!threads.is_empty(), "repeat_cursor={repeat_cursor}");
+            assert!(discussion.cut.threads, "repeat_cursor={repeat_cursor}");
+        }
+    }
+
+    #[test]
+    fn a_graphql_thread_stops_at_the_comment_cap() {
+        let addr = serve_http(|_, raw| {
+            let (query, vars) = graphql_request(raw);
+            let page = |prefix: &str| -> Vec<Value> {
+                (0..GRAPHQL_PAGE)
+                    .map(|i| graphql_comment_node(&format!("{prefix}{i}"), None))
+                    .collect()
+            };
+            let answer = if query.contains("reviewThreads") {
+                graphql_page(
+                    "reviewThreads",
+                    vec![graphql_thread_node("T_long", page("first"), Some("c0"))],
+                    None,
+                )
+            } else if query.contains("node(id") {
+                let n: usize = vars["after"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches('c')
+                    .parse()
+                    .unwrap();
+                graphql_page(
+                    "node",
+                    page(&format!("p{n}_")),
+                    Some(&format!("c{}", n + 1)),
+                )
+            } else if query.contains("reviews(") {
+                graphql_page("reviews", Vec::new(), None)
+            } else {
+                graphql_page("comments", Vec::new(), None)
+            };
+            (200, answer)
+        });
+        let (threads, discussion) = rest_provider(addr, Some("t")).fetch_discussion(42);
+        assert_eq!(threads[0].comments.len(), MAX_THREAD_COMMENTS);
+        assert_eq!(discussion.cut.long_threads, 1);
+        assert!(
+            discussion
+                .cut
+                .sentence()
+                .unwrap()
+                .contains("the first 500 comments of 1 thread")
+        );
+    }
+
+    #[test]
+    fn a_rest_thread_stops_at_the_comment_cap() {
+        let addr = serve_http(|first_line, _| {
+            if first_line.starts_with("POST /graphql") {
+                return (200, json!({ "errors": [{ "message": "no" }] }).to_string());
+            }
+            if first_line.contains("/pulls/42/comments?") {
+                let page: u64 = first_line
+                    .split("&page=")
+                    .nth(1)
+                    .and_then(|r| r.split(' ').next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap();
+                let items: Vec<Value> = if page <= 6 {
+                    (0..REST_PAGE as u64)
+                        .map(|i| {
+                            let id = page * 1000 + i;
+                            json!({ "id": id, "in_reply_to_id": if id == 1000 { Value::Null } else { json!(1000) },
+                                    "path": "a.rs", "line": 1, "body": "x" })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                return (200, Value::Array(items).to_string());
+            }
+            (200, "[]".into())
+        });
+        let (threads, discussion) = rest_provider(addr, Some("t")).fetch_discussion(42);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].comments.len(), MAX_THREAD_COMMENTS);
+        assert_eq!(threads[0].total_comments, Some(600));
+        assert_eq!(discussion.cut.long_threads, 1);
+        assert!(!discussion.cut.threads);
+    }
+
+    #[test]
+    fn the_diff_hunk_is_read_once_per_thread() {
+        assert!(THREADS_QUERY.contains("firstComment: comments(first: 1) { nodes { diffHunk } }"));
+        assert_eq!(THREADS_QUERY.matches("diffHunk").count(), 1);
+        assert!(!THREAD_COMMENTS_QUERY.contains("diffHunk"));
     }
 }

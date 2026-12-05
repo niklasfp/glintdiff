@@ -1834,7 +1834,22 @@ impl ReviewStore {
     }
 
     /// Caches normalized pull request metadata for a session.
-    pub fn upsert_pr_cache(&self, session_id: i64, pr: &PullRequestInfo) -> Result<()> {
+    ///
+    /// A part of the discussion the fetch could not read keeps what the row held of it
+    /// ([`PullRequestInfo::keep_unread_from`]): a failed request never replaces what was read
+    /// before with nothing. Returns the pull request as it is stored.
+    pub fn upsert_pr_cache(
+        &self,
+        session_id: i64,
+        pr: &PullRequestInfo,
+    ) -> Result<PullRequestInfo> {
+        let mut pr = pr.clone();
+        if pr.discussion.unread.any() {
+            let cached = self.get_pr_cache(session_id).ok().flatten();
+            pr.keep_unread_from(cached.as_ref());
+        }
+        let fetched_at = pr.fetched_at.to_rfc3339();
+        pr.discussion.fetched_at = Some(fetched_at.clone());
         let checks_json = serde_json::to_string(&pr.checks)?;
         let threads_json = serde_json::to_string(&pr.threads)?;
         let discussion_json = serde_json::to_string(&pr.discussion)?;
@@ -1867,11 +1882,11 @@ impl ReviewStore {
                 pr.state,
                 checks_json,
                 threads_json,
-                pr.fetched_at.to_rfc3339(),
+                fetched_at,
                 discussion_json
             ],
         )?;
-        Ok(())
+        Ok(pr)
     }
 
     /// Reads cached Pull Request metadata for a session, if present.
@@ -1929,10 +1944,13 @@ impl ReviewStore {
             checks: serde_json::from_str(&checks_json)?,
             threads: serde_json::from_str(&threads_json)?,
             fetched_at: parse_ts(&fetched_at),
-            // Written by a version that knows less, or by a newer one that knows more: what
-            // cannot be read is a pull request without a discussion until it is fetched again.
+            // Written by a newer version that knows more, or not at all: what cannot be read
+            // is a pull request without a discussion until it is fetched again. A version
+            // before discussions writes the row again without touching the column: the
+            // discussion it leaves there belongs to another fetch, and is not this one's.
             discussion: discussion_json
-                .and_then(|json| serde_json::from_str(&json).ok())
+                .and_then(|json| serde_json::from_str::<crate::providers::PrDiscussion>(&json).ok())
+                .filter(|d| d.fetched_at.as_deref() == Some(fetched_at.as_str()))
                 .unwrap_or_default(),
         }))
     }
@@ -3141,9 +3159,58 @@ mod tests {
                 ..Default::default()
             });
         fetched.discussion.cut.threads = true;
-        store.upsert_pr_cache(session_id, &fetched).unwrap();
+        let stored = store.upsert_pr_cache(session_id, &fetched).unwrap();
         let read = store.get_pr_cache(session_id).unwrap().unwrap();
-        assert_eq!(read.discussion, fetched.discussion);
+        assert_eq!(read.discussion, stored.discussion);
+        assert_eq!(
+            read.discussion.conversation,
+            fetched.discussion.conversation
+        );
+
+        // A version before discussions syncs again: it writes the row and leaves the column,
+        // whose discussion is then another fetch's.
+        store
+            .conn
+            .execute(
+                "UPDATE pr_cache SET fetched_at = '2026-02-01T10:00:00+00:00', threads_json = '[]'",
+                [],
+            )
+            .unwrap();
+        let read = store.get_pr_cache(session_id).unwrap().unwrap();
+        assert_eq!(read.discussion, crate::providers::PrDiscussion::default());
+    }
+
+    #[test]
+    fn a_sync_that_could_not_read_a_part_keeps_the_part_read_before() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store
+            .ensure_session("feature/proj-1234", None, None)
+            .unwrap();
+        let good = crate::providers::sample_discussion_context()
+            .pull_request
+            .unwrap();
+        store.upsert_pr_cache(session.id, &good).unwrap();
+
+        let mut failed = good.clone();
+        failed.threads.clear();
+        failed.discussion.conversation.clear();
+        failed.discussion.unread.threads = true;
+        failed.title = "Renamed".into();
+        let stored = store.upsert_pr_cache(session.id, &failed).unwrap();
+        let read = store.get_pr_cache(session.id).unwrap().unwrap();
+        assert_eq!(read, stored);
+        assert_eq!(read.title, "Renamed", "what was read is written");
+        assert_eq!(
+            read.threads.len(),
+            good.threads.len(),
+            "the threads are kept"
+        );
+        assert!(
+            read.discussion.conversation.is_empty(),
+            "an empty part that was read stays empty"
+        );
+        assert!(read.discussion.kept_earlier);
+        assert!(read.discussion.notes()[0].contains("earlier sync"));
     }
 
     #[test]
@@ -3155,17 +3222,8 @@ mod tests {
         let pr = crate::providers::sample_discussion_context()
             .pull_request
             .unwrap();
-        store.upsert_pr_cache(session.id, &pr).unwrap();
-        assert_eq!(store.get_pr_cache(session.id).unwrap().unwrap(), {
-            let mut expected = pr.clone();
-            expected.fetched_at = parse_ts(&pr.fetched_at.to_rfc3339());
-            for t in &mut expected.threads {
-                for c in &mut t.comments {
-                    c.created_at = parse_ts(&c.created_at.to_rfc3339());
-                }
-            }
-            expected
-        });
+        let stored = store.upsert_pr_cache(session.id, &pr).unwrap();
+        assert_eq!(store.get_pr_cache(session.id).unwrap().unwrap(), stored);
         store
             .conn
             .execute("UPDATE pr_cache SET discussion_json = '{not json'", [])

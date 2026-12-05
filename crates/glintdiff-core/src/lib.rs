@@ -1049,11 +1049,11 @@ impl ReviewWorkspace {
                         }
                         None => provider
                             .fetch_for_branch(&self.context.branch_name)
-                            .and_then(|pr| {
-                                if let Some(pr) = &pr {
-                                    self.store.upsert_pr_cache(self.session.id, pr)?;
+                            .and_then(|pr| match pr {
+                                Some(pr) => {
+                                    Ok(Some(self.store.upsert_pr_cache(self.session.id, &pr)?))
                                 }
-                                Ok(pr)
+                                None => Ok(None),
                             }),
                     };
                     match synced {

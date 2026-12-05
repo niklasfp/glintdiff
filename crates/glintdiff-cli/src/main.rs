@@ -575,7 +575,7 @@ fn main() -> Result<()> {
                         pr.threads.len(),
                         pr.url
                     );
-                    if let Some(note) = pr.discussion.cut.sentence() {
+                    for note in pr.discussion.notes() {
                         println!("{note}");
                     }
                 }
@@ -635,7 +635,7 @@ fn main() -> Result<()> {
                             pr.threads.len(),
                             pr.url
                         );
-                        if let Some(note) = pr.discussion.cut.sentence() {
+                        for note in pr.discussion.notes() {
                             println!("  {note}");
                         }
                     }

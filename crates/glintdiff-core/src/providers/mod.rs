@@ -246,6 +246,13 @@ pub struct DiscussionCut {
     /// The conversation stopped at [`MAX_CONVERSATION_COMMENTS`] comments.
     #[serde(default)]
     pub conversation: bool,
+    /// The GitHub MCP server returned fewer threads than the pull request has.
+    #[serde(default)]
+    pub mcp_threads: bool,
+    /// Without a GitHub login, fewer pages were read than the caps allow, to stay inside
+    /// GitHub's small allowance of requests for anonymous clients.
+    #[serde(default)]
+    pub anonymous: bool,
 }
 
 impl DiscussionCut {
@@ -257,7 +264,9 @@ impl DiscussionCut {
     /// left out.
     pub fn sentence(&self) -> Option<String> {
         let mut parts = Vec::new();
-        if self.threads {
+        if self.mcp_threads {
+            parts.push("the review threads the GitHub MCP server returned".to_string());
+        } else if self.threads && !self.anonymous {
             parts.push(format!("the first {MAX_REVIEW_THREADS} review threads"));
         }
         if self.long_threads > 0 {
@@ -270,13 +279,16 @@ impl DiscussionCut {
                 "the first {MAX_THREAD_COMMENTS} comments of {threads}"
             ));
         }
-        if self.reviews {
+        if self.reviews && !self.anonymous {
             parts.push(format!("the first {MAX_REVIEW_SUMMARIES} reviews"));
         }
-        if self.conversation {
+        if self.conversation && !self.anonymous {
             parts.push(format!(
                 "the first {MAX_CONVERSATION_COMMENTS} conversation comments"
             ));
+        }
+        if self.anonymous && (self.threads || self.reviews || self.conversation) {
+            parts.push("the first pages of the discussion, read without a GitHub login".into());
         }
         if parts.is_empty() {
             return None;
@@ -294,6 +306,52 @@ impl DiscussionCut {
     }
 }
 
+/// The parts of a pull request's discussion that could not be read the last time it was
+/// fetched. Such a part keeps what an earlier fetch read ([`PullRequestInfo::keep_unread_from`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadParts {
+    #[serde(default)]
+    pub threads: bool,
+    #[serde(default)]
+    pub reviews: bool,
+    #[serde(default)]
+    pub conversation: bool,
+}
+
+impl UnreadParts {
+    pub fn any(&self) -> bool {
+        self.threads || self.reviews || self.conversation
+    }
+
+    /// The sentence both apps show while a part is unread: what could not be read, and that
+    /// what is shown of it is from before (or that nothing is).
+    pub fn sentence(&self, kept_earlier: bool) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.threads {
+            parts.push("the review threads");
+        }
+        if self.reviews {
+            parts.push("the review summaries");
+        }
+        if self.conversation {
+            parts.push("the conversation");
+        }
+        let list = match parts.as_slice() {
+            [] => return None,
+            [one] => one.to_string(),
+            [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        };
+        Some(if kept_earlier {
+            format!(
+                "Could not read {list} from GitHub this time; showing what an earlier sync read. \
+                 Sync again to retry."
+            )
+        } else {
+            format!("Could not read {list} from GitHub. Sync again to retry.")
+        })
+    }
+}
+
 /// What a pull request's discussion holds besides its review threads, as `pr_cache` keeps it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrDiscussion {
@@ -303,6 +361,29 @@ pub struct PrDiscussion {
     pub conversation: Vec<PrThreadComment>,
     #[serde(default)]
     pub cut: DiscussionCut,
+    /// The parts the last fetch could not read.
+    #[serde(default)]
+    pub unread: UnreadParts,
+    /// Whether what is shown of an unread part was read by an earlier fetch.
+    #[serde(default)]
+    pub kept_earlier: bool,
+    /// When the pull request this was read with was fetched, as `pr_cache` stores it: a row
+    /// that an older version of GlintDiff wrote again since has another time, and its
+    /// discussion is not this one.
+    #[serde(default)]
+    pub fetched_at: Option<String>,
+}
+
+impl PrDiscussion {
+    /// The sentences both apps show above the discussion: what a cap left out and what could
+    /// not be read.
+    pub fn notes(&self) -> Vec<String> {
+        self.cut
+            .sentence()
+            .into_iter()
+            .chain(self.unread.sentence(self.kept_earlier))
+            .collect()
+    }
 }
 
 /// Normalized Pull Request metadata cached in `pr_cache`.
@@ -325,6 +406,38 @@ pub struct PullRequestInfo {
 }
 
 impl PullRequestInfo {
+    /// Takes the parts of the discussion this fetch could not read from `cached`, what an
+    /// earlier fetch of the same pull request read, so a failed request never replaces what
+    /// was read before with nothing.
+    pub fn keep_unread_from(&mut self, cached: Option<&PullRequestInfo>) {
+        let unread = self.discussion.unread.clone();
+        if !unread.any() {
+            return;
+        }
+        let Some(cached) = cached.filter(|c| c.number == self.number && c.url == self.url) else {
+            return;
+        };
+        let mut kept = false;
+        if unread.threads && !cached.threads.is_empty() {
+            self.threads = cached.threads.clone();
+            self.discussion.cut.threads = cached.discussion.cut.threads;
+            self.discussion.cut.long_threads = cached.discussion.cut.long_threads;
+            self.discussion.cut.mcp_threads = cached.discussion.cut.mcp_threads;
+            kept = true;
+        }
+        if unread.reviews && !cached.discussion.reviews.is_empty() {
+            self.discussion.reviews = cached.discussion.reviews.clone();
+            self.discussion.cut.reviews = cached.discussion.cut.reviews;
+            kept = true;
+        }
+        if unread.conversation && !cached.discussion.conversation.is_empty() {
+            self.discussion.conversation = cached.discussion.conversation.clone();
+            self.discussion.cut.conversation = cached.discussion.cut.conversation;
+            kept = true;
+        }
+        self.discussion.kept_earlier = kept;
+    }
+
     /// The review summaries and conversation comments, oldest first.
     pub fn discussion_entries(&self) -> Vec<DiscussionEntry<'_>> {
         let mut entries: Vec<DiscussionEntry<'_>> = self
@@ -751,7 +864,7 @@ pub fn sample_discussion_context() -> ExternalReviewContext {
                 "Rebased on `main`; the flaky test is fixed in PROJ-1180.",
                 120,
             )],
-            cut: DiscussionCut::default(),
+            ..PrDiscussion::default()
         };
     }
     context
@@ -1210,12 +1323,73 @@ mod tests {
             long_threads: 2,
             reviews: true,
             conversation: true,
+            ..DiscussionCut::default()
         };
         assert_eq!(
             all.sentence().unwrap(),
             "Showing only the first 1000 review threads, the first 500 comments of 2 threads, \
              the first 500 reviews and the first 500 conversation comments; the rest are on \
              the pull request's page."
+        );
+    }
+
+    #[test]
+    fn the_mcp_server_and_an_anonymous_read_say_what_they_left_out() {
+        let mcp = DiscussionCut {
+            mcp_threads: true,
+            ..DiscussionCut::default()
+        };
+        assert_eq!(
+            mcp.sentence().unwrap(),
+            "Showing only the review threads the GitHub MCP server returned; the rest are on \
+             the pull request's page."
+        );
+        let anonymous = DiscussionCut {
+            threads: true,
+            anonymous: true,
+            ..DiscussionCut::default()
+        };
+        assert!(
+            anonymous
+                .sentence()
+                .unwrap()
+                .contains("without a GitHub login")
+        );
+        assert!(!anonymous.sentence().unwrap().contains("1000"));
+    }
+
+    #[test]
+    fn a_part_that_could_not_be_read_keeps_what_was_read_before() {
+        let cached = sample_discussion_context().pull_request.unwrap();
+        let mut fetched = cached.clone();
+        fetched.threads.clear();
+        fetched.discussion.reviews.clear();
+        fetched.discussion.unread.threads = true;
+        fetched.discussion.unread.reviews = true;
+        fetched.keep_unread_from(Some(&cached));
+        assert_eq!(fetched.threads, cached.threads);
+        assert_eq!(fetched.discussion.reviews, cached.discussion.reviews);
+        assert!(fetched.discussion.kept_earlier);
+        assert_eq!(
+            fetched.discussion.notes(),
+            [
+                "Could not read the review threads and the review summaries from GitHub this \
+              time; showing what an earlier sync read. Sync again to retry."
+            ]
+        );
+
+        // Another pull request's cache is not this one's.
+        let mut other = cached.clone();
+        other.number = 7;
+        other.url = "https://github.com/acme/widgets/pull/7".into();
+        let mut fetched = cached.clone();
+        fetched.threads.clear();
+        fetched.discussion.unread.threads = true;
+        fetched.keep_unread_from(Some(&other));
+        assert!(fetched.threads.is_empty());
+        assert_eq!(
+            fetched.discussion.notes(),
+            ["Could not read the review threads from GitHub. Sync again to retry."]
         );
     }
 

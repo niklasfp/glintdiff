@@ -795,7 +795,8 @@ impl<'a> ReviewTools<'a> {
         let discussion_note = external
             .pull_request
             .as_ref()
-            .and_then(|pr| pr.discussion.cut.sentence());
+            .map(|pr| pr.discussion.notes().join(" "))
+            .filter(|notes| !notes.is_empty());
         // The issues come before the pull request, whose discussion can be long: what does
         // not fit is the end of the discussion, never the acceptance criteria.
         to_pretty(&json!({
@@ -851,7 +852,7 @@ fn compact_pull_request(pr: &crate::providers::PullRequestInfo) -> Value {
         "outdated_threads": outdated,
         "review_summaries": pr.discussion.reviews.len(),
         "conversation_comments": pr.discussion.conversation.len(),
-        "discussion_note": pr.discussion.cut.sentence(),
+        "discussion_note": Some(pr.discussion.notes().join(" ")).filter(|n| !n.is_empty()),
     })
 }
 
