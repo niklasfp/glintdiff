@@ -255,6 +255,9 @@ workspaces that night builds. A night that finds a workspace unchanged attaches 
 archive, and a night on an unchanged `main` attaches nothing: the archives of a run are the ones
 to download, and after a quiet week there are none.
 
+The [nightly runs of `main`](https://github.com/niklasfp/glintdiff/actions/workflows/ci.yml?query=event%3Aschedule+branch%3Amain)
+are listed newest first; open the newest run that has *Artifacts* at the bottom of its page.
+
 | Platform | Terminal UI, CLI and MCP server | Desktop app |
 | --- | --- | --- |
 | Linux x86_64 | `glintdiff-<version>-x86_64-unknown-linux-gnu.tar.gz` | `glintdiff-gui-<version>-x86_64-unknown-linux-gnu.tar.gz` |
