@@ -4215,6 +4215,7 @@ fn hunk_comment_scene(s: &mut AppState, layout: DiffLayoutMode) {
         github_comment_id: None,
         created_at: Default::default(),
         updated_at: Default::default(),
+edited_at: None,
         replies: vec![CommentReply {
             id: SCENE_HUNK_COMMENT_ID,
             comment_id: SCENE_HUNK_COMMENT_ID,

@@ -296,6 +296,7 @@ mod tests {
             github_comment_id: None,
             created_at: DateTime::<Utc>::UNIX_EPOCH,
             updated_at: DateTime::<Utc>::UNIX_EPOCH,
+            edited_at: None,
             replies: Vec::new(),
         }
     }
