@@ -18,7 +18,7 @@ Every release carries these archives, where `<tag>` is the release tag (such as
 | Platform | Desktop app | Terminal UI + CLI + MCP server |
 | --- | --- | --- |
 | macOS, Apple silicon | `glintdiff-gui-<tag>-aarch64-apple-darwin.zip` (holds `GlintDiff.app`) | `glintdiff-<tag>-aarch64-apple-darwin.tar.gz` |
-| macOS, Intel | [from source](../README.md#install-from-source) | `glintdiff-<tag>-x86_64-apple-darwin.tar.gz` |
+| macOS, Intel | [from source](../README.md#install-from-source) | [from source](../README.md#install-from-source) |
 | Linux, x86_64 | `glintdiff-gui-<tag>-x86_64-unknown-linux-gnu.tar.gz` | `glintdiff-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux, arm64 | [from source](../README.md#install-from-source) | `glintdiff-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
 | Windows, x86_64 | `glintdiff-gui-<tag>-x86_64-pc-windows-msvc.zip` | `glintdiff-<tag>-x86_64-pc-windows-msvc.zip` |

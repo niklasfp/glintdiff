@@ -288,9 +288,8 @@ downloaded app and Windows shows SmartScreen; the ways through are the same as f
 archives are not affected. These archives are for trying the commit a report was written
 against; [install.md](install.md) says how to install GlintDiff.
 
-The nightly builds the host target of each runner and no other: the macOS Intel and Linux arm64
-archives a release has would each need a second target built on a runner that has it, which is
-not part of a nightly.
+The nightly builds the host target of each runner and no other: the Linux arm64 archive a release
+has would need a second target built on a runner that has it, which is not part of a nightly.
 
 ## Headless rendering
 
