@@ -117,8 +117,27 @@ pub fn render(model: &AppModel, frame: &mut Frame<'_>, popup: Rect, scroll: usiz
         return;
     };
     let t = &model.tui_theme;
+    // Each action in the title is clicked for what its key does.
+    use crate::mouse::Action;
+    let title: [(&str, Option<Action>); 9] = [
+        (" Crash report — ", None),
+        ("y Copy", Some(Action::CopyCrashReport)),
+        (" · ", None),
+        ("o Report on GitHub", Some(Action::ReportCrash)),
+        (" · ", None),
+        ("d Dismiss", Some(Action::DismissCrash)),
+        (" · ", None),
+        ("Esc Close", Some(Action::Cancel)),
+        (" ", None),
+    ];
+    model.hits.add_segments(
+        popup.x.saturating_add(1),
+        popup.y,
+        popup.right().saturating_sub(1),
+        &title,
+    );
     let block = Block::default()
-        .title(" Crash report — y Copy · o Report on GitHub · d Dismiss · Esc Close ")
+        .title(title.iter().map(|(text, _)| *text).collect::<String>())
         .borders(Borders::ALL)
         .style(t.surface_style())
         .border_style(Style::default().fg(t.border_focus));

@@ -12,6 +12,7 @@ use std::cell::RefCell;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
+use unicode_width::UnicodeWidthStr;
 
 use crate::settings::SettingsSection;
 use crate::state::{
@@ -43,6 +44,52 @@ pub enum Hit {
     DialogItem(usize),
     /// A section tab of Settings.
     SettingsSection(SettingsSection),
+    /// A line of the body of Settings: its index among the section's lines.
+    SettingsLine(usize),
+    /// Text that names a key, such as a dialog's `Enter: publish`: a click is that key.
+    Action(Action),
+}
+
+/// What a click on text that names a key does: what that key does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// `Enter` in a dialog.
+    Confirm,
+    /// `Esc` in a dialog.
+    Cancel,
+    /// `Tab` in a dialog: the next choice.
+    NextChoice,
+    /// `!`: the report of the crash the banner names.
+    OpenCrashReport,
+    /// `y` in the crash report.
+    CopyCrashReport,
+    /// `o` in the crash report.
+    ReportCrash,
+    /// `d` in the crash report.
+    DismissCrash,
+    /// `r`, from the banner that says the files changed.
+    Reload,
+    /// `b`, from the header.
+    ToggleFiles,
+    /// `i`, from the header.
+    ToggleSidePanel,
+}
+
+impl Action {
+    fn msg(self) -> Msg {
+        match self {
+            Self::Confirm => Msg::OverlayConfirm,
+            Self::Cancel => Msg::OverlayCancel,
+            Self::NextChoice => Msg::OverlayTab,
+            Self::OpenCrashReport => Msg::OpenCrashReport,
+            Self::CopyCrashReport => Msg::CopyCrashReport,
+            Self::ReportCrash => Msg::ReportCrashOnGitHub,
+            Self::DismissCrash => Msg::DismissCrashNotice,
+            Self::Reload => Msg::RequestReload,
+            Self::ToggleFiles => Msg::ToggleNavPane,
+            Self::ToggleSidePanel => Msg::ToggleInspector,
+        }
+    }
 }
 
 /// What one frame drew where, in drawing order: a later entry lies on top of an earlier one.
@@ -82,6 +129,30 @@ impl HitMap {
         }
         let height = height.min(bottom - y);
         self.add(Rect { y, height, ..area }, hit);
+    }
+
+    /// Records text drawn as `segments`, one after another from column `x` of row `y` and
+    /// cut at column `right`: each segment with an action can be clicked.
+    pub fn add_segments(&self, x: u16, y: u16, right: u16, segments: &[(&str, Option<Action>)]) {
+        let mut at = x;
+        for (text, action) in segments {
+            let width = u16::try_from(text.width()).unwrap_or(u16::MAX);
+            let end = at.saturating_add(width).min(right);
+            if let Some(action) = action
+                && at < end
+            {
+                self.add(
+                    Rect {
+                        x: at,
+                        y,
+                        width: end - at,
+                        height: 1,
+                    },
+                    Hit::Action(*action),
+                );
+            }
+            at = at.saturating_add(width);
+        }
     }
 
     /// The size of the frame the map is of.
@@ -125,7 +196,23 @@ pub fn map_mouse_event(event: MouseEvent) -> Option<Msg> {
 
 /// A click of the left button at `(column, row)`.
 pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> {
+    // A link opens, as `Enter` on it does: the terminal sends the click here instead of
+    // opening it while the mouse is taken.
+    if let Some(url) = model
+        .links
+        .frame
+        .iter()
+        .find(|link| {
+            link.y == row && column >= link.x && usize::from(column - link.x) < link.cells.len()
+        })
+        .map(|link| link.url.clone())
+    {
+        return vec![Effect::OpenUrl(url)];
+    }
     let hits = model.hits.at(column, row);
+    if let Some(Hit::Action(action)) = hits.iter().rev().find(|hit| matches!(hit, Hit::Action(_))) {
+        return crate::state::update(model, action.msg());
+    }
     if model.overlay != Overlay::None {
         return click_dialog(model, &hits);
     }
@@ -203,7 +290,12 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
                 Msg::SymbolFilter(crate::symbols_view::SymbolFilterMsg::Focus),
             ));
         }
-        Hit::Pane(_) | Hit::Dialog | Hit::DialogItem(_) | Hit::SettingsSection(_) => {}
+        Hit::Pane(_)
+        | Hit::Dialog
+        | Hit::DialogItem(_)
+        | Hit::SettingsSection(_)
+        | Hit::SettingsLine(_)
+        | Hit::Action(_) => {}
     }
     effects
 }
@@ -226,6 +318,30 @@ fn click_dialog(model: &mut AppModel, hits: &[Hit]) -> Vec<Effect> {
                 (Msg::MoveDown, index - selected)
             } else {
                 (Msg::MoveUp, selected - index)
+            };
+            for _ in 0..count {
+                effects.extend(crate::state::update(model, step.clone()));
+            }
+        }
+        Some(Hit::SettingsLine(line)) => {
+            let Overlay::Settings(st) = &model.overlay else {
+                return effects;
+            };
+            if st.searching || st.editing.is_some() || st.confirm_remove.is_some() {
+                return effects;
+            }
+            let Some(field) = crate::settings::field_at_line(model, st, *line) else {
+                return effects;
+            };
+            let selected = st.field_index;
+            // A click on the selected row is `Enter` on it; on another row it goes there.
+            if field == selected {
+                return crate::state::update(model, Msg::OverlayConfirm);
+            }
+            let (step, count) = if field > selected {
+                (Msg::MoveDown, field - selected)
+            } else {
+                (Msg::MoveUp, selected - field)
             };
             for _ in 0..count {
                 effects.extend(crate::state::update(model, step.clone()));

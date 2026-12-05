@@ -19,7 +19,7 @@ use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
 use crate::assistant_view::{render_assistant_prompt, render_assistant_tab};
 use crate::comment_view;
 use crate::links::{key_span, link_span, linked_spans, unlink_clipped};
-use crate::mouse::Hit;
+use crate::mouse::{Action, Hit};
 use crate::pr_view::render_pr_tab;
 use crate::settings::render_settings_overlay;
 use crate::state::{
@@ -151,14 +151,25 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
 
     // The header is one row, clipped at the terminal edge: a link that does not fit is not one.
     let mut lines = vec![unlink_clipped(Line::from(spans), area.width)];
+    // A banner is clicked for what its key does.
     if let Some(banner) = crate::crash_view::banner(model) {
+        let y = area.y.saturating_add(lines.len() as u16);
+        let text: String = banner.spans.iter().map(|s| s.content.as_ref()).collect();
+        model.hits.add_segments(
+            area.x,
+            y,
+            area.right(),
+            &[(&text, Some(Action::OpenCrashReport))],
+        );
         lines.push(unlink_clipped(banner, area.width));
     }
     if model.dirty_banner {
-        lines.push(Line::from(vec![Span::styled(
-            " Changes detected — press r to reload ",
-            t.banner_style(),
-        )]));
+        let text = " Changes detected — press r to reload ";
+        let y = area.y.saturating_add(lines.len() as u16);
+        model
+            .hits
+            .add_segments(area.x, y, area.right(), &[(text, Some(Action::Reload))]);
+        lines.push(Line::from(vec![Span::styled(text, t.banner_style())]));
     }
 
     frame.render_widget(Paragraph::new(lines).style(t.bar_style()), area);
@@ -169,7 +180,20 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             width: panels_width,
             height: 1,
         };
+        // Each panel's label and square toggle it, as its key does.
+        let labels: Vec<String> = panels.spans.iter().map(|s| s.content.to_string()).collect();
         frame.render_widget(Paragraph::new(panels).style(t.bar_style()), at);
+        let actions = [
+            Some(Action::ToggleFiles),
+            Some(Action::ToggleFiles),
+            None,
+            Some(Action::ToggleSidePanel),
+            Some(Action::ToggleSidePanel),
+            None,
+        ];
+        let segments: Vec<(&str, Option<Action>)> =
+            labels.iter().map(String::as_str).zip(actions).collect();
+        model.hits.add_segments(at.x, at.y, area.right(), &segments);
     }
 }
 
@@ -2018,9 +2042,23 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 glintdiff_core::providers::ReviewVerdict::RequestChanges => t.crit,
                 glintdiff_core::providers::ReviewVerdict::Comment => t.info,
             };
+            let title_lead = format!(" Confirm Publish Review -> PR #{pr_number} (");
+            model.hits.add_segments(
+                popup.x.saturating_add(1),
+                popup.y,
+                popup.right().saturating_sub(1),
+                &[
+                    (&title_lead, None),
+                    ("Tab: verdict", Some(Action::NextChoice)),
+                    (", ", None),
+                    ("Enter: publish", Some(Action::Confirm)),
+                    (", ", None),
+                    ("Esc: cancel", Some(Action::Cancel)),
+                ],
+            );
             let block = Block::default()
                 .title(format!(
-                    " Confirm Publish Review -> PR #{pr_number} (Tab: verdict, Enter: publish, Esc: cancel) "
+                    "{title_lead}Tab: verdict, Enter: publish, Esc: cancel) "
                 ))
                 .borders(Borders::ALL)
                 .style(t.surface_style())
@@ -2081,6 +2119,20 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ));
             }
             lines.splice(2..2, extra);
+            // The verdict, on the line under the target, is the choice `Tab` steps through.
+            let inner = block.inner(popup);
+            let target_rows = lines.first().map_or(1, |line| {
+                Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(inner.width)
+                    .max(1)
+            });
+            model.hits.add_row(
+                inner,
+                inner.y.saturating_add(target_rows as u16),
+                1,
+                Hit::Action(Action::NextChoice),
+            );
             frame.render_widget(
                 Paragraph::new(lines)
                     .style(t.surface_style())
@@ -2442,7 +2494,11 @@ fn render_open_pull_request(
                 " Looking it up at its host and fetching its commits. Esc stops.",
                 muted,
             ));
-            " Open pull request (Esc: stop) "
+            &[
+                (" Open pull request (", None),
+                ("Esc: stop", Some(Action::Cancel)),
+                (") ", None),
+            ][..]
         }
         None => {
             lines.push(Line::from(vec![
@@ -2460,9 +2516,16 @@ fn render_open_pull_request(
                 " Its number (123), owner/repo#123, or its URL.",
                 muted,
             ));
-            " Open pull request (Enter: open · Esc: cancel) "
+            &[
+                (" Open pull request (", None),
+                ("Enter: open", Some(Action::Confirm)),
+                (" · ", None),
+                ("Esc: cancel", Some(Action::Cancel)),
+                (") ", None),
+            ][..]
         }
     };
+    let title_text: String = title.iter().map(|(text, _)| *text).collect();
     if let Some(error) = error {
         lines.push(Line::raw(""));
         // Wrapped here rather than by the widget, so the popup can be sized to fit it.
@@ -2486,8 +2549,14 @@ fn render_open_pull_request(
         height,
     };
     frame.render_widget(Clear, popup);
+    model.hits.add_segments(
+        popup.x.saturating_add(1),
+        popup.y,
+        popup.right().saturating_sub(1),
+        title,
+    );
     let block = Block::default()
-        .title(title)
+        .title(title_text)
         .borders(Borders::ALL)
         .style(t.surface_style())
         .border_style(Style::default().fg(if error.is_some() {

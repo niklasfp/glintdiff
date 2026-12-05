@@ -10815,3 +10815,183 @@ fn a_scrollbar_keeps_the_focus_ring_of_its_pane_whole() {
         }
     }
 }
+
+#[test]
+fn a_click_on_a_settings_row_selects_it_and_a_second_toggles_it() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    let screen = render_to_string(&mut model, 150, 36);
+    let row = cell_of(&screen, "Mouse ", Some("terminal: click and scroll"));
+    let settings = |model: &AppModel| match &model.overlay {
+        Overlay::Settings(st) => (st.field_index, st.draft.ui.terminal_mouse),
+        other => panic!("Settings closed: {other:?}"),
+    };
+
+    let _ = click(&mut model, row);
+    assert_eq!(
+        settings(&model),
+        (3, true),
+        "the row is selected, nothing changed"
+    );
+    let _ = click(&mut model, row);
+    assert_eq!(
+        settings(&model),
+        (3, false),
+        "a click on the selected row toggles it"
+    );
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(screen.contains("Unsaved · was On"), "{screen}");
+
+    // Another row, above it: selected on the first click.
+    let theme = cell_of(&screen, "Side panel open", None);
+    let _ = click(&mut model, theme);
+    assert_eq!(settings(&model).0, 1);
+}
+
+#[test]
+fn the_crash_notice_and_its_report_take_clicks_on_their_actions() {
+    use glintdiff_core::crash::{self, CrashNotice};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let crashes = state.path().join("crashes");
+    crash::write_report(
+        &crashes,
+        glintdiff_tui::CRASH_APP,
+        "GlintDiff crash report\n",
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    model.crash = CrashNotice::new(crash::unread_reports(&crashes, glintdiff_tui::CRASH_APP));
+
+    // The banner is `!`.
+    let screen = render_to_string(&mut model, 140, 30);
+    let _ = click(&mut model, cell_of(&screen, "Crash report  ·", None));
+    assert!(matches!(model.overlay, Overlay::CrashReport { .. }));
+
+    let screen = render_to_string(&mut model, 140, 30);
+    let effects = click(&mut model, cell_of(&screen, "y Copy", None));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CopyCrashReport(_))),
+        "{effects:?}"
+    );
+    let effects = click(&mut model, cell_of(&screen, "o Report on GitHub", None));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::OpenCrashIssue(_))),
+        "{effects:?}"
+    );
+    let _ = click(&mut model, cell_of(&screen, "Esc Close", None));
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(model.crash.is_some(), "closing keeps the notice");
+
+    let _ = update(&mut model, Msg::OpenCrashReport);
+    let screen = render_to_string(&mut model, 140, 30);
+    let _ = click(&mut model, cell_of(&screen, "d Dismiss", None));
+    assert!(model.crash.is_none());
+    assert_eq!(model.overlay, Overlay::None);
+}
+
+#[test]
+fn the_header_banner_and_panel_indicator_take_clicks() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.dirty_banner = true;
+    let screen = render_to_string(&mut model, 150, 36);
+    let effects = click(&mut model, cell_of(&screen, "press r to reload", None));
+    assert!(effects.contains(&Effect::RequestReload), "{effects:?}");
+
+    let open = model.inspector_open;
+    let screen = render_to_string(&mut model, 150, 36);
+    let _ = click(&mut model, cell_of(&screen, "i:side panel", None));
+    assert_eq!(model.inspector_open, !open);
+    let screen = render_to_string(&mut model, 150, 36);
+    let nav = model.nav_open;
+    let _ = click(&mut model, cell_of(&screen, "b:files", None));
+    assert_eq!(model.nav_open, !nav);
+}
+
+#[test]
+fn the_publish_dialog_takes_clicks_on_its_verdict_and_its_keys() {
+    let (_dir, _ws, mut model) = pr_tab_with_description("Plain text.");
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let verdict = |model: &AppModel| match &model.overlay {
+        Overlay::PublishReview { verdict, .. } => *verdict,
+        other => panic!("the publish dialog is closed: {other:?}"),
+    };
+    let first = verdict(&model);
+    let screen = render_to_string(&mut model, 160, 36);
+    let _ = click(&mut model, cell_of(&screen, "Tab: verdict", None));
+    let second = verdict(&model);
+    assert_ne!(second, first);
+    // The verdict line is the same choice.
+    let screen = render_to_string(&mut model, 160, 36);
+    let _ = click(&mut model, cell_of(&screen, "Verdict:", None));
+    assert_ne!(verdict(&model), second);
+
+    let effects = click(&mut model, cell_of(&screen, "Esc: cancel", None));
+    assert!(effects.is_empty());
+    assert_eq!(model.overlay, Overlay::None);
+
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let screen = render_to_string(&mut model, 160, 36);
+    let effects = click(&mut model, cell_of(&screen, "Enter: publish", None));
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(effects.len(), 1, "{effects:?}");
+}
+
+#[test]
+fn the_open_pull_request_dialog_takes_clicks_on_its_keys() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+    let screen = render_to_string(&mut model, 130, 30);
+    let _ = click(&mut model, cell_of(&screen, "Esc: cancel", None));
+    assert_eq!(model.overlay, Overlay::None);
+
+    // `Enter: open` is Enter: text that is not a pull request is refused, as by the key.
+    let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+    for ch in "feature/branch".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let screen = render_to_string(&mut model, 130, 30);
+    let _ = click(&mut model, cell_of(&screen, "Enter: open", None));
+    let screen = render_to_string(&mut model, 130, 30);
+    assert!(
+        screen.contains("✗ 'feature/branch' is not a pull request"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_click_on_a_link_opens_it_and_on_a_pr_tab_row_selects_it() {
+    let (_dir, _ws, mut model) = pr_tab_with_description("Plain text.");
+    assert_eq!(model.inspector_cursor, 0);
+    let screen = render_to_string(&mut model, 160, 36);
+    // A row of the tab, away from its link.
+    let row = cell_of(&screen, "[open] issue", Some("#37"));
+    let effects = click(&mut model, row);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(model.focused_reference().unwrap().0, "#37");
+
+    // The link itself opens, as Enter on it does.
+    let screen = render_to_string(&mut model, 160, 36);
+    let link = model
+        .links
+        .frame
+        .iter()
+        .find(|link| link.text() == "#37")
+        .cloned()
+        .unwrap_or_else(|| panic!("#37 is a link:\n{screen}"));
+    let effects = click(&mut model, (link.x, link.y));
+    assert_eq!(effects, vec![Effect::OpenUrl(link.url.clone())]);
+}

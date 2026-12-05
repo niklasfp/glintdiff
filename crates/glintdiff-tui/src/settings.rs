@@ -582,6 +582,25 @@ fn shown_total(changes: &SettingsChanges<'_>) -> Counts {
 const CURSOR_MARK: char = '▸';
 
 /// Whether `line` is the field row under the cursor.
+/// The field of the active section drawn on line `line` of its body, if that line is one.
+/// Found by drawing the section with the cursor on each field in turn: the lines are made by
+/// many forms, and this is the one way that never disagrees with them. Only a click asks.
+pub(crate) fn field_at_line(
+    model: &AppModel,
+    settings: &SettingsOverlayState,
+    line: usize,
+) -> Option<usize> {
+    let mut probe = settings.clone();
+    (0..settings.field_count()).find(|&field| {
+        probe.field_index = field;
+        let changes = probe.changes();
+        build_section_lines(model, &probe, &changes)
+            .iter()
+            .position(is_cursor_line)
+            == Some(line)
+    })
+}
+
 fn is_cursor_line(line: &Line<'_>) -> bool {
     line.spans
         .get(1)
@@ -779,6 +798,29 @@ pub fn render_settings_overlay(
         .skip(scroll_offset)
         .take(visible_height)
         .collect();
+    // Where each line is drawn, for the mouse: a line is as tall as it wraps to. The lines of
+    // a search span sections and are not clicked.
+    if query.is_empty() {
+        let body = v_chunks[1];
+        let mut y = body.y;
+        for (offset, line) in sliced.iter().enumerate() {
+            if y >= body.bottom() {
+                break;
+            }
+            let rows = Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(body.width)
+                .max(1);
+            let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+            model.hits.add_row(
+                body,
+                y,
+                rows,
+                crate::mouse::Hit::SettingsLine(scroll_offset + offset),
+            );
+            y = y.saturating_add(rows);
+        }
+    }
     frame.render_widget(
         Paragraph::new(sliced)
             .style(t.surface_style())
