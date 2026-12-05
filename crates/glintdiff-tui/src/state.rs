@@ -1726,9 +1726,10 @@ impl AppModel {
     }
 
     /// [`Self::rebuild_diff_rows`] for rows that differ only in how many lines the bodies of
-    /// comments take (another width): the cursor stays on the row it is on, at the same height
-    /// in the pane, whatever the comments above it now take. A row of a comment card stands
-    /// for the card's heading.
+    /// comments take (another width, a card folded or opened): the cursor stays on the row it
+    /// is on, at the same height in the pane, whatever the comments above it now take. A row
+    /// of a comment card stands for the card's heading, which keeps its height, so the rows
+    /// above a card the cursor is in stay where they are when it folds.
     pub fn rebuild_diff_rows_keeping_place(&mut self) {
         let Some(at) = self.diff_rows.get(self.diff_cursor) else {
             self.rebuild_diff_rows();
@@ -1749,7 +1750,17 @@ impl AppModel {
             .iter()
             .filter(|row| of_kind(row))
             .count();
-        let offset = self.diff_cursor.saturating_sub(self.diff_scroll);
+        // The row that keeps its height in the pane: the cursor's, or for a cursor in a card
+        // the card's heading, so that what is above a card that folds stays where it is.
+        let kept = if on_comment {
+            self.diff_rows[..=self.diff_cursor]
+                .iter()
+                .rposition(|row| matches!(row, DiffVisualRow::InlineComment { .. }))
+                .unwrap_or(self.diff_cursor)
+        } else {
+            self.diff_cursor
+        };
+        let offset = kept as isize - self.diff_scroll as isize;
         self.rebuild_diff_rows();
         let found = self
             .diff_rows
@@ -1760,7 +1771,7 @@ impl AppModel {
             .map(|(index, _)| index);
         if let Some(row) = found {
             self.diff_cursor = row;
-            self.diff_scroll = row.saturating_sub(offset);
+            self.diff_scroll = (row as isize - offset).max(0) as usize;
         }
         self.clamp_diff_cursor();
     }

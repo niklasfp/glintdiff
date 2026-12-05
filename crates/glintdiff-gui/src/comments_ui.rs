@@ -132,20 +132,42 @@ impl AppState {
         }
     }
 
-    /// `z` in the main pane: folds the cards of the comments under the cursor line, or opens
-    /// them when every one of them is folded.
+    /// `z` in the main pane: folds the cards drawn under the cursor line, or opens them when
+    /// every one of them is folded. They are the cards the rows put there: those of both
+    /// sides of the line, and on a hunk's first line also those of the hunk, under its header.
     pub(crate) fn fold_comments_at_cursor(&mut self) {
+        if self.main_view_mode != crate::MainViewMode::Diff {
+            self.status_message = Some(FOLD_KEY_HINT.to_string());
+            return;
+        }
         let Some(focused) = &self.focused else {
             return;
         };
-        let Some(at) = self.cursor_line() else {
+        let Some(row) = self.cursor_row() else {
             self.status_message = Some(FOLD_KEY_HINT.to_string());
             return;
         };
-        let under: Vec<&ReviewComment> = focused
-            .comments
+        let rows = self.diff_rows();
+        let cards_after = |row: usize| {
+            rows.rows()
+                .iter()
+                .skip(row + 1)
+                .map_while(|r| match r {
+                    crate::rows::DiffRow::LineComment { comment, .. } => Some(*comment),
+                    _ => None,
+                })
+                .collect::<Vec<usize>>()
+        };
+        let mut at = cards_after(row);
+        if let Some(hunk) = rows.hunk_at(row)
+            && rows.first_line_of_hunk(hunk) == Some(row)
+            && let Some(header) = rows.hunk_header_row(hunk)
+        {
+            at.extend(cards_after(header));
+        }
+        let under: Vec<&ReviewComment> = at
             .iter()
-            .filter(|c| comment_location::line_in_diff(c, &focused.diff) == Some(at))
+            .filter_map(|&index| focused.comments.get(index))
             .collect();
         if under.is_empty() {
             self.status_message = Some(FOLD_KEY_HINT.to_string());

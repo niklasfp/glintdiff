@@ -1261,6 +1261,62 @@ fn comment_cards_fold_in_the_diff_by_state_and_by_hand() {
 }
 
 #[test]
+fn z_folds_the_cards_drawn_under_the_cursor_row_whichever_side_they_are_on() {
+    use crate::DiffLayoutMode;
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("src/pricing.rs");
+    let ws = state.workspace.as_ref().unwrap();
+    let comment = |side: DiffSide, line: Option<u32>, kind: AnchorKind, body: &str| {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("src/pricing.rs".into()),
+                anchor_kind: kind,
+                side,
+                start_line: line,
+                end_line: line,
+                hunk_hash: None,
+                label: "question".into(),
+                blocking: false,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap()
+            .id
+    };
+    // Line 2 of the old side is deleted, beside the added line 2 of the new side: in the
+    // Split layout both are one row, and the cursor rests on the new side of it.
+    let deleted = comment(DiffSide::Old, Some(2), AnchorKind::Line, "Why did this go?");
+    let elsewhere = comment(DiffSide::New, Some(3), AnchorKind::Line, "And this one?");
+    state.refresh_entries();
+    state.select_file("src/pricing.rs");
+    state.diff_layout = DiffLayoutMode::SideBySide;
+    state.main_rows_changed();
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+    rt.update(|s, _| {
+        s.focus = FocusPane::Diff;
+        s.active_diff_cursor = Some((DiffSide::New, 2, None));
+    });
+    settle_frames(&mut rt);
+    assert_eq!(count_of_key(&rt, &format!("comment-folded-{deleted}")), 0);
+
+    window_key(&mut rt, Key::Text("z".into()), plain());
+    assert_eq!(
+        count_of_key(&rt, &format!("comment-folded-{deleted}")),
+        1,
+        "{:?}",
+        rt.state.status_message
+    );
+    // The card under another line stays as it was.
+    assert_eq!(count_of_key(&rt, &format!("comment-folded-{elsewhere}")), 0);
+    // A second `z` opens it again.
+    window_key(&mut rt, Key::Text("z".into()), plain());
+    assert_eq!(count_of_key(&rt, &format!("comment-folded-{deleted}")), 0);
+}
+
+#[test]
 fn a_card_that_folds_above_the_reading_line_does_not_move_the_line() {
     let fx = create_rows_fixture(0);
     // The window's keys go to `handle_key`, as in the app.

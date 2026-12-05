@@ -1158,18 +1158,22 @@ fn card_outline(
     match edge {
         CardEdge::Top => {
             spans.push(Span::styled("┌─", border));
-            let text = cut_spans(line.spans, 0, width - 3);
-            let used: usize = text.iter().map(Span::width).sum();
+            let (text, used) = cut_spans(line.spans, 0, width - 3);
             spans.extend(text);
-            spans.push(Span::styled("─".repeat(width - 3 - used), border));
+            spans.push(Span::styled(
+                "─".repeat((width - 3).saturating_sub(used)),
+                border,
+            ));
             spans.push(Span::styled("┐", border));
         }
         CardEdge::Side => {
             spans.push(Span::styled("│", border));
-            let text = cut_spans(line.spans, 1, width - 2);
-            let used: usize = text.iter().map(Span::width).sum();
+            let (text, used) = cut_spans(line.spans, 1, width - 2);
             spans.extend(text);
-            spans.push(Span::styled(" ".repeat(width - 2 - used), blank));
+            spans.push(Span::styled(
+                " ".repeat((width - 2).saturating_sub(used)),
+                blank,
+            ));
             spans.push(Span::styled("│", border));
         }
         CardEdge::Bottom => {
@@ -1181,23 +1185,43 @@ fn card_outline(
     Line::from(spans)
 }
 
-/// The cells of `spans` from cell `skip` on, at most `max` of them; a wide character that
-/// would straddle either end is left out.
-fn cut_spans(spans: Vec<Span<'static>>, skip: usize, max: usize) -> Vec<Span<'static>> {
-    use unicode_width::UnicodeWidthChar;
+/// The cells of `spans` from cell `skip` on, at most `max` of them, and how many cells they
+/// take; a wide character that would straddle either end is left out. A character is as wide
+/// as it makes the text before it grow, so `⚠` with the variation selector after it is two
+/// cells, as the terminal draws it.
+fn cut_spans(spans: Vec<Span<'static>>, skip: usize, max: usize) -> (Vec<Span<'static>>, usize) {
+    use unicode_width::UnicodeWidthStr;
     let mut out = Vec::with_capacity(spans.len());
     let (mut at, mut used) = (0usize, 0usize);
-    for span in spans {
+    let mut before: Option<char> = None;
+    let mut pair = String::with_capacity(8);
+    'spans: for span in spans {
         let mut text = String::new();
         for ch in span.content.chars() {
-            let w = ch.width().unwrap_or(0);
+            pair.clear();
+            let w = match before {
+                Some(prev) => {
+                    pair.push(prev);
+                    let alone = pair.width();
+                    pair.push(ch);
+                    pair.width().saturating_sub(alone)
+                }
+                None => {
+                    pair.push(ch);
+                    pair.width()
+                }
+            };
+            before = Some(ch);
             let start = at;
             at += w;
             if start < skip {
                 continue;
             }
             if used + w > max {
-                break;
+                if !text.is_empty() {
+                    out.push(Span::styled(text, span.style));
+                }
+                break 'spans;
             }
             used += w;
             text.push(ch);
@@ -1205,11 +1229,8 @@ fn cut_spans(spans: Vec<Span<'static>>, skip: usize, max: usize) -> Vec<Span<'st
         if !text.is_empty() {
             out.push(Span::styled(text, span.style));
         }
-        if used >= max {
-            break;
-        }
     }
-    out
+    (out, used)
 }
 
 /// What the heading of a folded card adds: how many replies it has, whether one came after

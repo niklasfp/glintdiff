@@ -6,7 +6,7 @@
 //! the comment's state changes, which puts the card back to what the new state has. Neither
 //! frontend decides whether a card is folded or what its folded line says.
 
-use crate::store::{CommentState, ReviewComment};
+use crate::store::{AuthorKind, CommentState, ReviewComment};
 
 /// Whether a card of a comment in `state` starts folded.
 pub fn folded_by_default(state: CommentState) -> bool {
@@ -27,14 +27,17 @@ pub fn toggled(c: &ReviewComment) -> Option<bool> {
     (folded != folded_by_default(c.state)).then_some(folded)
 }
 
-/// Whether `c` has a reply written after its state last changed: an agent that answers a
-/// comment the reviewer resolved, say. A comment whose state never changed has none, since
-/// there is nothing its replies came after.
+/// Whether `c` has a reply someone else wrote after its state last changed: an agent that
+/// answers a comment the reviewer resolved, say, or a reply from GitHub. The reviewer's own
+/// replies are not news to them. A comment whose state never changed has none, since there
+/// is nothing its replies came after.
 pub fn has_new_reply(c: &ReviewComment) -> bool {
     let Some(since) = c.fold.state_changed_at else {
         return false;
     };
-    c.replies.iter().any(|r| r.created_at > since)
+    c.replies
+        .iter()
+        .any(|r| r.author_kind != AuthorKind::Human && r.created_at > since)
 }
 
 /// What a folded card says when [`has_new_reply`]; the frontends set it apart.
@@ -62,7 +65,7 @@ pub fn first_line(body: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{AuthorKind, CardFold, CommentReply};
+    use crate::store::{CardFold, CommentReply};
     use chrono::{Duration, Utc};
 
     fn comment(state: CommentState) -> ReviewComment {
@@ -119,9 +122,14 @@ mod tests {
         c.fold.state_changed_at = Some(changed);
         assert!(!has_new_reply(&c));
         assert_eq!(replies_count(&c).as_deref(), Some("1 reply"));
-        c.replies.push(reply(&c, changed + Duration::minutes(1)));
+        // The reviewer's own reply after it is not news to them.
+        let mut own = reply(&c, changed + Duration::minutes(1));
+        own.author_kind = AuthorKind::Human;
+        c.replies.push(own);
+        assert!(!has_new_reply(&c));
+        c.replies.push(reply(&c, changed + Duration::minutes(2)));
         assert!(has_new_reply(&c));
-        assert_eq!(replies_count(&c).as_deref(), Some("2 replies"));
+        assert_eq!(replies_count(&c).as_deref(), Some("3 replies"));
         assert_eq!(replies_count(&comment(CommentState::Open)), None);
     }
 

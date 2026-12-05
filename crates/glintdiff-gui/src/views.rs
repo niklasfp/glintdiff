@@ -2226,7 +2226,13 @@ fn fold_button(cid: i64, folded: bool, theme: &GuiTheme, kit: &Kit) -> El {
         .px(4.0)
         .radius(4.0)
         .cursor(Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.toggle_comment_fold(cid))
+        .on_press(move |st: &mut AppState| {
+            // A card in the diff belongs to the file in the pane: while another version of it
+            // is on its way, the answer would show the fold as it was.
+            if st.acts_on_shown_file() {
+                st.toggle_comment_fold(cid);
+            }
+        })
         .child(text(arrow).font(theme.ui_semibold(kit)).color(theme.muted))
 }
 

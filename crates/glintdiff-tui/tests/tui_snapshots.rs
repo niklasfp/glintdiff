@@ -436,6 +436,54 @@ fn composer(model: &AppModel) -> (String, bool, String, Option<i64>) {
 }
 
 #[test]
+fn comment_cards_with_emoji_draw_their_outline_whole_open_and_folded() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::NextPane);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    // `⚠️` is a character and a variation selector: two cells, as the terminal draws it.
+    let open = "⚠️ careful here";
+    let folded = "⚠️ wide ".repeat(40);
+    for body in [open, folded.as_str()] {
+        let _ = update(&mut model, Msg::OpenCommentComposer);
+        for ch in body.chars() {
+            let _ = update(&mut model, Msg::OverlayChar(ch));
+        }
+        let effects = update(&mut model, Msg::OverlayConfirm);
+        apply_effects_sync(effects, &mut model, &mut ws);
+    }
+    let comments = ws.store.list_comments(ws.session.id, None).unwrap();
+    let wide = comments
+        .iter()
+        .find(|c| c.body.starts_with("⚠️ wide"))
+        .unwrap();
+    ws.store.mark_comment_addressed(wide.id).unwrap();
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+
+    for (cols, rows) in [(140, 32), (90, 32), (61, 24)] {
+        let screen = render_to_string(&mut model, cols, rows);
+        assert!(screen.contains("careful here"), "{cols}: {screen}");
+        assert!(screen.contains("▸ Comment (addressed)"), "{cols}: {screen}");
+        // Both rows end in the card's right edge, in the last cell inside the pane's border.
+        let edges: Vec<&str> = screen
+            .lines()
+            .filter(|line| line.contains("careful here") || line.contains("(addressed)"))
+            .collect();
+        assert_eq!(edges.len(), 2, "{cols}: {screen}");
+        for line in edges {
+            let line = line.trim_end();
+            assert!(
+                line.ends_with("││") || line.ends_with("┐│"),
+                "{cols}: {line}"
+            );
+        }
+    }
+}
+
+#[test]
 fn comment_cards_fold_by_state_and_by_hand_and_the_reader_keeps_their_place() {
     use glintdiff_core::store::{AuthorKind, CommentState};
     use glintdiff_tui::runtime::map_key_event;
@@ -543,13 +591,17 @@ fn comment_cards_fold_by_state_and_by_hand_and_the_reader_keeps_their_place() {
     assert_eq!(stored.fold.collapsed, Some(false));
     assert_eq!(stored.state, CommentState::Addressed);
 
-    // With the cursor inside the card, `z` folds it and the cursor rests on its heading.
+    // With the cursor inside the card, `z` folds it and the cursor rests on its heading;
+    // the rows above the card stay where they are in the pane.
     model.diff_cursor = heading(&model) + 2;
-    model.diff_scroll = 0;
+    model.diff_scroll = 1;
+    let top = format!("{:?}", model.diff_rows[1]);
     let effects = update(&mut model, Msg::ToggleCommentFold);
     apply_effects_sync(effects, &mut model, &mut ws);
     assert_eq!(card_rows(&model), 0);
     assert_eq!(model.diff_cursor, heading(&model));
+    assert_eq!(model.diff_scroll, 1);
+    assert_eq!(format!("{:?}", model.diff_rows[1]), top);
     // Folded as its state has it: nothing is stored.
     let stored = ws
         .store
