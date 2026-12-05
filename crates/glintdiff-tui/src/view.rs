@@ -1447,6 +1447,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 Line::raw(
                     "               Issue tracker patterns: Enter Edit / add / import   ←/→ Numeric or alphanumeric   d Remove (asks first)",
                 ),
+                Line::raw(
+                    "               Comment labels: Enter Rename / add   ←/→ Icon   b Blocking   J/K Move   d Remove",
+                ),
             ];
             frame.render_widget(
                 Paragraph::new(lines)

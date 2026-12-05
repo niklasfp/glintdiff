@@ -2396,6 +2396,7 @@ impl AppState {
         let fonts = self.settings.draft.ui.fonts.clone();
         self.fonts_ui.sync_from(&fonts);
         self.open_patterns();
+        self.open_comment_labels();
         self.settings.open = true;
         self.revalidate_settings();
     }
@@ -3772,6 +3773,30 @@ pub const SCENES: &[SceneDef] = &[
                 .to_string(),
             is_error: false,
         });
+    }),
+    ("settings-comment-labels", |s| {
+        // Settings → Comment Labels: praise is saved, security is added in the dialog (flag,
+        // blocking), so the list is an unsaved change, and an edit of praise is open.
+        use glintdiff_core::comment_label_settings::{LabelDraft, LabelRowId};
+        use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
+        s.app_config.comments.labels = LabelSet::with_custom([CustomLabel {
+            name: "praise".to_string(),
+            icon: LabelIcon::Star,
+            blocking: false,
+        }])
+        .to_config();
+        s.comment_labels = s.app_config.comments.labels();
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::Comments;
+        s.settings.labels.draft = LabelDraft {
+            name: "security".to_string(),
+            icon: LabelIcon::Flag,
+            blocking: true,
+            editing: None,
+        };
+        s.settings.label_name = TextEdit::new("security");
+        s.submit_comment_label();
+        s.edit_comment_label(LabelRowId::Entry(0));
     }),
     ("about", |s| {
         s.peek_snippet = None;

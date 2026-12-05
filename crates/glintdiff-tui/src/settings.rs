@@ -11,6 +11,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
 use glintdiff_core::autolink_settings::{self, PatternChange, PatternField, PatternForm};
+use glintdiff_core::comment_label_settings::{self, LabelForm};
 use glintdiff_core::config::{
     ANIMATION_SPEED_PRESETS, AnimationConfig, AppConfig, MAX_CONTEXT_LINES,
     MAX_SIDE_BY_SIDE_MIN_COLS, MIN_CONTEXT_LINES, MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus,
@@ -28,8 +29,10 @@ use crate::theme::TuiTheme;
 use crate::view::{border_track, render_scrollbar};
 
 mod fonts;
+mod labels;
 mod patterns;
 
+pub use labels::LabelCursor;
 pub use patterns::{PatternCursor, PatternRequest};
 
 /// Top-level sections in the interactive Settings modal.
@@ -40,6 +43,8 @@ pub enum SettingsSection {
     Fonts,
     Animations,
     Diff,
+    /// Comment labels: the built-in ones, read-only, and the custom ones of the draft.
+    Comments,
     Editor,
     Providers,
     /// The repository's issue tracker patterns: stored at once, outside the config draft.
@@ -48,11 +53,12 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Appearance,
         Self::Fonts,
         Self::Animations,
         Self::Diff,
+        Self::Comments,
         Self::Editor,
         Self::Providers,
         Self::Patterns,
@@ -65,6 +71,7 @@ impl SettingsSection {
             Self::Fonts => "Fonts",
             Self::Animations => "Animations & Motion",
             Self::Diff => "Diff & Navigation",
+            Self::Comments => comment_label_settings::SECTION_LABEL,
             Self::Editor => "Editor Handoff",
             Self::Providers => "Providers",
             Self::Patterns => autolink_settings::SECTION_LABEL,
@@ -78,6 +85,7 @@ impl SettingsSection {
             Self::Fonts => "Fonts",
             Self::Animations => "Motion",
             Self::Diff => "Diff",
+            Self::Comments => comment_label_settings::SECTION_SHORT_LABEL,
             Self::Editor => "Editor",
             Self::Providers => "Providers",
             Self::Patterns => autolink_settings::SECTION_SHORT_LABEL,
@@ -89,6 +97,7 @@ impl SettingsSection {
     pub fn search_terms(self) -> &'static str {
         match self {
             Self::Patterns => autolink_settings::SEARCH_TERMS,
+            Self::Comments => comment_label_settings::SEARCH_TERMS,
             _ => "",
         }
     }
@@ -100,6 +109,7 @@ impl SettingsSection {
             Self::Fonts => Section::Fonts,
             Self::Animations => Section::Animations,
             Self::Diff => Section::Diff,
+            Self::Comments => Section::Comments,
             Self::Editor => Section::Editor,
             Self::Providers => Section::Providers,
             Self::Patterns => Section::Patterns,
@@ -112,7 +122,8 @@ impl SettingsSection {
             Self::Appearance => Self::Fonts,
             Self::Fonts => Self::Animations,
             Self::Animations => Self::Diff,
-            Self::Diff => Self::Editor,
+            Self::Diff => Self::Comments,
+            Self::Comments => Self::Editor,
             Self::Editor => Self::Providers,
             Self::Providers => Self::Patterns,
             Self::Patterns => Self::Assistant,
@@ -128,7 +139,8 @@ impl SettingsSection {
             Self::Fonts => Self::Appearance,
             Self::Animations => Self::Fonts,
             Self::Diff => Self::Animations,
-            Self::Editor => Self::Diff,
+            Self::Comments => Self::Diff,
+            Self::Editor => Self::Comments,
             Self::Providers => Self::Editor,
         }
     }
@@ -147,6 +159,8 @@ pub enum SettingsEditTarget {
     },
     /// A text field of the issue tracker pattern being added or edited.
     Pattern(PatternField),
+    /// The name of the comment label being added or renamed.
+    CommentLabel,
 }
 
 /// Active inline text editor prompt inside the Settings modal.
@@ -180,6 +194,9 @@ pub struct SettingsOverlayState {
     /// Prefix of the pattern whose removal waits for `Enter`. Removing is stored at once, so
     /// it is asked first.
     pub confirm_remove: Option<String>,
+    /// The comment label being added or renamed, and what the last action did. The labels
+    /// themselves are `draft.comments.labels`.
+    pub labels: LabelForm,
     pub validation_errors: Vec<ValidationIssue>,
     /// Whether saving would write anything, as counted by `tracker`.
     pub dirty: bool,
@@ -216,6 +233,7 @@ impl SettingsOverlayState {
             editing: None,
             patterns: PatternForm::default(),
             confirm_remove: None,
+            labels: LabelForm::default(),
             validation_errors: Vec::new(),
             dirty: false,
         };
@@ -231,6 +249,7 @@ impl SettingsOverlayState {
             SettingsSection::Fonts => glintdiff_core::font_settings::font_row_count(),
             SettingsSection::Animations => 7,
             SettingsSection::Diff => 4 + PreviewClass::ALL.len(),
+            SettingsSection::Comments => labels::row_count(&self.draft.comments),
             SettingsSection::Editor => 1,
             SettingsSection::Providers => self.providers.rows().len(),
             SettingsSection::Patterns => patterns::row_count(&self.patterns),
@@ -313,6 +332,9 @@ impl SettingsOverlayState {
                 .map(|(role, field)| SettingId::Font(role, field)),
             SettingsSection::Animations => ANIMATIONS.get(index).copied(),
             SettingsSection::Diff => DIFF.get(index).copied(),
+            // The list is one setting: its change marker is on the Add row, the last.
+            SettingsSection::Comments => (index + 1 == labels::row_count(&self.draft.comments))
+                .then_some(SettingId::CommentLabels),
             SettingsSection::Editor => (index == 0).then_some(SettingId::EditorCommand),
             SettingsSection::Providers => self
                 .providers
@@ -334,7 +356,11 @@ impl SettingsOverlayState {
         model: &AppModel,
         to_saved: bool,
     ) -> Option<SettingId> {
-        let id = self.selected_setting()?;
+        // Every row of the comment labels is part of one setting, the list.
+        let id = match self.section {
+            SettingsSection::Comments => SettingId::CommentLabels,
+            _ => self.selected_setting()?,
+        };
         let before = (self.draft.clone(), self.providers.clone());
         let tracker = Arc::clone(&self.tracker);
         if to_saved {
@@ -521,6 +547,7 @@ impl SettingsOverlayState {
                 }
                 None => {}
             },
+            SettingsSection::Comments => self.activate_label(),
             // Its rows write to the repository, which the reducer turns into effects.
             SettingsSection::Patterns => {}
         }
@@ -554,6 +581,7 @@ impl SettingsOverlayState {
             SettingsEditTarget::Pattern(field) => {
                 return self.commit_pattern_edit(field, edit, trimmed);
             }
+            SettingsEditTarget::CommentLabel => self.commit_label_edit(edit, trimmed),
             SettingsEditTarget::Provider { kind, field } => {
                 let setup = self.providers.get_mut(kind);
                 setup.set_value(field, &trimmed);
@@ -564,13 +592,13 @@ impl SettingsOverlayState {
         None
     }
 
-    /// `Esc` in the inline text editor: drops what was typed. A pattern that was being added
-    /// or edited is dropped with it; nothing stored changes.
+    /// `Esc` in the inline text editor: drops what was typed. A pattern or comment label that
+    /// was being added or edited is dropped with it; nothing stored changes.
     pub fn cancel_text_edit(&mut self) {
-        if let Some(edit) = self.editing.take()
-            && matches!(edit.target, SettingsEditTarget::Pattern(_))
-        {
-            self.patterns.clear_draft();
+        match self.editing.take().map(|edit| edit.target) {
+            Some(SettingsEditTarget::Pattern(_)) => self.patterns.clear_draft(),
+            Some(SettingsEditTarget::CommentLabel) => self.labels.clear_draft(),
+            _ => {}
         }
     }
 
@@ -856,10 +884,12 @@ pub fn render_settings_overlay(
                             "Nothing to save".to_string()
                         },
                         // A section outside the draft has nothing to reset or revert.
-                        if settings.section.changes_section().tracks_changes() {
-                            "[d: Reset]  [u: Revert]  [D: Reset section]  [R: Reset all]"
-                        } else {
-                            "[d: Remove pattern]"
+                        match settings.section {
+                            SettingsSection::Patterns => "[d: Remove pattern]",
+                            SettingsSection::Comments => {
+                                "[d: Remove label]  [u: Revert labels]  [D: Reset section]  [R: Reset all]"
+                            }
+                            _ => "[d: Reset]  [u: Revert]  [D: Reset section]  [R: Reset all]",
                         }
                     ),
                     Style::default().fg(t.accent_secondary),
@@ -1221,6 +1251,14 @@ fn build_section_lines<'a>(
                 entry_rows(&mut lines);
             }
         }
+        SettingsSection::Comments => labels::push_lines(
+            &mut lines,
+            &draft.comments,
+            &settings.labels,
+            settings.field_index,
+            t,
+            &field_row,
+        ),
         SettingsSection::Patterns => {
             patterns::push_lines(&mut lines, &settings.patterns, t, &field_row);
         }
