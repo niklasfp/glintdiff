@@ -237,7 +237,7 @@ impl SettingsOverlayState {
 
     pub fn field_count(&self) -> usize {
         match self.section {
-            SettingsSection::Appearance => 3,
+            SettingsSection::Appearance => 4,
             SettingsSection::Fonts => glintdiff_core::font_settings::font_row_count(),
             SettingsSection::Diff => 4 + PreviewClass::ALL.len(),
             SettingsSection::Comments => labels::row_count(&self.draft.comments),
@@ -306,6 +306,7 @@ impl SettingsOverlayState {
                 SettingId::Theme,
                 SettingId::InspectorOpen,
                 SettingId::RememberRecent,
+                SettingId::TerminalMouse,
             ]
             .get(index)
             .copied(),
@@ -395,6 +396,9 @@ impl SettingsOverlayState {
             (SettingsSection::Appearance, 2) => {
                 self.draft.ui.remember_recent_repositories =
                     !self.draft.ui.remember_recent_repositories;
+            }
+            (SettingsSection::Appearance, 3) => {
+                self.draft.ui.terminal_mouse = !self.draft.ui.terminal_mouse;
             }
             (SettingsSection::Fonts, idx) => fonts::step(&mut self.draft.ui.fonts, idx, delta),
             (SettingsSection::Diff, 0) => {
@@ -678,6 +682,8 @@ pub fn render_settings_overlay(
     // 1. Section tab bar (+ optional search bar)
     let mut tab_spans = Vec::new();
     tab_spans.push(Span::raw(" "));
+    // Where each section's label is drawn, for the mouse.
+    let mut x = v_chunks[0].x.saturating_add(1);
     for sec in SettingsSection::ALL {
         let active = sec == settings.section && settings.search_query.trim().is_empty();
         // "Fonts 2 ✱1": two saved customisations and one unsaved change.
@@ -694,6 +700,20 @@ pub fn render_settings_overlay(
             ));
         }
         label.push(' ');
+        let width = label.chars().count() as u16;
+        let right = v_chunks[0].right().min(x.saturating_add(width));
+        if x < right {
+            model.hits.add(
+                Rect {
+                    x,
+                    y: v_chunks[0].y,
+                    width: right - x,
+                    height: 1,
+                },
+                crate::mouse::Hit::SettingsSection(sec),
+            );
+        }
+        x = x.saturating_add(width).saturating_add(1);
         if active {
             tab_spans.push(Span::styled(label, t.badge_style()));
         } else if counts.unsaved > 0 {
@@ -1018,6 +1038,12 @@ fn build_section_lines<'a>(
                 "Remember recent repositories",
                 bool_badge(draft.ui.remember_recent_repositories),
                 "desktop app: start page and Open Recent",
+            ));
+            lines.push(field_row(
+                3,
+                "Mouse",
+                bool_badge(draft.ui.terminal_mouse),
+                "terminal: click and scroll · off: the terminal selects text",
             ));
             entry_rows(&mut lines);
             // The directory this process loads them from, not a path written out here.

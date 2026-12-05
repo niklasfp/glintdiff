@@ -291,6 +291,11 @@ pub fn render_pr_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, bo
     let mut visible: Vec<Line<'static>> = Vec::with_capacity(viewport);
     for row in scroll..(scroll + viewport).min(total) {
         let y = body.y + (row - scroll) as u16;
+        if let Some(item) = model.pr_tab.item_rows.iter().position(|r| r.contains(&row)) {
+            model
+                .hits
+                .add_row(body, y, 1, crate::mouse::Hit::SideRow(item));
+        }
         if markdown_rows.contains(&row) {
             // A review thread's body: its links are placed where they were drawn, and its
             // other underlined text is the writer's.

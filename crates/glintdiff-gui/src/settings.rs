@@ -286,6 +286,8 @@ pub(crate) fn matches_query(query: &str, haystack: &str) -> bool {
 
 const RECENT_KEYWORDS: &str =
     "workspace remember recent repositories start page open recent list history privacy";
+const TERMINAL_MOUSE_KEYWORDS: &str =
+    "workspace terminal tui mouse click scroll wheel select text capture";
 const INSPECTOR_KEYWORDS: &str =
     "appearance ui side panel inspector drawer default open sidebar ast comments pr jira ai";
 const THEME_KEYWORDS: &str = "appearance theme color palette dark light catppuccin tokyo nord gruvbox dracula solarized high contrast colorblind auto";
@@ -596,6 +598,7 @@ fn section_match_count(
             SettingsSection::Appearance => count(&[
                 (SettingId::InspectorOpen, INSPECTOR_KEYWORDS),
                 (SettingId::RememberRecent, RECENT_KEYWORDS),
+                (SettingId::TerminalMouse, TERMINAL_MOUSE_KEYWORDS),
                 (SettingId::Theme, THEME_KEYWORDS),
             ]),
             SettingsSection::Fonts => fonts::match_count(marks, query),
@@ -1068,6 +1071,7 @@ fn append_appearance_groups(
 ) -> El {
     let show_inspector = marks.shows(SettingId::InspectorOpen, query, INSPECTOR_KEYWORDS);
     let show_recent = marks.shows(SettingId::RememberRecent, query, RECENT_KEYWORDS);
+    let show_mouse = marks.shows(SettingId::TerminalMouse, query, TERMINAL_MOUSE_KEYWORDS);
     let show_themes = marks.shows(SettingId::Theme, query, THEME_KEYWORDS);
 
     let mut workspace_rows = Vec::new();
@@ -1113,6 +1117,29 @@ fn append_appearance_groups(
                 "settings-toggle-recent",
                 "Remember recent repositories",
                 "Show on the start page and Open Recent; turning off deletes the list",
+                sw,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if show_mouse {
+        let sw = Switch::new(s.settings.draft.ui.terminal_mouse)
+            .label("Mouse in the terminal app")
+            .hide_label()
+            .on_toggle(|st: &mut AppState| {
+                st.settings.draft.ui.terminal_mouse = !st.settings.draft.ui.terminal_mouse;
+            })
+            .build(kit);
+        workspace_rows.push(marks.wrap(
+            SettingId::TerminalMouse,
+            "settings-toggle-terminal-mouse",
+            theme,
+            kit,
+            setting_row(
+                "settings-toggle-terminal-mouse",
+                "Mouse in the terminal app",
+                "Click and scroll in glintdiff in a terminal; off leaves the mouse to the terminal",
                 sw,
                 theme,
                 kit,

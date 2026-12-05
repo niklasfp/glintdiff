@@ -8,6 +8,7 @@
 //! - `preview`: rendered preview of the focused file (`markdown_view` lays Markdown out,
 //!   `graphics` encodes images for the Kitty, iTerm2 and Sixel protocols)
 //! - `worker`: background worker thread for non-blocking Git/diff/AST/syntax work
+//! - `mouse`: hit regions of the frame on screen, and what a click or the wheel does there
 //! - `runtime`: `crossterm` event loop, watcher integration, and `$EDITOR` handoff
 #![forbid(unsafe_code)]
 
@@ -17,6 +18,7 @@ pub mod crash_view;
 pub mod graphics;
 pub mod links;
 pub mod markdown_view;
+pub mod mouse;
 pub mod pr_view;
 pub mod preview;
 pub mod runtime;

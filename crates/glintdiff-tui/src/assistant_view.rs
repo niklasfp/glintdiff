@@ -67,6 +67,8 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     }
 
     let mut bottom: Vec<Line<'static>> = Vec::new();
+    // The drafts and citations shown, under the header row.
+    let mut selectable_rows = 0..0;
     if !selectable.is_empty() {
         let header = if chat.proposals.is_empty() {
             " Jump to (Enter)".to_string()
@@ -86,6 +88,7 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
         let max_rows = (height / 2).saturating_sub(2).max(1);
         let cursor = model.inspector_cursor.min(selectable.len() - 1);
         let start = (cursor + 1).saturating_sub(max_rows);
+        selectable_rows = start..(start + max_rows).min(selectable.len());
         for (idx, line) in selectable
             .into_iter()
             .enumerate()
@@ -102,6 +105,19 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     bottom.push(status_line(model, width));
 
     let transcript_height = height.saturating_sub(bottom.len());
+    // The header row comes first, then a row per draft or citation.
+    let first = area
+        .y
+        .saturating_add(transcript_height as u16)
+        .saturating_add(1);
+    for (offset, idx) in selectable_rows.enumerate() {
+        model.hits.add_row(
+            area,
+            first.saturating_add(offset as u16),
+            1,
+            crate::mouse::Hit::SideRow(idx),
+        );
+    }
     let mut lines = if chat.entries.is_empty() {
         empty_state(model, width)
     } else {

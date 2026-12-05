@@ -595,6 +595,10 @@ pub struct UiConfig {
     /// its File menu. The list is kept in the state directory, not in this file. Off:
     /// nothing is recorded, read or shown.
     pub remember_recent_repositories: bool,
+    /// Whether the terminal app takes the mouse: clicks focus panes, pick tabs, files and
+    /// lines, and the wheel scrolls the pane under the pointer. Off: the terminal keeps the
+    /// mouse for itself, and selecting text works as in any other program.
+    pub terminal_mouse: bool,
     /// Optional inline palette overrides (`[ui.theme_overrides]`) applied on top of `theme`.
     pub theme_overrides: Option<ThemeOverride>,
     /// Animation & motion preferences (`[ui.animations]`).
@@ -609,6 +613,7 @@ impl Default for UiConfig {
             theme: "dark".to_string(),
             inspector_open: false,
             remember_recent_repositories: true,
+            terminal_mouse: true,
             theme_overrides: None,
             animations: AnimationConfig::default(),
             fonts: FontConfig::default(),

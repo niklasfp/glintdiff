@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::cursor::MoveTo;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -166,11 +169,39 @@ pub const CRASH_APP: &str = "glintdiff";
 /// [`restore_terminal_after_panic`] has something to give back.
 static TERMINAL_HELD: AtomicBool = AtomicBool::new(false);
 
+/// Whether the terminal sends the TUI its mouse events right now, so that leaving the TUI,
+/// handing the terminal to an editor and [`restore_terminal_after_panic`] turn that off.
+static MOUSE_CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// Turns the terminal's mouse reporting on or off to match `wanted`, the `[ui] terminal_mouse`
+/// setting. Does nothing when it already matches.
+fn sync_mouse_capture(backend: &mut impl io::Write, wanted: bool) -> io::Result<()> {
+    if MOUSE_CAPTURED.load(Ordering::SeqCst) == wanted {
+        return Ok(());
+    }
+    if wanted {
+        execute!(backend, EnableMouseCapture)?;
+    } else {
+        execute!(backend, DisableMouseCapture)?;
+    }
+    MOUSE_CAPTURED.store(wanted, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Gives the mouse back to the terminal if the TUI has it. Ignores errors: it runs on the way
+/// out.
+fn release_mouse(backend: &mut impl io::Write) {
+    if MOUSE_CAPTURED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(backend, DisableMouseCapture);
+    }
+}
+
 /// The thread the event loop runs on: the one whose panic ends the TUI.
 static TUI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
 /// Gives the terminal back after a panic of the event loop's thread, before the panic message
-/// is printed: raw mode off, the alternate screen left and the cursor shown, so the message is
+/// is printed: mouse reporting off, raw mode off, the alternate screen left and the cursor
+/// shown, so the message is
 /// readable and the shell usable. That panic unwinds out of [`run_tui`] and ends the app.
 ///
 /// Does nothing for a panic on any other thread: a worker or a task of an async runtime may
@@ -186,6 +217,7 @@ pub fn restore_terminal_after_panic() {
     if !TERMINAL_HELD.swap(false, Ordering::SeqCst) {
         return;
     }
+    release_mouse(&mut io::stdout());
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
@@ -287,6 +319,7 @@ pub fn run_tui(
         if let Some(protocol) = ui.model.preview.graphics {
             let _ = io::Write::write_all(terminal.backend_mut(), protocol.clear_sequence());
         }
+        release_mouse(terminal.backend_mut());
         let _ = disable_raw_mode();
         let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
         let _ = terminal.show_cursor();
@@ -426,26 +459,61 @@ fn event_loop(
         }
 
         // 3. Draw current viewport, then the images its picture preview reserved room for.
+        // The mouse follows the setting, which Settings can change while the app runs.
+        sync_mouse_capture(terminal.backend_mut(), model.config.ui.terminal_mouse)?;
         terminal.draw(|frame| render(model, frame))?;
         sync_terminal_images(terminal, model, worker)?;
         sync_terminal_links(terminal, model)?;
 
-        // 4. Poll keyboard events with short tick so worker/watcher updates stay responsive.
-        if event::poll(Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            model.status_message = None;
-            let viewport_half = (terminal.size()?.height / 2).max(5) as usize;
-            if let Some(msg) = map_key(key, model, viewport_half) {
-                let effects = update(model, msg);
-                match execute_effects(
-                    effects, model, workspace, worker, watcher, assistant, terminal,
-                )? {
-                    Flow::Continue => {}
-                    flow => return Ok(flow),
-                }
+        // 4. Poll input with a short tick so worker/watcher updates stay responsive.
+        if let Some(msg) = next_input(terminal, model)? {
+            let effects = update(model, msg);
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
             }
+        }
+    }
+}
+
+/// Waits up to one tick for input that means something and returns its message. Events that
+/// mean nothing (the pointer moving, a drag, a released button or key) are read and dropped
+/// within the same tick, so moving the mouse never wakes a redraw. A resize returns at once
+/// with no message, so the next frame is drawn, and its hit regions recorded, before any
+/// later click is looked up.
+fn next_input(
+    terminal: &Terminal<CrosstermBackend<io::Stdout>>,
+    model: &mut AppModel,
+) -> Result<Option<Msg>> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(50);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if !event::poll(left)? {
+            return Ok(None);
+        }
+        match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                model.status_message = None;
+                let viewport_half = (terminal.size()?.height / 2).max(5) as usize;
+                return Ok(map_key(key, model, viewport_half));
+            }
+            Event::Mouse(mouse) => {
+                let Some(msg) = crate::mouse::map_mouse_event(mouse) else {
+                    continue;
+                };
+                // The regions are of the frame on the screen: a click on a screen of another
+                // size waits for the frame that size draws.
+                let size = terminal.size()?;
+                let area = model.hits.area();
+                if (area.width, area.height) != (size.width, size.height) {
+                    return Ok(None);
+                }
+                return Ok(Some(msg));
+            }
+            Event::Resize(..) => return Ok(None),
+            _ => {}
         }
     }
 }
@@ -941,6 +1009,8 @@ fn execute_effects(
                 let (cmd, args) = model.config.editor_command(&path, line);
                 // The editor has the terminal while it runs: a panic meanwhile leaves it be.
                 TERMINAL_HELD.store(false, Ordering::SeqCst);
+                // The editor gets the mouse too; the event loop takes it back if it should.
+                release_mouse(terminal.backend_mut());
                 let _ = disable_raw_mode();
                 let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
                 let status = Command::new(&cmd).args(&args).status();
