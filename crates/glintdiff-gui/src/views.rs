@@ -2262,6 +2262,7 @@ pub(crate) fn render_inline_comment_card(
                                     .py(2.0)
                                     .radius(4.0)
                                     .fill(theme.panel)
+                                    .cursor(Cursor::Pointer)
                                     .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
                                         st.open_comment_editor(cid);
                                         if st.composer_open {
@@ -2273,19 +2274,25 @@ pub(crate) fn render_inline_comment_card(
                             .child(if c.state != CommentState::Resolved {
                                 row()
                                     .key(format!("resolve-btn-{cid}"))
+                                    .role("button")
+                                    .label("Resolve comment")
                                     .px(6.0)
                                     .py(2.0)
                                     .radius(4.0)
                                     .fill(theme.good.alpha(0.2))
+                                    .cursor(Cursor::Pointer)
                                     .on_press(move |st: &mut AppState| st.resolve_comment(cid))
                                     .child(text("Resolve").font(theme.small(kit)).color(theme.good))
                             } else {
                                 row()
                                     .key(format!("reopen-btn-{cid}"))
+                                    .role("button")
+                                    .label("Reopen comment")
                                     .px(6.0)
                                     .py(2.0)
                                     .radius(4.0)
                                     .fill(theme.panel)
+                                    .cursor(Cursor::Pointer)
                                     .on_press(move |st: &mut AppState| st.reopen_comment(cid))
                                     .child(text("Reopen").font(theme.small(kit)).color(theme.muted))
                             }),

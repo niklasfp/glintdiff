@@ -1164,6 +1164,32 @@ fn a_comment_is_edited_from_its_card_and_says_when_it_was_written_and_edited() {
 }
 
 #[test]
+fn the_buttons_of_a_comment_card_show_a_pointer() {
+    let fx = create_fixture();
+    let (mut rt, id) = edit_runtime(&fx);
+    let hover = |rt: &mut Runtime<AppState>, key: &str| {
+        let [x, y, w, h] = rect_of_key(rt, key);
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        rt.cursor()
+    };
+    assert_eq!(
+        hover(&mut rt, &format!("edit-btn-{id}")),
+        rune::Cursor::Pointer
+    );
+    assert_eq!(
+        hover(&mut rt, &format!("resolve-btn-{id}")),
+        rune::Cursor::Pointer
+    );
+    rt.update(|s, _| s.resolve_comment(id));
+    settle_frames(&mut rt);
+    assert_eq!(
+        hover(&mut rt, &format!("reopen-btn-{id}")),
+        rune::Cursor::Pointer
+    );
+}
+
+#[test]
 fn u_edits_the_comment_under_the_cursor_and_esc_leaves_it_unchanged() {
     let fx = create_fixture();
     let (mut rt, id) = edit_runtime(&fx);
