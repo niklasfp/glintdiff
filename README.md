@@ -17,6 +17,26 @@ Two apps share one engine and one review state, kept in `.git/glintdiff.db`:
 
 Prebuilt archives for macOS, Linux and Windows are on the [latest release](https://github.com/niklasfp/glintdiff/releases/latest); [Installing and starting](docs/install.md#release-archives) describes what each platform gets. To build from source, see [below](#install-from-source).
 
+On an Apple silicon Mac, this installs the desktop app from that release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/niklasfp/glintdiff/main/packaging/macos/install.sh | sh
+```
+
+A prerelease is not the latest release. This selects one:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/niklasfp/glintdiff/main/packaging/macos/install.sh | GLINTDIFF_VERSION=v0.1.0-alpha.1 sh
+```
+
+A copy downloaded in a browser is quarantined, and macOS then refuses to open it. After moving `GlintDiff.app` to Applications:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/GlintDiff.app
+```
+
+A downloaded `glintdiff` binary carries the same flag: `xattr -dr com.apple.quarantine glintdiff`. [First run on macOS](docs/install.md#first-run-on-macos) also covers allowing it from System Settings.
+
 ### Install from source
 
 Requires Rust (2024 edition).

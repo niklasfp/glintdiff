@@ -23,7 +23,7 @@ Every release carries these archives, where `<tag>` is the release tag (such as
 | Linux, arm64 | [from source](../README.md#install-from-source) | `glintdiff-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
 | Windows, x86_64 | `glintdiff-gui-<tag>-x86_64-pc-windows-msvc.zip` | `glintdiff-<tag>-x86_64-pc-windows-msvc.zip` |
 
-- **macOS:** unzip the desktop archive and drag `GlintDiff.app` to Applications. The app is not notarized, so macOS refuses to open a downloaded copy the first time; [First run on macOS](#first-run-on-macos) shows how to allow it and how to start it for a repository. For the terminal UI, unpack the `.tar.gz` and move `glintdiff` to a directory on your `PATH`.
+- **macOS:** on Apple silicon, `curl -fsSL https://raw.githubusercontent.com/niklasfp/glintdiff/main/packaging/macos/install.sh | sh` downloads the desktop archive, checks it against `SHA256SUMS.txt`, copies `GlintDiff.app` into Applications, and clears the quarantine flag. It follows GitHub's latest release, which skips a prerelease; `GLINTDIFF_VERSION=v0.1.0-alpha.1` selects a tag. A browser download of the same zip is quarantined; [First run on macOS](#first-run-on-macos) shows how to clear that flag by hand. For the terminal UI, unpack the `.tar.gz` and move `glintdiff` to a directory on your `PATH`. The desktop app is not built for Intel Macs.
 - **Linux:** unpack the archive and move `glintdiff` or `glintdiff-gui` to a directory on your `PATH`, such as `~/.local/bin/`. [Linux desktop entry and icon](#linux-desktop-entry-and-icon) adds the desktop app to the application menu.
 - **Windows:** unzip the archive and run `glintdiff-gui.exe`, or put `glintdiff.exe` in a directory on your `PATH`. The executables are not code-signed, so SmartScreen shows "Windows protected your PC" the first time: choose **More info**, then **Run anyway**.
 
@@ -34,7 +34,7 @@ Every release carries these archives, where `<tag>` is the release tag (such as
 - Open GlintDiff, dismiss the warning, then go to **System Settings → Privacy & Security**, scroll down to the message about GlintDiff and choose **Open Anyway**.
 - Or remove the download flag in a terminal: `xattr -dr com.apple.quarantine /Applications/GlintDiff.app`
 
-Right-click → Open no longer gets past the warning on macOS 15 and later. A `glintdiff` binary unpacked from an archive that a browser downloaded is held back the same way: `xattr -d com.apple.quarantine glintdiff`.
+Right-click → Open no longer gets past the warning on macOS 15 and later. A `glintdiff` binary unpacked from an archive that a browser downloaded is held back the same way: `xattr -dr com.apple.quarantine glintdiff`.
 
 Started from Finder or the Dock, the app opens on its start page where you can choose a repository (**Open Repository…**, `⌘O`, or drop a folder onto the window), open a pull request by URL (`#`), or pick a recent repository. The **File** menu carries the same actions plus **Close Repository** to return to the start page. You can also name a repository when starting from a terminal:
 
