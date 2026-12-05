@@ -450,7 +450,8 @@ pub fn help(cfg: &AssistantConfig) -> &'static str {
         }
         AssistantBackend::Acp => {
             "Runs an agent that speaks the Agent Client Protocol (agy, opencode, Gemini CLI, \
-             Claude Code through claude-agent-acp, Grok) with its own sign-in. It may call \
+             Claude Code through claude-agent-acp, Grok, GitHub Copilot, Codex through \
+             codex-acp) with its own sign-in. It may call \
              GlintDiff's review tools only: file edits, shell commands and other tools are \
              refused, and an answer stops if the agent runs one without asking."
         }
@@ -639,6 +640,7 @@ mod tests {
         // Offered where GlintDiff can start it in a private directory.
         if cfg!(unix) {
             expected.push("GitHub Copilot");
+            expected.push("Codex (ACP adapter)");
         }
         expected.push("Custom");
         assert_eq!(choices(F::AcpAgent), expected);
@@ -682,6 +684,14 @@ mod tests {
                 cfg.acp.command,
                 "copilot --acp --stdio --available-tools=glintdiff"
             );
+            assert_eq!(problem(&cfg), None);
+            set_choice_index(&mut cfg, F::AcpAgent, custom);
+            assert_eq!(cfg.acp.command, "");
+
+            // So does the Codex preset, through the environment it is started with.
+            set_choice_index(&mut cfg, F::AcpAgent, 6);
+            assert_eq!(value(&cfg, F::AcpAgent), "Codex (ACP adapter)");
+            assert_eq!(cfg.acp.command, "codex-acp");
             assert_eq!(problem(&cfg), None);
             set_choice_index(&mut cfg, F::AcpAgent, custom);
             assert_eq!(cfg.acp.command, "");

@@ -902,7 +902,22 @@ pub const ACP_AGENT_PRESETS: &[AcpAgentPreset] = &[
         short_label: "Copilot",
         command: COPILOT_ACP_COMMAND,
     },
+    // OpenAI's Codex CLI through its ACP adapter. `assistant/acp.rs` starts it in its read-only
+    // mode with its shell and its other tools switched off, so it is left with the review
+    // tools. Offered where the directory it is started in is verified to be the user's alone:
+    // the adapter trusts that directory, and Codex runs the hooks and loads the configuration
+    // it finds there without asking.
+    #[cfg(unix)]
+    AcpAgentPreset {
+        label: "Codex (ACP adapter)",
+        short_label: "Codex",
+        command: CODEX_ACP_COMMAND,
+    },
 ];
+
+/// How OpenAI's Codex CLI is started as the review assistant: through its ACP adapter,
+/// `@agentclientprotocol/codex-acp`.
+pub const CODEX_ACP_COMMAND: &str = "codex-acp";
 
 /// How GitHub Copilot CLI is started as the review assistant.
 pub const COPILOT_ACP_COMMAND: &str = "copilot --acp --stdio --available-tools=glintdiff";
