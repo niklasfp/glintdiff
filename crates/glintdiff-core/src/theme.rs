@@ -28,6 +28,7 @@ use crate::store::DerivedStatus;
 /// Curated display ordering of built-in theme identifiers.
 pub const BUILTIN_THEME_IDS: &[&str] = &[
     "dark",
+    "black",
     "light",
     "high-contrast-dark",
     "high-contrast-light",
@@ -366,6 +367,7 @@ impl Theme {
     pub fn builtin(id: &str) -> Option<Self> {
         match normalize_builtin_alias(id) {
             "dark" => Some(Self::dark()),
+            "black" => Some(Self::black()),
             "light" => Some(Self::light()),
             "high-contrast-dark" => Some(Self::high_contrast_dark()),
             "high-contrast-light" => Some(Self::high_contrast_light()),
@@ -459,6 +461,40 @@ impl Theme {
                 plain: chrome.ink,
             },
         }
+    }
+
+    /// Glint Dark on pure black ("Glint Black"), for OLED screens and dark rooms: the window,
+    /// the file navigator, the diff and the side panel on `#000`, the bars, cards and hunk
+    /// headers a step above it. Text, accents, labels and syntax keep Glint Dark's colours,
+    /// which all read at 4.5:1 or more against black.
+    pub fn black() -> Self {
+        let mut theme = Self::dark();
+        theme.id = "black".to_string();
+        theme.label = "Glint Black".to_string();
+        let chrome = &mut theme.chrome;
+        chrome.bg = Rgb::from_hex(0x000000);
+        chrome.panel = Rgb::from_hex(0x000000);
+        chrome.bar = Rgb::from_hex(0x0b0c0f);
+        chrome.border = Rgb::from_hex(0x2a2e37);
+        chrome.border_subtle = Rgb::from_hex(0x1a1d23);
+        chrome.hover = Rgb::from_hex(0x16181d);
+        chrome.selected_bg = Rgb::from_hex(0x1c2d4a);
+        chrome.on_accent = Rgb::from_hex(0x000000);
+        chrome.scrim = Rgb::from_hex(0x000000);
+        theme.diff = DiffPalette {
+            add_bg: Rgb::from_hex(0x0f2418),
+            add_emph_bg: Rgb::from_hex(0x1f4a2f),
+            add_sign: theme.chrome.good,
+            del_bg: Rgb::from_hex(0x2e1418),
+            del_emph_bg: Rgb::from_hex(0x5c2129),
+            del_sign: theme.chrome.crit,
+            hunk_bg: Rgb::from_hex(0x111827),
+            hunk_fg: theme.chrome.info,
+            comment_bg: Rgb::from_hex(0x15141f),
+            comment_border: Rgb::from_hex(0x595a64),
+            cursor_bg: Rgb::from_hex(0x1e2533),
+        };
+        theme
     }
 
     /// Curated default light theme ("Glint Light").
@@ -2449,6 +2485,42 @@ security = "#aa00aa"
                         kind.title()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn glint_black_is_glint_dark_on_black_with_text_that_reads_on_every_surface() {
+        let black = Theme::builtin("black").unwrap();
+        let dark = Theme::dark();
+        assert_eq!(black.label, "Glint Black");
+        assert!(black.is_dark());
+        assert_eq!(black.chrome.bg, Rgb::from_hex(0x000000));
+        assert_eq!(black.chrome.panel, Rgb::from_hex(0x000000));
+        // The colours of text, labels and syntax are Glint Dark's.
+        assert_eq!(black.chrome.ink, dark.chrome.ink);
+        assert_eq!(black.chrome.accent, dark.chrome.accent);
+        assert_eq!(black.tags, dark.tags);
+        assert_eq!(black.syntax, dark.syntax);
+        let c = &black.chrome;
+        let d = &black.diff;
+        for (name, surface) in [
+            ("bg", c.bg),
+            ("bar", c.bar),
+            ("hover", c.hover),
+            ("selected_bg", c.selected_bg),
+            ("add_bg", d.add_bg),
+            ("del_bg", d.del_bg),
+            ("hunk_bg", d.hunk_bg),
+            ("comment_bg", d.comment_bg),
+            ("cursor_bg", d.cursor_bg),
+        ] {
+            let ink = c.ink.contrast_ratio(surface);
+            assert!(ink >= 7.0, "ink on {name}: {ink:.2}");
+            let muted = c.muted.contrast_ratio(surface);
+            assert!(muted >= 3.0, "muted on {name}: {muted:.2}");
+            if name != "bg" {
+                assert_ne!(surface, c.bg, "{name} is a step above black");
             }
         }
     }
