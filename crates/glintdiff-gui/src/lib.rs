@@ -79,6 +79,10 @@ use crate::theme::GuiTheme;
 use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
+/// What the status bar says while a `g` waits for its second key.
+const G_CHORD_HINT: &str =
+    "g... (g: top, d: go to definition, t / T: next / previous side panel tab)";
+
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
 pub const MAX_NAV_WIDTH: f32 = 560.0;
@@ -978,6 +982,15 @@ impl AppState {
     pub fn assistant_citations(&self) -> Vec<Citation> {
         self.assistant
             .citations(|path| self.entries.iter().any(|e| e.stat.path == path))
+    }
+
+    /// Ends a `g` chord: the next key means what it means on its own, and the hint the `g`
+    /// put in the status bar goes with it.
+    pub fn end_g_chord(&mut self) {
+        if self.pending_g && self.status_message.as_deref() == Some(G_CHORD_HINT) {
+            self.status_message = None;
+        }
+        self.pending_g = false;
     }
 
     /// Shows `tab` in the side panel and opens the panel when it is hidden (`1`–`4`, `gt`,
@@ -2770,6 +2783,17 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // A dialog takes the keys from here on, so a `g` pressed before it opened, or before
+    // `⌘,`, does not change what a key means after it closes.
+    if chord_char == Some(',')
+        || s.settings.open
+        || s.crash_report_open()
+        || s.about_open
+        || s.theme_picker_open
+    {
+        s.end_g_chord();
+    }
+
     if chord_char == Some(',') {
         if s.settings.open {
             s.cancel_settings();
@@ -3017,24 +3041,21 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     {
         if t == "g" {
             if s.pending_g {
-                s.pending_g = false;
+                s.end_g_chord();
                 s.move_in_focused_pane(Move::Top, tx);
                 return true;
             }
             s.pending_g = true;
-            s.status_message = Some(
-                "g... (g: top, d: go to definition, t / T: next / previous side panel tab)"
-                    .to_string(),
-            );
+            s.status_message = Some(G_CHORD_HINT.to_string());
             return true;
         }
         if t == "d" && s.pending_g {
-            s.pending_g = false;
+            s.end_g_chord();
             s.code_nav_at_cursor_key(false, tx);
             return true;
         }
         if (t == "t" || t == "T") && s.pending_g {
-            s.pending_g = false;
+            s.end_g_chord();
             let tab = if t == "t" {
                 s.inspector_tab.next()
             } else {
@@ -3044,7 +3065,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    s.pending_g = false;
+    s.end_g_chord();
 
     // The keys that move a cursor go to the pane that has the keyboard: `j` / `k` and the
     // arrows, `h` / `l`, `G`, `Home` / `End`, `Ctrl-d` / `Ctrl-u`, the page keys, `Enter` and

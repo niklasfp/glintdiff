@@ -12836,10 +12836,15 @@ fn ringed_panes(rt: &Runtime<AppState>) -> Vec<String> {
         MAIN_PANE_EMPTY_KEY,
         SIDE_PANEL_KEY,
     ];
-    rt.elements()
-        .into_iter()
-        .filter(|e| !e.exiting && e.border_color == Some(ring))
-        .filter_map(|e| e.key)
+    let elements = rt.elements();
+    elements
+        .iter()
+        .filter(|e| {
+            !e.exiting
+                && e.key.as_deref() == Some(crate::focus_ui::PANE_RING_KEY)
+                && e.border_color == Some(ring)
+        })
+        .filter_map(|ring| elements[ring.parent?].key.clone())
         .filter(|key| panes.contains(&key.as_str()))
         .collect()
 }
@@ -14017,6 +14022,44 @@ fn focus_and_keys_on_a_review_without_changes() {
     assert!(rt.state.composer_open);
     assert_eq!(rt.state.composer_line, None);
     assert!(drawn_text(&rt).contains("branch"));
+}
+
+#[test]
+fn the_focus_ring_is_drawn_over_the_whole_pane_above_what_it_holds() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = true;
+    let mut rt = runtime(state, true);
+    for (pane, key) in [
+        (FocusPane::Files, NAV_PANE_KEY),
+        (FocusPane::Diff, MAIN_PANE_KEY),
+        (FocusPane::Inspector, SIDE_PANEL_KEY),
+    ] {
+        rt.update(|s, _| s.focus = pane);
+        rest(&mut rt);
+        assert_eq!(ringed_panes(&rt), [key]);
+        let elements = rt.elements();
+        let pane_at = elements
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap();
+        let ring_at = elements
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some(crate::focus_ui::PANE_RING_KEY))
+            .unwrap();
+        let ring = &elements[ring_at];
+        assert_eq!(ring.rect, elements[pane_at].rect, "{key}");
+        // Drawn after everything else in the pane: the header and the rows with fills of
+        // their own (the file header, a hunk card) lie under it, not over it.
+        assert!(
+            elements
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.exiting && e.parent == Some(pane_at))
+                .all(|(i, _)| i <= ring_at),
+            "{key}"
+        );
+    }
 }
 
 #[test]
@@ -16326,6 +16369,37 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
     window_key(&mut rt, Key::Text("T".into()), shift());
     assert_ne!(rt.state.theme_spec, theme);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+}
+
+#[test]
+fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, _| {
+        s.focus = FocusPane::Diff;
+        s.inspector_open = true;
+        s.inspector_tab = crate::InspectorTab::AstSymbols;
+    });
+    rt.frame(1.0 / 60.0);
+
+    // The hint the `g` put in the status bar goes when the chord is done.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    assert!(rt.state.status_message.is_some());
+    window_key(&mut rt, Key::Text("t".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.status_message, None);
+
+    // A `g` before Settings opens is forgotten: after it closes, `t` is the navigator view.
+    let nav_mode = rt.state.nav_mode;
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text(",".into()), command());
+    assert!(rt.state.settings.open);
+    assert!(!rt.state.pending_g);
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.settings.open);
+    window_key(&mut rt, Key::Text("t".into()), plain());
+    assert_ne!(rt.state.nav_mode, nav_mode);
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
 }
 

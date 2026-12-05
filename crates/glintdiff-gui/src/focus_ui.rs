@@ -166,11 +166,22 @@ pub fn pane_region(
             }
         });
     if focus_mark_shows(s, pane) {
-        el.border(FOCUS_RING_WIDTH, theme.border_focus)
+        // The ring is a child laid over the pane, last, so it is drawn above what the pane
+        // holds: as the pane's own border it would be drawn under its children, and a header
+        // or a row with a fill of its own would hide an edge of it.
+        el.child(
+            rune::el()
+                .key(PANE_RING_KEY)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .border(FOCUS_RING_WIDTH, theme.border_focus),
+        )
     } else {
         el
     }
 }
+
+/// The key of the ring drawn over the pane that has the keyboard.
+pub const PANE_RING_KEY: &str = "pane-focus-ring";
 
 /// A scroll viewport of the side panel that reports where it is scrolled to, so the keyboard
 /// can scroll it by lines.
