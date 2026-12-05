@@ -20,6 +20,7 @@ use glintdiff_core::markdown::{
 use glintdiff_core::preview::{
     BlobPreview, PreviewDefaults, PreviewKind, PreviewMode, inspect_blob,
 };
+use glintdiff_core::preview_markdown;
 use glintdiff_core::store::DiffSide;
 use rune::{
     Color, Cursor, El, Icon, Image, ImageCache, ImageFilter, Pixels, ScrollPos, ScrollSource,
@@ -114,10 +115,14 @@ struct MarkdownPreview {
     front_matter: Option<FrontMatterCard>,
     /// Where the document starts in the file: after its front matter.
     body_start: usize,
+    /// The document as the Markdown component draws it (`glintdiff_core::preview_markdown`).
+    body: String,
     /// The document cut at its alerts.
     document: markdown_ui::Document,
     /// Images the document shows, by link as written in the file.
     images: Rc<HashMap<String, Image>>,
+    /// Where pressing an image goes, by its link as written: the link it stands alone in.
+    image_links: Rc<HashMap<String, String>>,
 }
 
 /// Preview state of the main pane.
@@ -636,8 +641,7 @@ impl AppState {
         let source_len = source.len();
         let doc = parse_markdown_file(source);
         let body_start = doc.front_matter.as_ref().map_or(0, |f| f.body_start);
-        let body = &source[body_start..];
-        let document = markdown_ui::Document::new(body, alert_segments(body));
+        let body = source[body_start..].to_string();
         let mut links = Vec::new();
         collect_image_links(&doc.blocks, &mut links);
 
@@ -679,12 +683,19 @@ impl AppState {
                 .load_scaled(bytes, INLINE_IMAGE_POINTS, 1.0);
             images.insert(link, image);
         }
+        // What the component draws: HTML as the text it is written as, an image from an address
+        // as a placeholder, a linked image of the repository on a line of its own as that image.
+        let prepared = preview_markdown::prepare(&body, |src| images.contains_key(src));
+        let document =
+            markdown_ui::Document::new(&prepared.markdown, alert_segments(&prepared.markdown));
         self.preview.markdown = Some(MarkdownPreview {
             source_len,
             front_matter: doc.front_matter.map(FrontMatterCard::new),
             body_start,
+            body: prepared.markdown,
             document,
             images: Rc::new(images),
+            image_links: Rc::new(prepared.image_links),
         });
     }
 
@@ -882,8 +893,9 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
     let (_, source) = s.preview_markdown_source().unwrap_or(("", ""));
     // The front matter is drawn as a card of its own; the document is what follows it.
     let loaded = s.preview.markdown_of(source);
-    let body = loaded.map_or(source, |m| &source[m.body_start..]);
+    let body = loaded.map_or(source, |m| m.body.as_str());
     let images = loaded.map(|m| m.images.clone()).unwrap_or_default();
+    let image_links = loaded.map(|m| m.image_links.clone()).unwrap_or_default();
     let style = markdown_style(theme, kit, syn);
     // A text that has not been read yet is drawn whole, its alerts as the quotes they are
     // written as.
@@ -900,10 +912,15 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
         kit,
         |markdown| {
             let images = images.clone();
+            let image_links = image_links.clone();
             Markdown::new(markdown)
                 .tasks_read_only()
                 .selectable(true)
                 .images(move |src| images.get(src).cloned())
+                .image_frame(move |image, frame| match image_links.get(frame.src) {
+                    Some(url) => linked_image(image, url.clone()),
+                    None => image,
+                })
                 .on_link_tx(|st: &mut AppState, url, tx| st.open_preview_link(url, tx))
         },
     );
@@ -933,6 +950,16 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
         s.preview.preview_scroll.clone(),
         |_| {},
     ))
+}
+
+/// An image of the repository that stood alone in a link: pressing it follows the link, as
+/// pressing its alt text did, and it is named as a link.
+fn linked_image(image: El, url: String) -> El {
+    image
+        .role("link")
+        .help(url.clone())
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |st: &mut AppState, tx: &mut Tx| st.open_preview_link(&url, tx))
 }
 
 /// A Markdown style in the theme's colours and the configured fonts: body text in the

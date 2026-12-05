@@ -3453,6 +3453,61 @@ fn an_image_over_the_load_limit_previews_without_loading_it_by_hand() {
     assert!(rt.state.preview.active);
     assert_eq!(rt.state.preview.markdown_image_count(), 1);
 }
+
+#[test]
+fn the_markdown_preview_shows_html_as_text_marks_remote_images_and_links_a_lone_image() {
+    let fx = create_preview_fixture();
+    let readme = "# Readme\n\n<picture><img src=\"assets/new.png\"></picture>\n\nInline <img src=\"assets/new.png\"> here.\n\n[![Logo](assets/new.png)](https://example.com/home)\n\n| Cell |\n| - |\n| ![cell](assets/logo.png) |\n\n![remote](https://example.com/a.png)\n\n![plain](assets/logo.png)\n";
+    std::fs::write(fx.config.repo_path.join("README.md"), readme).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("README.md", true);
+    state.toggle_preview();
+    state.preview.wait_for_images();
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.state.preview.active);
+
+    // HTML is the text it is written as; nothing was read for it.
+    let shown = drawn_text(&rt)
+        .chars()
+        // The bidi isolates the Markdown component draws around runs of text.
+        .filter(|c| !('\u{2066}'..='\u{2069}').contains(c))
+        .collect::<String>();
+    assert!(
+        shown.contains("<picture><img src=\"assets/new.png\"></picture>"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Inline <img src=\"assets/new.png\"> here."),
+        "{shown}"
+    );
+    // The remote image is a placeholder, never a picture or a broken one.
+    assert!(shown.contains("[image: remote]"), "{shown}");
+    let elements = rt.elements();
+    let live = || elements.iter().filter(|e| !e.exiting);
+    assert!(
+        !live().any(|e| e.role == "image" && e.label.as_deref() == Some("remote")),
+        "a remote image is drawn as no image"
+    );
+    // The plain image is a picture; the one in the table cell stays its alt text.
+    assert_eq!(live().filter(|e| e.role == "image").count(), 1);
+    assert!(shown.contains("cell"), "{shown}");
+
+    // The linked image alone in its paragraph is a picture that follows the link.
+    let linked = live()
+        .find(|e| e.role == "link" && e.label.as_deref() == Some("Logo"))
+        .map(|e| e.rect)
+        .expect("the linked image");
+    let (x, y) = (linked[0] + linked[2] / 2.0, linked[1] + linked[3] / 2.0);
+    let _ = rt.take_url_requests();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.take_url_requests(), ["https://example.com/home"]);
+    // Only the two images of the repository were read, each once.
+    assert_eq!(rt.state.preview.markdown_image_count(), 2);
+}
 #[test]
 fn toggling_the_preview_carries_the_reading_position_over() {
     use crate::preview::{PREVIEW_SCROLL_KEY, SOURCE_SCROLL_KEY};

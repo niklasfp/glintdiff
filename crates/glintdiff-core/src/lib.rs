@@ -33,6 +33,7 @@ pub mod markdown;
 pub mod mcp_client;
 pub mod nav;
 pub mod preview;
+pub mod preview_markdown;
 pub mod provider_setup;
 pub mod providers;
 pub mod pull_request;

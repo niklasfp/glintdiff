@@ -201,7 +201,7 @@ impl MdSpan {
 }
 
 /// The extensions a file is read with.
-fn file_options() -> Options {
+pub(crate) fn file_options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -881,7 +881,7 @@ pub fn resolve_repo_link(base_file: &str, link: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn has_scheme(link: &str) -> bool {
+pub(crate) fn has_scheme(link: &str) -> bool {
     let Some((scheme, _)) = link.split_once(':') else {
         return false;
     };
