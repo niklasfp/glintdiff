@@ -467,10 +467,11 @@ fn comment_cards_fold_by_state_and_by_hand_and_the_reader_keeps_their_place() {
             .position(|row| matches!(row, DiffVisualRow::InlineComment { .. }))
             .unwrap()
     };
+    // The rows of the card between its heading and its bottom edge.
     let card_rows = |model: &AppModel| {
         model.diff_rows[heading(model) + 1..]
             .iter()
-            .take_while(|row| row.is_comment())
+            .take_while(|row| row.is_comment() && !matches!(row, DiffVisualRow::CommentEnd))
             .count()
     };
     // Open, an open comment's card shows its text and its reply.
@@ -480,7 +481,7 @@ fn comment_cards_fold_by_state_and_by_hand_and_the_reader_keeps_their_place() {
     assert!(screen.contains("Looked at it."), "{screen}");
 
     // The reader is on a line of code under the card, with the card in the pane above it.
-    let below = heading(&model) + 1 + card_rows(&model);
+    let below = heading(&model) + 2 + card_rows(&model);
     let line_below = format!("{:?}", model.diff_rows[below]);
     model.diff_cursor = below;
     // The card is the first thing in the pane, with as many rows above it as it will lose,
@@ -8359,9 +8360,9 @@ fn load_anyway_holds_through_a_comment_a_resolve_and_a_mark() {
     apply_effects_sync(effects, &mut model, &mut ws);
     assert_eq!(model.all_comments.len(), 1);
     assert!(!pane_is_truncated(&model), "after a comment");
-    // The comment is two more rows (its heading and its one line of text), below the cursor's
-    // line: the reader's rows are where they were.
-    assert_eq!(model.diff_rows.len(), rows + 2);
+    // The comment is three more rows (its heading, its one line of text and its bottom edge),
+    // below the cursor's line: the reader's rows are where they were.
+    assert_eq!(model.diff_rows.len(), rows + 3);
     assert_eq!(reading_position(&model), before, "after a comment");
     // It is under its line, as in any file that has lines, and not listed under a notice.
     assert!(matches!(

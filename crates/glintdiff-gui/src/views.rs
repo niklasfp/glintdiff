@@ -2295,7 +2295,9 @@ pub(crate) fn render_inline_comment_card(
         .py(8.0)
         .gap(4.0)
         .fill(theme.comment_bg)
-        .border_sides([1.0, 0.0, 1.0, 0.0], theme.border)
+        // An outline all round, in the theme's colour for it, sets a card apart from the code
+        // around it in every theme; its label keeps the colour.
+        .border(1.0, theme.comment_border)
         .child(
             row()
                 .w_full()

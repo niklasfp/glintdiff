@@ -173,6 +173,18 @@ praise = "#a6e3a1"    # a custom label by its name
 
 A label's colour is its own slot for a system label, then the theme's colour for its name, then `custom`. A key named after a system label sets that label's slot only, and a key that is not a label name is ignored; a named colour only colours a label of that name, it never adds a label. Every built-in theme has a `custom` colour apart from its five system ones, and gives `comment` its `muted` colour. A theme that `extends` another inherits that theme's `custom` and `comment`; a theme of its own that sets no `custom` or no `comment` (one written before labels) uses its `muted` colour there.
 
+## Comment card colours in themes
+
+A comment card in the diff has a background and an outline, the same for every label. Both are theme colours under `[diff]`, in a theme file, in `[themes.<name>.diff]` and in `[ui.theme_overrides.diff]`:
+
+```toml
+[diff]
+comment_bg = "#252438"      # the card's background
+comment_border = "#676878"  # the card's outline
+```
+
+Every built-in theme's `comment_border` has at least 3:1 contrast against the pane's background, so a card stands out in light and dark themes alike. A theme that `extends` another inherits its outline; a theme of its own that sets no `comment_border` outlines cards in its `[chrome] border` colour.
+
 ## Recent repositories state
 
 The desktop app remembers up to 12 recently opened repositories for its start page, **File → Open Recent**, and command palette. Because this is per-user state rather than configuration, it is kept outside `config.toml` and never inside any repository:

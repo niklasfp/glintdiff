@@ -292,6 +292,8 @@ pub enum DiffVisualRow {
         kind: &'static str,
         created_at: DateTime<Utc>,
     },
+    /// The bottom edge of a comment card's outline.
+    CommentEnd,
     Notice {
         text: String,
     },
@@ -308,11 +310,15 @@ pub enum DiffVisualRow {
 }
 
 impl DiffVisualRow {
-    /// Whether the row is part of a comment card: its heading, its text or a reply.
+    /// Whether the row is part of a comment card: its heading, its text, a reply or its
+    /// bottom edge.
     pub fn is_comment(&self) -> bool {
         matches!(
             self,
-            Self::InlineComment { .. } | Self::CommentText { .. } | Self::CommentReply { .. }
+            Self::InlineComment { .. }
+                | Self::CommentText { .. }
+                | Self::CommentReply { .. }
+                | Self::CommentEnd
         )
     }
 }
@@ -756,6 +762,7 @@ impl AppModel {
         });
         // A folded card is its heading alone, which says what is folded away.
         if comment_fold::is_folded(comment) {
+            rows.push(DiffVisualRow::CommentEnd);
             return;
         }
         let text = |rows: &mut Vec<DiffVisualRow>, body: &str, reply: bool| {
@@ -786,6 +793,7 @@ impl AppModel {
             });
             text(rows, &reply.body, true);
         }
+        rows.push(DiffVisualRow::CommentEnd);
     }
 
     /// Keeps the cursor on a row after the tab's rows changed (a sync, a pinned issue).

@@ -602,9 +602,20 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ));
                 Line::from(spans)
             }
-            DiffVisualRow::InlineComment { comment } => {
-                render_inline_comment(comment, &model.clock, &t, inner.width)
-            }
+            DiffVisualRow::InlineComment { comment } => card_outline(
+                render_inline_comment(comment, &model.clock, &t),
+                CardEdge::Top,
+                t.comment_border,
+                t.comment_bg,
+                inner.width,
+            ),
+            DiffVisualRow::CommentEnd => card_outline(
+                Line::default(),
+                CardEdge::Bottom,
+                t.comment_border,
+                t.comment_bg,
+                inner.width,
+            ),
             DiffVisualRow::CommentText { body, line, reply } => {
                 let indent = if *reply {
                     REPLY_BODY_INDENT
@@ -637,31 +648,54 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                                 ..inner
                             });
                         }
-                        comment_view::card_line(&laid_out.line, indent, background, inner.width)
+                        card_outline(
+                            comment_view::card_line(
+                                &laid_out.line,
+                                indent,
+                                background,
+                                inner.width,
+                            ),
+                            CardEdge::Side,
+                            t.comment_border,
+                            t.comment_bg,
+                            inner.width,
+                        )
                     }
-                    None => comment_view::fill(Line::default(), background, inner.width),
+                    None => card_outline(
+                        Line::default(),
+                        CardEdge::Side,
+                        t.comment_border,
+                        t.comment_bg,
+                        inner.width,
+                    ),
                 }
             }
             DiffVisualRow::CommentReply {
                 author,
                 kind,
                 created_at,
-            } => comment_view::fill(
-                Line::from(vec![
-                    Span::styled("    ↳ ", Style::default().fg(t.muted).bg(t.comment_bg)),
-                    Span::styled(
-                        author.clone(),
-                        Style::default()
-                            .fg(t.ink_secondary)
-                            .bg(t.comment_bg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(" ({kind}) · {}", model.clock.short(*created_at)),
-                        Style::default().fg(t.muted).bg(t.comment_bg),
-                    ),
-                ]),
-                Style::default().bg(t.comment_bg),
+            } => card_outline(
+                comment_view::fill(
+                    Line::from(vec![
+                        Span::styled("    ↳ ", Style::default().fg(t.muted).bg(t.comment_bg)),
+                        Span::styled(
+                            author.clone(),
+                            Style::default()
+                                .fg(t.ink_secondary)
+                                .bg(t.comment_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" ({kind}) · {}", model.clock.short(*created_at)),
+                            Style::default().fg(t.muted).bg(t.comment_bg),
+                        ),
+                    ]),
+                    Style::default().bg(t.comment_bg),
+                    inner.width,
+                ),
+                CardEdge::Side,
+                t.comment_border,
+                t.comment_bg,
                 inner.width,
             ),
             DiffVisualRow::Notice { text } => Line::from(Span::styled(
@@ -1052,13 +1086,8 @@ fn card_times(comment: &ReviewComment, clock: &Clock, t: &TuiTheme) -> Vec<Span<
 }
 
 /// The heading of a comment card: its tag and state. The body and the replies are rows of
-/// their own under it.
-fn render_inline_comment(
-    comment: &ReviewComment,
-    clock: &Clock,
-    t: &TuiTheme,
-    width: u16,
-) -> Line<'static> {
+/// their own under it. [`card_outline`] sets it in the top edge of the card.
+fn render_inline_comment(comment: &ReviewComment, clock: &Clock, t: &TuiTheme) -> Line<'static> {
     let tag_color = t.tag_color(&comment.label);
     let state_color = match comment.state {
         CommentState::Open => t.warn,
@@ -1067,7 +1096,7 @@ fn render_inline_comment(
     };
     let folded = glintdiff_core::comment_fold::is_folded(comment);
     // A folded card is marked as one, and its heading says what is folded away.
-    let marker = if folded { "  ▸ " } else { "  ● " };
+    let marker = if folded { " ▸ " } else { " ● " };
     let line = Line::from(vec![
         Span::styled(marker, Style::default().fg(tag_color).bg(t.comment_bg)),
         Span::styled(
@@ -1092,7 +1121,95 @@ fn render_inline_comment(
     if folded {
         line.spans.extend(folded_summary(comment, t));
     }
-    comment_view::fill(line, Style::default().bg(t.comment_bg), width)
+    line.spans
+        .push(Span::styled(" ", Style::default().bg(t.comment_bg)));
+    line
+}
+
+/// Which part of a comment card's outline a row of the card draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardEdge {
+    /// The heading, set in the top edge: `┌─ ● Question (open) · 2h ago ─────┐`.
+    Top,
+    /// A row of text: its first and last cell, both blank, become `│`.
+    Side,
+    /// The row under the card: `└──────┘`.
+    Bottom,
+}
+
+/// Draws `line` as a row of a comment card's outline, `width` cells wide, in the theme's
+/// colour for it, so a card stands apart from the code around it in every theme. Text that
+/// does not fit is cut. A side row keeps every cell where it was but its first and its last,
+/// so the links laid out on it stay on their cells.
+fn card_outline(
+    line: Line<'static>,
+    edge: CardEdge,
+    color: Color,
+    bg: Color,
+    width: u16,
+) -> Line<'static> {
+    let width = usize::from(width);
+    if width < 4 {
+        return line;
+    }
+    let border = Style::default().fg(color).bg(bg);
+    let blank = Style::default().bg(bg);
+    let mut spans = Vec::with_capacity(line.spans.len() + 3);
+    match edge {
+        CardEdge::Top => {
+            spans.push(Span::styled("┌─", border));
+            let text = cut_spans(line.spans, 0, width - 3);
+            let used: usize = text.iter().map(Span::width).sum();
+            spans.extend(text);
+            spans.push(Span::styled("─".repeat(width - 3 - used), border));
+            spans.push(Span::styled("┐", border));
+        }
+        CardEdge::Side => {
+            spans.push(Span::styled("│", border));
+            let text = cut_spans(line.spans, 1, width - 2);
+            let used: usize = text.iter().map(Span::width).sum();
+            spans.extend(text);
+            spans.push(Span::styled(" ".repeat(width - 2 - used), blank));
+            spans.push(Span::styled("│", border));
+        }
+        CardEdge::Bottom => {
+            spans.push(Span::styled("└", border));
+            spans.push(Span::styled("─".repeat(width - 2), border));
+            spans.push(Span::styled("┘", border));
+        }
+    }
+    Line::from(spans)
+}
+
+/// The cells of `spans` from cell `skip` on, at most `max` of them; a wide character that
+/// would straddle either end is left out.
+fn cut_spans(spans: Vec<Span<'static>>, skip: usize, max: usize) -> Vec<Span<'static>> {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = Vec::with_capacity(spans.len());
+    let (mut at, mut used) = (0usize, 0usize);
+    for span in spans {
+        let mut text = String::new();
+        for ch in span.content.chars() {
+            let w = ch.width().unwrap_or(0);
+            let start = at;
+            at += w;
+            if start < skip {
+                continue;
+            }
+            if used + w > max {
+                break;
+            }
+            used += w;
+            text.push(ch);
+        }
+        if !text.is_empty() {
+            out.push(Span::styled(text, span.style));
+        }
+        if used >= max {
+            break;
+        }
+    }
+    out
 }
 
 /// What the heading of a folded card adds: how many replies it has, whether one came after
