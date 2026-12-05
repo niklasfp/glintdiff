@@ -629,6 +629,8 @@ fn render_markdown(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, inne
         frame,
         &t,
         border_track(area, inner),
+        // The main pane's border, which the track runs on.
+        t.border_style(model.focus == FocusPane::Diff),
         preview.lines.len(),
         height,
         preview.scroll,

@@ -17407,3 +17407,56 @@ fn comment_label_changes_are_reverted_reset_and_dropped_by_cancel() {
     assert_eq!(rt.state.app_config.comments, saved);
     assert!(rt.state.comment_labels.contains("praise"));
 }
+
+#[test]
+fn the_terminal_mouse_switch_is_marked_when_changed_and_found_by_search() {
+    use glintdiff_core::config::AppConfig;
+
+    let fx = create_fixture();
+    let mut rt = runtime(app_without_cli_theme(&fx, AppConfig::default()), true);
+    rt.update(|s, _| s.open_settings());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-toggle-terminal-mouse").is_some());
+    assert!(rt.find("settings-toggle-terminal-mouse-marked").is_none());
+
+    // The switch, found by its accessible name, turns the setting off in the draft.
+    let switch = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.label.as_deref() == Some("Mouse in the terminal app"))
+        .expect("the Mouse switch is drawn");
+    let [x, y, w, h] = switch.rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(2.0 / 60.0);
+    assert!(!rt.state.settings.draft.ui.terminal_mouse);
+    assert!(
+        rt.state.app_config.ui.terminal_mouse,
+        "nothing is saved yet"
+    );
+    assert!(rt.find("settings-toggle-terminal-mouse-marked").is_some());
+    assert_eq!(
+        text_of_key(&rt, "settings-toggle-terminal-mouse-state-text"),
+        "✱ Unsaved · was On"
+    );
+
+    // Search finds it by the words a reader would try, and only it in its group.
+    for (i, query) in ["mouse", "wheel", "terminal", "select text"]
+        .into_iter()
+        .enumerate()
+    {
+        rt.update(|s, _| s.settings.search_query.text = query.to_string());
+        rt.frame((3 + i) as f64 / 60.0);
+        assert!(
+            rt.find("settings-toggle-terminal-mouse").is_some(),
+            "{query:?} does not find the Mouse switch"
+        );
+        assert!(
+            rt.find("settings-toggle-recent").is_none(),
+            "{query:?} also finds Remember recent repositories"
+        );
+    }
+    rt.update(|s, _| s.settings.search_query.text = "font size".to_string());
+    rt.frame(8.0 / 60.0);
+    assert!(rt.find("settings-toggle-terminal-mouse").is_none());
+}

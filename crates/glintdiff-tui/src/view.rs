@@ -19,7 +19,7 @@ use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
 use crate::assistant_view::{render_assistant_prompt, render_assistant_tab};
 use crate::comment_view;
 use crate::links::{key_span, link_span, linked_spans, unlink_clipped};
-use crate::mouse::Hit;
+use crate::mouse::{Action, Hit};
 use crate::pr_view::render_pr_tab;
 use crate::settings::render_settings_overlay;
 use crate::state::{
@@ -151,14 +151,25 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
 
     // The header is one row, clipped at the terminal edge: a link that does not fit is not one.
     let mut lines = vec![unlink_clipped(Line::from(spans), area.width)];
+    // A banner is clicked for what its key does.
     if let Some(banner) = crate::crash_view::banner(model) {
+        let y = area.y.saturating_add(lines.len() as u16);
+        let text: String = banner.spans.iter().map(|s| s.content.as_ref()).collect();
+        model.hits.add_segments(
+            area.x,
+            y,
+            area.right(),
+            &[(&text, Some(Action::OpenCrashReport))],
+        );
         lines.push(unlink_clipped(banner, area.width));
     }
     if model.dirty_banner {
-        lines.push(Line::from(vec![Span::styled(
-            " Changes detected — press r to reload ",
-            t.banner_style(),
-        )]));
+        let text = " Changes detected — press r to reload ";
+        let y = area.y.saturating_add(lines.len() as u16);
+        model
+            .hits
+            .add_segments(area.x, y, area.right(), &[(text, Some(Action::Reload))]);
+        lines.push(Line::from(vec![Span::styled(text, t.banner_style())]));
     }
 
     frame.render_widget(Paragraph::new(lines).style(t.bar_style()), area);
@@ -169,7 +180,20 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             width: panels_width,
             height: 1,
         };
+        // Each panel's label and square toggle it, as its key does.
+        let labels: Vec<String> = panels.spans.iter().map(|s| s.content.to_string()).collect();
         frame.render_widget(Paragraph::new(panels).style(t.bar_style()), at);
+        let actions = [
+            Some(Action::ToggleFiles),
+            Some(Action::ToggleFiles),
+            None,
+            Some(Action::ToggleSidePanel),
+            Some(Action::ToggleSidePanel),
+            None,
+        ];
+        let segments: Vec<(&str, Option<Action>)> =
+            labels.iter().map(String::as_str).zip(actions).collect();
+        model.hits.add_segments(at.x, at.y, area.right(), &segments);
     }
 }
 
@@ -457,6 +481,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         frame,
         &t,
         border_track(area, inner),
+        t.border_style(active),
         model.nav_rows.len(),
         height,
         model.nav_scroll,
@@ -554,220 +579,64 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         return;
     }
 
-    model.diff_viewport = height;
-    if model.diff_wheel_anchor == Some(model.diff_cursor) {
-        model.diff_scroll = model
-            .diff_scroll
-            .min(model.diff_rows.len().saturating_sub(height));
-    } else {
-        model.diff_wheel_anchor = None;
-        if model.diff_cursor < model.diff_scroll {
-            model.diff_scroll = model.diff_cursor;
-        } else if model.diff_cursor >= model.diff_scroll + height {
-            model.diff_scroll = model.diff_cursor + 1 - height;
-        }
+    // The cursor stays in view: it moves with the wheel, so a key never acts on a row the
+    // reader cannot see.
+    let len = model.diff_rows.len();
+    model.diff_cursor = model.diff_cursor.min(len - 1);
+    if model.diff_cursor < model.diff_scroll {
+        model.diff_scroll = model.diff_cursor;
+    } else if model.diff_cursor >= model.diff_scroll + height {
+        model.diff_scroll = model.diff_cursor + 1 - height;
     }
-
-    let start = model.diff_scroll;
-    let end = (start + height).min(model.diff_rows.len());
-    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(end - start);
-    let col_width = inner.width as usize;
-
-    for (offset, row) in model.diff_rows[start..end].iter().enumerate() {
-        let abs_idx = start + offset;
-        let is_cur = active && abs_idx == model.diff_cursor;
-
-        let line = match row {
-            DiffVisualRow::ExpandGap { hidden_lines, .. } => Line::from(vec![Span::styled(
-                format!(
-                    "  ... {hidden_lines} hidden lines (press Enter/E to expand +20, F for full file) ..."
-                ),
-                Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
-            )]),
-            DiffVisualRow::HunkHeader {
-                hunk_index,
-                header,
-                status,
-            } => Line::from(vec![
-                Span::styled(
-                    format!(" [{}] Hunk #{} ", status.badge(), hunk_index + 1),
-                    Style::default()
-                        .fg(t.status_color(*status))
-                        .bg(t.hunk_bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{header} "),
-                    Style::default().fg(t.hunk_fg).bg(t.hunk_bg),
-                ),
-            ]),
-            DiffVisualRow::UnifiedLine { line, .. } => {
-                render_unified_line(line, &model.old_syntax, &model.new_syntax, &t)
-            }
-            DiffVisualRow::SplitRow { row, .. } => {
-                render_split_row(row, col_width, &model.old_syntax, &model.new_syntax, &t)
-            }
-            DiffVisualRow::SourceLine { line_no, content } => {
-                let syn = model
-                    .source_syntax
-                    .get(line_no.saturating_sub(1) as usize)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let mut spans = vec![Span::styled(
-                    format!("{line_no:>5} │ "),
-                    Style::default().fg(t.muted),
-                )];
-                spans.extend(build_highlighted_code_spans(
-                    content,
-                    &[],
-                    syn,
-                    t.bg,
-                    t.bg,
-                    None,
-                    &t,
-                ));
-                Line::from(spans)
-            }
-            DiffVisualRow::InlineComment { comment } => card_outline(
-                render_inline_comment(comment, &model.clock, &t),
-                CardEdge::Top,
-                t.comment_border,
-                t.comment_bg,
-                inner.width,
-            ),
-            DiffVisualRow::CommentEnd => card_outline(
-                Line::default(),
-                CardEdge::Bottom,
-                t.comment_border,
-                t.comment_bg,
-                inner.width,
-            ),
-            DiffVisualRow::CommentText { body, line, reply } => {
-                let indent = if *reply {
-                    REPLY_BODY_INDENT
-                } else {
-                    COMMENT_BODY_INDENT
-                };
-                let lines = comment_view::body_lines(
-                    &model.comment_bodies,
-                    body,
-                    model.diff_comment_layout(indent),
-                );
-                let background = Style::default().bg(t.comment_bg);
-                match lines.get(*line) {
-                    Some(laid_out) => {
-                        let y = inner.y + offset as u16;
-                        // Rows are where they are drawn only while no line above them wraps.
-                        if !model.soft_wrap {
-                            for link in &laid_out.links {
-                                let x = inner
-                                    .x
-                                    .saturating_add(indent as u16)
-                                    .saturating_add(link.start);
-                                model.links.place(x, y, &link.text, &link.url);
-                            }
-                            // The underlined text of a body is its writer's: only placed
-                            // links count.
-                            model.links.mark_foreign(Rect {
-                                y,
-                                height: 1,
-                                ..inner
-                            });
-                        }
-                        card_outline(
-                            comment_view::card_line(
-                                &laid_out.line,
-                                indent,
-                                background,
-                                inner.width,
-                            ),
-                            CardEdge::Side,
-                            t.comment_border,
-                            t.comment_bg,
-                            inner.width,
-                        )
-                    }
-                    None => card_outline(
-                        Line::default(),
-                        CardEdge::Side,
-                        t.comment_border,
-                        t.comment_bg,
-                        inner.width,
-                    ),
-                }
-            }
-            DiffVisualRow::CommentReply {
-                author,
-                kind,
-                created_at,
-            } => card_outline(
-                comment_view::fill(
-                    Line::from(vec![
-                        Span::styled("    ↳ ", Style::default().fg(t.muted).bg(t.comment_bg)),
-                        Span::styled(
-                            author.clone(),
-                            Style::default()
-                                .fg(t.ink_secondary)
-                                .bg(t.comment_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(" ({kind}) · {}", model.clock.short(*created_at)),
-                            Style::default().fg(t.muted).bg(t.comment_bg),
-                        ),
-                    ]),
-                    Style::default().bg(t.comment_bg),
-                    inner.width,
-                ),
-                CardEdge::Side,
-                t.comment_border,
-                t.comment_bg,
-                inner.width,
-            ),
-            DiffVisualRow::Notice { text } => Line::from(Span::styled(
-                format!(" {text}"),
-                Style::default().fg(t.warn),
-            )),
-            DiffVisualRow::Detail { label, value } => Line::from(vec![
-                Span::styled(format!("   {label:<10} "), Style::default().fg(t.muted)),
-                Span::styled(value.clone(), Style::default().fg(t.ink)),
-            ]),
-            DiffVisualRow::Hint { text } => Line::from(Span::styled(
-                format!(" {text}"),
-                Style::default().fg(t.muted),
-            )),
-        };
-
-        let is_highlighted = model.highlighted_line.as_ref().is_some_and(|(hp, hl, hs)| {
-            model.focused_path.as_deref() == Some(hp.as_str())
-                && match (row, *hs) {
-                    (DiffVisualRow::UnifiedLine { line, .. }, DiffSide::New) => {
-                        line.new_line == Some(*hl)
-                    }
-                    (DiffVisualRow::UnifiedLine { line, .. }, DiffSide::Old) => {
-                        line.old_line == Some(*hl)
-                    }
-                    (DiffVisualRow::SplitRow { row, .. }, DiffSide::New) => {
-                        row.right.as_ref().and_then(|l| l.new_line) == Some(*hl)
-                    }
-                    (DiffVisualRow::SplitRow { row, .. }, DiffSide::Old) => {
-                        row.left.as_ref().and_then(|l| l.old_line) == Some(*hl)
-                    }
-                    _ => false,
-                }
-        });
-
-        rendered.push(if is_cur {
-            fill_row(line, t.cursor_style(), inner.width)
-        } else if is_highlighted {
-            fill_row(
-                line,
-                Style::default().bg(t.hunk_bg).add_modifier(Modifier::BOLD),
+    let mut fitting = height;
+    if model.soft_wrap {
+        // A row is as tall as it wraps to: the last rows can be scrolled into view, the
+        // cursor's row stays in view, and the rows that fit are counted in screen rows.
+        let rows_of = |model: &AppModel, idx: usize| {
+            wrapped_rows(
+                diff_row_line(model, &t, idx, inner.y, inner, active),
                 inner.width,
             )
-        } else {
-            line
-        });
+        };
+        let mut last_page = len;
+        let mut filled = 0;
+        while last_page > 0 {
+            let rows = rows_of(model, last_page - 1);
+            if filled + rows > height {
+                break;
+            }
+            filled += rows;
+            last_page -= 1;
+        }
+        model.diff_scroll = model.diff_scroll.min(last_page.min(len - 1));
+        if model.diff_cursor >= model.diff_scroll {
+            let mut used: usize = (model.diff_scroll..=model.diff_cursor)
+                .map(|idx| rows_of(model, idx))
+                .sum();
+            while used > height && model.diff_scroll < model.diff_cursor {
+                used -= rows_of(model, model.diff_scroll);
+                model.diff_scroll += 1;
+            }
+        }
+        let mut used = 0;
+        fitting = 0;
+        for idx in model.diff_scroll..len {
+            used += rows_of(model, idx);
+            if used > height {
+                break;
+            }
+            fitting += 1;
+        }
+        fitting = fitting.max(1);
+    }
+    model.diff_viewport = fitting;
+
+    let start = model.diff_scroll;
+    let end = (start + height).min(len);
+    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(end - start);
+    for abs_idx in start..end {
+        let row_y = inner.y.saturating_add((abs_idx - start) as u16);
+        rendered.push(diff_row_line(model, &t, abs_idx, row_y, inner, active));
     }
 
     // Where each row is drawn, for the mouse: a row is as tall as it wraps to.
@@ -777,10 +646,7 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
             break;
         }
         let rows = if model.soft_wrap {
-            Paragraph::new(line.clone())
-                .wrap(Wrap { trim: false })
-                .line_count(inner.width)
-                .max(1)
+            wrapped_rows(line.clone(), inner.width)
         } else {
             1
         };
@@ -800,10 +666,223 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         frame,
         &t,
         border_track(area, inner),
+        t.border_style(active),
         model.diff_rows.len(),
         height,
         model.diff_scroll,
     );
+}
+
+/// The line of row `abs_idx` of the main pane, as drawn on the screen row `row_y` of `inner`.
+/// Under soft wrap nothing is placed by position, so the line can also be built only to learn
+/// how many rows it wraps to.
+fn diff_row_line(
+    model: &AppModel,
+    t: &TuiTheme,
+    abs_idx: usize,
+    row_y: u16,
+    inner: Rect,
+    active: bool,
+) -> Line<'static> {
+    let Some(row) = model.diff_rows.get(abs_idx) else {
+        return Line::default();
+    };
+    let is_cur = active && abs_idx == model.diff_cursor;
+    let col_width = inner.width as usize;
+    let line = match row {
+        DiffVisualRow::ExpandGap { hidden_lines, .. } => Line::from(vec![Span::styled(
+            format!(
+                "  ... {hidden_lines} hidden lines (press Enter/E to expand +20, F for full file) ..."
+            ),
+            Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+        )]),
+        DiffVisualRow::HunkHeader {
+            hunk_index,
+            header,
+            status,
+        } => Line::from(vec![
+            Span::styled(
+                format!(" [{}] Hunk #{} ", status.badge(), hunk_index + 1),
+                Style::default()
+                    .fg(t.status_color(*status))
+                    .bg(t.hunk_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{header} "),
+                Style::default().fg(t.hunk_fg).bg(t.hunk_bg),
+            ),
+        ]),
+        DiffVisualRow::UnifiedLine { line, .. } => {
+            render_unified_line(line, &model.old_syntax, &model.new_syntax, t)
+        }
+        DiffVisualRow::SplitRow { row, .. } => {
+            render_split_row(row, col_width, &model.old_syntax, &model.new_syntax, t)
+        }
+        DiffVisualRow::SourceLine { line_no, content } => {
+            let syn = model
+                .source_syntax
+                .get(line_no.saturating_sub(1) as usize)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut spans = vec![Span::styled(
+                format!("{line_no:>5} │ "),
+                Style::default().fg(t.muted),
+            )];
+            spans.extend(build_highlighted_code_spans(
+                content,
+                &[],
+                syn,
+                t.bg,
+                t.bg,
+                None,
+                t,
+            ));
+            Line::from(spans)
+        }
+        DiffVisualRow::InlineComment { comment } => card_outline(
+            render_inline_comment(comment, &model.clock, t),
+            CardEdge::Top,
+            t.comment_border,
+            t.comment_bg,
+            inner.width,
+        ),
+        DiffVisualRow::CommentEnd => card_outline(
+            Line::default(),
+            CardEdge::Bottom,
+            t.comment_border,
+            t.comment_bg,
+            inner.width,
+        ),
+        DiffVisualRow::CommentText { body, line, reply } => {
+            let indent = if *reply {
+                REPLY_BODY_INDENT
+            } else {
+                COMMENT_BODY_INDENT
+            };
+            let lines = comment_view::body_lines(
+                &model.comment_bodies,
+                body,
+                model.diff_comment_layout(indent),
+            );
+            let background = Style::default().bg(t.comment_bg);
+            match lines.get(*line) {
+                Some(laid_out) => {
+                    let y = row_y;
+                    // Rows are where they are drawn only while no line above them wraps.
+                    if !model.soft_wrap {
+                        for link in &laid_out.links {
+                            let x = inner
+                                .x
+                                .saturating_add(indent as u16)
+                                .saturating_add(link.start);
+                            model.links.place(x, y, &link.text, &link.url);
+                        }
+                        // The underlined text of a body is its writer's: only placed
+                        // links count.
+                        model.links.mark_foreign(Rect {
+                            y,
+                            height: 1,
+                            ..inner
+                        });
+                    }
+                    card_outline(
+                        comment_view::card_line(&laid_out.line, indent, background, inner.width),
+                        CardEdge::Side,
+                        t.comment_border,
+                        t.comment_bg,
+                        inner.width,
+                    )
+                }
+                None => card_outline(
+                    Line::default(),
+                    CardEdge::Side,
+                    t.comment_border,
+                    t.comment_bg,
+                    inner.width,
+                ),
+            }
+        }
+        DiffVisualRow::CommentReply {
+            author,
+            kind,
+            created_at,
+        } => card_outline(
+            comment_view::fill(
+                Line::from(vec![
+                    Span::styled("    ↳ ", Style::default().fg(t.muted).bg(t.comment_bg)),
+                    Span::styled(
+                        author.clone(),
+                        Style::default()
+                            .fg(t.ink_secondary)
+                            .bg(t.comment_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" ({kind}) · {}", model.clock.short(*created_at)),
+                        Style::default().fg(t.muted).bg(t.comment_bg),
+                    ),
+                ]),
+                Style::default().bg(t.comment_bg),
+                inner.width,
+            ),
+            CardEdge::Side,
+            t.comment_border,
+            t.comment_bg,
+            inner.width,
+        ),
+        DiffVisualRow::Notice { text } => Line::from(Span::styled(
+            format!(" {text}"),
+            Style::default().fg(t.warn),
+        )),
+        DiffVisualRow::Detail { label, value } => Line::from(vec![
+            Span::styled(format!("   {label:<10} "), Style::default().fg(t.muted)),
+            Span::styled(value.clone(), Style::default().fg(t.ink)),
+        ]),
+        DiffVisualRow::Hint { text } => Line::from(Span::styled(
+            format!(" {text}"),
+            Style::default().fg(t.muted),
+        )),
+    };
+
+    let is_highlighted = model.highlighted_line.as_ref().is_some_and(|(hp, hl, hs)| {
+        model.focused_path.as_deref() == Some(hp.as_str())
+            && match (row, *hs) {
+                (DiffVisualRow::UnifiedLine { line, .. }, DiffSide::New) => {
+                    line.new_line == Some(*hl)
+                }
+                (DiffVisualRow::UnifiedLine { line, .. }, DiffSide::Old) => {
+                    line.old_line == Some(*hl)
+                }
+                (DiffVisualRow::SplitRow { row, .. }, DiffSide::New) => {
+                    row.right.as_ref().and_then(|l| l.new_line) == Some(*hl)
+                }
+                (DiffVisualRow::SplitRow { row, .. }, DiffSide::Old) => {
+                    row.left.as_ref().and_then(|l| l.old_line) == Some(*hl)
+                }
+                _ => false,
+            }
+    });
+
+    if is_cur {
+        fill_row(line, t.cursor_style(), inner.width)
+    } else if is_highlighted {
+        fill_row(
+            line,
+            Style::default().bg(t.hunk_bg).add_modifier(Modifier::BOLD),
+            inner.width,
+        )
+    } else {
+        line
+    }
+}
+
+/// How many screen rows `line` takes in a pane `width` wide under soft wrap.
+fn wrapped_rows(line: Line<'static>, width: u16) -> usize {
+    Paragraph::new(line)
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+        .max(1)
 }
 
 fn render_unified_line(
@@ -1353,7 +1432,7 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     for (label, tab) in labels {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(label, tab_style(tab)));
-        let width = label.chars().count() as u16;
+        let width = unicode_width::UnicodeWidthStr::width(label) as u16;
         let at = x.saturating_add(1);
         let right = tabs_area.right().min(at.saturating_add(width));
         if at < right {
@@ -1604,7 +1683,15 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
         }
     }
     frame.render_widget(Paragraph::new(visible).style(t.panel_style()), body);
-    render_scrollbar(frame, &t, border_track(area, body), total, viewport, scroll);
+    render_scrollbar(
+        frame,
+        &t,
+        border_track(area, body),
+        t.border_style(active),
+        total,
+        viewport,
+        scroll,
+    );
 }
 
 fn render_footer(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
@@ -1834,6 +1921,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 frame,
                 t,
                 border_track(popup, list_area),
+                Style::default().fg(t.border_focus),
                 options.len(),
                 visible_h,
                 scroll,
@@ -1892,6 +1980,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 frame,
                 t,
                 border_track(popup, list_area),
+                Style::default().fg(t.border_focus),
                 items.len(),
                 visible_h,
                 scroll,
@@ -1953,9 +2042,23 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 glintdiff_core::providers::ReviewVerdict::RequestChanges => t.crit,
                 glintdiff_core::providers::ReviewVerdict::Comment => t.info,
             };
+            let title_lead = format!(" Confirm Publish Review -> PR #{pr_number} (");
+            model.hits.add_segments(
+                popup.x.saturating_add(1),
+                popup.y,
+                popup.right().saturating_sub(1),
+                &[
+                    (&title_lead, None),
+                    ("Tab: verdict", Some(Action::NextChoice)),
+                    (", ", None),
+                    ("Enter: publish", Some(Action::Confirm)),
+                    (", ", None),
+                    ("Esc: cancel", Some(Action::Cancel)),
+                ],
+            );
             let block = Block::default()
                 .title(format!(
-                    " Confirm Publish Review -> PR #{pr_number} (Tab: verdict, Enter: publish, Esc: cancel) "
+                    "{title_lead}Tab: verdict, Enter: publish, Esc: cancel) "
                 ))
                 .borders(Borders::ALL)
                 .style(t.surface_style())
@@ -2016,6 +2119,20 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ));
             }
             lines.splice(2..2, extra);
+            // The verdict, on the line under the target, is the choice `Tab` steps through.
+            let inner = block.inner(popup);
+            let target_rows = lines.first().map_or(1, |line| {
+                Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(inner.width)
+                    .max(1)
+            });
+            model.hits.add_row(
+                inner,
+                inner.y.saturating_add(target_rows as u16),
+                1,
+                Hit::Action(Action::NextChoice),
+            );
             frame.render_widget(
                 Paragraph::new(lines)
                     .style(t.surface_style())
@@ -2093,6 +2210,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 frame,
                 t,
                 border_track(popup, list_area),
+                Style::default().fg(t.border_focus),
                 matches.len(),
                 visible_h,
                 scroll,
@@ -2243,10 +2361,15 @@ pub(crate) fn border_track(block_area: Rect, content: Rect) -> Rect {
 
 /// Draws a vertical scrollbar on `track` when `total` rows do not fit in `viewport`.
 /// Costs one column of cells, independent of `total`.
+///
+/// The track runs on the right border of a block, so it is drawn in `border`, the style of
+/// that border: the ring of a pane that has the keyboard stays whole, and only the thumb,
+/// a block where the border has a line, stands out of it.
 pub(crate) fn render_scrollbar(
     frame: &mut Frame<'_>,
     t: &TuiTheme,
     track: Rect,
+    border: Style,
     total: usize,
     viewport: usize,
     scroll: usize,
@@ -2259,17 +2382,12 @@ pub(crate) fn render_scrollbar(
     let mut state = ScrollbarState::new(max_scroll + 1)
         .position(scroll.min(max_scroll))
         .viewport_content_length(viewport);
-    let (track_style, thumb_style) = if t.no_color {
-        (
-            Style::default().add_modifier(Modifier::DIM),
-            Style::default(),
-        )
+    let thumb_style = if t.no_color {
+        Style::default().add_modifier(Modifier::BOLD)
     } else {
-        (
-            Style::default().fg(t.border),
-            Style::default().fg(t.border_focus),
-        )
+        Style::default().fg(t.border_focus)
     };
+    let track_style = border;
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None)
@@ -2376,7 +2494,11 @@ fn render_open_pull_request(
                 " Looking it up at its host and fetching its commits. Esc stops.",
                 muted,
             ));
-            " Open pull request (Esc: stop) "
+            &[
+                (" Open pull request (", None),
+                ("Esc: stop", Some(Action::Cancel)),
+                (") ", None),
+            ][..]
         }
         None => {
             lines.push(Line::from(vec![
@@ -2394,9 +2516,16 @@ fn render_open_pull_request(
                 " Its number (123), owner/repo#123, or its URL.",
                 muted,
             ));
-            " Open pull request (Enter: open · Esc: cancel) "
+            &[
+                (" Open pull request (", None),
+                ("Enter: open", Some(Action::Confirm)),
+                (" · ", None),
+                ("Esc: cancel", Some(Action::Cancel)),
+                (") ", None),
+            ][..]
         }
     };
+    let title_text: String = title.iter().map(|(text, _)| *text).collect();
     if let Some(error) = error {
         lines.push(Line::raw(""));
         // Wrapped here rather than by the widget, so the popup can be sized to fit it.
@@ -2420,8 +2549,14 @@ fn render_open_pull_request(
         height,
     };
     frame.render_widget(Clear, popup);
+    model.hits.add_segments(
+        popup.x.saturating_add(1),
+        popup.y,
+        popup.right().saturating_sub(1),
+        title,
+    );
     let block = Block::default()
-        .title(title)
+        .title(title_text)
         .borders(Borders::ALL)
         .style(t.surface_style())
         .border_style(Style::default().fg(if error.is_some() {

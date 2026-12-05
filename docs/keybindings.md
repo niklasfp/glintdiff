@@ -84,12 +84,21 @@ Every click does what a key does, and the keys work as before:
   citation of `AI`) puts its cursor there; a click on the selected row of the pane that has the
   keyboard is `Enter` on it. A click on the filter row of `AST Symbols` is `/`.
 - In a dialog with a list (diff modes, themes, the fuzzy jump, definitions) a click selects an
-  item and a click on the selected one chooses it, as `Enter` does; a click on a section of
-  Settings opens it. A click outside a dialog does nothing.
+  item and a click on the selected one chooses it, as `Enter` does. In Settings a click on a
+  section opens it, a click on a row selects it and a click on the selected row is `Enter` on it
+  (a switch such as Mouse changes). A click outside a dialog does nothing.
+- The keys a dialog or notice names in its frame (`Enter: publish`, `Tab: verdict`,
+  `Esc: cancel`, `y Copy`, `d Dismiss`, …) take a click, as does the verdict line of the publish
+  dialog. In the header a click on the crash notice opens the report, a click on the
+  `Changes detected` banner reloads, and a click on `b:files` / `i:side panel` shows or hides
+  that pane.
+- A click on a link (a pull request, an issue, a web address) opens it in the browser, as
+  `Enter` on it does.
 - The wheel scrolls the pane under the pointer and leaves the keyboard where it is. In the
-  file navigator and the main pane it scrolls the view and leaves the cursor; the next key that
-  moves the cursor brings it back into view. In the side panel and in a dialog it moves as `j`
-  / `k` do.
+  file navigator it scrolls the view and leaves the cursor, so the file in the main pane stays;
+  the next key that moves the cursor brings it back into view. In the main pane the cursor line
+  is taken along at the edge of the view, so a key that acts on it (`x`, `c`, `v`) acts on a
+  line you can see. In the side panel, the preview and a dialog it moves as `j` / `k` do.
 
 To select text with the mouse on, hold the terminal's modifier while you drag: `Shift` in most
 terminals (Ghostty, kitty, WezTerm, xterm, Windows Terminal), `Option` (`⌥`) in iTerm2 and

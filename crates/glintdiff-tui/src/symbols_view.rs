@@ -204,6 +204,7 @@ pub(crate) fn render_symbols_tab(
         frame,
         t,
         border_track(block_area, list_area),
+        t.border_style(active),
         rows.len(),
         viewport,
         scroll,

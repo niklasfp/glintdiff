@@ -10497,53 +10497,163 @@ fn a_click_on_a_diff_line_moves_the_cursor_there() {
     }
 }
 
+/// A repository whose branch changes one file in three places far apart: three hunks.
+fn setup_three_hunk_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    let base: Vec<String> = (1..=200).map(|i| format!("line {i}")).collect();
+    std::fs::write(repo.join("long.txt"), base.join("\n") + "\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/three-hunks"]);
+    let mut changed = base.clone();
+    for at in [5, 100, 190] {
+        changed[at - 1] = format!("changed {at}");
+    }
+    std::fs::write(repo.join("long.txt"), changed.join("\n") + "\n").unwrap();
+    git(repo, &["commit", "-am", "change three lines"]);
+    dir
+}
+
+/// The index of the hunk the diff row `row` belongs to.
+fn hunk_of_row(model: &AppModel, row: usize) -> Option<usize> {
+    model.diff_rows[..=row].iter().rev().find_map(|r| match r {
+        DiffVisualRow::HunkHeader { hunk_index, .. } => Some(*hunk_index),
+        _ => None,
+    })
+}
+
 #[test]
-fn the_wheel_scrolls_the_pane_under_the_pointer_and_leaves_the_cursor() {
-    let dir = setup_overflowing_repo();
+fn the_wheel_scrolls_the_main_pane_and_takes_the_cursor_along() {
+    let dir = setup_three_hunk_repo();
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
-    let mut model = mouse_model(&ws);
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
     model.focus = FocusPane::Files;
-    select_changed_row(
-        &mut model,
-        &mut ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap(),
-        "src/aaa_long.rs",
-    );
-    model.focus = FocusPane::Files;
-    let screen = render_to_string(&mut model, 150, 30);
-    let in_diff = cell_of(&screen, "pub const C3:", None);
-    let (cursor, scroll) = (model.diff_cursor, model.diff_scroll);
+    let (width, height) = (100, 16);
+    let screen = render_to_string(&mut model, width, height);
+    let in_diff = cell_of(&screen, "long.txt [", None);
+    let in_diff = (in_diff.0 + 4, in_diff.1 + 3);
+    assert_eq!((model.diff_cursor, model.diff_scroll), (0, 0));
+    let first_hunk = model
+        .diff_rows
+        .iter()
+        .position(|r| matches!(r, DiffVisualRow::HunkHeader { .. }))
+        .unwrap();
 
     for _ in 0..4 {
         let _ = wheel(&mut model, in_diff, true);
+        render_to_string(&mut model, width, height);
     }
-    let screen = render_to_string(&mut model, 150, 30);
-    assert_eq!(model.diff_scroll, scroll + 12, "four notches of three rows");
-    assert_eq!(model.diff_cursor, cursor, "the cursor stays on its line");
+    assert_eq!(model.diff_scroll, 12, "four notches of three rows");
     assert_eq!(
         model.focus,
         FocusPane::Files,
         "the keyboard stays where it was"
     );
-    assert!(!screen.contains("pub const C3: "), "{screen}");
-    let _ = wheel(&mut model, in_diff, false);
-    render_to_string(&mut model, 150, 30);
-    assert_eq!(model.diff_scroll, scroll + 9);
+    // The cursor came along: it is on a row the reader sees.
+    assert!(model.diff_cursor >= model.diff_scroll);
+    assert!(model.diff_cursor < model.diff_scroll + model.diff_viewport);
+    assert!(
+        first_hunk < model.diff_scroll,
+        "the first hunk is out of view"
+    );
 
-    // The navigator scrolls too, without selecting another file.
+    // So `x` marks a hunk on the screen, not the one scrolled away.
+    let effects = update(&mut model, Msg::ToggleHunkReviewed);
+    let acted = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistHunkStatus { hunk_index, .. } => Some(*hunk_index),
+            _ => None,
+        })
+        .expect("x marks a hunk");
+    assert_eq!(Some(acted), hunk_of_row(&model, model.diff_cursor));
+    assert!(acted >= 1, "not the first hunk, which is out of view");
+
+    // Back up: the cursor stays in view on the way.
+    for _ in 0..2 {
+        let _ = wheel(&mut model, in_diff, false);
+        render_to_string(&mut model, width, height);
+        assert!(model.diff_cursor >= model.diff_scroll);
+        assert!(model.diff_cursor < model.diff_scroll + model.diff_viewport);
+    }
+    assert_eq!(model.diff_scroll, 6);
+}
+
+#[test]
+fn the_wheel_scrolls_the_navigator_without_selecting_another_file() {
+    let dir = setup_overflowing_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = mouse_model(&ws);
+    select_changed_row(&mut model, &mut ws, "src/aaa_long.rs");
+    let screen = render_to_string(&mut model, 150, 30);
     let selected = model.nav_cursor;
     let in_nav = cell_of(&screen, "Files [", None);
     let nav_scroll = model.nav_scroll;
-    let _ = wheel(&mut model, (in_nav.0 + 2, in_nav.1 + 3), true);
+    let effects = wheel(&mut model, (in_nav.0 + 2, in_nav.1 + 3), true);
     render_to_string(&mut model, 150, 30);
     assert_eq!(model.nav_scroll, nav_scroll + 3);
     assert_eq!(model.nav_cursor, selected);
-
+    assert!(effects.is_empty(), "no file is loaded");
+    // `v` marks the selected file, the one the main pane shows.
+    assert_eq!(model.focused_path.as_deref(), Some("src/aaa_long.rs"));
     // A key that moves the cursor brings it back into view.
-    model.focus = FocusPane::Diff;
+    model.focus = FocusPane::Files;
     let _ = update(&mut model, Msg::MoveDown);
     render_to_string(&mut model, 150, 30);
-    assert!(model.diff_cursor >= model.diff_scroll);
-    assert!(model.diff_cursor < model.diff_scroll + model.diff_viewport);
+    assert!(model.nav_cursor >= model.nav_scroll);
+    assert!(model.nav_cursor < model.nav_scroll + model.nav_viewport);
+}
+
+#[test]
+fn under_soft_wrap_the_last_rows_and_the_cursor_row_come_into_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/wrap"]);
+    // Forty lines, each wrapping to several rows in a narrow pane.
+    let text: String = (0..40)
+        .map(|i| format!("row{i:02} {}\n", "word ".repeat(30)))
+        .collect();
+    std::fs::write(repo.join("wide.txt"), text).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "wide lines"]);
+    let ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+    model.nav_open = false;
+    model.soft_wrap = true;
+    model.focus = FocusPane::Diff;
+    let (width, height) = (80, 20);
+    render_to_string(&mut model, width, height);
+
+    // The cursor's row is on the screen however far it went.
+    for _ in 0..12 {
+        let _ = update(&mut model, Msg::MoveDown);
+        let screen = render_to_string(&mut model, width, height);
+        let (_, line) = model.current_cursor_line();
+        if let Some(line) = line {
+            let label = format!("row{:02} ", line - 1);
+            assert!(screen.contains(&label), "{label} not shown:\n{screen}");
+        }
+    }
+    // The end of the file can be reached: by `G` and by the wheel.
+    let _ = update(&mut model, Msg::JumpBottom);
+    let screen = render_to_string(&mut model, width, height);
+    assert!(screen.contains("row39 "), "{screen}");
+    let _ = update(&mut model, Msg::JumpTop);
+    let screen = render_to_string(&mut model, width, height);
+    let in_diff = cell_of(&screen, "wide.txt [", None);
+    for _ in 0..40 {
+        let _ = wheel(&mut model, (in_diff.0, in_diff.1 + 3), true);
+        render_to_string(&mut model, width, height);
+    }
+    let screen = render_to_string(&mut model, width, height);
+    assert!(screen.contains("row39 "), "{screen}");
 }
 
 #[test]
@@ -10632,4 +10742,421 @@ fn a_click_on_a_settings_section_opens_it() {
         panic!("Settings stays open");
     };
     assert_eq!(st.section, glintdiff_tui::SettingsSection::Editor);
+}
+
+#[test]
+fn a_scrollbar_keeps_the_focus_ring_of_its_pane_whole() {
+    use ratatui::style::Modifier;
+
+    let dir = setup_overflowing_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let (width, height) = (120u16, 30u16);
+    // The main pane's right border: its top corner is on the first row under the header, its
+    // bottom corner on the row above the status line.
+    let x = width - 1;
+    let rows = 2..height - 2;
+    for (theme, support) in [
+        ("dark", ColorSupport::TrueColor),
+        ("light", ColorSupport::TrueColor),
+        ("black", ColorSupport::TrueColor),
+        ("dark", ColorSupport::NoColor),
+    ] {
+        let mut model = AppModel::from_workspace_with_theme(
+            &ws,
+            AppConfig::default(),
+            None,
+            Some(theme.to_string()),
+            true,
+            support,
+            &ConfigPaths::default(),
+        )
+        .unwrap();
+        model.inspector_open = false;
+        select_changed_row(&mut model, &mut ws, "src/aaa_long.rs");
+        let t = model.tui_theme.clone();
+
+        for focus in [FocusPane::Diff, FocusPane::Files] {
+            model.focus = focus;
+            let buf = draw(&mut model, width, height);
+            let thumb = thumb_rows(&buf, x);
+            assert!(!thumb.is_empty(), "{theme}: the long file has a scrollbar");
+            let ring = t.border_style(focus == FocusPane::Diff);
+            for y in rows.clone().filter(|y| !thumb.contains(y)) {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.symbol(), "│", "{theme} {support:?} row {y}");
+                if t.no_color {
+                    let wanted = if focus == FocusPane::Diff {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::DIM
+                    };
+                    assert!(
+                        cell.modifier.contains(wanted),
+                        "{theme} {support:?} {focus:?} row {y}: {:?}",
+                        cell.modifier
+                    );
+                } else {
+                    assert_eq!(
+                        Some(cell.fg),
+                        ring.fg,
+                        "{theme} {focus:?} row {y}: the track is the pane's border"
+                    );
+                }
+            }
+            // The thumb stands out of the ring by its glyph, and of a plain border by its
+            // colour too.
+            for y in thumb {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.symbol(), "█");
+                if !t.no_color {
+                    assert_eq!(cell.fg, t.border_focus, "{theme} row {y}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_click_on_a_settings_row_selects_it_and_a_second_toggles_it() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    let screen = render_to_string(&mut model, 150, 36);
+    let row = cell_of(&screen, "Mouse ", Some("terminal: click and scroll"));
+    let settings = |model: &AppModel| match &model.overlay {
+        Overlay::Settings(st) => (st.field_index, st.draft.ui.terminal_mouse),
+        other => panic!("Settings closed: {other:?}"),
+    };
+
+    let _ = click(&mut model, row);
+    assert_eq!(
+        settings(&model),
+        (3, true),
+        "the row is selected, nothing changed"
+    );
+    let _ = click(&mut model, row);
+    assert_eq!(
+        settings(&model),
+        (3, false),
+        "a click on the selected row toggles it"
+    );
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(screen.contains("Unsaved · was On"), "{screen}");
+
+    // Another row, above it: selected on the first click.
+    let theme = cell_of(&screen, "Side panel open", None);
+    let _ = click(&mut model, theme);
+    assert_eq!(settings(&model).0, 1);
+}
+
+#[test]
+fn the_crash_notice_and_its_report_take_clicks_on_their_actions() {
+    use glintdiff_core::crash::{self, CrashNotice};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let crashes = state.path().join("crashes");
+    crash::write_report(
+        &crashes,
+        glintdiff_tui::CRASH_APP,
+        "GlintDiff crash report\n",
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    model.crash = CrashNotice::new(crash::unread_reports(&crashes, glintdiff_tui::CRASH_APP));
+
+    // The banner is `!`.
+    let screen = render_to_string(&mut model, 140, 30);
+    let _ = click(&mut model, cell_of(&screen, "Crash report  ·", None));
+    assert!(matches!(model.overlay, Overlay::CrashReport { .. }));
+
+    let screen = render_to_string(&mut model, 140, 30);
+    let effects = click(&mut model, cell_of(&screen, "y Copy", None));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CopyCrashReport(_))),
+        "{effects:?}"
+    );
+    let effects = click(&mut model, cell_of(&screen, "o Report on GitHub", None));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::OpenCrashIssue(_))),
+        "{effects:?}"
+    );
+    let _ = click(&mut model, cell_of(&screen, "Esc Close", None));
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(model.crash.is_some(), "closing keeps the notice");
+
+    let _ = update(&mut model, Msg::OpenCrashReport);
+    let screen = render_to_string(&mut model, 140, 30);
+    let _ = click(&mut model, cell_of(&screen, "d Dismiss", None));
+    assert!(model.crash.is_none());
+    assert_eq!(model.overlay, Overlay::None);
+}
+
+#[test]
+fn the_header_banner_and_panel_indicator_take_clicks() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.dirty_banner = true;
+    let screen = render_to_string(&mut model, 150, 36);
+    let effects = click(&mut model, cell_of(&screen, "press r to reload", None));
+    assert!(effects.contains(&Effect::RequestReload), "{effects:?}");
+
+    let open = model.inspector_open;
+    let screen = render_to_string(&mut model, 150, 36);
+    let _ = click(&mut model, cell_of(&screen, "i:side panel", None));
+    assert_eq!(model.inspector_open, !open);
+    let screen = render_to_string(&mut model, 150, 36);
+    let nav = model.nav_open;
+    let _ = click(&mut model, cell_of(&screen, "b:files", None));
+    assert_eq!(model.nav_open, !nav);
+}
+
+#[test]
+fn the_publish_dialog_takes_clicks_on_its_verdict_and_its_keys() {
+    let (_dir, _ws, mut model) = pr_tab_with_description("Plain text.");
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let verdict = |model: &AppModel| match &model.overlay {
+        Overlay::PublishReview { verdict, .. } => *verdict,
+        other => panic!("the publish dialog is closed: {other:?}"),
+    };
+    let first = verdict(&model);
+    let screen = render_to_string(&mut model, 160, 36);
+    let _ = click(&mut model, cell_of(&screen, "Tab: verdict", None));
+    let second = verdict(&model);
+    assert_ne!(second, first);
+    // The verdict line is the same choice.
+    let screen = render_to_string(&mut model, 160, 36);
+    let _ = click(&mut model, cell_of(&screen, "Verdict:", None));
+    assert_ne!(verdict(&model), second);
+
+    let effects = click(&mut model, cell_of(&screen, "Esc: cancel", None));
+    assert!(effects.is_empty());
+    assert_eq!(model.overlay, Overlay::None);
+
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let screen = render_to_string(&mut model, 160, 36);
+    let effects = click(&mut model, cell_of(&screen, "Enter: publish", None));
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(effects.len(), 1, "{effects:?}");
+}
+
+#[test]
+fn the_open_pull_request_dialog_takes_clicks_on_its_keys() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+    let screen = render_to_string(&mut model, 130, 30);
+    let _ = click(&mut model, cell_of(&screen, "Esc: cancel", None));
+    assert_eq!(model.overlay, Overlay::None);
+
+    // `Enter: open` is Enter: text that is not a pull request is refused, as by the key.
+    let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+    for ch in "feature/branch".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let screen = render_to_string(&mut model, 130, 30);
+    let _ = click(&mut model, cell_of(&screen, "Enter: open", None));
+    let screen = render_to_string(&mut model, 130, 30);
+    assert!(
+        screen.contains("✗ 'feature/branch' is not a pull request"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_click_on_a_link_opens_it_and_on_a_pr_tab_row_selects_it() {
+    let (_dir, _ws, mut model) = pr_tab_with_description("Plain text.");
+    assert_eq!(model.inspector_cursor, 0);
+    let screen = render_to_string(&mut model, 160, 36);
+    // A row of the tab, away from its link.
+    let row = cell_of(&screen, "[open] issue", Some("#37"));
+    let effects = click(&mut model, row);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(model.focused_reference().unwrap().0, "#37");
+
+    // The link itself opens, as Enter on it does.
+    let screen = render_to_string(&mut model, 160, 36);
+    let link = model
+        .links
+        .frame
+        .iter()
+        .find(|link| link.text() == "#37")
+        .cloned()
+        .unwrap_or_else(|| panic!("#37 is a link:\n{screen}"));
+    let effects = click(&mut model, (link.x, link.y));
+    assert_eq!(effects, vec![Effect::OpenUrl(link.url.clone())]);
+}
+
+#[test]
+fn a_click_on_a_comment_card_selects_it() {
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    for (line, body) in [(1, "First note."), (2, "Second note.")] {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("src/calc.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(line),
+                end_line: Some(line),
+                hunk_hash: None,
+                label: "nit".into(),
+                blocking: false,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap();
+    }
+    let mut model = mouse_model(&ws);
+    model.focus = FocusPane::Files;
+    let _ = update(&mut model, Msg::ShowInspectorTab(InspectorTab::Comments));
+    let screen = render_to_string(&mut model, 160, 40);
+    let second = model
+        .all_comments
+        .iter()
+        .position(|c| c.body == "Second note.")
+        .unwrap();
+    let _ = click(&mut model, cell_of(&screen, "Second note.", Some("│")));
+    assert_eq!(model.focus, FocusPane::Inspector);
+    assert_eq!(model.inspector_cursor, second);
+}
+
+#[test]
+fn the_wheel_over_the_side_panel_moves_its_cursor_or_scrolls_the_assistant() {
+    let (_dir, _ws, mut model) = pr_tab_with_description("Plain text.");
+    model.focus = FocusPane::Files;
+    model.inspector_cursor = 0;
+    let screen = render_to_string(&mut model, 160, 36);
+    let panel = cell_of(&screen, "Side panel:", None);
+    let inside = (panel.0 + 4, panel.1 + 4);
+    let _ = wheel(&mut model, inside, true);
+    // Three steps, as `j` three times.
+    assert_eq!(model.inspector_cursor, 3);
+    assert_eq!(
+        model.focus,
+        FocusPane::Files,
+        "the keyboard stays where it was"
+    );
+    let _ = wheel(&mut model, inside, false);
+    assert_eq!(model.inspector_cursor, 0);
+
+    // The assistant's transcript scrolls by its half-page keys.
+    let _ = update(&mut model, Msg::ShowInspectorTab(InspectorTab::Assistant));
+    render_to_string(&mut model, 160, 36);
+    let _ = wheel(&mut model, inside, false);
+    assert_eq!(model.assistant_scroll, 3, "up: back into the transcript");
+    let _ = wheel(&mut model, inside, true);
+    assert_eq!(model.assistant_scroll, 0);
+    assert_eq!(model.focus, FocusPane::Files);
+}
+
+#[test]
+fn a_click_on_an_assistant_draft_or_citation_selects_it() {
+    use glintdiff_core::assistant::{AssistantEvent, TurnSummary};
+    use glintdiff_core::config::AssistantBackend;
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut config = AppConfig::default();
+    config.assistant.backend = AssistantBackend::ClaudeCode;
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    let _ = update(&mut model, Msg::OpenAssistantPrompt);
+    for ch in "Why?".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(AssistantEvent::TextDelta("See src/calc.rs:2.".into())),
+    );
+    ws.store
+        .add_comment_proposal(
+            &NewComment {
+                session_id: ws.session.id,
+                path: Some("src/calc.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(2),
+                end_line: Some(2),
+                hunk_hash: None,
+                label: "question".into(),
+                blocking: false,
+                body: "Should sub saturate too?".into(),
+                snippet: None,
+            },
+            "assistant",
+        )
+        .unwrap();
+    model.set_assistant_proposals(
+        ws.store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap(),
+    );
+    let _ = update(
+        &mut model,
+        Msg::AssistantFinished(Ok(TurnSummary {
+            proposals_changed: true,
+            ..TurnSummary::default()
+        })),
+    );
+    model.inspector_open = true;
+    model.focus = FocusPane::Files;
+    let screen = render_to_string(&mut model, 220, 36);
+
+    // The citation, under the draft.
+    let _ = click(&mut model, cell_of(&screen, "↪ src/calc.rs:2", None));
+    assert_eq!(model.focus, FocusPane::Inspector);
+    assert_eq!(model.inspector_cursor, 1, "{screen}");
+    // The draft, the row above it.
+    let _ = click(&mut model, cell_of(&screen, "Should sub saturate", None));
+    assert_eq!(model.inspector_cursor, 0, "{screen}");
+    // The header above the rows selects nothing.
+    let _ = click(&mut model, cell_of(&screen, "Drafts (1)", None));
+    assert_eq!(model.inspector_cursor, 0);
+    // A second click on the selected draft accepts it, as Enter does.
+    let effects = click(&mut model, cell_of(&screen, "Should sub saturate", None));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::AcceptProposal { .. })),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn the_wheel_over_the_preview_scrolls_it() {
+    let dir = setup_preview_repo();
+    let (ws, mut model) = preview_model(&dir);
+    model.load_source_sync(&ws, "GUIDE.md", false).unwrap();
+    model.focus = FocusPane::Diff;
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(model.preview.active);
+    model.focus = FocusPane::Files;
+    let (width, height) = (120, 12);
+    let screen = render_to_string(&mut model, width, height);
+    let title = cell_of(&screen, "GUIDE.md", Some("Preview"));
+    let inside = (title.0 + 2, title.1 + 2);
+    assert_eq!(model.preview.scroll, 0);
+    let _ = wheel(&mut model, inside, true);
+    assert_eq!(model.preview.scroll, 3);
+    assert_eq!(
+        model.focus,
+        FocusPane::Files,
+        "the keyboard stays where it was"
+    );
+    let _ = wheel(&mut model, inside, false);
+    assert_eq!(model.preview.scroll, 0);
 }

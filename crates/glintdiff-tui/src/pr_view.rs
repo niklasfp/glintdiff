@@ -337,7 +337,15 @@ pub fn render_pr_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, bo
     }
 
     frame.render_widget(Paragraph::new(visible).style(t.panel_style()), body);
-    render_scrollbar(frame, &t, border_track(area, body), total, viewport, scroll);
+    render_scrollbar(
+        frame,
+        &t,
+        border_track(area, body),
+        t.border_style(active),
+        total,
+        viewport,
+        scroll,
+    );
 }
 
 /// `blocks` with the links taken off the references the resolver links itself: their text
