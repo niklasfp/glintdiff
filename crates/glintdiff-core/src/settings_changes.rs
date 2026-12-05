@@ -70,6 +70,8 @@ pub enum SettingId {
     InspectorOpen,
     /// Whether the desktop app keeps a list of the repositories it opened.
     RememberRecent,
+    /// Whether the terminal app takes the mouse.
+    TerminalMouse,
     Font(FontRole, FontField),
     AnimationMode,
     AnimationSpeed,
@@ -95,10 +97,11 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 18] = [
+const PLAIN_SETTINGS: [SettingId; 19] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
+    SettingId::TerminalMouse,
     SettingId::AnimationMode,
     SettingId::AnimationSpeed,
     SettingId::PanelTransitions,
@@ -119,7 +122,9 @@ const PLAIN_SETTINGS: [SettingId; 18] = [
 impl SettingId {
     pub fn section(self) -> Section {
         match self {
-            Self::Theme | Self::InspectorOpen | Self::RememberRecent => Section::Appearance,
+            Self::Theme | Self::InspectorOpen | Self::RememberRecent | Self::TerminalMouse => {
+                Section::Appearance
+            }
             Self::Font(..) => Section::Fonts,
             Self::AnimationMode
             | Self::AnimationSpeed
@@ -146,6 +151,7 @@ impl fmt::Display for SettingId {
             Self::Theme => "ui.theme",
             Self::InspectorOpen => "ui.inspector_open",
             Self::RememberRecent => "ui.remember_recent_repositories",
+            Self::TerminalMouse => "ui.terminal_mouse",
             Self::Font(role, field) => {
                 return write!(
                     f,
@@ -674,6 +680,7 @@ impl ChangeTracker {
                 self.reset_to_default(draft, providers, SettingId::Theme);
                 self.reset_to_default(draft, providers, SettingId::InspectorOpen);
                 self.reset_to_default(draft, providers, SettingId::RememberRecent);
+                self.reset_to_default(draft, providers, SettingId::TerminalMouse);
                 draft.ui.theme_overrides = None;
                 draft.themes.clear();
             }
@@ -745,6 +752,7 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         SettingId::RememberRecent => {
             a.ui.remember_recent_repositories == b.ui.remember_recent_repositories
         }
+        SettingId::TerminalMouse => a.ui.terminal_mouse == b.ui.terminal_mouse,
         SettingId::Font(role, field) => same_font_field(&a.ui.fonts, &b.ui.fonts, role, field),
         SettingId::AnimationMode => anim_a.mode == anim_b.mode,
         SettingId::AnimationSpeed => {
@@ -865,6 +873,7 @@ fn copy_setting(
         SettingId::RememberRecent => {
             draft.ui.remember_recent_repositories = from.ui.remember_recent_repositories;
         }
+        SettingId::TerminalMouse => draft.ui.terminal_mouse = from.ui.terminal_mouse,
         SettingId::Font(role, field) => {
             copy_font_field(&from.ui.fonts, &mut draft.ui.fonts, role, field);
         }
@@ -935,6 +944,7 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
         SettingId::Theme => config.ui.theme.trim().to_string(),
         SettingId::InspectorOpen => on_off(config.ui.inspector_open),
         SettingId::RememberRecent => on_off(config.ui.remember_recent_repositories),
+        SettingId::TerminalMouse => on_off(config.ui.terminal_mouse),
         SettingId::Font(role, field) => {
             font_settings::field_value_label(&config.ui.fonts, role, field)
         }
@@ -1109,6 +1119,7 @@ mod tests {
         assert_lifecycle(SettingId::RememberRecent, |d, _| {
             d.ui.remember_recent_repositories = false
         });
+        assert_lifecycle(SettingId::TerminalMouse, |d, _| d.ui.terminal_mouse = false);
         assert_lifecycle(SettingId::SmoothScroll, |d, _| {
             d.ui.animations.smooth_scroll = false
         });

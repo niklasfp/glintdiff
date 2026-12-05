@@ -67,6 +67,34 @@ has them. `?` shows the key map inside the terminal UI.
 The table follows the `glintdiff` key map. A row marked (`glintdiff`) is a key of the terminal
 UI only.
 
+## The mouse in the terminal UI
+
+`glintdiff` takes the mouse while `[ui] terminal_mouse` is on, which it is unless you turn it
+off (Settings → Appearance → Mouse, or [Configuration](configuration.md#the-mouse-in-the-terminal-ui)).
+Every click does what a key does, and the keys work as before:
+
+- A click in the file navigator, the main pane or the side panel gives that pane the keyboard,
+  as `Tab` does.
+- A click on a side panel tab (`AST`, `Comments`, `PR & Jira`, `AI`) shows it, as `1`–`4` do.
+- A click on a file in the navigator selects it and shows its diff; a click on a group or
+  directory opens or closes it, as `Enter` does.
+- A click on a line of the diff or the Source view puts the cursor there; a click on a row of
+  hidden lines shows 20 more, as `Enter` does.
+- A click on a row of the side panel (a symbol, a comment, a row of `PR & Jira`, a draft or
+  citation of `AI`) puts its cursor there; a click on the selected row of the pane that has the
+  keyboard is `Enter` on it. A click on the filter row of `AST Symbols` is `/`.
+- In a dialog with a list (diff modes, themes, the fuzzy jump, definitions) a click selects an
+  item and a click on the selected one chooses it, as `Enter` does; a click on a section of
+  Settings opens it. A click outside a dialog does nothing.
+- The wheel scrolls the pane under the pointer and leaves the keyboard where it is. In the
+  file navigator and the main pane it scrolls the view and leaves the cursor; the next key that
+  moves the cursor brings it back into view. In the side panel and in a dialog it moves as `j`
+  / `k` do.
+
+To select text with the mouse on, hold the terminal's modifier while you drag: `Shift` in most
+terminals (Ghostty, kitty, WezTerm, xterm, Windows Terminal), `Option` (`⌥`) in iTerm2 and
+Terminal.app. With the setting off the terminal keeps the mouse and selects as it always does.
+
 ## In the desktop app
 
 `glintdiff-gui` is driven with the mouse as well. Outside its dialogs it binds these keys from

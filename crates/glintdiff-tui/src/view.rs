@@ -19,6 +19,7 @@ use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
 use crate::assistant_view::{render_assistant_prompt, render_assistant_tab};
 use crate::comment_view;
 use crate::links::{key_span, link_span, linked_spans, unlink_clipped};
+use crate::mouse::Hit;
 use crate::pr_view::render_pr_tab;
 use crate::settings::render_settings_overlay;
 use crate::state::{
@@ -36,6 +37,8 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
     model.preview.image_slots.clear();
     // So are links: the renderers register the ones this frame shows.
     model.links.begin_frame();
+    // And what the mouse can reach.
+    model.hits.begin_frame(area);
 
     // Paint the base canvas so light, high-contrast, and custom themes stay legible
     // regardless of the host terminal's default background color.
@@ -218,17 +221,20 @@ fn render_workspace(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
 
     let mut idx = 0;
     if show_nav {
+        model.hits.add(panes[idx], Hit::Pane(FocusPane::Files));
         render_navigator(model, frame, panes[idx]);
         idx += 1;
     }
 
     let diff_area = panes[idx];
+    model.hits.add(diff_area, Hit::Pane(FocusPane::Diff));
     idx += 1;
     let inner_diff_width = diff_area.width.saturating_sub(2);
     model.sync_diff_width(inner_diff_width);
     render_diff_pane(model, frame, diff_area);
 
     if show_inspector && idx < panes.len() {
+        model.hits.add(panes[idx], Hit::Pane(FocusPane::Inspector));
         render_inspector(model, frame, panes[idx]);
     }
 }
@@ -254,15 +260,24 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(block, area);
 
     let height = inner.height as usize;
+    model.nav_viewport = height;
     if height == 0 {
         return;
     }
 
-    // Keep nav_cursor within visible scroll window
-    if model.nav_cursor < model.nav_scroll {
-        model.nav_scroll = model.nav_cursor;
-    } else if model.nav_cursor >= model.nav_scroll + height {
-        model.nav_scroll = model.nav_cursor + 1 - height;
+    // Keep nav_cursor within visible scroll window, unless the wheel scrolled the view and
+    // the cursor has not moved since.
+    if model.nav_wheel_anchor == Some(model.nav_cursor) {
+        model.nav_scroll = model
+            .nav_scroll
+            .min(model.nav_rows.len().saturating_sub(height));
+    } else {
+        model.nav_wheel_anchor = None;
+        if model.nav_cursor < model.nav_scroll {
+            model.nav_scroll = model.nav_cursor;
+        } else if model.nav_cursor >= model.nav_scroll + height {
+            model.nav_scroll = model.nav_cursor + 1 - height;
+        }
     }
 
     if model.nav_rows.is_empty() {
@@ -288,6 +303,9 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     for (row_idx, row) in model.nav_rows[start..end].iter().enumerate() {
         let abs_idx = start + row_idx;
         let is_cur = abs_idx == model.nav_cursor;
+        model
+            .hits
+            .add_row(inner, inner.y + row_idx as u16, 1, Hit::NavRow(abs_idx));
         let line = match row {
             NavRow::GroupHeader {
                 bucket,
@@ -536,10 +554,18 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         return;
     }
 
-    if model.diff_cursor < model.diff_scroll {
-        model.diff_scroll = model.diff_cursor;
-    } else if model.diff_cursor >= model.diff_scroll + height {
-        model.diff_scroll = model.diff_cursor + 1 - height;
+    model.diff_viewport = height;
+    if model.diff_wheel_anchor == Some(model.diff_cursor) {
+        model.diff_scroll = model
+            .diff_scroll
+            .min(model.diff_rows.len().saturating_sub(height));
+    } else {
+        model.diff_wheel_anchor = None;
+        if model.diff_cursor < model.diff_scroll {
+            model.diff_scroll = model.diff_cursor;
+        } else if model.diff_cursor >= model.diff_scroll + height {
+            model.diff_scroll = model.diff_cursor + 1 - height;
+        }
     }
 
     let start = model.diff_scroll;
@@ -742,6 +768,27 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         } else {
             line
         });
+    }
+
+    // Where each row is drawn, for the mouse: a row is as tall as it wraps to.
+    let mut y = inner.y;
+    for (offset, line) in rendered.iter().enumerate() {
+        if y >= inner.bottom() {
+            break;
+        }
+        let rows = if model.soft_wrap {
+            Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(inner.width)
+                .max(1)
+        } else {
+            1
+        };
+        let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+        model
+            .hits
+            .add_row(inner, y, rows, Hit::DiffRow(start + offset));
+        y = y.saturating_add(rows);
     }
 
     let mut para = Paragraph::new(rendered).style(t.surface_style());
@@ -1290,21 +1337,38 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
             Style::default().fg(t.muted)
         }
     };
-    let tabs = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(" AST ", tab_style(InspectorTab::AstSymbols)),
-        Span::raw(" "),
-        Span::styled(" Comments ", tab_style(InspectorTab::Comments)),
-        Span::raw(" "),
-        Span::styled(" PR & Jira ", tab_style(InspectorTab::PrAndIssues)),
-        Span::raw(" "),
-        Span::styled(" AI ", tab_style(InspectorTab::Assistant)),
-    ]);
+    let labels = [
+        (" AST ", InspectorTab::AstSymbols),
+        (" Comments ", InspectorTab::Comments),
+        (" PR & Jira ", InspectorTab::PrAndIssues),
+        (" AI ", InspectorTab::Assistant),
+    ];
     // The tab row stays pinned; only the list below it scrolls.
     let tabs_area = Rect {
         height: inner.height.min(1),
         ..inner
     };
+    let mut spans = Vec::with_capacity(labels.len() * 2);
+    let mut x = tabs_area.x;
+    for (label, tab) in labels {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(label, tab_style(tab)));
+        let width = label.chars().count() as u16;
+        let at = x.saturating_add(1);
+        let right = tabs_area.right().min(at.saturating_add(width));
+        if at < right {
+            model.hits.add(
+                Rect {
+                    x: at,
+                    width: right - at,
+                    ..tabs_area
+                },
+                Hit::Tab(tab),
+            );
+        }
+        x = at.saturating_add(width);
+    }
+    let tabs = Line::from(spans);
     let body = Rect {
         y: inner.y.saturating_add(1),
         height: inner.height.saturating_sub(1),
@@ -1441,6 +1505,7 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
             }
             if row >= scroll {
                 let y = body.y + (row - scroll) as u16;
+                model.hits.add_row(body, y, 1, Hit::SideRow(idx));
                 let line = match card_row {
                     CardRow::Heading(c) => {
                         // A comment whose file is not among the changes says so here, where
@@ -1559,6 +1624,8 @@ fn render_footer(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
+    // A dialog has the mouse: nothing under it can be clicked.
+    model.hits.add(area, Hit::Dialog);
     if let Overlay::Settings(ref settings) = model.overlay {
         render_settings_overlay(model, settings, frame, area);
         return;
@@ -1614,6 +1681,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     "               1-4 Side panel tab (Symbols, Comments, PR, AI)   ] / gt Next tab   gT Previous tab",
+                ),
+                Line::raw(
+                    " Mouse:        Click Pane, tab, file, line or row   Wheel Scroll under the pointer   Shift-drag Select text",
                 ),
                 Line::raw(
                     " Review:       v Toggle file Reviewed   V Cycle file status   x Toggle hunk Reviewed   X Flag hunk",
@@ -1688,6 +1758,11 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 .borders(Borders::ALL)
                 .style(t.surface_style())
                 .border_style(Style::default().fg(t.accent_secondary));
+            let list_area = block.inner(popup);
+            for i in 0..options.len() {
+                let y = list_area.y.saturating_add(i as u16);
+                model.hits.add_row(list_area, y, 1, Hit::DialogItem(i));
+            }
             let lines: Vec<Line<'_>> = options
                 .iter()
                 .enumerate()
@@ -1729,6 +1804,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             let visible_h = list_area.height as usize;
             let scroll = scroll_to_show(*selected, visible_h);
             let end = (scroll + visible_h).min(options.len());
+            add_item_rows(model, list_area, scroll, end);
             let lines: Vec<Line<'_>> = options[scroll.min(end)..end]
                 .iter()
                 .enumerate()
@@ -1795,6 +1871,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             let visible_h = list_area.height as usize;
             let scroll = scroll_to_show(*selected, visible_h);
             let end = (scroll + visible_h).min(items.len());
+            add_item_rows(model, list_area, scroll, end);
             for (offset, item) in items[scroll.min(end)..end].iter().enumerate() {
                 let i = scroll + offset;
                 let mut l = Line::from(vec![
@@ -1967,6 +2044,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             let visible_h = list_area.height as usize;
             let scroll = scroll_to_show(*selected, visible_h);
             let end = (scroll + visible_h).min(matches.len());
+            add_item_rows(model, list_area, scroll, end);
             let lines: Vec<Line<'_>> = matches[scroll.min(end)..end]
                 .iter()
                 .enumerate()
@@ -2118,6 +2196,14 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 popup,
             );
         }
+    }
+}
+
+/// Records the items `scroll..end` of a dialog's list as drawn from the top of `list_area`.
+fn add_item_rows(model: &AppModel, list_area: Rect, scroll: usize, end: usize) {
+    for index in scroll..end {
+        let y = list_area.y.saturating_add((index - scroll) as u16);
+        model.hits.add_row(list_area, y, 1, Hit::DialogItem(index));
     }
 }
 

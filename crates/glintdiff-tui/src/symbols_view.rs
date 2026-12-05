@@ -12,6 +12,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use glintdiff_core::ast::SymbolChangeKind;
 use glintdiff_core::symbol_list::{SymbolItem, SymbolRow};
 
+use crate::mouse::Hit;
 use crate::state::{
     AppModel, Effect, FocusPane, InspectorTab, MainViewMode, Msg, Overlay, navigate_to_location,
 };
@@ -138,6 +139,7 @@ pub(crate) fn render_symbols_tab(
     let t = &model.tui_theme;
     let active = model.focus == FocusPane::Inspector;
     let filter_area = Rect { height: 1, ..body };
+    model.hits.add(filter_area, Hit::SymbolFilter);
     frame.render_widget(
         Paragraph::new(filter_line(model, body.width)).style(t.panel_style()),
         filter_area,
@@ -178,6 +180,10 @@ pub(crate) fn render_symbols_tab(
     };
     let scroll = scroll_to_show(symbols.cursor(), viewport);
     let end = (scroll + viewport).min(rows.len());
+    for index in scroll..end {
+        let y = list_area.y + (index - scroll) as u16;
+        model.hits.add_row(list_area, y, 1, Hit::SideRow(index));
+    }
     let lines: Vec<Line<'_>> = (scroll..end)
         .filter_map(|index| {
             let row = &rows[index];

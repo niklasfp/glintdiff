@@ -1,0 +1,370 @@
+//! The mouse in the terminal UI: where a click or a turn of the wheel lands, and what it does.
+//!
+//! The renderers record what they drew where in a [`HitMap`] while they draw a frame, the way
+//! links are registered: the panes, the side panel's tabs, the rows in view of each list and
+//! the items of a dialog. A click or a wheel turn is looked up in the map of the frame on the
+//! screen, never worked out again from the layout, so it lands on what the reader saw. What it
+//! then does goes through the same state transitions as the keys: a click on a pane is `Tab`
+//! to it, a click on a row moves that pane's cursor there, and a click on a folder, a hidden
+//! gap or the selected row of a list is `Enter`.
+
+use std::cell::RefCell;
+
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+
+use crate::settings::SettingsSection;
+use crate::state::{
+    AppModel, DiffVisualRow, Effect, FocusPane, InspectorTab, Msg, NavRow, Overlay,
+};
+
+/// Rows the wheel scrolls per notch.
+pub const WHEEL_ROWS: usize = 3;
+
+/// What a cell of the frame on the screen belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// Anywhere in a pane, its border included.
+    Pane(FocusPane),
+    /// A tab label of the side panel.
+    Tab(InspectorTab),
+    /// A row of the file navigator: its index in `nav_rows`.
+    NavRow(usize),
+    /// A row of the main pane: its index in `diff_rows`.
+    DiffRow(usize),
+    /// A selectable row of the side panel's tab: the cursor position it stands for (a symbol
+    /// row, a comment, an item of the PR tab, a draft or citation of the assistant).
+    SideRow(usize),
+    /// The filter row of the AST Symbols tab.
+    SymbolFilter,
+    /// Anywhere in a dialog: a click there does not reach the panes under it.
+    Dialog,
+    /// An item of a dialog's list: its index.
+    DialogItem(usize),
+    /// A section tab of Settings.
+    SettingsSection(SettingsSection),
+}
+
+/// What one frame drew where, in drawing order: a later entry lies on top of an earlier one.
+#[derive(Debug, Default)]
+struct Frame {
+    area: Rect,
+    hits: Vec<(Rect, Hit)>,
+}
+
+/// The hit regions of the last frame drawn. Filled by the renderers through `&self`, as some
+/// of them only borrow the model.
+#[derive(Debug, Default)]
+pub struct HitMap {
+    frame: RefCell<Frame>,
+}
+
+impl HitMap {
+    /// Starts the map of a new frame of `area`, forgetting the last one.
+    pub fn begin_frame(&self, area: Rect) {
+        let mut frame = self.frame.borrow_mut();
+        frame.area = area;
+        frame.hits.clear();
+    }
+
+    /// Records that `rect` shows `hit`. An empty rect records nothing.
+    pub fn add(&self, rect: Rect, hit: Hit) {
+        if rect.width > 0 && rect.height > 0 {
+            self.frame.borrow_mut().hits.push((rect, hit));
+        }
+    }
+
+    /// Records that the row at `y` of `area` shows `hit`, `height` rows tall, cut to `area`.
+    pub fn add_row(&self, area: Rect, y: u16, height: u16, hit: Hit) {
+        let bottom = area.bottom();
+        if y < area.y || y >= bottom {
+            return;
+        }
+        let height = height.min(bottom - y);
+        self.add(Rect { y, height, ..area }, hit);
+    }
+
+    /// The size of the frame the map is of.
+    pub fn area(&self) -> Rect {
+        self.frame.borrow().area
+    }
+
+    /// Everything at the cell `(column, row)`, bottom first.
+    pub fn at(&self, column: u16, row: u16) -> Vec<Hit> {
+        let at = Position::new(column, row);
+        self.frame
+            .borrow()
+            .hits
+            .iter()
+            .filter(|(rect, _)| rect.contains(at))
+            .map(|(_, hit)| *hit)
+            .collect()
+    }
+}
+
+/// Maps a `crossterm` mouse event to a message. Only a press of the left button and the wheel
+/// mean anything: moving the pointer, dragging and releasing a button are dropped here, so
+/// they neither reach the reducer nor wake a redraw.
+pub fn map_mouse_event(event: MouseEvent) -> Option<Msg> {
+    let (column, row) = (event.column, event.row);
+    match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => Some(Msg::Click { column, row }),
+        MouseEventKind::ScrollDown => Some(Msg::Wheel {
+            column,
+            row,
+            down: true,
+        }),
+        MouseEventKind::ScrollUp => Some(Msg::Wheel {
+            column,
+            row,
+            down: false,
+        }),
+        _ => None,
+    }
+}
+
+/// A click of the left button at `(column, row)`.
+pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> {
+    let hits = model.hits.at(column, row);
+    if model.overlay != Overlay::None {
+        return click_dialog(model, &hits);
+    }
+    let mut effects = Vec::new();
+    let target = hits
+        .iter()
+        .rev()
+        .find(|hit| !matches!(hit, Hit::Pane(_)))
+        .copied();
+    if model.symbol_filter_has_keyboard() && target != Some(Hit::SymbolFilter) {
+        // The field lets go of the keyboard and keeps what was typed.
+        model.symbol_filter_focused = false;
+    }
+    // The pane first, as `Tab` would; then what in it was clicked.
+    let pane = hits.iter().find_map(|hit| match hit {
+        Hit::Pane(pane) => Some(*pane),
+        _ => None,
+    });
+    let had_keyboard = pane == Some(model.focus);
+    if let Some(pane) = pane {
+        model.focus = pane;
+    }
+    let Some(target) = target else {
+        return effects;
+    };
+    match target {
+        Hit::Tab(tab) => {
+            if model.inspector_tab != tab {
+                effects.extend(crate::state::update(model, Msg::ShowInspectorTab(tab)));
+            }
+        }
+        Hit::NavRow(index) => {
+            let Some(row) = model.nav_rows.get(index) else {
+                return effects;
+            };
+            let folder = matches!(row, NavRow::GroupHeader { .. } | NavRow::DirHeader { .. });
+            model.nav_cursor = index;
+            if folder {
+                // Open or close it, as `Enter` does; the keyboard stays in the navigator.
+                effects.extend(crate::state::update(model, Msg::SelectOrActivate));
+            } else {
+                // Select the file, as moving the cursor onto it does.
+                crate::state::maybe_request_selected_file(model, &mut effects);
+            }
+        }
+        Hit::DiffRow(index) => {
+            let Some(row) = model.diff_rows.get(index) else {
+                return effects;
+            };
+            let gap = matches!(row, DiffVisualRow::ExpandGap { .. });
+            model.diff_cursor = index;
+            if gap {
+                effects.extend(crate::state::update(model, Msg::SelectOrActivate));
+            }
+        }
+        Hit::SideRow(index) => {
+            let selected = if model.inspector_tab == InspectorTab::AstSymbols {
+                let was = model.symbols.cursor() == index;
+                model.symbols.set_cursor(index);
+                was
+            } else {
+                let was = model.inspector_cursor == index;
+                model.inspector_cursor = index;
+                was
+            };
+            // A second click on the selected row is `Enter` on it. A first click into the
+            // pane only shows where its cursor is.
+            if selected && had_keyboard {
+                effects.extend(crate::state::update(model, Msg::SelectOrActivate));
+            }
+        }
+        Hit::SymbolFilter => {
+            effects.extend(crate::state::update(
+                model,
+                Msg::SymbolFilter(crate::symbols_view::SymbolFilterMsg::Focus),
+            ));
+        }
+        Hit::Pane(_) | Hit::Dialog | Hit::DialogItem(_) | Hit::SettingsSection(_) => {}
+    }
+    effects
+}
+
+/// A click while a dialog is open. Only the dialog's own items answer; a click anywhere else
+/// does nothing, so a dialog is never closed or acted under by a stray click.
+fn click_dialog(model: &mut AppModel, hits: &[Hit]) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    match hits.iter().rev().find(|hit| !matches!(hit, Hit::Dialog)) {
+        Some(Hit::DialogItem(index)) => {
+            let Some(selected) = dialog_selected(&model.overlay) else {
+                return effects;
+            };
+            if selected == *index {
+                return crate::state::update(model, Msg::OverlayConfirm);
+            }
+            // Step there as the keys do, so a dialog that acts on every step (the theme
+            // picker previews each theme) does so for the one clicked.
+            let (step, count) = if *index > selected {
+                (Msg::MoveDown, index - selected)
+            } else {
+                (Msg::MoveUp, selected - index)
+            };
+            for _ in 0..count {
+                effects.extend(crate::state::update(model, step.clone()));
+            }
+        }
+        Some(Hit::SettingsSection(section)) => {
+            for _ in 0..SettingsSection::ALL.len() {
+                match &model.overlay {
+                    Overlay::Settings(st)
+                        if st.section != *section
+                            && st.search_query.trim().is_empty()
+                            && !st.searching
+                            && st.editing.is_none()
+                            && st.confirm_remove.is_none() => {}
+                    _ => break,
+                }
+                effects.extend(crate::state::update(model, Msg::OverlayTab));
+            }
+        }
+        _ => {}
+    }
+    effects
+}
+
+/// The selected item of a dialog that is a list.
+fn dialog_selected(overlay: &Overlay) -> Option<usize> {
+    match overlay {
+        Overlay::ModeSwitcher { selected, .. }
+        | Overlay::ThemePicker { selected, .. }
+        | Overlay::FuzzyJump { selected, .. }
+        | Overlay::DefinitionPicker { selected, .. } => Some(*selected),
+        _ => None,
+    }
+}
+
+/// A turn of the wheel at `(column, row)`: the pane or dialog under the pointer scrolls, and
+/// the keyboard stays where it is.
+pub(crate) fn wheel(model: &mut AppModel, column: u16, row: u16, down: bool) -> Vec<Effect> {
+    let hits = model.hits.at(column, row);
+    if model.overlay != Overlay::None {
+        if !hits.contains(&Hit::Dialog) || !scrolls_with_keys(&model.overlay) {
+            return Vec::new();
+        }
+        let step = if down { Msg::MoveDown } else { Msg::MoveUp };
+        let mut effects = Vec::new();
+        for _ in 0..WHEEL_ROWS {
+            effects.extend(crate::state::update(model, step.clone()));
+        }
+        return effects;
+    }
+    let Some(pane) = hits.iter().find_map(|hit| match hit {
+        Hit::Pane(pane) => Some(*pane),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    match pane {
+        FocusPane::Files => {
+            scroll_nav(model, down);
+            Vec::new()
+        }
+        FocusPane::Diff if !model.preview.active => {
+            scroll_diff(model, down);
+            Vec::new()
+        }
+        // The preview and the side panel's tabs scroll as their keys scroll them, with the
+        // keyboard lent to them for the turn.
+        FocusPane::Diff | FocusPane::Inspector => {
+            let step = match (pane, model.inspector_tab, down) {
+                // The assistant's transcript scrolls by its half-page keys, from the bottom.
+                (FocusPane::Inspector, InspectorTab::Assistant, true) => {
+                    Msg::HalfPageDown(WHEEL_ROWS)
+                }
+                (FocusPane::Inspector, InspectorTab::Assistant, false) => {
+                    Msg::HalfPageUp(WHEEL_ROWS)
+                }
+                (_, _, true) => Msg::MoveDown,
+                (_, _, false) => Msg::MoveUp,
+            };
+            let times = if matches!(step, Msg::HalfPageDown(_) | Msg::HalfPageUp(_)) {
+                1
+            } else {
+                WHEEL_ROWS
+            };
+            if pane == FocusPane::Inspector && model.symbol_filter_has_keyboard() {
+                return Vec::new();
+            }
+            let focus = model.focus;
+            model.focus = pane;
+            let mut effects = Vec::new();
+            for _ in 0..times {
+                effects.extend(crate::state::update(model, step.clone()));
+            }
+            model.focus = focus;
+            effects
+        }
+    }
+}
+
+/// Whether the arrow keys scroll or move through this dialog, so the wheel can too.
+fn scrolls_with_keys(overlay: &Overlay) -> bool {
+    matches!(
+        overlay,
+        Overlay::ModeSwitcher { .. }
+            | Overlay::ThemePicker { .. }
+            | Overlay::FuzzyJump { .. }
+            | Overlay::DefinitionPicker { .. }
+            | Overlay::DefinitionPeek { .. }
+            | Overlay::CrashReport { .. }
+            | Overlay::Settings(_)
+    )
+}
+
+/// Scrolls the navigator's view without moving its cursor: moving the cursor would select
+/// another file. The view stays where the wheel left it until the cursor moves.
+fn scroll_nav(model: &mut AppModel, down: bool) {
+    let max = model
+        .nav_rows
+        .len()
+        .saturating_sub(model.nav_viewport.max(1));
+    model.nav_scroll = step(model.nav_scroll, down).min(max);
+    model.nav_wheel_anchor = Some(model.nav_cursor);
+}
+
+/// Scrolls the main pane's view without moving its cursor. The view stays where the wheel
+/// left it until the cursor moves.
+fn scroll_diff(model: &mut AppModel, down: bool) {
+    let max = model
+        .diff_rows
+        .len()
+        .saturating_sub(model.diff_viewport.max(1));
+    model.diff_scroll = step(model.diff_scroll, down).min(max);
+    model.diff_wheel_anchor = Some(model.diff_cursor);
+}
+
+fn step(scroll: usize, down: bool) -> usize {
+    if down {
+        scroll.saturating_add(WHEEL_ROWS)
+    } else {
+        scroll.saturating_sub(WHEEL_ROWS)
+    }
+}

@@ -94,7 +94,7 @@ In the desktop app text is selected and copied as in a browser: drag across it, 
 
 A copy goes to the clipboard and nowhere else. The other text of the side panel (the pull request's title and threads, the `Comments` and `AST Symbols` lists, the assistant) and of the file navigator cannot be selected.
 
-`glintdiff` does not take the mouse, so the terminal selects and copies as it always does. What it copies is what the screen shows, line numbers, signs and both sides of the Split layout included.
+In `glintdiff` the terminal selects and copies. While `glintdiff` takes the mouse (`[ui] terminal_mouse`, on by default) hold the terminal's modifier while you drag, `Shift` in most terminals and `Option` in iTerm2 and Terminal.app; with the setting off, the terminal selects as it always does. What it copies is what the screen shows, line numbers, signs and both sides of the Split layout included. What a click and the wheel do in `glintdiff` is in [Keybindings](keybindings.md#the-mouse-in-the-terminal-ui).
 
 ## Submodule changes
 

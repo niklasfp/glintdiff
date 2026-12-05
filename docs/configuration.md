@@ -93,6 +93,7 @@ markdown = "source"  # a changed Markdown file always opens as its text diff
 theme = "dark"
 inspector_open = false              # whether the side panel (`i`) is open at start
 remember_recent_repositories = true # desktop app: remember opened repositories on the start page and Open Recent
+terminal_mouse = true               # terminal UI: clicks and the wheel; false leaves the mouse to the terminal
 
 # Optional inline overrides applied on top of the active theme:
 # [ui.theme_overrides.chrome]
@@ -196,6 +197,10 @@ The desktop app remembers up to 12 recently opened repositories for its start pa
 | Windows | `%LOCALAPPDATA%\glintdiff\recent.json` |
 
 `GLINTDIFF_CONFIG` does not move this file. It stores only absolute working-tree paths and last-opened timestamps (no review content, tokens, or branch names), is written atomically with owner-only permissions on Unix, and is deleted when `[ui] remember_recent_repositories` is turned off under **Settings → Appearance** (the TUI also shows and saves the setting, as both apps share `config.toml`).
+
+## The mouse in the terminal UI
+
+`[ui] terminal_mouse` (on by default) lets `glintdiff` take the mouse: a click focuses a pane, shows a side panel tab, selects a file, a line or a row, and the wheel scrolls the pane under the pointer ([Keybindings](keybindings.md#the-mouse-in-the-terminal-ui) has the details). Turn it off under **Settings → Appearance → Mouse** in either app, or with `terminal_mouse = false`, to leave the mouse to the terminal, so a plain drag selects text. A change saved in Settings applies at once. The terminal gets the mouse back when `glintdiff` quits, when it crashes, and while `e` has an editor open. The desktop app does not read the setting.
 
 ## Crash reports
 

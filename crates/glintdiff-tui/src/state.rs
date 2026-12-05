@@ -582,6 +582,11 @@ pub struct AppModel {
     pub nav_rows: Vec<NavRow>,
     pub nav_cursor: usize,
     pub nav_scroll: usize,
+    /// The navigator's cursor when the wheel last scrolled its view: while the cursor is
+    /// still there, the view stays where the wheel left it instead of following the cursor.
+    pub nav_wheel_anchor: Option<usize>,
+    /// Rows of the navigator's list in the last frame.
+    pub nav_viewport: usize,
 
     pub focused_path: Option<String>,
     pub focused: Option<FocusedFileView>,
@@ -600,6 +605,10 @@ pub struct AppModel {
     pub diff_rows: Vec<DiffVisualRow>,
     pub diff_cursor: usize,
     pub diff_scroll: usize,
+    /// The main pane's cursor when the wheel last scrolled its view, as `nav_wheel_anchor`.
+    pub diff_wheel_anchor: Option<usize>,
+    /// Rows of the main pane's list in the last frame.
+    pub diff_viewport: usize,
     pub loading_file: bool,
 
     pub inspector_open: bool,
@@ -661,6 +670,8 @@ pub struct AppModel {
 
     /// Issue and pull request links of the frame, and what the terminal was told of them.
     pub links: LinkState,
+    /// What the last frame drew where, for the mouse.
+    pub hits: crate::mouse::HitMap,
 }
 
 /// A row of the PR & Jira tab the cursor can rest on, in display order.
@@ -1036,6 +1047,11 @@ impl AppModel {
             color_support,
             terminal_dark,
             links: LinkState::default(),
+            hits: crate::mouse::HitMap::default(),
+            nav_wheel_anchor: None,
+            nav_viewport: 0,
+            diff_wheel_anchor: None,
+            diff_viewport: 0,
         };
 
         model.rebuild_nav_rows();
@@ -2393,6 +2409,17 @@ pub enum Msg {
     AssistantEvent(AssistantEvent),
     AssistantFinished(Result<TurnSummary, AssistantError>),
     Quit,
+    /// A press of the left mouse button on the cell at `column`, `row`.
+    Click {
+        column: u16,
+        row: u16,
+    },
+    /// A notch of the mouse wheel over the cell at `column`, `row`.
+    Wheel {
+        column: u16,
+        row: u16,
+        down: bool,
+    },
     WorkerReloaded {
         seq: u64,
         context: Box<RepoContext>,
@@ -2541,6 +2568,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.dirty_banner = true;
             return effects;
         }
+        Msg::Click { column, row } => return crate::mouse::click(model, column, row),
+        Msg::Wheel { column, row, down } => return crate::mouse::wheel(model, column, row, down),
         Msg::PullRequestOpened(outcome) => {
             match *outcome {
                 Ok(opened) => {
@@ -4763,7 +4792,7 @@ fn jump_to_pr_thread(
     }
 }
 
-fn maybe_request_selected_file(model: &mut AppModel, effects: &mut Vec<Effect>) {
+pub(crate) fn maybe_request_selected_file(model: &mut AppModel, effects: &mut Vec<Effect>) {
     if let Some(entry) = model.selected_entry().cloned() {
         if model.focused_path.as_deref() == Some(entry.stat.path.as_str())
             && model.main_view_mode == MainViewMode::Diff
