@@ -834,6 +834,16 @@ fn previews_are_decided_per_side_of_a_changed_file() {
     std::fs::write(repo.join("huge.png"), huge).unwrap();
     std::fs::write(repo.join("big.txt"), vec![b'a'; 3 * 1024 * 1024]).unwrap();
     std::fs::write(repo.join("data.bin"), vec![0u8; 3 * 1024 * 1024]).unwrap();
+    // Text under a picture's name, over the load limit: read for a preview, not shown as text.
+    std::fs::write(repo.join("fake.png"), vec![b'a'; 3 * 1024 * 1024]).unwrap();
+    // An SVG between the load limit and the image preview cap.
+    let mut svg =
+        String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"4\">\n");
+    while svg.len() < 3 * 1024 * 1024 {
+        svg.push_str("<rect x=\"0\" y=\"0\" width=\"1\" height=\"1\"/>\n");
+    }
+    svg.push_str("</svg>\n");
+    std::fs::write(repo.join("big.svg"), &svg).unwrap();
     // The same content under another type: no longer Markdown.
     git(repo, &["mv", "README.md", "README.txt"]);
     git(repo, &["rm", "-q", "gone.md"]);
@@ -930,6 +940,28 @@ fn previews_are_decided_per_side_of_a_changed_file() {
     assert!(source.preview.unwrap().is_available());
     let source = ws.load_source_file("big.txt", false).unwrap();
     assert!(source.blob.truncated && !source.blob.is_binary);
+
+    // Text named like an image is read for its preview, which is not a picture, and its diff
+    // is cut off like any other text over the load limit.
+    let fake = focused("fake.png", false);
+    assert!(!fake.diff.is_binary && fake.diff.truncated);
+    assert!(fake.blobs.new_text.is_empty());
+    let reason = fake.preview.new.as_ref().unwrap().unavailable.clone();
+    let reason = reason.unwrap_or_default();
+    assert!(reason.contains("not a readable PNG image"), "{reason}");
+    let source = ws.load_source_file("fake.png", false).unwrap();
+    assert!(source.blob.truncated && !source.blob.is_binary);
+
+    // An SVG over the load limit previews without loading it by hand; its text is cut off.
+    let svg = focused("big.svg", false);
+    assert!(svg.diff.truncated && !svg.diff.is_binary);
+    assert!(svg.blobs.new_text.is_empty());
+    assert_eq!(svg.preview.kind(), Some(PreviewKind::Svg));
+    let new = svg.preview.new.as_ref().unwrap();
+    assert!(new.is_available(), "{:?}", new.unavailable);
+    let source = ws.load_source_file("big.svg", false).unwrap();
+    assert!(source.blob.truncated && !source.blob.is_binary);
+    assert!(source.preview.unwrap().is_available());
 
     // A read that shares a budget reads no more than it has left: over it, nothing is read.
     let within = |path: &str, max: usize| {
