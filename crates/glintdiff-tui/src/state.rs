@@ -605,9 +605,7 @@ pub struct AppModel {
     pub diff_rows: Vec<DiffVisualRow>,
     pub diff_cursor: usize,
     pub diff_scroll: usize,
-    /// The main pane's cursor when the wheel last scrolled its view, as `nav_wheel_anchor`.
-    pub diff_wheel_anchor: Option<usize>,
-    /// Rows of the main pane's list in the last frame.
+    /// Rows of the main pane's list that fit in the last frame (fewer under soft wrap).
     pub diff_viewport: usize,
     pub loading_file: bool,
 
@@ -1050,7 +1048,6 @@ impl AppModel {
             hits: crate::mouse::HitMap::default(),
             nav_wheel_anchor: None,
             nav_viewport: 0,
-            diff_wheel_anchor: None,
             diff_viewport: 0,
         };
 

@@ -10497,53 +10497,163 @@ fn a_click_on_a_diff_line_moves_the_cursor_there() {
     }
 }
 
+/// A repository whose branch changes one file in three places far apart: three hunks.
+fn setup_three_hunk_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    let base: Vec<String> = (1..=200).map(|i| format!("line {i}")).collect();
+    std::fs::write(repo.join("long.txt"), base.join("\n") + "\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/three-hunks"]);
+    let mut changed = base.clone();
+    for at in [5, 100, 190] {
+        changed[at - 1] = format!("changed {at}");
+    }
+    std::fs::write(repo.join("long.txt"), changed.join("\n") + "\n").unwrap();
+    git(repo, &["commit", "-am", "change three lines"]);
+    dir
+}
+
+/// The index of the hunk the diff row `row` belongs to.
+fn hunk_of_row(model: &AppModel, row: usize) -> Option<usize> {
+    model.diff_rows[..=row].iter().rev().find_map(|r| match r {
+        DiffVisualRow::HunkHeader { hunk_index, .. } => Some(*hunk_index),
+        _ => None,
+    })
+}
+
 #[test]
-fn the_wheel_scrolls_the_pane_under_the_pointer_and_leaves_the_cursor() {
-    let dir = setup_overflowing_repo();
+fn the_wheel_scrolls_the_main_pane_and_takes_the_cursor_along() {
+    let dir = setup_three_hunk_repo();
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
-    let mut model = mouse_model(&ws);
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
     model.focus = FocusPane::Files;
-    select_changed_row(
-        &mut model,
-        &mut ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap(),
-        "src/aaa_long.rs",
-    );
-    model.focus = FocusPane::Files;
-    let screen = render_to_string(&mut model, 150, 30);
-    let in_diff = cell_of(&screen, "pub const C3:", None);
-    let (cursor, scroll) = (model.diff_cursor, model.diff_scroll);
+    let (width, height) = (100, 16);
+    let screen = render_to_string(&mut model, width, height);
+    let in_diff = cell_of(&screen, "long.txt [", None);
+    let in_diff = (in_diff.0 + 4, in_diff.1 + 3);
+    assert_eq!((model.diff_cursor, model.diff_scroll), (0, 0));
+    let first_hunk = model
+        .diff_rows
+        .iter()
+        .position(|r| matches!(r, DiffVisualRow::HunkHeader { .. }))
+        .unwrap();
 
     for _ in 0..4 {
         let _ = wheel(&mut model, in_diff, true);
+        render_to_string(&mut model, width, height);
     }
-    let screen = render_to_string(&mut model, 150, 30);
-    assert_eq!(model.diff_scroll, scroll + 12, "four notches of three rows");
-    assert_eq!(model.diff_cursor, cursor, "the cursor stays on its line");
+    assert_eq!(model.diff_scroll, 12, "four notches of three rows");
     assert_eq!(
         model.focus,
         FocusPane::Files,
         "the keyboard stays where it was"
     );
-    assert!(!screen.contains("pub const C3: "), "{screen}");
-    let _ = wheel(&mut model, in_diff, false);
-    render_to_string(&mut model, 150, 30);
-    assert_eq!(model.diff_scroll, scroll + 9);
+    // The cursor came along: it is on a row the reader sees.
+    assert!(model.diff_cursor >= model.diff_scroll);
+    assert!(model.diff_cursor < model.diff_scroll + model.diff_viewport);
+    assert!(
+        first_hunk < model.diff_scroll,
+        "the first hunk is out of view"
+    );
 
-    // The navigator scrolls too, without selecting another file.
+    // So `x` marks a hunk on the screen, not the one scrolled away.
+    let effects = update(&mut model, Msg::ToggleHunkReviewed);
+    let acted = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistHunkStatus { hunk_index, .. } => Some(*hunk_index),
+            _ => None,
+        })
+        .expect("x marks a hunk");
+    assert_eq!(Some(acted), hunk_of_row(&model, model.diff_cursor));
+    assert!(acted >= 1, "not the first hunk, which is out of view");
+
+    // Back up: the cursor stays in view on the way.
+    for _ in 0..2 {
+        let _ = wheel(&mut model, in_diff, false);
+        render_to_string(&mut model, width, height);
+        assert!(model.diff_cursor >= model.diff_scroll);
+        assert!(model.diff_cursor < model.diff_scroll + model.diff_viewport);
+    }
+    assert_eq!(model.diff_scroll, 6);
+}
+
+#[test]
+fn the_wheel_scrolls_the_navigator_without_selecting_another_file() {
+    let dir = setup_overflowing_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = mouse_model(&ws);
+    select_changed_row(&mut model, &mut ws, "src/aaa_long.rs");
+    let screen = render_to_string(&mut model, 150, 30);
     let selected = model.nav_cursor;
     let in_nav = cell_of(&screen, "Files [", None);
     let nav_scroll = model.nav_scroll;
-    let _ = wheel(&mut model, (in_nav.0 + 2, in_nav.1 + 3), true);
+    let effects = wheel(&mut model, (in_nav.0 + 2, in_nav.1 + 3), true);
     render_to_string(&mut model, 150, 30);
     assert_eq!(model.nav_scroll, nav_scroll + 3);
     assert_eq!(model.nav_cursor, selected);
-
+    assert!(effects.is_empty(), "no file is loaded");
+    // `v` marks the selected file, the one the main pane shows.
+    assert_eq!(model.focused_path.as_deref(), Some("src/aaa_long.rs"));
     // A key that moves the cursor brings it back into view.
-    model.focus = FocusPane::Diff;
+    model.focus = FocusPane::Files;
     let _ = update(&mut model, Msg::MoveDown);
     render_to_string(&mut model, 150, 30);
-    assert!(model.diff_cursor >= model.diff_scroll);
-    assert!(model.diff_cursor < model.diff_scroll + model.diff_viewport);
+    assert!(model.nav_cursor >= model.nav_scroll);
+    assert!(model.nav_cursor < model.nav_scroll + model.nav_viewport);
+}
+
+#[test]
+fn under_soft_wrap_the_last_rows_and_the_cursor_row_come_into_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/wrap"]);
+    // Forty lines, each wrapping to several rows in a narrow pane.
+    let text: String = (0..40)
+        .map(|i| format!("row{i:02} {}\n", "word ".repeat(30)))
+        .collect();
+    std::fs::write(repo.join("wide.txt"), text).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "wide lines"]);
+    let ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+    model.nav_open = false;
+    model.soft_wrap = true;
+    model.focus = FocusPane::Diff;
+    let (width, height) = (80, 20);
+    render_to_string(&mut model, width, height);
+
+    // The cursor's row is on the screen however far it went.
+    for _ in 0..12 {
+        let _ = update(&mut model, Msg::MoveDown);
+        let screen = render_to_string(&mut model, width, height);
+        let (_, line) = model.current_cursor_line();
+        if let Some(line) = line {
+            let label = format!("row{:02} ", line - 1);
+            assert!(screen.contains(&label), "{label} not shown:\n{screen}");
+        }
+    }
+    // The end of the file can be reached: by `G` and by the wheel.
+    let _ = update(&mut model, Msg::JumpBottom);
+    let screen = render_to_string(&mut model, width, height);
+    assert!(screen.contains("row39 "), "{screen}");
+    let _ = update(&mut model, Msg::JumpTop);
+    let screen = render_to_string(&mut model, width, height);
+    let in_diff = cell_of(&screen, "wide.txt [", None);
+    for _ in 0..40 {
+        let _ = wheel(&mut model, (in_diff.0, in_diff.1 + 3), true);
+        render_to_string(&mut model, width, height);
+    }
+    let screen = render_to_string(&mut model, width, height);
+    assert!(screen.contains("row39 "), "{screen}");
 }
 
 #[test]

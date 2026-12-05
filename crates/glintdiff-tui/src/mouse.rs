@@ -350,15 +350,18 @@ fn scroll_nav(model: &mut AppModel, down: bool) {
     model.nav_wheel_anchor = Some(model.nav_cursor);
 }
 
-/// Scrolls the main pane's view without moving its cursor. The view stays where the wheel
-/// left it until the cursor moves.
+/// Scrolls the main pane's view, taking the cursor along where it would leave the view, as
+/// `less` and vim do: a key never acts on a line the reader cannot see. Moving that cursor
+/// selects nothing.
 fn scroll_diff(model: &mut AppModel, down: bool) {
-    let max = model
-        .diff_rows
-        .len()
-        .saturating_sub(model.diff_viewport.max(1));
-    model.diff_scroll = step(model.diff_scroll, down).min(max);
-    model.diff_wheel_anchor = Some(model.diff_cursor);
+    let len = model.diff_rows.len();
+    if len == 0 {
+        return;
+    }
+    let viewport = model.diff_viewport.max(1);
+    model.diff_scroll = step(model.diff_scroll, down).min(len.saturating_sub(viewport));
+    let last = (model.diff_scroll + viewport - 1).min(len - 1);
+    model.diff_cursor = model.diff_cursor.clamp(model.diff_scroll, last);
 }
 
 fn step(scroll: usize, down: bool) -> usize {
