@@ -34,7 +34,7 @@ glintdiff/
 │   └── *.md                     # User documentation (features, keybindings, command line, configuration, …) and this page
 ├── packaging/
 │   ├── linux/                   # Desktop entry (`glintdiff-gui.desktop`) shipped in the Linux GUI release archive
-│   ├── macos/                   # `package.sh` + `Info.plist`: builds `GlintDiff.app` and its release zip
+│   ├── macos/                   # `package.sh` + `Info.plist` build `GlintDiff.app` and its release zip; `install.sh` installs that zip on an Apple silicon Mac
 │   └── windows/                 # `resources.rs`: icon + version resource script shared by the `glintdiff-cli` and `glintdiff-gui` build scripts
 ├── tools/
 │   ├── bench/                   # Shell scripts that build and run the end-to-end and large-repository benchmarks
