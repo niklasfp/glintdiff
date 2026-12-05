@@ -85,9 +85,10 @@ svg = "source"       # rendered in glintdiff-gui only
 markdown = "source"  # a changed Markdown file always opens as its text diff
 
 [ui]
-# Built-in presets: "auto", "dark", "light", "high-contrast-dark", "high-contrast-light",
-# "colorblind-dark", "colorblind-light", "catppuccin-mocha", "catppuccin-latte",
-# "tokyo-night", "nord", "gruvbox-dark", "dracula", "solarized-dark", "solarized-light",
+# Built-in presets: "auto", "dark", "black" (Glint Dark on pure black), "light",
+# "high-contrast-dark", "high-contrast-light", "colorblind-dark", "colorblind-light",
+# "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "nord", "gruvbox-dark", "dracula",
+# "solarized-dark", "solarized-light",
 # or a custom theme: themes/<name>.toml in the configuration folder
 theme = "dark"
 inspector_open = false              # whether the side panel (`i`) is open at start

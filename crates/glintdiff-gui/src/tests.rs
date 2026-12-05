@@ -237,8 +237,9 @@ fn composer_submission_hunk_review_palette_commands_and_error_state() {
     assert!(state.diff_opts.expand_all_context);
 
     // 4. Execute command palette action (Cycle Theme + Switch Diff Target)
+    // Glint Black follows Glint Dark in the list of presets.
     state.execute_palette_action(crate::PaletteAction::CycleTheme);
-    assert_eq!(state.theme_spec, "light");
+    assert_eq!(state.theme_spec, "black");
     state.execute_palette_action(crate::PaletteAction::SetTarget(DiffTarget::CommittedOnly));
     assert_eq!(state.config.target, DiffTarget::CommittedOnly);
 

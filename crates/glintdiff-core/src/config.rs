@@ -585,7 +585,7 @@ impl FontConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
-    /// Theme preset or custom name (`"auto"`, `"dark"`, `"light"`, `"high-contrast-dark"`,
+    /// Theme preset or custom name (`"auto"`, `"dark"`, `"black"`, `"light"`, `"high-contrast-dark"`,
     /// `"high-contrast-light"`, `"colorblind-dark"`, `"colorblind-light"`, or a user theme).
     pub theme: String,
     /// Whether the right side panel (`AST Symbols`, `Comments`, `PR & Jira`, `AI`) is open at
