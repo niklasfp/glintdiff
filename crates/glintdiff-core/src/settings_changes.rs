@@ -340,6 +340,11 @@ impl Counts {
         self.modified + self.unsaved
     }
 
+    /// Header summary, e.g. `3 modified · 2 unsaved`.
+    pub fn summary(self) -> String {
+        format!("{} modified · {} unsaved", self.modified, self.unsaved)
+    }
+
     fn add(&mut self, state: SettingState) {
         match state {
             SettingState::Default => {}
@@ -403,8 +408,7 @@ impl<'a> SettingsChanges<'a> {
 
     /// Header summary, e.g. `3 modified · 2 unsaved`.
     pub fn summary(&self) -> String {
-        let total = self.total();
-        format!("{} modified · {} unsaved", total.modified, total.unsaved)
+        self.total().summary()
     }
 }
 

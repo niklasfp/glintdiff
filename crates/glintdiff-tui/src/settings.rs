@@ -835,7 +835,7 @@ pub fn render_settings_overlay(
             // Counts and keys come first so a narrow terminal cuts off the path, not them.
             Line::from(vec![
                 Span::styled(
-                    format!(" {} modified · {} unsaved", total.modified, total.unsaved),
+                    format!(" {}", total.summary()),
                     Style::default().fg(if total.unsaved > 0 { t.warn } else { t.muted }),
                 ),
                 Span::styled(
