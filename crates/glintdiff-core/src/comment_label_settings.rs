@@ -330,6 +330,12 @@ impl LabelForm {
             .editing
             .as_deref()
             .and_then(|editing| custom_index(entries, editing));
+        // The label was edited away under the draft (a removal, Revert or Reset): the draft
+        // does not come back as a new label.
+        if let (Some(editing), None) = (self.draft.editing.clone(), edited) {
+            self.clear_draft();
+            return self.fail(format!("Label {editing} is no longer in the list."));
+        }
         let message = match edited {
             Some(index) => {
                 let mut table = entries[index].as_table().cloned().unwrap_or_default();
@@ -371,6 +377,10 @@ impl LabelForm {
         if let Some(table) = entries[index].as_table_mut() {
             write_icon(table, icon);
         }
+        // An open edit of the same label shows, and later writes, what the row now says.
+        if self.draft.editing.as_deref() == Some(row.name.as_str()) {
+            self.draft.icon = icon;
+        }
         self.done(format!(
             "Label {} now has the icon {}.",
             row.name,
@@ -397,6 +407,9 @@ impl LabelForm {
         }
         if let Some(table) = entries[index].as_table_mut() {
             write_blocking(table, blocking);
+        }
+        if self.draft.editing.as_deref() == Some(row.name.as_str()) {
+            self.draft.blocking = blocking;
         }
         self.done(format!("Label {} {}.", row.name, blocking_label(blocking)))
     }
@@ -772,6 +785,45 @@ mod tests {
         assert_eq!(step_icon(LabelIcon::Neutral, -1), LabelIcon::Flag);
         assert_eq!(step_icon(LabelIcon::Neutral, 1), LabelIcon::Star);
         assert_eq!(ICON_CHOICE_LABELS.len(), ICON_CHOICES.len());
+    }
+
+    #[test]
+    fn a_row_changed_during_its_edit_is_kept_by_the_update() {
+        let mut form = LabelForm::default();
+        let mut labels = two_labels();
+        assert!(form.begin_edit(&labels, LabelRowId::Entry(1)));
+        assert!(form.set_blocking(&mut labels, LabelRowId::Entry(1), false));
+        assert!(form.set_icon(&mut labels, LabelRowId::Entry(1), LabelIcon::Star));
+        assert!(!form.draft.blocking);
+        assert_eq!(form.draft.icon, LabelIcon::Star);
+        // Another label's change leaves the draft alone.
+        assert!(form.set_blocking(&mut labels, LabelRowId::Entry(0), true));
+        assert!(!form.draft.blocking);
+
+        form.draft.name = "safety".to_string();
+        assert!(form.submit(&mut labels));
+        let row = &rows(&labels)[6];
+        assert_eq!(
+            (row.name.as_str(), row.icon, row.blocking),
+            ("safety", LabelIcon::Star, false)
+        );
+    }
+
+    #[test]
+    fn an_edit_of_a_label_that_is_gone_is_refused_and_not_added() {
+        let mut form = LabelForm::default();
+        let mut labels = two_labels();
+        assert!(form.begin_edit(&labels, LabelRowId::Entry(1)));
+        // Revert or Reset swaps the list under the draft.
+        labels.truncate(1);
+        assert!(!form.submit(&mut labels));
+        assert_eq!(
+            form.notice.as_ref().unwrap().text,
+            "Label security is no longer in the list."
+        );
+        assert_eq!(&names(&labels)[5..], ["praise"]);
+        assert_eq!(form.draft.editing, None);
+        assert!(form.draft.is_blank());
     }
 
     #[test]

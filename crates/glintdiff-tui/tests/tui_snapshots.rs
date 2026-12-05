@@ -9661,6 +9661,28 @@ fn settings_comment_labels_are_added_changed_moved_and_removed_and_a_save_reache
 }
 
 #[test]
+fn settings_removing_the_last_comment_label_leaves_the_cursor_on_a_label_not_on_add() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = model_with_custom_labels(&ws);
+    open_comment_labels_settings(&mut model);
+
+    // `d` on security, the last label, then `d` again: praise goes, the list is not reset.
+    for _ in 0..6 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let _ = update(&mut model, Msg::SettingsResetField);
+    assert_eq!(settings_state(&model).field_index, 5);
+    let _ = update(&mut model, Msg::SettingsResetField);
+    let st = settings_state(&model);
+    assert!(st.draft.comments.labels.is_empty());
+    // With no labels left the cursor is on Add.
+    assert_eq!(st.field_index, 5);
+    let screen = render_to_string(&mut model, 150, 40);
+    assert!(screen.contains("Removed label praise."), "{screen}");
+}
+
+#[test]
 fn settings_comment_labels_revert_reset_and_cancel_put_the_list_back() {
     let dir = setup_repo();
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();

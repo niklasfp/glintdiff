@@ -123,6 +123,15 @@ impl SettingsOverlayState {
     pub fn remove_label(&mut self) -> Option<bool> {
         let id = self.label_row_under_cursor()?;
         let removed = self.labels.remove(&mut self.draft.comments.labels, id);
+        // After the last label the cursor goes to the one above it, not onto Add, where
+        // another `d` would reset the whole list.
+        if removed
+            && let LabelRowId::Entry(index) = id
+            && index > 0
+            && index == self.draft.comments.labels.len()
+        {
+            self.field_index = self.field_index.saturating_sub(1);
+        }
         self.clamp_field_index();
         Some(removed)
     }

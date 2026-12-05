@@ -143,7 +143,7 @@ A missing `[comments]` means the five system labels. An entry that cannot be use
 - **Edit** a label's name, icon and blocking, **move** it up or down, or **remove** it.
 - An entry the apps skip is listed with its warning. It can be moved or removed, not edited; correct it in `config.toml`. A change to another label never rewrites it, and a change to a label sets only the keys it is about, so a key Settings does not know stays as written.
 
-The list is one setting, like any other in the draft: a change is marked unsaved, **Save** writes it (and both apps' composers offer the new labels at once), **Cancel** drops it, **Revert** puts back the saved list and **Reset** (or **Reset Section**) leaves no custom labels. Saving writes the entries as `[[comments.labels]]` tables in the order shown, and an empty list removes `[comments]` from the file.
+The list is one setting, like any other in the draft: a change is marked unsaved, **Save** writes it (and both apps' composers offer the new labels at once), **Cancel** drops it, **Revert** puts back the saved list and **Reset** (or **Reset Section**) leaves no custom labels. Saving writes the entries in the order shown, as `[[comments.labels]]` tables when every entry is a table and as an inline `labels = [...]` list when one is not (an entry kept as written because it cannot be used), and an empty list removes `[comments]` from the file.
 
 ## Label colours in themes
 
