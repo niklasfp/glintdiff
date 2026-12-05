@@ -115,10 +115,20 @@ pub fn run_turn(
         cancel,
         on_event,
         &private_dir::launch_root(),
+        process_env,
     )
 }
 
-/// [`run_turn`], with the directory under which the agent gets its private session directory.
+/// How a variable of GlintDiff's own environment is looked up for an agent's switches
+/// ([`agent_environment`]); tests pass one that reads nothing.
+type EnvLookup = fn(&str) -> Option<String>;
+
+fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// [`run_turn`], with the directory under which the agent gets its private session directory and
+/// where the variables its switches build on are read.
 #[allow(clippy::too_many_arguments)]
 fn run_turn_in(
     cfg: &AcpAssistantConfig,
@@ -130,6 +140,7 @@ fn run_turn_in(
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(AssistantEvent),
     temp_root: &Path,
+    env: EnvLookup,
 ) -> Result<TurnSummary, AssistantError> {
     let Some((mcp_exe, mcp_args)) = mcp_command.split_first() else {
         return Err(AssistantError::Config(
@@ -166,7 +177,7 @@ fn run_turn_in(
     history.push(user_message.clone());
     on_event(AssistantEvent::MessageAppended(user_message));
 
-    let outcome = run_agent(&argv, request, temp_root, cancel, on_event)?;
+    let outcome = run_agent(&argv, request, temp_root, env, cancel, on_event)?;
     *agent_session = Some(outcome.session.stored());
     let answer = outcome.answer.trim().to_string();
     if !answer.is_empty() {
@@ -556,6 +567,11 @@ impl AnnouncedTools {
         codex_review_call(call.title.as_deref(), call.input.as_ref()).map(|(named, _)| named.tool)
     }
 
+    /// The title the call with this id was announced with, for a request that names none.
+    fn title(&self, id: &str) -> Option<String> {
+        self.get(id).and_then(|call| call.title)
+    }
+
     fn get(&self, id: &str) -> Option<Announced> {
         self.calls
             .lock()
@@ -698,6 +714,7 @@ fn run_agent(
     argv: &[String],
     mut request: AgentRequest,
     temp_root: &Path,
+    env: EnvLookup,
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(AssistantEvent),
 ) -> Result<AgentOutcome, AssistantError> {
@@ -717,18 +734,19 @@ fn run_agent(
         request.resume = None;
     }
     let dir_name = private_dir.name();
-    let mut child = AgentProcess::spawn(&mut agent_command(argv, &private_dir)).map_err(|e| {
-        let install = if runs_program(argv, CODEX_PROGRAMS) {
-            "Install Codex's ACP adapter with `npm install -g @agentclientprotocol/codex-acp`"
-        } else {
-            "Install the agent"
-        };
-        AssistantError::Config(format!(
-            "Could not start `{}`: {e}. {install}, or change the agent command under \
+    let mut child =
+        AgentProcess::spawn(&mut agent_command(argv, &private_dir, env)).map_err(|e| {
+            let install = if runs_program(argv, CODEX_PROGRAMS) {
+                "Install Codex's ACP adapter with `npm install -g @agentclientprotocol/codex-acp`"
+            } else {
+                "Install the agent"
+            };
+            AssistantError::Config(format!(
+                "Could not start `{}`: {e}. {install}, or change the agent command under \
              Settings → Assistant.",
-            argv[0]
-        ))
-    })?;
+                argv[0]
+            ))
+        })?;
 
     let stdin = child.take_stdin();
     let stdout = child.take_stdout();
@@ -830,7 +848,8 @@ fn run_agent(
         Failure::SignIn(_) if runs_program(argv, CODEX_PROGRAMS) => {
             return Err(AssistantError::Agent(
                 "Codex is not signed in. Run `codex login` (or `codex-acp cli login`) in a \
-                 terminal, or set CODEX_API_KEY, then ask again."
+                 terminal, or `codex login --with-api-key` to sign in with an API key, then ask \
+                 again."
                     .to_string(),
             ));
         }
@@ -879,8 +898,10 @@ fn unsupported_here(argv: &[String]) -> Option<AssistantError> {
 /// program (a wrapper script, a renamed executable, `node …/index.js`) is not recognised.
 ///
 /// Only what an agent needs on top of the private directory depends on this: its own switches
-/// in [`agent_environment`] and the refusal in [`unsupported_here`]. Where an agent is started
-/// does not: that is the private directory for every command.
+/// in [`agent_environment`], the refusal in [`unsupported_here`], and for Codex's adapter the
+/// way its calls of the review tools are recognised ([`codex_review_call`]), which a command
+/// that does not name it goes without, so that those calls are refused. Where an agent is
+/// started does not: that is the private directory for every command.
 fn runs_program(argv: &[String], programs: &[&str]) -> bool {
     argv.iter()
         .flat_map(|arg| arg.split_whitespace())
@@ -901,11 +922,11 @@ fn runs_program(argv: &[String], programs: &[&str]) -> bool {
 
 /// The process that runs the agent, in its private directory: [`PrivateDir::host`] decides the
 /// working directory and what is taken out of the environment.
-fn agent_command(argv: &[String], private_dir: &PrivateDir) -> Command {
+fn agent_command(argv: &[String], private_dir: &PrivateDir, env: EnvLookup) -> Command {
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
-        .envs(agent_environment(argv, |key| std::env::var(key).ok()))
+        .envs(agent_environment(argv, env))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -913,7 +934,8 @@ fn agent_command(argv: &[String], private_dir: &PrivateDir) -> Command {
     command
 }
 
-/// Extra environment for agents whose switches are configuration rather than ACP.
+/// Extra environment for agents whose switches are configuration rather than ACP: Codex's
+/// adapter ([`codex_environment`]) and opencode.
 ///
 /// opencode needs two.
 ///
@@ -936,12 +958,19 @@ fn agent_environment(
     argv: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
+    // A command that names both (`sh -c "opencode … || codex-acp"`) gets the switches of both.
+    let mut vars = Vec::new();
     if runs_program(argv, CODEX_PROGRAMS) {
-        return codex_environment(env);
+        vars.extend(codex_environment(&env));
     }
-    if !runs_program(argv, OPENCODE_PROGRAMS) {
-        return Vec::new();
+    if runs_program(argv, OPENCODE_PROGRAMS) {
+        vars.extend(opencode_environment(&env));
     }
+    vars
+}
+
+/// opencode's switches, described at [`agent_environment`].
+fn opencode_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     const KEY: &str = "OPENCODE_CONFIG_CONTENT";
     let mut config = env(KEY)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -990,6 +1019,16 @@ const CODEX_FEATURES_OFF: &[&str] = &[
     "tool_suggest",
     "skill_mcp_dependency_install",
     "view_image",
+    "multi_agent_v2",
+    "memories",
+    // Older names Codex still reads for some of the above. A table applies its keys in
+    // alphabetical order, so `connectors = true` from the reviewer's own configuration would
+    // switch `apps` back on unless it is set too.
+    "connectors",
+    "collab",
+    "imagegenext",
+    "memory_tool",
+    "experimental_use_unified_exec_tool",
 ];
 
 /// What Codex's ACP adapter is started with.
@@ -999,8 +1038,8 @@ const CODEX_FEATURES_OFF: &[&str] = &[
 /// ACP, as for every agent.
 ///
 /// `CODEX_CONFIG` is a JSON object the adapter merges into the configuration of each session.
-/// GlintDiff sets the `features` of [`CODEX_FEATURES_OFF`] to `false`, switches web search off,
-/// and asks for the read-only sandbox with approval on request, on top of the object the
+/// GlintDiff sets the `features` of [`CODEX_FEATURES_OFF`] to `false` and `agents.enabled` to
+/// `false` (sub-agents, also those of `multi_agent_v2`), switches web search off, and asks for the read-only sandbox with approval on request, on top of the object the
 /// reviewer set in that variable, whose other settings are kept. A setting of the reviewer's
 /// that would undo one of these is removed, also when written with a dotted key
 /// (`"features.shell_tool": true`), which the adapter lets win over the table. So is a
@@ -1020,6 +1059,7 @@ fn codex_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, Strin
         "approval_policy",
         "sandbox_mode",
         "default_permissions",
+        "experimental_use_unified_exec_tool",
     ];
     config.retain(|key, _| {
         let dotted = |table: &str, names: &[&str]| {
@@ -1035,6 +1075,7 @@ fn codex_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, Strin
             && !dotted("features", CODEX_FEATURES_OFF)
             && !dotted("mcp_servers", &[MCP_SERVER_NAME])
             && !dotted("tools", &["web_search"])
+            && !dotted("agents", &["enabled"])
     });
     let mut features = match config.remove("features") {
         Some(Value::Object(features)) => features,
@@ -1050,6 +1091,12 @@ fn codex_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, Strin
     if let Some(Value::Object(tools)) = config.get_mut("tools") {
         tools.remove("web_search");
     }
+    let mut agents = match config.remove("agents") {
+        Some(Value::Object(agents)) => agents,
+        _ => serde_json::Map::new(),
+    };
+    agents.insert("enabled".to_string(), Value::Bool(false));
+    config.insert("agents".to_string(), Value::Object(agents));
     config.insert("web_search".to_string(), json!("disabled"));
     config.insert("approval_policy".to_string(), json!("on-request"));
     config.insert("sandbox_mode".to_string(), json!("read-only"));
@@ -1145,6 +1192,7 @@ where
                         .title
                         .clone()
                         .or_else(|| fields.name.clone())
+                        .or_else(|| asked.title(&request.tool_call.tool_call_id.0))
                         .unwrap_or_else(|| "a tool call".to_string());
                     let _ = permissions_tx.send(Inbound::Refused(title));
                 }
@@ -1996,7 +2044,8 @@ done
         ];
         let mut events = Vec::new();
         let cancel = AtomicBool::new(false);
-        let result = run_turn(
+        // The stand-in agents read no variable of whoever runs the tests (`CODEX_CONFIG`).
+        let result = run_turn_in(
             &cfg,
             Path::new(REPO),
             &mcp,
@@ -2010,6 +2059,8 @@ done
                 }
                 events.push(e);
             },
+            &private_dir::launch_root(),
+            |_| None,
         );
         Run { result, events }
     }
@@ -3240,7 +3291,7 @@ done
             "grok --permission-mode default agent stdio",
             "/home/me/bin/my-wrapper --acp",
         ] {
-            let started = agent_command(&argv(command), &private_dir);
+            let started = agent_command(&argv(command), &private_dir, |_| None);
             assert_eq!(started.get_current_dir(), Some(dir.as_path()), "{command}");
             assert_eq!(
                 removed(&started),
@@ -3263,13 +3314,13 @@ done
         }
         // opencode also gets the switch that keeps it from the project files of every
         // directory above its own.
-        let opencode = agent_command(&argv("opencode acp"), &private_dir);
+        let opencode = agent_command(&argv("opencode acp"), &private_dir, |_| None);
         assert_eq!(
             set(&opencode, "OPENCODE_DISABLE_PROJECT_CONFIG").as_deref(),
             Some("1")
         );
         assert!(set(&opencode, "OPENCODE_CONFIG_CONTENT").is_some());
-        let other = agent_command(&argv("agy acp"), &private_dir);
+        let other = agent_command(&argv("agy acp"), &private_dir, |_| None);
         assert!(set(&other, "OPENCODE_DISABLE_PROJECT_CONFIG").is_none());
         assert!(private_dir.remove().notice().is_none());
     }
@@ -3618,6 +3669,7 @@ done
             &AtomicBool::new(false),
             &mut |e| eprintln!("{e:?}"),
             &temp_root,
+            process_env,
         );
         eprintln!("result {result:?}");
         assert!(
@@ -3709,6 +3761,7 @@ done
                 events.push(e);
             },
             &temp_root,
+            process_env,
         );
         result.unwrap();
         assert_eq!(history.last().unwrap().text(), "Stub answer.");
@@ -3833,6 +3886,17 @@ done
         assert_eq!(config["web_search"], "disabled");
         assert_eq!(config["approval_policy"], "on-request");
         assert_eq!(config["sandbox_mode"], "read-only");
+        assert_eq!(config["agents"], json!({"enabled": false}));
+        // Older names of the same tools are set too: `connectors = true` in the reviewer's own
+        // configuration would otherwise switch `apps` back on.
+        for alias in [
+            "connectors",
+            "collab",
+            "imagegenext",
+            "experimental_use_unified_exec_tool",
+        ] {
+            assert_eq!(config["features"][alias], false, "{alias}");
+        }
 
         // The reviewer's own settings are kept; those that would undo the lock-down are not,
         // in a table or as a dotted key, which the adapter lets win over the table.
@@ -3853,6 +3917,10 @@ done
             "mcp_servers.glintdiff.command": "elsewhere",
             "mcp_servers.docs.enabled": true,
             "hooks": {"SessionStart": []},
+            "agents": {"enabled": true, "max_threads": 4},
+            "agents.enabled": true,
+            "features.connectors": true,
+            "experimental_use_unified_exec_tool": true,
         })
         .to_string();
         let config = config_of(&agent_environment(&argv("codex-acp"), |key| {
@@ -3877,6 +3945,7 @@ done
                 "mcp_servers": {"docs": {"command": "docs-mcp"}},
                 "mcp_servers.docs.enabled": true,
                 "hooks": {"SessionStart": []},
+                "agents": {"enabled": false, "max_threads": 4},
                 "web_search": "disabled",
                 "approval_policy": "on-request",
                 "sandbox_mode": "read-only",
@@ -3889,7 +3958,7 @@ done
                 Some(broken.to_string())
             }));
             assert_eq!(config["features"]["shell_tool"], false, "{broken}");
-            assert_eq!(config.as_object().unwrap().len(), 4, "{broken}");
+            assert_eq!(config.as_object().unwrap().len(), 5, "{broken}");
         }
 
         // The adapter however it is started; not Codex itself, nor anything else.
@@ -3919,6 +3988,18 @@ done
                 "{command}: {env:?}"
             );
         }
+        // A command that may start either gets the switches of both.
+        let both = agent_environment(&argv("sh -c \"opencode acp || codex-acp\""), |_| None);
+        let keys: Vec<&str> = both.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "INITIAL_AGENT_MODE",
+                "CODEX_CONFIG",
+                "OPENCODE_CONFIG_CONTENT",
+                "OPENCODE_DISABLE_PROJECT_CONFIG"
+            ]
+        );
     }
 
     #[test]
@@ -4120,7 +4201,7 @@ done
         assert!(
             notices(&run.events)
                 .iter()
-                .any(|n| n.contains("Refused \"a tool call\"")),
+                .any(|n| n.contains("Refused \"docs: search\"")),
             "{:?}",
             notices(&run.events)
         );

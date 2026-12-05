@@ -450,8 +450,7 @@ pub fn help(cfg: &AssistantConfig) -> &'static str {
         }
         AssistantBackend::Acp => {
             "Runs an agent that speaks the Agent Client Protocol (agy, opencode, Gemini CLI, \
-             Claude Code through claude-agent-acp, Grok, GitHub Copilot, Codex through \
-             codex-acp) with its own sign-in. It may call \
+             Claude Code through claude-agent-acp, Grok) with its own sign-in. It may call \
              GlintDiff's review tools only: file edits, shell commands and other tools are \
              refused, and an answer stops if the agent runs one without asking."
         }
