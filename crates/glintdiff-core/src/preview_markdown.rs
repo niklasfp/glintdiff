@@ -104,7 +104,7 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
             Event::Start(Tag::HtmlBlock) => html_block = Some(Vec::new()),
             Event::End(TagEnd::HtmlBlock) => {
                 if let Some(lines) = html_block.take() {
-                    edits.extend(html_block_edits(&lines));
+                    edits.extend(html_block_edits(body, &lines));
                 }
             }
             Event::Html(text) => match html_block.as_mut() {
@@ -201,26 +201,58 @@ fn lone_linked_image<'e>(
     ))
 }
 
-/// The edits that show an HTML block as the text it is written as: each line escaped, a line
-/// followed by another one ending in a hard break so the lines stay lines, a blank line kept
-/// blank. A line's leading whitespace is dropped, as a paragraph drops it, so that a line
-/// after a blank one is not read as indented code.
-fn html_block_edits(lines: &[(Range<usize>, &str)]) -> Vec<(Range<usize>, String)> {
-    let blank = |text: &str| text.trim().is_empty();
-    let mut edits = Vec::with_capacity(lines.len());
-    for (i, (range, text)) in lines.iter().enumerate() {
-        if blank(text) {
-            continue;
-        }
-        let content = text.trim_end_matches(['\n', '\r']);
-        let ending = &text[content.len()..];
-        let mut line = escape_markdown(content.trim_start());
-        let next_is_text = lines.get(i + 1).is_some_and(|(_, next)| !blank(next));
-        if next_is_text && !ending.is_empty() {
+/// The edits that show an HTML block as the text it is written as. Only what each line holds
+/// is rewritten: escaped, its leading whitespace dropped as a paragraph drops it (so that a
+/// line after a blank one is not read as indented code), and ending in a hard break when the
+/// next line of the block follows it directly, so the lines stay lines. The prefixes of the
+/// containers the block is in (`> `, a list item's indentation) and the line endings, CRLF
+/// included, stay as they are in `source`.
+///
+/// Escaped, the block is a paragraph, which the line after it could continue: a link
+/// reference definition, `---` or indented code would become its text. So when a line that is
+/// not blank follows the block, a blank line is put between them, inside the same quotes.
+fn html_block_edits(source: &str, lines: &[(Range<usize>, &str)]) -> Vec<(Range<usize>, String)> {
+    let content: Vec<Range<usize>> = lines
+        .iter()
+        .filter_map(|(range, text)| {
+            let line = text.trim_end_matches(['\n', '\r']);
+            (!line.trim().is_empty()).then(|| range.start..range.start + line.len())
+        })
+        .collect();
+    let mut edits = Vec::with_capacity(content.len() + 1);
+    for (i, range) in content.iter().enumerate() {
+        let mut line = escape_markdown(source[range.clone()].trim_start());
+        let next_follows = content
+            .get(i + 1)
+            .and_then(|next| source.get(range.end..next.start))
+            .is_some_and(|between| between.matches('\n').count() == 1);
+        if next_follows {
             line.push('\\');
         }
-        line.push_str(ending);
         edits.push((range.clone(), line));
+    }
+    if let Some(last) = content.last()
+        && let Some(newline) = source[last.end..].find('\n')
+    {
+        let after = last.end + newline + 1;
+        let next_line = source[after..].split('\n').next().unwrap_or("");
+        let next_is_blank = next_line
+            .trim_matches(|c: char| c == '>' || c.is_whitespace())
+            .is_empty();
+        if !next_is_blank {
+            let line_start = source[..last.start].rfind('\n').map_or(0, |i| i + 1);
+            // Only the quote markers of the prefix: a list marker would start a new item.
+            let quotes: String = source[line_start..last.start]
+                .chars()
+                .map(|c| if c == '>' { '>' } else { ' ' })
+                .collect();
+            let ending = if source[..after].ends_with("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            edits.push((after..after, format!("{}{ending}", quotes.trim_end())));
+        }
     }
     edits
 }
@@ -242,47 +274,54 @@ fn apply(source: &str, mut edits: Vec<(Range<usize>, String)>) -> Option<String>
     Some(out)
 }
 
-/// Whether `prepared` holds only what it may: no HTML; images only of sources `source` shows
-/// as images and are not addresses; links only to where `source` links to or shows an image
-/// from; and an image link only for an image it still shows.
-fn reads_as_allowed(source: &str, prepared: &str, image_links: &HashMap<String, String>) -> bool {
-    let mut images = HashSet::new();
-    let mut destinations = HashSet::new();
-    for event in Parser::new_ext(source, file_options()) {
+/// The images and the link destinations a text shows, and whether it holds HTML.
+#[derive(Default)]
+struct Reading {
+    images: HashSet<String>,
+    links: HashSet<String>,
+    html: bool,
+}
+
+fn read(markdown: &str) -> Reading {
+    let mut reading = Reading::default();
+    for event in Parser::new_ext(markdown, file_options()) {
         match event {
+            Event::Html(_) | Event::InlineHtml(_) => reading.html = true,
             Event::Start(Tag::Image { dest_url, .. }) => {
-                if !is_remote_source(&dest_url) {
-                    images.insert(dest_url.to_string());
-                }
-                destinations.insert(dest_url.to_string());
+                reading.images.insert(dest_url.to_string());
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
-                destinations.insert(dest_url.to_string());
+                reading.links.insert(dest_url.to_string());
             }
             _ => {}
         }
     }
-    let mut shown = HashSet::new();
-    for event in Parser::new_ext(prepared, file_options()) {
-        match event {
-            Event::Html(_) | Event::InlineHtml(_) => return false,
-            Event::Start(Tag::Image { dest_url, .. }) => {
-                if !images.contains(dest_url.as_ref()) {
-                    return false;
-                }
-                shown.insert(dest_url.to_string());
-            }
-            Event::Start(Tag::Link { dest_url, .. })
-                if !destinations.contains(dest_url.as_ref()) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    image_links
+    reading
+}
+
+/// Whether `prepared` shows what `source` does and nothing more, but for what preparing is
+/// for. It holds no HTML. Its images are the images of `source` that are not addresses, every
+/// one of them. Its links go where `source` links to or shows an image from, and every link of
+/// `source` is still a link there or the press of an image (`image_links`), so a rewrite that
+/// made a reference definition or a link into text is refused as one that adds a link is.
+fn reads_as_allowed(source: &str, prepared: &str, image_links: &HashMap<String, String>) -> bool {
+    let before = read(source);
+    let after = read(prepared);
+    let own_images: HashSet<&String> = before
+        .images
         .iter()
-        .all(|(src, url)| shown.contains(src) && destinations.contains(url))
+        .filter(|src| !is_remote_source(src))
+        .collect();
+    let may_link = |url: &String| before.links.contains(url) || before.images.contains(url);
+    !after.html
+        && after.images.iter().collect::<HashSet<_>>() == own_images
+        && after.links.iter().all(may_link)
+        && before.links.iter().all(|url| {
+            after.links.contains(url) || image_links.values().any(|pressed| pressed == url)
+        })
+        && image_links
+            .iter()
+            .all(|(src, url)| after.images.contains(src) && before.links.contains(url))
 }
 
 #[cfg(test)]
@@ -438,6 +477,86 @@ mod tests {
         );
     }
 
+    /// The kinds of block `markdown` is read as, in order, with the text of each code block.
+    fn blocks(markdown: &str) -> Vec<String> {
+        Parser::new_ext(markdown, file_options())
+            .filter_map(|event| match event {
+                Event::Start(Tag::Paragraph) => Some("paragraph".to_string()),
+                Event::Start(Tag::Heading { .. }) => Some("heading".to_string()),
+                Event::Rule => Some("rule".to_string()),
+                Event::Start(Tag::CodeBlock(_)) => Some("code".to_string()),
+                Event::Start(Tag::BlockQuote(_)) => Some("quote".to_string()),
+                Event::Start(Tag::List(_)) => Some("list".to_string()),
+                // What an HTML block becomes once it is escaped.
+                Event::Start(Tag::HtmlBlock) => Some("paragraph".to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_line_after_an_html_block_is_read_as_it_was() {
+        // A reference definition, a rule and indented code right under a comment: escaped,
+        // the comment is a paragraph, which must not take the line after it in.
+        let body = "[home] and [docs].\n\n<!-- links -->\n[home]: https://example.com/home\n[docs]: https://example.com/docs\n\n<!-- c -->\n---\n\n<!-- c -->\n    code\n";
+        let out = markdown(body);
+        assert_eq!(
+            reading(&out),
+            [
+                "link https://example.com/home",
+                "link https://example.com/docs"
+            ],
+            "{out}"
+        );
+        assert_eq!(
+            blocks(&out),
+            [
+                "paragraph",
+                "paragraph",
+                "paragraph",
+                "rule",
+                "paragraph",
+                "code"
+            ],
+            "{out}"
+        );
+        assert_eq!(blocks(&out), blocks(body));
+        assert!(shown_text(&out).contains("<!-- links -->"), "{out}");
+    }
+
+    #[test]
+    fn the_line_after_an_html_block_in_a_quote_or_a_list_stays_there() {
+        let quoted = "> [home]\n>\n> <!-- c -->\n> [home]: https://example.com/home\n> ---\n";
+        let out = markdown(quoted);
+        assert_eq!(reading(&out), ["link https://example.com/home"], "{out}");
+        assert_eq!(
+            blocks(&out),
+            ["quote", "paragraph", "paragraph", "rule"],
+            "{out}"
+        );
+        assert_eq!(blocks(&out), blocks(quoted));
+
+        let listed = "- [home]\n\n  <!-- c -->\n  [home]: https://example.com/home\n      code\n";
+        let out = markdown(listed);
+        assert_eq!(reading(&out), ["link https://example.com/home"], "{out}");
+        assert_eq!(blocks(&out), blocks(listed), "{out}");
+        assert!(shown_text(&out).contains("code"), "{out}");
+    }
+
+    #[test]
+    fn an_html_block_keeps_its_lines_with_crlf_endings() {
+        let out = markdown("<div>\r\nx\r\n</div>\r\n\r\nAfter.\r\n");
+        assert!(reading(&out).is_empty(), "{out:?}");
+        assert_eq!(shown_text(&out), "<div>\nx\n</div>\nAfter.\n");
+    }
+
+    #[test]
+    fn a_rewrite_that_would_lose_a_link_is_not_made() {
+        // The label of a shortcut reference is written with HTML: escaped, it would no longer
+        // match its definition. The text is left as it is rather than losing the link.
+        let body = "[<b>x</b>]\n\n[<b>x</b>]: https://example.com\n";
+        assert_eq!(markdown(body), body);
+    }
     #[test]
     fn a_hostile_text_is_prepared_in_bounded_time() {
         let body =
