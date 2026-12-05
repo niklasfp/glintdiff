@@ -16,7 +16,7 @@ has them. `?` shows the key map inside the terminal UI.
 | `Enter` / `Space` | Activate the selected row: open a file, toggle a group or directory, jump to a symbol or comment; in the diff of `glintdiff`, show 20 more lines of the gap under the cursor (`E` in `glintdiff-gui`, where the cursor rests on lines only) |
 | `v` / `V` | Toggle file `Reviewed` / cycle status (`Unreviewed` / `Reviewed` / `Flagged` / `Question`) |
 | `x` / `X` | Toggle the hunk under the cursor `Reviewed` / flag it |
-| `c` | Open the inline review comment composer on the cursor line (`Tab` cycles tag). On a file that shows no lines (binary, over the size cap, a submodule pointer) the comment is about the file |
+| `c` | Open the inline review comment composer on the cursor line (`Tab` cycles the tag: Blocker → Change → Question → Nit; in `glintdiff-gui` a click on a tag selects it). On a file that shows no lines (binary, over the size cap, a submodule pointer) the comment is about the file |
 | `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view) |
 | `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`) |
 | `w` / `W` | Toggle ignore whitespace / soft-wrap |

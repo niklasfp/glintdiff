@@ -1010,6 +1010,111 @@ fn composer_takes_tab_and_one_escape_from_its_field() {
 }
 
 #[test]
+fn each_comment_tag_has_an_icon_of_its_own() {
+    // A shape per tag, so the four differ by more than their colour.
+    let names: std::collections::BTreeSet<&str> = CommentTag::ALL
+        .iter()
+        .map(|&t| crate::views::tag_icon_of(t).name)
+        .collect();
+    assert_eq!(names.len(), CommentTag::ALL.len());
+}
+
+#[test]
+fn composer_shows_all_four_tags_and_a_click_selects_one() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    assert!(rt.state.composer_open);
+    window_key(&mut rt, Key::Text("why here?".into()), plain());
+
+    // Every tag is on screen, by its sentence-case name, in the order `Tab` cycles.
+    let names: Vec<String> = CommentTag::ALL
+        .iter()
+        .map(|&t| text_of_key(&rt, &format!("{}-label", crate::views::composer_tag_key(t))))
+        .collect();
+    assert_eq!(names, ["Blocker", "Change", "Question", "Nit"]);
+
+    // The segments ease between their looks; let them land before reading them.
+    let settle_tags = |rt: &mut Runtime<AppState>| {
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    // Only the selected tag is outlined, so its colour is not the only thing that tells.
+    let outlined = |rt: &Runtime<AppState>| -> Vec<CommentTag> {
+        CommentTag::ALL
+            .into_iter()
+            .filter(|&t| {
+                let key = crate::views::composer_tag_key(t);
+                rt.elements().into_iter().any(|e| {
+                    !e.exiting
+                        && e.key.as_deref() == Some(key.as_str())
+                        && e.border_color.is_some_and(|c| c.a > 0.0)
+                })
+            })
+            .collect()
+    };
+    assert_eq!(outlined(&rt), [rt.state.composer_tag]);
+
+    // A click selects that tag, not the next one, and the field keeps the keyboard.
+    click(&mut rt, &crate::views::composer_tag_key(CommentTag::Nit));
+    settle_tags(&mut rt);
+    assert_eq!(rt.state.composer_tag, CommentTag::Nit);
+    assert_eq!(outlined(&rt), [CommentTag::Nit]);
+    click(
+        &mut rt,
+        &crate::views::composer_tag_key(CommentTag::Question),
+    );
+    settle_tags(&mut rt);
+    assert_eq!(rt.state.composer_tag, CommentTag::Question);
+    window_key(&mut rt, Key::Text(" really".into()), plain());
+    assert_eq!(rt.state.composer_body.text, "why here? really");
+
+    // `Tab` cycles from there in `CommentTag::next` order.
+    window_key(&mut rt, Key::Tab, plain());
+    assert_eq!(rt.state.composer_tag, CommentTag::Nit);
+    window_key(&mut rt, Key::Tab, plain());
+    assert_eq!(rt.state.composer_tag, CommentTag::Blocker);
+    settle_tags(&mut rt);
+    assert_eq!(outlined(&rt), [CommentTag::Blocker]);
+
+    // The card of the saved comment names the tag the same way, and its state after it.
+    window_key(&mut rt, Key::Enter, plain());
+    assert!(!rt.state.composer_open);
+    rt.frame(1.0 / 60.0);
+    let comment = rt.state.all_comments[0].clone();
+    assert_eq!(comment.tag, CommentTag::Blocker);
+    assert_eq!(
+        text_of_key(&rt, &format!("inline-comment-tag-{}", comment.id)),
+        "Blocker"
+    );
+    assert_eq!(
+        text_of_key(&rt, &format!("inline-comment-state-{}", comment.id)),
+        "(open)"
+    );
+
+    // What a published review says is the stored name, lowercase, as before.
+    let request = glintdiff_core::providers::build_publish_request_from_comments(
+        1,
+        glintdiff_core::providers::ReviewVerdict::Comment,
+        "",
+        std::slice::from_ref(&comment),
+    );
+    let published = request
+        .comments
+        .iter()
+        .map(|c| c.body.clone())
+        .chain([request.summary_body.clone()])
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        published.contains("[blocker] why here? really"),
+        "{published}"
+    );
+}
+
+#[test]
 fn settings_search_is_cleared_by_the_first_escape_from_its_field() {
     let fx = create_fixture();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
@@ -3919,6 +4024,12 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     assert!(
         rt.find(&format!("assistant-proposal-dismiss-{}", second.id))
             .is_some()
+    );
+
+    // A draft names its tag as the composer does, without brackets.
+    assert_eq!(
+        text_of_key(&rt, &format!("assistant-proposal-tag-{}", first.id)),
+        "Question"
     );
 
     rt.update(|s, _| s.accept_proposal(first.id));

@@ -12,7 +12,7 @@ use glintdiff_core::ast::{SyntaxSpan, SyntaxTokenKind};
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
-use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
+use glintdiff_core::store::{CommentState, CommentTag, DiffSide, ReviewComment};
 
 use crate::assistant_view::{render_assistant_prompt, render_assistant_tab};
 use crate::comment_view;
@@ -981,6 +981,32 @@ pub(crate) fn build_highlighted_code_spans(
     out
 }
 
+/// The composer's tags on one line, in the order `Tab` cycles them: the selected one bold in
+/// its colour, the others in the muted colour (dim without colours). Bold tells them apart
+/// without colour.
+fn composer_tag_line(selected: CommentTag, t: &TuiTheme) -> Line<'static> {
+    let mut spans = Vec::with_capacity(CommentTag::ALL.len() * 2);
+    for tag in CommentTag::ALL {
+        spans.push(Span::raw(" "));
+        let style = if tag == selected {
+            Style::default()
+                .fg(t.tag_color(tag))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            // `muted` is the dim colour; without colours, DIM says it.
+            let style = Style::default().fg(t.muted);
+            if t.no_color {
+                style.add_modifier(Modifier::DIM)
+            } else {
+                style
+            }
+        };
+        spans.push(Span::styled(tag.label(), style));
+        spans.push(Span::raw(" "));
+    }
+    Line::from(spans)
+}
+
 /// The heading of a comment card: its tag and state. The body and the replies are rows of
 /// their own under it.
 fn render_inline_comment(comment: &ReviewComment, t: &TuiTheme, width: u16) -> Line<'static> {
@@ -993,7 +1019,7 @@ fn render_inline_comment(comment: &ReviewComment, t: &TuiTheme, width: u16) -> L
     let line = Line::from(vec![
         Span::styled("  ● ", Style::default().fg(tag_color).bg(t.comment_bg)),
         Span::styled(
-            format!("[{}]", comment.tag.as_str().to_uppercase()),
+            comment.tag.label(),
             Style::default()
                 .fg(tag_color)
                 .bg(t.comment_bg)
@@ -1193,8 +1219,9 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                             ""
                         };
                         let line = Line::from(vec![
+                            Span::styled(" ● ", Style::default().fg(t.tag_color(c.tag))),
                             Span::styled(
-                                format!(" [{}] ", c.tag.as_str()),
+                                format!("{} ", c.tag.label()),
                                 Style::default()
                                     .fg(t.tag_color(c.tag))
                                     .add_modifier(Modifier::BOLD),
@@ -1565,14 +1592,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 .style(t.surface_style())
                 .border_style(Style::default().fg(tag_color));
             let lines = vec![
-                Line::from(vec![
-                    Span::raw(" Tag: "),
-                    Span::styled(
-                        format!("[{}]", tag.as_str().to_uppercase()),
-                        Style::default().fg(tag_color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("  (press Tab to cycle)", Style::default().fg(t.muted)),
-                ]),
+                composer_tag_line(*tag, t),
                 Line::raw(""),
                 Line::from(vec![
                     Span::raw(" "),

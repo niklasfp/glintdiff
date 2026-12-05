@@ -32,8 +32,9 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     let mut selectable: Vec<Line<'static>> = Vec::new();
     for proposal in &chat.proposals {
         selectable.push(Line::from(vec![
+            Span::styled(" ● ", Style::default().fg(t.tag_color(proposal.tag))),
             Span::styled(
-                format!(" [{}] ", proposal.tag.as_str()),
+                format!("{} ", proposal.tag.label()),
                 Style::default()
                     .fg(t.tag_color(proposal.tag))
                     .add_modifier(Modifier::BOLD),
@@ -41,7 +42,8 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
             Span::styled(
                 clip(
                     &format!("{}: {}", proposal.location(), one_line(&proposal.body)),
-                    width.saturating_sub(proposal.tag.as_str().len() + 4),
+                    // ` ● ` and the space after the label.
+                    width.saturating_sub(proposal.tag.label().len() + 4),
                 ),
                 Style::default().fg(t.ink),
             ),
