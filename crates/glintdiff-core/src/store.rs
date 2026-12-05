@@ -2093,9 +2093,13 @@ fn stored_label(label: &str) -> Result<String> {
 }
 
 /// What the `tag` column of a row with `label` holds. Versions before labels read only that
-/// column and know the four system labels, so any other label is `change` for them.
+/// column and know only `blocker`, `change`, `question` and `nit`, so any other label, `comment`
+/// among them, is `change` for them.
 fn legacy_tag(label: &str) -> &'static str {
-    SystemLabel::from_name(label).map_or("change", SystemLabel::as_str)
+    match SystemLabel::from_name(label) {
+        Some(SystemLabel::Comment) | None => "change",
+        Some(system) => system.as_str(),
+    }
 }
 
 /// Whether a stored comment with `label` blocks. A row written by a version before labels has

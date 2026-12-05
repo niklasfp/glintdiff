@@ -2608,7 +2608,9 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
                 ) else {
                     return false;
                 };
-                st.composer_body.insert(rest);
+                // `paste`, not `insert`: it cleans the text as a paste is cleaned, line breaks out
+                // of this one-line field.
+                st.composer_body.paste(rest);
                 st.composer_label
                     .edited(&st.composer_body.text, &st.comment_labels);
                 true
@@ -2709,9 +2711,13 @@ fn render_composer_tags(pick: &LabelPick, labels: &LabelSet, theme: &GuiTheme, k
     let mut tags = row()
         .key("composer-tags")
         .role("radiogroup")
-        .label("Comment tag")
-        // A press on a tag leaves the keyboard in the comment field.
+        .label("Comment label")
+        // A press on a label leaves the keyboard in the comment field.
         .preserve_focus_on_press(true)
+        // Labels the dialog has no room for go on the next line, never past its edge.
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
         .gap(2.0)
         .padding(2.0)
         .radius(6.0)
@@ -2782,6 +2788,7 @@ pub(crate) const fn tag_icon_of(icon: LabelIcon) -> &'static rune::Icon {
         LabelIcon::Pencil => &TAG_CHANGE,
         LabelIcon::Question => &TAG_QUESTION,
         LabelIcon::Dot => &TAG_NIT,
+        LabelIcon::Comment => &TAG_COMMENT,
         LabelIcon::Star => &TAG_STAR,
         LabelIcon::Lightbulb => &TAG_LIGHTBULB,
         LabelIcon::Note => &TAG_NOTE,
@@ -2792,6 +2799,11 @@ pub(crate) const fn tag_icon_of(icon: LabelIcon) -> &'static rune::Icon {
     }
 }
 
+/// A round speech bubble with three dots: a remark. Round, where Question's is square.
+static TAG_COMMENT: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-comment",
+    r#"<path d="M8 2.25C11.6 2.25 14 4.3 14 6.9C14 9.5 11.6 11.5 8 11.5C7.2 11.5 6.5 11.4 5.8 11.2L3 13.25V10.3C2.4 9.3 2 8.15 2 6.9C2 4.3 4.4 2.25 8 2.25Z"/><circle cx="5.5" cy="6.9" r="0.55" fill="currentColor"/><circle cx="8" cy="6.9" r="0.55" fill="currentColor"/><circle cx="10.5" cy="6.9" r="0.55" fill="currentColor"/>"#
+);
 /// A five-pointed star.
 static TAG_STAR: rune::Icon = crate::markdown_ui::outline_icon!(
     "glintdiff-tag-star",

@@ -1,7 +1,7 @@
 //! Comment labels: the word and colon a review comment starts with (`nit: trailing space`).
 //!
-//! Four system labels are always there, first and in this order: `blocker`, `change`,
-//! `question` and `nit` ([`SystemLabel`]). `blocker` is the only one that blocks. The user
+//! Five system labels are always there, first and in this order: `blocker`, `change`,
+//! `question`, `nit` and `comment` ([`SystemLabel`]). `blocker` is the only one that blocks. The user
 //! adds custom labels after them in `[comments] labels` ([`LabelSet::from_config`]). A comment
 //! stores its label as text and whether it blocks, so a stored comment means what it meant
 //! when it was written, whatever the configuration says later; a label that is not
@@ -22,9 +22,12 @@ pub const MAX_LABEL_CHARS: usize = 24;
 pub const RESERVED_COLOUR_KEY: &str = "custom";
 
 /// The label a comment gets when nothing chose another.
-pub const DEFAULT_LABEL: &str = "change";
+pub const DEFAULT_LABEL: &str = "comment";
 
-/// One of the four labels every review has. They cannot be removed, renamed or redefined,
+/// The longest body [`LabelPick`] keeps a copy of: a label, a decoration and the colon fit.
+const MAX_PREFIX_BYTES: usize = 64;
+
+/// One of the five labels every review has. They cannot be removed, renamed or redefined,
 /// and keep their order, icon and theme colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,11 +36,19 @@ pub enum SystemLabel {
     Change,
     Question,
     Nit,
+    /// A remark that asks for nothing. It is written without a prefix outside the apps.
+    Comment,
 }
 
 impl SystemLabel {
-    /// The four, in the order of the composer's row.
-    pub const ALL: [Self; 4] = [Self::Blocker, Self::Change, Self::Question, Self::Nit];
+    /// The five, in the order of the composer's row.
+    pub const ALL: [Self; 5] = [
+        Self::Blocker,
+        Self::Change,
+        Self::Question,
+        Self::Nit,
+        Self::Comment,
+    ];
 
     /// The stored, written and published name (`question`).
     pub const fn as_str(self) -> &'static str {
@@ -46,6 +57,7 @@ impl SystemLabel {
             Self::Change => "change",
             Self::Question => "question",
             Self::Nit => "nit",
+            Self::Comment => "comment",
         }
     }
 
@@ -66,6 +78,7 @@ impl SystemLabel {
             Self::Change => LabelIcon::Pencil,
             Self::Question => LabelIcon::Question,
             Self::Nit => LabelIcon::Dot,
+            Self::Comment => LabelIcon::Comment,
         }
     }
 }
@@ -81,6 +94,8 @@ pub enum LabelIcon {
     Question,
     /// `nit`'s.
     Dot,
+    /// `comment`'s.
+    Comment,
     Star,
     Lightbulb,
     Note,
@@ -112,6 +127,7 @@ impl LabelIcon {
             Self::Pencil => "pencil",
             Self::Question => "question",
             Self::Dot => "dot",
+            Self::Comment => "comment",
             Self::Star => "star",
             Self::Lightbulb => "lightbulb",
             Self::Note => "note",
@@ -275,9 +291,12 @@ impl LabelSet {
 
     /// The prefix a comment is written with outside the apps (a published body, an export):
     /// `nit:`, with `(blocking)` or `(non-blocking)` when `blocking` is not what the label
-    /// does by default.
+    /// does by default. Empty for a `comment` that does not block: it asks for nothing, and
+    /// a reader needs no label to know that.
     pub fn prefix(&self, name: &str, blocking: bool) -> String {
-        if blocking == self.default_blocking(name) {
+        if name == SystemLabel::Comment.as_str() && !blocking {
+            String::new()
+        } else if blocking == self.default_blocking(name) {
             format!("{name}:")
         } else if blocking {
             format!("{name} (blocking):")
@@ -286,9 +305,15 @@ impl LabelSet {
         }
     }
 
-    /// `body` written with its label in front: `nit: trailing space`.
+    /// `body` written with its label in front: `nit: trailing space`, and a `comment` that
+    /// does not block as the body alone.
     pub fn written(&self, name: &str, blocking: bool, body: &str) -> String {
-        format!("{} {body}", self.prefix(name, blocking))
+        let prefix = self.prefix(name, blocking);
+        if prefix.is_empty() {
+            body.to_string()
+        } else {
+            format!("{prefix} {body}")
+        }
     }
 
     /// The labels from `[comments] labels`, and a warning for each entry that is left out
@@ -501,8 +526,9 @@ pub struct LabelPick {
     label: String,
     /// What a `(blocking)` or `(non-blocking)` prefix said, until another label is picked.
     blocking: Option<bool>,
-    /// The length of the body when it was last seen.
-    seen: usize,
+    /// The body as it was last seen, while it is short enough to be a prefix and nothing
+    /// more; `None` once it is longer.
+    seen: Option<String>,
 }
 
 impl Default for LabelPick {
@@ -517,7 +543,7 @@ impl LabelPick {
         Self {
             label: label.to_string(),
             blocking: None,
-            seen: 0,
+            seen: Some(String::new()),
         }
     }
 
@@ -547,11 +573,14 @@ impl LabelPick {
     /// prefix that is the whole body (`nit: `, `change (blocking): `) and its label is in
     /// `labels`, picks that label and returns `true`: the caller then empties the body.
     pub fn edited(&mut self, body: &str, labels: &LabelSet) -> bool {
-        let typed_space = body
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_whitespace() && body.len() == self.seen + c.len_utf8());
-        self.seen = body.len();
+        // The edit typed one whitespace character right after the colon that ended the body.
+        let typed_space = self.seen.as_deref().is_some_and(|before| {
+            before.ends_with(':')
+                && body
+                    .strip_prefix(before)
+                    .is_some_and(|added| added.chars().count() == 1 && added.trim().is_empty())
+        });
+        self.seen = (body.len() <= MAX_PREFIX_BYTES).then(|| body.to_string());
         if !typed_space {
             return false;
         }
@@ -559,7 +588,7 @@ impl LabelPick {
             Some(prefix) if prefix.rest.is_empty() && labels.contains(prefix.label) => {
                 self.label = prefix.label.to_string();
                 self.blocking = prefix.blocking;
-                self.seen = 0;
+                self.seen = Some(String::new());
                 true
             }
             _ => false,
@@ -663,7 +692,9 @@ mod tests {
         let names: Vec<_> = set.choices().map(|c| c.name).collect();
         assert_eq!(
             names,
-            ["blocker", "change", "question", "nit", "praise", "security"]
+            [
+                "blocker", "change", "question", "nit", "comment", "praise", "security"
+            ]
         );
         assert_eq!(set.icon("nit"), LabelIcon::Dot);
         assert!(!set.default_blocking("nit"));
@@ -671,10 +702,11 @@ mod tests {
         assert!(set.default_blocking("security"));
         assert!(!set.default_blocking("unknown"));
         assert_eq!(set.icon("unknown"), LabelIcon::Neutral);
-        assert_eq!(set.next("nit"), "praise");
+        assert_eq!(set.next("nit"), "comment");
+        assert_eq!(set.next("comment"), "praise");
         assert_eq!(set.next("security"), "blocker");
         assert_eq!(set.next("unknown"), "blocker");
-        assert_eq!(LabelSet::system().next("nit"), "blocker");
+        assert_eq!(LabelSet::system().next("comment"), "blocker");
     }
 
     #[test]
@@ -689,6 +721,9 @@ mod tests {
         assert_eq!(set.written("security", true, "x"), "security: x");
         assert_eq!(set.written("other", false, "x"), "other: x");
         assert_eq!(set.written("other", true, "x"), "other (blocking): x");
+        // A plain remark is its body alone; one that blocks says so.
+        assert_eq!(set.written("comment", false, "x"), "x");
+        assert_eq!(set.written("comment", true, "x"), "comment (blocking): x");
     }
 
     #[test]
@@ -746,11 +781,11 @@ mod tests {
     }
 
     #[test]
-    fn no_entries_are_the_four_system_labels() {
+    fn no_entries_are_the_five_system_labels() {
         let (set, warnings) = LabelSet::from_config(&[]);
         assert_eq!(set, LabelSet::system());
         assert!(warnings.is_empty());
-        assert_eq!(set.choices().count(), 4);
+        assert_eq!(set.choices().count(), 5);
     }
 
     #[test]
@@ -759,7 +794,7 @@ mod tests {
             .iter()
             .map(|l| display_name(l.as_str()))
             .collect();
-        assert_eq!(shown, ["Blocker", "Change", "Question", "Nit"]);
+        assert_eq!(shown, ["Blocker", "Change", "Question", "Nit", "Comment"]);
         assert_eq!(display_name("follow-up"), "Follow-up");
         assert_eq!(display_name(""), "");
     }
@@ -802,7 +837,7 @@ mod tests {
         let mut pick = LabelPick::default();
         let mut body = String::new();
         type_into(&mut pick, &mut body, "nit:", &labels);
-        assert_eq!((pick.label(), body.as_str()), ("change", "nit:"));
+        assert_eq!((pick.label(), body.as_str()), ("comment", "nit:"));
         type_into(&mut pick, &mut body, " trailing space", &labels);
         assert_eq!((pick.label(), body.as_str()), ("nit", "trailing space"));
         assert!(!pick.blocks(&labels));
@@ -835,7 +870,7 @@ mod tests {
             let mut pick = LabelPick::default();
             let mut body = String::new();
             type_into(&mut pick, &mut body, text, &labels);
-            assert_eq!((pick.label(), body.as_str()), ("change", text), "{text}");
+            assert_eq!((pick.label(), body.as_str()), ("comment", text), "{text}");
         }
     }
 
@@ -870,6 +905,31 @@ mod tests {
         assert_eq!(pick.pasted("Some text ", "nit: x", &labels), None);
         assert_eq!(pick.pasted("", "praise: x", &labels), None);
         assert_eq!(pick.pasted("", "Note: x", &labels), None);
-        assert_eq!(pick.label(), "change");
+        assert_eq!(pick.label(), "comment");
+    }
+
+    #[test]
+    fn a_prefix_counts_only_when_the_space_after_its_colon_is_what_was_typed() {
+        let labels = LabelSet::system();
+        // Each body is the field after one edit, wherever the caret was.
+        let edits = |bodies: &[&str]| {
+            let mut pick = LabelPick::default();
+            let picked = bodies.iter().any(|body| pick.edited(body, &labels));
+            (picked, pick.label().to_string())
+        };
+        // `nit:x`, a space typed before the `x`, the `x` deleted, then a second space.
+        assert_eq!(
+            edits(&[
+                "n", "ni", "nit", "nit:", "nit:x", "nit: x", "nit: ", "nit:  "
+            ]),
+            (false, "comment".to_string())
+        );
+        // `ni: `, then the `t` typed in the middle.
+        assert_eq!(
+            edits(&["n", "ni", "ni:", "ni: ", "nit: "]),
+            (false, "comment".to_string())
+        );
+        // A pasted `nit:` and a typed space.
+        assert_eq!(edits(&["nit:", "nit: "]), (true, "nit".to_string()));
     }
 }

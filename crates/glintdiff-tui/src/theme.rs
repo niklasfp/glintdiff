@@ -406,6 +406,7 @@ pub struct TuiTheme {
     pub tag_change: Color,
     pub tag_question: Color,
     pub tag_nit: Color,
+    pub tag_comment: Color,
     /// The colour of a label that is not a system label.
     pub tag_custom: Color,
     /// The colours the theme names for particular custom labels, by label name.
@@ -474,6 +475,7 @@ impl TuiTheme {
             tag_change: c(theme.tags.change),
             tag_question: c(theme.tags.question),
             tag_nit: c(theme.tags.nit),
+            tag_comment: c(theme.tags.comment),
             tag_custom: c(theme.tags.custom),
             tag_named: theme
                 .tags
@@ -591,6 +593,7 @@ impl TuiTheme {
             Some(SystemLabel::Change) => self.tag_change,
             Some(SystemLabel::Question) => self.tag_question,
             Some(SystemLabel::Nit) => self.tag_nit,
+            Some(SystemLabel::Comment) => self.tag_comment,
             None => self
                 .tag_named
                 .get(label)

@@ -1040,7 +1040,7 @@ fn each_comment_tag_has_an_icon_of_its_own() {
 }
 
 #[test]
-fn composer_shows_all_four_tags_and_a_click_selects_one() {
+fn composer_shows_every_system_label_and_a_click_selects_one() {
     let fx = create_fixture();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
 
@@ -1058,7 +1058,7 @@ fn composer_shows_all_four_tags_and_a_click_selects_one() {
             )
         })
         .collect();
-    assert_eq!(names, ["Blocker", "Change", "Question", "Nit"]);
+    assert_eq!(names, ["Blocker", "Change", "Question", "Nit", "Comment"]);
 
     // The segments ease between their looks; let them land before reading them.
     let settle_tags = |rt: &mut Runtime<AppState>| {
@@ -1097,6 +1097,8 @@ fn composer_shows_all_four_tags_and_a_click_selects_one() {
     // `Tab` cycles from there in the order of the row.
     window_key(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.composer_label.label(), "nit");
+    window_key(&mut rt, Key::Tab, plain());
+    assert_eq!(rt.state.composer_label.label(), "comment");
     window_key(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.composer_label.label(), "blocker");
     settle_tags(&mut rt);
@@ -4018,7 +4020,7 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     assert_eq!(rt.state.selected_path, focused_before);
 
     // 4. Draft comments proposed by an agent stay drafts until the reviewer accepts them.
-    let draft = |body: &str| NewComment {
+    let draft = |body: &str, blocking: bool| NewComment {
         session_id: rt.state.workspace.as_ref().unwrap().session.id,
         path: Some("src/pricing.rs".into()),
         anchor_kind: AnchorKind::Line,
@@ -4027,16 +4029,16 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
         end_line: Some(2),
         hunk_hash: None,
         label: "question".into(),
-        blocking: false,
+        blocking,
         body: body.into(),
         snippet: None,
     };
     let store = &rt.state.workspace.as_ref().unwrap().store;
     let first = store
-        .add_comment_proposal(&draft("Should this saturate?"), "assistant")
+        .add_comment_proposal(&draft("Should this saturate?", false), "assistant")
         .unwrap();
     let second = store
-        .add_comment_proposal(&draft("Rename?"), "assistant")
+        .add_comment_proposal(&draft("Rename?", true), "assistant")
         .unwrap();
     rt.update(|s, _| s.refresh_entries());
     rt.frame(1.0 / 60.0);
@@ -4055,6 +4057,15 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     assert_eq!(
         text_of_key(&rt, &format!("assistant-proposal-tag-{}", first.id)),
         "Question"
+    );
+    // Only a draft that blocks says so, in words.
+    assert!(
+        rt.find(&format!("assistant-proposal-blocking-{}", first.id))
+            .is_none()
+    );
+    assert_eq!(
+        text_of_key(&rt, &format!("assistant-proposal-blocking-{}", second.id)),
+        "Blocking"
     );
 
     rt.update(|s, _| s.accept_proposal(first.id));
@@ -16145,4 +16156,67 @@ fn the_publish_dialog_requests_changes_for_a_blocking_comment_and_warns_on_appro
         text_of_key(&rt, "publish-approve-warning"),
         "Approving with 1 blocking comment open."
     );
+}
+
+#[test]
+fn many_custom_labels_wrap_inside_the_composer() {
+    use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    let names = [
+        "suggestion",
+        "todo",
+        "thought",
+        "typo",
+        "security-review-needed",
+        "performance-regression",
+    ];
+    state.comment_labels = LabelSet::with_custom(names.map(|name| CustomLabel {
+        name: name.to_string(),
+        icon: LabelIcon::Note,
+        blocking: true,
+    }));
+    let mut rt = window_runtime(state);
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    rt.update(|s, _| s.composer_label.select("typo"));
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let [dialog_x, dialog_y, dialog_w, _] = rect_of_key(&rt, "comment-composer");
+    let input_y = rect_of_key(&rt, crate::COMPOSER_INPUT_KEY)[1];
+    let mut keys: Vec<String> = SystemLabel::ALL
+        .iter()
+        .map(|l| crate::views::composer_tag_key(l.as_str()))
+        .chain(names.iter().map(|n| crate::views::composer_tag_key(n)))
+        .collect();
+    keys.push("composer-blocking".to_string());
+    for key in keys {
+        let [x, y, w, _] = rect_of_key(&rt, &key);
+        assert!(
+            x >= dialog_x && x + w <= dialog_x + dialog_w,
+            "{key} at {x}..{} is outside the dialog at {dialog_x}..{}",
+            x + w,
+            dialog_x + dialog_w
+        );
+        assert!(y > dialog_y && y < input_y, "{key} is not above the field");
+    }
+}
+
+#[test]
+fn a_pasted_prefix_with_more_lines_leaves_no_line_break_in_the_field() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    rt.paste("nit: first line\nsecond line");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.composer_label.label(), "nit");
+    assert!(
+        !rt.state.composer_body.text.contains(['\n', '\r']),
+        "{:?}",
+        rt.state.composer_body.text
+    );
+    assert!(rt.state.composer_body.text.starts_with("first line"));
 }

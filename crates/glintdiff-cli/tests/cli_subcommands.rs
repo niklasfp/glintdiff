@@ -1320,6 +1320,53 @@ fn summary_and_export_link_the_deduced_issue_and_name_its_source() {
     );
 }
 
+#[test]
+fn export_writes_a_plain_comment_without_a_prefix_and_a_blocking_one_with_it() {
+    let dir = issue_branch();
+    let repo = dir.path();
+    let ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    for (label, blocking, body) in [
+        ("comment", false, "Reads well."),
+        ("comment", true, "Wait for the release."),
+        ("nit", false, "Trailing space."),
+    ] {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("lib.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(1),
+                end_line: Some(1),
+                hunk_hash: None,
+                label: label.into(),
+                blocking,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap();
+    }
+
+    let (ok, md, err) = run(repo, &["export"]);
+    assert!(ok, "{err}");
+    assert!(md.contains("- (open) "), "{md}");
+    assert!(md.contains(" — Reads well.\n"), "{md}");
+    assert!(!md.contains("**comment:**"), "{md}");
+    assert!(md.contains("- **comment (blocking):** (open) "), "{md}");
+    assert!(md.contains("- **nit:** (open) "), "{md}");
+
+    let (_, out, _) = run(repo, &["export", "--format", "json"]);
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let plain = json["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["body"] == "Reads well.")
+        .unwrap();
+    assert_eq!(plain["label"], "comment");
+    assert_eq!(plain["blocking"], false);
+}
+
 /// A branch that bumps one submodule, removes another and replaces a file by a third.
 /// Pointers are index entries of mode 160000; no submodule is cloned and the ids exist nowhere.
 fn submodule_branch() -> tempfile::TempDir {

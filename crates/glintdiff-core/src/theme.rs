@@ -221,6 +221,8 @@ pub struct TagPalette {
     pub change: Rgb,
     pub question: Rgb,
     pub nit: Rgb,
+    /// The colour of `comment`, the label that asks for nothing.
+    pub comment: Rgb,
     /// The colour of a label that is not a system label and has no colour of its own here.
     pub custom: Rgb,
     /// Colours of custom labels by name (`praise = "#…"`). A system label's name here is never
@@ -329,6 +331,7 @@ impl Theme {
             Some(SystemLabel::Change) => self.tags.change,
             Some(SystemLabel::Question) => self.tags.question,
             Some(SystemLabel::Nit) => self.tags.nit,
+            Some(SystemLabel::Comment) => self.tags.comment,
             None => self
                 .tags
                 .named
@@ -429,6 +432,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -505,6 +509,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -581,6 +586,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -657,6 +663,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -734,6 +741,7 @@ impl Theme {
                 change: Rgb::from_hex(0xf0e442),
                 question: Rgb::from_hex(0xcc79a7),
                 nit: Rgb::from_hex(0x56b4e9),
+                comment: chrome.muted,
                 custom: Rgb::from_hex(0x009e73),
                 named: BTreeMap::new(),
             },
@@ -810,6 +818,7 @@ impl Theme {
                 change: Rgb::from_hex(0x9a6700),
                 question: Rgb::from_hex(0x9e3c78),
                 nit: Rgb::from_hex(0x0072b2),
+                comment: chrome.muted,
                 custom: Rgb::from_hex(0x009e73),
                 named: BTreeMap::new(),
             },
@@ -886,6 +895,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -962,6 +972,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: Rgb::from_hex(0x209fb5),
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -1038,6 +1049,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -1114,6 +1126,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.accent,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -1190,6 +1203,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.accent,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -1266,6 +1280,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -1342,6 +1357,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -1418,6 +1434,7 @@ impl Theme {
                 change: chrome.warn,
                 question: chrome.accent_secondary,
                 nit: chrome.info,
+                comment: chrome.muted,
                 custom: chrome.good,
                 named: BTreeMap::new(),
             },
@@ -1667,6 +1684,7 @@ pub struct TagPaletteOverride {
     pub change: Option<Rgb>,
     pub question: Option<Rgb>,
     pub nit: Option<Rgb>,
+    pub comment: Option<Rgb>,
     pub custom: Option<Rgb>,
     /// Colours of custom labels by name. A key that is not a label name, or whose value is not
     /// a colour, is ignored, as unknown keys of a palette always were.
@@ -1706,6 +1724,9 @@ impl TagPaletteOverride {
         }
         if let Some(v) = self.nit {
             dst.nit = v;
+        }
+        if let Some(v) = self.comment {
+            dst.comment = v;
         }
         if let Some(v) = self.custom {
             dst.custom = v;
@@ -1932,6 +1953,9 @@ impl ThemeRegistry {
         // rather than the colour of a preset the theme never asked for.
         if ov.extends.is_none() && ov.tags.custom.is_none() && base_id != id {
             theme.tags.custom = theme.chrome.muted;
+        }
+        if ov.extends.is_none() && ov.tags.comment.is_none() && base_id != id {
+            theme.tags.comment = theme.chrome.muted;
         }
         theme.id = id.to_string();
         if ov.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
@@ -2269,6 +2293,7 @@ security = "#aa00aa"
         assert_eq!(old.tag_color("change"), Theme::dark().tags.change);
         assert_eq!(old.tags.custom, Rgb::from_hex(0x123456));
         assert_eq!(old.tag_color("praise"), Rgb::from_hex(0x123456));
+        assert_eq!(old.tag_color("comment"), Rgb::from_hex(0x123456));
 
         let named = reg
             .resolve("named", true, cfg.ui.theme_overrides.as_ref())
@@ -2279,6 +2304,7 @@ security = "#aa00aa"
         assert_eq!(named.tag_color("nit"), Rgb::from_hex(0x0000ff));
         assert_eq!(named.tag_color("security"), Rgb::from_hex(0xaa00aa));
         assert_eq!(named.tag_color("other"), nord.tags.custom);
+        assert_eq!(named.tag_color("comment"), nord.tags.comment);
         assert_eq!(named.tag_color("blocker"), nord.tags.blocker);
         assert!(!named.tags.named.contains_key("Not A Label"));
         assert!(!named.tags.named.contains_key("broken"));
@@ -2287,12 +2313,14 @@ security = "#aa00aa"
         let light = reg.resolve("light", false, None).theme;
         assert_eq!(light.chrome.accent, Rgb::from_hex(0x336699));
         assert_eq!(light.tags.custom, Theme::light().tags.custom);
+        assert_eq!(light.tags.comment, Theme::light().tags.comment);
 
         // Inline overrides without `custom` keep the base theme's.
         let dark = reg
             .resolve("dark", true, cfg.ui.theme_overrides.as_ref())
             .theme;
         assert_eq!(dark.tags.custom, Theme::dark().tags.custom);
+        assert_eq!(dark.tags.comment, Theme::dark().tags.comment);
         assert_eq!(dark.tag_color("security"), Rgb::from_hex(0xaa00aa));
     }
 
@@ -2301,6 +2329,11 @@ security = "#aa00aa"
         for &id in BUILTIN_THEME_IDS {
             let t = Theme::builtin(id).unwrap();
             let system = [t.tags.blocker, t.tags.change, t.tags.question, t.tags.nit];
+            assert_eq!(t.tags.comment, t.chrome.muted, "{id}: comment is not muted");
+            assert!(
+                !system.contains(&t.tags.comment),
+                "{id}: the comment label colour equals another system label's"
+            );
             assert!(
                 !system.contains(&t.tags.custom),
                 "{id}: custom label colour equals a system label's"

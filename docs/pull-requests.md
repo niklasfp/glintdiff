@@ -29,10 +29,9 @@ The switch itself is described with the others in [Command line](cli.md#switches
 
 ## Publishing a review
 
-`P` opens the publish dialog for the pull request of the review; nothing is sent until you confirm it. The open comments go with the review: a comment on a line or a range as an inline comment, one on a file or the branch in the review's summary. Each body starts with its label ([Comment labels](features.md#comment-labels)): `blocker: Avoid unwrap here`, and `change (blocking): …` or `blocker (non-blocking): …` where the comment differs from what its label does by default.
+`P` opens the publish dialog for the pull request of the review; nothing is sent until you confirm it. The open comments go with the review: a comment on a line or a range as an inline comment, one on a file or the branch in the review's summary. Each body starts with its label ([Comment labels](features.md#comment-labels)): `blocker: Avoid unwrap here`, and `change (blocking): …` or `blocker (non-blocking): …` where the comment differs from what its label does by default. A plain `comment` is sent as its text alone.
 
 The dialog opens on **Request changes** when a comment it sends blocks, and says how many do (`1 blocking comment`, `3 blocking comments`); otherwise it opens on **Comment**. Resolved and addressed comments are not sent, so they do not count. `Tab` (or a click on the verdict in the desktop app) still picks any verdict. While **Approve** is picked over a blocking comment, the dialog warns: `Approving with 1 blocking comment open.` It does not stop you.
-
 
 ## The description in the `PR & Jira` tab
 

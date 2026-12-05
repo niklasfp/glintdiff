@@ -351,7 +351,10 @@ fn review_marking_inline_comment_inspector_and_dirty_banner() {
     // Open comment composer (`c`), cycle tag (`Tab`), type body, confirm (`Enter`)
     let _ = update(&mut model, Msg::OpenCommentComposer);
     assert!(matches!(model.overlay, Overlay::CommentComposer { .. }));
-    let _ = update(&mut model, Msg::OverlayTab); // Change -> Question
+    // Comment -> Blocker -> Change -> Question
+    for _ in 0..3 {
+        let _ = update(&mut model, Msg::OverlayTab);
+    }
     for ch in "Check overflow behavior".chars() {
         let _ = update(&mut model, Msg::OverlayChar(ch));
     }
@@ -429,17 +432,17 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
         Overlay::CommentComposer { label, .. } => label.label().to_string(),
         other => panic!("expected the comment composer, got {other:?}"),
     };
-    assert_eq!(tag(&model), "change");
-    let tags_line = " Blocker  Change  Question  Nit ";
+    assert_eq!(tag(&model), "comment");
+    let tags_line = " Blocker  Change  Question  Nit  Comment ";
     let screen = render_to_string(&mut model, 140, 32);
     assert!(screen.contains(tags_line), "{screen}");
-    assert!(!screen.contains("[CHANGE]"), "{screen}");
+    assert!(!screen.contains("[COMMENT]"), "{screen}");
 
     // The selected tag is bold and the others are not, so no colour is needed to tell which.
     let buf = draw(&mut model, 140, 32);
     let style = |word| word_style(&buf, tags_line, word);
-    assert!(style("Change").contains(Modifier::BOLD));
-    for other in ["Blocker", "Question", "Nit"] {
+    assert!(style("Comment").contains(Modifier::BOLD));
+    for other in ["Blocker", "Change", "Question", "Nit"] {
         assert!(!style(other).contains(Modifier::BOLD), "{other}");
     }
 
@@ -447,16 +450,17 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
     // Without colours the others are dim as well.
     model.set_color_support(ColorSupport::NoColor);
     let buf = draw(&mut model, 140, 32);
-    assert!(word_style(&buf, tags_line, "Change").contains(Modifier::BOLD));
+    assert!(word_style(&buf, tags_line, "Comment").contains(Modifier::BOLD));
     assert!(word_style(&buf, tags_line, "Nit").contains(Modifier::DIM));
     model.set_color_support(ColorSupport::TrueColor);
 
+    // After the last label, the first.
     let _ = update(&mut model, Msg::OverlayTab);
-    assert_eq!(tag(&model), "question");
+    assert_eq!(tag(&model), "blocker");
     let buf = draw(&mut model, 140, 32);
-    assert!(word_style(&buf, tags_line, "Question").contains(Modifier::BOLD));
-    assert!(!word_style(&buf, tags_line, "Change").contains(Modifier::BOLD));
-    for expected in ["nit", "blocker", "change"] {
+    assert!(word_style(&buf, tags_line, "Blocker").contains(Modifier::BOLD));
+    assert!(!word_style(&buf, tags_line, "Comment").contains(Modifier::BOLD));
+    for expected in ["change", "question", "nit", "comment", "blocker", "change"] {
         let _ = update(&mut model, Msg::OverlayTab);
         assert_eq!(tag(&model), expected);
     }
@@ -2964,7 +2968,7 @@ fn assistant_tab_streams_answers_tool_pills_drafts_and_citations_without_moving_
                 end_line: Some(2),
                 hunk_hash: None,
                 label: "question".into(),
-                blocking: false,
+                blocking: true,
                 body: "Should sub saturate too?".into(),
                 snippet: None,
             },
@@ -3002,7 +3006,7 @@ fn assistant_tab_streams_answers_tool_pills_drafts_and_citations_without_moving_
         "{answered}"
     );
     assert!(
-        answered.contains("● Question src/calc.rs:2: Should sub"),
+        answered.contains("● Question · blocking src/calc.rs:2: Should sub"),
         "{answered}"
     );
     assert!(answered.contains("↪ src/calc.rs:2"), "{answered}");
@@ -3021,6 +3025,7 @@ fn assistant_tab_streams_answers_tool_pills_drafts_and_citations_without_moving_
     assert_eq!(model.all_comments.len(), 1);
     assert_eq!(model.all_comments[0].body, "Should sub saturate too?");
     assert_eq!(model.all_comments[0].label, "question");
+    assert!(model.all_comments[0].blocking);
 
     // With no drafts left, Enter jumps to the cited line in the diff.
     model.focus = FocusPane::Inspector;
@@ -9193,7 +9198,7 @@ fn the_composer_offers_the_configured_labels_and_a_typed_prefix_picks_one() {
     // The custom labels follow the system labels, in the order of the settings.
     let screen = render_to_string(&mut model, 140, 32);
     assert!(
-        screen.contains(" Blocker  Change  Question  Nit  Praise  Security "),
+        screen.contains(" Blocker  Change  Question  Nit  Comment  Praise  Security "),
         "{screen}"
     );
     assert!(!screen.contains("· blocking"), "{screen}");
@@ -9246,7 +9251,7 @@ fn the_composer_offers_the_configured_labels_and_a_typed_prefix_picks_one() {
     let screen = render_to_string(&mut model, 140, 32);
     assert!(screen.contains("Security  · blocking"), "{screen}");
     let _ = update(&mut model, Msg::OverlayTab);
-    assert_eq!(picked(&model).0, "praise");
+    assert_eq!(picked(&model).0, "comment");
     let screen = render_to_string(&mut model, 140, 32);
     assert!(!screen.contains("Security  · blocking"), "{screen}");
 }
