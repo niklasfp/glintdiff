@@ -170,11 +170,11 @@ fn callout(
         )
 }
 
-/// The outline every alert icon is drawn with: one unit wide in a 16 unit square, rounded
-/// where lines meet.
-macro_rules! alert_icon {
+/// The outline every alert icon, and every comment tag icon (`views::tag_icon`), is drawn with:
+/// one unit wide in a 16 unit square, rounded where lines meet.
+macro_rules! outline_icon {
     ($name:literal, $body:literal) => {
-        Icon {
+        ::rune::Icon {
             name: $name,
             view: 16.0,
             body: concat!(
@@ -185,29 +185,30 @@ macro_rules! alert_icon {
         }
     };
 }
+pub(crate) use outline_icon;
 
 /// A circle with an `i`.
-static NOTE: Icon = alert_icon!(
+static NOTE: Icon = outline_icon!(
     "glintdiff-alert-note",
     r#"<circle cx="8" cy="8" r="6.25"/><path d="M8 7.5V11.25"/><circle cx="8" cy="4.9" r="0.55" fill="currentColor"/>"#
 );
 /// A light bulb.
-static TIP: Icon = alert_icon!(
+static TIP: Icon = outline_icon!(
     "glintdiff-alert-tip",
     r#"<path d="M5.75 10.5V9.6A4.25 4.25 0 1 1 10.25 9.6V10.5Z"/><path d="M6.25 12.75H9.75"/><path d="M7 14.5H9"/>"#
 );
 /// A speech bubble with an exclamation mark.
-static IMPORTANT: Icon = alert_icon!(
+static IMPORTANT: Icon = outline_icon!(
     "glintdiff-alert-important",
     r#"<path d="M2 2.75H14V11H8.5L5.25 13.75V11H2Z"/><path d="M8 4.75V7.25"/><circle cx="8" cy="9" r="0.45" fill="currentColor"/>"#
 );
 /// A triangle with an exclamation mark.
-static WARNING: Icon = alert_icon!(
+static WARNING: Icon = outline_icon!(
     "glintdiff-alert-warning",
     r#"<path d="M8 2L14.5 13.5H1.5Z"/><path d="M8 6.5V9.5"/><circle cx="8" cy="11.5" r="0.45" fill="currentColor"/>"#
 );
 /// An octagon with an exclamation mark.
-static CAUTION: Icon = alert_icon!(
+static CAUTION: Icon = outline_icon!(
     "glintdiff-alert-caution",
     r#"<path d="M5.4 1.75H10.6L14.25 5.4V10.6L10.6 14.25H5.4L1.75 10.6V5.4Z"/><path d="M8 4.75V8.5"/><circle cx="8" cy="11" r="0.5" fill="currentColor"/>"#
 );

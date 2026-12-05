@@ -57,6 +57,7 @@ const SCENES: &[&str] = &[
     "pr-threads",
     "comments-markdown",
     "publish",
+    "composer",
     "assistant",
     "assistant-ask",
     "assistant-settings",
@@ -361,6 +362,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = update(&mut model, Msg::OpenPublishReview);
             let _ = update(&mut model, Msg::OverlayTab);
             for ch in "Looks great — tighten the clock skew check before merging.".chars() {
+                let _ = update(&mut model, Msg::OverlayChar(ch));
+            }
+        }
+        "composer" => {
+            // The comment composer on the cursor line with the `Question` tag selected.
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            let _ = update(&mut model, Msg::MoveDown);
+            let _ = update(&mut model, Msg::OpenCommentComposer);
+            let _ = update(&mut model, Msg::OverlayTab);
+            for ch in "Why saturate instead of returning an error?".chars() {
                 let _ = update(&mut model, Msg::OverlayChar(ch));
             }
         }

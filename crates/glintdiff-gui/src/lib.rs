@@ -3483,6 +3483,8 @@ pub const SCENES: &[SceneDef] = &[
         s.peek_snippet = None;
         s.def_picker = None;
         s.open_composer(None, None);
+        s.composer_tag = CommentTag::Question;
+        s.composer_body.text = "Why saturate instead of returning an error?".to_string();
     }),
     ("pr", |s| {
         s.inspector_open = true;

@@ -259,8 +259,14 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                             .w_full()
                             .gap(6.0)
                             .center_y()
+                            .child(crate::views::tag_icon(
+                                proposal.tag,
+                                tag_color(proposal.tag, theme),
+                                theme.ui_semibold(kit).size,
+                            ))
                             .child(
-                                text(format!("[{}]", proposal.tag.as_str().to_uppercase()))
+                                text(proposal.tag.label())
+                                    .key(format!("assistant-proposal-tag-{id}"))
                                     .font(theme.ui_semibold(kit))
                                     .color(tag_color(proposal.tag, theme)),
                             )

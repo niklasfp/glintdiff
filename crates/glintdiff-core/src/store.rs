@@ -220,6 +220,11 @@ pub enum CommentTag {
 }
 
 impl CommentTag {
+    /// Every tag, in the order [`Self::next`] cycles through them.
+    pub const ALL: [Self; 4] = [Self::Blocker, Self::Change, Self::Question, Self::Nit];
+
+    /// The stored and published name (`question`). Exports, the MCP tools and the prefix of a
+    /// published review body use this; it never changes for display.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Blocker => "blocker",
@@ -235,6 +240,17 @@ impl CommentTag {
             "question" => Self::Question,
             "nit" => Self::Nit,
             _ => Self::Change,
+        }
+    }
+
+    /// The name both apps show (`Question`): in the composer's row of tags, on a comment card and
+    /// on an assistant draft. Display only.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blocker => "Blocker",
+            Self::Change => "Change",
+            Self::Question => "Question",
+            Self::Nit => "Nit",
         }
     }
 
@@ -2446,6 +2462,21 @@ fn parse_ts(s: &str) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_tags_show_a_sentence_case_label_and_keep_their_stored_names() {
+        // `ALL` is the order `Tab` cycles in.
+        for (i, tag) in CommentTag::ALL.iter().enumerate() {
+            assert_eq!(tag.next(), CommentTag::ALL[(i + 1) % CommentTag::ALL.len()]);
+        }
+        let labels: Vec<_> = CommentTag::ALL.iter().map(|t| t.label()).collect();
+        assert_eq!(labels, ["Blocker", "Change", "Question", "Nit"]);
+        let stored: Vec<_> = CommentTag::ALL.iter().map(|t| t.as_str()).collect();
+        assert_eq!(stored, ["blocker", "change", "question", "nit"]);
+        for tag in CommentTag::ALL {
+            assert_eq!(CommentTag::parse(tag.as_str()), tag);
+        }
+    }
 
     #[test]
     fn wal_store_tracks_sessions_stale_hunks_and_snapshots() {

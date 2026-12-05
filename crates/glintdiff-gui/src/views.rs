@@ -19,7 +19,7 @@ use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{CommentState, CommentTag, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
     Anim, ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, KeyEvent, Phase, PointerEvent,
-    ScrollSpec, Spring, Tx, col, el, row, text,
+    ScrollSpec, Spring, TextStyle, Tx, col, el, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
@@ -2210,12 +2210,20 @@ pub(crate) fn render_inline_comment_card(
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text(format!("[{}]", c.tag.as_str().to_uppercase()))
-                        .font(theme.ui_semibold(kit))
-                        .color(tag_color),
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(tag_icon(c.tag, tag_color, theme.ui_semibold(kit).size))
+                        .child(
+                            text(c.tag.label())
+                                .key(format!("inline-comment-tag-{cid}"))
+                                .font(theme.ui_semibold(kit))
+                                .color(tag_color),
+                        ),
                 )
                 .child(
                     text(format!("({})", c.state.as_str()))
+                        .key(format!("inline-comment-state-{cid}"))
                         .font(theme.small(kit))
                         .color(theme.muted),
                 )
@@ -2594,31 +2602,13 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         // `Esc` and `Tab` reach the composer before its focused field.
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| crate::composer_key(st, e))
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(format!("Comment on {anchor}"))
-                        .font(theme.ui_semibold(kit))
-                        .color(theme.ink),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("composer-tag-btn")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(4.0)
-                        .fill(tag_color(s.composer_tag, theme).alpha(0.2))
-                        .on_press(|st: &mut AppState| st.composer_tag = st.composer_tag.next())
-                        .child(
-                            text(format!("[{}]", s.composer_tag.as_str().to_uppercase()))
-                                .font(theme.small(kit))
-                                .color(tag_color(s.composer_tag, theme)),
-                        ),
-                ),
+            row().w_full().center_y().gap(8.0).child(
+                text(format!("Comment on {anchor}"))
+                    .font(theme.ui_semibold(kit))
+                    .color(theme.ink),
+            ),
         )
+        .child(render_composer_tags(s.composer_tag, theme, kit))
         .child(col().key(COMPOSER_INPUT_KEY).w_full().child(input))
         .child(
             row()
@@ -2666,6 +2656,105 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
     overlays.push(scrim);
     overlays.push(layer);
 }
+
+/// The composer's tags as one row of four, each its icon and its name: the selected one filled
+/// and outlined in its colour and named in it, each other one a muted word. A press selects that
+/// tag; `Tab` cycles them from the focused field (`composer_key`). The icon tells the tags apart
+/// and the fill and the outline say which is selected, where the colours do not.
+fn render_composer_tags(selected: CommentTag, theme: &GuiTheme, kit: &Kit) -> El {
+    let mut tags = row()
+        .key("composer-tags")
+        .role("radiogroup")
+        .label("Comment tag")
+        // A press on a tag leaves the keyboard in the comment field.
+        .preserve_focus_on_press(true)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(6.0)
+        .border(1.0, theme.border_subtle);
+    for tag in CommentTag::ALL {
+        let color = tag_color(tag, theme);
+        let on = tag == selected;
+        let mut segment = row()
+            .key(composer_tag_key(tag))
+            .role("radio")
+            .label(tag.label())
+            .checked(on)
+            .px(8.0)
+            .py(3.0)
+            .gap(5.0)
+            .center_y()
+            .radius(4.0)
+            .on_press(move |st: &mut AppState| st.composer_tag = tag);
+        let label_font = if on {
+            TextStyle {
+                weight: 600.0,
+                ..theme.small(kit)
+            }
+        } else {
+            theme.small(kit)
+        };
+        segment = if on {
+            segment.fill(color.alpha(0.2)).border(1.0, color)
+        } else {
+            segment.border(1.0, Color::TRANSPARENT)
+        }
+        .child(tag_icon(tag, color, label_font.size))
+        .child(
+            text(tag.label())
+                .key(format!("{}-label", composer_tag_key(tag)))
+                .font(label_font)
+                .color(if on { color } else { theme.muted }),
+        );
+        tags = tags.child(segment);
+    }
+    row().w_full().child(tags)
+}
+
+/// The key of a tag's segment in the composer's row of tags.
+pub(crate) fn composer_tag_key(tag: CommentTag) -> String {
+    format!("composer-tag-{}", tag.as_str())
+}
+
+/// The icon in a tag's colour that stands before its name, `size` points square: a shape per
+/// tag, so the tags differ by more than their colour. Drawn like the alert icons of a Markdown
+/// preview.
+pub(crate) fn tag_icon(tag: CommentTag, color: Color, size: f32) -> El {
+    rune::icon(tag_icon_of(tag), size)
+        .color(color)
+        .a11y_hidden()
+}
+
+/// The shape of each tag's icon.
+pub(crate) const fn tag_icon_of(tag: CommentTag) -> &'static rune::Icon {
+    match tag {
+        CommentTag::Blocker => &TAG_BLOCKER,
+        CommentTag::Change => &TAG_CHANGE,
+        CommentTag::Question => &TAG_QUESTION,
+        CommentTag::Nit => &TAG_NIT,
+    }
+}
+
+/// An octagon with an exclamation mark: stop.
+static TAG_BLOCKER: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-blocker",
+    r#"<path d="M5.4 1.75H10.6L14.25 5.4V10.6L10.6 14.25H5.4L1.75 10.6V5.4Z"/><path d="M8 4.75V8.5"/><circle cx="8" cy="11" r="0.5" fill="currentColor"/>"#
+);
+/// A pencil: an edit is asked for.
+static TAG_CHANGE: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-change",
+    r#"<path d="M10.75 2.5L13.5 5.25L5.5 13.25H2.75V10.5Z"/><path d="M9 4.25L11.75 7"/>"#
+);
+/// A speech bubble with a question mark.
+static TAG_QUESTION: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-question",
+    r#"<path d="M2 2.75H14V11H8.5L5.25 13.75V11H2Z"/><path d="M6.4 5.6A1.6 1.6 0 1 1 8.75 7C8.25 7.3 8 7.6 8 8.1"/><circle cx="8" cy="9.6" r="0.45" fill="currentColor"/>"#
+);
+/// A circle with a small dot: the minor one.
+static TAG_NIT: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-tag-nit",
+    r#"<circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="8" r="1.6" fill="currentColor"/>"#
+);
 
 fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let mut stack = col().key("pr-jira-body").w_full().gap(8.0);

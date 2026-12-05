@@ -14,7 +14,7 @@ use glintdiff_core::font_settings;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::providers::PullRequestInfo;
 use glintdiff_core::pull_request::{OpenedPullRequest, PullRequestKey, PullRequestRef};
-use glintdiff_core::store::ReviewStatus;
+use glintdiff_core::store::{CommentTag, ReviewStatus};
 use glintdiff_tui::symbols_view::SymbolFilterMsg;
 use glintdiff_tui::{
     AppModel, ColorSupport, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, Msg,
@@ -393,6 +393,93 @@ fn review_marking_inline_comment_inspector_and_dirty_banner() {
             .iter()
             .any(|e| e.stat.path == "src/calc.rs" && e.status.badge() == "✓")
     );
+}
+
+/// The modifiers of the cells of `buf` where the word `word` starts on the row that reads
+/// `line`, and the word's first cell.
+fn word_style(buf: &ratatui::buffer::Buffer, line: &str, word: &str) -> ratatui::style::Modifier {
+    let area = buf.area;
+    for y in 0..area.height {
+        let cells: Vec<&str> = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if !cells.concat().contains(line) {
+            continue;
+        }
+        // The column where `line` starts, then the word inside it, counted in cells.
+        let start = (0..cells.len())
+            .find(|&x| cells[x..].concat().starts_with(line))
+            .expect("the line on its row");
+        let offset = line.find(word).expect("the word in the line");
+        return buf[((start + offset) as u16, y)].modifier;
+    }
+    panic!("no row reads {line:?}");
+}
+
+#[test]
+fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case() {
+    use ratatui::style::Modifier;
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::NextPane);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    let tag = |model: &AppModel| match &model.overlay {
+        Overlay::CommentComposer { tag, .. } => *tag,
+        other => panic!("expected the comment composer, got {other:?}"),
+    };
+    assert_eq!(tag(&model), CommentTag::Change);
+    let tags_line = " Blocker  Change  Question  Nit ";
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(screen.contains(tags_line), "{screen}");
+    assert!(!screen.contains("[CHANGE]"), "{screen}");
+
+    // The selected tag is bold and the others dim, so no colour is needed to tell which.
+    let buf = draw(&mut model, 140, 32);
+    let style = |word| word_style(&buf, tags_line, word);
+    assert!(style("Change").contains(Modifier::BOLD));
+    for other in ["Blocker", "Question", "Nit"] {
+        assert!(style(other).contains(Modifier::DIM), "{other}");
+        assert!(!style(other).contains(Modifier::BOLD), "{other}");
+    }
+
+    // `Tab` cycles in `CommentTag::next` order, and the bold word follows.
+    let _ = update(&mut model, Msg::OverlayTab);
+    assert_eq!(tag(&model), CommentTag::Question);
+    let buf = draw(&mut model, 140, 32);
+    assert!(word_style(&buf, tags_line, "Question").contains(Modifier::BOLD));
+    assert!(word_style(&buf, tags_line, "Change").contains(Modifier::DIM));
+    for expected in [CommentTag::Nit, CommentTag::Blocker, CommentTag::Change] {
+        let _ = update(&mut model, Msg::OverlayTab);
+        assert_eq!(tag(&model), expected);
+    }
+    let _ = update(&mut model, Msg::OverlayTab);
+    assert_eq!(tag(&model), CommentTag::Question);
+
+    for ch in "Why saturate here?".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.all_comments.len(), 1);
+    assert_eq!(model.all_comments[0].tag, CommentTag::Question);
+
+    // The card names the tag the same way, with its state after it.
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(screen.contains("● Question (open)"), "{screen}");
+    assert!(!screen.contains("[QUESTION]"), "{screen}");
+
+    // The stored value, and what a published review prefixes the body with, stay lowercase.
+    let stored = ws.store.list_comments(ws.session.id, None).unwrap();
+    assert_eq!(stored[0].tag.as_str(), "question");
+    let request = glintdiff_core::providers::build_publish_request_from_comments(
+        1,
+        glintdiff_core::providers::ReviewVerdict::Comment,
+        "",
+        &stored,
+    );
+    assert_eq!(request.comments[0].body, "[question] Why saturate here?");
 }
 
 #[test]
