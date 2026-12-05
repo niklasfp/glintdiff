@@ -3420,10 +3420,11 @@ fn mount_publish_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
         )
         .child(
             text(format!(
-                "{} — {} open inline comment(s) will be attached.",
+                "{} — {}",
                 pr.title,
-                preview.comments.len()
+                s.publish_defaults.sending_line(preview.comments.len())
             ))
+            .key("publish-sending")
             .wrap()
             .font(theme.small(kit))
             .color(theme.muted),

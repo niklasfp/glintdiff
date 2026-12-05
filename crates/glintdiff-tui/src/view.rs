@@ -1725,9 +1725,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     Span::styled("  (Tab to cycle)", Style::default().fg(t.muted)),
                 ]),
                 Line::from(vec![
-                    Span::styled(" Drafts:    ", Style::default().fg(t.muted)),
+                    Span::styled(" Comments:  ", Style::default().fg(t.muted)),
                     Span::styled(
-                        format!("{draft_inline_count} open inline comment(s) will be attached"),
+                        defaults.sending_line(*draft_inline_count),
                         Style::default().fg(t.warn),
                     ),
                 ]),

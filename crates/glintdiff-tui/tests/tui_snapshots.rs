@@ -1161,7 +1161,7 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
     let modal_screen = render_to_string(&mut model, 160, 36);
     assert!(modal_screen.contains("Confirm Publish Review -> PR #108"));
     assert!(modal_screen.contains("[REQUEST CHANGES]"));
-    assert!(modal_screen.contains("1 open inline comment(s)"));
+    assert!(modal_screen.contains("Sends 1 inline comment."));
     assert!(modal_screen.contains("Please add docs."));
 
     // Cancel with Esc produces zero side effects.
@@ -1182,6 +1182,34 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
             assert_eq!(request.comments.len(), 1);
             assert_eq!(request.comments[0].path, "src/calc.rs");
             assert_eq!(request.comments[0].line, 2);
+        }
+        other => panic!("expected PublishPrReview effect, got {other:?}"),
+    }
+
+    // Once it went out, the next publish neither sends nor counts it again.
+    let comment = ws
+        .store
+        .list_comments(ws.session.id, None)
+        .unwrap()
+        .remove(0);
+    ws.store
+        .mark_comments_published(&[(&comment).into()], "review #1")
+        .unwrap();
+    model.all_comments = ws.store.list_comments(ws.session.id, None).unwrap();
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let modal_screen = render_to_string(&mut model, 160, 36);
+    assert!(
+        modal_screen.contains("No comments to send: only the verdict and the summary."),
+        "{modal_screen}"
+    );
+    for ch in "Approved.".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let publish_effects = update(&mut model, Msg::OverlayConfirm);
+    match &publish_effects[..] {
+        [Effect::PublishPrReview { request }] => {
+            assert!(request.comments.is_empty() && request.published.is_empty());
+            assert_eq!(request.summary_body, "Approved.");
         }
         other => panic!("expected PublishPrReview effect, got {other:?}"),
     }

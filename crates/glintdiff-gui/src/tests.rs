@@ -16519,6 +16519,41 @@ fn the_publish_dialog_requests_changes_for_a_blocking_comment_and_warns_on_appro
 }
 
 #[test]
+fn the_publish_dialog_leaves_out_comments_that_are_on_github_already() {
+    use glintdiff_core::providers::ReviewVerdict;
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, _| {
+        s.set_external(glintdiff_core::providers::sample_review_context());
+        let path = s.focused.as_ref().unwrap().stat.path.clone();
+        s.all_comments = glintdiff_core::store::sample_located_comments(&path, 1);
+        s.open_publish_modal();
+    });
+    rt.frame(1.0 / 60.0);
+    let sends = text_of_key(&rt, "publish-sending");
+    assert!(sends.contains(" — Sends "), "{sends}");
+    assert!(!sends.contains("on GitHub already"), "{sends}");
+
+    // Once every one of them went out in an earlier review, none is sent or counted again.
+    rt.update(|s, _| {
+        s.publish_open = false;
+        for c in &mut s.all_comments {
+            c.github_comment_id = Some("https://github.com/acme/platform/pull/7".into());
+        }
+        s.open_publish_modal();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Comment);
+    assert!(!key_shown(&rt, "publish-blocking-reason"));
+    let sends = text_of_key(&rt, "publish-sending");
+    assert!(
+        sends.contains("No comments to send: only the verdict and the summary."),
+        "{sends}"
+    );
+    assert!(sends.contains("on GitHub already and"), "{sends}");
+}
+
+#[test]
 fn many_custom_labels_wrap_inside_the_composer() {
     use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
     let fx = create_fixture();
