@@ -27,7 +27,7 @@ use crate::git::{FileStats, STATS_VERSION, StatsKey};
 use crate::providers::{IssueInfo, PullRequestInfo};
 use crate::references::IssuePin;
 
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "4";
 
 /// How long a statement waits for another process that holds the database's write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -342,7 +342,24 @@ pub struct ReviewComment {
     /// When the body or the label was last edited; `None` for a comment never edited.
     #[serde(default)]
     pub edited_at: Option<DateTime<Utc>>,
+    /// Whether its card in the diff is folded, and since when its state is what it is
+    /// ([`crate::comment_fold`]). Kept out of exports and the review tools.
+    #[serde(skip)]
+    pub fold: CardFold,
     pub replies: Vec<CommentReply>,
+}
+
+/// What the card of a comment in the diff needs beyond the comment: whether the reviewer
+/// folded or opened it by hand, and when its state last changed. Read by
+/// [`crate::comment_fold`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CardFold {
+    /// `Some(true)` folded by hand, `Some(false)` opened by hand, `None` as its state has it.
+    /// A change of state clears it.
+    pub collapsed: Option<bool>,
+    /// When the comment's state last changed; `None` for one never changed (or changed
+    /// before this was recorded).
+    pub state_changed_at: Option<DateTime<Utc>>,
 }
 
 /// Canned comments on `path` as a whole for headless scenes and tests: an open one, and one an
@@ -369,6 +386,7 @@ pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
         created_at: at,
         updated_at: at,
         edited_at: None,
+        fold: Default::default(),
         replies: Vec::new(),
     };
     let mut answered = comment(
@@ -377,6 +395,8 @@ pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
         CommentState::Addressed,
         "Please export this at twice the size as well.",
     );
+    // Opened by hand, so the scenes that show what a card holds show its reply.
+    answered.fold.collapsed = Some(false);
     answered.replies.push(CommentReply {
         id: -1,
         comment_id: answered.id,
@@ -439,6 +459,7 @@ pub fn sample_markdown_comments(path: &str) -> Vec<ReviewComment> {
         github_comment_id: None,
         created_at: at,
         edited_at: None,
+        fold: Default::default(),
         updated_at: at,
         replies: Vec::new(),
     };
@@ -452,7 +473,41 @@ pub fn sample_markdown_comments(path: &str) -> Vec<ReviewComment> {
                 .to_string(),
         created_at: at,
     });
+    // Opened by hand: the scenes and tests of how a body is drawn need it open.
+    comment.fold.collapsed = Some(false);
     vec![comment]
+}
+
+/// Canned comments on `path` for the scenes of folded cards: an open one, one an agent marked
+/// addressed with its reply, and one the reviewer resolved that an agent answered afterwards,
+/// whose folded card says so. Nothing is stored, and their ids are negative, like
+/// [`sample_file_comments`].
+#[doc(hidden)]
+pub fn sample_folded_comments(path: &str) -> Vec<ReviewComment> {
+    let at = crate::comment_time::sample_written_at();
+    let mut comments = sample_file_comments(path);
+    let addressed = &mut comments[1];
+    addressed.fold = CardFold {
+        collapsed: None,
+        state_changed_at: Some(at + chrono::Duration::minutes(20)),
+    };
+    let mut resolved = comments[0].clone();
+    resolved.id = -4;
+    resolved.label = SystemLabel::Nit.as_str().to_string();
+    resolved.blocking = false;
+    resolved.state = CommentState::Resolved;
+    resolved.body = "Trailing whitespace on the last line.\nThe linter flags it.".into();
+    resolved.fold.state_changed_at = Some(at + chrono::Duration::minutes(30));
+    resolved.replies.push(CommentReply {
+        id: -4,
+        comment_id: resolved.id,
+        author_kind: AuthorKind::Agent,
+        author_name: "assistant".to_string(),
+        body: "The formatter keeps adding it back; see the editor settings.".to_string(),
+        created_at: at + chrono::Duration::minutes(45),
+    });
+    comments.push(resolved);
+    comments
 }
 
 /// Canned comments anchored in each way a list says where a comment is: on line `line` of
@@ -483,6 +538,7 @@ pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
         snippet: None,
         github_comment_id: None,
         edited_at: None,
+        fold: Default::default(),
         created_at: at,
         updated_at: at,
         replies: Vec::new(),
@@ -848,6 +904,7 @@ impl ReviewStore {
 
         add_label_columns(&conn)?;
         add_edited_at_column(&conn)?;
+        add_fold_columns(&conn)?;
 
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -1293,6 +1350,7 @@ impl ReviewStore {
             body: body.to_string(),
             snippet: input.snippet.clone(),
             edited_at: None,
+            fold: Default::default(),
             github_comment_id: None,
             created_at: now,
             updated_at: now,
@@ -1454,10 +1512,31 @@ impl ReviewStore {
         Ok(())
     }
 
+    /// Folds (`Some(true)`) or opens (`Some(false)`) the card of comment `comment_id` in the
+    /// diff, or leaves it to its state (`None`). The comment itself is not changed: not its
+    /// state, and not `updated_at`.
+    pub fn set_comment_collapsed(&self, comment_id: i64, collapsed: Option<bool>) -> Result<()> {
+        let updated = self.conn.execute(
+            "UPDATE review_comments SET collapsed = ?1 WHERE id = ?2",
+            params![collapsed, comment_id],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!("comment #{comment_id}")));
+        }
+        Ok(())
+    }
+
+    /// Sets the state. A change of state also clears a card folded or opened by hand, so the
+    /// card is as its new state has it, and records when it changed; setting the state a
+    /// comment already has changes neither.
     fn update_comment_state(&self, comment_id: i64, state: CommentState) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let updated = self.conn.execute(
-            "UPDATE review_comments SET state = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE review_comments
+             SET collapsed = CASE WHEN state = ?1 THEN collapsed ELSE NULL END,
+                 state_changed_at = CASE WHEN state = ?1 THEN state_changed_at ELSE ?2 END,
+                 state = ?1, updated_at = ?2
+             WHERE id = ?3",
             params![state.as_str(), now, comment_id],
         )?;
         if updated == 0 {
@@ -1476,14 +1555,14 @@ impl ReviewStore {
         let sql = if path_filter.is_some() {
             "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
                     COALESCE(label, tag), state, body, snippet, github_comment_id, created_at,
-                    updated_at, blocking, edited_at
+                    updated_at, blocking, edited_at, collapsed, state_changed_at
              FROM review_comments
              WHERE session_id = ?1 AND path = ?2
              ORDER BY COALESCE(start_line, 0) ASC, id ASC"
         } else {
             "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
                     COALESCE(label, tag), state, body, snippet, github_comment_id, created_at,
-                    updated_at, blocking, edited_at
+                    updated_at, blocking, edited_at, collapsed, state_changed_at
              FROM review_comments
              WHERE session_id = ?1
              ORDER BY path ASC, COALESCE(start_line, 0) ASC, id ASC"
@@ -1511,6 +1590,10 @@ impl ReviewStore {
                 created_at: parse_ts(&row.get::<_, String>(13)?),
                 updated_at: parse_ts(&row.get::<_, String>(14)?),
                 edited_at: row.get::<_, Option<String>>(16)?.map(|t| parse_ts(&t)),
+                fold: CardFold {
+                    collapsed: row.get(17)?,
+                    state_changed_at: row.get::<_, Option<String>>(18)?.map(|t| parse_ts(&t)),
+                },
                 replies: Vec::new(),
             })
         };
@@ -2266,6 +2349,31 @@ fn add_edited_at_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Gives `review_comments` the columns of its card in the diff, `collapsed` and
+/// `state_changed_at`, when it does not have them yet. Rows written before have neither:
+/// their cards are as their state has them, and none has a reply newer than a change of
+/// state it never recorded.
+fn add_fold_columns(conn: &Connection) -> Result<()> {
+    let has_column = |conn: &Connection| -> Result<bool> {
+        Ok(conn
+            .prepare("SELECT 1 FROM pragma_table_info('review_comments') WHERE name = 'collapsed'")?
+            .exists([])?)
+    };
+    if has_column(conn)? {
+        return Ok(());
+    }
+    // Immediate, and checked again inside, for the reason `add_label_columns` gives.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !has_column(&tx)? {
+        tx.execute_batch(
+            "ALTER TABLE review_comments ADD COLUMN collapsed INTEGER;
+             ALTER TABLE review_comments ADD COLUMN state_changed_at TEXT;",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// The label `label` is stored as: checked to be a label, so that nothing but a label is
 /// ever written.
 fn stored_label(label: &str) -> Result<String> {
@@ -2872,6 +2980,79 @@ mod tests {
         let store = ReviewStore::open(&db_path).unwrap();
         let comments = store.list_comments(1, None).unwrap();
         assert!(comments.iter().all(|c| c.edited_at.is_none()));
+    }
+
+    #[test]
+    fn a_card_folded_by_hand_stays_folded_until_the_state_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        let store = ReviewStore::open(&db_path).unwrap();
+        let session = store
+            .ensure_session("feature/proj-1234-folds", None, None)
+            .unwrap();
+        let comment = line_comment(&store, session.id);
+        assert_eq!(comment.fold, CardFold::default());
+
+        store.set_comment_collapsed(comment.id, Some(true)).unwrap();
+        drop(store);
+        // Stored with the review: another process (or a restart) reads it.
+        let store = ReviewStore::open(&db_path).unwrap();
+        let read = store.list_comments(session.id, None).unwrap().remove(0);
+        assert_eq!(read.fold.collapsed, Some(true));
+        // Folding changes nothing about the comment.
+        assert_eq!(
+            (read.state, read.updated_at),
+            (comment.state, comment.updated_at)
+        );
+
+        // Setting the state it already has keeps the fold.
+        store.reopen_comment(comment.id).unwrap();
+        let read = store.list_comments(session.id, None).unwrap().remove(0);
+        assert_eq!(
+            read.fold,
+            CardFold {
+                collapsed: Some(true),
+                state_changed_at: None
+            }
+        );
+
+        // A change of state (an agent marking it addressed among them) puts the card back to
+        // what its new state has, and records when.
+        store.mark_comment_addressed(comment.id).unwrap();
+        let read = store.list_comments(session.id, None).unwrap().remove(0);
+        assert_eq!(read.fold.collapsed, None);
+        let changed = read
+            .fold
+            .state_changed_at
+            .expect("a change of state is recorded");
+        assert_eq!(changed, read.updated_at);
+
+        store
+            .set_comment_collapsed(comment.id, Some(false))
+            .unwrap();
+        store.resolve_comment_by_human(comment.id).unwrap();
+        let read = store.list_comments(session.id, None).unwrap().remove(0);
+        assert_eq!(read.fold.collapsed, None);
+        assert!(read.fold.state_changed_at.unwrap() >= changed);
+
+        assert!(matches!(
+            store.set_comment_collapsed(9999, Some(true)),
+            Err(CoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn comments_stored_before_folds_existed_are_as_their_state_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(V1_COMMENT_TABLES).unwrap();
+            insert_v1_comment(&conn, "nit", "written long ago");
+        }
+        let store = ReviewStore::open(&db_path).unwrap();
+        let comments = store.list_comments(1, None).unwrap();
+        assert_eq!(comments[0].fold, CardFold::default());
     }
 
     fn line_comment(store: &ReviewStore, session_id: i64) -> ReviewComment {

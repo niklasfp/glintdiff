@@ -62,6 +62,7 @@ const SCENES: &[&str] = &[
     "composer-labels",
     "comment-edited",
     "comment-edit",
+    "comment-collapsed",
     "assistant",
     "assistant-ask",
     "assistant-settings",
@@ -408,6 +409,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for ch in "security: The token is logged before it is checked.".chars() {
                 let _ = update(&mut model, Msg::OverlayChar(ch));
             }
+        }
+        "comment-collapsed" => {
+            // An open card, an addressed one folded as its state has it, and a resolved one
+            // folded with a reply that came after it was resolved.
+            if let Some(focused) = &mut model.focused {
+                let comments = glintdiff_core::store::sample_folded_comments(&focused.stat.path);
+                focused.comments.splice(0..0, comments.iter().cloned());
+                model.all_comments.splice(0..0, comments);
+            }
+            model.refresh_comment_bodies();
+            model.rebuild_diff_rows();
+            model.inspector_open = false;
+            model.focus = glintdiff_tui::FocusPane::Diff;
         }
         "comment-edited" | "comment-edit" => {
             // An edited comment and a published one on the file in the pane, as cards in its

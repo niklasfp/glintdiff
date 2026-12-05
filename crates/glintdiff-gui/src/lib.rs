@@ -4367,6 +4367,7 @@ fn hunk_comment_scene(s: &mut AppState, layout: DiffLayoutMode) {
         created_at: Default::default(),
         updated_at: Default::default(),
         edited_at: None,
+        fold: Default::default(),
         replies: vec![CommentReply {
             id: SCENE_HUNK_COMMENT_ID,
             comment_id: SCENE_HUNK_COMMENT_ID,

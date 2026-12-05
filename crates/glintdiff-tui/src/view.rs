@@ -1065,8 +1065,11 @@ fn render_inline_comment(
         CommentState::Addressed => t.info,
         CommentState::Resolved => t.good,
     };
+    let folded = glintdiff_core::comment_fold::is_folded(comment);
+    // A folded card is marked as one, and its heading says what is folded away.
+    let marker = if folded { "  ▸ " } else { "  ● " };
     let line = Line::from(vec![
-        Span::styled("  ● ", Style::default().fg(tag_color).bg(t.comment_bg)),
+        Span::styled(marker, Style::default().fg(tag_color).bg(t.comment_bg)),
         Span::styled(
             display_name(&comment.label),
             Style::default()
@@ -1086,7 +1089,42 @@ fn render_inline_comment(
             .into_iter()
             .map(|span| span.patch_style(Style::default().bg(t.comment_bg))),
     );
+    if folded {
+        line.spans.extend(folded_summary(comment, t));
+    }
     comment_view::fill(line, Style::default().bg(t.comment_bg), width)
+}
+
+/// What the heading of a folded card adds: how many replies it has, whether one came after
+/// its state last changed, and the first line of its text. The pane cuts what does not fit.
+fn folded_summary(comment: &ReviewComment, t: &TuiTheme) -> Vec<Span<'static>> {
+    use glintdiff_core::comment_fold;
+    let bg = t.comment_bg;
+    let mut spans = Vec::new();
+    if let Some(count) = comment_fold::replies_count(comment) {
+        spans.push(Span::styled(
+            format!(" · {count}"),
+            Style::default().fg(t.muted).bg(bg),
+        ));
+        if comment_fold::has_new_reply(comment) {
+            spans.push(Span::styled(" · ", Style::default().fg(t.muted).bg(bg)));
+            spans.push(Span::styled(
+                comment_fold::NEW_REPLY,
+                Style::default()
+                    .fg(t.warn)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    let first = comment_fold::first_line(&comment.body);
+    if !first.is_empty() {
+        spans.push(Span::styled(
+            format!(" — {first}"),
+            Style::default().fg(t.ink_secondary).bg(bg),
+        ));
+    }
+    spans
 }
 
 fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
@@ -1469,6 +1507,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 Line::raw(
                     "               U Edit the selected comment (in the diff: the card under the cursor)",
                 ),
+                Line::raw("               z Fold or open the selected comment's card in the diff"),
                 Line::raw(
                     " Fuzzy jump:   ↑/↓, Tab/Shift-Tab or Ctrl-n/p Move the selection   Enter Jump   Esc Close",
                 ),

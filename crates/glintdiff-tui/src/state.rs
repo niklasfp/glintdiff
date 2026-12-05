@@ -12,6 +12,7 @@ use glintdiff_core::assistant::{
 use glintdiff_core::ast::{AstSymbol, ChangedSymbol, SyntaxSpan, tokenize_lines};
 use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange};
 use glintdiff_core::classify::TriageBucket;
+use glintdiff_core::comment_fold;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
 use glintdiff_core::comment_time::Clock;
@@ -457,6 +458,12 @@ pub enum Effect {
     ResolveComment {
         comment_id: i64,
     },
+    /// Stores how the card of a comment was folded or opened by hand (`None`: as its state
+    /// has it). The rows already show it.
+    StoreCommentFold {
+        comment_id: i64,
+        collapsed: Option<bool>,
+    },
     ReopenComment {
         comment_id: i64,
     },
@@ -747,6 +754,10 @@ impl AppModel {
         rows.push(DiffVisualRow::InlineComment {
             comment: comment.clone(),
         });
+        // A folded card is its heading alone, which says what is folded away.
+        if comment_fold::is_folded(comment) {
+            return;
+        }
         let text = |rows: &mut Vec<DiffVisualRow>, body: &str, reply: bool| {
             let indent = if reply {
                 REPLY_BODY_INDENT
@@ -1927,6 +1938,23 @@ impl AppModel {
         }
     }
 
+    /// Shows the card of comment `comment_id` folded or opened as `collapsed` says, at once:
+    /// the store is written by an effect. The reader keeps their place: the row they are on
+    /// stays where it is in the pane, and a cursor inside a card that folds rests on its
+    /// heading.
+    pub fn set_comment_fold(&mut self, comment_id: i64, collapsed: Option<bool>) {
+        let comments = self
+            .all_comments
+            .iter_mut()
+            .chain(self.focused.iter_mut().flat_map(|f| f.comments.iter_mut()));
+        for c in comments.filter(|c| c.id == comment_id) {
+            c.fold.collapsed = collapsed;
+        }
+        if self.focused.is_some() && self.main_view_mode == MainViewMode::Diff {
+            self.rebuild_diff_rows_keeping_place();
+        }
+    }
+
     /// The comment `U` edits: the one under the cursor of the Comments tab while the side
     /// panel has the keyboard, or the card the cursor of the diff rests on while the main pane
     /// has it.
@@ -2284,6 +2312,8 @@ pub enum Msg {
     OpenCommentComposer,
     /// `U`: edit the selected comment in the composer.
     EditSelectedComment,
+    /// `z`: fold the card of the selected comment in the diff to its heading, or open it.
+    ToggleCommentFold,
     /// `Ctrl-B` in the composer: make the comment block, or stop it blocking.
     ComposerToggleBlocking,
     OpenModeSwitcher,
@@ -3603,6 +3633,19 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             None => model.status_message = Some(EDIT_KEY_HINT.to_string()),
         },
+        Msg::ToggleCommentFold => match model
+            .comment_to_edit()
+            .map(|c| (c.id, comment_fold::toggled(c)))
+        {
+            Some((comment_id, collapsed)) => {
+                model.set_comment_fold(comment_id, collapsed);
+                effects.push(Effect::StoreCommentFold {
+                    comment_id,
+                    collapsed,
+                });
+            }
+            None => model.status_message = Some(FOLD_KEY_HINT.to_string()),
+        },
         Msg::OpenModeSwitcher => {
             let options = mode_switcher_options(model);
             let selected = options
@@ -4740,6 +4783,10 @@ fn inspector_len(model: &AppModel) -> usize {
 
 /// What the status line says when `U` finds no comment to edit.
 pub const EDIT_KEY_HINT: &str = "U edits a comment: the one under the cursor in the Comments tab, or the card the diff cursor is on.";
+
+/// What `z` says when the cursor is on no comment.
+pub const FOLD_KEY_HINT: &str =
+    "z folds a comment card: move the cursor onto one in the diff or in the Comments tab.";
 
 /// What the status line says when `U` is pressed on a comment published to GitHub.
 pub const PUBLISHED_LOCK_STATUS: &str =

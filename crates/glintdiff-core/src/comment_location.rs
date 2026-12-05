@@ -297,6 +297,7 @@ mod tests {
             created_at: DateTime::<Utc>::UNIX_EPOCH,
             updated_at: DateTime::<Utc>::UNIX_EPOCH,
             edited_at: None,
+            fold: Default::default(),
             replies: Vec::new(),
         }
     }
