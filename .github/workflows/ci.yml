@@ -13,7 +13,7 @@ name: CI
 #   branch changes: the way to see a change pass on Windows and macOS before it is merged.
 #   With the `nightly` input it does what the nightly does, for that branch.
 # - A nightly (scheduled, or started by hand with `nightly`) also keeps what it built: one
-#   release archive per platform its jobs cover, held as a workflow artifact for seven days.
+#   release archive per platform its jobs cover, held as a workflow artifact for two days.
 #   A pull request and a push build no release binary and upload nothing.
 # The root workspace has no Windows job on any trigger.
 # Every pull request starts the workflow, so the branch ruleset's required `CI` check always
@@ -310,7 +310,7 @@ jobs:
           name: glintdiff-nightly-${{ matrix.os }}
           path: dist/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
 
   desktop:
     name: Desktop (Rune) Format, Clippy & Test (${{ matrix.os }})
@@ -485,7 +485,7 @@ jobs:
           name: glintdiff-gui-nightly-${{ matrix.os }}
           path: dist/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
 
       # The disk the release build used, after it rather than before it: the last of the job's
       # existing measurements is taken before the nightly steps run.
