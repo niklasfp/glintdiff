@@ -211,7 +211,7 @@ pub fn review_tool_specs_for(labels: &LabelSet) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_pr_and_issue_context",
-            description: "Returns the cached pull request (title, description, CI checks, review threads), the review's primary issue with its link and the source it was found in (branch name, pull request, commits, or pinned by the reviewer), every other issue reference with its link, and the fetched issues with acceptance criteria and linked documents. Use it to check a change against its stated requirements. Reads the local cache only.",
+            description: "Returns the cached pull request (title, description, CI checks, review threads with whether each is resolved or outdated and the line it was written on, review summaries and conversation comments), the review's primary issue with its link and the source it was found in (branch name, pull request, commits, or pinned by the reviewer), every other issue reference with its link, and the fetched issues with acceptance criteria and linked documents. Use it to check a change against its stated requirements. Reads the local cache only.",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
     ]
@@ -792,8 +792,13 @@ impl<'a> ReviewTools<'a> {
         } else {
             None
         };
+        let discussion_note = external
+            .pull_request
+            .as_ref()
+            .and_then(|pr| pr.discussion.cut.sentence());
         to_pretty(&json!({
             "pull_request": external.pull_request,
+            "discussion_note": discussion_note,
             "primary_issue": external.primary_issue,
             "references": external.references,
             "issue_keys": external.issue_keys,
@@ -1514,6 +1519,40 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("Nothing is cached")
+        );
+    }
+
+    #[test]
+    fn the_context_tool_carries_the_whole_discussion_and_says_what_was_cut() {
+        let (_dir, ws) = fixture();
+        let mut pr = crate::providers::sample_discussion_context()
+            .pull_request
+            .unwrap();
+        pr.discussion.cut.conversation = true;
+        ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+        let tools = ReviewTools::new(&ws, "assistant");
+        let out: Value =
+            serde_json::from_str(&tools.call("get_pr_and_issue_context", &json!({})).unwrap())
+                .unwrap();
+        let pr_out = &out["pull_request"];
+        assert_eq!(
+            pr_out["discussion"]["reviews"][0]["state"],
+            "changes_requested"
+        );
+        assert_eq!(pr_out["discussion"]["conversation"][0]["author"], "author");
+        let outdated = pr_out["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["is_outdated"] == true)
+            .unwrap();
+        assert_eq!(outdated["original_line"], 17);
+        assert!(outdated["line"].is_null());
+        assert!(
+            out["discussion_note"]
+                .as_str()
+                .unwrap()
+                .contains("conversation comments")
         );
     }
 

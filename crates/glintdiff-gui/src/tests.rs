@@ -303,9 +303,12 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
                             author: "reviewer".into(),
                             body: "Clamping looks great.".into(),
                             created_at: Utc::now(),
+                            ..Default::default()
                         }],
+                        ..Default::default()
                     }],
                     fetched_at: Utc::now(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -7027,6 +7030,7 @@ fn create_issue_fixture() -> Fixture {
                 checks: Vec::new(),
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -7855,6 +7859,7 @@ fn fetch_pull_request_locally(fx: &Fixture) -> glintdiff_core::pull_request::Pul
                 checks: Vec::new(),
                 threads: Vec::new(),
                 fetched_at: chrono::Utc::now(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -12468,6 +12473,7 @@ fn sample_pull_request() -> glintdiff_core::providers::PullRequestInfo {
         checks: Vec::new(),
         threads: Vec::new(),
         fetched_at: chrono::Utc::now(),
+        ..Default::default()
     }
 }
 
@@ -16768,7 +16774,9 @@ fn pull_request_threads_jump_where_they_map_and_say_why_not() {
             author: "reviewer".into(),
             body: "A remark.".into(),
             created_at: Utc::now(),
+            ..Default::default()
         }],
+        ..Default::default()
     };
     let mut context = rt.state.external.clone();
     context.pull_request = Some(PullRequestInfo {
@@ -16789,6 +16797,7 @@ fn pull_request_threads_jump_where_they_map_and_say_why_not() {
             thread(LONG, Some(800), DiffSide::New),
         ],
         fetched_at: Utc::now(),
+        ..Default::default()
     });
     rt.update(|s, _| {
         s.set_external(context);

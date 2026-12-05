@@ -575,6 +575,9 @@ fn main() -> Result<()> {
                         pr.threads.len(),
                         pr.url
                     );
+                    if let Some(note) = pr.discussion.cut.sentence() {
+                        println!("{note}");
+                    }
                 }
                 for line in issue_lines(&external) {
                     println!("{line}");
@@ -632,6 +635,9 @@ fn main() -> Result<()> {
                             pr.threads.len(),
                             pr.url
                         );
+                        if let Some(note) = pr.discussion.cut.sentence() {
+                            println!("  {note}");
+                        }
                     }
                     None => println!("  PR: none found for {}", review_phrase(&ws.context)),
                 }

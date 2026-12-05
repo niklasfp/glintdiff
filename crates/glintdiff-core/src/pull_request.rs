@@ -1627,6 +1627,7 @@ mod tests {
             checks: Vec::new(),
             threads: Vec::new(),
             fetched_at: Utc::now(),
+            ..Default::default()
         };
 
         // A branch review is its branch, with or without a pull request.
@@ -1660,6 +1661,7 @@ mod tests {
                 checks: Vec::new(),
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
+                ..Default::default()
             },
             head_sha: None,
             base_sha: base_sha.map(str::to_string),

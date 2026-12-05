@@ -80,27 +80,233 @@ impl CiCheck {
 }
 
 /// Normalized inline review thread from a PR host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrReviewThread {
     pub id: String,
     pub path: String,
+    /// The line the thread is on in the pull request's current head, on `side`. `None` for a
+    /// thread whose line the newer commits removed (an outdated thread) and for a thread on
+    /// the file as a whole.
     pub line: Option<u32>,
     pub side: DiffSide,
     pub is_resolved: bool,
     pub comments: Vec<PrThreadComment>,
+    /// The line the thread was written on, in the commit it was written against. For an
+    /// outdated thread it is the only line there is, and it is never taken for `line`: the
+    /// file may say something else there now.
+    #[serde(default)]
+    pub original_line: Option<u32>,
+    /// Whether commits pushed since changed the lines the thread is on.
+    #[serde(default)]
+    pub is_outdated: bool,
+    /// Whether the signed-in user may resolve the thread, as the host says.
+    #[serde(default)]
+    pub viewer_can_resolve: bool,
+    /// Whether the signed-in user may reopen the thread, as the host says.
+    #[serde(default)]
+    pub viewer_can_unresolve: bool,
+    /// The diff the first comment was written under, as the host shows it: its last line is
+    /// the line the thread is on, as it read then.
+    #[serde(default)]
+    pub diff_hunk: Option<String>,
+    /// How many comments the thread has at the host, when more than `comments` holds.
+    #[serde(default)]
+    pub total_comments: Option<u32>,
 }
 
-/// Single comment inside a `PrReviewThread`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Single comment inside a `PrReviewThread`, or a comment on the pull request's conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrThreadComment {
     pub id: String,
     pub author: String,
     pub body: String,
     pub created_at: DateTime<Utc>,
+    /// The comment's page at the host.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The number of the review the comment was sent in: what tells a comment GlintDiff
+    /// published from one somebody wrote on the host.
+    #[serde(default)]
+    pub review_id: Option<u64>,
+}
+
+/// The verdict of a submitted review, as the host reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    Approved,
+    ChangesRequested,
+    #[default]
+    Commented,
+    Dismissed,
+}
+
+impl ReviewState {
+    /// Reads GitHub's spelling (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`).
+    pub fn from_github(raw: &str) -> Option<Self> {
+        match raw.to_ascii_uppercase().as_str() {
+            "APPROVED" => Some(Self::Approved),
+            "CHANGES_REQUESTED" => Some(Self::ChangesRequested),
+            "COMMENTED" => Some(Self::Commented),
+            "DISMISSED" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+
+    /// What the review did, as a phrase after its author: "approved".
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::ChangesRequested => "requested changes",
+            Self::Commented => "reviewed",
+            Self::Dismissed => "reviewed (dismissed)",
+        }
+    }
+}
+
+/// A submitted review with a body: what its author wrote above its inline comments.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewSummary {
+    pub id: String,
+    pub author: String,
+    pub state: ReviewState,
+    pub body: String,
+    pub submitted_at: DateTime<Utc>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// One entry of a pull request's discussion in time order: a review's summary or a comment on
+/// the conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscussionEntry<'a> {
+    Review(&'a PrReviewSummary),
+    Comment(&'a PrThreadComment),
+}
+
+impl<'a> DiscussionEntry<'a> {
+    pub fn author(&self) -> &'a str {
+        match self {
+            Self::Review(r) => &r.author,
+            Self::Comment(c) => &c.author,
+        }
+    }
+
+    pub fn body(&self) -> &'a str {
+        match self {
+            Self::Review(r) => &r.body,
+            Self::Comment(c) => &c.body,
+        }
+    }
+
+    pub fn at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Review(r) => r.submitted_at,
+            Self::Comment(c) => c.created_at,
+        }
+    }
+
+    pub fn url(&self) -> Option<&'a str> {
+        match self {
+            Self::Review(r) => r.url.as_deref(),
+            Self::Comment(c) => c.url.as_deref(),
+        }
+    }
+
+    /// What the entry is, after its author: "approved", "commented".
+    pub fn phrase(&self) -> &'static str {
+        match self {
+            Self::Review(r) => r.state.phrase(),
+            Self::Comment(_) => "commented",
+        }
+    }
+}
+
+/// The most review threads read of one pull request.
+pub const MAX_REVIEW_THREADS: usize = 1000;
+/// The most comments read of one review thread.
+pub const MAX_THREAD_COMMENTS: usize = 500;
+/// The most review summaries read of one pull request.
+pub const MAX_REVIEW_SUMMARIES: usize = 500;
+/// The most conversation comments read of one pull request.
+pub const MAX_CONVERSATION_COMMENTS: usize = 500;
+
+/// What of a pull request's discussion was left unread because a cap was reached.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscussionCut {
+    /// The review threads stopped at [`MAX_REVIEW_THREADS`].
+    #[serde(default)]
+    pub threads: bool,
+    /// How many threads stopped at [`MAX_THREAD_COMMENTS`] comments.
+    #[serde(default)]
+    pub long_threads: u32,
+    /// The review summaries stopped at [`MAX_REVIEW_SUMMARIES`].
+    #[serde(default)]
+    pub reviews: bool,
+    /// The conversation stopped at [`MAX_CONVERSATION_COMMENTS`] comments.
+    #[serde(default)]
+    pub conversation: bool,
+}
+
+impl DiscussionCut {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The sentence both apps show where the discussion is listed, `None` when nothing was
+    /// left out.
+    pub fn sentence(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.threads {
+            parts.push(format!("the first {MAX_REVIEW_THREADS} review threads"));
+        }
+        if self.long_threads > 0 {
+            let threads = if self.long_threads == 1 {
+                "1 thread".to_string()
+            } else {
+                format!("{} threads", self.long_threads)
+            };
+            parts.push(format!(
+                "the first {MAX_THREAD_COMMENTS} comments of {threads}"
+            ));
+        }
+        if self.reviews {
+            parts.push(format!("the first {MAX_REVIEW_SUMMARIES} reviews"));
+        }
+        if self.conversation {
+            parts.push(format!(
+                "the first {MAX_CONVERSATION_COMMENTS} conversation comments"
+            ));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let list = match parts.len() {
+            1 => parts.remove(0),
+            _ => {
+                let last = parts.pop().unwrap_or_default();
+                format!("{} and {last}", parts.join(", "))
+            }
+        };
+        Some(format!(
+            "Showing only {list}; the rest are on the pull request's page."
+        ))
+    }
+}
+
+/// What a pull request's discussion holds besides its review threads, as `pr_cache` keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrDiscussion {
+    #[serde(default)]
+    pub reviews: Vec<PrReviewSummary>,
+    #[serde(default)]
+    pub conversation: Vec<PrThreadComment>,
+    #[serde(default)]
+    pub cut: DiscussionCut,
 }
 
 /// Normalized Pull Request metadata cached in `pr_cache`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestInfo {
     pub provider: String,
     pub number: u64,
@@ -113,6 +319,29 @@ pub struct PullRequestInfo {
     pub checks: Vec<CiCheck>,
     pub threads: Vec<PrReviewThread>,
     pub fetched_at: DateTime<Utc>,
+    /// Review summaries and conversation comments, and what of the discussion a cap cut off.
+    #[serde(default)]
+    pub discussion: PrDiscussion,
+}
+
+impl PullRequestInfo {
+    /// The review summaries and conversation comments, oldest first.
+    pub fn discussion_entries(&self) -> Vec<DiscussionEntry<'_>> {
+        let mut entries: Vec<DiscussionEntry<'_>> = self
+            .discussion
+            .reviews
+            .iter()
+            .map(DiscussionEntry::Review)
+            .chain(
+                self.discussion
+                    .conversation
+                    .iter()
+                    .map(DiscussionEntry::Comment),
+            )
+            .collect();
+        entries.sort_by_key(|e| e.at());
+        entries
+    }
 }
 
 /// A pull request looked up by its number, with what is needed to fetch it for review.
@@ -421,7 +650,9 @@ pub fn sample_threads_context() -> ExternalReviewContext {
                     author: author.into(),
                     body: body.into(),
                     created_at: pr.fetched_at,
+                    ..PrThreadComment::default()
                 }],
+                ..PrReviewThread::default()
             };
         pr.threads = vec![
             thread(
@@ -442,6 +673,86 @@ pub fn sample_threads_context() -> ExternalReviewContext {
                 "Done:\n\n- redirect checked\n- cookie refreshed",
             ),
         ];
+    }
+    context
+}
+
+/// [`sample_threads_context`] with what a reviewed pull request also holds: an outdated
+/// thread, a resolved one with a reply, review summaries and conversation comments, for
+/// scenes and tests of GitHub's comments next to the reviewer's own.
+#[doc(hidden)]
+pub fn sample_discussion_context() -> ExternalReviewContext {
+    let mut context = sample_threads_context();
+    if let Some(pr) = &mut context.pull_request {
+        let at = |minutes: i64| pr.fetched_at - chrono::Duration::minutes(minutes);
+        let comment = |id: &str, author: &str, body: &str, minutes: i64| PrThreadComment {
+            id: id.into(),
+            author: author.into(),
+            body: body.into(),
+            created_at: at(minutes),
+            url: Some(format!(
+                "https://github.com/acme/widgets/pull/42#discussion_{id}"
+            )),
+            review_id: None,
+        };
+        for thread in &mut pr.threads {
+            thread.viewer_can_resolve = !thread.is_resolved;
+            thread.viewer_can_unresolve = thread.is_resolved;
+        }
+        if let Some(resolved) = pr.threads.get_mut(1) {
+            resolved.line = Some(12);
+            resolved
+                .comments
+                .push(comment("t2-2", "reviewer", "Thanks, looks right now.", 30));
+        }
+        pr.threads.push(PrReviewThread {
+            id: "t3".into(),
+            path: "src/session.rs".into(),
+            line: None,
+            side: DiffSide::New,
+            is_resolved: false,
+            comments: vec![comment(
+                "t3-1",
+                "reviewer",
+                "This `unwrap` panics on an empty cookie.",
+                240,
+            )],
+            original_line: Some(17),
+            is_outdated: true,
+            viewer_can_resolve: true,
+            viewer_can_unresolve: false,
+            diff_hunk: Some(
+                "@@ -15,3 +15,3 @@\n fn read(c: &str) {\n-    c.parse().unwrap()".into(),
+            ),
+            total_comments: None,
+        });
+        pr.discussion = PrDiscussion {
+            reviews: vec![
+                PrReviewSummary {
+                    id: "r1".into(),
+                    author: "reviewer".into(),
+                    state: ReviewState::ChangesRequested,
+                    body: "Close. The cookie parsing needs a look before this goes in.".into(),
+                    submitted_at: at(235),
+                    url: Some("https://github.com/acme/widgets/pull/42#pullrequestreview-1".into()),
+                },
+                PrReviewSummary {
+                    id: "r2".into(),
+                    author: "maintainer".into(),
+                    state: ReviewState::Approved,
+                    body: "**Approved** once the redirect test is green.".into(),
+                    submitted_at: at(20),
+                    url: Some("https://github.com/acme/widgets/pull/42#pullrequestreview-2".into()),
+                },
+            ],
+            conversation: vec![comment(
+                "c1",
+                "author",
+                "Rebased on `main`; the flaky test is fixed in PROJ-1180.",
+                120,
+            )],
+            cut: DiscussionCut::default(),
+        };
     }
     context
 }
@@ -543,6 +854,7 @@ fn sample_context(description: &str) -> ExternalReviewContext {
         }],
         threads: Vec::new(),
         fetched_at: now,
+        discussion: PrDiscussion::default(),
     };
     let references = collect_references(
         &links,
@@ -882,6 +1194,49 @@ pub fn build_atlassian_provider(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_a_cap_cut_off_is_said_in_one_sentence() {
+        assert_eq!(DiscussionCut::default().sentence(), None);
+        let one = DiscussionCut {
+            threads: true,
+            ..DiscussionCut::default()
+        };
+        assert_eq!(
+            one.sentence().unwrap(),
+            "Showing only the first 1000 review threads; the rest are on the pull request's page."
+        );
+        let all = DiscussionCut {
+            threads: true,
+            long_threads: 2,
+            reviews: true,
+            conversation: true,
+        };
+        assert_eq!(
+            all.sentence().unwrap(),
+            "Showing only the first 1000 review threads, the first 500 comments of 2 threads, \
+             the first 500 reviews and the first 500 conversation comments; the rest are on \
+             the pull request's page."
+        );
+    }
+
+    #[test]
+    fn the_discussion_is_in_time_order() {
+        let pr = sample_discussion_context().pull_request.unwrap();
+        let authors: Vec<(&str, &str)> = pr
+            .discussion_entries()
+            .iter()
+            .map(|e| (e.author(), e.phrase()))
+            .collect();
+        assert_eq!(
+            authors,
+            [
+                ("reviewer", "requested changes"),
+                ("author", "commented"),
+                ("maintainer", "approved"),
+            ]
+        );
+    }
+
     use super::*;
     use crate::comment_labels::{CustomLabel, LabelIcon, LabelSet};
 

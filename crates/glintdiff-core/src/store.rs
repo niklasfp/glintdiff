@@ -905,6 +905,7 @@ impl ReviewStore {
         add_label_columns(&conn)?;
         add_edited_at_column(&conn)?;
         add_fold_columns(&conn)?;
+        add_discussion_column(&conn)?;
 
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -1836,10 +1837,11 @@ impl ReviewStore {
     pub fn upsert_pr_cache(&self, session_id: i64, pr: &PullRequestInfo) -> Result<()> {
         let checks_json = serde_json::to_string(&pr.checks)?;
         let threads_json = serde_json::to_string(&pr.threads)?;
+        let discussion_json = serde_json::to_string(&pr.discussion)?;
         self.conn.execute(
             "INSERT INTO pr_cache
-                (session_id, provider, pr_number, url, title, body, base_ref, head_ref, state, checks_json, threads_json, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                (session_id, provider, pr_number, url, title, body, base_ref, head_ref, state, checks_json, threads_json, fetched_at, discussion_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(session_id) DO UPDATE SET
                 provider = excluded.provider,
                 pr_number = excluded.pr_number,
@@ -1851,7 +1853,8 @@ impl ReviewStore {
                 state = excluded.state,
                 checks_json = excluded.checks_json,
                 threads_json = excluded.threads_json,
-                fetched_at = excluded.fetched_at",
+                fetched_at = excluded.fetched_at,
+                discussion_json = excluded.discussion_json",
             params![
                 session_id,
                 pr.provider,
@@ -1864,7 +1867,8 @@ impl ReviewStore {
                 pr.state,
                 checks_json,
                 threads_json,
-                pr.fetched_at.to_rfc3339()
+                pr.fetched_at.to_rfc3339(),
+                discussion_json
             ],
         )?;
         Ok(())
@@ -1875,7 +1879,7 @@ impl ReviewStore {
         let row = self
             .conn
             .query_row(
-                "SELECT provider, pr_number, url, title, body, base_ref, head_ref, state, checks_json, threads_json, fetched_at
+                "SELECT provider, pr_number, url, title, body, base_ref, head_ref, state, checks_json, threads_json, fetched_at, discussion_json
                  FROM pr_cache WHERE session_id = ?1",
                 params![session_id],
                 |row| {
@@ -1891,6 +1895,7 @@ impl ReviewStore {
                         row.get::<_, String>(8)?,
                         row.get::<_, String>(9)?,
                         row.get::<_, String>(10)?,
+                        row.get::<_, Option<String>>(11)?,
                     ))
                 },
             )
@@ -1907,6 +1912,7 @@ impl ReviewStore {
             checks_json,
             threads_json,
             fetched_at,
+            discussion_json,
         )) = row
         else {
             return Ok(None);
@@ -1923,6 +1929,11 @@ impl ReviewStore {
             checks: serde_json::from_str(&checks_json)?,
             threads: serde_json::from_str(&threads_json)?,
             fetched_at: parse_ts(&fetched_at),
+            // Written by a version that knows less, or by a newer one that knows more: what
+            // cannot be read is a pull request without a discussion until it is fetched again.
+            discussion: discussion_json
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
         }))
     }
 
@@ -2369,6 +2380,28 @@ fn add_fold_columns(conn: &Connection) -> Result<()> {
             "ALTER TABLE review_comments ADD COLUMN collapsed INTEGER;
              ALTER TABLE review_comments ADD COLUMN state_changed_at TEXT;",
         )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Gives `pr_cache` its `discussion_json` column, the review summaries and conversation
+/// comments of a pull request, when it does not have it yet. A row written before has none
+/// and reads as a pull request without them until it is fetched again; an older version of
+/// GlintDiff on the same database never writes the column, and its rows read the same way.
+fn add_discussion_column(conn: &Connection) -> Result<()> {
+    let has_column = |conn: &Connection| -> Result<bool> {
+        Ok(conn
+            .prepare("SELECT 1 FROM pragma_table_info('pr_cache') WHERE name = 'discussion_json'")?
+            .exists([])?)
+    };
+    if has_column(conn)? {
+        return Ok(());
+    }
+    // Immediate, and checked again inside, for the reason `add_label_columns` gives.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !has_column(&tx)? {
+        tx.execute_batch("ALTER TABLE pr_cache ADD COLUMN discussion_json TEXT;")?;
     }
     tx.commit()?;
     Ok(())
@@ -3053,6 +3086,93 @@ mod tests {
         let store = ReviewStore::open(&db_path).unwrap();
         let comments = store.list_comments(1, None).unwrap();
         assert_eq!(comments[0].fold, CardFold::default());
+    }
+
+    #[test]
+    fn a_pull_request_cached_before_its_discussion_was_read_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        let session_id = {
+            let store = ReviewStore::open(&db_path).unwrap();
+            let session = store
+                .ensure_session("feature/proj-1234", None, None)
+                .unwrap();
+            session.id
+        };
+        {
+            // The table and the thread JSON as the version before wrote them.
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("ALTER TABLE pr_cache DROP COLUMN discussion_json;")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO pr_cache
+                    (session_id, provider, pr_number, url, title, body, base_ref, head_ref, state,
+                     checks_json, threads_json, fetched_at)
+                 VALUES (?1, 'github', 7, 'https://github.com/acme/platform/pull/7', 'PROJ-1234',
+                         '', 'main', 'feature/proj-1234', 'open', '[]', ?2,
+                         '2026-01-01T10:00:00+00:00')",
+                params![
+                    session_id,
+                    r#"[{"id":"t1","path":"src/a.rs","line":3,"side":"new","is_resolved":true,
+                        "comments":[{"id":"c1","author":"alice","body":"Why?",
+                                     "created_at":"2026-01-01T10:00:00Z"}]}]"#
+                ],
+            )
+            .unwrap();
+        }
+        let store = ReviewStore::open(&db_path).unwrap();
+        let pr = store.get_pr_cache(session_id).unwrap().unwrap();
+        assert_eq!(pr.threads.len(), 1);
+        assert_eq!(pr.threads[0].line, Some(3));
+        assert!(pr.threads[0].is_resolved);
+        assert!(!pr.threads[0].is_outdated);
+        assert_eq!(pr.threads[0].comments[0].url, None);
+        assert_eq!(pr.discussion, crate::providers::PrDiscussion::default());
+
+        // Written again, the discussion is kept.
+        let mut fetched = pr.clone();
+        fetched
+            .discussion
+            .conversation
+            .push(crate::providers::PrThreadComment {
+                id: "ic1".into(),
+                author: "carol".into(),
+                body: "Rebased.".into(),
+                ..Default::default()
+            });
+        fetched.discussion.cut.threads = true;
+        store.upsert_pr_cache(session_id, &fetched).unwrap();
+        let read = store.get_pr_cache(session_id).unwrap().unwrap();
+        assert_eq!(read.discussion, fetched.discussion);
+    }
+
+    #[test]
+    fn a_discussion_that_cannot_be_read_is_an_empty_one() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store
+            .ensure_session("feature/proj-1234", None, None)
+            .unwrap();
+        let pr = crate::providers::sample_discussion_context()
+            .pull_request
+            .unwrap();
+        store.upsert_pr_cache(session.id, &pr).unwrap();
+        assert_eq!(store.get_pr_cache(session.id).unwrap().unwrap(), {
+            let mut expected = pr.clone();
+            expected.fetched_at = parse_ts(&pr.fetched_at.to_rfc3339());
+            for t in &mut expected.threads {
+                for c in &mut t.comments {
+                    c.created_at = parse_ts(&c.created_at.to_rfc3339());
+                }
+            }
+            expected
+        });
+        store
+            .conn
+            .execute("UPDATE pr_cache SET discussion_json = '{not json'", [])
+            .unwrap();
+        let read = store.get_pr_cache(session.id).unwrap().unwrap();
+        assert_eq!(read.discussion, crate::providers::PrDiscussion::default());
+        assert_eq!(read.threads.len(), pr.threads.len());
     }
 
     fn line_comment(store: &ReviewStore, session_id: i64) -> ReviewComment {
@@ -3943,6 +4063,7 @@ mod tests {
                     checks: Vec::new(),
                     threads: Vec::new(),
                     fetched_at: Utc::now(),
+                    ..Default::default()
                 },
             )
             .unwrap();
