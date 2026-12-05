@@ -3194,6 +3194,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.reopen_cursor_comment();
                 return true;
             }
+            "z" => {
+                s.fold_cursor_comment();
+                return true;
+            }
             "U" => {
                 s.edit_cursor_comment();
                 if s.composer_open {
@@ -3343,6 +3347,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "T" => {
                 s.cycle_theme(true);
+                true
+            }
+            "z" => {
+                if s.acts_on_cursor_row() {
+                    s.fold_comments_at_cursor();
+                }
                 true
             }
             "c" => {
@@ -3781,6 +3791,23 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("comment-edited", |s| comment_edit_scene(s, false)),
     ("comment-edit", |s| comment_edit_scene(s, true)),
+    ("comment-collapsed", |s| {
+        // An open card, an addressed one folded as its state has it, and a resolved one
+        // folded with a reply that came after it was resolved.
+        s.clock = glintdiff_core::comment_time::sample_clock();
+        if let Some(focused) = &mut s.focused {
+            let comments = glintdiff_core::store::sample_folded_comments(&focused.stat.path);
+            focused.comments.splice(0..0, comments.iter().cloned());
+            s.all_comments.splice(0..0, comments);
+            s.main_rows_changed();
+            s.refresh_comment_bodies();
+        }
+        s.inspector_open = false;
+        s.focus = FocusPane::Diff;
+        s.palette_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
     ("composer-labels", |s| {
         // Two labels from the settings after the system labels, and one of them, which
         // blocks, picked by its prefix.

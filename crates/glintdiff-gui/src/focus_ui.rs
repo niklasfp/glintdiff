@@ -641,7 +641,7 @@ impl AppState {
 
     /// Whether a key may act on the cursor row now: the file in the pane is the selected one,
     /// nothing is about to replace it, and its rows are the ones the last frame drew.
-    fn acts_on_cursor_row(&mut self) -> bool {
+    pub(crate) fn acts_on_cursor_row(&mut self) -> bool {
         self.acts_on_shown_file() && self.acts_on_drawn_rows()
     }
 

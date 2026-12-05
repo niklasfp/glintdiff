@@ -486,7 +486,11 @@ fn comment_cards_fold_by_state_and_by_hand_and_the_reader_keeps_their_place() {
     // The card is the first thing in the pane, with as many rows above it as it will lose,
     // so the pane can keep the reader's line where it is.
     model.diff_scroll = heading(&model);
-    assert!(heading(&model) >= card_rows(&model), "{:?}", model.diff_rows);
+    assert!(
+        heading(&model) >= card_rows(&model),
+        "{:?}",
+        model.diff_rows
+    );
     let offset = below - model.diff_scroll;
 
     // An agent marks it addressed: the card above folds to its heading, and the line the

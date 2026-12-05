@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use glintdiff_core::classify::TriageBucket;
+use glintdiff_core::comment_fold;
 use glintdiff_core::comment_labels::{LabelIcon, LabelPick, LabelSet, display_name};
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
@@ -1225,7 +1226,14 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         // are children of the pane and not rows of its list: the list keeps one key for
         // all files, and Rune would ease it down from where the last file's rows were.
         for c in &focused.comments {
-            content = content.child(render_inline_comment_card(s, c, theme, kit, syn));
+            content = content.child(render_inline_comment_card(
+                s,
+                c,
+                theme,
+                kit,
+                syn,
+                CardPlace::Diff,
+            ));
         }
     } else {
         // File comments, hunks, their lines and the comments under lines: one list of rows,
@@ -1634,7 +1642,9 @@ fn diff_row_el(s: &AppState, rows: &DiffRows, index: usize, look: &RowLook) -> E
     let body = match row {
         DiffRow::FileComment { .. } | DiffRow::LineComment { .. } => {
             match comment_of_row(row, focused) {
-                Some(comment) => render_inline_comment_card(s, comment, theme, kit, &look.syn),
+                Some(comment) => {
+                    render_inline_comment_card(s, comment, theme, kit, &look.syn, CardPlace::Diff)
+                }
                 None => return el(),
             }
         }
@@ -1702,14 +1712,26 @@ fn diff_row_el(s: &AppState, rows: &DiffRows, index: usize, look: &RowLook) -> E
     } else {
         body
     };
-    col()
+    let is_comment = matches!(
+        row,
+        DiffRow::FileComment { .. } | DiffRow::LineComment { .. }
+    );
+    let row_el = col()
         .w_full()
         .pt(if row.starts_block() && index > 0 {
             DIFF_BLOCK_GAP
         } else {
             0.0
         })
-        .child(body)
+        .child(body);
+    // The pane holds the reader by the first line of code in view, never by a comment card:
+    // a card that folds or opens (by hand, or because its state changed) changes its own
+    // height, and the code under it must stay where the reader has it.
+    if is_comment {
+        row_el.no_scroll_anchor()
+    } else {
+        row_el
+    }
 }
 
 /// One row's part of a hunk's card: the side borders, and on the first and last row the top
@@ -2188,134 +2210,211 @@ fn other_side_unmarked(code: El, unmarked: bool) -> El {
 /// A comment as a card: its tag, state and the button that resolves or reopens it, its body as
 /// Markdown, and each reply under the name of who wrote it. Bodies are drawn from what was
 /// prepared when the comments were loaded (`description_ui`), never parsed here.
+/// The chevron at the start of a card's heading in the diff that folds the card to its heading
+/// or opens it, whatever the comment's state.
+fn fold_button(cid: i64, folded: bool, theme: &GuiTheme, kit: &Kit) -> El {
+    let (arrow, help) = if folded {
+        ("▸", "Open the comment (z)")
+    } else {
+        ("▾", "Fold the comment (z)")
+    };
+    row()
+        .key(format!("fold-btn-{cid}"))
+        .role("button")
+        .label(help)
+        .help(help)
+        .px(4.0)
+        .radius(4.0)
+        .cursor(Cursor::Pointer)
+        .on_press(move |st: &mut AppState| st.toggle_comment_fold(cid))
+        .child(text(arrow).font(theme.ui_semibold(kit)).color(theme.muted))
+}
+
+/// The line a folded card shows under its heading: when it was written, how many replies it
+/// has (and whether one came after its state last changed) and the first line of its text,
+/// cut to the card.
+fn folded_line(s: &AppState, c: &ReviewComment, theme: &GuiTheme, kit: &Kit) -> El {
+    let cid = c.id;
+    let mut parts = vec![s.clock.card_line(c.created_at, c.edited_at)];
+    parts.extend(comment_fold::replies_count(c));
+    let new_reply = comment_fold::has_new_reply(c);
+    let first = comment_fold::first_line(&c.body);
+    row()
+        .key(format!("comment-folded-{cid}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(parts.join(" · "))
+                .key(format!("comment-times-{cid}"))
+                .help(s.clock.card_tooltip(c.created_at, c.edited_at))
+                .font(theme.small(kit))
+                .color(theme.muted),
+        )
+        .children(new_reply.then(|| {
+            text(format!("· {}", comment_fold::NEW_REPLY))
+                .key(format!("comment-new-reply-{cid}"))
+                .font(theme.small(kit))
+                .color(theme.warn)
+        }))
+        .children((!first.is_empty()).then(|| {
+            text(format!("— {first}"))
+                .key(format!("comment-first-line-{cid}"))
+                .truncate()
+                .min_w(0.0)
+                .grow(1.0)
+                .font(theme.small(kit))
+                .color(theme.ink_secondary)
+        }))
+}
+
+/// Where a comment card is drawn: in the diff, where it folds, or in the Comments tab, where
+/// it is always whole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardPlace {
+    Diff,
+    CommentsTab,
+}
+
 pub(crate) fn render_inline_comment_card(
     s: &AppState,
     c: &ReviewComment,
     theme: &GuiTheme,
     kit: &Kit,
     syn: &SyntaxTheme,
+    place: CardPlace,
 ) -> El {
     let cid = c.id;
     let tag_color = tag_color(&c.label, theme);
-    let mut card =
-        col()
-            .key(format!("inline-comment-{cid}"))
-            .w_full()
-            .px(12.0)
-            .py(8.0)
-            .gap(4.0)
-            .fill(theme.comment_bg)
-            .border_sides([1.0, 0.0, 1.0, 0.0], theme.border)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    // In a narrow side panel the buttons go on the next line, never past the
-                    // card's edge.
-                    .flex_wrap()
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(tag_icon(
-                                s.comment_labels.icon(&c.label),
-                                tag_color,
-                                theme.ui_semibold(kit).size,
-                            ))
-                            .child(
-                                text(display_name(&c.label))
-                                    .key(format!("inline-comment-tag-{cid}"))
-                                    .font(theme.ui_semibold(kit))
-                                    .color(tag_color),
-                            ),
-                    )
-                    .children(c.blocking.then(|| {
+    let folded = place == CardPlace::Diff && comment_fold::is_folded(c);
+    let mut card = col()
+        .key(format!("inline-comment-{cid}"))
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(4.0)
+        .fill(theme.comment_bg)
+        .border_sides([1.0, 0.0, 1.0, 0.0], theme.border)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                // In a narrow side panel the buttons go on the next line, never past the
+                // card's edge.
+                .flex_wrap()
+                .children((place == CardPlace::Diff).then(|| fold_button(cid, folded, theme, kit)))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(tag_icon(
+                            s.comment_labels.icon(&c.label),
+                            tag_color,
+                            theme.ui_semibold(kit).size,
+                        ))
+                        .child(
+                            text(display_name(&c.label))
+                                .key(format!("inline-comment-tag-{cid}"))
+                                .font(theme.ui_semibold(kit))
+                                .color(tag_color),
+                        ),
+                )
+                .children(
+                    c.blocking.then(|| {
                         blocking_chip(format!("inline-comment-blocking-{cid}"), theme, kit)
-                    }))
-                    .child(
-                        text(format!("({})", c.state.as_str()))
-                            .key(format!("inline-comment-state-{cid}"))
-                            .font(theme.small(kit))
-                            .color(theme.muted),
-                    )
-                    .child(el().grow(1.0))
-                    // A comment published to GitHub says so where its Edit button would be. The
-                    // buttons stay together when the heading wraps.
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(if c.github_comment_id.is_some() {
-                                text("published to GitHub")
-                                    .key(format!("comment-locked-{cid}"))
-                                    .help("Published comments are edited on GitHub, not here.")
-                                    .font(theme.small(kit))
-                                    .color(theme.info)
-                            } else {
-                                row()
-                                    .key(format!("edit-btn-{cid}"))
-                                    .role("button")
-                                    .label("Edit comment")
-                                    .help("Edit the comment")
-                                    .px(6.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(theme.panel)
-                                    .cursor(Cursor::Pointer)
-                                    .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
-                                        st.open_comment_editor(cid);
-                                        if st.composer_open {
-                                            tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
-                                        }
-                                    })
-                                    .child(text("Edit").font(theme.small(kit)).color(theme.muted))
-                            })
-                            .child(if c.state != CommentState::Resolved {
-                                row()
-                                    .key(format!("resolve-btn-{cid}"))
-                                    .role("button")
-                                    .label("Resolve comment")
-                                    .px(6.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(theme.good.alpha(0.2))
-                                    .cursor(Cursor::Pointer)
-                                    .on_press(move |st: &mut AppState| st.resolve_comment(cid))
-                                    .child(text("Resolve").font(theme.small(kit)).color(theme.good))
-                            } else {
-                                row()
-                                    .key(format!("reopen-btn-{cid}"))
-                                    .role("button")
-                                    .label("Reopen comment")
-                                    .px(6.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(theme.panel)
-                                    .cursor(Cursor::Pointer)
-                                    .on_press(move |st: &mut AppState| st.reopen_comment(cid))
-                                    .child(text("Reopen").font(theme.small(kit)).color(theme.muted))
-                            }),
-                    ),
-            )
-            // When it was written and last edited, on a line of its own so the heading keeps
-            // its buttons in a narrow panel; the full times on hover.
-            .child(
-                text(s.clock.card_line(c.created_at, c.edited_at))
-                    .key(format!("comment-times-{cid}"))
-                    .help(s.clock.card_tooltip(c.created_at, c.edited_at))
-                    .font(theme.small(kit))
-                    .color(theme.muted),
-            )
-            .child(render_comment_body(
-                s,
-                &c.body,
-                "comment-body",
-                theme.ui(kit),
-                theme,
-                kit,
-                syn,
-            ));
+                    }),
+                )
+                .child(
+                    text(format!("({})", c.state.as_str()))
+                        .key(format!("inline-comment-state-{cid}"))
+                        .font(theme.small(kit))
+                        .color(theme.muted),
+                )
+                .child(el().grow(1.0))
+                // A comment published to GitHub says so where its Edit button would be. The
+                // buttons stay together when the heading wraps.
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(if c.github_comment_id.is_some() {
+                            text("published to GitHub")
+                                .key(format!("comment-locked-{cid}"))
+                                .help("Published comments are edited on GitHub, not here.")
+                                .font(theme.small(kit))
+                                .color(theme.info)
+                        } else {
+                            row()
+                                .key(format!("edit-btn-{cid}"))
+                                .role("button")
+                                .label("Edit comment")
+                                .help("Edit the comment")
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(theme.panel)
+                                .cursor(Cursor::Pointer)
+                                .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                                    st.open_comment_editor(cid);
+                                    if st.composer_open {
+                                        tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
+                                    }
+                                })
+                                .child(text("Edit").font(theme.small(kit)).color(theme.muted))
+                        })
+                        .child(if c.state != CommentState::Resolved {
+                            row()
+                                .key(format!("resolve-btn-{cid}"))
+                                .role("button")
+                                .label("Resolve comment")
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(theme.good.alpha(0.2))
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |st: &mut AppState| st.resolve_comment(cid))
+                                .child(text("Resolve").font(theme.small(kit)).color(theme.good))
+                        } else {
+                            row()
+                                .key(format!("reopen-btn-{cid}"))
+                                .role("button")
+                                .label("Reopen comment")
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(theme.panel)
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |st: &mut AppState| st.reopen_comment(cid))
+                                .child(text("Reopen").font(theme.small(kit)).color(theme.muted))
+                        }),
+                ),
+        )
+        // When it was written and last edited, on a line of its own so the heading keeps
+        // its buttons in a narrow panel; the full times on hover. A folded card adds what
+        // it folds away: its replies and the first line of its text.
+        .child(if folded {
+            folded_line(s, c, theme, kit)
+        } else {
+            text(s.clock.card_line(c.created_at, c.edited_at))
+                .key(format!("comment-times-{cid}"))
+                .help(s.clock.card_tooltip(c.created_at, c.edited_at))
+                .font(theme.small(kit))
+                .color(theme.muted)
+        });
+    if folded {
+        return card;
+    }
+    card = card.child(render_comment_body(
+        s,
+        &c.body,
+        "comment-body",
+        theme.ui(kit),
+        theme,
+        kit,
+        syn,
+    ));
 
     for reply in &c.replies {
         card = card.child(
