@@ -2211,6 +2211,9 @@ pub(crate) fn render_inline_comment_card(
                     .w_full()
                     .gap(8.0)
                     .center_y()
+                    // In a narrow side panel the buttons go on the next line, never past the
+                    // card's edge.
+                    .flex_wrap()
                     .child(
                         row()
                             .gap(6.0)
@@ -2237,25 +2240,72 @@ pub(crate) fn render_inline_comment_card(
                             .color(theme.muted),
                     )
                     .child(el().grow(1.0))
-                    .child(if c.state != CommentState::Resolved {
+                    // A comment published to GitHub says so where its Edit button would be. The
+                    // buttons stay together when the heading wraps.
+                    .child(
                         row()
-                            .key(format!("resolve-btn-{cid}"))
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(theme.good.alpha(0.2))
-                            .on_press(move |st: &mut AppState| st.resolve_comment(cid))
-                            .child(text("Resolve").font(theme.small(kit)).color(theme.good))
-                    } else {
-                        row()
-                            .key(format!("reopen-btn-{cid}"))
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(theme.panel)
-                            .on_press(move |st: &mut AppState| st.reopen_comment(cid))
-                            .child(text("Reopen").font(theme.small(kit)).color(theme.muted))
-                    }),
+                            .gap(8.0)
+                            .center_y()
+                            .child(if c.github_comment_id.is_some() {
+                                text("published to GitHub")
+                                    .key(format!("comment-locked-{cid}"))
+                                    .help("Published comments are edited on GitHub, not here.")
+                                    .font(theme.small(kit))
+                                    .color(theme.info)
+                            } else {
+                                row()
+                                    .key(format!("edit-btn-{cid}"))
+                                    .role("button")
+                                    .label("Edit comment")
+                                    .help("Edit the comment")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(theme.panel)
+                                    .cursor(Cursor::Pointer)
+                                    .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                                        st.open_comment_editor(cid);
+                                        if st.composer_open {
+                                            tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
+                                        }
+                                    })
+                                    .child(text("Edit").font(theme.small(kit)).color(theme.muted))
+                            })
+                            .child(if c.state != CommentState::Resolved {
+                                row()
+                                    .key(format!("resolve-btn-{cid}"))
+                                    .role("button")
+                                    .label("Resolve comment")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(theme.good.alpha(0.2))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |st: &mut AppState| st.resolve_comment(cid))
+                                    .child(text("Resolve").font(theme.small(kit)).color(theme.good))
+                            } else {
+                                row()
+                                    .key(format!("reopen-btn-{cid}"))
+                                    .role("button")
+                                    .label("Reopen comment")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(theme.panel)
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |st: &mut AppState| st.reopen_comment(cid))
+                                    .child(text("Reopen").font(theme.small(kit)).color(theme.muted))
+                            }),
+                    ),
+            )
+            // When it was written and last edited, on a line of its own so the heading keeps
+            // its buttons in a narrow panel; the full times on hover.
+            .child(
+                text(s.clock.card_line(c.created_at, c.edited_at))
+                    .key(format!("comment-times-{cid}"))
+                    .help(s.clock.card_tooltip(c.created_at, c.edited_at))
+                    .font(theme.small(kit))
+                    .color(theme.muted),
             )
             .child(render_comment_body(
                 s,
@@ -2276,13 +2326,24 @@ pub(crate) fn render_inline_comment_card(
                 .pl(12.0)
                 .gap(2.0)
                 .child(
-                    text(format!(
-                        "↳ {} ({})",
-                        reply.author_name,
-                        reply.author_kind.as_str()
-                    ))
-                    .font(theme.small(kit))
-                    .color(theme.muted),
+                    row()
+                        .gap(6.0)
+                        .child(
+                            text(format!(
+                                "↳ {} ({})",
+                                reply.author_name,
+                                reply.author_kind.as_str()
+                            ))
+                            .font(theme.small(kit))
+                            .color(theme.muted),
+                        )
+                        .child(
+                            text(format!("· {}", s.clock.short(reply.created_at)))
+                                .key(format!("reply-time-{}", reply.id))
+                                .help(s.clock.full(reply.created_at))
+                                .font(theme.small(kit))
+                                .color(theme.muted),
+                        ),
                 )
                 .child(render_comment_body(
                     s,
@@ -2619,7 +2680,12 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         .on_submit(|st: &mut AppState, _| st.submit_composer())
         .build(kit);
 
-    let anchor = match (s.selected_path.as_deref(), s.composer_line) {
+    // An edit names the comment's own file, which need not be the one in the pane.
+    let path = match &s.composer_editing {
+        Some(target) => target.path.as_deref(),
+        None => s.selected_path.as_deref(),
+    };
+    let anchor = match (path, s.composer_line) {
         // A line of the old file is not the line of that number the reviewer sees at right.
         (Some(p), Some(l)) if s.composer_side == DiffSide::Old => format!("{p}:{l} (old side)"),
         (Some(p), Some(l)) => format!("{p}:{l}"),
@@ -2630,7 +2696,11 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
     let dialog = col()
         .key("comment-composer")
         .role("dialog")
-        .label("New review comment")
+        .label(if s.composer_editing.is_some() {
+            "Edit review comment"
+        } else {
+            "New review comment"
+        })
         .w(540.0)
         .radius(9.0)
         .padding(14.0)
@@ -2642,9 +2712,14 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| crate::composer_key(st, e))
         .child(
             row().w_full().center_y().gap(8.0).child(
-                text(format!("Comment on {anchor}"))
-                    .font(theme.ui_semibold(kit))
-                    .color(theme.ink),
+                text(if s.composer_editing.is_some() {
+                    format!("Edit comment on {anchor}")
+                } else {
+                    format!("Comment on {anchor}")
+                })
+                .key("composer-title")
+                .font(theme.ui_semibold(kit))
+                .color(theme.ink),
             ),
         )
         .child(render_composer_tags(
@@ -2681,9 +2756,13 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
                         .fill(theme.accent)
                         .on_press(|st: &mut AppState| st.submit_composer())
                         .child(
-                            text("Save Comment")
-                                .font(theme.small(kit))
-                                .color(theme.on_accent),
+                            text(if s.composer_editing.is_some() {
+                                "Save Edit"
+                            } else {
+                                "Save Comment"
+                            })
+                            .font(theme.small(kit))
+                            .color(theme.on_accent),
                         ),
                 ),
         );
@@ -2702,8 +2781,8 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
 }
 
 /// The composer's labels as one row, each its icon and its name: the selected one filled and
-/// outlined in its colour and named in it, each other one a muted word, and `Blocking` after
-/// them when the comment blocks. A press selects that label; `Tab` cycles them from the focused
+/// outlined in its colour and named in it, each other one a muted word, and after them
+/// `Blocking`, a checkbox that says in words whether the comment blocks. A press selects that label; `Tab` cycles them from the focused
 /// field (`composer_key`). The icon tells the labels apart and the fill and the outline say
 /// which is selected, where the colours do not.
 fn render_composer_tags(pick: &LabelPick, labels: &LabelSet, theme: &GuiTheme, kit: &Kit) -> El {
@@ -2754,17 +2833,44 @@ fn render_composer_tags(pick: &LabelPick, labels: &LabelSet, theme: &GuiTheme, k
         );
         tags = tags.child(segment);
     }
-    let mut line = row().w_full().gap(8.0).center_y().child(tags);
-    // A comment that blocks says so in words, beside the row.
-    if pick.blocks(labels) {
-        line = line.child(
-            text("Blocking")
-                .key("composer-blocking")
-                .font(theme.ui_semibold(kit))
-                .color(theme.crit),
-        );
-    }
-    line
+    // A comment that blocks says so in words, beside the row, and a press there (or `Ctrl-B`
+    // from the field) makes it block or stop blocking, whatever the label.
+    let blocks = pick.blocks(labels);
+    row().w_full().gap(8.0).center_y().child(tags).child(
+        row()
+            .key("composer-blocking-toggle")
+            .role("checkbox")
+            .label("Blocking")
+            .checked(blocks)
+            .help("Make the comment block, or stop it blocking (Ctrl-B)")
+            .preserve_focus_on_press(true)
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .border(
+                1.0,
+                if blocks {
+                    theme.crit
+                } else {
+                    theme.border_subtle
+                },
+            )
+            .on_press(|st: &mut AppState| st.composer_label.toggle_blocking(&st.comment_labels))
+            .child(
+                text("Blocking")
+                    .key(if blocks {
+                        "composer-blocking"
+                    } else {
+                        "composer-not-blocking"
+                    })
+                    .font(if blocks {
+                        theme.ui_semibold(kit)
+                    } else {
+                        theme.small(kit)
+                    })
+                    .color(if blocks { theme.crit } else { theme.muted }),
+            ),
+    )
 }
 
 /// The key of a tag's segment in the composer's row of tags.
@@ -3321,10 +3427,11 @@ fn mount_publish_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
         )
         .child(
             text(format!(
-                "{} — {} open inline comment(s) will be attached.",
+                "{} — {}",
                 pr.title,
-                preview.comments.len()
+                s.publish_defaults.sending_line(preview.comments.len())
             ))
+            .key("publish-sending")
             .wrap()
             .font(theme.small(kit))
             .color(theme.muted),

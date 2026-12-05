@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::comment_labels::{LabelSet, label_order};
+use crate::comment_time;
 use crate::error::Result;
 use crate::git::{FileChangeStat, RepoContext, SubmoduleChange};
 use crate::providers::ExternalReviewContext;
 use crate::pull_request::{review_branch, review_phrase};
 use crate::references::{IssueReference, PrimaryIssue};
 use crate::store::{AnchorKind, CommentState, DerivedStatus, ReviewComment};
+use chrono::{DateTime, FixedOffset, Local, Utc};
 
 /// Output format for `glintdiff export` and in-app clipboard export.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +33,27 @@ pub struct ExportOptions {
     /// The configured labels: a comment's prefix says `(blocking)` or `(non-blocking)` only
     /// where that is not its label's default.
     pub labels: LabelSet,
+    /// The time zone the Markdown export writes the times of comments and replies in.
+    pub time_zone: ExportTimeZone,
+}
+
+/// Where the times of a Markdown export are written for: the user's local time, or a fixed
+/// offset (tests).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportTimeZone {
+    #[default]
+    Local,
+    Fixed(FixedOffset),
+}
+
+impl ExportTimeZone {
+    /// `at` as the export writes it: "2026-12-03 14:05".
+    fn stamp(self, at: DateTime<Utc>) -> String {
+        match self {
+            Self::Local => comment_time::stamp(at, &Local),
+            Self::Fixed(offset) => comment_time::stamp(at, &offset),
+        }
+    }
 }
 
 impl Default for ExportOptions {
@@ -40,6 +63,7 @@ impl Default for ExportOptions {
             include_resolved: false,
             include_file_summary: true,
             labels: LabelSet::system(),
+            time_zone: ExportTimeZone::Local,
         }
     }
 }
@@ -339,6 +363,15 @@ fn render_markdown(
                 loc,
                 external.links.linkify_markdown(&c.body)
             ));
+            // The AI prompt is about what to do, not when it was said.
+            if !ai_prompt {
+                let mut written = format!("  - Written {}", opts.time_zone.stamp(c.created_at));
+                if let Some(edited) = c.edited_at {
+                    written.push_str(&format!(" · edited {}", opts.time_zone.stamp(edited)));
+                }
+                out.push_str(&written);
+                out.push('\n');
+            }
             if let Some(hash) = &c.hunk_hash {
                 out.push_str(&format!("  - Hunk hash: `{}`\n", short_oid(hash)));
             }
@@ -354,8 +387,13 @@ fn render_markdown(
                 out.push_str("  ```\n");
             }
             for reply in &c.replies {
+                let when = if ai_prompt {
+                    String::new()
+                } else {
+                    format!(", {}", opts.time_zone.stamp(reply.created_at))
+                };
                 out.push_str(&format!(
-                    "  - Reply ({} / {}): {}\n",
+                    "  - Reply ({} / {}{when}): {}\n",
                     reply.author_kind.as_str(),
                     reply.author_name,
                     external.links.linkify_markdown(&reply.body)
@@ -411,4 +449,121 @@ fn status_label(status: DerivedStatus) -> &'static str {
 
 fn short_oid(oid: &str) -> &str {
     &oid[..oid.len().min(10)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{AuthorKind, CommentReply, DiffSide};
+    use std::path::PathBuf;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn context() -> RepoContext {
+        RepoContext {
+            workdir: PathBuf::from("/repo"),
+            git_dir: PathBuf::from("/repo/.git"),
+            git_common_dir: PathBuf::from("/repo/.git"),
+            branch_name: "feature/proj-1234-times".into(),
+            head_oid: None,
+            base_ref: "main".into(),
+            base_oid: None,
+            merge_base_oid: None,
+            on_base_branch: false,
+            commits: Vec::new(),
+        }
+    }
+
+    fn comments() -> Vec<ReviewComment> {
+        let comment = |id: i64, edited_at: Option<DateTime<Utc>>| ReviewComment {
+            id,
+            session_id: 1,
+            path: Some("src/lib.rs".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(id as u32),
+            end_line: Some(id as u32),
+            hunk_hash: None,
+            label: "nit".into(),
+            blocking: false,
+            state: CommentState::Open,
+            body: format!("body {id}"),
+            snippet: None,
+            github_comment_id: None,
+            created_at: at("2026-12-03T13:05:00Z"),
+            updated_at: at("2026-12-03T13:05:00Z"),
+            edited_at,
+            replies: Vec::new(),
+        };
+        let mut edited = comment(2, Some(at("2026-12-04T08:12:00Z")));
+        edited.replies.push(CommentReply {
+            id: 1,
+            comment_id: 2,
+            author_kind: AuthorKind::Agent,
+            author_name: "assistant".into(),
+            body: "Done.".into(),
+            created_at: at("2026-12-04T09:00:00Z"),
+        });
+        vec![comment(1, None), edited]
+    }
+
+    fn export(format: ExportFormat) -> String {
+        let opts = ExportOptions {
+            format,
+            time_zone: ExportTimeZone::Fixed(FixedOffset::east_opt(3600).unwrap()),
+            ..ExportOptions::default()
+        };
+        render_export(
+            &context(),
+            &[],
+            &comments(),
+            &ExternalReviewContext::default(),
+            &opts,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn markdown_says_when_a_comment_was_written_and_edited_in_local_time() {
+        let text = export(ExportFormat::Markdown);
+        assert!(
+            text.contains("— body 1\n  - Written 2026-12-03 14:05\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "— body 2\n  - Written 2026-12-03 14:05 · edited 2026-12-04 09:12\n\
+                 \x20 - Reply (agent / assistant, 2026-12-04 10:00): Done.\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_ai_prompt_has_no_times() {
+        let text = export(ExportFormat::AiPrompt);
+        assert!(!text.contains("Written"), "{text}");
+        assert!(!text.contains("2026-12"), "{text}");
+        assert!(
+            text.contains("  - Reply (agent / assistant): Done.\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn json_has_iso_8601_times_and_no_edit_time_for_an_unedited_comment() {
+        let json: serde_json::Value = serde_json::from_str(&export(ExportFormat::Json)).unwrap();
+        let comments = json["comments"].as_array().unwrap();
+        assert_eq!(comments[0]["created_at"], "2026-12-03T13:05:00Z");
+        assert!(comments[0]["edited_at"].is_null());
+        assert_eq!(comments[1]["edited_at"], "2026-12-04T08:12:00Z");
+        assert_eq!(
+            comments[1]["replies"][0]["created_at"],
+            "2026-12-04T09:00:00Z"
+        );
+    }
 }

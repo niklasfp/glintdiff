@@ -14,6 +14,7 @@ pub mod cli_args;
 pub mod comment_label_settings;
 pub mod comment_labels;
 pub mod comment_location;
+pub mod comment_time;
 pub mod config;
 pub mod config_paths;
 pub mod crash;
@@ -1135,7 +1136,18 @@ impl ReviewWorkspace {
             CoreError::Config("repository has no Git remote configured for PR publishing".into())
         })?;
         let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
-        provider.publish_review(&self.pinned_publish_request(request))
+        let published = provider.publish_review(&self.pinned_publish_request(request))?;
+        // The comments are on GitHub now whatever happens here: a failure to record that is
+        // said, never turned into a failed publish.
+        Ok(
+            match self
+                .store
+                .mark_comments_published(&request.published, &published)
+            {
+                Ok(()) => published,
+                Err(e) => format!("{published} (not recorded as published here: {e})"),
+            },
+        )
     }
 
     /// The request as it is sent: in a review of a fetched pull request, pinned to the commit

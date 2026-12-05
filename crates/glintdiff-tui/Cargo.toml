@@ -8,13 +8,13 @@ description = "Terminal UI for GlintDiff built with ratatui"
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+chrono.workspace = true
 crossterm.workspace = true
 glintdiff-core = { path = "../glintdiff-core" }
 ratatui.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 # Shared fixtures, measurement and result model for `benches/bench_tui.rs`.
 glintdiff-bench = { path = "../glintdiff-bench" }
 tempfile.workspace = true

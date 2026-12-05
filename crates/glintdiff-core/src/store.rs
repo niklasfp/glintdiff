@@ -27,7 +27,7 @@ use crate::git::{FileStats, STATS_VERSION, StatsKey};
 use crate::providers::{IssueInfo, PullRequestInfo};
 use crate::references::IssuePin;
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
 
 /// How long a statement waits for another process that holds the database's write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -264,6 +264,44 @@ impl AuthorKind {
     }
 }
 
+/// A new body and label for a stored comment ([`ReviewStore::edit_comment`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentEdit {
+    pub label: String,
+    pub blocking: bool,
+    pub body: String,
+}
+
+/// A comment as a review sent it: what [`ReviewStore::mark_comments_published`] checks a
+/// stored comment still says before it locks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedComment {
+    pub id: i64,
+    pub label: String,
+    pub blocking: bool,
+    pub body: String,
+}
+
+impl From<&ReviewComment> for PublishedComment {
+    fn from(c: &ReviewComment) -> Self {
+        Self {
+            id: c.id,
+            label: c.label.clone(),
+            blocking: c.blocking,
+            body: c.body.clone(),
+        }
+    }
+}
+
+/// What [`ReviewStore::edit_comment`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditOutcome {
+    /// The body or the label changed, and `edited_at` is now.
+    Edited,
+    /// The edit was what the comment already said; nothing was written.
+    Unchanged,
+}
+
 /// Reply attached to a review comment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentReply {
@@ -295,9 +333,15 @@ pub struct ReviewComment {
     pub state: CommentState,
     pub body: String,
     pub snippet: Option<String>,
+    /// Set once the comment has been published to GitHub: the review it went out in. A
+    /// published comment cannot be edited in GlintDiff.
     pub github_comment_id: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Moves with every change: an edit, a reply, a change of state.
     pub updated_at: DateTime<Utc>,
+    /// When the body or the label was last edited; `None` for a comment never edited.
+    #[serde(default)]
+    pub edited_at: Option<DateTime<Utc>>,
     pub replies: Vec<CommentReply>,
 }
 
@@ -306,7 +350,7 @@ pub struct ReviewComment {
 /// no stored comment's is, so an action on one of them changes nothing.
 #[doc(hidden)]
 pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
-    let at = DateTime::<Utc>::UNIX_EPOCH;
+    let at = crate::comment_time::sample_written_at();
     let comment = |id: i64, tag: SystemLabel, state: CommentState, body: &str| ReviewComment {
         id,
         session_id: 0,
@@ -324,6 +368,7 @@ pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
         github_comment_id: None,
         created_at: at,
         updated_at: at,
+        edited_at: None,
         replies: Vec::new(),
     };
     let mut answered = comment(
@@ -351,12 +396,32 @@ pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
     ]
 }
 
+/// Canned comments on `path` for the scenes of editing: one written two hours before
+/// [`crate::comment_time::sample_clock`] and edited half an hour before it, and one that was
+/// published to GitHub and cannot be edited, with a reply. Nothing is stored, and their ids
+/// are negative, like [`sample_file_comments`].
+#[doc(hidden)]
+pub fn sample_edit_comments(path: &str) -> Vec<ReviewComment> {
+    let mut comments = sample_file_comments(path);
+    let edited = &mut comments[0];
+    edited.label = SystemLabel::Change.as_str().to_string();
+    edited.blocking = true;
+    edited.body = "Export this at twice the size as well, or the icon blurs on Retina.".into();
+    edited.edited_at =
+        Some(crate::comment_time::sample_written_at() + chrono::Duration::minutes(90));
+    let published = &mut comments[1];
+    published.state = CommentState::Open;
+    published.github_comment_id =
+        Some("https://github.com/acme/platform/pull/7#pullrequestreview-1".into());
+    comments
+}
+
 /// Canned comments on `path` whose bodies are Markdown, for scenes and tests of how a body is
 /// drawn: a list, code, an alert and a reference in the comment, a code block in the agent's
 /// reply. Nothing is stored, and their ids are negative, like [`sample_file_comments`].
 #[doc(hidden)]
 pub fn sample_markdown_comments(path: &str) -> Vec<ReviewComment> {
-    let at = DateTime::<Utc>::UNIX_EPOCH;
+    let at = crate::comment_time::sample_written_at();
     let mut comment = ReviewComment {
         id: -3,
         session_id: 0,
@@ -373,6 +438,7 @@ pub fn sample_markdown_comments(path: &str) -> Vec<ReviewComment> {
         snippet: None,
         github_comment_id: None,
         created_at: at,
+        edited_at: None,
         updated_at: at,
         replies: Vec::new(),
     };
@@ -395,7 +461,7 @@ pub fn sample_markdown_comments(path: &str) -> Vec<ReviewComment> {
 /// stored, and their ids are negative, like [`sample_file_comments`].
 #[doc(hidden)]
 pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
-    let at = DateTime::<Utc>::UNIX_EPOCH;
+    let at = crate::comment_time::sample_written_at();
     let comment = |id: i64,
                    path: Option<&str>,
                    (anchor_kind, side): (AnchorKind, DiffSide),
@@ -416,6 +482,7 @@ pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
         body: body.to_string(),
         snippet: None,
         github_comment_id: None,
+        edited_at: None,
         created_at: at,
         updated_at: at,
         replies: Vec::new(),
@@ -780,6 +847,7 @@ impl ReviewStore {
         )?;
 
         add_label_columns(&conn)?;
+        add_edited_at_column(&conn)?;
 
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -1224,6 +1292,7 @@ impl ReviewStore {
             state: CommentState::Open,
             body: body.to_string(),
             snippet: input.snippet.clone(),
+            edited_at: None,
             github_comment_id: None,
             created_at: now,
             updated_at: now,
@@ -1265,6 +1334,100 @@ impl ReviewStore {
             body: body.to_string(),
             created_at: now,
         })
+    }
+
+    /// Changes the body and the label of comment `comment_id` (**human-only**: no agent tool
+    /// calls this). Its anchor, state and replies stay as they are. `edited_at` is set only
+    /// when something changed; an edit that changes nothing writes nothing.
+    ///
+    /// A comment published to GitHub is refused: what was published there would no longer be
+    /// what the review says.
+    pub fn edit_comment(&self, comment_id: i64, edit: &CommentEdit) -> Result<EditOutcome> {
+        let label = stored_label(&edit.label)?;
+        let body = edit.body.trim();
+        if body.is_empty() {
+            return Err(CoreError::InvalidOperation(
+                "comment body cannot be empty".to_string(),
+            ));
+        }
+        // Immediate: the row is read and written under one write lock, so a publish or
+        // another edit in between is not overwritten.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let stored = tx
+            .query_row(
+                "SELECT COALESCE(label, tag), blocking, body, github_comment_id
+                 FROM review_comments WHERE id = ?1",
+                params![comment_id],
+                |row| {
+                    let label: String = row.get(0)?;
+                    let blocking = stored_blocking(&label, row.get(1)?);
+                    Ok((
+                        label,
+                        blocking,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((old_label, old_blocking, old_body, published)) = stored else {
+            return Err(CoreError::NotFound(format!("comment #{comment_id}")));
+        };
+        if published.is_some() {
+            return Err(CoreError::InvalidOperation(format!(
+                "comment #{comment_id} was published to GitHub and cannot be edited"
+            )));
+        }
+        if old_label == label && old_blocking == edit.blocking && old_body == body {
+            return Ok(EditOutcome::Unchanged);
+        }
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE review_comments
+             SET body = ?1, label = ?2, blocking = ?3, tag = ?4, edited_at = ?5, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                body,
+                label,
+                edit.blocking,
+                legacy_tag(&label),
+                now,
+                comment_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(EditOutcome::Edited)
+    }
+
+    /// Records that `comments` went out in the GitHub review `review` (its link or its id),
+    /// which locks them against edits. A comment is marked only while it still says what was
+    /// sent: one edited meanwhile (in this app or another process) stays editable, because
+    /// GitHub has the text from before. A comment already marked keeps the review it was first
+    /// published in.
+    pub fn mark_comments_published(
+        &self,
+        comments: &[PublishedComment],
+        review: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        for c in comments {
+            tx.execute(
+                "UPDATE review_comments SET github_comment_id = ?1, updated_at = ?2
+                 WHERE id = ?3 AND github_comment_id IS NULL
+                   AND body = ?4 AND COALESCE(label, tag) = ?5
+                   AND COALESCE(blocking, COALESCE(label, tag) = 'blocker') = ?6",
+                params![review, now, c.id, c.body, c.label, c.blocking],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Marks a comment `Addressed` (permitted for both MCP coding agents and humans).
@@ -1313,14 +1476,14 @@ impl ReviewStore {
         let sql = if path_filter.is_some() {
             "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
                     COALESCE(label, tag), state, body, snippet, github_comment_id, created_at,
-                    updated_at, blocking
+                    updated_at, blocking, edited_at
              FROM review_comments
              WHERE session_id = ?1 AND path = ?2
              ORDER BY COALESCE(start_line, 0) ASC, id ASC"
         } else {
             "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
                     COALESCE(label, tag), state, body, snippet, github_comment_id, created_at,
-                    updated_at, blocking
+                    updated_at, blocking, edited_at
              FROM review_comments
              WHERE session_id = ?1
              ORDER BY path ASC, COALESCE(start_line, 0) ASC, id ASC"
@@ -1347,6 +1510,7 @@ impl ReviewStore {
                 github_comment_id: row.get(12)?,
                 created_at: parse_ts(&row.get::<_, String>(13)?),
                 updated_at: parse_ts(&row.get::<_, String>(14)?),
+                edited_at: row.get::<_, Option<String>>(16)?.map(|t| parse_ts(&t)),
                 replies: Vec::new(),
             })
         };
@@ -2081,6 +2245,27 @@ fn add_label_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Gives `review_comments` its `edited_at` column when it does not have it yet. Rows written
+/// before have none and read as never edited; an older version of GlintDiff on the same
+/// database never writes it, so its rows stay unedited too.
+fn add_edited_at_column(conn: &Connection) -> Result<()> {
+    let has_column = |conn: &Connection| -> Result<bool> {
+        Ok(conn
+            .prepare("SELECT 1 FROM pragma_table_info('review_comments') WHERE name = 'edited_at'")?
+            .exists([])?)
+    };
+    if has_column(conn)? {
+        return Ok(());
+    }
+    // Immediate, and checked again inside, for the reason `add_label_columns` gives.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !has_column(&tx)? {
+        tx.execute_batch("ALTER TABLE review_comments ADD COLUMN edited_at TEXT;")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// The label `label` is stored as: checked to be a label, so that nothing but a label is
 /// ever written.
 fn stored_label(label: &str) -> Result<String> {
@@ -2661,6 +2846,223 @@ mod tests {
             }
         });
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn comments_stored_before_edits_existed_read_as_never_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(V1_COMMENT_TABLES).unwrap();
+            insert_v1_comment(&conn, "nit", "written long ago");
+        }
+        let store = ReviewStore::open(&db_path).unwrap();
+        let comments = store.list_comments(1, None).unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].edited_at, None);
+        assert_eq!(
+            comments[0].created_at.to_rfc3339(),
+            "2026-01-01T00:00:00+00:00"
+        );
+
+        // A version without the column, on the same database, writes rows without it.
+        insert_v1_comment(&store.conn, "change", "from an older version");
+        drop(store);
+        let store = ReviewStore::open(&db_path).unwrap();
+        let comments = store.list_comments(1, None).unwrap();
+        assert!(comments.iter().all(|c| c.edited_at.is_none()));
+    }
+
+    fn line_comment(store: &ReviewStore, session_id: i64) -> ReviewComment {
+        store
+            .add_comment(&NewComment {
+                session_id,
+                path: Some("src/lib.rs".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::Old,
+                start_line: Some(12),
+                end_line: Some(12),
+                hunk_hash: Some("abc".into()),
+                label: "nit".into(),
+                blocking: false,
+                body: "trailing space".into(),
+                snippet: Some("let x = 1; ".into()),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn an_edit_changes_the_body_and_the_label_and_nothing_else() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store
+            .ensure_session("feature/proj-1234-edits", None, None)
+            .unwrap();
+        let comment = line_comment(&store, session.id);
+        store.mark_comment_addressed(comment.id).unwrap();
+        store
+            .add_reply(comment.id, AuthorKind::Agent, "assistant", "Fixed.")
+            .unwrap();
+        let before = store.list_comments(session.id, None).unwrap().remove(0);
+        // A reply and a change of state are not edits.
+        assert_eq!(before.edited_at, None);
+
+        let outcome = store
+            .edit_comment(
+                comment.id,
+                &CommentEdit {
+                    label: "blocker".into(),
+                    blocking: true,
+                    body: "  this breaks the build  ".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Edited);
+        let after = store.list_comments(session.id, None).unwrap().remove(0);
+        assert_eq!(
+            (after.label.as_str(), after.blocking, after.body.as_str()),
+            ("blocker", true, "this breaks the build")
+        );
+        let edited_at = after.edited_at.expect("an edit sets edited_at");
+        assert!(edited_at >= before.created_at);
+        assert_eq!(after.updated_at, edited_at);
+        // What it is anchored to, its state and its replies are as they were.
+        let unchanged = ReviewComment {
+            label: before.label.clone(),
+            blocking: before.blocking,
+            body: before.body.clone(),
+            updated_at: before.updated_at,
+            edited_at: None,
+            ..after.clone()
+        };
+        assert_eq!(unchanged, before);
+        let tag: String = store
+            .conn
+            .query_row("SELECT tag FROM review_comments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tag, "blocker");
+
+        // An edit that says what the comment says writes nothing.
+        let same = CommentEdit {
+            label: "blocker".into(),
+            blocking: true,
+            body: "this breaks the build".into(),
+        };
+        assert_eq!(
+            store.edit_comment(comment.id, &same).unwrap(),
+            EditOutcome::Unchanged
+        );
+        assert_eq!(store.list_comments(session.id, None).unwrap()[0], after);
+
+        // Only `blocking` changing is an edit too.
+        let unblocked = CommentEdit {
+            blocking: false,
+            ..same.clone()
+        };
+        assert_eq!(
+            store.edit_comment(comment.id, &unblocked).unwrap(),
+            EditOutcome::Edited
+        );
+        assert!(!store.list_comments(session.id, None).unwrap()[0].blocking);
+
+        for refused in [
+            CommentEdit {
+                body: "   ".into(),
+                ..same.clone()
+            },
+            CommentEdit {
+                label: "Not A Label".into(),
+                ..same.clone()
+            },
+        ] {
+            assert!(store.edit_comment(comment.id, &refused).is_err());
+        }
+        assert!(matches!(
+            store.edit_comment(9999, &same),
+            Err(CoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_published_comment_cannot_be_edited() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store
+            .ensure_session("feature/proj-1234-edits", None, None)
+            .unwrap();
+        let published = line_comment(&store, session.id);
+        let local = line_comment(&store, session.id);
+        let review = "https://github.com/acme/platform/pull/7#pullrequestreview-1";
+        store
+            .mark_comments_published(&[(&published).into()], review)
+            .unwrap();
+        // Published again later, it keeps the review it first went out in.
+        store
+            .mark_comments_published(&[(&published).into()], "review #2")
+            .unwrap();
+
+        let read = store.list_comments(session.id, None).unwrap();
+        assert_eq!(read[0].github_comment_id.as_deref(), Some(review));
+        assert_eq!(read[1].github_comment_id, None);
+
+        let edit = CommentEdit {
+            label: "nit".into(),
+            blocking: false,
+            body: "reworded".into(),
+        };
+        let refused = store.edit_comment(published.id, &edit).unwrap_err();
+        assert!(
+            refused.to_string().contains("published to GitHub"),
+            "{refused}"
+        );
+        assert_eq!(store.list_comments(session.id, None).unwrap()[0], read[0]);
+        assert_eq!(
+            store.edit_comment(local.id, &edit).unwrap(),
+            EditOutcome::Edited
+        );
+    }
+
+    #[test]
+    fn a_comment_edited_while_its_review_was_sent_is_not_locked() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store
+            .ensure_session("feature/proj-1234-edits", None, None)
+            .unwrap();
+        let comment = line_comment(&store, session.id);
+        let sent: PublishedComment = (&comment).into();
+        // Edited after the review was built and before GitHub answered.
+        for edit in [
+            CommentEdit {
+                label: "nit".into(),
+                blocking: false,
+                body: "reworded".into(),
+            },
+            CommentEdit {
+                label: "nit".into(),
+                blocking: true,
+                body: comment.body.clone(),
+            },
+        ] {
+            store.edit_comment(comment.id, &edit).unwrap();
+            store
+                .mark_comments_published(std::slice::from_ref(&sent), "review #1")
+                .unwrap();
+            let read = store.list_comments(session.id, None).unwrap();
+            assert_eq!(read[0].github_comment_id, None, "{edit:?}");
+        }
+        // As sent again, it is locked.
+        store
+            .edit_comment(
+                comment.id,
+                &CommentEdit {
+                    label: "nit".into(),
+                    blocking: false,
+                    body: comment.body.clone(),
+                },
+            )
+            .unwrap();
+        store.mark_comments_published(&[sent], "review #1").unwrap();
+        let read = store.list_comments(session.id, None).unwrap();
+        assert_eq!(read[0].github_comment_id.as_deref(), Some("review #1"));
     }
 
     #[test]

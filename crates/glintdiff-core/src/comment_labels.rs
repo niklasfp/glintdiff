@@ -581,8 +581,29 @@ impl LabelPick {
         }
     }
 
+    /// The pick of a stored comment being edited: its `label` and `blocking`, with the stored
+    /// body treated as seen before any typing, so text the comment holds (`nit:` and the space
+    /// typed after it) stays text and is never read as a new prefix. Once the body has been
+    /// changed, prefixes are read as when writing: a body emptied by hand takes one.
+    pub fn for_edit(label: &str, blocking: bool, labels: &LabelSet) -> Self {
+        Self {
+            label: label.to_string(),
+            blocking: (blocking != labels.default_blocking(label)).then_some(blocking),
+            // Not the body itself: the first change of the body is never read as a prefix
+            // typed after it.
+            seen: None,
+        }
+    }
+
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Makes the comment block when it does not and the reverse (`Ctrl-B` in both composers),
+    /// until another label is picked.
+    pub fn toggle_blocking(&mut self, labels: &LabelSet) {
+        let blocks = !self.blocks(labels);
+        self.blocking = (blocks != labels.default_blocking(&self.label)).then_some(blocks);
     }
 
     /// Picks `label`, with its default blocking.
@@ -856,6 +877,47 @@ mod tests {
     }
 
     /// Types `text` into `body` one character at a time, as a composer does.
+    #[test]
+    fn an_edit_starts_from_the_stored_label_and_never_reads_the_stored_body_as_a_prefix() {
+        let labels = LabelSet::system();
+        let mut body = String::from("nit:");
+        let mut pick = LabelPick::for_edit("question", false, &labels);
+        assert_eq!((pick.label(), pick.blocks(&labels)), ("question", false));
+        // The space after a stored `nit:` is text: the body was there before the edit.
+        type_into(&mut pick, &mut body, " the rest", &labels);
+        assert_eq!((pick.label(), body.as_str()), ("question", "nit: the rest"));
+
+        // Emptied by hand, a typed prefix picks its label as when writing.
+        body.clear();
+        pick.edited(&body, &labels);
+        type_into(&mut pick, &mut body, "change (blocking): ", &labels);
+        assert_eq!(
+            (pick.label(), pick.blocks(&labels), body.as_str()),
+            ("change", true, "")
+        );
+
+        // A stored decoration is kept.
+        let pick = LabelPick::for_edit("blocker", false, &labels);
+        assert_eq!((pick.label(), pick.blocks(&labels)), ("blocker", false));
+    }
+
+    #[test]
+    fn blocking_toggles_until_another_label_is_picked() {
+        let labels = LabelSet::system();
+        let mut pick = LabelPick::default();
+        assert!(!pick.blocks(&labels));
+        pick.toggle_blocking(&labels);
+        assert!(pick.blocks(&labels));
+        pick.toggle_blocking(&labels);
+        assert_eq!(pick, LabelPick::default());
+
+        pick.select("blocker");
+        pick.toggle_blocking(&labels);
+        assert!(!pick.blocks(&labels));
+        pick.cycle(&labels);
+        assert_eq!((pick.label(), pick.blocks(&labels)), ("change", false));
+    }
+
     fn type_into(pick: &mut LabelPick, body: &mut String, text: &str, labels: &LabelSet) {
         for ch in text.chars() {
             body.push(ch);

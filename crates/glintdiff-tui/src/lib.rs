@@ -31,7 +31,7 @@ pub use runtime::{CRASH_APP, restore_terminal_after_panic, run_tui};
 pub use settings::{SettingsOverlayState, SettingsSection};
 pub use state::{
     AppModel, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, Msg, NavFilter,
-    NavRow, NavViewMode, Overlay, update,
+    NavRow, NavViewMode, Overlay, PUBLISHED_LOCK_STATUS, update,
 };
 pub use theme::{ColorSupport, TuiTheme};
 pub use view::render;

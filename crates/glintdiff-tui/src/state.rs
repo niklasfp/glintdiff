@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use chrono::{DateTime, Utc};
 use glintdiff_core::assistant::{
     AssistantChat, AssistantError, AssistantEvent, ChatMessage, Citation, PromptContext,
     QuickAction, TurnSummary,
@@ -13,6 +14,7 @@ use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange};
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
+use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::{AppConfig, DEFAULT_SIDE_BY_SIDE_MIN_COLS};
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::description::Description;
@@ -33,8 +35,8 @@ use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, all_counts_known, keep_known_stats, later_batch_size,
 };
 use glintdiff_core::store::{
-    AnchorKind, CommentProposal, CommentState, DerivedStatus, DiffSide, NewComment, ReviewComment,
-    ReviewStatus, ReviewStore,
+    AnchorKind, CommentEdit, CommentProposal, CommentState, DerivedStatus, DiffSide, NewComment,
+    ReviewComment, ReviewStatus, ReviewStore,
 };
 use glintdiff_core::symbol_list::SymbolList;
 use glintdiff_core::theme::{Theme, ThemeRegistry};
@@ -283,10 +285,11 @@ pub enum DiffVisualRow {
         line: usize,
         reply: bool,
     },
-    /// The line that names who wrote a reply.
+    /// The line that names who wrote a reply, and when.
     CommentReply {
         author: String,
         kind: &'static str,
+        created_at: DateTime<Utc>,
     },
     Notice {
         text: String,
@@ -354,6 +357,9 @@ pub enum Overlay {
         /// The selected label, and what a typed prefix said about blocking.
         label: LabelPick,
         body: String,
+        /// The stored comment this composer edits; `None` writes a new one. An edit keeps
+        /// the comment's anchor: the fields above are only shown.
+        editing: Option<i64>,
     },
     /// Explicit human confirmation modal before publishing a PR review to GitHub.
     PublishReview {
@@ -444,6 +450,10 @@ pub enum Effect {
     PersistNewComment {
         comment: NewComment,
     },
+    PersistCommentEdit {
+        comment_id: i64,
+        edit: CommentEdit,
+    },
     ResolveComment {
         comment_id: i64,
     },
@@ -524,6 +534,9 @@ pub struct AppModel {
     pub config: AppConfig,
     /// The comment labels of `[comments] labels`, read from `config` whenever it is set.
     pub comment_labels: LabelSet,
+    /// Where the times of comments and replies are read against: the system clock, or a
+    /// fixed one in tests and headless scenes.
+    pub clock: Clock,
     pub cli_base: Option<String>,
     pub context: RepoContext,
     pub session_id: i64,
@@ -758,6 +771,7 @@ impl AppModel {
             rows.push(DiffVisualRow::CommentReply {
                 author: reply.author_name.clone(),
                 kind: reply.author_kind.as_str(),
+                created_at: reply.created_at,
             });
             text(rows, &reply.body, true);
         }
@@ -934,6 +948,7 @@ impl AppModel {
             preview: PreviewState::new(config.diff.preview),
             config,
             comment_labels,
+            clock: Clock::default(),
             cli_base,
             context: ws.context.clone(),
             session_id: ws.session.id,
@@ -1901,6 +1916,39 @@ impl AppModel {
         found.unwrap_or((DiffSide::New, None, None))
     }
 
+    /// Closes the composer once the edit of `comment_id` has been stored. The composer stays
+    /// open while the edit is on its way, so one that is refused keeps its text.
+    pub fn close_comment_editor(&mut self, comment_id: i64) {
+        if matches!(
+            self.overlay,
+            Overlay::CommentComposer { editing: Some(id), .. } if id == comment_id
+        ) {
+            self.overlay = Overlay::None;
+        }
+    }
+
+    /// The comment `U` edits: the one under the cursor of the Comments tab while the side
+    /// panel has the keyboard, or the card the cursor of the diff rests on while the main pane
+    /// has it.
+    pub fn comment_to_edit(&self) -> Option<&ReviewComment> {
+        match self.focus {
+            FocusPane::Inspector if self.inspector_tab == InspectorTab::Comments => {
+                self.all_comments.get(self.inspector_cursor)
+            }
+            FocusPane::Diff => {
+                let rows = &self.diff_rows;
+                let cursor = self.diff_cursor;
+                rows.get(cursor).filter(|row| row.is_comment())?;
+                // A row of a card stands for the comment whose heading starts it.
+                rows[..=cursor].iter().rev().find_map(|row| match row {
+                    DiffVisualRow::InlineComment { comment } => Some(comment),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Finds the visual diff row index matching `target_line` on `side` (falling back to either
     /// side if no exact side match exists).
     pub fn find_diff_row_for_line(&self, target_line: u32, side: DiffSide) -> Option<usize> {
@@ -2234,6 +2282,10 @@ pub enum Msg {
         forward: bool,
     },
     OpenCommentComposer,
+    /// `U`: edit the selected comment in the composer.
+    EditSelectedComment,
+    /// `Ctrl-B` in the composer: make the comment block, or stop it blocking.
+    ComposerToggleBlocking,
     OpenModeSwitcher,
     OpenFuzzyJump,
     /// The filter field of the AST Symbols tab: focus it, type into it, clear it, confirm it.
@@ -2673,6 +2725,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::WorkerReviewPublished { message } => {
             model.status_message = Some(format!("Published PR review: {message}"));
+            // The comments that went out are locked now: read them again, so their cards say
+            // so and `U` refuses them.
+            model.reload_seq += 1;
+            effects.push(Effect::RequestReload);
             return effects;
         }
         Msg::WorkerImagePrepared { key, result } => {
@@ -3523,8 +3579,30 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 snippet,
                 label: LabelPick::default(),
                 body: String::new(),
+                editing: None,
             };
         }
+        Msg::EditSelectedComment => match model.comment_to_edit() {
+            Some(comment) if comment.github_comment_id.is_some() => {
+                model.status_message = Some(PUBLISHED_LOCK_STATUS.to_string());
+            }
+            Some(comment) => {
+                let label =
+                    LabelPick::for_edit(&comment.label, comment.blocking, &model.comment_labels);
+                model.overlay = Overlay::CommentComposer {
+                    path: comment.path.clone(),
+                    anchor_kind: comment.anchor_kind,
+                    side: comment.side,
+                    start_line: comment.start_line,
+                    hunk_hash: comment.hunk_hash.clone(),
+                    snippet: comment.snippet.clone(),
+                    label,
+                    body: comment.body.clone(),
+                    editing: Some(comment.id),
+                };
+            }
+            None => model.status_message = Some(EDIT_KEY_HINT.to_string()),
+        },
         Msg::OpenModeSwitcher => {
             let options = mode_switcher_options(model);
             let selected = options
@@ -3845,9 +3923,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             snippet,
             label,
             body,
+            editing,
         } => match msg {
             Msg::OverlayCancel => model.overlay = Overlay::None,
             Msg::OverlayTab => label.cycle(&model.comment_labels),
+            Msg::ComposerToggleBlocking => label.toggle_blocking(&model.comment_labels),
             Msg::OverlayChar(ch) => {
                 body.push(ch);
                 if label.edited(body, &model.comment_labels) {
@@ -3860,7 +3940,16 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             Msg::OverlayConfirm => {
                 let trimmed = body.trim().to_string();
-                if !trimmed.is_empty() {
+                if let (Some(comment_id), false) = (*editing, trimmed.is_empty()) {
+                    let edit = CommentEdit {
+                        label: label.label().to_string(),
+                        blocking: label.blocks(&model.comment_labels),
+                        body: trimmed,
+                    };
+                    // The composer stays open until the edit is stored, so a refused edit
+                    // (the comment was published meanwhile) keeps its text.
+                    effects.push(Effect::PersistCommentEdit { comment_id, edit });
+                } else if !trimmed.is_empty() {
                     let new_comment = NewComment {
                         session_id: model.session_id,
                         path: path.clone(),
@@ -4648,6 +4737,13 @@ fn inspector_len(model: &AppModel) -> usize {
         }
     }
 }
+
+/// What the status line says when `U` finds no comment to edit.
+pub const EDIT_KEY_HINT: &str = "U edits a comment: the one under the cursor in the Comments tab, or the card the diff cursor is on.";
+
+/// What the status line says when `U` is pressed on a comment published to GitHub.
+pub const PUBLISHED_LOCK_STATUS: &str =
+    "This comment was published to GitHub and cannot be edited here.";
 
 /// Shown when a reference key is pressed while no reference has the cursor.
 const REFERENCE_KEY_HINT: &str =

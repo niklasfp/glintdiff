@@ -17,6 +17,8 @@ has them. `?` shows the key map inside the terminal UI.
 | `v` / `V` | Toggle file `Reviewed` / cycle status (`Unreviewed` / `Reviewed` / `Flagged` / `Question`) |
 | `x` / `X` | Toggle the hunk under the cursor `Reviewed` / flag it |
 | `c` | Open the inline review comment composer on the cursor line (a new comment starts on Comment; `Tab` cycles the label: Blocker → Change → Question → Nit → Comment, then the labels of `[comments] labels`; in `glintdiff-gui` a click on a label selects it; typing `nit: ` at the start selects Nit). On a file that shows no lines (binary, over the size cap, a submodule pointer) the comment is about the file |
+| `U` | Edit the selected comment in the composer: the one under the cursor in the `Comments` tab while the side panel has the keyboard, and in `glintdiff` also the card the diff cursor is on (`Edit` on a card in `glintdiff-gui`). A comment published to GitHub cannot be edited |
+| `Ctrl-B` in the comment composer | Make the comment block, or stop it blocking (`⌘B` too, or a press on `Blocking`, in `glintdiff-gui`) |
 | `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view) |
 | `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`) |
 | `w` / `W` | Toggle ignore whitespace / soft-wrap |
@@ -88,7 +90,7 @@ the keyboard:
     `Space` do nothing here.
   - **Side panel:** `AST Symbols` moves its list cursor (`Enter` / `Space` jump to the
     symbol); `Comments` moves its comment cursor (`Enter` / `Space` go to the comment, `R` /
-    `o` resolve / reopen it); the other tabs scroll. `h` / `←` goes back to the main pane.
+    `o` resolve / reopen it, `U` edits it); the other tabs scroll. `h` / `←` goes back to the main pane.
 - `n` / `p` go to the next / previous hunk from any pane.
 - `x` / `X` mark / flag the hunk the cursor is in, `E` shows 20 more lines of the context
   hidden around it, `F` toggles the whole file, and `c` comments on the cursor line, on the

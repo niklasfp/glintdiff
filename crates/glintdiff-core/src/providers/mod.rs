@@ -25,7 +25,7 @@ use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, PrimaryIssue, is_github_host, issue_route,
     primary_issue,
 };
-use crate::store::{AnchorKind, CommentState, DiffSide, ReviewComment};
+use crate::store::{AnchorKind, CommentState, DiffSide, PublishedComment, ReviewComment};
 
 /// Review verdict when explicitly publishing a review to a pull request host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +149,11 @@ pub struct PublishReviewRequest {
     /// the commit that was read, not to the newest one. `None` leaves it to the host.
     #[serde(default)]
     pub commit_id: Option<String>,
+    /// The local comments the review carries, inline or among its notes, as it says them.
+    /// Once it is published, those that still say it are marked published, which locks them
+    /// against edits. Never sent.
+    #[serde(skip)]
+    pub published: Vec<PublishedComment>,
 }
 
 /// Normalized Pull Request provider boundary (GitHub REST / `gh` CLI / GitHub MCP).
@@ -593,28 +598,78 @@ pub struct SyncReport {
     pub warnings: Vec<String>,
 }
 
+/// Whether a publish sends `comment`: it is `Open` and has not gone out in an earlier review.
+/// A comment recorded as published still says what was sent (an edit is refused from then
+/// on, and one edited while its review was on its way is not recorded), so sending it again
+/// would only repeat it on GitHub.
+pub fn publish_sends(comment: &ReviewComment) -> bool {
+    comment.state == CommentState::Open && comment.github_comment_id.is_none()
+}
+
 /// The verdict the publish dialog opens with, and why. Only the comments a publish sends
-/// count: the `Open` ones ([`build_publish_request_from_comments`]).
+/// count ([`publish_sends`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublishDefaults {
     pub verdict: ReviewVerdict,
     /// How many of the comments to publish block.
     pub blocking: usize,
+    /// How many comments the publish sends, inline and in the summary.
+    pub sending: usize,
+    /// How many open comments are left out because an earlier review sent them.
+    pub already_published: usize,
 }
 
 impl PublishDefaults {
     /// `Request Changes` when a comment to publish blocks, else `Comment`.
     pub fn for_comments(comments: &[ReviewComment]) -> Self {
-        let blocking = comments
+        let sent: Vec<&ReviewComment> = comments.iter().filter(|c| publish_sends(c)).collect();
+        let blocking = sent.iter().filter(|c| c.blocking).count();
+        let already_published = comments
             .iter()
-            .filter(|c| c.state == CommentState::Open && c.blocking)
+            .filter(|c| c.state == CommentState::Open && c.github_comment_id.is_some())
             .count();
         let verdict = if blocking > 0 {
             ReviewVerdict::RequestChanges
         } else {
             ReviewVerdict::Comment
         };
-        Self { verdict, blocking }
+        Self {
+            verdict,
+            blocking,
+            sending: sent.len(),
+            already_published,
+        }
+    }
+
+    /// What the dialog says the review carries, given how many of the comments it sends are
+    /// inline (the rest go into the summary as notes).
+    pub fn sending_line(&self, inline: usize) -> String {
+        let left_out = match self.already_published {
+            0 => String::new(),
+            1 => " 1 open comment is on GitHub already and is not sent again.".to_string(),
+            n => format!(" {n} open comments are on GitHub already and are not sent again."),
+        };
+        if self.sending == 0 {
+            return format!("No comments to send: only the verdict and the summary.{left_out}");
+        }
+        let notes = self.sending.saturating_sub(inline);
+        let count = |n: usize, one: &str, many: &str| {
+            if n == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{n} {many}")
+            }
+        };
+        let parts = match (inline, notes) {
+            (i, 0) => count(i, "inline comment", "inline comments"),
+            (0, n) => count(n, "note in the summary", "notes in the summary"),
+            (i, n) => format!(
+                "{} and {}",
+                count(i, "inline comment", "inline comments"),
+                count(n, "note in the summary", "notes in the summary")
+            ),
+        };
+        format!("Sends {parts}.{left_out}")
     }
 
     /// Why the dialog chose its verdict: `2 blocking comments`. `None` without one.
@@ -638,7 +693,8 @@ fn blocking_comments(n: usize) -> String {
     }
 }
 
-/// Builds a [`PublishReviewRequest`] from local `Open` review comments, converting line/range
+/// Builds a [`PublishReviewRequest`] from the local comments a publish sends
+/// ([`publish_sends`]: open, and not sent by an earlier review), converting line/range
 /// comments into inline PR comments and rolling file/branch comments into the review summary.
 /// Each body is written with its label in front (`nit: trailing space`), with a
 /// `(blocking)` or `(non-blocking)` decoration where the comment differs from its label's
@@ -652,11 +708,13 @@ pub fn build_publish_request_from_comments(
 ) -> PublishReviewRequest {
     let mut inline = Vec::new();
     let mut general_notes = Vec::new();
+    let mut published = Vec::new();
 
     for c in local_comments {
-        if c.state != CommentState::Open {
+        if !publish_sends(c) {
             continue;
         }
+        published.push(PublishedComment::from(c));
         let tagged_body = labels.written(&c.label, c.blocking, &c.body);
         match (c.anchor_kind, c.path.as_deref(), c.start_line) {
             (AnchorKind::Line | AnchorKind::Range, Some(path), Some(line)) if line > 0 => {
@@ -691,6 +749,7 @@ pub fn build_publish_request_from_comments(
         summary_body: full_summary,
         comments: inline,
         commit_id: None,
+        published,
     }
 }
 
@@ -930,6 +989,7 @@ mod tests {
                 github_comment_id: None,
                 created_at: now,
                 updated_at: now,
+                edited_at: None,
                 replies: Vec::new(),
             },
             ReviewComment {
@@ -948,6 +1008,7 @@ mod tests {
                 snippet: None,
                 github_comment_id: None,
                 created_at: now,
+                edited_at: None,
                 updated_at: now,
                 replies: Vec::new(),
             },
@@ -966,6 +1027,7 @@ mod tests {
                 body: "Already resolved".into(),
                 snippet: None,
                 github_comment_id: None,
+                edited_at: None,
                 created_at: now,
                 updated_at: now,
                 replies: Vec::new(),
@@ -980,6 +1042,10 @@ mod tests {
             &LabelSet::system(),
         );
         assert_eq!(req.pr_number, 42);
+        // Every open comment it carries, inline or among the notes, is locked once published.
+        let ids: Vec<i64> = req.published.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert!(!serde_json::to_string(&req).unwrap().contains("published"));
         assert_eq!(req.comments.len(), 1);
         assert_eq!(req.comments[0].line, 12);
         assert_eq!(req.comments[0].body, "blocker: Avoid unwrap here");
@@ -1007,6 +1073,7 @@ mod tests {
             state,
             body: format!("body {id}"),
             snippet: None,
+            edited_at: None,
             github_comment_id: None,
             created_at: now,
             updated_at: now,
@@ -1075,6 +1142,109 @@ mod tests {
         assert_eq!(
             one.warning(ReviewVerdict::Approve).as_deref(),
             Some("Approving with 1 blocking comment open.")
+        );
+    }
+
+    fn published(mut c: ReviewComment) -> ReviewComment {
+        c.github_comment_id = Some("https://github.com/acme/platform/pull/7".into());
+        c
+    }
+
+    #[test]
+    fn a_comment_published_before_is_not_sent_again() {
+        let mut note = line_comment(3, "comment", false, CommentState::Open);
+        note.anchor_kind = AnchorKind::File;
+        note.start_line = None;
+        let comments = [
+            published(line_comment(1, "nit", false, CommentState::Open)),
+            line_comment(2, "question", false, CommentState::Open),
+            published(note.clone()),
+            note.clone(),
+        ];
+        let req = build_publish_request_from_comments(
+            7,
+            ReviewVerdict::Comment,
+            "",
+            &comments,
+            &LabelSet::default(),
+        );
+        assert_eq!(
+            req.published.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(req.comments.len(), 1);
+        assert_eq!(req.comments[0].body, "question: body 2");
+        // Of the two notes on the file, only the one not sent before is in the summary.
+        assert_eq!(req.summary_body.matches("body 3").count(), 1);
+
+        // Everything sent before: the review carries only its verdict and summary.
+        let req = build_publish_request_from_comments(
+            7,
+            ReviewVerdict::Approve,
+            "Looks good.",
+            &comments[..1],
+            &LabelSet::default(),
+        );
+        assert!(req.comments.is_empty() && req.published.is_empty());
+        assert_eq!(req.summary_body, "Looks good.");
+    }
+
+    #[test]
+    fn a_comment_edited_after_it_went_out_is_sent_again() {
+        // Edited while its review was on its way, it was not recorded as published (the
+        // store only records a comment that still says what was sent), so it is sent again.
+        let mut edited = line_comment(1, "nit", false, CommentState::Open);
+        edited.body = "reworded".into();
+        edited.edited_at = Some(Utc::now());
+        let req = build_publish_request_from_comments(
+            7,
+            ReviewVerdict::Comment,
+            "",
+            &[edited],
+            &LabelSet::default(),
+        );
+        assert_eq!(req.comments.len(), 1);
+        assert_eq!(req.comments[0].body, "nit: reworded");
+    }
+
+    #[test]
+    fn the_dialog_counts_only_what_it_sends() {
+        let mut note = line_comment(4, "comment", false, CommentState::Open);
+        note.anchor_kind = AnchorKind::Branch;
+        note.path = None;
+        let comments = [
+            published(line_comment(1, "blocker", true, CommentState::Open)),
+            line_comment(2, "change", true, CommentState::Open),
+            line_comment(3, "nit", false, CommentState::Open),
+            note,
+        ];
+        let defaults = PublishDefaults::for_comments(&comments);
+        assert_eq!(defaults.blocking, 1);
+        assert_eq!(defaults.reason().as_deref(), Some("1 blocking comment"));
+        assert_eq!((defaults.sending, defaults.already_published), (3, 1));
+        assert_eq!(
+            defaults.sending_line(2),
+            "Sends 2 inline comments and 1 note in the summary. 1 open comment is on GitHub \
+             already and is not sent again."
+        );
+
+        // A blocking comment that went out before no longer makes the verdict Request Changes.
+        let defaults = PublishDefaults::for_comments(&comments[..1]);
+        assert_eq!(defaults.verdict, ReviewVerdict::Comment);
+        assert_eq!(defaults.reason(), None);
+        assert_eq!(defaults.warning(ReviewVerdict::Approve), None);
+        assert_eq!(
+            defaults.sending_line(0),
+            "No comments to send: only the verdict and the summary. 1 open comment is on \
+             GitHub already and is not sent again."
+        );
+        assert_eq!(
+            PublishDefaults::for_comments(&[]).sending_line(0),
+            "No comments to send: only the verdict and the summary."
+        );
+        assert_eq!(
+            PublishDefaults::for_comments(&comments[2..3]).sending_line(1),
+            "Sends 1 inline comment."
         );
     }
 }

@@ -193,7 +193,10 @@ fn main() {
         // a window in its status bar, a headless render on stderr, so that its picture is
         // the same wherever the settings are kept.
         let mut state = if headless {
-            let state = AppState::from_config(cfg, false);
+            let mut state = AppState::from_config(cfg, false);
+            // The times of comments read against a fixed clock, so a picture does not depend
+            // on when or where it is drawn.
+            state.clock = glintdiff_core::comment_time::sample_clock();
             if let Some(notice) = state.config_paths.moved_notice() {
                 eprintln!("note: {notice}");
             }

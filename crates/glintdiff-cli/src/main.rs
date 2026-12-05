@@ -666,6 +666,7 @@ fn main() -> Result<()> {
                 include_resolved,
                 include_file_summary: true,
                 labels: comment_labels(&ConfigPaths::resolve().load().unwrap_or_default()),
+                ..ExportOptions::default()
             };
             let rendered = render_export(&ws.context, &file_pairs, &comments, &external, &opts)?;
             if let Some(out_path) = output {

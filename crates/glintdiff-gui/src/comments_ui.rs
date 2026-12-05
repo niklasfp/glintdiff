@@ -104,6 +104,17 @@ impl AppState {
         }
     }
 
+    /// `U` in the Comments tab: edits the comment under the cursor.
+    pub fn edit_cursor_comment(&mut self) {
+        match self.cursor_comment().map(|c| c.id) {
+            Some(id) => self.open_comment_editor(id),
+            None => {
+                self.status_message =
+                    Some("U edits the comment under the cursor of the Comments tab.".to_string());
+            }
+        }
+    }
+
     /// `o` in the Comments tab: reopens the comment under the cursor.
     pub fn reopen_cursor_comment(&mut self) {
         if let Some(c) = self.cursor_comment()

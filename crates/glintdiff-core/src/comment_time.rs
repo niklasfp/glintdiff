@@ -1,0 +1,268 @@
+//! When a review comment or a reply was written, and when a comment was last edited, as both
+//! apps and the Markdown export show it.
+//!
+//! Every function takes the time zone, and those that compare with the present take `now`:
+//! nothing here reads the clock. The apps pass `Utc::now()` and [`chrono::Local`] each time
+//! they draw, so a time refreshes with the next frame and no timer exists for it; tests pass
+//! a fixed instant and a fixed offset.
+
+use chrono::{DateTime, Datelike, FixedOffset, Local, TimeZone, Utc};
+
+/// Below this a time is "just now".
+const MINUTE: i64 = 60;
+/// Below this a time is minutes ago.
+const HOUR: i64 = 60 * MINUTE;
+/// Below this a time is hours ago; from here on it is a date.
+const DAY: i64 = 24 * HOUR;
+
+/// `at` in the short form a card shows: relative while recent ("just now", "5m ago",
+/// "2h ago"), then the date in `tz` ("Dec 3"), with the year when it is not the year of `now`
+/// in `tz` ("Dec 31, 2025"). A time after `now` (another machine's clock) is "just now".
+pub fn short<Tz: TimeZone>(at: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let ago = (now - at).num_seconds();
+    if ago < MINUTE {
+        return "just now".to_string();
+    }
+    if ago < HOUR {
+        return format!("{}m ago", ago / MINUTE);
+    }
+    if ago < DAY {
+        return format!("{}h ago", ago / HOUR);
+    }
+    let local = at.with_timezone(tz);
+    if local.year() == now.with_timezone(tz).year() {
+        local.format("%b %-d").to_string()
+    } else {
+        local.format("%b %-d, %Y").to_string()
+    }
+}
+
+/// `at` in full, in `tz`: "Thu, Dec 3, 2026 at 14:05". The desktop app shows it on hover.
+pub fn full<Tz: TimeZone>(at: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    at.with_timezone(tz)
+        .format("%a, %b %-d, %Y at %H:%M")
+        .to_string()
+}
+
+/// `at` as a fixed stamp in `tz`, for text that is kept: "2026-12-03 14:05". The Markdown
+/// export writes it, where a relative time would be wrong the next day.
+pub fn stamp<Tz: TimeZone>(at: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    at.with_timezone(tz).format("%Y-%m-%d %H:%M").to_string()
+}
+
+/// The times line of a comment card: when it was written and, once it has been edited, when
+/// that was ("Dec 3 · edited 5m ago").
+pub fn card_line<Tz: TimeZone>(
+    created_at: DateTime<Utc>,
+    edited_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let written = short(created_at, now, tz);
+    match edited_at {
+        Some(edited) => format!("{written} · edited {}", short(edited, now, tz)),
+        None => written,
+    }
+}
+
+/// What the desktop app shows on hover over a card's times: the full time it was written
+/// and, once edited, the full time of the edit.
+pub fn card_tooltip<Tz: TimeZone>(
+    created_at: DateTime<Utc>,
+    edited_at: Option<DateTime<Utc>>,
+    tz: &Tz,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let written = format!("Written {}", full(created_at, tz));
+    match edited_at {
+        Some(edited) => format!("{written}\nEdited {}", full(edited, tz)),
+        None => written,
+    }
+}
+
+/// Where an app reads the present and the time zone from: the system clock and the local
+/// time zone, or a fixed instant and offset for tests and headless scenes, whose pictures must
+/// not depend on when or where they are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clock {
+    #[default]
+    System,
+    Fixed {
+        now: DateTime<Utc>,
+        offset: FixedOffset,
+    },
+}
+
+impl Clock {
+    /// `now` in UTC.
+    pub fn fixed(now: DateTime<Utc>) -> Self {
+        Self::Fixed {
+            now,
+            offset: FixedOffset::east_opt(0).expect("zero is a valid offset"),
+        }
+    }
+
+    /// [`short`] for this clock.
+    pub fn short(&self, at: DateTime<Utc>) -> String {
+        match self {
+            Self::System => short(at, Utc::now(), &Local),
+            Self::Fixed { now, offset } => short(at, *now, offset),
+        }
+    }
+
+    /// [`card_line`] for this clock.
+    pub fn card_line(&self, created_at: DateTime<Utc>, edited_at: Option<DateTime<Utc>>) -> String {
+        match self {
+            Self::System => card_line(created_at, edited_at, Utc::now(), &Local),
+            Self::Fixed { now, offset } => card_line(created_at, edited_at, *now, offset),
+        }
+    }
+
+    /// [`card_tooltip`] for this clock.
+    pub fn card_tooltip(
+        &self,
+        created_at: DateTime<Utc>,
+        edited_at: Option<DateTime<Utc>>,
+    ) -> String {
+        match self {
+            Self::System => card_tooltip(created_at, edited_at, &Local),
+            Self::Fixed { offset, .. } => card_tooltip(created_at, edited_at, offset),
+        }
+    }
+
+    /// [`full`] for this clock.
+    pub fn full(&self, at: DateTime<Utc>) -> String {
+        match self {
+            Self::System => full(at, &Local),
+            Self::Fixed { offset, .. } => full(at, offset),
+        }
+    }
+}
+
+/// When the canned comments of headless scenes and tests were written
+/// ([`crate::store::sample_file_comments`] and its siblings).
+#[doc(hidden)]
+pub const SAMPLE_WRITTEN_AT: &str = "2026-12-03T09:00:00Z";
+
+/// The clock of headless scenes and tests: two hours after [`SAMPLE_WRITTEN_AT`], in UTC,
+/// so a canned comment says "2h ago" wherever and whenever it is drawn.
+#[doc(hidden)]
+pub fn sample_clock() -> Clock {
+    Clock::fixed(sample_written_at() + chrono::Duration::hours(2))
+}
+
+/// [`SAMPLE_WRITTEN_AT`] as a time.
+#[doc(hidden)]
+pub fn sample_written_at() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(SAMPLE_WRITTEN_AT)
+        .expect("a valid time")
+        .with_timezone(&Utc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn utc(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn recent_times_are_relative() {
+        let now = utc("2026-12-05T12:00:00Z");
+        let tz = Utc;
+        let ago = |d: Duration| short(now - d, now, &tz);
+        assert_eq!(ago(Duration::seconds(0)), "just now");
+        assert_eq!(ago(Duration::seconds(59)), "just now");
+        assert_eq!(ago(Duration::seconds(60)), "1m ago");
+        assert_eq!(ago(Duration::minutes(5)), "5m ago");
+        assert_eq!(
+            ago(Duration::minutes(59) + Duration::seconds(59)),
+            "59m ago"
+        );
+        assert_eq!(ago(Duration::hours(1)), "1h ago");
+        assert_eq!(ago(Duration::hours(23) + Duration::minutes(59)), "23h ago");
+        assert_eq!(ago(Duration::hours(24)), "Dec 4");
+        assert_eq!(ago(Duration::days(2)), "Dec 3");
+    }
+
+    #[test]
+    fn a_time_after_now_is_just_now() {
+        let now = utc("2026-12-05T12:00:00Z");
+        assert_eq!(short(now + Duration::hours(3), now, &Utc), "just now");
+    }
+
+    #[test]
+    fn a_date_of_another_year_carries_the_year() {
+        let now = utc("2026-01-02T12:00:00Z");
+        assert_eq!(
+            short(utc("2025-12-31T09:00:00Z"), now, &Utc),
+            "Dec 31, 2025"
+        );
+        assert_eq!(short(utc("2026-01-01T09:00:00Z"), now, &Utc), "Jan 1");
+        assert_eq!(
+            short(utc("2024-03-15T09:00:00Z"), now, &Utc),
+            "Mar 15, 2024"
+        );
+    }
+
+    #[test]
+    fn the_year_and_the_date_are_those_of_the_time_zone() {
+        // 23:30 UTC on Dec 31 is already Jan 1 two hours east, and the clock there reads Jan 3.
+        let east = FixedOffset::east_opt(2 * 3600).unwrap();
+        let now = utc("2026-01-03T00:00:00Z");
+        assert_eq!(short(utc("2025-12-31T23:30:00Z"), now, &east), "Jan 1");
+        assert_eq!(
+            short(utc("2025-12-31T23:30:00Z"), now, &Utc),
+            "Dec 31, 2025"
+        );
+        // Five hours west, the present is still in 2025, so a date of 2025 has no year.
+        let west = FixedOffset::west_opt(5 * 3600).unwrap();
+        let now = utc("2026-01-01T03:00:00Z");
+        assert_eq!(short(utc("2025-12-20T12:00:00Z"), now, &west), "Dec 20");
+        assert_eq!(
+            short(utc("2025-12-20T12:00:00Z"), now, &Utc),
+            "Dec 20, 2025"
+        );
+    }
+
+    #[test]
+    fn full_and_stamp_are_local() {
+        let east = FixedOffset::east_opt(3600).unwrap();
+        let at = utc("2026-12-03T13:05:00Z");
+        assert_eq!(full(at, &east), "Thu, Dec 3, 2026 at 14:05");
+        assert_eq!(stamp(at, &east), "2026-12-03 14:05");
+    }
+
+    #[test]
+    fn a_card_says_when_it_was_written_and_edited() {
+        let now = utc("2026-12-05T12:00:00Z");
+        let created = utc("2026-12-03T09:00:00Z");
+        assert_eq!(card_line(created, None, now, &Utc), "Dec 3");
+        assert_eq!(
+            card_line(created, Some(now - Duration::minutes(5)), now, &Utc),
+            "Dec 3 · edited 5m ago"
+        );
+        assert_eq!(
+            card_tooltip(created, Some(utc("2026-12-05T11:55:00Z")), &Utc),
+            "Written Thu, Dec 3, 2026 at 09:00\nEdited Sat, Dec 5, 2026 at 11:55"
+        );
+    }
+}
