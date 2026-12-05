@@ -1432,7 +1432,7 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     for (label, tab) in labels {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(label, tab_style(tab)));
-        let width = label.chars().count() as u16;
+        let width = unicode_width::UnicodeWidthStr::width(label) as u16;
         let at = x.saturating_add(1);
         let right = tabs_area.right().min(at.saturating_add(width));
         if at < right {

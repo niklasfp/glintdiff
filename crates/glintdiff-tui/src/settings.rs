@@ -719,7 +719,7 @@ pub fn render_settings_overlay(
             ));
         }
         label.push(' ');
-        let width = label.chars().count() as u16;
+        let width = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
         let right = v_chunks[0].right().min(x.saturating_add(width));
         if x < right {
             model.hits.add(
