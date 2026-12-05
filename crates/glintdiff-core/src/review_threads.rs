@@ -58,20 +58,37 @@ impl Unplaced {
     }
 }
 
-/// Where `thread` goes in `diff`, the diff of its file. See the module documentation for the
-/// rules.
+/// How many lines, up to and including a thread's line, are compared with the diff before a
+/// thread is put on it.
+const MATCH_LINES: usize = 4;
+
+/// Where `thread` goes in `diff`, the diff of its file.
+///
+/// The lines that end the host's diff hunk of the thread (up to [`MATCH_LINES`], on the
+/// thread's side) are compared with the lines of the diff that end at the thread's line. An
+/// outdated thread goes on the line it was written on only when they read the same and at
+/// least one of them says something (not only blanks and punctuation: a `}` or an empty line
+/// is found anywhere); a current thread goes on its line unless they read differently.
 pub fn place_in_diff(thread: &PrReviewThread, diff: &FileDiff) -> ThreadPlace {
-    let expected = thread.diff_hunk.as_deref().and_then(hunk_last_line);
+    let matched = |line: u32| {
+        thread
+            .diff_hunk
+            .as_deref()
+            .map_or(HunkMatch::Unknown, |hunk| {
+                compare_hunk(hunk, diff, thread.side, line)
+            })
+    };
     if thread.is_outdated {
-        let placed = thread.original_line.and_then(|line| {
-            let text = line_text(diff, thread.side, line)?;
-            // Without the text it was written on, the line cannot be told from another one.
-            (Some(text) == expected).then_some(ThreadPlace::Line {
+        let placed = thread.original_line.filter(|&line| {
+            line_text(diff, thread.side, line).is_some() && matched(line) == HunkMatch::Same
+        });
+        return match placed {
+            Some(line) => ThreadPlace::Line {
                 side: thread.side,
                 line,
-            })
-        });
-        return placed.unwrap_or(ThreadPlace::Unplaced(Unplaced::Outdated));
+            },
+            None => ThreadPlace::Unplaced(Unplaced::Outdated),
+        };
     }
     let Some(line) = thread.line else {
         return match thread.original_line {
@@ -80,16 +97,80 @@ pub fn place_in_diff(thread: &PrReviewThread, diff: &FileDiff) -> ThreadPlace {
             None => ThreadPlace::File,
         };
     };
-    match line_text(diff, thread.side, line) {
-        None => ThreadPlace::Unplaced(Unplaced::LineNotInDiff),
-        Some(text) if expected.is_some_and(|e| e != text) => {
-            ThreadPlace::Unplaced(Unplaced::LineChanged)
-        }
-        Some(_) => ThreadPlace::Line {
+    if line_text(diff, thread.side, line).is_none() {
+        return ThreadPlace::Unplaced(Unplaced::LineNotInDiff);
+    }
+    match matched(line) {
+        HunkMatch::Differs => ThreadPlace::Unplaced(Unplaced::LineChanged),
+        HunkMatch::Same | HunkMatch::Unknown => ThreadPlace::Line {
             side: thread.side,
             line,
         },
     }
+}
+
+/// What comparing a thread's diff hunk with the diff says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HunkMatch {
+    /// The lines read the same, and one of them says something.
+    Same,
+    /// A line reads differently.
+    Differs,
+    /// Nothing to tell by: no hunk, no line of it in the diff, or only lines that could be
+    /// anywhere.
+    Unknown,
+}
+
+/// Compares the last lines of `hunk` on `side` with the lines of `diff` that end at `line`,
+/// as far as the diff shows them.
+fn compare_hunk(hunk: &str, diff: &FileDiff, side: DiffSide, line: u32) -> HunkMatch {
+    let tail = hunk_tail(hunk, side);
+    let mut says_something = false;
+    let mut compared = 0;
+    for (back, expected) in tail.iter().rev().enumerate() {
+        let Some(n) = line.checked_sub(back as u32).filter(|&n| n > 0) else {
+            break;
+        };
+        // A line the diff does not show ends the comparison; what was compared counts.
+        let Some(text) = line_text(diff, side, n) else {
+            break;
+        };
+        if text != *expected {
+            return HunkMatch::Differs;
+        }
+        compared += 1;
+        says_something |= text.chars().any(char::is_alphanumeric);
+    }
+    if compared > 0 && says_something {
+        HunkMatch::Same
+    } else {
+        HunkMatch::Unknown
+    }
+}
+
+/// The last [`MATCH_LINES`] lines of a diff hunk as the host shows it that are lines of
+/// `side`, without their `+`, `-` or space: the last of them is the line a comment was
+/// written on.
+fn hunk_tail(hunk: &str, side: DiffSide) -> Vec<&str> {
+    let mut lines: Vec<&str> = hunk
+        .lines()
+        .filter(|l| !l.starts_with("@@") && !l.starts_with('\\'))
+        .filter_map(|l| {
+            let (mark, text) = match l.chars().next() {
+                Some(c @ ('+' | '-' | ' ')) => (c, &l[1..]),
+                // An empty context line can lose its space on the way.
+                _ => (' ', l),
+            };
+            let on_side = match side {
+                DiffSide::New => mark != '-',
+                DiffSide::Old => mark != '+',
+            };
+            on_side.then(|| text.trim_end_matches('\r'))
+        })
+        .collect();
+    let skip = lines.len().saturating_sub(MATCH_LINES);
+    lines.drain(..skip);
+    lines
 }
 
 /// The text of line `line` of `side` in `diff`, when the diff shows it.
@@ -101,20 +182,6 @@ fn line_text(diff: &FileDiff, side: DiffSide, line: u32) -> Option<&str> {
         };
         (n == Some(line)).then(|| l.content.trim_end_matches(['\n', '\r']))
     })
-}
-
-/// The text of the last line of a diff hunk as the host shows it, without its `+`, `-` or
-/// space: the line a comment was written on.
-fn hunk_last_line(hunk: &str) -> Option<&str> {
-    let last = hunk.lines().rev().find(|l| !l.starts_with('\\'))?;
-    if last.starts_with("@@") {
-        return None;
-    }
-    let text = last
-        .strip_prefix(['+', '-', ' '])
-        .unwrap_or(last)
-        .trim_end_matches('\r');
-    Some(text)
 }
 
 /// Where a thread is, as one line of text: `src/lib.rs:12`, `src/lib.rs:12 (old)`,
@@ -361,6 +428,37 @@ mod tests {
             ThreadPlace::Line {
                 side: DiffSide::Old,
                 line: 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_line_that_could_be_anywhere_is_not_enough_to_place_an_outdated_thread() {
+        let old = "fn a() {\n    one();\n}\n\nfn b() {\n    two();\n}\n";
+        let new = "fn a() {\n    one();\n}\n\nfn b() {\n    three();\n}\n";
+        let diff = compute_file_diff("src/a.rs", None, old, new, &DiffOptions::default());
+        let mut t = thread(None);
+        t.is_outdated = true;
+        // Written on a `}` (new line 7) whose lines above read otherwise now.
+        t.original_line = Some(7);
+        t.diff_hunk = Some("@@ -5,3 +5,3 @@\n fn b() {\n+    four();\n }".into());
+        assert_eq!(
+            place_in_diff(&t, &diff),
+            ThreadPlace::Unplaced(Unplaced::Outdated)
+        );
+        // Only the `}` to go by: nothing says it is this one.
+        t.diff_hunk = Some("@@ -7 +7 @@\n }".into());
+        assert_eq!(
+            place_in_diff(&t, &diff),
+            ThreadPlace::Unplaced(Unplaced::Outdated)
+        );
+        // The `}` under the lines it was written under.
+        t.diff_hunk = Some("@@ -5,3 +5,3 @@\n fn b() {\n+    three();\n }".into());
+        assert_eq!(
+            place_in_diff(&t, &diff),
+            ThreadPlace::Line {
+                side: DiffSide::New,
+                line: 7
             }
         );
     }
