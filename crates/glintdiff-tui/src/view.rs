@@ -457,6 +457,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         frame,
         &t,
         border_track(area, inner),
+        t.border_style(active),
         model.nav_rows.len(),
         height,
         model.nav_scroll,
@@ -800,6 +801,7 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         frame,
         &t,
         border_track(area, inner),
+        t.border_style(active),
         model.diff_rows.len(),
         height,
         model.diff_scroll,
@@ -1604,7 +1606,15 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
         }
     }
     frame.render_widget(Paragraph::new(visible).style(t.panel_style()), body);
-    render_scrollbar(frame, &t, border_track(area, body), total, viewport, scroll);
+    render_scrollbar(
+        frame,
+        &t,
+        border_track(area, body),
+        t.border_style(active),
+        total,
+        viewport,
+        scroll,
+    );
 }
 
 fn render_footer(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
@@ -1834,6 +1844,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 frame,
                 t,
                 border_track(popup, list_area),
+                Style::default().fg(t.border_focus),
                 options.len(),
                 visible_h,
                 scroll,
@@ -1892,6 +1903,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 frame,
                 t,
                 border_track(popup, list_area),
+                Style::default().fg(t.border_focus),
                 items.len(),
                 visible_h,
                 scroll,
@@ -2093,6 +2105,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 frame,
                 t,
                 border_track(popup, list_area),
+                Style::default().fg(t.border_focus),
                 matches.len(),
                 visible_h,
                 scroll,
@@ -2243,10 +2256,15 @@ pub(crate) fn border_track(block_area: Rect, content: Rect) -> Rect {
 
 /// Draws a vertical scrollbar on `track` when `total` rows do not fit in `viewport`.
 /// Costs one column of cells, independent of `total`.
+///
+/// The track runs on the right border of a block, so it is drawn in `border`, the style of
+/// that border: the ring of a pane that has the keyboard stays whole, and only the thumb,
+/// a block where the border has a line, stands out of it.
 pub(crate) fn render_scrollbar(
     frame: &mut Frame<'_>,
     t: &TuiTheme,
     track: Rect,
+    border: Style,
     total: usize,
     viewport: usize,
     scroll: usize,
@@ -2259,17 +2277,12 @@ pub(crate) fn render_scrollbar(
     let mut state = ScrollbarState::new(max_scroll + 1)
         .position(scroll.min(max_scroll))
         .viewport_content_length(viewport);
-    let (track_style, thumb_style) = if t.no_color {
-        (
-            Style::default().add_modifier(Modifier::DIM),
-            Style::default(),
-        )
+    let thumb_style = if t.no_color {
+        Style::default().add_modifier(Modifier::BOLD)
     } else {
-        (
-            Style::default().fg(t.border),
-            Style::default().fg(t.border_focus),
-        )
+        Style::default().fg(t.border_focus)
     };
+    let track_style = border;
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None)

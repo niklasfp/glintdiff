@@ -10633,3 +10633,75 @@ fn a_click_on_a_settings_section_opens_it() {
     };
     assert_eq!(st.section, glintdiff_tui::SettingsSection::Editor);
 }
+
+#[test]
+fn a_scrollbar_keeps_the_focus_ring_of_its_pane_whole() {
+    use ratatui::style::Modifier;
+
+    let dir = setup_overflowing_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let (width, height) = (120u16, 30u16);
+    // The main pane's right border: its top corner is on the first row under the header, its
+    // bottom corner on the row above the status line.
+    let x = width - 1;
+    let rows = 2..height - 2;
+    for (theme, support) in [
+        ("dark", ColorSupport::TrueColor),
+        ("light", ColorSupport::TrueColor),
+        ("black", ColorSupport::TrueColor),
+        ("dark", ColorSupport::NoColor),
+    ] {
+        let mut model = AppModel::from_workspace_with_theme(
+            &ws,
+            AppConfig::default(),
+            None,
+            Some(theme.to_string()),
+            true,
+            support,
+            &ConfigPaths::default(),
+        )
+        .unwrap();
+        model.inspector_open = false;
+        select_changed_row(&mut model, &mut ws, "src/aaa_long.rs");
+        let t = model.tui_theme.clone();
+
+        for focus in [FocusPane::Diff, FocusPane::Files] {
+            model.focus = focus;
+            let buf = draw(&mut model, width, height);
+            let thumb = thumb_rows(&buf, x);
+            assert!(!thumb.is_empty(), "{theme}: the long file has a scrollbar");
+            let ring = t.border_style(focus == FocusPane::Diff);
+            for y in rows.clone().filter(|y| !thumb.contains(y)) {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.symbol(), "│", "{theme} {support:?} row {y}");
+                if t.no_color {
+                    let wanted = if focus == FocusPane::Diff {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::DIM
+                    };
+                    assert!(
+                        cell.modifier.contains(wanted),
+                        "{theme} {support:?} {focus:?} row {y}: {:?}",
+                        cell.modifier
+                    );
+                } else {
+                    assert_eq!(
+                        Some(cell.fg),
+                        ring.fg,
+                        "{theme} {focus:?} row {y}: the track is the pane's border"
+                    );
+                }
+            }
+            // The thumb stands out of the ring by its glyph, and of a plain border by its
+            // colour too.
+            for y in thumb {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.symbol(), "█");
+                if !t.no_color {
+                    assert_eq!(cell.fg, t.border_focus, "{theme} row {y}");
+                }
+            }
+        }
+    }
+}

@@ -789,6 +789,7 @@ pub fn render_settings_overlay(
         frame,
         t,
         border_track(popup, v_chunks[1]),
+        Style::default().fg(t.border_focus),
         total_lines,
         visible_height,
         scroll_offset,
