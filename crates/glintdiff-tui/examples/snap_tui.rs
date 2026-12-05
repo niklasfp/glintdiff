@@ -564,7 +564,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_config();
             model.comment_labels = model.config.comments.labels();
             let _ = update(&mut model, Msg::OpenSettings);
-            for _ in 0..4 {
+            for _ in 0..3 {
                 let _ = update(&mut model, Msg::OverlayTab);
             }
             for _ in 0..6 {

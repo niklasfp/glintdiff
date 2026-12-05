@@ -13,15 +13,14 @@ use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
 use glintdiff_core::autolink_settings::{self, PatternChange, PatternField, PatternForm};
 use glintdiff_core::comment_label_settings::{self, LabelForm};
 use glintdiff_core::config::{
-    ANIMATION_SPEED_PRESETS, AnimationConfig, AppConfig, MAX_CONTEXT_LINES,
-    MAX_SIDE_BY_SIDE_MIN_COLS, MIN_CONTEXT_LINES, MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus,
-    ValidationIssue,
+    AppConfig, MAX_CONTEXT_LINES, MAX_SIDE_BY_SIDE_MIN_COLS, MIN_CONTEXT_LINES,
+    MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus, ValidationIssue,
 };
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::preview::PreviewClass;
 use glintdiff_core::provider_setup::{ProviderKind, ProviderSetups, SetupField};
 use glintdiff_core::settings_changes::{
-    ChangeTracker, Section, SettingId, SettingState, SettingsChanges,
+    ChangeTracker, Counts, Section, SettingId, SettingState, SettingsChanges,
 };
 
 use crate::state::AppModel;
@@ -41,7 +40,6 @@ pub enum SettingsSection {
     #[default]
     Appearance,
     Fonts,
-    Animations,
     Diff,
     /// Comment labels: the built-in ones, read-only, and the custom ones of the draft.
     Comments,
@@ -53,10 +51,9 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Fonts,
-        Self::Animations,
         Self::Diff,
         Self::Comments,
         Self::Editor,
@@ -69,7 +66,6 @@ impl SettingsSection {
         match self {
             Self::Appearance => "Appearance & UI",
             Self::Fonts => "Fonts",
-            Self::Animations => "Animations & Motion",
             Self::Diff => "Diff & Navigation",
             Self::Comments => comment_label_settings::SECTION_LABEL,
             Self::Editor => "Editor Handoff",
@@ -83,7 +79,6 @@ impl SettingsSection {
         match self {
             Self::Appearance => "Appearance",
             Self::Fonts => "Fonts",
-            Self::Animations => "Motion",
             Self::Diff => "Diff",
             Self::Comments => comment_label_settings::SECTION_SHORT_LABEL,
             Self::Editor => "Editor",
@@ -107,7 +102,6 @@ impl SettingsSection {
         match self {
             Self::Appearance => Section::Appearance,
             Self::Fonts => Section::Fonts,
-            Self::Animations => Section::Animations,
             Self::Diff => Section::Diff,
             Self::Comments => Section::Comments,
             Self::Editor => Section::Editor,
@@ -120,8 +114,7 @@ impl SettingsSection {
     pub fn next(self) -> Self {
         match self {
             Self::Appearance => Self::Fonts,
-            Self::Fonts => Self::Animations,
-            Self::Animations => Self::Diff,
+            Self::Fonts => Self::Diff,
             Self::Diff => Self::Comments,
             Self::Comments => Self::Editor,
             Self::Editor => Self::Providers,
@@ -137,8 +130,7 @@ impl SettingsSection {
             Self::Assistant => Self::Patterns,
             Self::Patterns => Self::Providers,
             Self::Fonts => Self::Appearance,
-            Self::Animations => Self::Fonts,
-            Self::Diff => Self::Animations,
+            Self::Diff => Self::Fonts,
             Self::Comments => Self::Diff,
             Self::Editor => Self::Comments,
             Self::Providers => Self::Editor,
@@ -247,7 +239,6 @@ impl SettingsOverlayState {
         match self.section {
             SettingsSection::Appearance => 3,
             SettingsSection::Fonts => glintdiff_core::font_settings::font_row_count(),
-            SettingsSection::Animations => 7,
             SettingsSection::Diff => 4 + PreviewClass::ALL.len(),
             SettingsSection::Comments => labels::row_count(&self.draft.comments),
             SettingsSection::Editor => 1,
@@ -301,15 +292,6 @@ impl SettingsOverlayState {
 
     /// The setting shown at `index` of the active section.
     pub fn setting_at(&self, index: usize) -> Option<SettingId> {
-        const ANIMATIONS: [SettingId; 7] = [
-            SettingId::AnimationMode,
-            SettingId::AnimationSpeed,
-            SettingId::PanelTransitions,
-            SettingId::ModalTransitions,
-            SettingId::SmoothScroll,
-            SettingId::LandingHighlight,
-            SettingId::TuiSpinners,
-        ];
         const DIFF: [SettingId; 7] = [
             SettingId::ContextLines,
             SettingId::IgnoreWhitespace,
@@ -330,7 +312,6 @@ impl SettingsOverlayState {
             SettingsSection::Fonts => glintdiff_core::font_settings::font_rows()
                 .nth(index)
                 .map(|(role, field)| SettingId::Font(role, field)),
-            SettingsSection::Animations => ANIMATIONS.get(index).copied(),
             SettingsSection::Diff => DIFF.get(index).copied(),
             // The list is one setting: its change marker is on the Add row, the last.
             SettingsSection::Comments => (index + 1 == labels::row_count(&self.draft.comments))
@@ -416,40 +397,6 @@ impl SettingsOverlayState {
                     !self.draft.ui.remember_recent_repositories;
             }
             (SettingsSection::Fonts, idx) => fonts::step(&mut self.draft.ui.fonts, idx, delta),
-            (SettingsSection::Animations, 0) => {
-                self.draft.ui.animations.mode = if delta >= 0 {
-                    self.draft.ui.animations.mode.next()
-                } else {
-                    self.draft.ui.animations.mode.prev()
-                };
-            }
-            (SettingsSection::Animations, 1) => {
-                let cur = self.draft.ui.animations.clamped_speed_scale();
-                let mut idx = ANIMATION_SPEED_PRESETS
-                    .iter()
-                    .position(|(_, v)| (cur - *v).abs() < 0.05)
-                    .unwrap_or(2) as i32;
-                idx = (idx + delta).clamp(0, (ANIMATION_SPEED_PRESETS.len() - 1) as i32);
-                self.draft.ui.animations.speed_scale = ANIMATION_SPEED_PRESETS[idx as usize].1;
-            }
-            (SettingsSection::Animations, 2) => {
-                self.draft.ui.animations.panel_transitions =
-                    !self.draft.ui.animations.panel_transitions;
-            }
-            (SettingsSection::Animations, 3) => {
-                self.draft.ui.animations.modal_transitions =
-                    !self.draft.ui.animations.modal_transitions;
-            }
-            (SettingsSection::Animations, 4) => {
-                self.draft.ui.animations.smooth_scroll = !self.draft.ui.animations.smooth_scroll;
-            }
-            (SettingsSection::Animations, 5) => {
-                self.draft.ui.animations.landing_highlight =
-                    !self.draft.ui.animations.landing_highlight;
-            }
-            (SettingsSection::Animations, 6) => {
-                self.draft.ui.animations.tui_spinners = !self.draft.ui.animations.tui_spinners;
-            }
             (SettingsSection::Diff, 0) => {
                 let cur = self.draft.diff.context_lines as i32;
                 let next = (cur + delta).clamp(MIN_CONTEXT_LINES as i32, MAX_CONTEXT_LINES as i32);
@@ -512,7 +459,7 @@ impl SettingsOverlayState {
                 Some(_) => self.step_field(model, 1),
                 None => {}
             },
-            SettingsSection::Appearance | SettingsSection::Animations | SettingsSection::Diff => {
+            SettingsSection::Appearance | SettingsSection::Diff => {
                 self.step_field(model, 1);
             }
             SettingsSection::Fonts => {
@@ -602,12 +549,28 @@ impl SettingsOverlayState {
         }
     }
 
+    /// Puts every setting this modal shows back to its default. `[ui.animations]` is
+    /// the desktop app's and has no rows here, so it keeps what the draft has.
     pub fn reset_to_defaults(&mut self, model: &AppModel) {
+        let animations = std::mem::take(&mut self.draft.ui.animations);
         self.draft = AppConfig::default();
+        self.draft.ui.animations = animations;
         self.providers = ProviderSetups::from_config(&self.draft);
         self.clamp_field_index();
         self.revalidate(model);
     }
+}
+
+/// The counts of the sections this modal shows. `[ui.animations]` is the desktop app's and
+/// has no rows here, so a value it has in the file is not counted as a change.
+fn shown_total(changes: &SettingsChanges<'_>) -> Counts {
+    SettingsSection::ALL
+        .iter()
+        .map(|section| changes.counts(section.changes_section()))
+        .fold(Counts::default(), |sum, counts| Counts {
+            modified: sum.modified + counts.modified,
+            unsaved: sum.unsaved + counts.unsaved,
+        })
 }
 
 /// Marks the row under the cursor, in the second cell of a row. The first cell is the
@@ -653,7 +616,7 @@ pub fn render_settings_overlay(
     frame.render_widget(Clear, popup);
 
     let changes = settings.changes();
-    let total = changes.total();
+    let total = shown_total(&changes);
     let dirty_tag = if total.unsaved > 0 {
         format!(" [{} unsaved]", total.unsaved)
     } else {
@@ -872,7 +835,7 @@ pub fn render_settings_overlay(
             // Counts and keys come first so a narrow terminal cuts off the path, not them.
             Line::from(vec![
                 Span::styled(
-                    format!(" {}", changes.summary()),
+                    format!(" {}", total.summary()),
                     Style::default().fg(if total.unsaved > 0 { t.warn } else { t.muted }),
                 ),
                 Span::styled(
@@ -1067,56 +1030,6 @@ fn build_section_lines<'a>(
             }
         }
         SettingsSection::Fonts => fonts::push_lines(&mut lines, &draft.ui.fonts, t, &field_row),
-        SettingsSection::Animations => {
-            let anim = &draft.ui.animations;
-            let speed_val = format!(
-                "{} ({:.1}×)",
-                AnimationConfig::speed_preset_label(anim.clamped_speed_scale()),
-                anim.clamped_speed_scale()
-            );
-            lines.push(field_row(
-                0,
-                "Master animation mode",
-                anim.mode.label().to_string(),
-                "Auto follows OS Reduce Motion",
-            ));
-            lines.push(field_row(
-                1,
-                "Transition speed",
-                speed_val,
-                "Instant / Fast / Normal / Relaxed / Slow",
-            ));
-            lines.push(field_row(
-                2,
-                "Panel transitions",
-                bool_badge(anim.panel_transitions),
-                "navigator & side panel open/close",
-            ));
-            lines.push(field_row(
-                3,
-                "Modal & popover transitions",
-                bool_badge(anim.modal_transitions),
-                "palette, composer, theme picker",
-            ));
-            lines.push(field_row(
-                4,
-                "Smooth scroll & jump glide",
-                bool_badge(anim.smooth_scroll),
-                "wheel glide & jump-to-line",
-            ));
-            lines.push(field_row(
-                5,
-                "Landing-line highlight fade",
-                bool_badge(anim.landing_highlight),
-                "flash target line on jump",
-            ));
-            lines.push(field_row(
-                6,
-                "TUI animated indicators",
-                bool_badge(anim.tui_spinners),
-                "sync/loading spinners",
-            ));
-        }
         SettingsSection::Diff => {
             lines.push(field_row(
                 0,

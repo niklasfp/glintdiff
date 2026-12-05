@@ -77,7 +77,6 @@ pub enum SettingId {
     ModalTransitions,
     SmoothScroll,
     LandingHighlight,
-    TuiSpinners,
     ContextLines,
     IgnoreWhitespace,
     SoftWrap,
@@ -96,7 +95,7 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 19] = [
+const PLAIN_SETTINGS: [SettingId; 18] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
@@ -106,7 +105,6 @@ const PLAIN_SETTINGS: [SettingId; 19] = [
     SettingId::ModalTransitions,
     SettingId::SmoothScroll,
     SettingId::LandingHighlight,
-    SettingId::TuiSpinners,
     SettingId::ContextLines,
     SettingId::IgnoreWhitespace,
     SettingId::SoftWrap,
@@ -128,8 +126,7 @@ impl SettingId {
             | Self::PanelTransitions
             | Self::ModalTransitions
             | Self::SmoothScroll
-            | Self::LandingHighlight
-            | Self::TuiSpinners => Section::Animations,
+            | Self::LandingHighlight => Section::Animations,
             Self::ContextLines
             | Self::IgnoreWhitespace
             | Self::SoftWrap
@@ -163,7 +160,6 @@ impl fmt::Display for SettingId {
             Self::ModalTransitions => "ui.animations.modal_transitions",
             Self::SmoothScroll => "ui.animations.smooth_scroll",
             Self::LandingHighlight => "ui.animations.landing_highlight",
-            Self::TuiSpinners => "ui.animations.tui_spinners",
             Self::ContextLines => "diff.context_lines",
             Self::IgnoreWhitespace => "diff.ignore_whitespace",
             Self::SoftWrap => "diff.soft_wrap",
@@ -344,6 +340,11 @@ impl Counts {
         self.modified + self.unsaved
     }
 
+    /// Header summary, e.g. `3 modified · 2 unsaved`.
+    pub fn summary(self) -> String {
+        format!("{} modified · {} unsaved", self.modified, self.unsaved)
+    }
+
     fn add(&mut self, state: SettingState) {
         match state {
             SettingState::Default => {}
@@ -407,8 +408,7 @@ impl<'a> SettingsChanges<'a> {
 
     /// Header summary, e.g. `3 modified · 2 unsaved`.
     pub fn summary(&self) -> String {
-        let total = self.total();
-        format!("{} modified · {} unsaved", total.modified, total.unsaved)
+        self.total().summary()
     }
 }
 
@@ -754,7 +754,6 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         SettingId::ModalTransitions => anim_a.modal_transitions == anim_b.modal_transitions,
         SettingId::SmoothScroll => anim_a.smooth_scroll == anim_b.smooth_scroll,
         SettingId::LandingHighlight => anim_a.landing_highlight == anim_b.landing_highlight,
-        SettingId::TuiSpinners => anim_a.tui_spinners == anim_b.tui_spinners,
         SettingId::ContextLines => a.diff.context_lines == b.diff.context_lines,
         SettingId::IgnoreWhitespace => a.diff.ignore_whitespace == b.diff.ignore_whitespace,
         SettingId::SoftWrap => a.diff.soft_wrap == b.diff.soft_wrap,
@@ -875,7 +874,6 @@ fn copy_setting(
         SettingId::ModalTransitions => anim.modal_transitions = from_anim.modal_transitions,
         SettingId::SmoothScroll => anim.smooth_scroll = from_anim.smooth_scroll,
         SettingId::LandingHighlight => anim.landing_highlight = from_anim.landing_highlight,
-        SettingId::TuiSpinners => anim.tui_spinners = from_anim.tui_spinners,
         SettingId::ContextLines => draft.diff.context_lines = from.diff.context_lines,
         SettingId::IgnoreWhitespace => draft.diff.ignore_whitespace = from.diff.ignore_whitespace,
         SettingId::SoftWrap => draft.diff.soft_wrap = from.diff.soft_wrap,
@@ -946,7 +944,6 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
         SettingId::ModalTransitions => on_off(anim.modal_transitions),
         SettingId::SmoothScroll => on_off(anim.smooth_scroll),
         SettingId::LandingHighlight => on_off(anim.landing_highlight),
-        SettingId::TuiSpinners => on_off(anim.tui_spinners),
         SettingId::ContextLines => format!("{} lines", config.diff.context_lines),
         SettingId::IgnoreWhitespace => on_off(config.diff.ignore_whitespace),
         SettingId::SoftWrap => on_off(config.diff.soft_wrap),
@@ -1112,8 +1109,8 @@ mod tests {
         assert_lifecycle(SettingId::RememberRecent, |d, _| {
             d.ui.remember_recent_repositories = false
         });
-        assert_lifecycle(SettingId::TuiSpinners, |d, _| {
-            d.ui.animations.tui_spinners = false
+        assert_lifecycle(SettingId::SmoothScroll, |d, _| {
+            d.ui.animations.smooth_scroll = false
         });
         // enum
         assert_lifecycle(SettingId::AnimationMode, |d, _| {

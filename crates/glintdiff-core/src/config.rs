@@ -236,7 +236,8 @@ impl AnimationMode {
     }
 }
 
-/// Animation & motion preferences (`[ui.animations]`).
+/// Animation & motion preferences (`[ui.animations]`) of the desktop app; the terminal app
+/// has no animations. Keys it no longer has (`tui_spinners`) are ignored when read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnimationConfig {
@@ -253,8 +254,6 @@ pub struct AnimationConfig {
     pub smooth_scroll: bool,
     /// Landing-line highlight fade/flash on code navigation jumps.
     pub landing_highlight: bool,
-    /// TUI animated indicators (e.g. sync/loading spinners).
-    pub tui_spinners: bool,
 }
 
 impl Default for AnimationConfig {
@@ -266,7 +265,6 @@ impl Default for AnimationConfig {
             modal_transitions: true,
             smooth_scroll: true,
             landing_highlight: true,
-            tui_spinners: true,
         }
     }
 }
@@ -1967,6 +1965,25 @@ bearer_token_env = "ATLASSIAN_MCP_TOKEN"
     }
 
     #[test]
+    fn a_config_file_with_the_removed_tui_spinners_key_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        for value in ["true", "false"] {
+            let path = dir.path().join(format!("config-{value}.toml"));
+            std::fs::write(
+                &path,
+                format!(
+                    "[ui.animations]\nmode = \"off\"\nsmooth_scroll = false\ntui_spinners = {value}\n"
+                ),
+            )
+            .unwrap();
+            let cfg = AppConfig::load_from(&path).expect("loads with the old key");
+            assert_eq!(cfg.ui.animations.mode, AnimationMode::Off);
+            assert!(!cfg.ui.animations.smooth_scroll);
+            assert!(cfg.ui.animations.panel_transitions);
+        }
+    }
+
+    #[test]
     fn animation_config_defaults_and_reduced_motion_resolution() {
         let anim = AnimationConfig::default();
         assert_eq!(anim.mode, AnimationMode::Auto);
@@ -1975,7 +1992,6 @@ bearer_token_env = "ATLASSIAN_MCP_TOKEN"
         assert!(anim.modal_transitions);
         assert!(anim.smooth_scroll);
         assert!(anim.landing_highlight);
-        assert!(anim.tui_spinners);
 
         // Auto follows OS reduced motion.
         assert!(!anim.is_reduced_motion(false));

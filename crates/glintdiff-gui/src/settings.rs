@@ -294,7 +294,7 @@ const EDITOR_KEYWORDS: &str =
 const ENTRY_KEYWORDS: &str = "config file entries custom theme overrides mcp server";
 
 /// Animation rows in display order, with their search text.
-const ANIMATION_ROWS: [(SettingId, &str); 7] = [
+const ANIMATION_ROWS: [(SettingId, &str); 6] = [
     (
         SettingId::AnimationMode,
         "animations motion master mode auto on off reduce reduced accessibility",
@@ -318,10 +318,6 @@ const ANIMATION_ROWS: [(SettingId, &str); 7] = [
     (
         SettingId::LandingHighlight,
         "animations motion landing line highlight fade flash",
-    ),
-    (
-        SettingId::TuiSpinners,
-        "animations motion tui animated indicators spinners loading",
     ),
 ];
 
@@ -1483,28 +1479,6 @@ fn append_animations_groups(
             ),
         ));
     }
-    if shows(6) {
-        effect_rows.push(marks.wrap(
-            SettingId::TuiSpinners,
-            "settings-anim-tui",
-            theme,
-            kit,
-            switch_row(
-                "settings-anim-tui",
-                "TUI animated indicators",
-                "Animated sync and loading spinners in the terminal UI",
-                anim.tui_spinners,
-                theme,
-                kit,
-                move |st| {
-                    st.settings.draft.ui.animations.tui_spinners =
-                        !st.settings.draft.ui.animations.tui_spinners;
-                    st.apply_settings_live_preview(system_dark);
-                },
-            ),
-        ));
-    }
-
     if !effect_rows.is_empty() {
         body = body.child(settings_group("Granular Effects", effect_rows, theme, kit));
     }
