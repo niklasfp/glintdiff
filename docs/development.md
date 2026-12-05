@@ -328,10 +328,12 @@ The crash guard (`glintdiff-core::crash`) has no switch or environment variable 
 
 The screenshots under `assets/screenshots/`, the README hero (`assets/hero.png`, 1600×900) and
 the GitHub social preview (`assets/social-preview.png`, 1280×640) are rendered, not captured by
-hand. One command redraws all of them:
+hand. One command redraws the screenshots, and the same command with `--hero` redraws the hero
+and the social preview:
 
 ```bash
 tools/screenshots/render.sh
+tools/screenshots/render.sh --hero
 ```
 
 - **The demo repository.** `snap_tui --demo-repo <DIR>` builds a small repository in a new
@@ -345,14 +347,14 @@ tools/screenshots/render.sh
   cells, the desktop windows at 1320×820 and scale 2. To add one, add a line to the script.
 - **The hero and the social preview** are one page, `assets/hero.html`: the app icon
   (`assets/glintdiff-icon.svg`), the name, and two of the screenshots, laid out for the window
-  size it is drawn at. `tools/screenshots/render.sh --no-screenshots` redraws only these two.
-- **What it needs.** cargo, git, what `svg-png.sh` needs for the terminal frames (see
-  [Headless rendering](#headless-rendering)), and a Chromium-based browser (Chrome, Chromium
-  or Edge) for its headless mode, which draws the hero page. Set `CHROME` to the executable
-  when the script does not find one. Nothing here runs in `cargo test` or CI.
+  size it is drawn at, from the screenshots already in `assets/screenshots/`. A new social
+  preview has to be uploaded by hand under the repository's Settings → Social preview.
+- **What it needs.** cargo, git and what `svg-png.sh` needs for the terminal frames (see
+  [Headless rendering](#headless-rendering)). `--hero` needs a Chromium-based browser (Chrome,
+  Chromium or Edge) for its headless mode instead. Set `CHROME` to the executable when the
+  script does not find one. Nothing here runs in `cargo test` or CI.
 
-When the images have to be redrawn, and what to do with a new social preview, is a rule in
-[AGENTS.md](../AGENTS.md#documentation).
+When the images have to be redrawn is a rule in [AGENTS.md](../AGENTS.md#documentation).
 
 
 ## Packaging the macOS app bundle
