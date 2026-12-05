@@ -554,7 +554,8 @@ impl<'a> ReviewTools<'a> {
             .ws
             .load_source_file(&path, false)
             .map_err(|e| e.to_string())?;
-        if source.blob.bytes.is_none() && changed.is_empty() {
+        // A file over the load limit was not read, which is not a file that is missing.
+        if source.blob.bytes.is_none() && !source.blob.truncated && changed.is_empty() {
             return Err(format!("'{path}' does not exist in this repository"));
         }
         let symbols: Vec<Value> = source
@@ -1256,6 +1257,19 @@ mod tests {
             .unwrap();
         assert_eq!(proposals[0].anchor_kind, AnchorKind::File);
         assert_eq!(proposals[0].start_line, None);
+    }
+
+    #[test]
+    fn the_symbols_of_a_file_over_the_load_limit_are_none_rather_than_missing() {
+        let (dir, ws) = fixture();
+        let big = "// filler line\n".repeat(crate::MAX_FILE_BYTES / 10);
+        assert!(big.len() > crate::MAX_FILE_BYTES);
+        std::fs::write(dir.path().join("src/big.rs"), big).unwrap();
+        let tools = ReviewTools::new(&ws, "assistant");
+        let answer = tools
+            .call("get_ast_symbols", &json!({"path": "src/big.rs"}))
+            .unwrap();
+        assert!(!answer.contains("does not exist"), "{answer}");
     }
 
     #[test]
