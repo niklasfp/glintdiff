@@ -28,7 +28,7 @@ glintdiff/
 │   ├── glintdiff-cli/           # `glintdiff` binary (TUI + summary/export/sync/autolink/issue/mcp subcommands)
 │   ├── glintdiff-bench/         # Opt-in benchmarks: fixtures, criterion targets, end-to-end runner (never run by `cargo test`)
 │   └── glintdiff-gui/           # Excluded Rune workspace (`rune` + `rune-kit` syntax) -> `glintdiff-gui`
-├── assets/                      # README hero (`hero.png`, drawn from `hero.html`), GitHub social preview (`social-preview.png`, 1280×640), app icon (`glintdiff-icon.{svg,png,ico}`), and the screenshots of the README and the docs (`screenshots/`)
+├── assets/                      # README hero (`hero.png` and `hero-light.png`, drawn from `hero.html`), GitHub social preview (`social-preview.png`, 1280×640), app icon (`glintdiff-icon.{svg,png,ico}`, and `glintdiff-icon-light.svg` for the light hero), and the screenshots of the README and the docs (`screenshots/`)
 ├── docs/
 │   ├── benchmarks/              # How to run the benchmarks, and the recorded baseline
 │   └── *.md                     # User documentation (features, keybindings, command line, configuration, …) and this page
@@ -329,8 +329,8 @@ The crash guard (`glintdiff-core::crash`) has no switch or environment variable 
 
 ## Screenshots and the hero image
 
-The screenshots under `assets/screenshots/`, the README hero (`assets/hero.png`, 1600×900) and
-the GitHub social preview (`assets/social-preview.png`, 1280×640) are rendered, not captured by
+The screenshots under `assets/screenshots/`, the README hero (`assets/hero.png` and
+`assets/hero-light.png`, 1600×900) and the GitHub social preview (`assets/social-preview.png`, 1280×640) are rendered, not captured by
 hand. One command redraws the screenshots, and the same command with `--hero` redraws the hero
 and the social preview:
 
@@ -350,8 +350,11 @@ tools/screenshots/render.sh --hero
   cells, the desktop windows at 1320×820 and scale 2. To add one, add a line to the script.
 - **The hero and the social preview** are one page, `assets/hero.html`: the app icon
   (`assets/glintdiff-icon.svg`), the name, and two of the screenshots, laid out for the window
-  size it is drawn at, from the screenshots already in `assets/screenshots/`. A new social
-  preview has to be uploaded by hand under the repository's Settings → Social preview.
+  size it is drawn at, from the screenshots already in `assets/screenshots/`. The page draws
+  the dark hero and the social preview; with `#light` in its URL it draws the light hero, with
+  the icon for light backgrounds (`assets/glintdiff-icon-light.svg`). The README shows the light
+  hero to readers in light mode (`<picture>`). A new social preview has to be uploaded by hand
+  under the repository's Settings → Social preview.
 - **What it needs.** cargo, git and what `svg-png.sh` needs for the terminal frames (see
   [Headless rendering](#headless-rendering)). `--hero` needs a Chromium-based browser (Chrome,
   Chromium or Edge) for its headless mode instead. Set `CHROME` to the executable when the

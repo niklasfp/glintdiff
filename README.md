@@ -2,7 +2,10 @@
 
 GlintDiff is a Git branch review tool for the terminal and the desktop, made for reviewing the work of coding agents round after round.
 
-![GlintDiff logo and name above the terminal UI and the desktop app showing the same review](assets/hero.png)
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.png">
+  <img alt="GlintDiff logo and name above the terminal UI and the desktop app showing the same review" src="assets/hero.png">
+</picture>
 
 Mark files or single hunks as reviewed. When the branch changes again, because an agent made follow-up edits or a commit landed, only the hunks that changed go stale; everything else stays reviewed, even when its line numbers shift. Comments you leave on lines and hunks go back to the agent as a prompt or over MCP.
 
