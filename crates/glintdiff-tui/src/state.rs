@@ -12,6 +12,7 @@ use glintdiff_core::assistant::{
 use glintdiff_core::ast::{AstSymbol, ChangedSymbol, SyntaxSpan, tokenize_lines};
 use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange};
 use glintdiff_core::classify::TriageBucket;
+use glintdiff_core::comment_fold;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
 use glintdiff_core::comment_time::Clock;
@@ -291,6 +292,8 @@ pub enum DiffVisualRow {
         kind: &'static str,
         created_at: DateTime<Utc>,
     },
+    /// The bottom edge of a comment card's outline.
+    CommentEnd,
     Notice {
         text: String,
     },
@@ -307,11 +310,15 @@ pub enum DiffVisualRow {
 }
 
 impl DiffVisualRow {
-    /// Whether the row is part of a comment card: its heading, its text or a reply.
+    /// Whether the row is part of a comment card: its heading, its text, a reply or its
+    /// bottom edge.
     pub fn is_comment(&self) -> bool {
         matches!(
             self,
-            Self::InlineComment { .. } | Self::CommentText { .. } | Self::CommentReply { .. }
+            Self::InlineComment { .. }
+                | Self::CommentText { .. }
+                | Self::CommentReply { .. }
+                | Self::CommentEnd
         )
     }
 }
@@ -456,6 +463,12 @@ pub enum Effect {
     },
     ResolveComment {
         comment_id: i64,
+    },
+    /// Stores how the card of a comment was folded or opened by hand (`None`: as its state
+    /// has it). The rows already show it.
+    StoreCommentFold {
+        comment_id: i64,
+        collapsed: Option<bool>,
     },
     ReopenComment {
         comment_id: i64,
@@ -747,6 +760,11 @@ impl AppModel {
         rows.push(DiffVisualRow::InlineComment {
             comment: comment.clone(),
         });
+        // A folded card is its heading alone, which says what is folded away.
+        if comment_fold::is_folded(comment) {
+            rows.push(DiffVisualRow::CommentEnd);
+            return;
+        }
         let text = |rows: &mut Vec<DiffVisualRow>, body: &str, reply: bool| {
             let indent = if reply {
                 REPLY_BODY_INDENT
@@ -775,6 +793,7 @@ impl AppModel {
             });
             text(rows, &reply.body, true);
         }
+        rows.push(DiffVisualRow::CommentEnd);
     }
 
     /// Keeps the cursor on a row after the tab's rows changed (a sync, a pinned issue).
@@ -1707,9 +1726,10 @@ impl AppModel {
     }
 
     /// [`Self::rebuild_diff_rows`] for rows that differ only in how many lines the bodies of
-    /// comments take (another width): the cursor stays on the row it is on, at the same height
-    /// in the pane, whatever the comments above it now take. A row of a comment card stands
-    /// for the card's heading.
+    /// comments take (another width, a card folded or opened): the cursor stays on the row it
+    /// is on, at the same height in the pane, whatever the comments above it now take. A row
+    /// of a comment card stands for the card's heading, which keeps its height, so the rows
+    /// above a card the cursor is in stay where they are when it folds.
     pub fn rebuild_diff_rows_keeping_place(&mut self) {
         let Some(at) = self.diff_rows.get(self.diff_cursor) else {
             self.rebuild_diff_rows();
@@ -1730,7 +1750,17 @@ impl AppModel {
             .iter()
             .filter(|row| of_kind(row))
             .count();
-        let offset = self.diff_cursor.saturating_sub(self.diff_scroll);
+        // The row that keeps its height in the pane: the cursor's, or for a cursor in a card
+        // the card's heading, so that what is above a card that folds stays where it is.
+        let kept = if on_comment {
+            self.diff_rows[..=self.diff_cursor]
+                .iter()
+                .rposition(|row| matches!(row, DiffVisualRow::InlineComment { .. }))
+                .unwrap_or(self.diff_cursor)
+        } else {
+            self.diff_cursor
+        };
+        let offset = kept as isize - self.diff_scroll as isize;
         self.rebuild_diff_rows();
         let found = self
             .diff_rows
@@ -1741,7 +1771,7 @@ impl AppModel {
             .map(|(index, _)| index);
         if let Some(row) = found {
             self.diff_cursor = row;
-            self.diff_scroll = row.saturating_sub(offset);
+            self.diff_scroll = (row as isize - offset).max(0) as usize;
         }
         self.clamp_diff_cursor();
     }
@@ -1924,6 +1954,23 @@ impl AppModel {
             Overlay::CommentComposer { editing: Some(id), .. } if id == comment_id
         ) {
             self.overlay = Overlay::None;
+        }
+    }
+
+    /// Shows the card of comment `comment_id` folded or opened as `collapsed` says, at once:
+    /// the store is written by an effect. The reader keeps their place: the row they are on
+    /// stays where it is in the pane, and a cursor inside a card that folds rests on its
+    /// heading.
+    pub fn set_comment_fold(&mut self, comment_id: i64, collapsed: Option<bool>) {
+        let comments = self
+            .all_comments
+            .iter_mut()
+            .chain(self.focused.iter_mut().flat_map(|f| f.comments.iter_mut()));
+        for c in comments.filter(|c| c.id == comment_id) {
+            c.fold.collapsed = collapsed;
+        }
+        if self.focused.is_some() && self.main_view_mode == MainViewMode::Diff {
+            self.rebuild_diff_rows_keeping_place();
         }
     }
 
@@ -2284,6 +2331,8 @@ pub enum Msg {
     OpenCommentComposer,
     /// `U`: edit the selected comment in the composer.
     EditSelectedComment,
+    /// `z`: fold the card of the selected comment in the diff to its heading, or open it.
+    ToggleCommentFold,
     /// `Ctrl-B` in the composer: make the comment block, or stop it blocking.
     ComposerToggleBlocking,
     OpenModeSwitcher,
@@ -3603,6 +3652,19 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             None => model.status_message = Some(EDIT_KEY_HINT.to_string()),
         },
+        Msg::ToggleCommentFold => match model
+            .comment_to_edit()
+            .map(|c| (c.id, comment_fold::toggled(c)))
+        {
+            Some((comment_id, collapsed)) => {
+                model.set_comment_fold(comment_id, collapsed);
+                effects.push(Effect::StoreCommentFold {
+                    comment_id,
+                    collapsed,
+                });
+            }
+            None => model.status_message = Some(FOLD_KEY_HINT.to_string()),
+        },
         Msg::OpenModeSwitcher => {
             let options = mode_switcher_options(model);
             let selected = options
@@ -4740,6 +4802,10 @@ fn inspector_len(model: &AppModel) -> usize {
 
 /// What the status line says when `U` finds no comment to edit.
 pub const EDIT_KEY_HINT: &str = "U edits a comment: the one under the cursor in the Comments tab, or the card the diff cursor is on.";
+
+/// What `z` says when the cursor is on no comment.
+pub const FOLD_KEY_HINT: &str =
+    "z folds a comment card: move the cursor onto one in the diff or in the Comments tab.";
 
 /// What the status line says when `U` is pressed on a comment published to GitHub.
 pub const PUBLISHED_LOCK_STATUS: &str =

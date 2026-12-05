@@ -734,6 +734,7 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         KeyCode::Char('R') => Some(Msg::ResolveSelectedComment),
         KeyCode::Char('o') => Some(Msg::ReopenSelectedComment),
         KeyCode::Char('U') => Some(Msg::EditSelectedComment),
+        KeyCode::Char('z') => Some(Msg::ToggleCommentFold),
         KeyCode::Char('y') => Some(Msg::CopyLink),
         KeyCode::Char('*') => Some(Msg::PinIssue),
         KeyCode::Char('-') => Some(Msg::ClearIssue),
@@ -906,6 +907,16 @@ fn execute_effects(
                             target: model.target.clone(),
                         });
                     }
+                }
+            }
+            Effect::StoreCommentFold {
+                comment_id,
+                collapsed,
+            } => {
+                // The rows show it already; a fold that is not stored is only lost on the
+                // next reload.
+                if let Err(e) = workspace.store.set_comment_collapsed(comment_id, collapsed) {
+                    model.status_message = Some(format!("Could not store the fold: {e}"));
                 }
             }
             Effect::ResolveComment { comment_id } => {

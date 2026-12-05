@@ -391,6 +391,8 @@ pub struct TuiTheme {
     pub hunk_bg: Color,
     pub hunk_fg: Color,
     pub comment_bg: Color,
+    /// The outline of a comment card in the diff.
+    pub comment_border: Color,
     pub cursor_bg: Color,
 
     pub status_unreviewed: Color,
@@ -463,6 +465,7 @@ impl TuiTheme {
             hunk_bg: c(theme.diff.hunk_bg),
             hunk_fg: c(theme.diff.hunk_fg),
             comment_bg: c(theme.diff.comment_bg),
+            comment_border: c(theme.diff.comment_border),
             cursor_bg: c(legible_cursor_bg(theme, support)),
 
             status_unreviewed: c(theme.status.unreviewed),

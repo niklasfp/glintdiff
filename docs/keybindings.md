@@ -20,6 +20,7 @@ has them. `?` shows the key map inside the terminal UI.
 | `U` | Edit the selected comment in the composer: the one under the cursor in the `Comments` tab while the side panel has the keyboard, and in `glintdiff` also the card the diff cursor is on (`Edit` on a card in `glintdiff-gui`). A comment published to GitHub cannot be edited |
 | `Ctrl-B` in the comment composer | Make the comment block, or stop it blocking (`⌘B` too, or a press on `Blocking`, in `glintdiff-gui`) |
 | `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view) |
+| `z` | Fold or open a comment card in the diff: in `glintdiff` the card the diff cursor is on, in `glintdiff-gui` the cards under the cursor line (a press on a card's chevron folds one); in the `Comments` tab, the comment under the cursor. Resolved and addressed comments start folded |
 | `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`) |
 | `w` / `W` | Toggle ignore whitespace / soft-wrap |
 | `E` / `F` | Expand `+20` context lines around the hunk under the cursor / toggle full file |
@@ -90,11 +91,12 @@ the keyboard:
     `Space` do nothing here.
   - **Side panel:** `AST Symbols` moves its list cursor (`Enter` / `Space` jump to the
     symbol); `Comments` moves its comment cursor (`Enter` / `Space` go to the comment, `R` /
-    `o` resolve / reopen it, `U` edits it); the other tabs scroll. `h` / `←` goes back to the main pane.
+    `o` resolve / reopen it, `U` edits it, `z` folds or opens its card in the diff); the other tabs scroll. `h` / `←` goes back to the main pane.
 - `n` / `p` go to the next / previous hunk from any pane.
 - `x` / `X` mark / flag the hunk the cursor is in, `E` shows 20 more lines of the context
-  hidden around it, `F` toggles the whole file, and `c` comments on the cursor line, on the
-  side of the diff the cursor is on.
+  hidden around it, `F` toggles the whole file, `c` comments on the cursor line, on the
+  side of the diff the cursor is on, and `z` folds or opens the comment cards under the
+  cursor line.
 - `gd` / `Ctrl-]` (or `⌘]` on macOS), `K`, `Ctrl-o` / `Ctrl-i` (and `⌘I` on macOS; `⌘O` opens a
   repository) navigate code from the cursor line, which the keys above, a click or a jump set;
   `⌘+Click` / `Ctrl+Click` on an identifier goes to its definition directly. Definitions are

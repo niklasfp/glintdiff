@@ -1164,6 +1164,263 @@ fn a_comment_is_edited_from_its_card_and_says_when_it_was_written_and_edited() {
 }
 
 #[test]
+fn comment_cards_fold_in_the_diff_by_state_and_by_hand() {
+    use glintdiff_core::store::{AuthorKind, CommentState};
+    let fx = create_fixture();
+    let (mut rt, id) = edit_runtime(&fx);
+    let stored = |rt: &Runtime<AppState>| {
+        let ws = rt.state.workspace.as_ref().unwrap();
+        ws.store
+            .list_comments(ws.session.id, None)
+            .unwrap()
+            .remove(0)
+    };
+    let reload = |rt: &mut Runtime<AppState>| {
+        rt.update(|s, _| {
+            s.refresh_entries();
+            if let Some(path) = s.selected_path.clone() {
+                s.select_file(&path);
+            }
+        });
+        settle_frames(rt);
+    };
+    let folded = format!("comment-folded-{id}");
+    let chevron = format!("fold-btn-{id}");
+
+    // Open, an open comment's card is whole; only the card in the diff folds.
+    assert_eq!(count_of_key(&rt, &chevron), 1);
+    assert_eq!(count_of_key(&rt, &folded), 0);
+    assert_eq!(count_of_key(&rt, &format!("inline-comment-{id}")), 2);
+
+    // The chevron folds it, and the fold is stored; the Comments tab still shows it whole.
+    click_then_frame(&mut rt, &chevron);
+    assert_eq!(count_of_key(&rt, &folded), 1);
+    assert_eq!(stored(&rt).fold.collapsed, Some(true));
+    assert_eq!(stored(&rt).state, CommentState::Open);
+    let reply = rt.state.all_comments[0].replies[0].id;
+    assert_eq!(count_of_key(&rt, &format!("reply-time-{reply}")), 1);
+    assert!(text_of_key(&rt, &format!("comment-first-line-{id}")).contains("nit: spacing"));
+    reload(&mut rt);
+    assert_eq!(count_of_key(&rt, &folded), 1, "the fold is read back");
+
+    // A change of state puts the card back to what the state has: an addressed one folds.
+    {
+        let ws = rt.state.workspace.as_ref().unwrap();
+        ws.store.reopen_comment(id).unwrap();
+        ws.store.mark_comment_addressed(id).unwrap();
+    }
+    reload(&mut rt);
+    assert_eq!(stored(&rt).fold.collapsed, None);
+    assert_eq!(count_of_key(&rt, &folded), 1);
+    assert!(text_of_key(&rt, &format!("comment-times-{id}")).ends_with(" · 1 reply"));
+    assert_eq!(count_of_key(&rt, &format!("comment-new-reply-{id}")), 0);
+
+    // A reply that comes after is not missed on the folded card.
+    {
+        let ws = rt.state.workspace.as_ref().unwrap();
+        ws.store
+            .add_reply(id, AuthorKind::Agent, "assistant", "Also fixed the tabs.")
+            .unwrap();
+    }
+    reload(&mut rt);
+    assert_eq!(
+        text_of_key(&rt, &format!("comment-new-reply-{id}")),
+        "· new reply"
+    );
+
+    // `z` on the comment in the Comments tab opens its card, and it stays addressed.
+    rt.update(|s, _| {
+        s.focus = FocusPane::Inspector;
+        s.comment_cursor = Some(id);
+    });
+    window_key(&mut rt, Key::Text("z".into()), plain());
+    assert_eq!(count_of_key(&rt, &folded), 0);
+    assert_eq!(stored(&rt).fold.collapsed, Some(false));
+    assert_eq!(stored(&rt).state, CommentState::Addressed);
+
+    // Resolved, it folds again.
+    click_then_frame(&mut rt, &format!("resolve-btn-{id}"));
+    settle_frames(&mut rt);
+    assert_eq!(stored(&rt).fold.collapsed, None);
+    assert_eq!(count_of_key(&rt, &folded), 1);
+
+    // `z` with no comment under the cursor says what it folds.
+    rt.update(|s, _| s.comment_cursor = None);
+    let comments = std::mem::take(&mut rt.state.all_comments);
+    window_key(&mut rt, Key::Text("z".into()), plain());
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .unwrap()
+            .starts_with("z folds a comment card"),
+        "{:?}",
+        rt.state.status_message
+    );
+    rt.state.all_comments = comments;
+}
+
+#[test]
+fn z_folds_the_cards_drawn_under_the_cursor_row_whichever_side_they_are_on() {
+    use crate::DiffLayoutMode;
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("src/pricing.rs");
+    let ws = state.workspace.as_ref().unwrap();
+    let comment = |side: DiffSide, line: Option<u32>, kind: AnchorKind, body: &str| {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("src/pricing.rs".into()),
+                anchor_kind: kind,
+                side,
+                start_line: line,
+                end_line: line,
+                hunk_hash: None,
+                label: "question".into(),
+                blocking: false,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap()
+            .id
+    };
+    // Line 2 of the old side is deleted, beside the added line 2 of the new side: in the
+    // Split layout both are one row, and the cursor rests on the new side of it.
+    let deleted = comment(DiffSide::Old, Some(2), AnchorKind::Line, "Why did this go?");
+    let elsewhere = comment(DiffSide::New, Some(3), AnchorKind::Line, "And this one?");
+    state.refresh_entries();
+    state.select_file("src/pricing.rs");
+    state.diff_layout = DiffLayoutMode::SideBySide;
+    state.main_rows_changed();
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+    rt.update(|s, _| {
+        s.focus = FocusPane::Diff;
+        s.active_diff_cursor = Some((DiffSide::New, 2, None));
+    });
+    settle_frames(&mut rt);
+    assert_eq!(count_of_key(&rt, &format!("comment-folded-{deleted}")), 0);
+
+    window_key(&mut rt, Key::Text("z".into()), plain());
+    assert_eq!(
+        count_of_key(&rt, &format!("comment-folded-{deleted}")),
+        1,
+        "{:?}",
+        rt.state.status_message
+    );
+    // The card under another line stays as it was.
+    assert_eq!(count_of_key(&rt, &format!("comment-folded-{elsewhere}")), 0);
+    // A second `z` opens it again.
+    window_key(&mut rt, Key::Text("z".into()), plain());
+    assert_eq!(count_of_key(&rt, &format!("comment-folded-{deleted}")), 0);
+}
+
+#[test]
+fn a_card_that_folds_above_the_reading_line_does_not_move_the_line() {
+    let fx = create_rows_fixture(0);
+    // The window's keys go to `handle_key`, as in the app.
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file(LONG);
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+    let line = LONG_EDITS[0] as u32;
+    let id = {
+        let ws = rt.state.workspace.as_ref().unwrap();
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some(LONG.into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(line),
+                end_line: Some(line),
+                hunk_hash: None,
+                label: "change".into(),
+                blocking: false,
+                body: "First line.\n\nA second paragraph.\n\nAnd a third one, so the card \
+                       is a good deal taller than its heading."
+                    .into(),
+                snippet: None,
+            })
+            .unwrap()
+            .id
+    };
+    rt.update(|s, _| {
+        s.toggle_full_context();
+        s.refresh_entries();
+        s.select_file(LONG);
+    });
+    settle_frames(&mut rt);
+    let card = format!("inline-comment-{id}");
+    assert_eq!(count_of_key(&rt, &format!("comment-folded-{id}")), 0);
+
+    // The reader is on a line well below the card, with the card scrolled out of view
+    // above.
+    let reading = rt.state.diff_line_key(DiffSide::New, line + 40);
+    let card_top = span_of_key(&rt, &card).unwrap().0;
+    let pane_top = rect_of_key(&rt, rt.state.main_scroll_key())[1];
+    let offset = rt.state.preview.text_scroll_offset();
+    scroll_main_to(&mut rt, offset + (card_top - pane_top) + 120.0);
+    let before = span_of_key(&rt, &reading)
+        .expect("the reading line is in view")
+        .0;
+    assert!(
+        span_of_key(&rt, &card).is_none_or(|(top, height)| top + height <= before),
+        "the card is above the reading line"
+    );
+
+    // Folded and opened by hand, the reading line stays put.
+    for _ in 0..2 {
+        rt.update(|s, _| s.toggle_comment_fold(id));
+        settle_frames(&mut rt);
+        let now = span_of_key(&rt, &reading).unwrap().0;
+        assert!((now - before).abs() < 0.5, "moved from {before} to {now}");
+    }
+
+    // An agent marks the comment addressed: its card folds, and the reading line stays put.
+    {
+        let ws = rt.state.workspace.as_ref().unwrap();
+        ws.store.mark_comment_addressed(id).unwrap();
+    }
+    rt.update(|s, _| {
+        s.refresh_entries();
+        s.select_file(LONG);
+    });
+    settle_frames(&mut rt);
+    assert!(
+        rt.state
+            .all_comments
+            .iter()
+            .any(|c| c.id == id && glintdiff_core::comment_fold::is_folded(c))
+    );
+    let after = span_of_key(&rt, &reading)
+        .expect("the reading line is still in view")
+        .0;
+    assert!(
+        (after - before).abs() < 0.5,
+        "moved from {before} to {after}"
+    );
+
+    // `z` on the comment's line opens it again, and the line still stays put.
+    rt.update(|s, tx| {
+        s.focus = FocusPane::Diff;
+        s.navigate_to_target(LONG.to_string(), line, DiffSide::New, false, Some(tx))
+    });
+    settle_frames(&mut rt);
+    let at_line = rt.state.diff_line_key(DiffSide::New, line);
+    let before = span_of_key(&rt, &at_line).unwrap().0;
+    window_key(&mut rt, Key::Text("z".into()), plain());
+    settle_frames(&mut rt);
+    assert_eq!(count_of_key(&rt, &format!("comment-folded-{id}")), 0);
+    let after = span_of_key(&rt, &at_line).unwrap().0;
+    assert!(
+        (after - before).abs() < 0.5,
+        "moved from {before} to {after}"
+    );
+}
+
+#[test]
 fn the_buttons_of_a_comment_card_show_a_pointer() {
     let fx = create_fixture();
     let (mut rt, id) = edit_runtime(&fx);
@@ -9761,6 +10018,8 @@ fn a_binary_file_shows_its_comments_under_the_notice() {
             )
             .unwrap();
         ws.store.mark_comment_addressed(first).unwrap();
+        // Addressed, its card would start folded: opened, it shows its reply.
+        ws.store.set_comment_collapsed(first, Some(false)).unwrap();
     }
     state.refresh_entries();
     state.select_file(BINARY);

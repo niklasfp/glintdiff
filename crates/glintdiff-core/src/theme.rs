@@ -200,6 +200,9 @@ pub struct DiffPalette {
     pub hunk_bg: Rgb,
     pub hunk_fg: Rgb,
     pub comment_bg: Rgb,
+    /// The outline of a comment card in the diff, one colour for every label: at least 3:1
+    /// against the background of the pane, so a card stands out in every theme.
+    pub comment_border: Rgb,
     pub cursor_bg: Rgb,
 }
 
@@ -418,6 +421,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0x21293a),
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x252438),
+                comment_border: Rgb::from_hex(0x676878),
                 cursor_bg: Rgb::from_hex(0x2c3448),
             },
             status: StatusPalette {
@@ -495,6 +499,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0xeef5ff),
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xf3f0ff),
+                comment_border: Rgb::from_hex(0x92929d),
                 cursor_bg: Rgb::from_hex(0xdbe8fc),
             },
             status: StatusPalette {
@@ -572,6 +577,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0x122644),
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x1e1b38),
+                comment_border: chrome.border,
                 cursor_bg: Rgb::from_hex(0x1f4b82),
             },
             status: StatusPalette {
@@ -649,6 +655,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0xddf4ff),
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xede7ff),
+                comment_border: chrome.border,
                 cursor_bg: Rgb::from_hex(0xb6d7ff),
             },
             status: StatusPalette {
@@ -727,6 +734,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0x222638),
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x2a2135),
+                comment_border: Rgb::from_hex(0x696575),
                 cursor_bg: Rgb::from_hex(0x2d3a52),
             },
             status: StatusPalette {
@@ -804,6 +812,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0xf0ecf9),
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xf8edf5),
+                comment_border: Rgb::from_hex(0x97939a),
                 cursor_bg: Rgb::from_hex(0xd6ebff),
             },
             status: StatusPalette {
@@ -881,6 +890,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0x252841),
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x2a263f),
+                comment_border: Rgb::from_hex(0x686984),
                 cursor_bg: Rgb::from_hex(0x313244),
             },
             status: StatusPalette {
@@ -958,6 +968,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0xdfe8f7),
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xe8e2f5),
+                comment_border: Rgb::from_hex(0x8988a0),
                 cursor_bg: Rgb::from_hex(0xd1dff8),
             },
             status: StatusPalette {
@@ -1035,6 +1046,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0x222943),
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x24233b),
+                comment_border: Rgb::from_hex(0x626685),
                 cursor_bg: Rgb::from_hex(0x292e42),
             },
             status: StatusPalette {
@@ -1112,6 +1124,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0x354053),
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0x383649),
+                comment_border: Rgb::from_hex(0x7c7c8a),
                 cursor_bg: Rgb::from_hex(0x434c5e),
             },
             status: StatusPalette {
@@ -1189,6 +1202,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0x2b3638),
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0x382c36),
+                comment_border: Rgb::from_hex(0x7c6f65),
                 cursor_bg: Rgb::from_hex(0x3c3836),
             },
             status: StatusPalette {
@@ -1266,6 +1280,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0x2d3048),
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x352c4a),
+                comment_border: Rgb::from_hex(0x777183),
                 cursor_bg: Rgb::from_hex(0x44475a),
             },
             status: StatusPalette {
@@ -1343,6 +1358,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0x083d52),
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x15364d),
+                comment_border: Rgb::from_hex(0x5d737d),
                 cursor_bg: Rgb::from_hex(0x0f4c63),
             },
             status: StatusPalette {
@@ -1420,6 +1436,7 @@ impl Theme {
                 hunk_bg: Rgb::from_hex(0xe2ecf2),
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xece6f2),
+                comment_border: Rgb::from_hex(0x839199),
                 cursor_bg: Rgb::from_hex(0xd3e6f2),
             },
             status: StatusPalette {
@@ -1609,6 +1626,7 @@ pub struct DiffPaletteOverride {
     pub hunk_bg: Option<Rgb>,
     pub hunk_fg: Option<Rgb>,
     pub comment_bg: Option<Rgb>,
+    pub comment_border: Option<Rgb>,
     pub cursor_bg: Option<Rgb>,
 }
 
@@ -1640,6 +1658,9 @@ impl DiffPaletteOverride {
         }
         if let Some(v) = self.comment_bg {
             dst.comment_bg = v;
+        }
+        if let Some(v) = self.comment_border {
+            dst.comment_border = v;
         }
         if let Some(v) = self.cursor_bg {
             dst.cursor_bg = v;
@@ -1956,6 +1977,11 @@ impl ThemeRegistry {
         }
         if ov.extends.is_none() && ov.tags.comment.is_none() && base_id != id {
             theme.tags.comment = theme.chrome.muted;
+        }
+        // The same for the outline of comment cards: the theme's own border colour, rather
+        // than one picked for a preset's background.
+        if ov.extends.is_none() && ov.diff.comment_border.is_none() && base_id != id {
+            theme.diff.comment_border = theme.chrome.border;
         }
         theme.id = id.to_string();
         if ov.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
@@ -2425,6 +2451,46 @@ security = "#aa00aa"
                 }
             }
         }
+    }
+
+    #[test]
+    fn comment_cards_have_an_outline_that_stands_out_in_every_builtin_preset() {
+        let reg = ThemeRegistry::builtin();
+        for &id in BUILTIN_THEME_IDS {
+            let theme = &reg.resolve(id, true, None).theme;
+            let ratio = theme.diff.comment_border.contrast_ratio(theme.chrome.bg);
+            assert!(
+                ratio >= 3.0,
+                "{id}: comment border against the background is {ratio:.2}, below 3:1"
+            );
+        }
+    }
+
+    #[test]
+    fn a_theme_of_its_own_outlines_comment_cards_in_its_border_colour() {
+        let mut reg = ThemeRegistry::builtin();
+        let ov: ThemeOverride = toml::from_str(
+            r##"
+[chrome]
+border = "#123456"
+"##,
+        )
+        .unwrap();
+        reg.register_override("mine", &ov);
+        let theme = &reg.resolve("mine", true, None).theme;
+        assert_eq!(theme.diff.comment_border, Rgb::from_hex(0x123456));
+
+        let ov: ThemeOverride = toml::from_str(
+            r##"
+extends = "light"
+[diff]
+comment_border = "#654321"
+"##,
+        )
+        .unwrap();
+        reg.register_override("mine-light", &ov);
+        let theme = &reg.resolve("mine-light", true, None).theme;
+        assert_eq!(theme.diff.comment_border, Rgb::from_hex(0x654321));
     }
 
     #[test]

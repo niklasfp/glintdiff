@@ -71,6 +71,8 @@ pub struct GuiTheme {
     pub hunk_bg: Color,
     pub hunk_fg: Color,
     pub comment_bg: Color,
+    /// The outline of a comment card in the diff.
+    pub comment_border: Color,
     pub scrim: Color,
 
     pub status_unreviewed: Color,
@@ -137,6 +139,7 @@ impl GuiTheme {
             hunk_bg: from_rgb(theme.diff.hunk_bg),
             hunk_fg: from_rgb(theme.diff.hunk_fg),
             comment_bg: from_rgb(theme.diff.comment_bg),
+            comment_border: from_rgb(theme.diff.comment_border),
             scrim: from_rgb(theme.chrome.scrim).alpha(scrim_alpha),
 
             status_unreviewed: from_rgb(theme.status.unreviewed),

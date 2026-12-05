@@ -1311,6 +1311,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             edited_at: None,
+            fold: Default::default(),
             replies: Vec::new(),
         }
     }

@@ -497,6 +497,7 @@ mod tests {
             created_at: at("2026-12-03T13:05:00Z"),
             updated_at: at("2026-12-03T13:05:00Z"),
             edited_at,
+            fold: Default::default(),
             replies: Vec::new(),
         };
         let mut edited = comment(2, Some(at("2026-12-04T08:12:00Z")));

@@ -12,6 +12,7 @@
 //! citations make (`AppState::navigate_to_comment` in `worker.rs`): there is no second way of
 //! moving the main pane here. The same goes for a pull request thread of the `PR & Jira` tab.
 
+use glintdiff_core::comment_fold;
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
 use glintdiff_core::store::{CommentState, ReviewComment};
 use rune::{Cursor, El, Tx, col, row, text};
@@ -101,6 +102,109 @@ impl AppState {
         {
             let id = c.id;
             self.resolve_comment(id);
+        }
+    }
+
+    /// The chevron of a card in the diff: folds the card of comment `cid` to its heading, or
+    /// opens it, whatever the comment's state.
+    pub fn toggle_comment_fold(&mut self, cid: i64) {
+        if !self.acts_on_drawn_repository() {
+            return;
+        }
+        let Some(collapsed) = self
+            .all_comments
+            .iter()
+            .chain(self.focused.iter().flat_map(|f| f.comments.iter()))
+            .find(|c| c.id == cid)
+            .map(comment_fold::toggled)
+        else {
+            return;
+        };
+        self.set_comment_fold(cid, collapsed);
+    }
+
+    /// `z` in the Comments tab: folds or opens the card of the comment under the cursor in
+    /// the diff.
+    pub fn fold_cursor_comment(&mut self) {
+        match self.cursor_comment().map(|c| c.id) {
+            Some(id) => self.toggle_comment_fold(id),
+            None => self.status_message = Some(FOLD_KEY_HINT.to_string()),
+        }
+    }
+
+    /// `z` in the main pane: folds the cards drawn under the cursor line, or opens them when
+    /// every one of them is folded. They are the cards the rows put there: those of both
+    /// sides of the line, and on a hunk's first line also those of the hunk, under its header.
+    pub(crate) fn fold_comments_at_cursor(&mut self) {
+        if self.main_view_mode != crate::MainViewMode::Diff {
+            self.status_message = Some(FOLD_KEY_HINT.to_string());
+            return;
+        }
+        let Some(focused) = &self.focused else {
+            return;
+        };
+        let Some(row) = self.cursor_row() else {
+            self.status_message = Some(FOLD_KEY_HINT.to_string());
+            return;
+        };
+        let rows = self.diff_rows();
+        let cards_after = |row: usize| {
+            rows.rows()
+                .iter()
+                .skip(row + 1)
+                .map_while(|r| match r {
+                    crate::rows::DiffRow::LineComment { comment, .. } => Some(*comment),
+                    _ => None,
+                })
+                .collect::<Vec<usize>>()
+        };
+        let mut at = cards_after(row);
+        if let Some(hunk) = rows.hunk_at(row)
+            && rows.first_line_of_hunk(hunk) == Some(row)
+            && let Some(header) = rows.hunk_header_row(hunk)
+        {
+            at.extend(cards_after(header));
+        }
+        let under: Vec<&ReviewComment> = at
+            .iter()
+            .filter_map(|&index| focused.comments.get(index))
+            .collect();
+        if under.is_empty() {
+            self.status_message = Some(FOLD_KEY_HINT.to_string());
+            return;
+        }
+        let fold = !under.iter().all(|c| comment_fold::is_folded(c));
+        let changes: Vec<(i64, Option<bool>)> = under
+            .iter()
+            .map(|c| {
+                (
+                    c.id,
+                    (fold != comment_fold::folded_by_default(c.state)).then_some(fold),
+                )
+            })
+            .collect();
+        for (id, collapsed) in changes {
+            self.set_comment_fold(id, collapsed);
+        }
+    }
+
+    /// Shows the card of comment `cid` as `collapsed` says (`None`: as its state has it) and
+    /// stores that. The rows of the diff read it when they are built: no row comes or goes.
+    fn set_comment_fold(&mut self, cid: i64, collapsed: Option<bool>) {
+        let comments = self
+            .all_comments
+            .iter_mut()
+            .chain(self.focused.iter_mut().flat_map(|f| f.comments.iter_mut()));
+        for c in comments.filter(|c| c.id == cid) {
+            c.fold.collapsed = collapsed;
+        }
+        if let Some(ws) = &self.workspace {
+            match ws.store.set_comment_collapsed(cid, collapsed) {
+                // A comment that is not stored (gone meanwhile, or one of a scene) folds on
+                // screen only.
+                Ok(()) | Err(glintdiff_core::error::CoreError::NotFound(_)) => {}
+                Err(e) => self.status_message = Some(format!("Could not store the fold: {e}")),
+            }
         }
     }
 
@@ -249,9 +353,17 @@ pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             })
             .child(location)
             .child(crate::views::render_inline_comment_card(
-                s, c, theme, kit, &syn,
+                s,
+                c,
+                theme,
+                kit,
+                &syn,
+                crate::views::CardPlace::CommentsTab,
             ));
         list = list.child(card);
     }
     list
 }
+
+/// What `z` says when there is no comment to fold.
+pub const FOLD_KEY_HINT: &str = "z folds a comment card: move the cursor to a line with comments, or to a comment in the Comments tab.";

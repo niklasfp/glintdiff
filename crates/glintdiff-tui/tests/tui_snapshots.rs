@@ -190,6 +190,14 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 model.reload_seq += 1;
                 apply_effects_sync(vec![Effect::RequestReload], model, ws);
             }
+            Effect::StoreCommentFold {
+                comment_id,
+                collapsed,
+            } => {
+                ws.store
+                    .set_comment_collapsed(comment_id, collapsed)
+                    .unwrap();
+            }
             Effect::PersistCommentEdit { comment_id, edit } => {
                 match ws.store.edit_comment(comment_id, &edit) {
                     Ok(_) => {
@@ -425,6 +433,201 @@ fn composer(model: &AppModel) -> (String, bool, String, Option<i64>) {
         ),
         other => panic!("expected the comment composer, got {other:?}"),
     }
+}
+
+#[test]
+fn comment_cards_with_emoji_draw_their_outline_whole_open_and_folded() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::NextPane);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    // `⚠️` is a character and a variation selector: two cells, as the terminal draws it.
+    let open = "⚠️ careful here";
+    let folded = "⚠️ wide ".repeat(40);
+    for body in [open, folded.as_str()] {
+        let _ = update(&mut model, Msg::OpenCommentComposer);
+        for ch in body.chars() {
+            let _ = update(&mut model, Msg::OverlayChar(ch));
+        }
+        let effects = update(&mut model, Msg::OverlayConfirm);
+        apply_effects_sync(effects, &mut model, &mut ws);
+    }
+    let comments = ws.store.list_comments(ws.session.id, None).unwrap();
+    let wide = comments
+        .iter()
+        .find(|c| c.body.starts_with("⚠️ wide"))
+        .unwrap();
+    ws.store.mark_comment_addressed(wide.id).unwrap();
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+
+    for (cols, rows) in [(140, 32), (90, 32), (61, 24)] {
+        let screen = render_to_string(&mut model, cols, rows);
+        assert!(screen.contains("careful here"), "{cols}: {screen}");
+        assert!(screen.contains("▸ Comment (addressed)"), "{cols}: {screen}");
+        // Both rows end in the card's right edge, in the last cell inside the pane's border.
+        let edges: Vec<&str> = screen
+            .lines()
+            .filter(|line| line.contains("careful here") || line.contains("(addressed)"))
+            .collect();
+        assert_eq!(edges.len(), 2, "{cols}: {screen}");
+        for line in edges {
+            let line = line.trim_end();
+            assert!(
+                line.ends_with("││") || line.ends_with("┐│"),
+                "{cols}: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn comment_cards_fold_by_state_and_by_hand_and_the_reader_keeps_their_place() {
+    use glintdiff_core::store::{AuthorKind, CommentState};
+    use glintdiff_tui::runtime::map_key_event;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::NextPane);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    for ch in "Check overflow\nand underflow".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let id = ws.store.list_comments(ws.session.id, None).unwrap()[0].id;
+    ws.store
+        .add_reply(id, AuthorKind::Agent, "assistant", "Looked at it.")
+        .unwrap();
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+
+    let heading = |model: &AppModel| {
+        model
+            .diff_rows
+            .iter()
+            .position(|row| matches!(row, DiffVisualRow::InlineComment { .. }))
+            .unwrap()
+    };
+    // The rows of the card between its heading and its bottom edge.
+    let card_rows = |model: &AppModel| {
+        model.diff_rows[heading(model) + 1..]
+            .iter()
+            .take_while(|row| row.is_comment() && !matches!(row, DiffVisualRow::CommentEnd))
+            .count()
+    };
+    // Open, an open comment's card shows its text and its reply.
+    assert!(card_rows(&model) >= 3, "{:?}", model.diff_rows);
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(screen.contains("● Comment (open)"), "{screen}");
+    assert!(screen.contains("Looked at it."), "{screen}");
+
+    // The reader is on a line of code under the card, with the card in the pane above it.
+    let below = heading(&model) + 2 + card_rows(&model);
+    let line_below = format!("{:?}", model.diff_rows[below]);
+    model.diff_cursor = below;
+    // The card is the first thing in the pane, with as many rows above it as it will lose,
+    // so the pane can keep the reader's line where it is.
+    model.diff_scroll = heading(&model);
+    assert!(
+        heading(&model) >= card_rows(&model),
+        "{:?}",
+        model.diff_rows
+    );
+    let offset = below - model.diff_scroll;
+
+    // An agent marks it addressed: the card above folds to its heading, and the line the
+    // reader is on stays where it was in the pane.
+    ws.store.mark_comment_addressed(id).unwrap();
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    assert_eq!(card_rows(&model), 0);
+    assert_eq!(
+        format!("{:?}", model.diff_rows[model.diff_cursor]),
+        line_below
+    );
+    assert_eq!(model.diff_cursor - model.diff_scroll, offset);
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(
+        screen.contains("▸ Comment (addressed) · just now · 1 reply — Check overflow"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Looked at it."), "{screen}");
+    assert!(!screen.contains("new reply"), "{screen}");
+
+    // A reply after that is marked, so it is not missed on a folded card.
+    ws.store
+        .add_reply(id, AuthorKind::Agent, "assistant", "Also renamed it.")
+        .unwrap();
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(screen.contains("· 2 replies · new reply —"), "{screen}");
+
+    // `z` opens it, whatever its state, with the cursor on its heading; the choice is stored.
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::ToggleCommentFold)
+    ));
+    model.diff_cursor = heading(&model);
+    let effects = update(&mut model, Msg::ToggleCommentFold);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(card_rows(&model) >= 4);
+    let stored = ws
+        .store
+        .list_comments(ws.session.id, None)
+        .unwrap()
+        .remove(0);
+    assert_eq!(stored.fold.collapsed, Some(false));
+    assert_eq!(stored.state, CommentState::Addressed);
+
+    // With the cursor inside the card, `z` folds it and the cursor rests on its heading;
+    // the rows above the card stay where they are in the pane.
+    model.diff_cursor = heading(&model) + 2;
+    model.diff_scroll = 1;
+    let top = format!("{:?}", model.diff_rows[1]);
+    let effects = update(&mut model, Msg::ToggleCommentFold);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(card_rows(&model), 0);
+    assert_eq!(model.diff_cursor, heading(&model));
+    assert_eq!(model.diff_scroll, 1);
+    assert_eq!(format!("{:?}", model.diff_rows[1]), top);
+    // Folded as its state has it: nothing is stored.
+    let stored = ws
+        .store
+        .list_comments(ws.session.id, None)
+        .unwrap()
+        .remove(0);
+    assert_eq!(stored.fold.collapsed, None);
+
+    // Reopened, the card opens again as an open comment's does.
+    ws.store.reopen_comment(id).unwrap();
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    assert!(card_rows(&model) >= 4);
+
+    // `z` with the cursor on no comment says what it folds.
+    model.diff_cursor = below + 4;
+    let _ = update(&mut model, Msg::ToggleCommentFold);
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .unwrap()
+            .starts_with("z folds a comment card"),
+        "{:?}",
+        model.status_message
+    );
 }
 
 #[test]
@@ -8209,9 +8412,9 @@ fn load_anyway_holds_through_a_comment_a_resolve_and_a_mark() {
     apply_effects_sync(effects, &mut model, &mut ws);
     assert_eq!(model.all_comments.len(), 1);
     assert!(!pane_is_truncated(&model), "after a comment");
-    // The comment is two more rows (its heading and its one line of text), below the cursor's
-    // line: the reader's rows are where they were.
-    assert_eq!(model.diff_rows.len(), rows + 2);
+    // The comment is three more rows (its heading, its one line of text and its bottom edge),
+    // below the cursor's line: the reader's rows are where they were.
+    assert_eq!(model.diff_rows.len(), rows + 3);
     assert_eq!(reading_position(&model), before, "after a comment");
     // It is under its line, as in any file that has lines, and not listed under a notice.
     assert!(matches!(
