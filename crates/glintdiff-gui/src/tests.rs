@@ -1042,14 +1042,14 @@ fn each_comment_tag_has_an_icon_of_its_own() {
 /// A runtime on the fixture with one stored comment on the selected file, and a reply, read
 /// against a clock five and a half minutes after they were written. Returns the comment's id.
 fn edit_runtime(fx: &Fixture) -> (Runtime<AppState>, i64) {
-    use chrono::{Duration, Utc};
+    use chrono::Duration;
     use glintdiff_core::comment_time::Clock;
     use glintdiff_core::store::AuthorKind;
 
     let mut state = AppState::from_config(fx.config.clone(), false);
     let path = state.selected_path.clone().expect("a selected file");
     let ws = state.workspace.as_ref().unwrap();
-    let id = ws
+    let written = ws
         .store
         .add_comment(&NewComment {
             session_id: ws.session.id,
@@ -1064,12 +1064,12 @@ fn edit_runtime(fx: &Fixture) -> (Runtime<AppState>, i64) {
             body: "nit: spacing".into(),
             snippet: None,
         })
-        .unwrap()
-        .id;
+        .unwrap();
+    let id = written.id;
     ws.store
         .add_reply(id, AuthorKind::Agent, "assistant", "Looked at it.")
         .unwrap();
-    state.clock = Clock::fixed(Utc::now() + Duration::seconds(330));
+    state.clock = Clock::fixed(written.created_at + Duration::seconds(330));
     state.refresh_entries();
     state.select_file(&path);
     state.inspector_open = true;
@@ -1091,8 +1091,12 @@ fn a_comment_is_edited_from_its_card_and_says_when_it_was_written_and_edited() {
     let hover = help_of_key(&rt, &times).unwrap();
     assert!(hover.starts_with("Written "), "{hover}");
     assert!(!hover.contains("Edited"), "{hover}");
-    let reply = before.replies[0].id;
-    assert_eq!(text_of_key(&rt, &format!("reply-time-{reply}")), "· 5m ago");
+    let reply = &before.replies[0];
+    assert_eq!(
+        text_of_key(&rt, &format!("reply-time-{}", reply.id)),
+        format!("· {}", rt.state.clock.short(reply.created_at))
+    );
+    let reply = reply.id;
     assert!(help_of_key(&rt, &format!("reply-time-{reply}")).is_some());
 
     // The Edit button opens the composer on the stored label and body. The body starts with
@@ -1146,7 +1150,16 @@ fn a_comment_is_edited_from_its_card_and_says_when_it_was_written_and_edited() {
             &before.replies
         )
     );
-    assert_eq!(text_of_key(&rt, &times), "5m ago · edited 5m ago");
+    // The edit was stored at the real time, so the clock moves on with it.
+    rt.update(|s, _| {
+        s.clock = glintdiff_core::comment_time::Clock::fixed(
+            after.edited_at.unwrap() + chrono::Duration::seconds(330),
+        )
+    });
+    settle_frames(&mut rt);
+    let line = rt.state.clock.card_line(after.created_at, after.edited_at);
+    assert!(line.ends_with(" · edited 5m ago"), "{line}");
+    assert_eq!(text_of_key(&rt, &times), line);
     assert!(help_of_key(&rt, &times).unwrap().contains("\nEdited "));
 }
 
@@ -1172,6 +1185,22 @@ fn u_edits_the_comment_under_the_cursor_and_esc_leaves_it_unchanged() {
         before
     );
 
+    // With no comment under the cursor, `U` says what it edits.
+    rt.update(|s, _| s.comment_cursor = None);
+    let comments = std::mem::take(&mut rt.state.all_comments);
+    window_key(&mut rt, Key::Text("U".into()), shift());
+    assert!(!rt.state.composer_open);
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .unwrap()
+            .starts_with("U edits the comment under the cursor"),
+        "{:?}",
+        rt.state.status_message
+    );
+    rt.state.all_comments = comments;
+
     // A new comment after an edit is a new comment again.
     rt.update(|s, _| s.focus = FocusPane::Diff);
     window_key(&mut rt, Key::Text("c".into()), plain());
@@ -1184,17 +1213,47 @@ fn u_edits_the_comment_under_the_cursor_and_esc_leaves_it_unchanged() {
 fn a_comment_published_to_github_offers_no_edit_and_says_why() {
     let fx = create_fixture();
     let (mut rt, id) = edit_runtime(&fx);
+
+    // Published while it is being edited: the edit is refused, and the composer stays open
+    // with its text.
+    click_then_frame(&mut rt, &format!("edit-btn-{id}"));
+    window_key(&mut rt, Key::Text(" too".into()), plain());
     {
         let ws = rt.state.workspace.as_ref().unwrap();
+        let comment = ws
+            .store
+            .list_comments(ws.session.id, None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap();
         ws.store
-            .mark_comments_published(&[id], "https://github.com/acme/platform/pull/7")
+            .mark_comments_published(
+                &[(&comment).into()],
+                "https://github.com/acme/platform/pull/7",
+            )
             .unwrap();
     }
+    click_then_frame(&mut rt, "composer-save");
+    assert!(rt.state.composer_open);
+    assert_eq!(rt.state.composer_body.text, "nit: spacing too");
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .unwrap()
+            .starts_with("Edit failed:"),
+        "{:?}",
+        rt.state.status_message
+    );
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.composer_open);
+
+    // The answer to a publish reads the comments again: the card says it is locked.
     rt.update(|s, _| {
-        s.refresh_entries();
-        if let Some(path) = s.selected_path.clone() {
-            s.select_file(&path);
-        }
+        s.apply_worker_resp(crate::worker::WorkerResp::ReviewPublished {
+            message: "https://github.com/acme/platform/pull/7".into(),
+        })
     });
     settle_frames(&mut rt);
     assert_eq!(count_of_key(&rt, &format!("edit-btn-{id}")), 0);
@@ -12600,6 +12659,39 @@ fn the_change_list_asked_for_during_a_reload_comes_with_the_reload() {
         Some("The review is being reloaded. Publish when it is done.")
     );
     state.settle();
+
+    // Nor does the composer open on a comment to edit.
+    let id = {
+        let ws = state.workspace.as_ref().unwrap();
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: None,
+                anchor_kind: AnchorKind::Branch,
+                side: DiffSide::New,
+                start_line: None,
+                end_line: None,
+                hunk_hash: None,
+                label: "comment".into(),
+                blocking: false,
+                body: "Looks good.".into(),
+                snippet: None,
+            })
+            .unwrap()
+            .id
+    };
+    state.refresh_entries();
+    state.settle();
+    state.reload_repo();
+    state.open_comment_editor(id);
+    assert!(!state.composer_open);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("The review is being reloaded. Edit the comment when it is done.")
+    );
+    state.settle();
+    state.open_comment_editor(id);
+    assert!(state.composer_open);
 }
 
 #[test]

@@ -25,7 +25,7 @@ use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, PrimaryIssue, is_github_host, issue_route,
     primary_issue,
 };
-use crate::store::{AnchorKind, CommentState, DiffSide, ReviewComment};
+use crate::store::{AnchorKind, CommentState, DiffSide, PublishedComment, ReviewComment};
 
 /// Review verdict when explicitly publishing a review to a pull request host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,10 +149,11 @@ pub struct PublishReviewRequest {
     /// the commit that was read, not to the newest one. `None` leaves it to the host.
     #[serde(default)]
     pub commit_id: Option<String>,
-    /// The local comments the review carries, inline or among its notes. Once it is
-    /// published they are marked published, which locks them against edits. Never sent.
-    #[serde(default, skip_serializing)]
-    pub comment_ids: Vec<i64>,
+    /// The local comments the review carries, inline or among its notes, as it says them.
+    /// Once it is published, those that still say it are marked published, which locks them
+    /// against edits. Never sent.
+    #[serde(skip)]
+    pub published: Vec<PublishedComment>,
 }
 
 /// Normalized Pull Request provider boundary (GitHub REST / `gh` CLI / GitHub MCP).
@@ -656,13 +657,13 @@ pub fn build_publish_request_from_comments(
 ) -> PublishReviewRequest {
     let mut inline = Vec::new();
     let mut general_notes = Vec::new();
-    let mut comment_ids = Vec::new();
+    let mut published = Vec::new();
 
     for c in local_comments {
         if c.state != CommentState::Open {
             continue;
         }
-        comment_ids.push(c.id);
+        published.push(PublishedComment::from(c));
         let tagged_body = labels.written(&c.label, c.blocking, &c.body);
         match (c.anchor_kind, c.path.as_deref(), c.start_line) {
             (AnchorKind::Line | AnchorKind::Range, Some(path), Some(line)) if line > 0 => {
@@ -697,7 +698,7 @@ pub fn build_publish_request_from_comments(
         summary_body: full_summary,
         comments: inline,
         commit_id: None,
-        comment_ids,
+        published,
     }
 }
 
@@ -991,8 +992,9 @@ mod tests {
         );
         assert_eq!(req.pr_number, 42);
         // Every open comment it carries, inline or among the notes, is locked once published.
-        assert_eq!(req.comment_ids, [1, 2]);
-        assert!(!serde_json::to_string(&req).unwrap().contains("comment_ids"));
+        let ids: Vec<i64> = req.published.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert!(!serde_json::to_string(&req).unwrap().contains("published"));
         assert_eq!(req.comments.len(), 1);
         assert_eq!(req.comments[0].line, 12);
         assert_eq!(req.comments[0].body, "blocker: Avoid unwrap here");

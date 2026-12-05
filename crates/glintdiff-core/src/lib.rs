@@ -1142,7 +1142,7 @@ impl ReviewWorkspace {
         Ok(
             match self
                 .store
-                .mark_comments_published(&request.comment_ids, &published)
+                .mark_comments_published(&request.published, &published)
             {
                 Ok(()) => published,
                 Err(e) => format!("{published} (not recorded as published here: {e})"),

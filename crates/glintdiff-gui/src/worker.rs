@@ -1225,7 +1225,7 @@ impl AppState {
         self.background.load.take()
     }
 
-    fn apply_worker_resp(&mut self, resp: WorkerResp) {
+    pub(crate) fn apply_worker_resp(&mut self, resp: WorkerResp) {
         // The worker reports that it could not start without having been asked anything.
         if !matches!(
             resp,
@@ -1417,6 +1417,12 @@ impl AppState {
             WorkerResp::ReviewPublished { message } => {
                 self.background.publishing = false;
                 self.status_message = Some(format!("Published PR review: {message}"));
+                // The comments that went out are locked now: read them again, so their cards
+                // say so and offer no Edit.
+                self.refresh_entries();
+                if let Some(path) = self.selected_path.clone() {
+                    self.select_file(&path);
+                }
             }
             // The GUI imports patterns on its own thread (`settings/patterns.rs`).
             WorkerResp::PatternsImported { .. } => {}

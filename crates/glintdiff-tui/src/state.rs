@@ -1916,6 +1916,17 @@ impl AppModel {
         found.unwrap_or((DiffSide::New, None, None))
     }
 
+    /// Closes the composer once the edit of `comment_id` has been stored. The composer stays
+    /// open while the edit is on its way, so one that is refused keeps its text.
+    pub fn close_comment_editor(&mut self, comment_id: i64) {
+        if matches!(
+            self.overlay,
+            Overlay::CommentComposer { editing: Some(id), .. } if id == comment_id
+        ) {
+            self.overlay = Overlay::None;
+        }
+    }
+
     /// The comment `U` edits: the one under the cursor of the Comments tab while the side
     /// panel has the keyboard, or the card the cursor of the diff rests on while the main pane
     /// has it.
@@ -2714,6 +2725,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::WorkerReviewPublished { message } => {
             model.status_message = Some(format!("Published PR review: {message}"));
+            // The comments that went out are locked now: read them again, so their cards say
+            // so and `U` refuses them.
+            model.reload_seq += 1;
+            effects.push(Effect::RequestReload);
             return effects;
         }
         Msg::WorkerImagePrepared { key, result } => {
@@ -3931,7 +3946,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         blocking: label.blocks(&model.comment_labels),
                         body: trimmed,
                     };
-                    model.overlay = Overlay::None;
+                    // The composer stays open until the edit is stored, so a refused edit
+                    // (the comment was published meanwhile) keeps its text.
                     effects.push(Effect::PersistCommentEdit { comment_id, edit });
                 } else if !trimmed.is_empty() {
                     let new_comment = NewComment {

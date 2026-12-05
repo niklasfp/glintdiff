@@ -888,7 +888,11 @@ fn execute_effects(
                 }
             }
             Effect::PersistCommentEdit { comment_id, edit } => {
-                match workspace.store.edit_comment(comment_id, &edit) {
+                let outcome = workspace.store.edit_comment(comment_id, &edit);
+                if outcome.is_ok() {
+                    model.close_comment_editor(comment_id);
+                }
+                match outcome {
                     Err(e) => model.status_message = Some(format!("Edit failed: {e}")),
                     Ok(EditOutcome::Unchanged) => {
                         model.status_message = Some("Comment unchanged.".to_string());

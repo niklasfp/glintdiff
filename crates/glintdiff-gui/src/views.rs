@@ -2257,7 +2257,7 @@ pub(crate) fn render_inline_comment_card(
                                     .key(format!("edit-btn-{cid}"))
                                     .role("button")
                                     .label("Edit comment")
-                                    .help("Edit the comment (U)")
+                                    .help("Edit the comment")
                                     .px(6.0)
                                     .py(2.0)
                                     .radius(4.0)

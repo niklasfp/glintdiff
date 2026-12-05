@@ -1693,6 +1693,12 @@ impl AppState {
             self.status_message = Some(PUBLISHED_LOCK_STATUS.to_string());
             return;
         }
+        if self.is_reloading() {
+            // The answer of a switch to another review drops the composer with its text.
+            self.status_message =
+                Some("The review is being reloaded. Edit the comment when it is done.".to_string());
+            return;
+        }
         let label = LabelPick::for_edit(&comment.label, comment.blocking, &self.comment_labels);
         let editing = EditTarget {
             id: comment.id,
@@ -1728,9 +1734,13 @@ impl AppState {
             body,
         };
         let outcome = ws.store.edit_comment(target.id, &edit);
-        self.composer_open = false;
-        self.composer_editing = None;
-        self.composer_body = TextEdit::default();
+        // A refused edit (the comment was published meanwhile) leaves the composer open with
+        // its text.
+        if outcome.is_ok() {
+            self.composer_open = false;
+            self.composer_editing = None;
+            self.composer_body = TextEdit::default();
+        }
         self.status_message = Some(match outcome {
             Ok(EditOutcome::Edited) => "Saved the edited comment.".to_string(),
             Ok(EditOutcome::Unchanged) => "Comment unchanged.".to_string(),

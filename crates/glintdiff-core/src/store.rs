@@ -272,6 +272,27 @@ pub struct CommentEdit {
     pub body: String,
 }
 
+/// A comment as a review sent it: what [`ReviewStore::mark_comments_published`] checks a
+/// stored comment still says before it locks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedComment {
+    pub id: i64,
+    pub label: String,
+    pub blocking: bool,
+    pub body: String,
+}
+
+impl From<&ReviewComment> for PublishedComment {
+    fn from(c: &ReviewComment) -> Self {
+        Self {
+            id: c.id,
+            label: c.label.clone(),
+            blocking: c.blocking,
+            body: c.body.clone(),
+        }
+    }
+}
+
 /// What [`ReviewStore::edit_comment`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditOutcome {
@@ -1381,20 +1402,28 @@ impl ReviewStore {
         Ok(EditOutcome::Edited)
     }
 
-    /// Records that comments `comment_ids` went out in the GitHub review `review` (its link or
-    /// its id), which locks them against edits. A comment already marked keeps the review it
-    /// was first published in.
-    pub fn mark_comments_published(&self, comment_ids: &[i64], review: &str) -> Result<()> {
+    /// Records that `comments` went out in the GitHub review `review` (its link or its id),
+    /// which locks them against edits. A comment is marked only while it still says what was
+    /// sent: one edited meanwhile (in this app or another process) stays editable, because
+    /// GitHub has the text from before. A comment already marked keeps the review it was first
+    /// published in.
+    pub fn mark_comments_published(
+        &self,
+        comments: &[PublishedComment],
+        review: &str,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        for id in comment_ids {
+        for c in comments {
             tx.execute(
                 "UPDATE review_comments SET github_comment_id = ?1, updated_at = ?2
-                 WHERE id = ?3 AND github_comment_id IS NULL",
-                params![review, now, id],
+                 WHERE id = ?3 AND github_comment_id IS NULL
+                   AND body = ?4 AND COALESCE(label, tag) = ?5
+                   AND COALESCE(blocking, COALESCE(label, tag) = 'blocker') = ?6",
+                params![review, now, c.id, c.body, c.label, c.blocking],
             )?;
         }
         tx.commit()?;
@@ -2964,11 +2993,11 @@ mod tests {
         let local = line_comment(&store, session.id);
         let review = "https://github.com/acme/platform/pull/7#pullrequestreview-1";
         store
-            .mark_comments_published(&[published.id], review)
+            .mark_comments_published(&[(&published).into()], review)
             .unwrap();
         // Published again later, it keeps the review it first went out in.
         store
-            .mark_comments_published(&[published.id], "review #2")
+            .mark_comments_published(&[(&published).into()], "review #2")
             .unwrap();
 
         let read = store.list_comments(session.id, None).unwrap();
@@ -2990,6 +3019,50 @@ mod tests {
             store.edit_comment(local.id, &edit).unwrap(),
             EditOutcome::Edited
         );
+    }
+
+    #[test]
+    fn a_comment_edited_while_its_review_was_sent_is_not_locked() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store
+            .ensure_session("feature/proj-1234-edits", None, None)
+            .unwrap();
+        let comment = line_comment(&store, session.id);
+        let sent: PublishedComment = (&comment).into();
+        // Edited after the review was built and before GitHub answered.
+        for edit in [
+            CommentEdit {
+                label: "nit".into(),
+                blocking: false,
+                body: "reworded".into(),
+            },
+            CommentEdit {
+                label: "nit".into(),
+                blocking: true,
+                body: comment.body.clone(),
+            },
+        ] {
+            store.edit_comment(comment.id, &edit).unwrap();
+            store
+                .mark_comments_published(std::slice::from_ref(&sent), "review #1")
+                .unwrap();
+            let read = store.list_comments(session.id, None).unwrap();
+            assert_eq!(read[0].github_comment_id, None, "{edit:?}");
+        }
+        // As sent again, it is locked.
+        store
+            .edit_comment(
+                comment.id,
+                &CommentEdit {
+                    label: "nit".into(),
+                    blocking: false,
+                    body: comment.body.clone(),
+                },
+            )
+            .unwrap();
+        store.mark_comments_published(&[sent], "review #1").unwrap();
+        let read = store.list_comments(session.id, None).unwrap();
+        assert_eq!(read[0].github_comment_id.as_deref(), Some("review #1"));
     }
 
     #[test]

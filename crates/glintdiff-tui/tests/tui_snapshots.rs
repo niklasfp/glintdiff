@@ -191,9 +191,14 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 apply_effects_sync(vec![Effect::RequestReload], model, ws);
             }
             Effect::PersistCommentEdit { comment_id, edit } => {
-                ws.store.edit_comment(comment_id, &edit).unwrap();
-                model.reload_seq += 1;
-                apply_effects_sync(vec![Effect::RequestReload], model, ws);
+                match ws.store.edit_comment(comment_id, &edit) {
+                    Ok(_) => {
+                        model.close_comment_editor(comment_id);
+                        model.reload_seq += 1;
+                        apply_effects_sync(vec![Effect::RequestReload], model, ws);
+                    }
+                    Err(e) => model.status_message = Some(format!("Edit failed: {e}")),
+                }
             }
             Effect::ResolveComment { comment_id } => {
                 ws.store.resolve_comment_by_human(comment_id).unwrap();
@@ -424,7 +429,7 @@ fn composer(model: &AppModel) -> (String, bool, String, Option<i64>) {
 
 #[test]
 fn a_comment_is_edited_in_the_composer_and_its_card_says_when() {
-    use chrono::{Duration, Utc};
+    use chrono::Duration;
     use glintdiff_core::comment_time::Clock;
     use glintdiff_core::store::AuthorKind;
     use glintdiff_tui::runtime::map_key_event;
@@ -456,14 +461,20 @@ fn a_comment_is_edited_in_the_composer_and_its_card_says_when() {
         .unwrap();
     model.reload_seq += 1;
     apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
-    // Five and a half minutes after what this test wrote so far, so "5m ago" for it and for
-    // the edit to come.
-    model.clock = Clock::fixed(Utc::now() + Duration::seconds(330));
+    // Five and a half minutes after the comment was written.
+    model.clock = Clock::fixed(written.created_at + Duration::seconds(330));
+    let reply_at = ws.store.list_comments(ws.session.id, None).unwrap()[0].replies[0].created_at;
 
     // The card's heading says when it was written, and a reply says when it was.
     let screen = render_to_string(&mut model, 140, 32);
     assert!(screen.contains("● Nit (open) · 5m ago "), "{screen}");
-    assert!(screen.contains("assistant (agent) · 5m ago"), "{screen}");
+    assert!(
+        screen.contains(&format!(
+            "assistant (agent) · {}",
+            model.clock.short(reply_at)
+        )),
+        "{screen}"
+    );
     assert!(!screen.contains("edited"), "{screen}");
 
     // `U` with the cursor on a line that has no card says what it edits.
@@ -562,9 +573,13 @@ fn a_comment_is_edited_in_the_composer_and_its_card_says_when() {
     assert_eq!(model.all_comments.len(), 1);
     // The times sit on the heading: the card is no taller for them.
     assert_eq!(model.diff_rows.len(), rows_before);
+    // The edit was stored at the real time, so the clock moves on with it.
+    model.clock = Clock::fixed(edited.edited_at.unwrap() + Duration::seconds(330));
+    let times = model.clock.card_line(edited.created_at, edited.edited_at);
+    assert!(times.ends_with("· edited 5m ago"), "{times}");
     let screen = render_to_string(&mut model, 140, 32);
     assert!(
-        screen.contains("● Nit · blocking (open) · 5m ago · edited 5m ago"),
+        screen.contains(&format!("● Nit · blocking (open) · {times}")),
         "{screen}"
     );
 
@@ -592,15 +607,49 @@ fn a_comment_is_edited_in_the_composer_and_its_card_says_when() {
     let screen = render_to_string(&mut model, 160, 32);
     assert!(screen.contains("· edited 5m ago"), "{screen}");
 
-    // Published, it is locked: the card says so and `U` refuses.
+    // Published while it is being edited: the edit is refused and the composer keeps its text.
+    let _ = update(&mut model, Msg::EditSelectedComment);
+    let _ = update(&mut model, Msg::OverlayChar('!'));
     ws.store
-        .mark_comments_published(&[written.id], "review #1")
+        .mark_comments_published(&[(&edited).into()], "review #1")
         .unwrap();
-    model.reload_seq += 1;
-    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        composer(&model),
+        (
+            "nit".into(),
+            true,
+            "Check underflow too!".into(),
+            Some(written.id)
+        )
+    );
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("published to GitHub and cannot be edited"),
+        "{:?}",
+        model.status_message
+    );
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // A publish reads the comments again, so the card says it is locked and `U` refuses.
+    let effects = update(
+        &mut model,
+        Msg::WorkerReviewPublished {
+            message: "review #1".into(),
+        },
+    );
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::RequestReload)),
+        "{effects:?}"
+    );
+    apply_effects_sync(effects, &mut model, &mut ws);
     let screen = render_to_string(&mut model, 180, 32);
     assert!(
-        screen.contains("(open) · published to GitHub · 5m ago"),
+        screen.contains(&format!("(open) · published to GitHub · {times}")),
         "{screen}"
     );
     let _ = update(&mut model, Msg::EditSelectedComment);

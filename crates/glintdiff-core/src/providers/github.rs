@@ -1469,7 +1469,7 @@ mod tests {
                 pr_number: 42,
                 verdict: ReviewVerdict::RequestChanges,
                 commit_id: None,
-                comment_ids: Vec::new(),
+                published: Vec::new(),
                 summary_body: "Please tighten token TTL.".into(),
                 comments: vec![DraftPrComment {
                     path: "src/auth.rs".into(),
@@ -1784,7 +1784,7 @@ mod tests {
                 body: "here".into(),
             }],
             commit_id: commit_id.map(str::to_string),
-            comment_ids: Vec::new(),
+            published: Vec::new(),
         };
 
         provider
@@ -2113,7 +2113,7 @@ mod tests {
                 summary_body: "LGTM".into(),
                 comments: Vec::new(),
                 commit_id: None,
-                comment_ids: Vec::new(),
+                published: Vec::new(),
             })
             .unwrap();
         assert!(published.contains("review-1"));
