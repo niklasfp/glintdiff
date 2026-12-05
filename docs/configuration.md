@@ -19,6 +19,8 @@ Every key is optional, and both apps edit the same file under **Settings** (`,` 
 
 - [macOS: settings saved by an earlier version](#macos-settings-saved-by-an-earlier-version)
 - [`config.toml`](#configtoml)
+- [Comment labels](#comment-labels)
+- [Label colours in themes](#label-colours-in-themes)
 - [Recent repositories state](#recent-repositories-state)
 - [Issue tracker patterns in Settings](#issue-tracker-patterns-in-settings)
 - [Environment variables](#environment-variables)
@@ -93,6 +95,8 @@ remember_recent_repositories = true # desktop app: remember opened repositories 
 # Optional inline overrides applied on top of the active theme:
 # [ui.theme_overrides.chrome]
 # accent = "#88c0d0"
+# [ui.theme_overrides.tags]
+# praise = "#a6e3a1"
 
 # Desktop app fonts (Settings → Fonts). Omit a key, or the whole section, to keep the built-in look.
 [ui.fonts.code]            # diffs, source view, line numbers
@@ -110,6 +114,41 @@ letter_spacing = 0.0       # points, -1.0..=3.0
 ```
 
 Fonts apply to `glintdiff-gui` only: a terminal chooses its own font, size and ligatures, so the TUI shows and edits `[ui.fonts]` under Settings → Fonts but draws with your terminal emulator's font. A family that is not installed falls back to the default without an error, and out-of-range numbers are clamped. Code is always drawn without ligatures.
+
+## Comment labels
+
+The four system labels (`blocker`, `change`, `question`, `nit`) are not configured: they are always the first four, with their icons. `[comments] labels` adds custom labels after them, in this order ([Comment labels](features.md#comment-labels) says what a label does):
+
+```toml
+[comments]
+labels = [
+  { name = "praise",   icon = "star" },
+  { name = "security", icon = "lightbulb", blocking = true },
+]
+```
+
+- `name` is a lowercase word: a letter `a`-`z`, then letters, digits or `-`, at most 24 characters.
+- `icon` is the icon the desktop app draws: `star`, `lightbulb`, `note`, `check`, `bookmark` or `flag`. Without one, the label gets a neutral icon. The terminal draws no icons.
+- `blocking = true` makes a comment with the label block unless it says `(non-blocking)`. The default is `false`.
+- The config never holds a colour: the theme gives every label its colour ([Label colours in themes](#label-colours-in-themes)).
+
+A missing `[comments]` means the four system labels. An entry that cannot be used is skipped, and a start never fails because of one: the status line of either app, and stderr of a command, says which entry and why (`comments.labels[2] "praise": unknown icon "sparkle", using the default icon`). That happens for an entry that is not a table, has no `name` or an invalid one, is named after a system label (it never changes or hides that label), repeats an earlier name, or has a `blocking` that is not `true` or `false`. An unknown icon, or one of the system labels' icons (`stop`, `pencil`, `question`, `dot`), keeps the entry with the neutral icon and a warning.
+
+## Label colours in themes
+
+A theme gives comment labels their colours under `[tags]`, in a theme file (`themes/<name>.toml`), in `[themes.<name>.tags]` and in `[ui.theme_overrides.tags]`:
+
+```toml
+[tags]
+blocker = "#e5534b"   # the four system labels
+change = "#d4a72c"
+question = "#a371f7"
+nit = "#539bf5"
+custom = "#57ab5a"    # any other label
+praise = "#a6e3a1"    # a custom label by its name
+```
+
+A label's colour is its own slot for a system label, then the theme's colour for its name, then `custom`. A key named after a system label sets that label's slot only, and a key that is not a label name is ignored; a named colour only colours a label of that name, it never adds a label. Every built-in theme has a `custom` colour apart from its four system ones. A theme that `extends` another inherits that theme's `custom`; a theme of its own that sets no `custom` (one written before labels) uses its `muted` colour there.
 
 ## Recent repositories state
 

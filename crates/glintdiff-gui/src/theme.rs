@@ -1,9 +1,10 @@
 //! Desktop color palettes and typography helpers for `glintdiff-gui`,
 //! derived directly from `glintdiff_core::theme::Theme`.
 
+use glintdiff_core::comment_labels::SystemLabel;
 use glintdiff_core::font_settings::{ResolvedFonts, TextMetrics};
 use glintdiff_core::markdown::AlertKind;
-use glintdiff_core::store::{CommentTag, DerivedStatus};
+use glintdiff_core::store::DerivedStatus;
 use glintdiff_core::theme::{Rgb, SyntaxPalette, Theme};
 use rune::{Color, TextStyle};
 use rune_kit::{Kit, PaletteSeed, ScrollBarStyle};
@@ -82,6 +83,8 @@ pub struct GuiTheme {
     pub tag_change: Color,
     pub tag_question: Color,
     pub tag_nit: Color,
+    /// The colour of a label that is not a system label.
+    pub tag_custom: Color,
     /// The colour of each kind of Markdown alert, in the order of `AlertKind::ALL`.
     alert_colors: [Color; 5],
 
@@ -143,6 +146,7 @@ impl GuiTheme {
             tag_change: from_rgb(theme.tags.change),
             tag_question: from_rgb(theme.tags.question),
             tag_nit: from_rgb(theme.tags.nit),
+            tag_custom: from_rgb(theme.tags.custom),
             alert_colors: AlertKind::ALL.map(|kind| from_rgb(theme.alert_color(kind))),
 
             syntax: theme.syntax,
@@ -179,12 +183,14 @@ impl GuiTheme {
         }
     }
 
-    pub const fn tag_color(&self, tag: CommentTag) -> Color {
-        match tag {
-            CommentTag::Blocker => self.tag_blocker,
-            CommentTag::Change => self.tag_change,
-            CommentTag::Question => self.tag_question,
-            CommentTag::Nit => self.tag_nit,
+    /// The colour of a comment label: a system label's own, else the colour of any other.
+    pub fn tag_color(&self, label: &str) -> Color {
+        match SystemLabel::from_name(label) {
+            Some(SystemLabel::Blocker) => self.tag_blocker,
+            Some(SystemLabel::Change) => self.tag_change,
+            Some(SystemLabel::Question) => self.tag_question,
+            Some(SystemLabel::Nit) => self.tag_nit,
+            None => self.tag_custom,
         }
     }
 

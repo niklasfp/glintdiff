@@ -268,7 +268,7 @@ pub fn thread_without_line_message(path: &str) -> String {
 mod tests {
     use super::*;
     use crate::diff::{DiffHunk, DiffLine};
-    use crate::store::{CommentState, CommentTag};
+    use crate::store::CommentState;
     use chrono::{DateTime, Utc};
 
     fn comment(
@@ -288,7 +288,8 @@ mod tests {
             start_line: start,
             end_line: end,
             hunk_hash: hash.map(str::to_string),
-            tag: CommentTag::Change,
+            label: "change".into(),
+            blocking: false,
             state: CommentState::Open,
             body: String::new(),
             snippet: None,

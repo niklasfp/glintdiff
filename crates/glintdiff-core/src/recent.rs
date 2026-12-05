@@ -386,7 +386,7 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::store::{AnchorKind, CommentTag, DiffSide, NewComment, ReviewStatus};
+    use crate::store::{AnchorKind, DiffSide, NewComment, ReviewStatus};
 
     fn at(minute: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 5, 9, minute, 0).unwrap()
@@ -657,7 +657,8 @@ mod tests {
                     start_line: None,
                     end_line: None,
                     hunk_hash: None,
-                    tag: CommentTag::Question,
+                    label: "question".into(),
+                    blocking: false,
                     body: "Why?".to_string(),
                     snippet: None,
                 })

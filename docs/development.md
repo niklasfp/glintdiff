@@ -133,7 +133,13 @@ in `store.rs` is the source of truth for their columns.
 
 Comments are anchored to a branch, a file, a hunk, a line or a line range, and move through
 `Open -> Addressed -> Resolved`. Agents may reply and mark a comment addressed; only the
-reviewer resolves one.
+reviewer resolves one. A comment's label is stored in `label` and whether it blocks in
+`blocking`, apart from its body. Schema version 2 added both columns to `review_comments` and
+`comment_proposals` and filled them from the older `tag` column (`blocking` where `tag` is
+`blocker`). `tag` stays and is still written (the label, or `change` for a label other than the
+four system ones) because an older GlintDiff may use the same database at the same time; a row
+such a version writes has no `label` or `blocking` and reads with `tag` and that label's
+default.
 
 A debounced watcher on the working tree and the refs never reloads anything by itself: it shows
 a banner, and `r` reloads while the reading position and any draft stay where they are.

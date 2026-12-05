@@ -242,6 +242,16 @@ fn load_config() -> glintdiff_core::error::Result<AppConfig> {
     paths.load()
 }
 
+/// The comment labels of `config`, saying on stderr why an entry of `[comments] labels` was
+/// left out or changed.
+fn comment_labels(config: &AppConfig) -> glintdiff_core::comment_labels::LabelSet {
+    let (labels, warnings) = config.comments.label_set();
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    labels
+}
+
 /// Reads the user's settings for a step before the terminal UI opens. The UI reads them again
 /// and says in its status line when they still come from the old macOS file, so nothing is
 /// said here: the same sentence would be left on the terminal a second time.
@@ -435,8 +445,10 @@ fn run_assistant(
     let mcp_command = mcp_server_command(&exe, &ws.context.workdir, cli_base, &target, "mcp");
     let cancel = AtomicBool::new(false);
     let mut stdout = io::stdout();
+    let labels = comment_labels(&config);
     let result = run_configured_turn(
         &config.assistant,
+        &labels,
         &ws,
         &mcp_command,
         &mut None,
@@ -653,6 +665,7 @@ fn main() -> Result<()> {
                 },
                 include_resolved,
                 include_file_summary: true,
+                labels: comment_labels(&ConfigPaths::resolve().load().unwrap_or_default()),
             };
             let rendered = render_export(&ws.context, &file_pairs, &comments, &external, &opts)?;
             if let Some(out_path) = output {
@@ -687,10 +700,12 @@ fn main() -> Result<()> {
         Some(Commands::Mcp) => {
             let stdin = io::stdin();
             let stdout = io::stdout();
+            let labels = comment_labels(&ConfigPaths::resolve().load().unwrap_or_default());
             glintdiff_mcp::run_stdio_server(
                 &repo_path,
                 base.as_deref(),
                 &target,
+                &labels,
                 BufReader::new(stdin.lock()),
                 stdout.lock(),
             )?;

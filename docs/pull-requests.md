@@ -27,6 +27,10 @@ glintdiff-gui --pr https://github.com/owner/repo/pull/123
 
 The switch itself is described with the others in [Command line](cli.md#switches).
 
+## Publishing a review
+
+`P` opens the publish dialog for the pull request of the review; nothing is sent until you confirm it. The open comments go with the review: a comment on a line or a range as an inline comment, one on a file or the branch in the review's summary. Each body starts with its label ([Comment labels](features.md#comment-labels)): `blocker: Avoid unwrap here`, and `change (blocking): …` or `blocker (non-blocking): …` where the comment differs from what its label does by default.
+
 ## The description in the `PR & Jira` tab
 
 The `PR & Jira` tab shows the description of the review's pull request as the Markdown it is written in: headings, lists, task lists (read-only), tables, quotes, alerts such as `> [!NOTE]` as callouts, rules and highlighted code blocks, in both apps and by the same rules as a previewed file ([what Markdown is rendered](features.md#what-markdown-is-rendered)), for a checked-out pull request branch and for one opened with `--pr`. Issue and pull request references in it are links like everywhere else, next to its own Markdown links and written-out URLs. The description is text from the host and is treated as such: HTML is never interpreted (template comments are hidden, `<details>` and `<summary>` leave their text, a `<kbd>` key is shown as inline code, other tags are dropped), an image is never fetched and shows as `[image: alt text]` linking to its address, and only `http(s)` links stay links, so a relative path, `file:` or `javascript:` link is plain text and nothing in a description can name a file on your machine. A description over 256 KiB is shown as plain text with a note. A table too wide for the panel wraps its cells, and long code lines wrap.

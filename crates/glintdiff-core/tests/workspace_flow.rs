@@ -15,7 +15,7 @@ use glintdiff_core::export::{ExportFormat, ExportOptions, render_export};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::references::{IssuePin, ReferenceKind, ReferenceSource};
 use glintdiff_core::store::{
-    AnchorKind, AuthorKind, CommentTag, DerivedStatus, DiffSide, NewComment, ReviewStatus,
+    AnchorKind, AuthorKind, DerivedStatus, DiffSide, NewComment, ReviewStatus,
 };
 
 fn git(dir: &Path, args: &[&str]) {
@@ -119,7 +119,8 @@ pub fn second() -> i32 {
             start_line: Some(16),
             end_line: Some(16),
             hunk_hash: Some(focused.diff.hunks[1].hunk_hash.clone()),
-            tag: CommentTag::Change,
+            label: "change".into(),
+            blocking: false,
             body: "Return 42 instead of 20".into(),
             snippet: focused.diff.snippet_for_hunk(1, 6),
         })
@@ -182,6 +183,9 @@ pub fn second() -> i32 {
     .unwrap();
     assert!(md.contains("Return 42 instead of 20"));
     assert!(md.contains("src/engine.rs"));
+    // The text formats write the label in front, the way a comment is typed.
+    let label = &comments[0].label;
+    assert!(md.contains(&format!("- **{label}:** (addressed)")), "{md}");
 
     let ai = render_export(
         &ws.context,
@@ -210,6 +214,9 @@ pub fn second() -> i32 {
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed["branch"], "feat/ai-pass");
     assert_eq!(parsed["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["comments"][0]["label"], comments[0].label.as_str());
+    assert_eq!(parsed["comments"][0]["blocking"], comments[0].blocking);
+    assert!(parsed["comments"][0].get("tag").is_none());
 }
 
 #[test]
@@ -344,7 +351,8 @@ fn a_row_without_lines_says_so_and_counts_its_comments() {
                 start_line: line,
                 end_line: line,
                 hunk_hash: None,
-                tag: CommentTag::Change,
+                label: "change".into(),
+                blocking: false,
                 body: "Why is this here?".into(),
                 snippet: None,
             })
@@ -471,7 +479,8 @@ fn a_submodule_row_is_reviewed_goes_stale_and_is_exported() {
             start_line: None,
             end_line: None,
             hunk_hash: None,
-            tag: CommentTag::Question,
+            label: "question".into(),
+            blocking: false,
             body: "Does this bump include the security fix?".into(),
             snippet: None,
         })

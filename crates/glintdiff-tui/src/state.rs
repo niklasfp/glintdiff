@@ -11,6 +11,7 @@ use glintdiff_core::assistant::{
 use glintdiff_core::ast::{AstSymbol, ChangedSymbol, SyntaxSpan, tokenize_lines};
 use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange};
 use glintdiff_core::classify::TriageBucket;
+use glintdiff_core::comment_labels::{DEFAULT_LABEL, LabelSet};
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
 use glintdiff_core::config::{AppConfig, DEFAULT_SIDE_BY_SIDE_MIN_COLS};
 use glintdiff_core::config_paths::ConfigPaths;
@@ -32,8 +33,8 @@ use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, all_counts_known, keep_known_stats, later_batch_size,
 };
 use glintdiff_core::store::{
-    AnchorKind, CommentProposal, CommentState, CommentTag, DerivedStatus, DiffSide, NewComment,
-    ReviewComment, ReviewStatus, ReviewStore,
+    AnchorKind, CommentProposal, CommentState, DerivedStatus, DiffSide, NewComment, ReviewComment,
+    ReviewStatus, ReviewStore,
 };
 use glintdiff_core::symbol_list::SymbolList;
 use glintdiff_core::theme::{Theme, ThemeRegistry};
@@ -329,7 +330,8 @@ pub enum Overlay {
         start_line: Option<u32>,
         hunk_hash: Option<String>,
         snippet: Option<String>,
-        tag: CommentTag,
+        /// The selected label.
+        label: String,
         body: String,
     },
     /// Explicit human confirmation modal before publishing a PR review to GitHub.
@@ -891,7 +893,8 @@ impl AppModel {
         let tui_theme = TuiTheme::from_core(&resolution.theme, color_support);
         let initial_status = resolution
             .fallback_warning
-            .or_else(|| theme_registry.warnings.first().cloned());
+            .or_else(|| theme_registry.warnings.first().cloned())
+            .or_else(|| config.comments.label_set().1.into_iter().next());
 
         let mut model = Self {
             inspector_open: config.ui.inspector_open,
@@ -3458,7 +3461,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 start_line,
                 hunk_hash,
                 snippet,
-                tag: CommentTag::Change,
+                label: DEFAULT_LABEL.to_string(),
                 body: String::new(),
             };
         }
@@ -3560,6 +3563,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     ReviewVerdict::Comment,
                     "",
                     &model.all_comments,
+                    &LabelSet::system(),
                 );
                 model.overlay = Overlay::PublishReview {
                     pr_number: pr.number,
@@ -3767,11 +3771,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             start_line,
             hunk_hash,
             snippet,
-            tag,
+            label,
             body,
         } => match msg {
             Msg::OverlayCancel => model.overlay = Overlay::None,
-            Msg::OverlayTab => *tag = tag.next(),
+            Msg::OverlayTab => *label = LabelSet::system().next(label).to_string(),
             Msg::OverlayChar(ch) => body.push(ch),
             Msg::OverlayBackspace => {
                 body.pop();
@@ -3787,7 +3791,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         start_line: *start_line,
                         end_line: *start_line,
                         hunk_hash: hunk_hash.clone(),
-                        tag: *tag,
+                        blocking: LabelSet::system().default_blocking(label),
+                        label: label.clone(),
                         body: trimmed,
                         snippet: snippet.clone(),
                     };
@@ -3817,6 +3822,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     *verdict,
                     summary_body,
                     &model.all_comments,
+                    &LabelSet::system(),
                 );
                 model.overlay = Overlay::None;
                 model.status_message = Some(format!(

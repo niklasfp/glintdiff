@@ -10,7 +10,7 @@ use glintdiff_core::config::McpServerConfig;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::mcp_client::McpClient;
 use glintdiff_core::providers::{CiCheck, IssueInfo, LinkedDocument, PullRequestInfo};
-use glintdiff_core::store::{AnchorKind, CommentState, CommentTag, DiffSide, NewComment};
+use glintdiff_core::store::{AnchorKind, CommentState, DiffSide, NewComment};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -112,7 +112,8 @@ fn stdio_mcp_client_drives_glintdiff_mcp_server_and_summary_surfaces_cached_pr_a
             start_line: Some(1),
             end_line: Some(1),
             hunk_hash: Some("hash-1".into()),
-            tag: CommentTag::Change,
+            label: "change".into(),
+            blocking: false,
             body: "Document why 42 is returned".into(),
             snippet: Some("+pub fn v() -> i32 { 42 }".into()),
         })

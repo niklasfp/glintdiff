@@ -31,4 +31,6 @@ pub use session::{
     ASSISTANT_AUTHOR, AssistantEvent, SYSTEM_PROMPT, TurnSummary, load_history, persist_message,
     run_configured_turn, run_turn,
 };
-pub use tools::{ReviewTools, ToolSpec, describe_tool_call, review_tool_specs};
+pub use tools::{
+    ReviewTools, ToolSpec, describe_tool_call, review_tool_specs, review_tool_specs_for,
+};

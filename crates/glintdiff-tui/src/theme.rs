@@ -4,8 +4,9 @@
 use ratatui::style::{Color, Modifier, Style};
 
 use glintdiff_core::ast::SyntaxTokenKind;
+use glintdiff_core::comment_labels::SystemLabel;
 use glintdiff_core::markdown::AlertKind;
-use glintdiff_core::store::{CommentTag, DerivedStatus};
+use glintdiff_core::store::DerivedStatus;
 use glintdiff_core::theme::{Rgb, Theme};
 
 /// Terminal color capability tier used to adapt `glintdiff_core::theme::Theme`.
@@ -405,6 +406,8 @@ pub struct TuiTheme {
     pub tag_change: Color,
     pub tag_question: Color,
     pub tag_nit: Color,
+    /// The colour of a label that is not a system label.
+    pub tag_custom: Color,
 
     pub syn_keyword: Color,
     pub syn_string: Color,
@@ -469,6 +472,7 @@ impl TuiTheme {
             tag_change: c(theme.tags.change),
             tag_question: c(theme.tags.question),
             tag_nit: c(theme.tags.nit),
+            tag_custom: c(theme.tags.custom),
 
             syn_keyword: c(theme.syntax.keyword),
             syn_string: c(theme.syntax.string),
@@ -572,12 +576,14 @@ impl TuiTheme {
         }
     }
 
-    pub const fn tag_color(&self, tag: CommentTag) -> Color {
-        match tag {
-            CommentTag::Blocker => self.tag_blocker,
-            CommentTag::Change => self.tag_change,
-            CommentTag::Question => self.tag_question,
-            CommentTag::Nit => self.tag_nit,
+    /// The colour of a comment label: a system label's own, else the colour of any other.
+    pub fn tag_color(&self, label: &str) -> Color {
+        match SystemLabel::from_name(label) {
+            Some(SystemLabel::Blocker) => self.tag_blocker,
+            Some(SystemLabel::Change) => self.tag_change,
+            Some(SystemLabel::Question) => self.tag_question,
+            Some(SystemLabel::Nit) => self.tag_nit,
+            None => self.tag_custom,
         }
     }
 

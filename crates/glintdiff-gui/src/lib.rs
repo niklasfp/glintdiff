@@ -44,6 +44,7 @@ use glintdiff_core::assistant::{
 };
 use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
 use glintdiff_core::classify::TriageBucket;
+use glintdiff_core::comment_labels::{DEFAULT_LABEL, LabelSet};
 use glintdiff_core::config::{AnimationConfig, AppConfig};
 use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::description::Description;
@@ -57,7 +58,7 @@ use glintdiff_core::providers::{ExternalReviewContext, ReviewVerdict};
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{
-    AnchorKind, CommentTag, DerivedStatus, DiffSide, NewComment, ReviewComment, ReviewStatus,
+    AnchorKind, DerivedStatus, DiffSide, NewComment, ReviewComment, ReviewStatus,
 };
 use glintdiff_core::symbol_list::SymbolList;
 use glintdiff_core::theme::{Theme, ThemeAppearance, ThemeRegistry};
@@ -550,7 +551,8 @@ pub struct AppState {
     pub palette_index: usize,
 
     pub composer_open: bool,
-    pub composer_tag: CommentTag,
+    /// The label selected in the composer.
+    pub composer_tag: String,
     pub composer_line: Option<u32>,
     /// The side of the diff `composer_line` is a line of.
     pub composer_side: DiffSide,
@@ -719,7 +721,8 @@ impl AppState {
             theme_registry.resolve(&theme_spec, true, app_config.ui.theme_overrides.as_ref());
         let initial_status = initial_res
             .fallback_warning
-            .or_else(|| theme_registry.warnings.first().cloned());
+            .or_else(|| theme_registry.warnings.first().cloned())
+            .or_else(|| app_config.comments.label_set().1.into_iter().next());
 
         Self {
             inspector_open: app_config.ui.inspector_open,
@@ -802,7 +805,7 @@ impl AppState {
             palette_query: TextEdit::default(),
             palette_index: 0,
             composer_open: false,
-            composer_tag: CommentTag::Change,
+            composer_tag: DEFAULT_LABEL.to_string(),
             composer_line: None,
             composer_side: DiffSide::New,
             composer_hunk_hash: None,
@@ -992,6 +995,7 @@ impl AppState {
             cli_base: self.config.cli_base.clone(),
             target: ws.target.clone(),
             config: self.app_config.assistant.clone(),
+            labels: self.app_config.comments.labels(),
             mcp_command: mcp_server_command(
                 &exe,
                 &ws.context.workdir,
@@ -1609,7 +1613,7 @@ impl AppState {
         self.theme_picker_open = false;
         self.about_open = false;
         self.composer_open = true;
-        self.composer_tag = CommentTag::Change;
+        self.composer_tag = DEFAULT_LABEL.to_string();
         self.composer_line = default_line;
         self.composer_hunk_hash = hunk_hash;
         self.composer_snippet = snippet;
@@ -1650,7 +1654,8 @@ impl AppState {
             start_line: self.composer_line,
             end_line: self.composer_line,
             hunk_hash: self.composer_hunk_hash.clone(),
-            tag: self.composer_tag,
+            label: self.composer_tag.clone(),
+            blocking: LabelSet::system().default_blocking(&self.composer_tag),
             body,
             snippet: self.composer_snippet.clone(),
         });
@@ -2629,7 +2634,7 @@ pub fn composer_key(s: &mut AppState, e: &KeyEvent) -> bool {
         }
         // While an input method composes, `Tab` is its own.
         Key::Tab if s.composer_body.preedit().is_none() => {
-            s.composer_tag = s.composer_tag.next();
+            s.composer_tag = LabelSet::system().next(&s.composer_tag).to_string();
         }
         _ => return false,
     }
@@ -3483,7 +3488,7 @@ pub const SCENES: &[SceneDef] = &[
         s.peek_snippet = None;
         s.def_picker = None;
         s.open_composer(None, None);
-        s.composer_tag = CommentTag::Question;
+        s.composer_tag = "question".to_string();
         s.composer_body.text = "Why saturate instead of returning an error?".to_string();
     }),
     ("pr", |s| {
@@ -4058,7 +4063,8 @@ fn hunk_comment_scene(s: &mut AppState, layout: DiffLayoutMode) {
         start_line: None,
         end_line: None,
         hunk_hash: Some(hunk.hunk_hash.clone()),
-        tag: CommentTag::Question,
+        label: "question".into(),
+        blocking: false,
         state: CommentState::Addressed,
         body: "Does this hunk need a test of its own?".to_string(),
         snippet: None,

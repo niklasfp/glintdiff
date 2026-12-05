@@ -4,11 +4,12 @@
 use std::path::Path;
 use std::process::Command;
 
+use glintdiff_core::comment_labels::{LabelSet, SystemLabel};
 use glintdiff_core::description::Description;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::provider_setup::{ProviderKind, SetupField};
-use glintdiff_core::store::{AnchorKind, CommentTag, DiffSide, NewComment};
+use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
@@ -143,7 +144,8 @@ fn interactive_review_comment_palette_and_dirty_banner() {
                 start_line: Some(2),
                 end_line: Some(2),
                 hunk_hash: None,
-                tag: CommentTag::Change,
+                label: "change".into(),
+                blocking: false,
                 body: "Consider returning Result for negative prices".into(),
                 snippet: None,
             })
@@ -203,12 +205,12 @@ fn composer_submission_hunk_review_palette_commands_and_error_state() {
     // 1. Submit a new inline review comment via composer
     state.open_composer(Some(2), Some(0));
     assert!(state.composer_open);
-    state.composer_tag = CommentTag::Blocker;
+    state.composer_tag = "blocker".to_string();
     state.composer_body.text = "Handle negative discount inputs explicitly".to_string();
     state.submit_composer();
     assert!(!state.composer_open);
     assert_eq!(state.all_comments.len(), 1);
-    assert_eq!(state.all_comments[0].tag, CommentTag::Blocker);
+    assert_eq!(state.all_comments[0].label, "blocker");
 
     // 2. Resolve and reopen comment via human-owned actions
     let cid = state.all_comments[0].id;
@@ -999,9 +1001,9 @@ fn composer_takes_tab_and_one_escape_from_its_field() {
     assert_eq!(rt.state.composer_body.text, "needs a test");
 
     // `Tab` cycles the tag and leaves the keyboard and the text where they are.
-    let tag = rt.state.composer_tag;
+    let tag = rt.state.composer_tag.clone();
     window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.composer_tag, tag.next());
+    assert_eq!(rt.state.composer_tag, LabelSet::system().next(&tag));
     assert!(field_has_focus(&rt, crate::COMPOSER_INPUT_KEY));
     assert_eq!(rt.state.composer_body.text, "needs a test");
 
@@ -1012,11 +1014,11 @@ fn composer_takes_tab_and_one_escape_from_its_field() {
 #[test]
 fn each_comment_tag_has_an_icon_of_its_own() {
     // A shape per tag, so the four differ by more than their colour.
-    let names: std::collections::BTreeSet<&str> = CommentTag::ALL
+    let names: std::collections::BTreeSet<&str> = SystemLabel::ALL
         .iter()
-        .map(|&t| crate::views::tag_icon_of(t).name)
+        .map(|&t| crate::views::tag_icon_of(t.icon()).name)
         .collect();
-    assert_eq!(names.len(), CommentTag::ALL.len());
+    assert_eq!(names.len(), SystemLabel::ALL.len());
 }
 
 #[test]
@@ -1029,9 +1031,14 @@ fn composer_shows_all_four_tags_and_a_click_selects_one() {
     window_key(&mut rt, Key::Text("why here?".into()), plain());
 
     // Every tag is on screen, by its sentence-case name, in the order `Tab` cycles.
-    let names: Vec<String> = CommentTag::ALL
+    let names: Vec<String> = SystemLabel::ALL
         .iter()
-        .map(|&t| text_of_key(&rt, &format!("{}-label", crate::views::composer_tag_key(t))))
+        .map(|&t| {
+            text_of_key(
+                &rt,
+                &format!("{}-label", crate::views::composer_tag_key(t.as_str())),
+            )
+        })
         .collect();
     assert_eq!(names, ["Blocker", "Change", "Question", "Nit"]);
 
@@ -1042,9 +1049,10 @@ fn composer_shows_all_four_tags_and_a_click_selects_one() {
         }
     };
     // Only the selected tag is outlined, so its colour is not the only thing that tells.
-    let outlined = |rt: &Runtime<AppState>| -> Vec<CommentTag> {
-        CommentTag::ALL
+    let outlined = |rt: &Runtime<AppState>| -> Vec<&str> {
+        SystemLabel::ALL
             .into_iter()
+            .map(SystemLabel::as_str)
             .filter(|&t| {
                 let key = crate::views::composer_tag_key(t);
                 rt.elements().into_iter().any(|e| {
@@ -1055,36 +1063,33 @@ fn composer_shows_all_four_tags_and_a_click_selects_one() {
             })
             .collect()
     };
-    assert_eq!(outlined(&rt), [rt.state.composer_tag]);
+    assert_eq!(outlined(&rt), [rt.state.composer_tag.as_str()]);
 
     // A click selects that tag, not the next one, and the field keeps the keyboard.
-    click(&mut rt, &crate::views::composer_tag_key(CommentTag::Nit));
+    click(&mut rt, &crate::views::composer_tag_key("nit"));
     settle_tags(&mut rt);
-    assert_eq!(rt.state.composer_tag, CommentTag::Nit);
-    assert_eq!(outlined(&rt), [CommentTag::Nit]);
-    click(
-        &mut rt,
-        &crate::views::composer_tag_key(CommentTag::Question),
-    );
+    assert_eq!(rt.state.composer_tag, "nit");
+    assert_eq!(outlined(&rt), ["nit"]);
+    click(&mut rt, &crate::views::composer_tag_key("question"));
     settle_tags(&mut rt);
-    assert_eq!(rt.state.composer_tag, CommentTag::Question);
+    assert_eq!(rt.state.composer_tag, "question");
     window_key(&mut rt, Key::Text(" really".into()), plain());
     assert_eq!(rt.state.composer_body.text, "why here? really");
 
-    // `Tab` cycles from there in `CommentTag::next` order.
+    // `Tab` cycles from there in the order of the row.
     window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.composer_tag, CommentTag::Nit);
+    assert_eq!(rt.state.composer_tag, "nit");
     window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.composer_tag, CommentTag::Blocker);
+    assert_eq!(rt.state.composer_tag, "blocker");
     settle_tags(&mut rt);
-    assert_eq!(outlined(&rt), [CommentTag::Blocker]);
+    assert_eq!(outlined(&rt), ["blocker"]);
 
     // The card of the saved comment names the tag the same way, and its state after it.
     window_key(&mut rt, Key::Enter, plain());
     assert!(!rt.state.composer_open);
     rt.frame(1.0 / 60.0);
     let comment = rt.state.all_comments[0].clone();
-    assert_eq!(comment.tag, CommentTag::Blocker);
+    assert_eq!(comment.label, "blocker");
     assert_eq!(
         text_of_key(&rt, &format!("inline-comment-tag-{}", comment.id)),
         "Blocker"
@@ -1094,12 +1099,13 @@ fn composer_shows_all_four_tags_and_a_click_selects_one() {
         "(open)"
     );
 
-    // What a published review says is the stored name, lowercase, as before.
+    // What a published review says is the stored name, lowercase, as a prefix.
     let request = glintdiff_core::providers::build_publish_request_from_comments(
         1,
         glintdiff_core::providers::ReviewVerdict::Comment,
         "",
         std::slice::from_ref(&comment),
+        &LabelSet::system(),
     );
     let published = request
         .comments
@@ -1109,7 +1115,7 @@ fn composer_shows_all_four_tags_and_a_click_selects_one() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        published.contains("[blocker] why here? really"),
+        published.contains("blocker: why here? really"),
         "{published}"
     );
 }
@@ -4002,7 +4008,8 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
         start_line: Some(2),
         end_line: Some(2),
         hunk_hash: None,
-        tag: CommentTag::Question,
+        label: "question".into(),
+        blocking: false,
         body: body.into(),
         snippet: None,
     };
@@ -4038,7 +4045,7 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     assert!(rt.state.assistant.proposals.is_empty());
     assert_eq!(rt.state.all_comments.len(), 1);
     assert_eq!(rt.state.all_comments[0].body, "Should this saturate?");
-    assert_eq!(rt.state.all_comments[0].tag, CommentTag::Question);
+    assert_eq!(rt.state.all_comments[0].label, "question");
 
     // 5. Clearing empties the transcript.
     rt.update(|s, _| s.clear_assistant());
@@ -6733,7 +6740,8 @@ fn a_stored_comment_is_prepared_when_loaded_and_its_markup_stays_inert() {
                 start_line: None,
                 end_line: None,
                 hunk_hash: None,
-                tag: CommentTag::Change,
+                label: "change".into(),
+                blocking: false,
                 body: body.into(),
                 snippet: None,
             })
@@ -6827,7 +6835,8 @@ fn markdown_comment_cards_above_a_line_do_not_move_it_once_it_landed() {
                         start_line: Some(line as u32),
                         end_line: Some(line as u32),
                         hunk_hash: None,
-                        tag: CommentTag::Change,
+                        label: "change".into(),
+                        blocking: false,
                         body: comment.body,
                         snippet: None,
                     })
@@ -9229,7 +9238,8 @@ fn comments_show_above_the_hunks_and_under_their_line_in_both_layouts() {
                     start_line: line,
                     end_line: line,
                     hunk_hash: None,
-                    tag: CommentTag::Change,
+                    label: "change".into(),
+                    blocking: false,
                     body: body.into(),
                     snippet: None,
                 })
@@ -9333,7 +9343,8 @@ fn store_file_comment(state: &AppState, path: &str, body: &str) -> i64 {
             start_line: None,
             end_line: None,
             hunk_hash: None,
-            tag: CommentTag::Change,
+            label: "change".into(),
+            blocking: false,
             body: body.into(),
             snippet: None,
         })
@@ -9395,7 +9406,8 @@ fn a_binary_file_shows_its_comments_under_the_notice() {
                 start_line: Some(1),
                 end_line: Some(1),
                 hunk_hash: None,
-                tag: CommentTag::Nit,
+                label: "nit".into(),
+                blocking: false,
                 body: "Stored on line 1.".into(),
                 snippet: None,
             })
@@ -9588,7 +9600,8 @@ fn a_truncated_file_shows_its_comments_under_the_notice_until_it_is_loaded_whole
                 start_line: Some(1),
                 end_line: Some(1),
                 hunk_hash: None,
-                tag: CommentTag::Nit,
+                label: "nit".into(),
+                blocking: false,
                 body: "Generated?".into(),
                 snippet: None,
             })
@@ -11018,7 +11031,8 @@ fn a_comment_on_a_hunk_shows_under_the_header_of_its_hunk_in_both_layouts() {
                     start_line: line,
                     end_line: line,
                     hunk_hash: hunk_hash.map(str::to_string),
-                    tag: CommentTag::Question,
+                    label: "question".into(),
+                    blocking: false,
                     body: body.into(),
                     snippet: None,
                 })
@@ -14462,7 +14476,8 @@ fn n_and_p_land_on_the_first_line_of_a_hunk_that_has_a_comment() {
                     start_line: None,
                     end_line: None,
                     hunk_hash: Some(hunks[hunk].0.clone()),
-                    tag: CommentTag::Question,
+                    label: "question".into(),
+                    blocking: false,
                     body: format!("on hunk {hunk}"),
                     snippet: None,
                 })
@@ -15489,7 +15504,8 @@ fn comment_jump_runtime(fx: &Fixture) -> (Runtime<AppState>, JumpComments) {
                 start_line: lines.map(|l| l.0),
                 end_line: lines.map(|l| l.1),
                 hunk_hash,
-                tag: CommentTag::Change,
+                label: "change".into(),
+                blocking: false,
                 body: body.into(),
                 snippet: None,
             })
@@ -15922,4 +15938,31 @@ fn a_citation_of_a_line_the_file_does_not_have_says_so() {
     assert_ne!(cursor_line(&rt), Some((DiffSide::New, 7000)));
     let said = rt.state.status_message.clone().unwrap_or_default();
     assert!(said.contains("Line 7000"), "{said}");
+}
+
+#[test]
+fn a_comment_label_entry_that_cannot_be_used_is_said_in_the_status_bar_at_start() {
+    use glintdiff_core::config::AppConfig;
+
+    let fx = create_fixture();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[comments]\nlabels = [{ name = \"nit\" }, { name = \"praise\", icon = \"star\" }]\n",
+    )
+    .unwrap();
+    let app_config = AppConfig::load_from(&cfg_path).unwrap();
+    let state = AppState::from_config_with_app_config(
+        fx.config.clone(),
+        app_config,
+        glintdiff_core::theme::ThemeRegistry::builtin(),
+        false,
+    );
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(
+            "comments.labels[0] \"nit\": \"nit\" is a built-in label and cannot be redefined, skipped"
+        )
+    );
 }

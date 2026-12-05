@@ -1252,7 +1252,7 @@ mod tests {
     use chrono::Utc;
     use glintdiff_core::diff::{DiffOptions, compute_file_diff};
     use glintdiff_core::git::FileChangeStat;
-    use glintdiff_core::store::{CommentState, CommentTag};
+    use glintdiff_core::store::CommentState;
 
     use super::*;
     use crate::PaletteAction;
@@ -1302,7 +1302,8 @@ mod tests {
             start_line: line,
             end_line: line,
             hunk_hash: None,
-            tag: CommentTag::Change,
+            label: "change".into(),
+            blocking: false,
             state: CommentState::Open,
             body: format!("comment {id}"),
             snippet: None,

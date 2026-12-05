@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::comment_labels::{LabelSet, label_order};
 use crate::error::Result;
 use crate::git::{FileChangeStat, RepoContext, SubmoduleChange};
 use crate::providers::ExternalReviewContext;
 use crate::pull_request::{review_branch, review_phrase};
 use crate::references::{IssueReference, PrimaryIssue};
-use crate::store::{AnchorKind, CommentState, CommentTag, DerivedStatus, ReviewComment};
+use crate::store::{AnchorKind, CommentState, DerivedStatus, ReviewComment};
 
 /// Output format for `glintdiff export` and in-app clipboard export.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +28,9 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     pub include_resolved: bool,
     pub include_file_summary: bool,
+    /// The configured labels: a comment's prefix says `(blocking)` or `(non-blocking)` only
+    /// where that is not its label's default.
+    pub labels: LabelSet,
 }
 
 impl Default for ExportOptions {
@@ -35,6 +39,7 @@ impl Default for ExportOptions {
             format: ExportFormat::Markdown,
             include_resolved: false,
             include_file_summary: true,
+            labels: LabelSet::system(),
         }
     }
 }
@@ -91,10 +96,10 @@ pub fn render_export(
         .filter(|c| opts.include_resolved || c.state != CommentState::Resolved)
         .collect();
 
-    // Sort highest-priority tags first (blocker -> change -> question -> nit), then path/line.
+    // The system labels first in their order (blocker -> change -> question -> nit), then other
+    // labels by name, then path/line.
     filtered_comments.sort_by(|a, b| {
-        a.tag
-            .cmp(&b.tag)
+        label_order(&a.label, &b.label)
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.start_line.cmp(&b.start_line))
             .then_with(|| a.id.cmp(&b.id))
@@ -322,8 +327,8 @@ fn render_markdown(
         for c in group {
             let loc = format_location(c);
             out.push_str(&format!(
-                "- **[{}]** ({}) {} — {}\n",
-                c.tag.as_str().to_uppercase(),
+                "- **{}** ({}) {} — {}\n",
+                opts.labels.prefix(&c.label, c.blocking),
                 c.state.as_str(),
                 loc,
                 external.links.linkify_markdown(&c.body)
@@ -403,11 +408,11 @@ fn short_oid(oid: &str) -> &str {
 }
 
 /// Counts how many comments match each tag (for quick CLI/UI summaries).
-pub fn tag_counts(comments: &[ReviewComment]) -> BTreeMap<CommentTag, usize> {
+pub fn tag_counts(comments: &[ReviewComment]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for c in comments {
         if c.state != CommentState::Resolved {
-            *counts.entry(c.tag).or_insert(0) += 1;
+            *counts.entry(c.label.clone()).or_insert(0) += 1;
         }
     }
     counts

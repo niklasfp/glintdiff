@@ -14,9 +14,7 @@ use std::time::Duration;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use glintdiff_bench::fixtures::rust_source;
 use glintdiff_core::git::{FileStats, StatsKey};
-use glintdiff_core::store::{
-    AnchorKind, CommentTag, DiffSide, NewComment, ReviewStatus, ReviewStore,
-};
+use glintdiff_core::store::{AnchorKind, DiffSide, NewComment, ReviewStatus, ReviewStore};
 
 const REVIEWED_FILES: usize = 3000;
 const COMMENTS: usize = 1000;
@@ -34,7 +32,8 @@ fn comment(session_id: i64, idx: usize) -> NewComment {
         start_line: Some((idx % 400) as u32 + 1),
         end_line: Some((idx % 400) as u32 + 1),
         hunk_hash: None,
-        tag: CommentTag::Change,
+        label: "change".into(),
+        blocking: false,
         body: format!("Review note {idx}: consider tightening this bound."),
         snippet: Some("let total = total.wrapping_add(value);".to_string()),
     }
