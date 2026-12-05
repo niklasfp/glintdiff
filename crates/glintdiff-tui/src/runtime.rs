@@ -27,6 +27,7 @@ use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::crash::CrashNotice;
 use glintdiff_core::git::DiffTarget;
+use glintdiff_core::store::EditOutcome;
 use glintdiff_core::watch::DirtyWatcher;
 
 use crate::graphics::{CellSize, GraphicsProtocol};
@@ -589,6 +590,9 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
                 Some(Msg::MoveDown)
             }
             KeyCode::Char('p') if matches!(overlay, Overlay::FuzzyJump { .. }) => Some(Msg::MoveUp),
+            KeyCode::Char('b') if matches!(overlay, Overlay::CommentComposer { .. }) => {
+                Some(Msg::ComposerToggleBlocking)
+            }
             _ => None,
         };
     }
@@ -729,6 +733,7 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         KeyCode::Esc => Some(Msg::AssistantCancel),
         KeyCode::Char('R') => Some(Msg::ResolveSelectedComment),
         KeyCode::Char('o') => Some(Msg::ReopenSelectedComment),
+        KeyCode::Char('U') => Some(Msg::EditSelectedComment),
         KeyCode::Char('y') => Some(Msg::CopyLink),
         KeyCode::Char('*') => Some(Msg::PinIssue),
         KeyCode::Char('-') => Some(Msg::ClearIssue),
@@ -880,6 +885,23 @@ fn execute_effects(
                         cli_base: model.cli_base.clone(),
                         target: model.target.clone(),
                     });
+                }
+            }
+            Effect::PersistCommentEdit { comment_id, edit } => {
+                match workspace.store.edit_comment(comment_id, &edit) {
+                    Err(e) => model.status_message = Some(format!("Edit failed: {e}")),
+                    Ok(EditOutcome::Unchanged) => {
+                        model.status_message = Some("Comment unchanged.".to_string());
+                    }
+                    Ok(EditOutcome::Edited) => {
+                        model.status_message = Some("Saved the edited comment.".to_string());
+                        model.reload_seq += 1;
+                        worker.send(WorkerReq::Reload {
+                            seq: model.reload_seq,
+                            cli_base: model.cli_base.clone(),
+                            target: model.target.clone(),
+                        });
+                    }
                 }
             }
             Effect::ResolveComment { comment_id } => {

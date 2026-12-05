@@ -329,7 +329,7 @@ pub struct ReviewComment {
 /// no stored comment's is, so an action on one of them changes nothing.
 #[doc(hidden)]
 pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
-    let at = DateTime::<Utc>::UNIX_EPOCH;
+    let at = crate::comment_time::sample_written_at();
     let comment = |id: i64, tag: SystemLabel, state: CommentState, body: &str| ReviewComment {
         id,
         session_id: 0,
@@ -375,12 +375,32 @@ pub fn sample_file_comments(path: &str) -> Vec<ReviewComment> {
     ]
 }
 
+/// Canned comments on `path` for the scenes of editing: one written two hours before
+/// [`crate::comment_time::sample_clock`] and edited half an hour before it, and one that was
+/// published to GitHub and cannot be edited, with a reply. Nothing is stored, and their ids
+/// are negative, like [`sample_file_comments`].
+#[doc(hidden)]
+pub fn sample_edit_comments(path: &str) -> Vec<ReviewComment> {
+    let mut comments = sample_file_comments(path);
+    let edited = &mut comments[0];
+    edited.label = SystemLabel::Change.as_str().to_string();
+    edited.blocking = true;
+    edited.body = "Export this at twice the size as well, or the icon blurs on Retina.".into();
+    edited.edited_at =
+        Some(crate::comment_time::sample_written_at() + chrono::Duration::minutes(90));
+    let published = &mut comments[1];
+    published.state = CommentState::Open;
+    published.github_comment_id =
+        Some("https://github.com/acme/platform/pull/7#pullrequestreview-1".into());
+    comments
+}
+
 /// Canned comments on `path` whose bodies are Markdown, for scenes and tests of how a body is
 /// drawn: a list, code, an alert and a reference in the comment, a code block in the agent's
 /// reply. Nothing is stored, and their ids are negative, like [`sample_file_comments`].
 #[doc(hidden)]
 pub fn sample_markdown_comments(path: &str) -> Vec<ReviewComment> {
-    let at = DateTime::<Utc>::UNIX_EPOCH;
+    let at = crate::comment_time::sample_written_at();
     let mut comment = ReviewComment {
         id: -3,
         session_id: 0,
@@ -420,7 +440,7 @@ pub fn sample_markdown_comments(path: &str) -> Vec<ReviewComment> {
 /// stored, and their ids are negative, like [`sample_file_comments`].
 #[doc(hidden)]
 pub fn sample_located_comments(path: &str, line: u32) -> Vec<ReviewComment> {
-    let at = DateTime::<Utc>::UNIX_EPOCH;
+    let at = crate::comment_time::sample_written_at();
     let comment = |id: i64,
                    path: Option<&str>,
                    (anchor_kind, side): (AnchorKind, DiffSide),

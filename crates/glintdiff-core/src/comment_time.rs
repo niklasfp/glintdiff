@@ -6,7 +6,7 @@
 //! they draw, so a time refreshes with the next frame and no timer exists for it; tests pass
 //! a fixed instant and a fixed offset.
 
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Local, TimeZone, Utc};
 
 /// Below this a time is "just now".
 const MINUTE: i64 = 60;
@@ -94,10 +94,89 @@ where
     }
 }
 
+/// Where an app reads the present and the time zone from: the system clock and the local
+/// time zone, or a fixed instant and offset for tests and headless scenes, whose pictures must
+/// not depend on when or where they are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clock {
+    #[default]
+    System,
+    Fixed {
+        now: DateTime<Utc>,
+        offset: FixedOffset,
+    },
+}
+
+impl Clock {
+    /// `now` in UTC.
+    pub fn fixed(now: DateTime<Utc>) -> Self {
+        Self::Fixed {
+            now,
+            offset: FixedOffset::east_opt(0).expect("zero is a valid offset"),
+        }
+    }
+
+    /// [`short`] for this clock.
+    pub fn short(&self, at: DateTime<Utc>) -> String {
+        match self {
+            Self::System => short(at, Utc::now(), &Local),
+            Self::Fixed { now, offset } => short(at, *now, offset),
+        }
+    }
+
+    /// [`card_line`] for this clock.
+    pub fn card_line(&self, created_at: DateTime<Utc>, edited_at: Option<DateTime<Utc>>) -> String {
+        match self {
+            Self::System => card_line(created_at, edited_at, Utc::now(), &Local),
+            Self::Fixed { now, offset } => card_line(created_at, edited_at, *now, offset),
+        }
+    }
+
+    /// [`card_tooltip`] for this clock.
+    pub fn card_tooltip(
+        &self,
+        created_at: DateTime<Utc>,
+        edited_at: Option<DateTime<Utc>>,
+    ) -> String {
+        match self {
+            Self::System => card_tooltip(created_at, edited_at, &Local),
+            Self::Fixed { offset, .. } => card_tooltip(created_at, edited_at, offset),
+        }
+    }
+
+    /// [`full`] for this clock.
+    pub fn full(&self, at: DateTime<Utc>) -> String {
+        match self {
+            Self::System => full(at, &Local),
+            Self::Fixed { offset, .. } => full(at, offset),
+        }
+    }
+}
+
+/// When the canned comments of headless scenes and tests were written
+/// ([`crate::store::sample_file_comments`] and its siblings).
+#[doc(hidden)]
+pub const SAMPLE_WRITTEN_AT: &str = "2026-12-03T09:00:00Z";
+
+/// The clock of headless scenes and tests: two hours after [`SAMPLE_WRITTEN_AT`], in UTC,
+/// so a canned comment says "2h ago" wherever and whenever it is drawn.
+#[doc(hidden)]
+pub fn sample_clock() -> Clock {
+    Clock::fixed(sample_written_at() + chrono::Duration::hours(2))
+}
+
+/// [`SAMPLE_WRITTEN_AT`] as a time.
+#[doc(hidden)]
+pub fn sample_written_at() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(SAMPLE_WRITTEN_AT)
+        .expect("a valid time")
+        .with_timezone(&Utc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, FixedOffset};
+    use chrono::Duration;
 
     fn utc(text: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(text)

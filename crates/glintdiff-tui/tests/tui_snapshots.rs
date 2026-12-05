@@ -190,6 +190,11 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 model.reload_seq += 1;
                 apply_effects_sync(vec![Effect::RequestReload], model, ws);
             }
+            Effect::PersistCommentEdit { comment_id, edit } => {
+                ws.store.edit_comment(comment_id, &edit).unwrap();
+                model.reload_seq += 1;
+                apply_effects_sync(vec![Effect::RequestReload], model, ws);
+            }
             Effect::ResolveComment { comment_id } => {
                 ws.store.resolve_comment_by_human(comment_id).unwrap();
                 model.reload_seq += 1;
@@ -397,6 +402,223 @@ fn review_marking_inline_comment_inspector_and_dirty_banner() {
             .iter()
             .any(|e| e.stat.path == "src/calc.rs" && e.status.badge() == "✓")
     );
+}
+
+/// The composer of `model`: its label, whether it blocks, its body and what it edits.
+fn composer(model: &AppModel) -> (String, bool, String, Option<i64>) {
+    match &model.overlay {
+        Overlay::CommentComposer {
+            label,
+            body,
+            editing,
+            ..
+        } => (
+            label.label().to_string(),
+            label.blocks(&model.comment_labels),
+            body.clone(),
+            *editing,
+        ),
+        other => panic!("expected the comment composer, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_comment_is_edited_in_the_composer_and_its_card_says_when() {
+    use chrono::{Duration, Utc};
+    use glintdiff_core::comment_time::Clock;
+    use glintdiff_core::store::AuthorKind;
+    use glintdiff_tui::runtime::map_key_event;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::NextPane);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    for ch in "nit: Check overflow".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let written = ws
+        .store
+        .list_comments(ws.session.id, None)
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        (written.label.as_str(), written.body.as_str()),
+        ("nit", "Check overflow")
+    );
+    ws.store
+        .add_reply(written.id, AuthorKind::Agent, "assistant", "Looked at it.")
+        .unwrap();
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    // Five and a half minutes after what this test wrote so far, so "5m ago" for it and for
+    // the edit to come.
+    model.clock = Clock::fixed(Utc::now() + Duration::seconds(330));
+
+    // The card's heading says when it was written, and a reply says when it was.
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(screen.contains("● Nit (open) · 5m ago "), "{screen}");
+    assert!(screen.contains("assistant (agent) · 5m ago"), "{screen}");
+    assert!(!screen.contains("edited"), "{screen}");
+
+    // `U` with the cursor on a line that has no card says what it edits.
+    let _ = update(&mut model, Msg::EditSelectedComment);
+    assert!(matches!(model.overlay, Overlay::None));
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .unwrap()
+            .starts_with("U edits a comment"),
+        "{:?}",
+        model.status_message
+    );
+
+    // On the card, `U` opens the composer on the stored label and body.
+    let card = model
+        .diff_rows
+        .iter()
+        .position(|row| matches!(row, DiffVisualRow::InlineComment { .. }))
+        .unwrap();
+    model.diff_cursor = card + 1;
+    let rows_before = model.diff_rows.len();
+    let _ = update(&mut model, Msg::EditSelectedComment);
+    assert_eq!(
+        composer(&model),
+        (
+            "nit".into(),
+            false,
+            "Check overflow".into(),
+            Some(written.id)
+        )
+    );
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(
+        screen.contains("Edit Review Comment @ src/calc.rs:"),
+        "{screen}"
+    );
+    assert!(screen.contains("Ctrl-B: blocking"), "{screen}");
+
+    // `Ctrl-B` makes it block; backspace and typing change the body.
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            &model.overlay,
+            10
+        ),
+        Some(Msg::ComposerToggleBlocking)
+    ));
+    let _ = update(&mut model, Msg::ComposerToggleBlocking);
+    for _ in 0.."overflow".len() {
+        let _ = update(&mut model, Msg::OverlayBackspace);
+    }
+    for ch in "underflow too".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    assert_eq!(
+        composer(&model),
+        (
+            "nit".into(),
+            true,
+            "Check underflow too".into(),
+            Some(written.id)
+        )
+    );
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+
+    let edited = ws
+        .store
+        .list_comments(ws.session.id, None)
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        (edited.label.as_str(), edited.blocking, edited.body.as_str()),
+        ("nit", true, "Check underflow too")
+    );
+    assert!(edited.edited_at.is_some());
+    // Still the same comment, in the same place, with its state and its reply.
+    assert_eq!(edited.id, written.id);
+    assert_eq!(
+        (
+            edited.anchor_kind,
+            edited.side,
+            edited.start_line,
+            &edited.hunk_hash
+        ),
+        (
+            written.anchor_kind,
+            written.side,
+            written.start_line,
+            &written.hunk_hash
+        )
+    );
+    assert_eq!((edited.state, edited.replies.len()), (written.state, 1));
+    assert_eq!(model.all_comments.len(), 1);
+    // The times sit on the heading: the card is no taller for them.
+    assert_eq!(model.diff_rows.len(), rows_before);
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(
+        screen.contains("● Nit · blocking (open) · 5m ago · edited 5m ago"),
+        "{screen}"
+    );
+
+    // From the Comments tab, `U` edits the comment under its cursor; `Esc` changes nothing.
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.focus = FocusPane::Inspector;
+    let _ = update(&mut model, Msg::EditSelectedComment);
+    assert_eq!(
+        composer(&model),
+        (
+            "nit".into(),
+            true,
+            "Check underflow too".into(),
+            Some(written.id)
+        )
+    );
+    let _ = update(&mut model, Msg::OverlayChar('!'));
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert!(matches!(model.overlay, Overlay::None));
+    assert_eq!(
+        ws.store.list_comments(ws.session.id, None).unwrap()[0],
+        edited
+    );
+    let screen = render_to_string(&mut model, 160, 32);
+    assert!(screen.contains("· edited 5m ago"), "{screen}");
+
+    // Published, it is locked: the card says so and `U` refuses.
+    ws.store
+        .mark_comments_published(&[written.id], "review #1")
+        .unwrap();
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    let screen = render_to_string(&mut model, 180, 32);
+    assert!(
+        screen.contains("(open) · published to GitHub · 5m ago"),
+        "{screen}"
+    );
+    let _ = update(&mut model, Msg::EditSelectedComment);
+    assert!(matches!(model.overlay, Overlay::None));
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_tui::PUBLISHED_LOCK_STATUS)
+    );
+
+    // `U` is the key in normal mode and plain text in the composer.
+    assert!(matches!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT),
+            &Overlay::None,
+            10
+        ),
+        Some(Msg::EditSelectedComment)
+    ));
 }
 
 /// The modifiers of the first cell of `word` inside the row of `buf` that reads `line`.

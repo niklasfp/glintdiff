@@ -10,6 +10,7 @@ use ratatui::widgets::{
 
 use glintdiff_core::ast::{SyntaxSpan, SyntaxTokenKind};
 use glintdiff_core::comment_labels::{LabelPick, LabelSet, display_name};
+use glintdiff_core::comment_time::Clock;
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
@@ -602,7 +603,7 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 Line::from(spans)
             }
             DiffVisualRow::InlineComment { comment } => {
-                render_inline_comment(comment, &t, inner.width)
+                render_inline_comment(comment, &model.clock, &t, inner.width)
             }
             DiffVisualRow::CommentText { body, line, reply } => {
                 let indent = if *reply {
@@ -641,7 +642,11 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     None => comment_view::fill(Line::default(), background, inner.width),
                 }
             }
-            DiffVisualRow::CommentReply { author, kind } => comment_view::fill(
+            DiffVisualRow::CommentReply {
+                author,
+                kind,
+                created_at,
+            } => comment_view::fill(
                 Line::from(vec![
                     Span::styled("    ↳ ", Style::default().fg(t.muted).bg(t.comment_bg)),
                     Span::styled(
@@ -652,7 +657,7 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!(" ({kind})"),
+                        format!(" ({kind}) · {}", model.clock.short(*created_at)),
                         Style::default().fg(t.muted).bg(t.comment_bg),
                     ),
                 ]),
@@ -1025,9 +1030,35 @@ pub(crate) fn blocking_chip(blocking: bool, t: &TuiTheme) -> Span<'static> {
     }
 }
 
+/// What follows a card's state on its heading: "published to GitHub" for a comment that can
+/// no longer be edited here, then when it was written and last edited, all in the muted
+/// colour. Part of the heading line, so a card is as tall with them as without.
+fn card_times(comment: &ReviewComment, clock: &Clock, t: &TuiTheme) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if comment.github_comment_id.is_some() {
+        spans.push(Span::styled(
+            " · published to GitHub",
+            Style::default().fg(t.info),
+        ));
+    }
+    spans.push(Span::styled(
+        format!(
+            " · {}",
+            clock.card_line(comment.created_at, comment.edited_at)
+        ),
+        Style::default().fg(t.muted),
+    ));
+    spans
+}
+
 /// The heading of a comment card: its tag and state. The body and the replies are rows of
 /// their own under it.
-fn render_inline_comment(comment: &ReviewComment, t: &TuiTheme, width: u16) -> Line<'static> {
+fn render_inline_comment(
+    comment: &ReviewComment,
+    clock: &Clock,
+    t: &TuiTheme,
+    width: u16,
+) -> Line<'static> {
     let tag_color = t.tag_color(&comment.label);
     let state_color = match comment.state {
         CommentState::Open => t.warn,
@@ -1049,6 +1080,12 @@ fn render_inline_comment(comment: &ReviewComment, t: &TuiTheme, width: u16) -> L
             Style::default().fg(state_color).bg(t.comment_bg),
         ),
     ]);
+    let mut line = line;
+    line.spans.extend(
+        card_times(comment, clock, t)
+            .into_iter()
+            .map(|span| span.patch_style(Style::default().bg(t.comment_bg))),
+    );
     comment_view::fill(line, Style::default().bg(t.comment_bg), width)
 }
 
@@ -1252,6 +1289,8 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                             ),
                             Span::styled(marker, Style::default().fg(t.warn)),
                         ]);
+                        let mut line = line;
+                        line.spans.extend(card_times(c, &model.clock, &t));
                         if active && idx == cursor {
                             fill_row(line, t.cursor_style(), body.width)
                         } else {
@@ -1309,7 +1348,11 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            format!(" ({})", reply.author_kind.as_str()),
+                            format!(
+                                " ({}) · {}",
+                                reply.author_kind.as_str(),
+                                model.clock.short(reply.created_at)
+                            ),
                             Style::default().fg(t.muted),
                         ),
                     ]),
@@ -1422,6 +1465,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     " Comments tab: Enter Jump to the comment   R Resolve   o Reopen the selected comment",
+                ),
+                Line::raw(
+                    "               U Edit the selected comment (in the diff: the card under the cursor)",
                 ),
                 Line::raw(
                     " Fuzzy jump:   ↑/↓, Tab/Shift-Tab or Ctrl-n/p Move the selection   Enter Jump   Esc Close",
@@ -1602,6 +1648,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             start_line,
             label,
             body,
+            editing,
             ..
         } => {
             let anchor = match (path, start_line) {
@@ -1612,7 +1659,12 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             let tag_color = t.tag_color(label.label());
             let block = Block::default()
                 .title(format!(
-                    " New Review Comment @ {anchor} (Tab: label, Enter: save, Esc: cancel) "
+                    " {} @ {anchor} (Tab: label, Ctrl-B: blocking, Enter: save, Esc: cancel) ",
+                    if editing.is_some() {
+                        "Edit Review Comment"
+                    } else {
+                        "New Review Comment"
+                    }
                 ))
                 .borders(Borders::ALL)
                 .style(t.surface_style())

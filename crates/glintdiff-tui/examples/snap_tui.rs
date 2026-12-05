@@ -60,6 +60,8 @@ const SCENES: &[&str] = &[
     "publish-blocking",
     "composer",
     "composer-labels",
+    "comment-edited",
+    "comment-edit",
     "assistant",
     "assistant-ask",
     "assistant-settings",
@@ -206,6 +208,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &scene_paths,
         )?
     };
+
+    // Times of comments read against a fixed clock, so a picture does not depend on when or
+    // where it is drawn.
+    model.clock = glintdiff_core::comment_time::sample_clock();
 
     match scene.as_str() {
         "split" => {
@@ -401,6 +407,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = update(&mut model, Msg::OpenCommentComposer);
             for ch in "security: The token is logged before it is checked.".chars() {
                 let _ = update(&mut model, Msg::OverlayChar(ch));
+            }
+        }
+        "comment-edited" | "comment-edit" => {
+            // An edited comment and a published one on the file in the pane, as cards in its
+            // diff and in the Comments tab; `comment-edit` opens the first in the composer.
+            if let Some(focused) = &mut model.focused {
+                let comments = glintdiff_core::store::sample_edit_comments(&focused.stat.path);
+                focused.comments.splice(0..0, comments.iter().cloned());
+                model.all_comments.splice(0..0, comments);
+            }
+            model.refresh_comment_bodies();
+            model.rebuild_diff_rows();
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Comments;
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+            model.inspector_cursor = 0;
+            if scene == "comment-edit" {
+                let _ = update(&mut model, Msg::EditSelectedComment);
+                for _ in 0.."on Retina.".len() {
+                    let _ = update(&mut model, Msg::OverlayBackspace);
+                }
+                for ch in "on high-density screens.".chars() {
+                    let _ = update(&mut model, Msg::OverlayChar(ch));
+                }
             }
         }
         "composer" => {
