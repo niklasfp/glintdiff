@@ -115,7 +115,7 @@ A feature that ships in only one frontend must say so explicitly in the PR descr
 - Rules for contributors and agents live in this file only. `docs/development.md` links here instead of repeating commands or invariants.
 - Link to another page instead of restating what it says. Links between the pages are relative, so they work on GitHub and in a local checkout.
 - Messages shipped in the apps never link to these pages.
-- When a change alters what a screenshot under `assets/screenshots/` shows (the title bar, the side panel, a pane), run `tools/screenshots/render.sh` and commit the images it changed. A new `assets/social-preview.png` also has to be uploaded by the repository owner under Settings → Social preview.
+- When a change alters what a screenshot under `assets/screenshots/` shows (the title bar, the side panel, a pane), run `tools/screenshots/render.sh` and commit the images it changed. Do not redraw `assets/hero.png` or `assets/social-preview.png` (`render.sh --hero`) unless the repository owner asks for it.
 
 ## Commits & PRs
 

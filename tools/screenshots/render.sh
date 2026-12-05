@@ -1,29 +1,29 @@
 #!/bin/sh
-# Renders the permanent images of the repository's front page: the screenshots under
-# assets/screenshots/, the README hero (assets/hero.png, 1600x900) and the GitHub social
-# preview (assets/social-preview.png, 1280x640).
+# Renders the permanent images of the repository's front page.
 #
-#   tools/screenshots/render.sh [--no-screenshots]
+#   tools/screenshots/render.sh           the screenshots under assets/screenshots/
+#   tools/screenshots/render.sh --hero    only the README hero (assets/hero.png, 1600x900)
+#                                         and the GitHub social preview
+#                                         (assets/social-preview.png, 1280x640)
 #
 # The screenshots are headless renders of a demo repository that `snap_tui --demo-repo`
 # builds in a temporary directory (crates/glintdiff-tui/examples/support/demo_repo.rs), so
-# they never read this repository's review database. The hero and the social preview are
-# assets/hero.html, which lays out the app icon, the name and two of the screenshots, drawn by
-# a Chromium-based browser in headless mode. `--no-screenshots` redraws only those two from
-# the screenshots that are already there. The terminal frames do not go through the browser:
-# svg-png.sh draws them, as it does for the snap-ui skill.
+# they never read this repository's review database. The terminal frames are drawn by
+# svg-png.sh, as for the snap-ui skill. The hero and the social preview are
+# assets/hero.html, which lays out the app icon, the name and two of the screenshots that are
+# already there, drawn by a Chromium-based browser in headless mode.
 #
-# Needs cargo, git, what svg-png.sh needs, and a Chromium-based browser (Chrome, Chromium or
-# Edge). Set CHROME to its executable when it is not found. Opt-in: nothing here runs in
-# `cargo test` or in CI.
+# Needs cargo, git and what svg-png.sh needs; --hero needs a Chromium-based browser (Chrome,
+# Chromium or Edge) instead. Set CHROME to its executable when it is not found. Opt-in:
+# nothing here runs in `cargo test` or in CI.
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
-with_screenshots=1
+hero=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --no-screenshots) with_screenshots=0; shift ;;
+        --hero) hero=1; shift ;;
         -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "render.sh: unknown option '$1'" >&2; exit 2 ;;
     esac
@@ -49,12 +49,6 @@ find_chrome() {
     done
 }
 
-chrome=$(find_chrome)
-if [ -z "$chrome" ]; then
-    echo "render.sh: no Chromium-based browser found; set CHROME to the executable of one" >&2
-    exit 1
-fi
-
 # One page as a PNG: <output> <width> <height> <device scale factor> <file URL>. Headless
 # Chrome does not always fail when it cannot write, so the file is checked.
 shot() {
@@ -69,7 +63,15 @@ shot() {
 cd "$root"
 shots="$root/assets/screenshots"
 
-if [ "$with_screenshots" -eq 1 ]; then
+if [ "$hero" -eq 1 ]; then
+    chrome=$(find_chrome)
+    if [ -z "$chrome" ]; then
+        echo "render.sh: no Chromium-based browser found; set CHROME to the executable of one" >&2
+        exit 1
+    fi
+    shot "$root/assets/hero.png" 1600 900 1 "file://$root/assets/hero.html"
+    shot "$root/assets/social-preview.png" 1280 640 1 "file://$root/assets/hero.html"
+else
     work=$(mktemp -d "${TMPDIR:-/tmp}/glintdiff-screenshots.XXXXXX")
     trap 'rm -rf "$work"' EXIT
     trap 'exit 130' INT TERM
@@ -121,6 +123,3 @@ if [ "$with_screenshots" -eq 1 ]; then
     gui_shot palette dark gui-palette-dark
     gui_shot preview-markdown dark gui-preview-dark
 fi
-
-shot "$root/assets/hero.png" 1600 900 1 "file://$root/assets/hero.html"
-shot "$root/assets/social-preview.png" 1280 640 1 "file://$root/assets/hero.html"
