@@ -1443,7 +1443,7 @@ impl AppModel {
         } else if source.blob.truncated {
             vec![DiffVisualRow::Notice {
                 text: format!(
-                    "Large file truncated (> 2 MiB: {} bytes). Press L to load anyway.",
+                    "Large file not loaded (> 2 MiB: {} bytes). Press L to load anyway.",
                     source.blob.size
                 ),
             }]
@@ -1564,7 +1564,7 @@ impl AppModel {
         } else if focused.diff.truncated {
             rows.push(DiffVisualRow::Notice {
                 text: format!(
-                    "Large file truncated (> 2 MiB: {} / {} bytes). Press 'L' to load anyway.",
+                    "Large file not loaded (> 2 MiB: {} / {} bytes). Press 'L' to load anyway.",
                     focused.blobs.old_size, focused.blobs.new_size
                 ),
             });

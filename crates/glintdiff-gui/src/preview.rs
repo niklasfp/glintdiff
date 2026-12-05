@@ -665,8 +665,9 @@ impl AppState {
             let Some(bytes) = blob.bytes else {
                 continue;
             };
-            // Same caps as a previewed image file; anything else stays alt text.
-            let available = inspect_blob(&repo_path, Some(&bytes), blob.size, blob.truncated)
+            // Same caps as a previewed image file; anything else stays alt text. An image is
+            // read up to the image preview cap, past the load limit, and bytes read are whole.
+            let available = inspect_blob(&repo_path, Some(&bytes), blob.size, false)
                 .is_some_and(|p| p.kind.is_picture() && p.is_available());
             if !available || blob.size > budget {
                 continue;

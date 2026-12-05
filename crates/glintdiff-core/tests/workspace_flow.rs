@@ -828,6 +828,12 @@ fn previews_are_decided_per_side_of_a_changed_file() {
     let mut big = png(8, 4);
     big.resize(3 * 1024 * 1024, 0);
     std::fs::write(repo.join("big.png"), big).unwrap();
+    // Over the 16 MiB image preview cap.
+    let mut huge = png(8, 4);
+    huge.resize(17 * 1024 * 1024, 0);
+    std::fs::write(repo.join("huge.png"), huge).unwrap();
+    std::fs::write(repo.join("big.txt"), vec![b'a'; 3 * 1024 * 1024]).unwrap();
+    std::fs::write(repo.join("data.bin"), vec![0u8; 3 * 1024 * 1024]).unwrap();
     // The same content under another type: no longer Markdown.
     git(repo, &["mv", "README.md", "README.txt"]);
     git(repo, &["rm", "-q", "gone.md"]);
@@ -861,19 +867,48 @@ fn previews_are_decided_per_side_of_a_changed_file() {
     assert_eq!(gone.kind(), Some(PreviewKind::Markdown));
     assert!(gone.new.is_none() && gone.old.is_some());
 
-    // Only the side over the load limit is cut off; the small old side still previews.
-    let big = focused("big.png", false).preview;
-    let (old, new) = (big.old.as_ref().unwrap(), big.new.as_ref().unwrap());
+    // An image over the 2 MiB load limit is read up to the image preview cap: it is a binary
+    // file whose two sides both preview, with no "Load anyway".
+    let big = focused("big.png", false);
+    assert!(big.diff.is_binary && !big.diff.truncated);
+    let (old, new) = (
+        big.preview.old.as_ref().unwrap(),
+        big.preview.new.as_ref().unwrap(),
+    );
     assert!(old.is_available(), "{:?}", old.unavailable);
     assert_eq!(old.image.map(|i| (i.width, i.height)), Some((4, 2)));
-    let reason = new.unavailable.clone().unwrap();
-    assert!(
-        reason.contains("3.0 MiB") && reason.contains("load limit"),
-        "{reason}"
+    assert!(new.is_available(), "{:?}", new.unavailable);
+    assert_eq!(new.byte_size, 3 * 1024 * 1024);
+    assert!(big.preview.is_comparable());
+
+    // Over the image preview cap it is not read, is still a binary file, and says why it has
+    // no preview in the words of an image.
+    let huge = focused("huge.png", false);
+    assert!(huge.diff.is_binary, "an unread image is binary by its name");
+    assert!(huge.blobs.new_bytes.is_none());
+    let reason = huge
+        .preview
+        .new
+        .as_ref()
+        .unwrap()
+        .unavailable
+        .clone()
+        .unwrap();
+    assert_eq!(
+        reason,
+        "image is 17.0 MiB; previews are limited to 16.0 MiB"
     );
-    // Loaded anyway, the new side is read and previews too.
-    let big = focused("big.png", true).preview;
-    assert!(big.new.as_ref().unwrap().is_available());
+
+    // Text over the load limit is cut off as before.
+    let text = focused("big.txt", false);
+    assert!(text.diff.truncated && !text.diff.is_binary);
+    assert!(text.blobs.new_text.is_empty());
+    let text = focused("big.txt", true);
+    assert!(!text.diff.truncated);
+    assert_eq!(text.blobs.new_text.len(), 3 * 1024 * 1024);
+    // Another binary file over it, on disk, is seen to be binary from its first bytes.
+    let data = focused("data.bin", false);
+    assert!(data.diff.is_binary, "{:?}", data.diff);
 
     // Renamed to a type with no preview: what the file used to be is not offered.
     let renamed = focused("README.txt", false).preview;
@@ -888,6 +923,33 @@ fn previews_are_decided_per_side_of_a_changed_file() {
             .is_none()
     );
     let source = ws.load_source_file("added.png", false).unwrap();
+    assert!(source.preview.unwrap().is_available());
+    // The Source view reads an image over the load limit whole, too.
+    let source = ws.load_source_file("big.png", false).unwrap();
+    assert!(source.blob.is_binary && !source.blob.truncated);
+    assert!(source.preview.unwrap().is_available());
+    let source = ws.load_source_file("big.txt", false).unwrap();
+    assert!(source.blob.truncated && !source.blob.is_binary);
+
+    // The same from the object database: both sides are blobs.
+    let committed = ReviewWorkspace::open(repo, None, DiffTarget::CommittedOnly).unwrap();
+    let (entries, _) = committed.load_file_entries().unwrap();
+    let load = |path: &str| {
+        let entry = entries.iter().find(|e| e.stat.path == path).unwrap();
+        committed
+            .load_focused_file(&entry.stat, &DiffOptions::default(), false)
+            .unwrap()
+    };
+    let big = load("big.png");
+    assert!(big.diff.is_binary && !big.diff.truncated);
+    assert!(big.preview.is_comparable());
+    let huge = load("huge.png");
+    assert!(huge.diff.is_binary && huge.blobs.new_bytes.is_none());
+    assert!(load("big.txt").diff.truncated);
+    // A binary blob over the load limit is not read, so it cannot be told from text.
+    let data = load("data.bin");
+    assert!(data.diff.truncated && !data.diff.is_binary);
+    let source = committed.load_source_file("big.png", false).unwrap();
     assert!(source.preview.unwrap().is_available());
 }
 

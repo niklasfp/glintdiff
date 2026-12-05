@@ -719,13 +719,12 @@ impl ReviewWorkspace {
             .list_comments(self.session.id, Some(&stat.path))?;
 
         // A side exists when its blob does: an added file has no old side to preview. A blob
-        // over the load limit has a size but no bytes, and still names what it is. Only the
-        // side that is over the limit counts as cut off: the other one was read whole.
+        // over its read cap has a size but no bytes, and still names what it is. Only such a
+        // side counts as cut off: bytes that were read are whole, also past the load limit.
         let exists = |bytes: Option<&[u8]>, size: u64| bytes.is_some() || size > 0;
         let side = |path: &str, bytes: Option<&[u8]>, size: u64| {
-            let truncated = blobs.truncated && size > MAX_FILE_BYTES as u64;
             exists(bytes, size)
-                .then(|| inspect_blob(path, bytes, size, truncated))
+                .then(|| inspect_blob(path, bytes, size, bytes.is_none()))
                 .flatten()
         };
         let mut preview = DiffPreview {
@@ -772,7 +771,9 @@ impl ReviewWorkspace {
             extract_symbols(path, &blob.text)
         };
         let comments = self.store.list_comments(self.session.id, Some(path))?;
-        let preview = inspect_blob(path, blob.bytes.as_deref(), blob.size, blob.truncated);
+        // Bytes that were read are whole: only a file with none was cut off.
+        let cut = blob.truncated && blob.bytes.is_none();
+        let preview = inspect_blob(path, blob.bytes.as_deref(), blob.size, cut);
         Ok(SourceFileView {
             preview,
             path: path.to_string(),

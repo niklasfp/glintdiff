@@ -4318,6 +4318,69 @@ fn an_image_without_terminal_graphics_keeps_the_placeholder_with_its_facts() {
 }
 
 #[test]
+fn an_image_over_the_load_limit_is_a_binary_file_that_previews() {
+    use glintdiff_tui::graphics::GraphicsProtocol;
+    use glintdiff_tui::preview::{PictureSide, image_bytes};
+
+    const MIB: usize = 1024 * 1024;
+    let padded = |width, height, len| {
+        let mut bytes = png_bytes(width, height, [0, 128, 255, 255]);
+        bytes.resize(len, 0);
+        bytes
+    };
+    let dir = setup_preview_repo();
+    let repo = dir.path();
+    // Both sides over the 2 MiB load limit and under the 16 MiB image preview cap.
+    git(repo, &["checkout", "-q", "main"]);
+    std::fs::write(repo.join("assets/big.png"), padded(4, 2, 3 * MIB)).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "big image"]);
+    git(repo, &["checkout", "-q", "feat/preview"]);
+    git(repo, &["merge", "-q", "main", "-m", "merge main"]);
+    std::fs::write(repo.join("assets/big.png"), padded(8, 4, 3 * MIB)).unwrap();
+    std::fs::write(repo.join("assets/huge.png"), padded(8, 4, 17 * MIB)).unwrap();
+    std::fs::write(repo.join("big.txt"), "a".repeat(3 * MIB)).unwrap();
+    let (mut ws, mut model) = preview_model(&dir);
+
+    // Without graphics: a binary line with the facts of both sides, not a truncation notice.
+    focus_changed_file(&mut model, &mut ws, "assets/big.png");
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("Binary file ("), "{screen}");
+    assert!(!screen.contains("Large file"), "{screen}");
+    assert!(screen.contains("Change: 4×2 → 8×4 · "), "{screen}");
+
+    // With graphics, it previews at once, both sides from bytes that were read.
+    model.preview.graphics = Some(GraphicsProtocol::Kitty);
+    focus_changed_file(&mut model, &mut ws, "assets/big.png");
+    assert!(model.preview.active);
+    for side in [PictureSide::Old, PictureSide::New] {
+        let (_, bytes) = image_bytes(&model, side).unwrap();
+        assert_eq!(bytes.len(), 3 * MIB);
+    }
+
+    // Over the image preview cap: still a binary file, and the reason is the image's.
+    focus_changed_file(&mut model, &mut ws, "assets/huge.png");
+    assert!(!model.preview.active);
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(screen.contains("Binary file ("), "{screen}");
+    assert!(!screen.contains("Large file"), "{screen}");
+    assert!(
+        screen.contains("image is 17.0 MiB; previews are limited to 16.0 MiB"),
+        "{screen}"
+    );
+
+    // Text over the load limit keeps its notice.
+    focus_changed_file(&mut model, &mut ws, "big.txt");
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(
+        screen.contains(
+            "Large file not loaded (> 2 MiB: 0 / 3145728 bytes). Press 'L' to load anyway."
+        ),
+        "{screen}"
+    );
+}
+
+#[test]
 fn an_undecodable_image_falls_back_to_the_placeholder_with_a_reason() {
     let dir = setup_preview_repo();
     let (mut ws, mut model) = preview_model(&dir);
@@ -7766,7 +7829,7 @@ fn a_file_without_lines_lists_its_comments_under_the_notice_and_is_commented_as_
     focus_changed_file(&mut model, &mut ws, "big.txt");
     comment_as_anchored(&mut model, &mut ws, "on the large file", file);
     let screen = render_to_string(&mut model, 150, 30);
-    assert!(screen.contains("Large file truncated"), "{screen}");
+    assert!(screen.contains("Large file not loaded"), "{screen}");
     assert_eq!(times_shown(&screen, "on the large file"), 1, "{screen}");
     assert_eq!(
         times_shown(&screen, "stored on line 1 of big.txt"),

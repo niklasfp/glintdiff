@@ -3368,6 +3368,91 @@ fn an_undecodable_image_keeps_the_placeholder_with_a_reason() {
     );
 }
 
+/// A PNG of the given pixel size padded past `len` bytes with data the decoder never reads.
+fn padded_png(width: u32, height: u32, len: usize) -> Vec<u8> {
+    let mut bytes = png_bytes(width, height, [0, 128, 255, 255]);
+    bytes.resize(len, 0);
+    bytes
+}
+
+#[test]
+fn an_image_over_the_load_limit_previews_without_loading_it_by_hand() {
+    const MIB: usize = 1024 * 1024;
+    let fx = create_preview_fixture();
+    let repo = fx.config.repo_path.clone();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    // Both sides over the 2 MiB load limit and under the 16 MiB image preview cap.
+    git(&["checkout", "-q", "main"]);
+    std::fs::write(repo.join("assets/big.png"), padded_png(4, 2, 3 * MIB)).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "big image"]);
+    git(&["checkout", "-q", "feat/safe-discount"]);
+    git(&["merge", "-q", "main", "-m", "merge main"]);
+    std::fs::write(repo.join("assets/big.png"), padded_png(8, 4, 3 * MIB)).unwrap();
+    std::fs::write(repo.join("assets/huge.png"), padded_png(8, 4, 17 * MIB)).unwrap();
+    std::fs::write(repo.join("BIG.md"), "# Big\n\n![big](assets/big.png)\n").unwrap();
+    std::fs::write(repo.join("big.txt"), "a".repeat(3 * MIB)).unwrap();
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("assets/big.png");
+    assert!(state.preview.active, "the image opens as a preview");
+    state.preview.wait_for_images();
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("btn-load-anyway").is_none());
+    assert!(rt.find("preview-image-old").is_some());
+    assert!(rt.find("preview-image-new").is_some());
+    assert!(text_of_key(&rt, "preview-caption-old").starts_with("Old · PNG image · 4×2 · 3.0 MiB"));
+    assert!(text_of_key(&rt, "preview-caption-new").starts_with("New · PNG image · 8×4 · 3.0 MiB"));
+    for side in [&rt.state.preview.old, &rt.state.preview.new] {
+        let picture = side.as_ref().unwrap();
+        assert!(
+            picture.image.error().is_none(),
+            "{:?}",
+            picture.image.error()
+        );
+    }
+
+    // Over the image preview cap: a binary file whose preview says so as an image.
+    rt.update(|s, _| s.select_file("assets/huge.png"));
+    rt.frame(3.0 / 60.0);
+    let screen = drawn_text(&rt);
+    assert!(screen.contains("Binary file ("), "{screen}");
+    assert!(
+        screen.contains("image is 17.0 MiB; previews are limited to 16.0 MiB"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Large file"), "{screen}");
+    assert!(rt.find("btn-load-anyway").is_none());
+
+    // Text over the load limit keeps its notice and "Load anyway".
+    rt.update(|s, _| s.select_file("big.txt"));
+    rt.frame(4.0 / 60.0);
+    assert!(drawn_text(&rt).contains("Large file not loaded (> 2 MiB: "));
+    assert!(rt.find("btn-load-anyway").is_some());
+
+    // An image over the load limit that a Markdown file links to is drawn too.
+    rt.update(|s, _| {
+        s.open_repo_file("BIG.md", true);
+        s.toggle_preview();
+        s.preview.wait_for_images();
+    });
+    rt.frame(5.0 / 60.0);
+    assert!(rt.state.preview.active);
+    assert_eq!(rt.state.preview.markdown_image_count(), 1);
+}
 #[test]
 fn toggling_the_preview_carries_the_reading_position_over() {
     use crate::preview::{PREVIEW_SCROLL_KEY, SOURCE_SCROLL_KEY};
@@ -10326,7 +10411,7 @@ fn a_truncated_file_shows_its_comments_under_the_notice_until_it_is_loaded_whole
     let card = |id: i64| format!("inline-comment-{id}");
 
     // Both are listed under the notice, whatever they are anchored to.
-    let notice = rect_of_text_starting(&rt, "Large file truncated");
+    let notice = rect_of_text_starting(&rt, "Large file not loaded");
     let (file_top, file_height) = span_of_key(&rt, &card(on_file)).expect("the file comment");
     let (line_top, _) = span_of_key(&rt, &card(on_line)).expect("the comment on line 1");
     assert!(file_top >= notice[1] + notice[3], "under the notice");

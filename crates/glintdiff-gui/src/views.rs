@@ -1196,7 +1196,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                 .center_y()
                 .child(
                     text(format!(
-                        "Large file truncated (> 2 MiB: {} / {} bytes).",
+                        "Large file not loaded (> 2 MiB: {} / {} bytes).",
                         focused.blobs.old_size, focused.blobs.new_size
                     ))
                     .font(theme.ui(kit))
@@ -1361,7 +1361,7 @@ fn render_source_pane(
                 .center_y()
                 .child(
                     text(format!(
-                        "Large file truncated (> 2 MiB: {} bytes).",
+                        "Large file not loaded (> 2 MiB: {} bytes).",
                         sv.blob.size
                     ))
                     .font(theme.ui(kit))
