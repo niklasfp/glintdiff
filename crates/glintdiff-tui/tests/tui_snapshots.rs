@@ -11957,3 +11957,60 @@ fn why_a_thread_is_not_on_a_line_wraps_in_a_narrow_diff_pane() {
         "{screen}"
     );
 }
+
+#[test]
+fn threads_are_laid_out_again_when_the_pane_narrows_without_another_layout() {
+    let dir = setup_comment_jump_repo();
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        cache_github_pr(
+            &ws,
+            vec![
+                glintdiff_core::providers::PrReviewThread {
+                    is_outdated: true,
+                    original_line: Some(20),
+                    ..gh_thread("t-old", "notes.txt", None, "carol", "Old remark.")
+                },
+                gh_thread(
+                    "t-file",
+                    "notes.txt",
+                    None,
+                    "dave",
+                    "This file needs a short paragraph that says what it is for and who reads \
+                     it, so that the next person who opens it knows where to start. LASTWORD",
+                ),
+            ],
+        );
+    }
+    let (mut ws, mut model) = preview_model(&dir);
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+    model.inspector_open = false;
+    model.nav_open = false;
+    model.diff_scroll = 0;
+    let words = |screen: &str| {
+        screen
+            .lines()
+            .flat_map(|l| l.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // Unified at both widths: only the width changes, not the layout.
+    let _ = render_to_string(&mut model, 90, 50);
+    let _ = render_to_string(&mut model, 90, 50);
+    let _ = render_to_string(&mut model, 60, 50);
+    let narrow = render_to_string(&mut model, 60, 50);
+    let said = words(&narrow);
+    assert!(said.contains("so it is not shown in the diff."), "{narrow}");
+    assert!(said.contains("LASTWORD"), "{narrow}");
+    // Wider again: the body takes fewer rows and leaves no empty ones in the card.
+    let _ = render_to_string(&mut model, 90, 50);
+    let wide = render_to_string(&mut model, 90, 50);
+    assert!(words(&wide).contains("LASTWORD"), "{wide}");
+    let lines: Vec<&str> = wide.lines().collect();
+    let last = lines.iter().position(|l| l.contains("LASTWORD")).unwrap();
+    let edge = lines[last + 1].trim().trim_start_matches('│');
+    assert!(
+        edge.starts_with('└'),
+        "the card ends after its body: {wide}"
+    );
+}

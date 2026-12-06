@@ -2004,12 +2004,12 @@ impl AppModel {
         let now_sbs = self
             .diff_layout
             .effective_side_by_side_with_min(width, min_cols);
-        // Comments are laid out to the width of the pane: another width is other rows.
+        // Comments and GitHub's threads are laid out to the width of the pane: another width
+        // is other rows.
         let rewrap = width != self.last_diff_width
-            && self
-                .focused
-                .as_ref()
-                .is_some_and(|f| !f.comments.is_empty());
+            && self.focused.as_ref().is_some_and(|f| {
+                !f.comments.is_empty() || self.pr_threads().iter().any(|t| t.path == f.stat.path)
+            });
         self.last_diff_width = width;
         // Only the diff has a layout to switch: the Source view's rows are not the diff's.
         if self.focused.is_none() || self.main_view_mode != MainViewMode::Diff {

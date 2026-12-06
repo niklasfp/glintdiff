@@ -844,7 +844,11 @@ fn diff_row_line(
             if !model.soft_wrap
                 && let Some(thread) = model.pr_threads().get(*thread)
             {
-                place_thread_link(model, thread, &mut line, inner.x, row_y);
+                let shown = glintdiff_core::review_threads::ShownThread {
+                    thread,
+                    copy_of: *copy_of,
+                };
+                place_thread_link(model, shown, &mut line, inner.x, row_y);
             }
             line
         }
@@ -1447,15 +1451,18 @@ enum CardEdge {
 /// link to the thread on its pull request's page, when GitHub gave an http(s) link to it.
 fn place_thread_link(
     model: &AppModel,
-    thread: &glintdiff_core::providers::PrReviewThread,
+    shown: glintdiff_core::review_threads::ShownThread<'_>,
     line: &mut Line<'static>,
     x: u16,
     y: u16,
 ) {
-    let Some(url) = thread
+    // The thread's first comment, or, for the replies to a published comment, the first reply.
+    let Some(url) = shown
+        .thread
         .comments
         .first()
         .and_then(|c| c.url.as_deref())
+        .or_else(|| shown.comments().first().and_then(|c| c.url.as_deref()))
         .filter(|url| glintdiff_core::references::is_http_url(url))
     else {
         return;
@@ -1941,7 +1948,7 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                         } else {
                             line
                         };
-                        place_thread_link(model, shown.thread, &mut line, body.x, y);
+                        place_thread_link(model, shown, &mut line, body.x, y);
                         line
                     }
                     CardRow::Text {
