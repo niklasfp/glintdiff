@@ -15,6 +15,11 @@
 //!   or a badge on a line of its own), is drawn as that image, and [`PreparedPreview::image_links`]
 //!   says where pressing it goes. Several linked images in one paragraph stay as they are, so a
 //!   row of badges does not turn into a column.
+//! - An image of the repository in a heading, a table cell, emphasis or a link, which the
+//!   component would not draw where it stands, is written as a `:name:` picture instead.
+//!   [`PreparedPreview::inline_images`] says which image each name is. The component draws it on
+//!   the text's line, as tall as that line and no taller, and without a press of its own: a
+//!   linked badge keeps its link in the text, but pressing the picture does not follow it.
 //!
 //! What the result may hold is checked when it is made: no HTML, no image that is not one of
 //! the file's own images of the repository, no link to anywhere the file does not link to or
@@ -39,6 +44,9 @@ pub struct PreparedPreview {
     /// Where pressing an image goes: by its source as written, the destination of the link it
     /// was alone in. Only images of the repository that occur once in the file are here.
     pub image_links: HashMap<String, String>,
+    /// The picture drawn for each `:name:` in `markdown`: the image source it stands for. Only
+    /// images of the repository that the component would not draw where they stand are here.
+    pub inline_images: HashMap<String, String>,
 }
 
 /// Whether an image source is an address rather than a path: it names something outside the
@@ -55,12 +63,18 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
     let unchanged = || PreparedPreview {
         markdown: body.to_string(),
         image_links: HashMap::new(),
+        inline_images: HashMap::new(),
     };
     let events: Vec<(Event<'_>, Range<usize>)> = Parser::new_ext(body, file_options())
         .into_offset_iter()
         .collect();
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut image_links = HashMap::new();
+    let mut inline_images: HashMap<String, String> = HashMap::new();
+    // The name each image source already has, so its occurrences share one picture.
+    let mut name_of_src: HashMap<&str, String> = HashMap::new();
+    let mut used_names = used_inline_names(body);
+    let mut next_name = 0usize;
 
     // How often each image source occurs: a press is only given to one that occurs once, so it
     // cannot reach another image of the same source.
@@ -72,6 +86,13 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
     }
 
     let mut links = 0usize;
+    // Where the component will not lift an image into a block of its own.
+    let mut heading = 0usize;
+    let mut cell = 0usize;
+    let mut emphasis = 0usize;
+    // The images a paragraph's lone link already turns into a block image.
+    let mut lone_images: HashSet<usize> = HashSet::new();
+
     // The image whose alt text is being read: its range, source, alt text so far and the edits
     // that escape HTML in that text, which apply when the image is kept. An image inside
     // another one's alt text is part of that text.
@@ -89,6 +110,13 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
                     if is_remote_source(open.src) {
                         let placeholder = image_placeholder(&open.alt, open.src, links > 0);
                         edits.push((open.range, placeholder));
+                    } else if open.inline && !open.lone && is_repo_image(open.src) {
+                        let name = name_of_src
+                            .entry(open.src)
+                            .or_insert_with(|| next_inline_name(&mut used_names, &mut next_name))
+                            .clone();
+                        edits.push((open.range, format!(":{name}:")));
+                        inline_images.insert(name, open.src.to_string());
                     } else {
                         edits.extend(open.html);
                     }
@@ -118,18 +146,29 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
                     src: dest_url.as_ref(),
                     alt: String::new(),
                     html: Vec::new(),
+                    inline: heading > 0 || cell > 0 || emphasis > 0 || links > 0,
+                    lone: lone_images.contains(&range.start),
                 });
             }
             Event::Start(Tag::Link { .. }) => links += 1,
             Event::End(TagEnd::Link) => links = links.saturating_sub(1),
+            Event::Start(Tag::Heading { .. }) => heading += 1,
+            Event::End(TagEnd::Heading(_)) => heading = heading.saturating_sub(1),
+            Event::Start(Tag::TableCell) => cell += 1,
+            Event::End(TagEnd::TableCell) => cell = cell.saturating_sub(1),
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => emphasis += 1,
+            Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                emphasis = emphasis.saturating_sub(1);
+            }
             Event::Start(Tag::Paragraph) => {
                 if let Some((link_range, url, image_range, src)) = lone_linked_image(&events, index)
                     && source_count.get(src) == Some(&1)
                     && !is_remote_source(src)
                     && is_repo_image(src)
                 {
-                    edits.push((link_range, body[image_range].to_string()));
+                    edits.push((link_range, body[image_range.clone()].to_string()));
                     image_links.insert(src.to_string(), url.to_string());
+                    lone_images.insert(image_range.start);
                 }
             }
             _ => {}
@@ -139,13 +178,57 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
     let Some(markdown) = apply(body, edits) else {
         return unchanged();
     };
-    if !reads_as_allowed(body, &markdown, &image_links) {
+    if !reads_as_allowed(body, &markdown, &image_links, &inline_images) {
         return unchanged();
     }
     PreparedPreview {
         markdown,
         image_links,
+        inline_images,
     }
+}
+
+/// The numbers of the `:glintdiffimgN:` names `body` already uses, so a picture is never given
+/// a name the text itself would show.
+fn used_inline_names(body: &str) -> HashSet<usize> {
+    let mut used = HashSet::new();
+    for (offset, _) in body.match_indices(":glintdiffimg") {
+        let rest = &body[offset + ":glintdiffimg".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty()
+            && rest[digits.len()..].starts_with(':')
+            && let Ok(number) = digits.parse()
+        {
+            used.insert(number);
+        }
+    }
+    used
+}
+
+/// The next name for an inline picture that neither the text nor a picture before it uses.
+fn next_inline_name(used: &mut HashSet<usize>, next: &mut usize) -> String {
+    loop {
+        let number = *next;
+        *next += 1;
+        if used.insert(number) {
+            return format!("glintdiffimg{number}");
+        }
+    }
+}
+
+/// The names of the `:glintdiffimgN:` pictures `markdown` shows.
+fn names_in(markdown: &str) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    for (offset, _) in markdown.match_indices(":glintdiffimg") {
+        let start = offset + 1;
+        let rest = &markdown[start + "glintdiffimg".len()..];
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        let end = start + "glintdiffimg".len() + digits;
+        if digits > 0 && markdown[end..].starts_with(':') {
+            names.insert(&markdown[start..end]);
+        }
+    }
+    names
 }
 
 /// An image whose alt text is being read.
@@ -154,6 +237,11 @@ struct OpenImage<'a> {
     src: &'a str,
     alt: String,
     html: Vec<(Range<usize>, String)>,
+    /// Whether the component would not draw this image where it stands, so it is written as a
+    /// `:name:` picture instead.
+    inline: bool,
+    /// Whether the paragraph's lone link already turns it into a block image.
+    lone: bool,
 }
 
 /// The link and the image of a paragraph that starts at `events[start]` and holds nothing but
@@ -301,10 +389,16 @@ fn read(markdown: &str) -> Reading {
 
 /// Whether `prepared` shows what `source` does and nothing more, but for what preparing is
 /// for. It holds no HTML. Its images are the images of `source` that are not addresses, every
-/// one of them. Its links go where `source` links to or shows an image from, and every link of
-/// `source` is still a link there or the press of an image (`image_links`), so a rewrite that
-/// made a reference definition or a link into text is refused as one that adds a link is.
-fn reads_as_allowed(source: &str, prepared: &str, image_links: &HashMap<String, String>) -> bool {
+/// one of them, except those written as `:name:` pictures (`inline_images`). Its links go where
+/// `source` links to or shows an image from, and every link of `source` is still a link there
+/// or the press of an image (`image_links`), so a rewrite that made a reference definition or a
+/// link into text is refused as one that adds a link is.
+fn reads_as_allowed(
+    source: &str,
+    prepared: &str,
+    image_links: &HashMap<String, String>,
+    inline_images: &HashMap<String, String>,
+) -> bool {
     let before = read(source);
     let after = read(prepared);
     let own_images: HashSet<&String> = before
@@ -313,8 +407,21 @@ fn reads_as_allowed(source: &str, prepared: &str, image_links: &HashMap<String, 
         .filter(|src| !is_remote_source(src))
         .collect();
     let may_link = |url: &String| before.links.contains(url) || before.images.contains(url);
+    // Every image the preparation took out of the text is drawn by a name that is in the
+    // result, and every name is one of the file's own images.
+    let drawn: HashSet<&str> = inline_images.values().map(String::as_str).collect();
+    let removed: Vec<&String> = own_images
+        .iter()
+        .filter(|src| !after.images.contains((**src).as_str()))
+        .copied()
+        .collect();
+    let named = names_in(prepared);
     !after.html
-        && after.images.iter().collect::<HashSet<_>>() == own_images
+        && after.images.iter().all(|src| own_images.contains(src))
+        && removed.iter().all(|src| drawn.contains(src.as_str()))
+        && inline_images
+            .iter()
+            .all(|(name, src)| before.images.contains(src) && named.contains(name.as_str()))
         && after.links.iter().all(may_link)
         && before.links.iter().all(|url| {
             after.links.contains(url) || image_links.values().any(|pressed| pressed == url)
@@ -443,27 +550,142 @@ mod tests {
     }
 
     #[test]
-    fn linked_images_among_other_text_or_each_other_stay_as_written() {
-        for body in [
-            "[![a](assets/a.png)](https://a.example) [![b](assets/b.png)](https://b.example)\n",
-            "See [![a](assets/a.png)](https://a.example)\n",
-            "[![a](assets/a.png) and text](https://a.example)\n",
-            "| [![a](assets/a.png)](https://a.example) |\n| - |\n",
-            // The same source twice: a press could not tell them apart.
-            "[![a](assets/a.png)](https://a.example)\n\n![a](assets/a.png)\n",
-            // Not an image of the repository.
-            "[![a](docs/a.png)](https://a.example)\n",
+    fn linked_images_among_other_text_or_each_other_are_pictures() {
+        // A row of badges: each image is drawn where it stands and its link stays around it.
+        let body =
+            "[![a](assets/a.png)](https://a.example) [![b](assets/b.png)](https://b.example)\n";
+        let out = prepared(body);
+        assert_eq!(
+            out.markdown,
+            "[:glintdiffimg0:](https://a.example) [:glintdiffimg1:](https://b.example)\n"
+        );
+        assert_eq!(
+            out.inline_images,
+            HashMap::from([
+                ("glintdiffimg0".into(), "assets/a.png".into()),
+                ("glintdiffimg1".into(), "assets/b.png".into()),
+            ])
+        );
+        assert_eq!(
+            reading(&out.markdown),
+            ["link https://a.example", "link https://b.example"]
+        );
+
+        // An image beside text in its link, and one in a table cell.
+        for (body, markdown) in [
+            (
+                "See [![a](assets/a.png)](https://a.example)\n",
+                "See [:glintdiffimg0:](https://a.example)\n",
+            ),
+            (
+                "| [![a](assets/a.png)](https://a.example) |\n| - |\n",
+                "| [:glintdiffimg0:](https://a.example) |\n| - |\n",
+            ),
+            (
+                "[![a](assets/a.png) and text](https://a.example)\n",
+                "[:glintdiffimg0: and text](https://a.example)\n",
+            ),
         ] {
-            let out = prepared(body);
-            assert_eq!(out.markdown, body);
-            assert!(out.image_links.is_empty(), "{body}");
+            assert_eq!(prepared(body).markdown, markdown, "{body}");
         }
+
+        // Not an image of the repository: left as written.
+        let body = "[![a](docs/a.png)](https://a.example)\n";
+        let out = prepared(body);
+        assert_eq!(out.markdown, body);
+        assert!(out.inline_images.is_empty(), "{body}");
+    }
+
+    #[test]
+    fn a_row_of_linked_badges_draws_each_image_and_keeps_its_link() {
+        let body = "[![build](assets/build.svg)](https://ci.example/a) [![docs](assets/docs.svg)](https://ci.example/b)\n";
+        let out = prepared(body);
+        assert_eq!(
+            out.markdown,
+            "[:glintdiffimg0:](https://ci.example/a) [:glintdiffimg1:](https://ci.example/b)\n"
+        );
+        assert_eq!(out.inline_images.len(), 2);
+        assert!(out.image_links.is_empty(), "no press, so no image link");
+    }
+
+    #[test]
+    fn an_image_in_a_table_cell_and_in_a_heading_is_a_picture() {
+        let body = "# ![Logo](assets/logo.png) Guide\n\n| Kind | Image |\n|:-----|------:|\n| One | ![Shot](assets/shot.png) |\n";
+        let out = prepared(body);
+        assert_eq!(
+            out.markdown,
+            "# :glintdiffimg0: Guide\n\n| Kind | Image |\n|:-----|------:|\n| One | :glintdiffimg1: |\n"
+        );
+        assert_eq!(
+            out.inline_images,
+            HashMap::from([
+                ("glintdiffimg0".into(), "assets/logo.png".into()),
+                ("glintdiffimg1".into(), "assets/shot.png".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_image_in_emphasis_is_a_picture() {
+        for (body, markdown) in [
+            ("**![Logo](assets/logo.png)**\n", "**:glintdiffimg0:**\n"),
+            (
+                "A *![Logo](assets/logo.png)* word.\n",
+                "A *:glintdiffimg0:* word.\n",
+            ),
+            ("~~![Logo](assets/logo.png)~~\n", "~~:glintdiffimg0:~~\n"),
+        ] {
+            assert_eq!(prepared(body).markdown, markdown, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_name_the_text_already_uses_is_never_taken_for_a_picture() {
+        let body = "A :glintdiffimg0: word.\n\n| ![Logo](assets/logo.png) |\n| - |\n";
+        let out = prepared(body);
+        assert!(out.markdown.contains("A :glintdiffimg0: word."));
+        assert!(
+            out.markdown.contains("| :glintdiffimg1: |"),
+            "{}",
+            out.markdown
+        );
+        assert_eq!(
+            out.inline_images,
+            HashMap::from([("glintdiffimg1".into(), "assets/logo.png".into())])
+        );
+    }
+
+    #[test]
+    fn the_same_image_twice_shares_one_picture() {
+        let body = "| ![Logo](assets/logo.png) |\n| - |\n\n# ![Logo](assets/logo.png)\n";
+        let out = prepared(body);
+        assert_eq!(out.inline_images.len(), 1);
+        assert_eq!(
+            out.markdown,
+            "| :glintdiffimg0: |\n| - |\n\n# :glintdiffimg0:\n"
+        );
+    }
+
+    #[test]
+    fn a_remote_image_in_a_table_cell_stays_a_placeholder() {
+        let out = prepared("| ![remote](https://example.com/a.png) |\n| - |\n");
+        assert!(out.inline_images.is_empty());
+        assert_eq!(reading(&out.markdown), ["link https://example.com/a.png"]);
+        assert!(shown_text(&out.markdown).contains("[image: remote]"));
     }
 
     #[test]
     fn repository_images_and_ordinary_text_are_left_alone() {
         let body = "# Title\n\n![a](assets/a.png)\n\n| ![a](assets/b.png) |\n| - |\n\n`<img>` in code\n\n```html\n<img src=x>\n```\n";
-        assert_eq!(markdown(body), body);
+        let out = prepared(body);
+        assert_eq!(
+            out.markdown,
+            "# Title\n\n![a](assets/a.png)\n\n| :glintdiffimg0: |\n| - |\n\n`<img>` in code\n\n```html\n<img src=x>\n```\n"
+        );
+        assert_eq!(
+            out.inline_images,
+            HashMap::from([("glintdiffimg0".into(), "assets/b.png".into())])
+        );
     }
 
     #[test]
@@ -565,5 +787,25 @@ mod tests {
         let out = markdown(&body);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(reading(&out).is_empty());
+    }
+
+    #[test]
+    fn an_image_without_alt_text_in_a_table_cell_is_a_picture() {
+        let out = prepared("| ![](assets/a.png) |\n| - |\n");
+        assert_eq!(out.markdown, "| :glintdiffimg0: |\n| - |\n");
+        assert_eq!(
+            out.inline_images,
+            HashMap::from([("glintdiffimg0".into(), "assets/a.png".into())])
+        );
+    }
+
+    #[test]
+    fn a_hostile_table_of_images_is_prepared_in_bounded_time() {
+        let body = "| ![a](assets/a.png) |\n| - |\n".repeat(5_000);
+        let started = std::time::Instant::now();
+        let out = prepared(&body);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(out.inline_images.len(), 1, "one picture for one source");
+        assert!(out.markdown.contains(":glintdiffimg0:"), "{}", out.markdown);
     }
 }
