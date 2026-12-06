@@ -250,6 +250,21 @@ pub fn location_label(thread: &PrReviewThread) -> String {
     label
 }
 
+/// [`location_label`] in at most `max` characters for a narrow list: the path is shortened from
+/// the left ([`crate::comment_location::shorten_path`]), never the line or what follows it.
+/// The file name is always kept, so a very narrow list can get a longer label.
+pub fn location_label_within(thread: &PrReviewThread, max: usize) -> String {
+    let full = location_label(thread);
+    let path = thread.path.as_str();
+    let tail = &full[path.len()..];
+    let file_name = path.rsplit('/').next().unwrap_or(path).chars().count();
+    let room = max.saturating_sub(tail.chars().count()).max(file_name + 2);
+    format!(
+        "{}{tail}",
+        crate::comment_location::shorten_path(path, room)
+    )
+}
+
 /// A thread as the lists show it, and the local comment it is the published copy of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShownThread<'a> {
@@ -382,6 +397,13 @@ impl CommentFilter {
         }
     }
 
+    /// The filter that applies while the review has `github_threads` threads from GitHub to
+    /// list. Without any there is nothing to pick between and no chip to pick with, so the
+    /// tab lists everything, whatever was picked before.
+    pub fn effective(self, github_threads: usize) -> Self {
+        if github_threads == 0 { Self::All } else { self }
+    }
+
     pub const ALL: [Self; 3] = [Self::All, Self::Mine, Self::GitHub];
 
     /// What the tab says when the filter leaves nothing to list but there are comments.
@@ -421,28 +443,54 @@ impl CommentItem<'_> {
     }
 }
 
-/// The entries of the Comments tab under `filter`: the reviewer's comments in their order,
-/// then GitHub's threads by file and line. A thread that is only the copy of a published
-/// comment is the local comment's entry ([`shown_threads`]).
-pub fn comment_items<'a>(
+/// The Comments tab's list, worked out once for a frame: its entries, how many threads from
+/// GitHub the review has to list, and the filter that applies ([`CommentFilter::effective`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentList<'a> {
+    pub items: Vec<CommentItem<'a>>,
+    pub github_threads: usize,
+    pub filter: CommentFilter,
+}
+
+/// The entries of the Comments tab under the `picked` filter: the reviewer's comments in their
+/// order, then GitHub's threads by file and line. A thread that is only the copy of a
+/// published comment is the local comment's entry ([`shown_threads`]). Without threads to
+/// list, `picked` does not apply and every comment is listed.
+pub fn comment_list<'a>(
     local: &[ReviewComment],
     threads: &'a [PrReviewThread],
     labels: &LabelSet,
-    filter: CommentFilter,
-) -> Vec<CommentItem<'a>> {
+    picked: CommentFilter,
+) -> CommentList<'a> {
+    let mut shown = shown_threads(threads, local, labels);
+    let github_threads = shown.len();
+    let filter = picked.effective(github_threads);
     let mut items: Vec<CommentItem<'a>> = Vec::new();
     if filter != CommentFilter::GitHub {
         items.extend((0..local.len()).map(CommentItem::Local));
     }
     if filter != CommentFilter::Mine {
-        let mut shown = shown_threads(threads, local, labels);
         shown.sort_by(|a, b| {
             let line = |t: &PrReviewThread| t.line.or(t.original_line).unwrap_or(0);
             (a.thread.path.as_str(), line(a.thread)).cmp(&(b.thread.path.as_str(), line(b.thread)))
         });
         items.extend(shown.into_iter().map(CommentItem::GitHub));
     }
-    items
+    CommentList {
+        items,
+        github_threads,
+        filter,
+    }
+}
+
+/// The entries of [`comment_list`].
+pub fn comment_items<'a>(
+    local: &[ReviewComment],
+    threads: &'a [PrReviewThread],
+    labels: &LabelSet,
+    filter: CommentFilter,
+) -> Vec<CommentItem<'a>> {
+    comment_list(local, threads, labels, filter).items
 }
 
 /// How many comments the review has, as the side panel's tab says it: `3` or `3 + 5 GitHub`.
@@ -711,6 +759,24 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_label_shortens_the_path_from_the_left_and_keeps_the_line() {
+        let mut t = thread(Some(1234));
+        t.path = "crates/glintdiff-core/src/review_threads.rs".into();
+        t.side = DiffSide::Old;
+        let full = location_label(&t);
+        assert_eq!(location_label_within(&t, 200), full);
+        let narrow = location_label_within(&t, 30);
+        assert!(narrow.chars().count() <= 30, "{narrow}");
+        assert!(narrow.starts_with('…'), "{narrow}");
+        assert!(narrow.ends_with("review_threads.rs:1234 (old)"), "{narrow}");
+        // Narrower than the file name and its place: the file name stays whole.
+        let tiny = location_label_within(&t, 5);
+        assert!(tiny.ends_with("review_threads.rs:1234 (old)"), "{tiny}");
+        t.line = None;
+        assert!(location_label_within(&t, 25).ends_with(" · file comment"));
+    }
+
+    #[test]
     fn the_review_a_comment_was_published_in_is_read_back() {
         assert_eq!(
             published_review_id("https://github.com/acme/platform/pull/7#pullrequestreview-123"),
@@ -830,6 +896,25 @@ mod tests {
         assert_eq!(count_label(3, 0).as_deref(), Some("3"));
         assert_eq!(count_label(3, 5).as_deref(), Some("3 + 5 GitHub"));
         assert_eq!(count_label(0, 5).as_deref(), Some("5 GitHub"));
+    }
+
+    #[test]
+    fn without_github_threads_a_filter_picked_before_lists_everything() {
+        let labels = LabelSet::default();
+        let local = vec![published_local()];
+        // Only the copy of the published comment: nothing from GitHub to list.
+        let threads = vec![published_thread()];
+        for picked in CommentFilter::ALL {
+            let list = comment_list(&local, &threads, &labels, picked);
+            assert_eq!(list.github_threads, 0);
+            assert_eq!(list.filter, CommentFilter::All);
+            assert_eq!(list.items, [CommentItem::Local(0)]);
+        }
+        let other = [thread(Some(2))];
+        let list = comment_list(&local, &other, &labels, CommentFilter::GitHub);
+        assert_eq!(list.github_threads, 1);
+        assert_eq!(list.filter, CommentFilter::GitHub);
+        assert_eq!(list.items.len(), 1);
     }
 
     #[test]

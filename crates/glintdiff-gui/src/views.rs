@@ -1235,6 +1235,25 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                 CardPlace::Diff,
             ));
         }
+        // GitHub's threads on the file after them, each with why it is not on a line.
+        for placed in s.threads_in_pane() {
+            let Some(thread) = s.pr_threads().get(placed.index) else {
+                continue;
+            };
+            let shown = glintdiff_core::review_threads::ShownThread {
+                thread,
+                copy_of: placed.copy_of,
+            };
+            content = content.child(crate::github_ui::render_thread_card(
+                s,
+                shown,
+                Some(placed.place),
+                theme,
+                kit,
+                syn,
+                CardPlace::Diff,
+            ));
+        }
     } else {
         // File comments, hunks, their lines and the comments under lines: one list of rows,
         // built for the part of it in view.
@@ -3338,7 +3357,10 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                             .font(theme.small(kit))
                             .color(theme.muted),
                     );
-                if let Some(url) = entry.url() {
+                if let Some(url) = entry
+                    .url()
+                    .filter(|u| glintdiff_core::references::is_http_url(u))
+                {
                     heading = heading.child(el().grow(1.0)).child(
                         link_label("Open", Some(url), theme)
                             .key(format!("pr-discussion-open-{idx}"))

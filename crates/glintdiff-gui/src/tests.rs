@@ -17086,6 +17086,141 @@ fn the_comments_tab_lists_github_threads_and_h_picks_which() {
 }
 
 #[test]
+fn without_github_threads_h_does_nothing_and_a_filter_picked_before_lists_everything() {
+    use glintdiff_core::review_threads::CommentFilter;
+
+    let fx = create_rows_fixture(0);
+    let (mut rt, _ids) = comment_jump_runtime(&fx);
+    let local = rt.state.all_comments.len();
+    assert!(local > 0);
+    let with_threads = github_threads_context(&rt);
+    let mut without = with_threads.clone();
+    if let Some(pr) = without.pull_request.as_mut() {
+        pr.threads.clear();
+    }
+    rt.update(|s, _| {
+        s.inspector_open = true;
+        s.inspector_tab = crate::InspectorTab::Comments;
+    });
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    rest(&mut rt);
+
+    // No threads: no chips, and `H` picks nothing.
+    assert!(rt.find("comment-filter-all").is_none());
+    text_key(&mut rt, "H");
+    assert_eq!(rt.state.comment_filter, CommentFilter::All);
+
+    // GitHub picked, then a sync without threads: every comment is listed again.
+    rt.update(|s, _| s.set_external(with_threads));
+    text_key(&mut rt, "H");
+    text_key(&mut rt, "H");
+    assert_eq!(rt.state.comment_filter, CommentFilter::GitHub);
+    rt.update(|s, _| s.set_external(without));
+    rest(&mut rt);
+    assert!(rt.find("comment-filter-all").is_none());
+    assert_eq!(rt.state.comment_entries().len(), local);
+    let first = rt.state.all_comments[0].id;
+    assert!(
+        rt.find(&crate::comments_ui::comment_card_key(first))
+            .is_some()
+    );
+
+    // A review without comments says so, not what a filter left out.
+    rt.update(|s, _| s.all_comments.clear());
+    rest(&mut rt);
+    assert_eq!(
+        text_of_key(&rt, "comments-empty"),
+        CommentFilter::All.empty_sentence()
+    );
+}
+
+#[test]
+fn another_review_forgets_the_thread_folds_and_the_filter() {
+    use glintdiff_core::review_threads::{CommentFilter, ThreadFolds};
+
+    let fx = create_rows_fixture(0);
+    let (mut rt, _ids) = comment_jump_runtime(&fx);
+    let context = github_threads_context(&rt);
+    rt.update(|s, _| {
+        s.set_external(context);
+        s.toggle_thread_fold("gh-800");
+        s.set_comment_filter(CommentFilter::GitHub);
+    });
+    assert_ne!(rt.state.thread_folds, ThreadFolds::default());
+    rt.update(|s, _| {
+        s.set_target(DiffTarget::Range {
+            base: "main".into(),
+            head: "feat/rows".into(),
+        })
+    });
+    settle_frames(&mut rt);
+    assert!(rt.state.config.target.range_head().is_some());
+    assert_eq!(rt.state.thread_folds, ThreadFolds::default());
+    assert_eq!(rt.state.comment_filter, CommentFilter::All);
+}
+
+#[test]
+fn a_file_without_lines_shows_its_github_threads_under_its_comments() {
+    use chrono::Utc;
+    use glintdiff_core::providers::{PrReviewThread, PrThreadComment, PullRequestInfo};
+
+    const BINARY: &str = "assets/broken.png";
+    let fx = create_preview_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = false;
+    let own = store_file_comment(&state, BINARY, "Is this file meant to be here?");
+    let mut context = state.external.clone();
+    let thread = |id: &str, line: Option<u32>, url: &str| PrReviewThread {
+        id: id.into(),
+        path: BINARY.into(),
+        line,
+        side: DiffSide::New,
+        comments: vec![PrThreadComment {
+            id: format!("{id}-1"),
+            author: "reviewer".into(),
+            body: "Does this decode?".into(),
+            created_at: Utc::now(),
+            url: Some(url.into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    context.pull_request = Some(PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        url: "https://github.com/acme/platform/pull/7".into(),
+        title: "PROJ-7: Assets".into(),
+        state: "open".into(),
+        threads: vec![
+            thread(
+                "gh-file",
+                None,
+                "https://github.com/acme/platform/pull/7#r1",
+            ),
+            thread("gh-line", Some(3), "javascript:alert(1)"),
+        ],
+        fetched_at: Utc::now(),
+        ..Default::default()
+    });
+    state.refresh_entries();
+    state.select_file(BINARY);
+    let mut rt = window_runtime(state);
+    rt.update(|s, _| s.set_external(context));
+    settle_frames(&mut rt);
+    assert!(rt.state.focused.as_ref().unwrap().has_no_lines());
+
+    // Both threads are under the reviewer's own comment, the one on a line with its reason.
+    let (own_top, _) = span_of_key(&rt, &format!("inline-comment-{own}")).expect("own comment");
+    let (file_top, _) = span_of_key(&rt, "thread-card-gh-file").expect("the file's thread");
+    let (line_top, _) = span_of_key(&rt, "thread-card-gh-line").expect("the line's thread");
+    assert!(own_top < file_top && file_top < line_top);
+    assert!(rt.find("thread-unplaced-gh-line").is_some());
+    // A link only where it is a web address.
+    assert!(rt.find("thread-open-gh-file").is_some());
+    assert!(rt.find("thread-open-gh-line").is_none());
+}
+
+#[test]
 fn the_pr_tab_shows_the_discussion_and_what_it_left_out() {
     let fx = create_issue_fixture();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);

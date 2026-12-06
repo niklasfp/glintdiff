@@ -11749,3 +11749,211 @@ fn the_pr_tab_lists_the_discussion_and_says_what_could_not_be_read() {
     let said = model.status_message.clone().unwrap_or_default();
     assert!(said.ends_with("GitHub gave no link to it."), "{said}");
 }
+
+/// A local comment on line 40 of `notes.txt` in the review of `setup_comment_jump_repo`.
+fn add_local_comment(ws: &ReviewWorkspace, line: u32, body: &str) {
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+    ws.store
+        .add_comment(&NewComment {
+            session_id: ws.session.id,
+            path: Some("notes.txt".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(line),
+            end_line: Some(line),
+            hunk_hash: None,
+            label: "nit".into(),
+            blocking: false,
+            body: body.into(),
+            snippet: None,
+        })
+        .unwrap();
+}
+
+/// The side panel's columns of the frame rendered at `width` x `height`.
+fn side_panel_text(model: &mut AppModel, width: u16, height: u16) -> String {
+    let screen = render_to_string(model, width, height);
+    let x = usize::from(cell_of(&screen, "Side panel", None).0);
+    screen
+        .lines()
+        .map(|l| l.chars().skip(x).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn without_github_threads_h_does_nothing_and_a_picked_filter_hides_no_comment() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::review_threads::CommentFilter;
+
+    let dir = setup_comment_jump_repo();
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        add_local_comment(&ws, 40, "Mine on 40.");
+        cache_github_pr(
+            &ws,
+            vec![gh_thread(
+                "t-a",
+                "notes.txt",
+                Some(10),
+                "alice",
+                "From Alice.",
+            )],
+        );
+    }
+    let (mut ws, mut model) = preview_model(&dir);
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.focus = FocusPane::Inspector;
+
+    // GitHub's threads only, then the threads are gone (a sync that found none).
+    press(&mut model, &mut ws, KeyCode::Char('H'));
+    press(&mut model, &mut ws, KeyCode::Char('H'));
+    assert_eq!(model.comment_filter, CommentFilter::GitHub);
+    assert!(!side_panel_text(&mut model, 156, 40).contains("Mine on 40."));
+    let mut context = model.external.clone();
+    context.pull_request.as_mut().unwrap().threads.clear();
+    model.set_external(context);
+
+    // Nothing to pick between and no chip that says what was picked: everything is listed.
+    let shown = side_panel_text(&mut model, 156, 40);
+    assert!(shown.contains("Mine on 40."), "{shown}");
+    assert!(!shown.contains(" GitHub "), "{shown}");
+    assert!(!shown.contains("No comments from GitHub"), "{shown}");
+    assert_eq!(model.comment_list().filter, CommentFilter::All);
+
+    // `H` does nothing, and says nothing.
+    model.status_message = None;
+    press(&mut model, &mut ws, KeyCode::Char('H'));
+    assert_eq!(model.comment_filter, CommentFilter::GitHub);
+    assert_eq!(model.status_message, None);
+    assert_eq!(model.comment_tab_items().len(), 1);
+
+    // Another review starts on all of its comments.
+    model.session_id = -1;
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.session_id, ws.session.id);
+    assert_eq!(model.comment_filter, CommentFilter::All);
+}
+
+#[test]
+fn a_thread_heading_links_to_github_only_with_a_web_address() {
+    const URL: &str = "https://github.com/acme/platform/pull/7#discussion_r1";
+
+    let dir = setup_comment_jump_repo();
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut linked = gh_thread("t-web", "notes.txt", Some(10), "alice", "Linked.");
+        linked.comments[0].url = Some(URL.into());
+        let mut other = gh_thread("t-other", "notes.txt", Some(40), "bob", "Not linked.");
+        other.comments[0].url = Some("javascript:alert(1)".into());
+        cache_github_pr(&ws, vec![linked, other]);
+    }
+    let (mut ws, mut model) = preview_model(&dir);
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+
+    // In the diff.
+    model.inspector_open = false;
+    model.diff_scroll = 0;
+    let _ = render_to_string(&mut model, 156, 80);
+    assert!(has_link(&model, "GitHub", URL), "{:?}", frame_links(&model));
+    assert!(
+        !frame_links(&model)
+            .iter()
+            .any(|(_, u)| u.contains("javascript")),
+        "{:?}",
+        frame_links(&model)
+    );
+    assert_eq!(
+        frame_links(&model)
+            .iter()
+            .filter(|(t, _)| t == "GitHub")
+            .count(),
+        1
+    );
+
+    // In the Comments tab.
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    let _ = render_to_string(&mut model, 156, 80);
+    let links = frame_links(&model);
+    assert!(
+        links
+            .iter()
+            .filter(|(t, u)| t == "GitHub" && u == URL)
+            .count()
+            >= 2,
+        "{links:?}"
+    );
+    assert!(
+        !links.iter().any(|(_, u)| u.contains("javascript")),
+        "{links:?}"
+    );
+}
+
+#[test]
+fn a_narrow_comments_tab_shortens_a_thread_path_from_the_left_and_keeps_its_line() {
+    let dir = setup_comment_jump_repo();
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        cache_github_pr(
+            &ws,
+            vec![gh_thread(
+                "t-deep",
+                "crates/some/deeply/nested/folder/structure/module_file.rs",
+                Some(1234),
+                "alice",
+                "Deep.",
+            )],
+        );
+    }
+    let (_ws, mut model) = preview_model(&dir);
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    let shown = side_panel_text(&mut model, 240, 40);
+    let place = shown
+        .lines()
+        .find(|l| l.contains("module_file.rs"))
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(place.contains("…"), "{place}");
+    assert!(place.contains("module_file.rs:1234"), "{place}");
+    assert!(place.contains("not in this diff"), "{place}");
+}
+
+#[test]
+fn why_a_thread_is_not_on_a_line_wraps_in_a_narrow_diff_pane() {
+    let dir = setup_comment_jump_repo();
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        cache_github_pr(
+            &ws,
+            vec![glintdiff_core::providers::PrReviewThread {
+                is_outdated: true,
+                original_line: Some(20),
+                ..gh_thread("t-old", "notes.txt", None, "carol", "Old remark.")
+            }],
+        );
+    }
+    let (mut ws, mut model) = preview_model(&dir);
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+    model.inspector_open = false;
+    model.nav_open = false;
+    model.diff_scroll = 0;
+    // The first frame learns the pane's width; the rows are laid out for it.
+    let _ = render_to_string(&mut model, 60, 40);
+    let screen = render_to_string(&mut model, 60, 40);
+    let words: String = screen
+        .lines()
+        .flat_map(|l| l.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        words.contains("Outdated: the line it was written on has"),
+        "{screen}"
+    );
+    assert!(
+        words.contains("so it is not shown in the diff."),
+        "{screen}"
+    );
+}

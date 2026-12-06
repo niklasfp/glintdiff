@@ -9,7 +9,8 @@
 
 use glintdiff_core::providers::PrReviewThread;
 use glintdiff_core::review_threads::{
-    self, CommentFilter, CommentItem, CommentKey, PlacedThread, ShownThread, ThreadPlace,
+    self, CommentFilter, CommentItem, CommentKey, CommentList, PlacedThread, ShownThread,
+    ThreadPlace,
 };
 use rune::{Cursor, El, Tx, col, row, text};
 use rune_kit::Kit;
@@ -53,14 +54,20 @@ impl AppState {
         )
     }
 
-    /// The entries of the Comments tab under its filter.
-    pub fn comment_entries(&self) -> Vec<CommentItem<'_>> {
-        review_threads::comment_items(
+    /// The Comments tab's list under its filter, worked out once: its entries, how many
+    /// GitHub threads there are and the filter that applies.
+    pub fn comment_list(&self) -> CommentList<'_> {
+        review_threads::comment_list(
             &self.all_comments,
             self.pr_threads(),
             &self.comment_labels,
             self.comment_filter,
         )
+    }
+
+    /// The entries of the Comments tab under its filter.
+    pub fn comment_entries(&self) -> Vec<CommentItem<'_>> {
+        self.comment_list().items
     }
 
     /// How many GitHub threads the Comments tab can list.
@@ -70,7 +77,11 @@ impl AppState {
     }
 
     /// `H`: the Comments tab lists the next set of comments (all, the reviewer's, GitHub's).
+    /// Without GitHub threads there is nothing to pick between, and `H` does nothing.
     pub fn cycle_comment_filter(&mut self) {
+        if self.github_thread_count() == 0 {
+            return;
+        }
         self.set_comment_filter(self.comment_filter.next());
     }
 
@@ -78,6 +89,13 @@ impl AppState {
     pub fn set_comment_filter(&mut self, filter: CommentFilter) {
         self.comment_filter = filter;
         self.status_message = Some(format!("Comments: {}", filter.label()));
+    }
+
+    /// The app shows another review: the folds made by hand and the filter picked belonged
+    /// to the one left behind.
+    pub(crate) fn threads_review_changed(&mut self) {
+        self.thread_folds.clear();
+        self.comment_filter = CommentFilter::All;
     }
 
     /// The thread of the review's pull request with the host's id `id`.
@@ -166,7 +184,8 @@ pub(crate) fn render_thread_card(
         .comments
         .first()
         .and_then(|c| c.url.as_deref())
-        .or_else(|| comments.first().and_then(|c| c.url.as_deref()));
+        .or_else(|| comments.first().and_then(|c| c.url.as_deref()))
+        .filter(|u| glintdiff_core::references::is_http_url(u));
 
     let heading = row()
         .w_full()
@@ -299,8 +318,13 @@ fn el_grow() -> El {
 
 /// The chips that pick which comments the Comments tab lists, with how many there are. Shown
 /// only when the review has threads from GitHub.
-pub(crate) fn render_filter_chips(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    let github = s.github_thread_count();
+pub(crate) fn render_filter_chips(
+    s: &AppState,
+    list: &CommentList<'_>,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> Option<El> {
+    let github = list.github_threads;
     if github == 0 {
         return None;
     }
@@ -311,7 +335,7 @@ pub(crate) fn render_filter_chips(s: &AppState, theme: &GuiTheme, kit: &Kit) -> 
         .center_y()
         .flex_wrap();
     for filter in CommentFilter::ALL {
-        let active = s.comment_filter == filter;
+        let active = list.filter == filter;
         chips = chips.child(
             row()
                 .key(format!("comment-filter-{}", filter.label().to_lowercase()))

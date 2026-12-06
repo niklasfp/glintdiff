@@ -305,19 +305,21 @@ pub enum DiffVisualRow {
         thread: usize,
         copy_of: Option<i64>,
     },
-    /// Why a thread card is not under a line of the diff.
+    /// One line of why a thread card is not under a line of the diff, wrapped to the pane.
     ThreadNote {
-        text: &'static str,
+        text: String,
     },
     /// Who wrote a later comment of a thread, and when.
     ThreadAuthor {
         author: String,
         created_at: DateTime<Utc>,
     },
-    /// One laid-out line of the body of a comment of a thread.
+    /// One laid-out line of the body of a comment of a thread; `reply` for a comment after the
+    /// first, indented as a reply.
     ThreadText {
         body: Rc<str>,
         line: usize,
+        reply: bool,
     },
     /// The bottom edge of a thread card's outline.
     ThreadEnd,
@@ -367,6 +369,15 @@ impl DiffVisualRow {
 /// Cells a comment's body is indented by under its heading, and a reply's under its author.
 pub const COMMENT_BODY_INDENT: usize = 4;
 pub const REPLY_BODY_INDENT: usize = 6;
+
+/// The indent of the body of a comment of a thread in the diff: a reply's as a local reply's.
+pub fn thread_body_indent(reply: bool) -> usize {
+    if reply {
+        REPLY_BODY_INDENT
+    } else {
+        COMMENT_BODY_INDENT
+    }
+}
 
 /// The rows of the diff pane for the submodule pointer change of a row, if it has one: the
 /// lines `glintdiff-core` gives, labels in one column.
@@ -892,16 +903,21 @@ impl AppModel {
             copy_of: placed.copy_of,
         });
         if let ThreadPlace::Unplaced(why) = placed.place {
-            rows.push(DiffVisualRow::ThreadNote {
-                text: why.sentence(),
-            });
+            // Wrapped like a body, so a narrow pane does not cut the reason off.
+            let width = self.diff_comment_layout(COMMENT_BODY_INDENT).width;
+            rows.extend(
+                crate::view::wrap_words(why.sentence(), usize::from(width))
+                    .into_iter()
+                    .map(|text| DiffVisualRow::ThreadNote { text }),
+            );
         }
         if self.thread_folds.is_folded(thread) {
             rows.push(DiffVisualRow::ThreadEnd);
             return;
         }
         for (index, comment) in shown.comments().iter().enumerate() {
-            if index > 0 {
+            let reply = index > 0;
+            if reply {
                 rows.push(DiffVisualRow::ThreadAuthor {
                     author: comment.author.clone(),
                     created_at: comment.created_at,
@@ -910,13 +926,14 @@ impl AppModel {
             let count = crate::comment_view::body_lines(
                 &self.comment_bodies,
                 &comment.body,
-                self.diff_comment_layout(COMMENT_BODY_INDENT),
+                self.diff_comment_layout(thread_body_indent(reply)),
             )
             .len();
             let shared: Rc<str> = comment.body.as_str().into();
             rows.extend((0..count).map(|line| DiffVisualRow::ThreadText {
                 body: Rc::clone(&shared),
                 line,
+                reply,
             }));
         }
         rows.push(DiffVisualRow::ThreadEnd);
@@ -933,7 +950,13 @@ impl AppModel {
     /// The entries of the Comments tab under the filter: the reviewer's comments, then the
     /// threads from GitHub.
     pub fn comment_tab_items(&self) -> Vec<CommentItem<'_>> {
-        review_threads::comment_items(
+        self.comment_list().items
+    }
+
+    /// The Comments tab's list: its entries, how many threads from GitHub there are, and the
+    /// filter that applies (everything while there are none).
+    pub fn comment_list(&self) -> review_threads::CommentList<'_> {
+        review_threads::comment_list(
             &self.all_comments,
             self.pr_threads(),
             &self.comment_labels,
@@ -2894,6 +2917,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             if session_id != model.session_id {
                 model.whole_files.review_changed();
                 model.thread_folds.clear();
+                // What another review's list was filtered to says nothing about this one.
+                model.comment_filter = CommentFilter::All;
             }
             let comment_cursor = model.comment_tab_cursor_key();
             model
@@ -3980,8 +4005,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
             }
         }
+        // Without threads from GitHub there is nothing to pick between, and no chip that
+        // shows what was picked: `H` does nothing.
+        Msg::CycleCommentFilter if model.github_thread_count() == 0 => {}
         Msg::CycleCommentFilter => {
-            let next = model.comment_filter.next();
+            let next = model.comment_list().filter.next();
             set_comment_filter(model, next);
         }
         Msg::SetCommentFilter(filter) => set_comment_filter(model, filter),
@@ -5121,7 +5149,8 @@ fn jump_to_thread(model: &mut AppModel, id: &str, effects: &mut Vec<Effect>) {
     if let Some(cur) = model.current_jump_location() {
         model.jump_history.push(cur);
     }
-    let shown = model.main_view_mode == MainViewMode::Diff
+    let shown = model.focused_path.as_deref() == Some(thread.path.as_str())
+        && model.main_view_mode == MainViewMode::Diff
         && model
             .focused
             .as_ref()
@@ -5129,6 +5158,9 @@ fn jump_to_thread(model: &mut AppModel, id: &str, effects: &mut Vec<Effect>) {
     if shown {
         finish_thread_jump(model, id, effects);
     } else {
+        // Another file comes: a jump still waiting for the file before it is not this one.
+        model.pending_jump = None;
+        model.pending_comment = None;
         model.pending_thread = Some((thread.path.clone(), id.to_string()));
         show_changed_file(model, stat, effects);
     }

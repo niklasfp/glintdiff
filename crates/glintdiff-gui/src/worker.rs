@@ -1298,6 +1298,8 @@ impl AppState {
                     // the one it left holds here.
                     if ws.session.id != session.id {
                         self.background.whole_files.review_changed();
+                        self.thread_folds.clear();
+                        self.comment_filter = glintdiff_core::review_threads::CommentFilter::All;
                     }
                     // The worker resolved the review; this workspace follows it.
                     if pending.is_some() || ws.context != *context || ws.session.id != session.id {
@@ -1595,6 +1597,7 @@ impl AppState {
             // Nor is a file the reviewer asked to see whole there asked for here, also when
             // the two reviews share a session.
             self.background.whole_files.review_changed();
+            self.threads_review_changed();
             // The conversation and its drafts belong to the review; a running turn is dropped.
             if let Some(ws) = &self.workspace {
                 self.assistant_runner = glintdiff_core::assistant::AssistantRunner::load(

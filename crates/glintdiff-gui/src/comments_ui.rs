@@ -44,7 +44,11 @@ impl AppState {
     /// The index in [`AppState::comment_entries`] of the entry the tab's cursor is on: the
     /// one it was put on while the list still has it, else the first.
     pub fn comment_cursor_index(&self) -> Option<usize> {
-        let entries = self.comment_entries();
+        self.cursor_index_in(&self.comment_entries())
+    }
+
+    /// The index of the cursor's entry among `entries`, the tab's list as it was worked out.
+    fn cursor_index_in(&self, entries: &[CommentItem<'_>]) -> Option<usize> {
         if entries.is_empty() {
             return None;
         }
@@ -321,13 +325,16 @@ fn path_chars(width: f32, size: f32) -> usize {
 /// cards, each under the line that says where its comment or thread is.
 pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let mut list = col().key("comments-list").w_full().gap(6.0);
-    if let Some(chips) = crate::github_ui::render_filter_chips(s, theme, kit) {
+    // Worked out once for the frame: the chips, the cards and the cursor all read it.
+    let comments = s.comment_list();
+    if let Some(chips) = crate::github_ui::render_filter_chips(s, &comments, theme, kit) {
         list = list.child(chips);
     }
-    let entries = s.comment_entries();
+    let entries = &comments.items;
     if entries.is_empty() {
+        // Without GitHub threads the filter is All, and this says the review has no comments.
         return list.child(
-            text(s.comment_filter.empty_sentence())
+            text(comments.filter.empty_sentence())
                 .key("comments-empty")
                 .wrap()
                 .font(theme.small(kit))
@@ -335,7 +342,7 @@ pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         );
     }
     let syn = crate::syntax::syntax_theme(theme, kit);
-    let cursor = s.comment_cursor_index();
+    let cursor = s.cursor_index_in(entries);
     let panel_has_keys = s.focused_pane() == glintdiff_core::focus::FocusPane::Inspector;
     let mono = theme.mono_small(kit);
     let budget = path_chars(s.inspector_width, mono.size);
@@ -393,21 +400,20 @@ pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 let thread = shown.thread;
                 let id = thread.id.clone();
                 let outdated = !in_changes(&thread.path);
-                let label = review_threads::location_label(thread);
+                let label = review_threads::location_label_within(thread, budget);
                 let mut location = row()
                     .key(format!("thread-location-{id}"))
                     .w_full()
                     .min_w(0.0)
                     .gap(6.0)
                     .center_y()
-                    .child(
-                        col().min_w(0.0).shrink().clip_rounded(0.0).child(
-                            text(comment_location::shorten_path(&label, budget).into_owned())
-                                .truncate()
-                                .font(mono)
-                                .color(if outdated { theme.muted } else { theme.accent }),
-                        ),
-                    );
+                    .child(col().min_w(0.0).shrink().clip_rounded(0.0).child(
+                        text(label).truncate().font(mono).color(if outdated {
+                            theme.muted
+                        } else {
+                            theme.accent
+                        }),
+                    ));
                 if outdated {
                     location = location.child(
                         text("not in this diff")
