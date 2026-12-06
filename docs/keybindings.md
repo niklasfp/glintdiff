@@ -35,8 +35,8 @@ has them. `?` shows the key map inside the terminal UI.
 | `a` | Toggle navigator scope (`Changed` ↔ `All Files`) |
 | `u` / `f` | Filter `Unreviewed only` / `Flagged or Stale only` |
 | `b` (or `[` in `glintdiff`) | Toggle the file navigator on the left. In `glintdiff-gui` the icon at the left end of the title bar does the same |
-| `i` / `]` | Toggle the side panel on the right (`AST Symbols` / `Comments` / `PR & Jira` / `AI`) / go to the next tab. In `glintdiff-gui` the icon at the right end of the title bar toggles it too (also "Toggle Side Panel" in the command palette) |
-| `1` / `2` / `3` / `4` | Show the `AST Symbols` / `Comments` / `PR & Jira` / `AI` tab of the side panel, opening the panel when it is hidden. The keyboard stays in the pane that has it. In `glintdiff-gui`, `1` is actual size while an image preview shows |
+| `i` / `]` | Toggle the side panel on the right (`Comments` / `AST Symbols` / `PR & Jira` / `AI`) / go to the next tab. In `glintdiff-gui` the icon at the right end of the title bar toggles it too (also "Toggle Side Panel" in the command palette) |
+| `1` / `2` / `3` / `4` | Show the `Comments` / `AST Symbols` / `PR & Jira` / `AI` tab of the side panel, opening the panel when it is hidden. The keyboard stays in the pane that has it. In `glintdiff-gui`, `1` is actual size while an image preview shows |
 | `gt` / `gT` | Show the next / previous tab of the side panel, wrapping around, and open the panel when it is hidden. The keyboard stays in the pane that has it. `t` and `T` alone keep their meaning |
 | `Enter` / `Space` in the `AST Symbols` tab | Jump to the symbol under the cursor: its first line in Source view; in Diff view its line on the new side, or on the old side for a removed symbol. `Ctrl-o` returns to where you were. The symbol you are reading is marked in the list. In `glintdiff-gui` a click on a row does the same, and the list takes the keyboard when you click in it or `Tab` to it |
 | `/` in the `AST Symbols` tab | Filter the symbol list as you type: fuzzy and case-insensitive on the name, and a kind label with a colon keeps that kind (`fn:`, `struct:parse`). `↓` / `↑` move through the matches, `Enter` jumps to the first match, `Esc` clears the filter. Everywhere else `/` is the fuzzy jump |
@@ -78,7 +78,7 @@ Every click does what a key does, and the keys work as before:
 
 - A click in the file navigator, the main pane or the side panel gives that pane the keyboard,
   as `Tab` does.
-- A click on a side panel tab (`AST`, `Comments`, `PR & Jira`, `AI`) shows it, as `1`–`4` do.
+- A click on a side panel tab (`Comments`, `AST`, `PR & Jira`, `AI`) shows it, as `1`–`4` do.
 - A click on a file in the navigator selects it and shows its diff; a click on a group or
   directory opens or closes it, as `Enter` does.
 - A click on a line of the diff or the Source view puts the cursor there; a click on a row of
@@ -131,10 +131,11 @@ the keyboard:
     file that shows no lines (binary, over the size cap, a submodule pointer), whose notice
     and comments have no cursor. `h` / `←` and `l` / `→` go to the pane beside. `Enter` and
     `Space` do nothing here.
-  - **Side panel:** `AST Symbols` moves its list cursor (`Enter` / `Space` jump to the
-    symbol); `Comments` moves its comment cursor (`Enter` / `Space` go to the comment, `R` /
-    `o` resolve / reopen it (a thread from GitHub after a confirmation), `c` replies to a
-    thread from GitHub, `U` edits it, `z` folds or opens its card in the diff); the other tabs scroll. `h` / `←` goes back to the main pane.
+  - **Side panel:** `Comments` moves its comment cursor (`Enter` / `Space` go to the
+    comment, `R` / `o` resolve / reopen it (a thread from GitHub after a confirmation), `c`
+    replies to a thread from GitHub, `U` edits it, `z` folds or opens its card in the diff);
+    `AST Symbols` moves its list cursor (`Enter` / `Space` jump to the symbol); the other
+    tabs scroll. `h` / `←` goes back to the main pane.
 - `n` / `p` go to the next / previous hunk from any pane.
 - `x` / `X` mark / flag the hunk the cursor is in, `E` shows 20 more lines of the context
   hidden around it, `F` toggles the whole file, `c` comments on the cursor line, on the

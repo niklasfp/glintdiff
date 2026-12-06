@@ -22,7 +22,7 @@ the `PR & Jira` tab).
 
 ## The two apps
 
-There are two frontends over the same pure-Rust engine and shared `.git/glintdiff.db` review state. Both are built to stay fast and low on memory on large branches: the per-file statistics of the change list are computed once, in parallel, and kept in `.git/glintdiff.db`, so opening the same review again does not diff every file; diffs and highlighting are computed only for the file in view.
+There are two frontends over the same pure-Rust engine and shared `.git/glintdiff.db` review state. Both are built to stay fast and low on memory on large branches: the per-file statistics of the change list are computed once, in parallel, and kept in `.git/glintdiff.db`, so opening the same review again does not diff every file; diffs and highlighting are computed only for the file in view. The side panel opens on `Comments`, followed by `AST Symbols`, `PR & Jira` and `AI`.
 
 Both open at once, whatever the size of the change. The window or terminal is drawn before anything is listed; the changed files follow, then each file's line counts. A row shows `…` where its counts will be, and no row moves when they arrive.
 

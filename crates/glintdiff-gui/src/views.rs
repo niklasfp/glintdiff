@@ -2,7 +2,7 @@
 //! - Top toolbar + optional `"Changes detected — press r to reload"` banner
 //! - Left file navigator (Triage Groups / Churn / Path / Unreviewed + filters)
 //! - Main diff viewer (Side-by-Side / Unified, `rune_kit::syntax`, intra-line word diff, inline comments)
-//! - Toggleable right side panel (`AST Symbols`, `Comments`, `PR & Jira`, `AI`)
+//! - Toggleable right side panel (`Comments`, `AST Symbols`, `PR & Jira`, `AI`)
 //! - Command palette (`⌘K` / `Ctrl+K`) & Inline Comment Composer modals
 
 use std::borrow::Cow;
@@ -2609,8 +2609,8 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle),
                 theme,
             )
-            .child(tab_btn("tab-ast", "AST", InspectorTab::AstSymbols))
             .child(tab_btn("tab-comments", "Comments", InspectorTab::Comments))
+            .child(tab_btn("tab-ast", "AST", InspectorTab::AstSymbols))
             .child(tab_btn(
                 "tab-pr-jira",
                 "PR & Jira",

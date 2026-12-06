@@ -112,7 +112,8 @@ list, and filter to unreviewed, flagged or stale files.
 ### Reading and input
 
 Both apps have the same three panes: the file navigator on the left, the diff or source view in
-the middle, and a collapsible side panel with `AST Symbols`, `Comments`, `PR & Jira` and `AI`.
+the middle, and a collapsible side panel with `Comments`, `AST Symbols`, `PR & Jira` and `AI`;
+the panel opens on `Comments`, and `1`–`4` show a tab by its place in that order.
 The TUI shows side-by-side from 120 columns wide by default and collapses to unified below that
 (`[diff] side_by_side_min_cols` changes the threshold, `s` switches); the desktop app starts in
 Split and `s` toggles it.
