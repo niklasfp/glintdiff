@@ -101,7 +101,7 @@ terminal_mouse = true               # terminal UI: clicks and the wheel; false l
 # [ui.theme_overrides.tags]
 # praise = "#a6e3a1"
 
-# Desktop app fonts (Settings → Fonts). Omit a key, or the whole section, to keep the built-in look.
+# Desktop app fonts (Settings → Appearance & UI → Fonts). Omit a key, or the whole section, to keep the built-in look.
 [ui.fonts.code]            # diffs, source view, line numbers
 family = ""                # empty = system monospace; otherwise a family name or list, e.g. "JetBrains Mono, Menlo"
 size = 12.0                # points, 8.0..=32.0
@@ -115,7 +115,7 @@ size = 12.5                # points, 9.0..=24.0
 line_height = 1.36         # multiplier of size, 1.0..=2.0
 letter_spacing = 0.0       # points, -1.0..=3.0
 
-# Desktop app motion (Settings → Animations & Motion in glintdiff-gui).
+# Desktop app motion (Settings → Appearance & UI → Animations & Motion in glintdiff-gui).
 [ui.animations]
 mode = "auto"              # "auto" follows the system's reduce-motion setting, "on", "off"
 speed_scale = 1.0          # 0.0 instant, 0.5 fast, 1.0 normal, 1.5 relaxed, 2.0 slow
@@ -125,9 +125,9 @@ smooth_scroll = true       # wheel glide and jump-to-line
 landing_highlight = true   # flash on the line a jump lands on
 ```
 
-`[ui.animations]` applies to `glintdiff-gui` only: the TUI has no animations and no Settings section for them, and its **Reset to Defaults** (`R`) leaves these keys as they are. A file that still has the old `tui_spinners` key loads as before: the key is ignored, and the next save from Settings leaves it out.
+`[ui.animations]` applies to `glintdiff-gui` only: the TUI has no animations and shows no rows for them, and its **Reset Section** (`D`) on Appearance and **Reset to Defaults** (`R`) leave these keys as they are. A file that still has the old `tui_spinners` key loads as before: the key is ignored, and the next save from Settings leaves it out.
 
-Fonts apply to `glintdiff-gui` only: a terminal chooses its own font, size and ligatures, so the TUI shows and edits `[ui.fonts]` under Settings → Fonts but draws with your terminal emulator's font. A family that is not installed falls back to the default without an error, and out-of-range numbers are clamped. Code is always drawn without ligatures.
+Fonts apply to `glintdiff-gui` only: a terminal chooses its own font, size and ligatures, so the TUI shows and edits `[ui.fonts]` under **Settings → Appearance & UI → Fonts** but draws with your terminal emulator's font. A family that is not installed falls back to the default without an error, and out-of-range numbers are clamped. Code is always drawn without ligatures.
 
 ## Comment labels
 
@@ -197,11 +197,11 @@ The desktop app remembers up to 12 recently opened repositories for its start pa
 | macOS, Linux | `$XDG_STATE_HOME/glintdiff/recent.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/recent.json` |
 | Windows | `%LOCALAPPDATA%\glintdiff\recent.json` |
 
-`GLINTDIFF_CONFIG` does not move this file. It stores only absolute working-tree paths and last-opened timestamps (no review content, tokens, or branch names), is written atomically with owner-only permissions on Unix, and is deleted when `[ui] remember_recent_repositories` is turned off under **Settings → Appearance** (the TUI also shows and saves the setting, as both apps share `config.toml`).
+`GLINTDIFF_CONFIG` does not move this file. It stores only absolute working-tree paths and last-opened timestamps (no review content, tokens, or branch names), is written atomically with owner-only permissions on Unix, and is deleted when `[ui] remember_recent_repositories` is turned off under **Settings → Appearance & UI** (the TUI also shows and saves the setting, as both apps share `config.toml`).
 
 ## The mouse in the terminal UI
 
-`[ui] terminal_mouse` (on by default) lets `glintdiff` take the mouse: a click focuses a pane, shows a side panel tab, selects a file, a line or a row, and the wheel scrolls the pane under the pointer ([Keybindings](keybindings.md#the-mouse-in-the-terminal-ui) has the details). Turn it off under **Settings → Appearance → Mouse** in either app, or with `terminal_mouse = false`, to leave the mouse to the terminal, so a plain drag selects text. A change saved in Settings applies at once. The terminal gets the mouse back when `glintdiff` quits, when it crashes, and while `e` has an editor open. The desktop app does not read the setting.
+`[ui] terminal_mouse` (on by default) lets `glintdiff` take the mouse: a click focuses a pane, shows a side panel tab, selects a file, a line or a row, and the wheel scrolls the pane under the pointer ([Keybindings](keybindings.md#the-mouse-in-the-terminal-ui) has the details). Turn it off under **Settings → Appearance & UI → Mouse** in either app, or with `terminal_mouse = false`, to leave the mouse to the terminal, so a plain drag selects text. A change saved in Settings applies at once. The terminal gets the mouse back when `glintdiff` quits, when it crashes, and while `e` has an editor open. The desktop app does not read the setting.
 
 ## Crash reports
 

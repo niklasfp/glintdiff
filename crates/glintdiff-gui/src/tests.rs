@@ -3743,13 +3743,18 @@ fn settings_panel_live_preview_save_cancel_and_reduced_motion() {
     assert_eq!(rt.state.theme_spec, initial_theme);
     assert_eq!(rt.state.composer_body.text, "in-progress draft");
 
-    // 3. Re-open Settings, test Animations & Motion + OS reduced motion wiring.
+    // 3. Re-open Settings, test Animations & Motion subsection under Appearance & UI + OS reduced motion wiring.
     rt.update(|s, _| {
         s.open_settings();
-        s.settings.section = crate::settings::SettingsSection::Animations;
+        s.settings.section = crate::settings::SettingsSection::Appearance;
     });
     rt.set_system_reduced_motion(true);
     rt.frame(4.0 / 60.0);
+    assert!(rt.find("settings-subsection-theme-window").is_some());
+    assert!(rt.find("settings-subsection-fonts").is_some());
+    assert!(rt.find("settings-subsection-animations").is_some());
+    assert!(rt.find("settings-nav-fonts").is_none());
+    assert!(rt.find("settings-nav-animations").is_none());
     assert!(rt.find("settings-anim-panels").is_some());
     assert!(rt.state.effective_animations().is_reduced_motion(true));
 
@@ -4036,14 +4041,21 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     let built_in = code_style(&rt);
     assert_eq!((built_in.size, built_in.line_height), (12.0, 17.0));
 
-    // 1. The Fonts section lists every row, both previews and the reset button.
+    // 1. Appearance & UI lists Theme & Window, Fonts (every row, both previews, reset button),
+    //    and Animations & Motion under a 7-section sidebar.
+    assert_eq!(SettingsSection::ALL.len(), 7);
     rt.update(|s, _| {
         s.open_settings();
-        s.settings.section = SettingsSection::Fonts;
+        s.settings.section = SettingsSection::Appearance;
     });
     rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-nav-fonts").is_none());
+    assert!(rt.find("settings-nav-animations").is_none());
     for key in [
-        "settings-nav-fonts",
+        "settings-nav-appearance",
+        "settings-subsection-theme-window",
+        "settings-subsection-fonts",
+        "settings-subsection-animations",
         "settings-font-code-family",
         "settings-font-code-family-input",
         "settings-font-code-size",
@@ -4057,8 +4069,17 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
         "settings-font-interface-letter-spacing",
         "settings-font-interface-preview",
         "settings-font-reset",
+        "settings-anim-mode",
+        "settings-anim-speed",
+        "settings-anim-panels",
+        "settings-anim-modals",
+        "settings-anim-scroll",
+        "settings-anim-landing",
     ] {
-        assert!(rt.find(key).is_some(), "Fonts section is missing {key}");
+        assert!(
+            rt.find(key).is_some(),
+            "Appearance & UI section is missing {key}"
+        );
     }
     assert!(rt.find("settings-font-interface-bold-weight").is_none());
     assert_eq!(text_of_key(&rt, "settings-font-code-size-value"), "12 pt");
@@ -4069,9 +4090,10 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     // The preview is drawn in the code font, with its emphasised heading at the bold weight.
     assert_eq!(style_of_text(&rt, "## Review notes").size, 12.0);
 
-    // 2. Settings search reaches the rows from any section.
+    // 2. Settings search reaches theme, font, and animation rows from any section with accurate
+    //    match counts on Appearance & UI, hiding unmatched subsections.
     rt.update(|s, _| {
-        s.settings.section = SettingsSection::Appearance;
+        s.settings.section = SettingsSection::Diff;
         s.settings.search_query.text = "letter spacing".to_string();
     });
     rt.frame(2.0 / 60.0);
@@ -4079,13 +4101,60 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert!(rt.find("settings-font-interface-letter-spacing").is_some());
     assert!(rt.find("settings-font-code-size").is_none());
     assert!(rt.find("settings-font-code-preview").is_none());
+    assert!(rt.find("settings-subsection-fonts").is_some());
+    assert!(rt.find("settings-subsection-theme-window").is_none());
+    assert!(rt.find("settings-subsection-animations").is_none());
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "2");
+
     rt.update(|s, _| s.settings.search_query.text = "font".to_string());
     rt.frame(3.0 / 60.0);
     assert!(rt.find("settings-font-code-family").is_some());
     assert!(rt.find("settings-font-interface-size").is_some());
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "9");
+
+    rt.update(|s, _| s.settings.search_query.text = "motion".to_string());
+    rt.frame(3.5 / 60.0);
+    assert!(rt.find("settings-anim-mode").is_some());
+    assert!(rt.find("settings-anim-landing").is_some());
+    assert!(rt.find("settings-subsection-animations").is_some());
+    assert!(rt.find("settings-subsection-fonts").is_none());
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "6");
+
+    // Searching "window" finds the Theme & Window workspace toggles under Appearance & UI.
+    rt.update(|s, _| s.settings.search_query.text = "window".to_string());
+    rt.frame(3.6 / 60.0);
+    assert!(rt.find("settings-toggle-inspector").is_some());
+    assert!(rt.find("settings-toggle-recent").is_some());
+    assert!(rt.find("settings-subsection-theme-window").is_some());
+    assert!(rt.find("settings-subsection-fonts").is_none());
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "2");
+
+    // Queries that only match extra preview/reset keywords must not render an orphan Fonts
+    // subsection header, preview-only cards, or a lone Reset button.
+    for query in ["preview", "default"] {
+        rt.update(|s, _| s.settings.search_query.text = query.to_string());
+        rt.frame(3.7 / 60.0);
+        assert!(
+            rt.find("settings-subsection-fonts").is_none(),
+            "orphan Fonts subsection rendered for query {query:?}"
+        );
+        assert!(
+            rt.find("settings-font-code-preview").is_none(),
+            "orphan code preview rendered for query {query:?}"
+        );
+        assert!(
+            rt.find("settings-font-interface-preview").is_none(),
+            "orphan interface preview rendered for query {query:?}"
+        );
+        assert!(
+            rt.find("settings-font-reset").is_none(),
+            "orphan font reset button rendered for query {query:?}"
+        );
+    }
+
     rt.update(|s, _| {
         s.settings.search_query.text.clear();
-        s.settings.section = SettingsSection::Fonts;
+        s.settings.section = SettingsSection::Appearance;
     });
 
     // 3. Stepping the size restyles the whole app at once, without touching the saved config.
@@ -4172,17 +4241,28 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert_eq!(rt.state.composer_body.text, "in-progress draft");
     assert!(!cfg_path.exists(), "cancel must not write the config");
 
-    // 7. "Reset fonts" resets only the fonts of the draft.
+    // 7. "Reset fonts" resets only the fonts of the draft, keeping Theme, Animations, Diff, and
+    //    unsaved text edits in other sections.
     rt.update(|s, _| {
         s.open_settings();
-        s.settings.section = SettingsSection::Fonts;
+        s.settings.section = SettingsSection::Appearance;
+        s.settings.draft.ui.theme = "nord".to_string();
+        s.settings.draft.ui.animations.smooth_scroll = false;
         s.settings.draft.diff.context_lines = 7;
+        s.settings.editor_command.text = "nvim +{line} {path}".to_string();
         s.step_font_setting(FontRole::Code, FontField::LineHeight, 2, true);
         s.choose_font_family(FontRole::Interface, "Georgia", true);
         s.reset_font_settings(true);
     });
     assert_eq!(rt.state.settings.draft.ui.fonts, FontConfig::default());
+    assert_eq!(rt.state.settings.draft.ui.theme, "nord");
+    assert!(!rt.state.settings.draft.ui.animations.smooth_scroll);
     assert_eq!(rt.state.settings.draft.diff.context_lines, 7);
+    assert_eq!(
+        rt.state.settings.draft.editor.command.as_deref(),
+        Some("nvim +{line} {path}")
+    );
+    assert_eq!(rt.state.settings.editor_command.text, "nvim +{line} {path}");
     assert!(rt.state.fonts_ui.interface_family.text.is_empty());
 
     // 8. Save persists the fonts and keeps them applied after the dialog closes.
@@ -4488,7 +4568,7 @@ fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
     // 1. Changing a value marks its row Unsaved and updates every count at once.
     rt.update(|s, _| {
         s.open_settings();
-        s.settings.section = SettingsSection::Fonts;
+        s.settings.section = SettingsSection::Appearance;
         s.step_font_setting(FontRole::Code, FontField::Size, 4, true);
     });
     rt.frame(1.0 / 60.0);
@@ -4503,14 +4583,14 @@ fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
         "0 modified · 1 unsaved"
     );
     assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
-    assert_eq!(text_of_key(&rt, "settings-nav-fonts-unsaved"), "✱1");
-    assert!(rt.find("settings-nav-fonts-badge").is_none());
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
+    assert!(rt.find("settings-nav-appearance-badge").is_none());
 
     // 2. Saving turns it into Modified, shown on the next open.
     rt.update(|s, _| {
         assert!(s.save_settings(true));
         s.open_settings();
-        s.settings.section = SettingsSection::Fonts;
+        s.settings.section = SettingsSection::Appearance;
     });
     rt.frame(2.0 / 60.0);
     assert_eq!(
@@ -4522,15 +4602,15 @@ fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
         "1 modified · 0 unsaved"
     );
     assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
-    assert_eq!(text_of_key(&rt, "settings-nav-fonts-badge"), "1");
-    assert!(rt.find("settings-nav-fonts-unsaved").is_none());
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "1");
+    assert!(rt.find("settings-nav-appearance-unsaved").is_none());
     assert!(rt.find("settings-font-code-size-revert").is_none());
 
     // 3. Per-setting reset restores only that setting, with live preview.
+    //    Scroll down into the Fonts subsection inside Appearance & UI to click its controls.
     rt.update(|s, _| s.step_font_setting(FontRole::Interface, FontField::Size, 2, true));
     rt.frame(3.0 / 60.0);
-    click(&mut rt, "settings-font-code-size-reset");
-    rt.frame(4.0 / 60.0);
+    click_shown(&mut rt, "settings-font-code-size-reset");
     assert_eq!(rt.state.settings.draft.ui.fonts.code.size, 12.0);
     assert_eq!(rt.state.settings.draft.ui.fonts.interface.size, 13.5);
     assert_eq!(code_style(&rt).size, 12.0, "reset previews live");
@@ -4542,8 +4622,7 @@ fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
     assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (2)");
 
     // 4. "Revert" restores only that setting's saved value.
-    click(&mut rt, "settings-font-code-size-revert");
-    rt.frame(5.0 / 60.0);
+    click_shown(&mut rt, "settings-font-code-size-revert");
     assert_eq!(rt.state.settings.draft.ui.fonts.code.size, 14.0);
     assert_eq!(rt.state.settings.draft.ui.fonts.interface.size, 13.5);
     assert_eq!(
@@ -4558,8 +4637,8 @@ fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
         text_of_key(&rt, "settings-summary"),
         "1 modified · 1 unsaved"
     );
-    assert_eq!(text_of_key(&rt, "settings-nav-fonts-badge"), "1");
-    assert_eq!(text_of_key(&rt, "settings-nav-fonts-unsaved"), "✱1");
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "1");
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
 
     // 5. "Modified only" hides default rows across sections and combines with search.
     click(&mut rt, "settings-modified-only");
@@ -4587,13 +4666,15 @@ fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
     assert!(rt.find("settings-font-code-size").is_some());
     assert!(rt.find("settings-font-code-line-height").is_none());
 
-    // 6. Section reset touches only its own section; Esc still discards every unsaved edit.
+    // 6. Section reset on Appearance resets Theme & Window, Fonts, and Animations, leaving Diff alone;
+    //    Esc still discards every unsaved edit.
     rt.update(|s, _| {
         s.settings.search_query.text.clear();
         s.settings.section = SettingsSection::Diff;
         s.settings.draft.diff.soft_wrap = true;
+        s.settings.draft.ui.animations.smooth_scroll = false;
         s.apply_settings_live_preview(true);
-        s.settings.section = SettingsSection::Fonts;
+        s.settings.section = SettingsSection::Appearance;
     });
     rt.frame(10.0 / 60.0);
     click(&mut rt, "settings-reset-section-btn");
@@ -4601,6 +4682,10 @@ fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
     assert_eq!(
         rt.state.settings.draft.ui.fonts,
         glintdiff_core::config::FontConfig::default()
+    );
+    assert_eq!(
+        rt.state.settings.draft.ui.animations,
+        glintdiff_core::config::AnimationConfig::default()
     );
     assert!(rt.state.settings.draft.diff.soft_wrap);
     assert_eq!(
@@ -4663,13 +4748,19 @@ fn loaded_config_is_modified_in_every_section_and_session_overrides_are_labelled
         text_of_key(&rt, "settings-theme-state-text"),
         "✱ Session override · saved is dark"
     );
+    // Inspector, font family, and animation mode all roll up into Appearance & UI (3 modified + 1 unsaved).
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "3");
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
     for (i, (section, marked)) in [
         (
             SettingsSection::Appearance,
             "settings-toggle-inspector-marked",
         ),
-        (SettingsSection::Fonts, "settings-font-code-family-marked"),
-        (SettingsSection::Animations, "settings-anim-mode-marked"),
+        (
+            SettingsSection::Appearance,
+            "settings-font-code-family-marked",
+        ),
+        (SettingsSection::Appearance, "settings-anim-mode-marked"),
         (SettingsSection::Diff, "settings-sbs-cols-marked"),
         (SettingsSection::Editor, "settings-editor-command-marked"),
         (SettingsSection::Providers, "settings-github-host-marked"),

@@ -1,4 +1,4 @@
-//! Fonts section of the desktop Settings dialog and the font state behind it.
+//! Fonts subsection of Appearance & UI in the desktop Settings dialog and the font state behind it.
 //!
 //! Rows, labels, hints, stepping and family suggestions come from
 //! `glintdiff_core::font_settings`, shared with the terminal UI. This module renders them and
@@ -144,7 +144,10 @@ impl AppState {
 
     /// Resets only the font settings of the Settings draft, with live preview.
     pub fn reset_font_settings(&mut self, system_dark: bool) {
-        self.reset_settings_section(SettingsSection::Fonts, system_dark);
+        self.settings.sync_draft_from_text_edits();
+        self.settings.draft.ui.fonts = FontConfig::default();
+        self.settings_draft_restored(system_dark);
+        self.status_message = Some("Fonts reset to defaults (click Save to persist).".to_string());
     }
 
     /// Changes the code font size outside Settings: `steps` half-points, or `None` for the
@@ -213,7 +216,7 @@ impl AppState {
         match &self.fonts_ui.catalog {
             FontCatalog::NotLoaded => {
                 let wanted = self.settings.open
-                    && (self.settings.section == SettingsSection::Fonts
+                    && (self.settings.section == SettingsSection::Appearance
                         || self.settings.is_filtering());
                 if wanted {
                     self.fonts_ui.catalog = FontCatalog::Loading(spawn_font_catalog());
@@ -273,17 +276,17 @@ pub(super) fn match_count(marks: &Marks<'_>, query: &str) -> usize {
         .count()
 }
 
-/// Appends the Fonts groups: one card per role with its rows and a live preview, then reset.
-pub(super) fn append_fonts_groups(
+/// Builds the Fonts groups: one card per role with its rows and a live preview, then reset.
+pub(super) fn font_groups(
     s: &AppState,
     theme: &GuiTheme,
     kit: &Kit,
     system_dark: bool,
     query: &str,
     marks: &Marks<'_>,
-    mut body: El,
-) -> El {
+) -> Vec<El> {
     let fonts = &s.settings.draft.ui.fonts;
+    let mut groups = Vec::new();
 
     for role in FontRole::ALL {
         let mut rows = Vec::new();
@@ -322,19 +325,19 @@ pub(super) fn append_fonts_groups(
                 ));
             }
         }
-        if marks.shows_extra(query, PREVIEW_KEYWORDS) {
+        if !rows.is_empty() && marks.shows_extra(query, PREVIEW_KEYWORDS) {
             rows.push(match role {
                 FontRole::Code => code_preview(theme, kit),
                 FontRole::Interface => interface_preview(theme, kit),
             });
         }
         if !rows.is_empty() {
-            body = body.child(settings_group(role.title(), rows, theme, kit));
+            groups.push(settings_group(role.title(), rows, theme, kit));
         }
     }
 
-    if marks.shows_extra(query, RESET_KEYWORDS) {
-        body = body.child(row().w_full().child(small_btn(
+    if !groups.is_empty() && marks.shows_extra(query, RESET_KEYWORDS) {
+        groups.push(row().w_full().child(small_btn(
             "settings-font-reset",
             "Reset fonts to defaults",
             theme,
@@ -343,7 +346,7 @@ pub(super) fn append_fonts_groups(
         )));
     }
 
-    body
+    groups
 }
 
 fn family_row(s: &AppState, role: FontRole, theme: &GuiTheme, kit: &Kit, system_dark: bool) -> El {

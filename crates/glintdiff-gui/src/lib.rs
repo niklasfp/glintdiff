@@ -2598,8 +2598,11 @@ impl AppState {
 
     /// Resets the Settings draft to `AppConfig::default()` with live preview.
     pub fn reset_settings_to_defaults(&mut self, system_dark: bool) {
-        self.settings.draft = AppConfig::default();
-        self.settings.sync_text_edits_from_draft();
+        let settings = &mut self.settings;
+        settings
+            .tracker
+            .reset_all(&mut settings.draft, &mut settings.providers);
+        self.settings.sync_text_edits_from_forms();
         let fonts = self.settings.draft.ui.fonts.clone();
         self.fonts_ui.sync_from(&fonts);
         self.apply_settings_live_preview(system_dark);
@@ -4146,9 +4149,16 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("fonts", |s| {
         s.open_settings();
-        s.settings.section = settings::SettingsSection::Fonts;
+        s.settings.section = settings::SettingsSection::Appearance;
         // Snapshots show the curated suggestions rather than this machine's fonts.
         s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
+        s.pending_scroll_key = Some("settings-font-code-preview".to_string());
+    }),
+    ("settings-animations", |s| {
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::Appearance;
+        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
+        s.pending_scroll_key = Some("settings-anim-landing".to_string());
     }),
     ("settings-changes", |s| {
         // Saved customisations (Modified) plus edits made in the dialog (Unsaved).
@@ -4156,7 +4166,7 @@ pub const SCENES: &[SceneDef] = &[
         s.app_config.ui.fonts.interface.size = 13.5;
         s.app_config.diff.side_by_side_min_cols = 140;
         s.open_settings();
-        s.settings.section = settings::SettingsSection::Fonts;
+        s.settings.section = settings::SettingsSection::Appearance;
         s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
         let code = glintdiff_core::font_settings::FontRole::Code;
         s.step_font_setting(
@@ -4171,6 +4181,7 @@ pub const SCENES: &[SceneDef] = &[
             1,
             true,
         );
+        s.pending_scroll_key = Some("settings-font-code-preview".to_string());
     }),
     ("settings-patterns", |s| {
         // Settings → Issue Tracker Patterns. The rows are set here instead of being read
@@ -4228,6 +4239,7 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("settings", |s| {
         s.open_settings();
+        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
     }),
     ("assistant", |s| {
         // A canned exchange so the tab can be inspected without calling a model.

@@ -630,8 +630,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.config.ui.fonts.interface.size = 13.5;
             model.config.diff.side_by_side_min_cols = 140;
             let _ = update(&mut model, Msg::OpenSettings);
-            let _ = update(&mut model, Msg::OverlayTab);
-            let _ = update(&mut model, Msg::MoveDown);
+            // Move past the 4 Theme & Window rows and Code font to Code size.
+            for _ in 0..5 {
+                let _ = update(&mut model, Msg::MoveDown);
+            }
             for _ in 0..4 {
                 let _ = update(&mut model, Msg::MoveRight);
             }
@@ -682,7 +684,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_config();
             model.comment_labels = model.config.comments.labels();
             let _ = update(&mut model, Msg::OpenSettings);
-            for _ in 0..3 {
+            for _ in 0..2 {
                 let _ = update(&mut model, Msg::OverlayTab);
             }
             for _ in 0..6 {
@@ -698,7 +700,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "fonts" => {
             let _ = update(&mut model, Msg::OpenSettings);
-            let _ = update(&mut model, Msg::OverlayTab);
+            // Focus the first row of the Fonts subsection under Appearance & UI.
+            for _ in 0..4 {
+                let _ = update(&mut model, Msg::MoveDown);
+            }
         }
         "help" => {
             let _ = update(&mut model, Msg::ToggleHelp);

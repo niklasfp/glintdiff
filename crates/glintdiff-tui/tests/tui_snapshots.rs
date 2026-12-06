@@ -2151,15 +2151,25 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     model.diff_scroll = 2;
 
     let _ = update(&mut model, Msg::OpenSettings);
-    let _ = update(&mut model, Msg::OverlayTab);
-    let screen = render_to_string(&mut model, 150, 36);
+    // Move past the 4 Theme & Window rows to the first row of the Fonts subsection.
+    for _ in 0..4 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let screen = render_to_string(&mut model, 150, 38);
     assert!(
-        screen.contains(" Appearance   Fonts   Diff   Labels   Editor   Providers "),
-        "Fonts sits after Appearance in the tab bar:\n{screen}"
+        screen.contains(" Appearance   Diff   Labels   Editor   Providers   Patterns   Assistant "),
+        "7 top-level tabs without a separate Fonts tab:\n{screen}"
     );
+    let body = settings_body_lines(&screen);
+    let fonts_start = body
+        .iter()
+        .position(|line| line == "   Fonts")
+        .expect("Fonts subsection heading present under Appearance");
+    assert_eq!(body[0], "   Theme & Window");
     assert_eq!(
-        settings_body_lines(&screen),
+        &body[fonts_start..],
         [
+            "   Fonts",
             "   Applies to the desktop app. Terminal font, size and ligatures are set in your terminal emulator.",
             "",
             "   Code · Diffs, source view and line numbers",
@@ -2175,7 +2185,7 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
             "   Interface line height          1.36 (17 px)   1.0–2.0 × size · ←/→",
             "   Interface letter spacing       0.0 pt   −1.0–3.0 pt between characters · ←/→",
         ],
-        "Fonts section snapshot:\n{screen}"
+        "Fonts subsection snapshot:\n{screen}"
     );
 
     // ←/→ steps numbers; the family opens the inline text editor.
@@ -2184,7 +2194,7 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     let _ = update(&mut model, Msg::MoveRight);
     let _ = update(&mut model, Msg::MoveUp);
     let _ = update(&mut model, Msg::OverlayConfirm);
-    let editing = render_to_string(&mut model, 150, 36);
+    let editing = render_to_string(&mut model, 150, 38);
     assert!(
         editing.contains("Code font: ▏") && editing.contains("e.g. JetBrains Mono, Menlo"),
         "expected the family editor:\n{editing}"
@@ -2194,10 +2204,18 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     }
     let _ = update(&mut model, Msg::OverlayConfirm);
 
-    let edited = render_to_string(&mut model, 150, 36);
+    let edited = render_to_string(&mut model, 150, 38);
     let body = settings_body_lines(&edited);
-    assert!(body[3].contains("Code font") && body[3].contains("Definitely Not Installed Mono"));
-    assert!(body[4].contains("Code size") && body[4].contains("13 pt"));
+    assert!(
+        body.iter()
+            .any(|l| l.contains("Code font") && l.contains("Definitely Not Installed Mono")),
+        "{edited}"
+    );
+    assert!(
+        body.iter()
+            .any(|l| l.contains("Code size") && l.contains("13 pt")),
+        "{edited}"
+    );
     assert!(
         edited.contains("[2 unsaved]") && edited.contains("Config:"),
         "a font that is not installed is neither an error nor a warning:\n{edited}"
@@ -2211,13 +2229,42 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
         }
         let _ = update(&mut model, Msg::MoveDown);
     }
-    let floor = settings_body_lines(&render_to_string(&mut model, 150, 36));
-    assert!(floor[4].contains("8 pt") && floor[5].contains("1.00 (8 px)"));
-    assert!(floor[6].contains("-1.0 pt") && floor[7].contains("Regular (400)"));
-    assert!(floor[11].contains("9 pt") && floor[12].contains("1.00 (9 px)"));
-    assert!(!render_to_string(&mut model, 150, 36).contains("Validation"));
+    let floor_screen = render_to_string(&mut model, 150, 38);
+    let floor = settings_body_lines(&floor_screen);
+    assert!(
+        floor
+            .iter()
+            .any(|l| l.contains("Code size") && l.contains("8 pt"))
+    );
+    assert!(
+        floor
+            .iter()
+            .any(|l| l.contains("Code line height") && l.contains("1.00 (8 px)"))
+    );
+    assert!(
+        floor
+            .iter()
+            .any(|l| l.contains("Code letter spacing") && l.contains("-1.0 pt"))
+    );
+    assert!(
+        floor
+            .iter()
+            .any(|l| l.contains("Code bold weight") && l.contains("Regular (400)"))
+    );
+    assert!(
+        floor
+            .iter()
+            .any(|l| l.contains("Interface size") && l.contains("9 pt"))
+    );
+    assert!(
+        floor
+            .iter()
+            .any(|l| l.contains("Interface line height") && l.contains("1.00 (9 px)"))
+    );
+    assert!(!floor_screen.contains("Validation"));
 
-    // Searching finds font rows from any section.
+    // Searching finds font rows under Appearance & UI from any section.
+    let _ = update(&mut model, Msg::OverlayTab); // Diff
     let _ = update(&mut model, Msg::SettingsStartSearch);
     for ch in "letter spacing".chars() {
         let _ = update(&mut model, Msg::OverlayChar(ch));
@@ -2225,10 +2272,29 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     let _ = update(&mut model, Msg::OverlayConfirm);
     let found = render_to_string(&mut model, 150, 36);
     assert!(
-        found.contains("Code letter spacing") && found.contains("Interface letter spacing"),
-        "expected font rows in search results:\n{found}"
+        found.contains("Appearance & UI")
+            && found.contains("Code letter spacing")
+            && found.contains("Interface letter spacing"),
+        "expected font rows under Appearance & UI in search results:\n{found}"
     );
     assert!(!found.contains("Code size"));
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // Searching "font" matches all font rows (including size/line height) without unrelated rows.
+    let _ = update(&mut model, Msg::SettingsStartSearch);
+    for ch in "font".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let found_font = render_to_string(&mut model, 150, 36);
+    assert!(
+        found_font.contains("Appearance & UI")
+            && found_font.contains("Code font")
+            && found_font.contains("Code size")
+            && found_font.contains("Interface line height")
+            && !found_font.contains("Side panel open"),
+        "expected font rows without unrelated Theme & Window rows:\n{found_font}"
+    );
     let _ = update(&mut model, Msg::OverlayCancel);
 
     // Nothing here changes how the terminal UI itself draws or where it is scrolled.
@@ -2607,15 +2673,14 @@ letter_spacing = -0.3
         "the TUI never mentions a configured font outside Settings:\n{startup}"
     );
 
-    // Change something unrelated and save.
+    // Change something unrelated and save; Fonts are shown in the same Appearance section.
     let _ = update(&mut model, Msg::OpenSettings);
     let _ = update(&mut model, Msg::MoveDown);
     let _ = update(&mut model, Msg::OverlayConfirm);
-    let _ = update(&mut model, Msg::OverlayTab);
-    let shown = render_to_string(&mut model, 150, 36);
+    let shown = render_to_string(&mut model, 150, 38);
     assert!(
         shown.contains("Definitely Not Installed Mono, Menlo") && shown.contains("15.5 pt"),
-        "Fonts section shows the configured values:\n{shown}"
+        "Appearance → Fonts subsection shows the configured values:\n{shown}"
     );
     assert!(!shown.contains("Validation"));
 
@@ -2694,24 +2759,21 @@ fn settings_overlay_renders_all_sections_live_previews_and_cancels_cleanly() {
 
     // Open Settings modal (`Msg::OpenSettings`)
     let _ = update(&mut model, Msg::OpenSettings);
-    let appearance = render_to_string(&mut model, 150, 36);
+    let appearance = render_to_string(&mut model, 150, 38);
     assert!(
-        appearance.contains("Settings") && appearance.contains("Active theme"),
-        "expected Appearance section in Settings modal:\n{appearance}"
+        appearance.contains("Settings")
+            && appearance.contains("Theme & Window")
+            && appearance.contains("Active theme")
+            && appearance.contains("Fonts")
+            && appearance.contains("Code font")
+            && appearance.contains("Interface line height"),
+        "expected Appearance section with Theme & Window and Fonts subsections:\n{appearance}"
     );
 
     // Step theme -> live preview updates model.theme_spec immediately without shifting scroll.
     let _ = update(&mut model, Msg::MoveRight);
     assert_ne!(model.theme_spec, initial_theme);
     assert_eq!(model.diff_scroll, 2);
-
-    // Tab to Fonts section
-    let _ = update(&mut model, Msg::OverlayTab);
-    let fonts_sec = render_to_string(&mut model, 150, 36);
-    assert!(
-        fonts_sec.contains("Code font") && fonts_sec.contains("Interface line height"),
-        "expected Fonts section:\n{fonts_sec}"
-    );
 
     // Tab to Diff & Navigation section and toggle ignore whitespace
     let _ = update(&mut model, Msg::OverlayTab);
@@ -3108,6 +3170,7 @@ fn scrollbars_appear_only_on_overflowing_panes_and_track_the_scroll_position() {
 #[test]
 fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
     use glintdiff_core::config::AnimationMode;
+    use glintdiff_core::settings_changes::{Counts, Section};
 
     let dir = setup_repo();
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
@@ -3117,13 +3180,20 @@ fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
     let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
 
-    // No section of its own, and the desktop app's values are not counted as changes here.
+    // 7 top-level sections, no Motion or Fonts section of its own, and the desktop app's
+    // `[ui.animations]` values are never counted as changes on Appearance or total.
+    assert_eq!(glintdiff_tui::SettingsSection::ALL.len(), 7);
     for section in glintdiff_tui::SettingsSection::ALL {
         assert!(!section.label().contains("Motion"), "{section:?}");
+        assert!(!section.label().contains("Fonts"), "{section:?}");
     }
+    assert_eq!(
+        settings_state(&model).changes().counts(Section::Appearance),
+        Counts::default()
+    );
     let screen = render_to_string(&mut model, 150, 36);
     assert!(
-        screen.contains(" Appearance   Fonts   Diff   Labels   Editor   Providers "),
+        screen.contains(" Appearance   Diff   Labels   Editor   Providers   Patterns   Assistant "),
         "{screen}"
     );
     assert!(
@@ -3131,7 +3201,17 @@ fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
         "{screen}"
     );
 
-    // Reset to Defaults resets what the modal shows and keeps `[ui.animations]`.
+    // Reset Section (`D`) on Appearance resets visible Appearance settings (theme/fonts) and
+    // keeps `[ui.animations]` untouched without creating phantom unsaved counts.
+    let _ = update(&mut model, Msg::MoveRight); // edit theme
+    let _ = update(&mut model, Msg::SettingsResetSection);
+    let st = settings_state(&model);
+    assert_eq!(st.draft.ui.animations, cfg.ui.animations);
+    assert_eq!(st.draft.ui.theme, "dark");
+    assert!(!st.dirty);
+    assert_eq!(st.changes().counts(Section::Appearance), Counts::default());
+
+    // Reset to Defaults (`R`) also keeps `[ui.animations]` untouched.
     let _ = update(&mut model, Msg::SettingsResetDefaults);
     let draft = &settings_state(&model).draft;
     assert_eq!(draft.ui.animations, cfg.ui.animations);
@@ -3159,11 +3239,13 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
         "no unsaved tag:\n{fresh}"
     );
     assert!(fresh.contains("0 modified · 0 unsaved") && fresh.contains("Nothing to save"));
-    assert!(fresh.contains(" Appearance   Fonts   Diff   Labels   Editor   Providers "));
+    assert!(
+        fresh.contains(" Appearance   Diff   Labels   Editor   Providers   Patterns   Assistant ")
+    );
     assert!(!fresh.contains('●') && !fresh.contains('✱'), "{fresh}");
     let _ = update(&mut model, Msg::OverlayCancel);
 
-    // A config with saved customisations shows them as Modified on open, in every section.
+    // A config with saved customisations shows them as Modified on open, rolled up into Appearance.
     let mut cfg = AppConfig::default();
     cfg.ui.fonts.code.family = "JetBrains Mono".to_string();
     cfg.ui.fonts.interface.size = 13.5;
@@ -3171,39 +3253,46 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     cfg.github.host = Some("ghe.example.com".to_string());
     let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
-    let _ = update(&mut model, Msg::OverlayTab);
-    let screen = render_to_string(&mut model, 150, 36);
+    // Move past the 4 Theme & Window rows to Code font.
+    for _ in 0..4 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let screen = render_to_string(&mut model, 150, 38);
     assert!(
-        screen.contains(" Appearance   Fonts 2   Diff 1   Labels   Editor   Providers 1 "),
+        screen.contains(" Appearance 2   Diff 1   Labels   Editor   Providers 1 "),
         "tab counts:\n{screen}"
     );
     assert!(screen.contains("4 modified · 0 unsaved") && screen.contains("Nothing to save"));
     let body = settings_body_lines(&screen);
-    assert_eq!(
-        body[3],
-        "●▸ Code font                      JetBrains Mono   Modified"
+    assert!(
+        body.iter()
+            .any(|l| l == "●▸ Code font                      JetBrains Mono   Modified"),
+        "{screen}"
     );
-    assert_eq!(
-        body[4],
-        "   Code size                      12 pt   8–32 pt · ←/→"
+    assert!(
+        body.iter()
+            .any(|l| l == "   Code size                      12 pt   8–32 pt · ←/→"),
+        "{screen}"
     );
-    assert_eq!(
-        body[11],
-        "●  Interface size                 13.5 pt   Modified"
+    assert!(
+        body.iter()
+            .any(|l| l == "●  Interface size                 13.5 pt   Modified"),
+        "{screen}"
     );
 
     // Editing a row marks it Unsaved and updates tab, title and Save counts at once.
     let _ = update(&mut model, Msg::MoveDown);
     let _ = update(&mut model, Msg::MoveRight);
     let _ = update(&mut model, Msg::MoveRight);
-    let screen = render_to_string(&mut model, 150, 36);
+    let screen = render_to_string(&mut model, 150, 38);
     assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
-    assert!(screen.contains(" Fonts 2 ✱1 "), "{screen}");
+    assert!(screen.contains(" Appearance 2 ✱1 "), "{screen}");
     assert!(screen.contains("4 modified · 1 unsaved") && screen.contains("[s: Save (1)]"));
     let body = settings_body_lines(&screen);
-    assert_eq!(
-        body[4],
-        "✱▸ Code size                      13 pt   Unsaved · was 12 pt"
+    assert!(
+        body.iter()
+            .any(|l| l == "✱▸ Code size                      13 pt   Unsaved · was 12 pt"),
+        "{screen}"
     );
 
     // `u` reverts only the focused setting to its saved value.
@@ -3233,17 +3322,19 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     ));
     let _ = update(&mut model, Msg::MoveUp);
     let _ = update(&mut model, Msg::SettingsResetField);
-    let screen = render_to_string(&mut model, 150, 36);
+    let screen = render_to_string(&mut model, 150, 38);
     let body = settings_body_lines(&screen);
-    assert_eq!(
-        body[3],
-        "✱▸ Code font                      Default (system monospace)   Unsaved · will reset to default on save"
+    assert!(
+        body.iter().any(|l| l
+            == "✱▸ Code font                      Default (system monospace)   Unsaved · will reset to default on save"),
+        "{screen}"
     );
-    assert_eq!(
-        body[11],
-        "●  Interface size                 13.5 pt   Modified"
+    assert!(
+        body.iter()
+            .any(|l| l == "●  Interface size                 13.5 pt   Modified"),
+        "{screen}"
     );
-    assert!(screen.contains(" Fonts 1 ✱1 ") && screen.contains("3 modified · 1 unsaved"));
+    assert!(screen.contains(" Appearance 1 ✱1 ") && screen.contains("3 modified · 1 unsaved"));
     let Overlay::Settings(st) = &model.overlay else {
         panic!("settings closed");
     };
@@ -3276,7 +3367,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
         "{found}"
     );
 
-    // `D` resets the whole section and nothing outside it.
+    // `D` resets the whole section (Theme & Window + Fonts) and nothing outside it.
     assert!(matches!(
         map_key_event(
             KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
@@ -3293,7 +3384,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     assert_eq!(st.draft.github.host.as_deref(), Some("ghe.example.com"));
     let changes = st.changes();
     assert_eq!(
-        changes.counts(glintdiff_core::settings_changes::Section::Fonts),
+        changes.counts(glintdiff_core::settings_changes::Section::Appearance),
         Counts {
             modified: 0,
             unsaved: 2
@@ -3347,10 +3438,10 @@ fn settings_label_session_overrides_and_keep_them_unsaved() {
     );
     let body = settings_body_lines(&screen);
     assert!(
-        body[0].starts_with("✱▸ Active theme")
-            && body[0].ends_with("Session override · saved is dark"),
+        body[1].starts_with("✱▸ Active theme")
+            && body[1].ends_with("Session override · saved is dark"),
         "{}",
-        body[0]
+        body[1]
     );
     let Overlay::Settings(st) = &model.overlay else {
         panic!("settings closed");
@@ -5009,9 +5100,7 @@ fn preview_key_and_settings_rows() {
 
     // Settings → Diff lists how each kind of previewable file opens.
     let _ = update(&mut model, Msg::OpenSettings);
-    for _ in 0..2 {
-        let _ = update(&mut model, Msg::OverlayTab);
-    }
+    let _ = update(&mut model, Msg::OverlayTab);
     let diff_section = render_to_string(&mut model, 150, 36);
     assert!(diff_section.contains("Images open as"), "{diff_section}");
     assert!(diff_section.contains("SVG opens as"), "{diff_section}");
@@ -6770,13 +6859,14 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
     cfg.diff.side_by_side_min_cols = 140;
     let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
 
-    // One unsaved config edit (Fonts), then a pattern change.
+    // One unsaved config edit (Fonts under Appearance), then a pattern change.
     let effects = update(&mut model, Msg::OpenSettings);
     apply_effects_sync(effects, &mut model, &mut ws);
-    let _ = update(&mut model, Msg::OverlayTab);
-    let _ = update(&mut model, Msg::MoveDown);
+    for _ in 0..5 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
     let _ = update(&mut model, Msg::MoveRight);
-    for _ in 0..3 {
+    for _ in 0..2 {
         let effects = update(&mut model, Msg::OverlayBackTab);
         apply_effects_sync(effects, &mut model, &mut ws);
     }
@@ -6796,7 +6886,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
     let screen = render_to_string(&mut model, 170, 44);
     assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
     assert!(
-        screen.contains(" Fonts ✱1 ") && screen.contains(" Diff 1 "),
+        screen.contains(" Appearance ✱1 ") && screen.contains(" Diff 1 "),
         "{screen}"
     );
     assert!(
@@ -10170,7 +10260,7 @@ fn the_keymap_names_the_side_panel_tab_keys() {
 /// Opens Settings on the Comment Labels section.
 fn open_comment_labels_settings(model: &mut AppModel) {
     let _ = update(model, Msg::OpenSettings);
-    for _ in 0..3 {
+    for _ in 0..2 {
         let _ = update(model, Msg::OverlayTab);
     }
     match &model.overlay {
@@ -10949,6 +11039,81 @@ fn a_click_on_a_settings_row_selects_it_and_a_second_toggles_it() {
     let theme = cell_of(&screen, "Side panel open", None);
     let _ = click(&mut model, theme);
     assert_eq!(settings(&model).0, 1);
+
+    // A click on a Fonts subsection heading does nothing; clicking a Fonts row selects it,
+    // and a second click activates it (opening the family editor on Code font).
+    let screen = render_to_string(&mut model, 150, 38);
+    let fonts_heading = cell_of(&screen, "   Fonts", None);
+    let _ = click(&mut model, fonts_heading);
+    assert_eq!(settings(&model).0, 1);
+
+    let code_font = cell_of(&screen, "Code font ", None);
+    let _ = click(&mut model, code_font);
+    assert_eq!(settings(&model).0, 4);
+    let _ = click(&mut model, code_font);
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("Settings stays open");
+    };
+    assert!(
+        st.editing.is_some(),
+        "second click on Code font opens its inline editor"
+    );
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // Scrolling in a shorter viewport reaches the bottom Fonts rows and renders a scrollbar.
+    let short = render_to_string(&mut model, 150, 22);
+    assert!(
+        short.contains('█'),
+        "combined Appearance & UI renders a scrollbar when taller than viewport:\n{short}"
+    );
+    for _ in 0..4 {
+        let _ = wheel(&mut model, (75, 11), true);
+    }
+    let scrolled = render_to_string(&mut model, 150, 22);
+    assert!(
+        scrolled.contains("Interface letter spacing"),
+        "wheel scroll reaches the last Fonts row:\n{scrolled}"
+    );
+}
+
+#[test]
+fn settings_appearance_wrapped_rows_keep_cursor_visible_in_narrow_terminal() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    // Navigate all the way to the last row of Appearance & UI (`Interface letter spacing`).
+    let last_index = settings_state(&model).field_count() - 1;
+    for _ in 0..last_index {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+
+    for (cols, rows) in [(100u16, 24u16), (80u16, 24u16)] {
+        let screen = render_to_string(&mut model, cols, rows);
+        assert!(
+            screen.contains("▸ Interface letter spacing"),
+            "focused bottom row must stay visible at {cols}x{rows} even when earlier lines wrap:\n{screen}"
+        );
+        assert!(
+            screen.contains('█'),
+            "scrollbar must be shown at {cols}x{rows}:\n{screen}"
+        );
+    }
+
+    // Searching "window" returns the window rows under Appearance & UI, not an orphan heading.
+    let _ = update(&mut model, Msg::SettingsStartSearch);
+    for ch in "window".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let found = render_to_string(&mut model, 120, 30);
+    assert!(
+        found.contains("Appearance & UI")
+            && found.contains("Side panel open")
+            && found.contains("Remember recent repositories"),
+        "expected window rows in search results:\n{found}"
+    );
 }
 
 #[test]
