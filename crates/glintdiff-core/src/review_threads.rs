@@ -1,4 +1,4 @@
-//! A pull request's review threads next to the reviewer's own comments, for both frontends:
+//! The rules for showing a pull request's review threads next to the reviewer's own comments:
 //! where a thread goes in a file's diff ([`place_in_diff`]), or why it goes nowhere
 //! ([`Unplaced`]); which threads are the copies of comments GlintDiff published itself
 //! ([`shown_threads`]); the text of a thread's place ([`location_label`]); and whether its
@@ -45,7 +45,7 @@ pub enum Unplaced {
 }
 
 impl Unplaced {
-    /// The sentence both frontends show for a thread that is listed but not drawn.
+    /// The sentence that says why a thread is listed but not drawn on a line.
     pub fn sentence(self) -> &'static str {
         match self {
             Self::LineNotInDiff => "Its line is not part of the diff.",
@@ -112,7 +112,7 @@ pub fn place_in_diff(thread: &PrReviewThread, diff: &FileDiff) -> ThreadPlace {
 /// What comparing a thread's diff hunk with the diff says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HunkMatch {
-    /// The lines read the same, and one of them says something.
+    /// All the lines compared read the same, and one of them says something.
     Same,
     /// A line reads differently.
     Differs,
@@ -121,27 +121,33 @@ enum HunkMatch {
     Unknown,
 }
 
-/// Compares the last lines of `hunk` on `side` with the lines of `diff` that end at `line`,
-/// as far as the diff shows them.
+/// Compares the last lines of `hunk` on `side` with the lines of `diff` that end at `line`.
+///
+/// They read the same only when there are [`MATCH_LINES`] of them (or as many as there are
+/// from the first line of the file), the diff shows every one of them, each reads as the hunk
+/// has it, and one of them says something. One line that matches is not enough: a
+/// `return Ok(());` or a `}` is found in many places.
 fn compare_hunk(hunk: &str, diff: &FileDiff, side: DiffSide, line: u32) -> HunkMatch {
     let tail = hunk_tail(hunk, side);
+    // The hunk reaches the top of the file when its lines end at `line` and start at line 1.
+    let whole = tail.len() == MATCH_LINES || tail.len() as u32 == line;
+    let mut complete = whole && !tail.is_empty();
     let mut says_something = false;
-    let mut compared = 0;
     for (back, expected) in tail.iter().rev().enumerate() {
         let Some(n) = line.checked_sub(back as u32).filter(|&n| n > 0) else {
+            complete = false;
             break;
         };
-        // A line the diff does not show ends the comparison; what was compared counts.
         let Some(text) = line_text(diff, side, n) else {
-            break;
+            complete = false;
+            continue;
         };
         if text != *expected {
             return HunkMatch::Differs;
         }
-        compared += 1;
         says_something |= text.chars().any(char::is_alphanumeric);
     }
-    if compared > 0 && says_something {
+    if complete && says_something {
         HunkMatch::Same
     } else {
         HunkMatch::Unknown
@@ -452,8 +458,23 @@ mod tests {
             place_in_diff(&t, &diff),
             ThreadPlace::Unplaced(Unplaced::Outdated)
         );
-        // The `}` under the lines it was written under.
+        // One line that says something and matches, at the top of the host's hunk: still
+        // not enough, the line could be anywhere.
+        t.original_line = Some(6);
+        t.diff_hunk = Some("@@ -6 +6 @@\n+    three();".into());
+        assert_eq!(
+            place_in_diff(&t, &diff),
+            ThreadPlace::Unplaced(Unplaced::Outdated)
+        );
+        // Three of the four lines before it: not enough either.
+        t.original_line = Some(7);
         t.diff_hunk = Some("@@ -5,3 +5,3 @@\n fn b() {\n+    three();\n }".into());
+        assert_eq!(
+            place_in_diff(&t, &diff),
+            ThreadPlace::Unplaced(Unplaced::Outdated)
+        );
+        // The `}` under the four lines it was written under.
+        t.diff_hunk = Some("@@ -4,4 +4,4 @@\n \n fn b() {\n+    three();\n }".into());
         assert_eq!(
             place_in_diff(&t, &diff),
             ThreadPlace::Line {
