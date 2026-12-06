@@ -24,8 +24,6 @@ const FLOAT_TOLERANCE: f32 = 1e-3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
     Appearance,
-    Fonts,
-    Animations,
     Diff,
     /// Comment labels (`[comments] labels`).
     Comments,
@@ -38,10 +36,8 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
-        Self::Fonts,
-        Self::Animations,
         Self::Diff,
         Self::Comments,
         Self::Editor,
@@ -122,16 +118,17 @@ const PLAIN_SETTINGS: [SettingId; 19] = [
 impl SettingId {
     pub fn section(self) -> Section {
         match self {
-            Self::Theme | Self::InspectorOpen | Self::RememberRecent | Self::TerminalMouse => {
-                Section::Appearance
-            }
-            Self::Font(..) => Section::Fonts,
-            Self::AnimationMode
+            Self::Theme
+            | Self::InspectorOpen
+            | Self::RememberRecent
+            | Self::TerminalMouse
+            | Self::Font(..)
+            | Self::AnimationMode
             | Self::AnimationSpeed
             | Self::PanelTransitions
             | Self::ModalTransitions
             | Self::SmoothScroll
-            | Self::LandingHighlight => Section::Animations,
+            | Self::LandingHighlight => Section::Appearance,
             Self::ContextLines
             | Self::IgnoreWhitespace
             | Self::SoftWrap
@@ -141,6 +138,43 @@ impl SettingId {
             Self::EditorCommand => Section::Editor,
             Self::Provider(..) => Section::Providers,
             Self::Assistant(..) => Section::Assistant,
+        }
+    }
+
+    /// Whether this setting belongs to `[ui.animations]`, which only the desktop app displays.
+    pub fn is_animation(self) -> bool {
+        matches!(
+            self,
+            Self::AnimationMode
+                | Self::AnimationSpeed
+                | Self::PanelTransitions
+                | Self::ModalTransitions
+                | Self::SmoothScroll
+                | Self::LandingHighlight
+        )
+    }
+}
+
+/// Which settings a Settings dialog shows and can change.
+///
+/// The desktop app shows every setting ([`Scope::All`]). The terminal UI has no animations and
+/// shows no `[ui.animations]` rows ([`Scope::WithoutAnimations`]), so unseen animation settings
+/// are neither counted as changes nor wiped by section or full resets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Scope {
+    /// Every setting in `config.toml` (desktop app).
+    #[default]
+    All,
+    /// Every setting except `[ui.animations]` (terminal UI).
+    WithoutAnimations,
+}
+
+impl Scope {
+    /// Whether `id` is tracked and reset by a [`ChangeTracker`] with this scope.
+    pub fn includes(self, id: SettingId) -> bool {
+        match self {
+            Self::All => true,
+            Self::WithoutAnimations => !id.is_animation(),
         }
     }
 }
@@ -427,6 +461,7 @@ pub struct ChangeTracker {
     opened: AppConfig,
     default_providers: ProviderSetups,
     saved_providers: ProviderSetups,
+    scope: Scope,
 }
 
 impl Default for ChangeTracker {
@@ -441,6 +476,11 @@ impl ChangeTracker {
     /// carries session state such as a `--theme` flag; rows where the two differ are session
     /// overrides until the user edits them.
     pub fn new(saved: &AppConfig, opened: &AppConfig) -> Self {
+        Self::with_scope(saved, opened, Scope::All)
+    }
+
+    /// Like [`ChangeTracker::new`], restricting change counts and resets to `scope`.
+    pub fn with_scope(saved: &AppConfig, opened: &AppConfig, scope: Scope) -> Self {
         let default = AppConfig::default();
         Self {
             default_providers: ProviderSetups::from_config(&default),
@@ -448,7 +488,12 @@ impl ChangeTracker {
             default,
             saved: saved.clone(),
             opened: opened.clone(),
+            scope,
         }
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.scope
     }
 
     pub fn saved(&self) -> &AppConfig {
@@ -470,7 +515,9 @@ impl ChangeTracker {
         };
 
         for id in PLAIN_SETTINGS {
-            push(id, self.plain_state(draft, id));
+            if self.scope.includes(id) {
+                push(id, self.plain_state(draft, id));
+            }
         }
         for (role, field) in font_settings::font_rows() {
             let id = SettingId::Font(role, field);
@@ -503,6 +550,9 @@ impl ChangeTracker {
         providers: &ProviderSetups,
         id: SettingId,
     ) -> SettingState {
+        if !self.scope.includes(id) {
+            return SettingState::Default;
+        }
         match id {
             SettingId::Provider(kind, field) => {
                 let form = providers.get(kind);
@@ -610,23 +660,29 @@ impl ChangeTracker {
     }
 
     /// Puts one setting back to its built-in default in the draft and the provider form.
+    /// Settings outside this tracker's [`Scope`] are left unchanged.
     pub fn reset_to_default(
         &self,
         draft: &mut AppConfig,
         providers: &mut ProviderSetups,
         id: SettingId,
     ) {
-        copy_setting(id, &self.default, &self.default_providers, draft, providers);
+        if self.scope.includes(id) {
+            copy_setting(id, &self.default, &self.default_providers, draft, providers);
+        }
     }
 
     /// Puts one setting back to its saved value in the draft and the provider form.
+    /// Settings outside this tracker's [`Scope`] are left unchanged.
     pub fn revert_to_saved(
         &self,
         draft: &mut AppConfig,
         providers: &mut ProviderSetups,
         id: SettingId,
     ) {
-        copy_setting(id, &self.saved, &self.saved_providers, draft, providers);
+        if self.scope.includes(id) {
+            copy_setting(id, &self.saved, &self.saved_providers, draft, providers);
+        }
     }
 
     /// Removes a table entry from the draft; defaults have none.
@@ -668,7 +724,9 @@ impl ChangeTracker {
     }
 
     /// Resets every setting and table entry of one section to its default. A section that
-    /// does not [track changes](Section::tracks_changes) is left as it is.
+    /// does not [track changes](Section::tracks_changes) is left as it is, and settings outside
+    /// this tracker's [`Scope`] (such as `[ui.animations]` under [`Scope::WithoutAnimations`])
+    /// are left untouched.
     pub fn reset_section(
         &self,
         draft: &mut AppConfig,
@@ -683,9 +741,11 @@ impl ChangeTracker {
                 self.reset_to_default(draft, providers, SettingId::TerminalMouse);
                 draft.ui.theme_overrides = None;
                 draft.themes.clear();
+                draft.ui.fonts = FontConfig::default();
+                if self.scope == Scope::All {
+                    draft.ui.animations = AnimationConfig::default();
+                }
             }
-            Section::Fonts => draft.ui.fonts = FontConfig::default(),
-            Section::Animations => draft.ui.animations = AnimationConfig::default(),
             Section::Diff => draft.diff = self.default.diff.clone(),
             Section::Comments => draft.comments = self.default.comments.clone(),
             Section::Editor => draft.editor = self.default.editor.clone(),
@@ -699,6 +759,19 @@ impl ChangeTracker {
             // Outside the draft: there is nothing here to reset.
             Section::Patterns => {}
         }
+    }
+
+    /// Resets every setting in this tracker's [`Scope`] to its built-in default. Settings
+    /// outside the scope (such as `[ui.animations]` under [`Scope::WithoutAnimations`]) keep
+    /// what `draft` holds.
+    pub fn reset_all(&self, draft: &mut AppConfig, providers: &mut ProviderSetups) {
+        let animations = (self.scope == Scope::WithoutAnimations)
+            .then(|| std::mem::take(&mut draft.ui.animations));
+        *draft = self.default.clone();
+        if let Some(animations) = animations {
+            draft.ui.animations = animations;
+        }
+        *providers = ProviderSetups::from_config(draft);
     }
 
     /// The saved value of a row, formatted for a "was …" hint.
@@ -1557,20 +1630,37 @@ mod tests {
     #[test]
     fn section_reset_touches_only_its_own_settings() {
         let mut saved = AppConfig::default();
+        saved.ui.theme = "nord".to_string();
         saved.ui.fonts.code.size = 14.0;
         saved.ui.fonts.interface.family = "Inter".to_string();
+        saved.ui.animations.mode = AnimationMode::Off;
         saved.diff.context_lines = 9;
         let (tracker, mut draft, mut providers) = opened_on(&saved);
 
-        tracker.reset_section(&mut draft, &mut providers, Section::Fonts);
+        assert_eq!(Section::ALL.len(), 7);
+        assert_eq!(CODE_SIZE.section(), Section::Appearance);
+        assert_eq!(SettingId::AnimationMode.section(), Section::Appearance);
+        assert_eq!(
+            tracker
+                .changes(&draft, &providers)
+                .counts(Section::Appearance),
+            Counts {
+                modified: 4,
+                unsaved: 0
+            }
+        );
+
+        tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
+        assert_eq!(draft.ui.theme, "dark");
         assert_eq!(draft.ui.fonts, FontConfig::default());
+        assert_eq!(draft.ui.animations, AnimationConfig::default());
         assert_eq!(draft.diff.context_lines, 9);
         let changes = tracker.changes(&draft, &providers);
         assert_eq!(
-            changes.counts(Section::Fonts),
+            changes.counts(Section::Appearance),
             Counts {
                 modified: 0,
-                unsaved: 2
+                unsaved: 4
             }
         );
         assert_eq!(
@@ -1585,8 +1675,97 @@ mod tests {
             SettingState::Unsaved(Unsaved::PendingReset)
         );
         assert_eq!(
+            changes.state(SettingId::AnimationMode),
+            SettingState::Unsaved(Unsaved::PendingReset)
+        );
+        assert_eq!(
             SettingState::Unsaved(Unsaved::PendingReset).label(),
             "Unsaved · will reset to default on save"
+        );
+    }
+
+    #[test]
+    fn without_animations_scope_ignores_and_preserves_animations() {
+        let mut saved = AppConfig::default();
+        saved.ui.theme = "nord".to_string();
+        saved.ui.fonts.code.size = 14.0;
+        saved.ui.animations.mode = AnimationMode::Off;
+        saved.ui.animations.speed_scale = 0.5;
+        saved.ui.animations.smooth_scroll = false;
+        saved.diff.context_lines = 9;
+
+        let tracker = ChangeTracker::with_scope(&saved, &saved, Scope::WithoutAnimations);
+        let mut draft = saved.clone();
+        let mut providers = ProviderSetups::from_config(&draft);
+
+        // Unseen animation customisations are neither counted nor reported on Appearance.
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(
+            changes.counts(Section::Appearance),
+            Counts {
+                modified: 2,
+                unsaved: 0
+            }
+        );
+        assert_eq!(
+            changes.total(),
+            Counts {
+                modified: 3,
+                unsaved: 0
+            }
+        );
+        assert!(!changes.has_unsaved());
+        assert_eq!(
+            changes.state(SettingId::AnimationMode),
+            SettingState::Default
+        );
+        assert_eq!(
+            tracker.state(&draft, &providers, SettingId::AnimationSpeed),
+            SettingState::Default
+        );
+
+        // Single-setting reset/revert leave out-of-scope animation settings untouched.
+        tracker.reset_to_default(&mut draft, &mut providers, SettingId::AnimationMode);
+        assert_eq!(draft.ui.animations, saved.ui.animations);
+
+        // Resetting Appearance resets theme and fonts but preserves `[ui.animations]` and Diff.
+        tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
+        assert_eq!(draft.ui.theme, "dark");
+        assert_eq!(draft.ui.fonts, FontConfig::default());
+        assert_eq!(draft.ui.animations, saved.ui.animations);
+        assert_eq!(draft.diff.context_lines, 9);
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(
+            changes.counts(Section::Appearance),
+            Counts {
+                modified: 0,
+                unsaved: 2
+            }
+        );
+        assert_eq!(
+            changes.total(),
+            Counts {
+                modified: 1,
+                unsaved: 2
+            }
+        );
+
+        // Resetting all resets visible sections and still preserves `[ui.animations]`.
+        tracker.reset_all(&mut draft, &mut providers);
+        assert_eq!(draft.ui.animations, saved.ui.animations);
+        assert_eq!(
+            draft.diff.context_lines,
+            AppConfig::default().diff.context_lines
+        );
+        let mut expected = AppConfig::default();
+        expected.ui.animations = saved.ui.animations.clone();
+        assert_eq!(draft, expected);
+        assert_eq!(
+            tracker.changes(&draft, &providers).total(),
+            Counts {
+                modified: 0,
+                unsaved: 3
+            }
         );
     }
 

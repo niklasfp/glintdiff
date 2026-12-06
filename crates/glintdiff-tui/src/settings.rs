@@ -20,7 +20,7 @@ use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::preview::PreviewClass;
 use glintdiff_core::provider_setup::{ProviderKind, ProviderSetups, SetupField};
 use glintdiff_core::settings_changes::{
-    ChangeTracker, Counts, Section, SettingId, SettingState, SettingsChanges,
+    ChangeTracker, Scope, Section, SettingId, SettingState, SettingsChanges,
 };
 
 use crate::state::AppModel;
@@ -39,7 +39,6 @@ pub use patterns::{PatternCursor, PatternRequest};
 pub enum SettingsSection {
     #[default]
     Appearance,
-    Fonts,
     Diff,
     /// Comment labels: the built-in ones, read-only, and the custom ones of the draft.
     Comments,
@@ -51,9 +50,8 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
-        Self::Fonts,
         Self::Diff,
         Self::Comments,
         Self::Editor,
@@ -65,7 +63,6 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance & UI",
-            Self::Fonts => "Fonts",
             Self::Diff => "Diff & Navigation",
             Self::Comments => comment_label_settings::SECTION_LABEL,
             Self::Editor => "Editor Handoff",
@@ -78,7 +75,6 @@ impl SettingsSection {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
-            Self::Fonts => "Fonts",
             Self::Diff => "Diff",
             Self::Comments => comment_label_settings::SECTION_SHORT_LABEL,
             Self::Editor => "Editor",
@@ -101,7 +97,6 @@ impl SettingsSection {
     pub fn changes_section(self) -> Section {
         match self {
             Self::Appearance => Section::Appearance,
-            Self::Fonts => Section::Fonts,
             Self::Diff => Section::Diff,
             Self::Comments => Section::Comments,
             Self::Editor => Section::Editor,
@@ -113,8 +108,7 @@ impl SettingsSection {
 
     pub fn next(self) -> Self {
         match self {
-            Self::Appearance => Self::Fonts,
-            Self::Fonts => Self::Diff,
+            Self::Appearance => Self::Diff,
             Self::Diff => Self::Comments,
             Self::Comments => Self::Editor,
             Self::Editor => Self::Providers,
@@ -129,14 +123,16 @@ impl SettingsSection {
             Self::Appearance => Self::Assistant,
             Self::Assistant => Self::Patterns,
             Self::Patterns => Self::Providers,
-            Self::Fonts => Self::Appearance,
-            Self::Diff => Self::Fonts,
+            Self::Diff => Self::Appearance,
             Self::Comments => Self::Diff,
             Self::Editor => Self::Comments,
             Self::Providers => Self::Editor,
         }
     }
 }
+
+/// Number of Theme & Window rows before the Fonts subsection inside `Appearance & UI`.
+const APPEARANCE_GENERAL_ROWS: usize = 4;
 
 /// Which text field is currently being edited inline inside the TUI Settings modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,8 +203,13 @@ impl SettingsOverlayState {
         draft.diff.soft_wrap = model.soft_wrap;
 
         // The draft carries session state (a `--theme` flag, view toggles), so rows where it
-        // differs from the saved config start out as session overrides.
-        let tracker = Arc::new(ChangeTracker::new(&model.config, &draft));
+        // differs from the saved config start out as session overrides. `[ui.animations]` is the
+        // desktop app's and has no rows here, so the tracker ignores and preserves it.
+        let tracker = Arc::new(ChangeTracker::with_scope(
+            &model.config,
+            &draft,
+            Scope::WithoutAnimations,
+        ));
         let mut st = Self {
             tracker,
             section: SettingsSection::Appearance,
@@ -237,8 +238,9 @@ impl SettingsOverlayState {
 
     pub fn field_count(&self) -> usize {
         match self.section {
-            SettingsSection::Appearance => 4,
-            SettingsSection::Fonts => glintdiff_core::font_settings::font_row_count(),
+            SettingsSection::Appearance => {
+                APPEARANCE_GENERAL_ROWS + glintdiff_core::font_settings::font_row_count()
+            }
             SettingsSection::Diff => 4 + PreviewClass::ALL.len(),
             SettingsSection::Comments => labels::row_count(&self.draft.comments),
             SettingsSection::Editor => 1,
@@ -309,10 +311,13 @@ impl SettingsOverlayState {
                 SettingId::TerminalMouse,
             ]
             .get(index)
-            .copied(),
-            SettingsSection::Fonts => glintdiff_core::font_settings::font_rows()
-                .nth(index)
-                .map(|(role, field)| SettingId::Font(role, field)),
+            .copied()
+            .or_else(|| {
+                index
+                    .checked_sub(APPEARANCE_GENERAL_ROWS)
+                    .and_then(|i| glintdiff_core::font_settings::font_rows().nth(i))
+                    .map(|(role, field)| SettingId::Font(role, field))
+            }),
             SettingsSection::Diff => DIFF.get(index).copied(),
             // The list is one setting: its change marker is on the Add row, the last.
             SettingsSection::Comments => (index + 1 == labels::row_count(&self.draft.comments))
@@ -400,7 +405,13 @@ impl SettingsOverlayState {
             (SettingsSection::Appearance, 3) => {
                 self.draft.ui.terminal_mouse = !self.draft.ui.terminal_mouse;
             }
-            (SettingsSection::Fonts, idx) => fonts::step(&mut self.draft.ui.fonts, idx, delta),
+            (SettingsSection::Appearance, idx) if idx >= APPEARANCE_GENERAL_ROWS => {
+                fonts::step(
+                    &mut self.draft.ui.fonts,
+                    idx - APPEARANCE_GENERAL_ROWS,
+                    delta,
+                );
+            }
             (SettingsSection::Diff, 0) => {
                 let cur = self.draft.diff.context_lines as i32;
                 let next = (cur + delta).clamp(MIN_CONTEXT_LINES as i32, MAX_CONTEXT_LINES as i32);
@@ -463,12 +474,16 @@ impl SettingsOverlayState {
                 Some(_) => self.step_field(model, 1),
                 None => {}
             },
-            SettingsSection::Appearance | SettingsSection::Diff => {
-                self.step_field(model, 1);
+            SettingsSection::Appearance => {
+                if let Some(font_idx) = self.field_index.checked_sub(APPEARANCE_GENERAL_ROWS) {
+                    self.editing = fonts::activate(&mut self.draft.ui.fonts, font_idx);
+                    self.revalidate(model);
+                } else {
+                    self.step_field(model, 1);
+                }
             }
-            SettingsSection::Fonts => {
-                self.editing = fonts::activate(&mut self.draft.ui.fonts, self.field_index);
-                self.revalidate(model);
+            SettingsSection::Diff => {
+                self.step_field(model, 1);
             }
             SettingsSection::Editor => {
                 self.editing = Some(SettingsTextEdit {
@@ -554,27 +569,13 @@ impl SettingsOverlayState {
     }
 
     /// Puts every setting this modal shows back to its default. `[ui.animations]` is
-    /// the desktop app's and has no rows here, so it keeps what the draft has.
+    /// outside the tracker's scope and keeps what the draft has.
     pub fn reset_to_defaults(&mut self, model: &AppModel) {
-        let animations = std::mem::take(&mut self.draft.ui.animations);
-        self.draft = AppConfig::default();
-        self.draft.ui.animations = animations;
-        self.providers = ProviderSetups::from_config(&self.draft);
+        let tracker = Arc::clone(&self.tracker);
+        tracker.reset_all(&mut self.draft, &mut self.providers);
         self.clamp_field_index();
         self.revalidate(model);
     }
-}
-
-/// The counts of the sections this modal shows. `[ui.animations]` is the desktop app's and
-/// has no rows here, so a value it has in the file is not counted as a change.
-fn shown_total(changes: &SettingsChanges<'_>) -> Counts {
-    SettingsSection::ALL
-        .iter()
-        .map(|section| changes.counts(section.changes_section()))
-        .fold(Counts::default(), |sum, counts| Counts {
-            modified: sum.modified + counts.modified,
-            unsaved: sum.unsaved + counts.unsaved,
-        })
 }
 
 /// Marks the row under the cursor, in the second cell of a row. The first cell is the
@@ -639,7 +640,7 @@ pub fn render_settings_overlay(
     frame.render_widget(Clear, popup);
 
     let changes = settings.changes();
-    let total = shown_total(&changes);
+    let total = changes.total();
     let dirty_tag = if total.unsaved > 0 {
         format!(" [{} unsaved]", total.unsaved)
     } else {
@@ -705,7 +706,7 @@ pub fn render_settings_overlay(
     let mut x = v_chunks[0].x.saturating_add(1);
     for sec in SettingsSection::ALL {
         let active = sec == settings.section && settings.search_query.trim().is_empty();
-        // "Fonts 2 ✱1": two saved customisations and one unsaved change.
+        // "Appearance 2 ✱1": two saved customisations and one unsaved change.
         let counts = changes.counts(sec.changes_section());
         let mut label = format!(" {}", sec.short_label());
         if counts.modified > 0 {
@@ -788,8 +789,11 @@ pub fn render_settings_overlay(
         .iter()
         .position(is_cursor_line)
         .unwrap_or(settings.field_index);
+    let max_scroll = total_lines.saturating_sub(visible_height);
     let scroll_offset = if cursor_line >= visible_height.saturating_sub(2) {
-        (cursor_line + 3).saturating_sub(visible_height)
+        (cursor_line + 3)
+            .saturating_sub(visible_height)
+            .min(max_scroll)
     } else {
         0
     };
@@ -938,6 +942,27 @@ pub fn render_settings_overlay(
     }
 }
 
+/// Extra search terms for a rendered line of `section`, beyond its visible text.
+fn line_search_keywords(line: &Line<'_>, section: SettingsSection) -> &'static str {
+    if section != SettingsSection::Appearance {
+        return "";
+    }
+    let Some(label_span) = line.spans.get(1) else {
+        return "";
+    };
+    let label = label_span
+        .content
+        .trim_start_matches([' ', CURSOR_MARK])
+        .trim();
+    for (role, field) in glintdiff_core::font_settings::font_rows() {
+        let info = glintdiff_core::font_settings::field_info(role, field);
+        if info.label == label {
+            return info.keywords;
+        }
+    }
+    ""
+}
+
 fn build_search_lines<'a>(
     model: &AppModel,
     settings: &SettingsOverlayState,
@@ -956,6 +981,11 @@ fn build_search_lines<'a>(
             .filter(|line| {
                 // `modified`, `changed` and `unsaved` find rows by their change marker.
                 let mut text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let extra = line_search_keywords(line, sec);
+                if !extra.is_empty() {
+                    text.push(' ');
+                    text.push_str(extra);
+                }
                 text.push(' ');
                 text.push_str(marker_state(line).search_keywords());
                 let lower = text.to_ascii_lowercase();
@@ -1055,6 +1085,10 @@ fn build_section_lines<'a>(
 
     match settings.section {
         SettingsSection::Appearance => {
+            lines.push(Line::styled(
+                "   Theme & Window",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ));
             let theme_label = if draft.ui.theme.eq_ignore_ascii_case("auto") {
                 format!("auto ({})", model.theme.label)
             } else {
@@ -1097,8 +1131,19 @@ fn build_section_lines<'a>(
                     Style::default().fg(t.muted),
                 ));
             }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "   Fonts",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ));
+            fonts::push_lines(
+                &mut lines,
+                &draft.ui.fonts,
+                APPEARANCE_GENERAL_ROWS,
+                t,
+                &field_row,
+            );
         }
-        SettingsSection::Fonts => fonts::push_lines(&mut lines, &draft.ui.fonts, t, &field_row),
         SettingsSection::Diff => {
             lines.push(field_row(
                 0,

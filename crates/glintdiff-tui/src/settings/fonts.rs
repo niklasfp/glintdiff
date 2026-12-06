@@ -1,6 +1,6 @@
-//! Fonts section of the terminal Settings modal.
+//! Fonts subsection of Appearance & UI in the terminal Settings modal.
 //!
-//! A terminal owns its own font, so nothing here changes how the TUI draws. The section shows
+//! A terminal owns its own font, so nothing here changes how the TUI draws. The subsection shows
 //! and edits the desktop app's `[ui.fonts]` so both frontends offer the same settings; rows,
 //! labels, hints and stepping come from `glintdiff_core::font_settings`.
 
@@ -42,10 +42,12 @@ pub(super) fn activate(fonts: &mut FontConfig, index: usize) -> Option<SettingsT
     })
 }
 
-/// Appends the section body: the terminal note, then each role's rows under its heading.
+/// Appends the Fonts subsection body: the terminal note, then each role's rows under its heading.
+/// Field indices start at `base_index`.
 pub(super) fn push_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     fonts: &FontConfig,
+    base_index: usize,
     theme: &TuiTheme,
     field_row: &dyn Fn(usize, &str, String, &str) -> Line<'a>,
 ) {
@@ -54,7 +56,7 @@ pub(super) fn push_lines<'a>(
         Style::default().fg(theme.muted),
     ));
 
-    let mut index = 0;
+    let mut index = base_index;
     for role in FontRole::ALL {
         lines.push(Line::raw(""));
         lines.push(Line::styled(

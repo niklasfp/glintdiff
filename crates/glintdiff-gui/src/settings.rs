@@ -40,8 +40,6 @@ pub const SETTINGS_SEARCH_INPUT_KEY: &str = "settings-search-input";
 pub enum SettingsSection {
     #[default]
     Appearance,
-    Fonts,
-    Animations,
     Diff,
     /// Comment labels: the built-in ones, read-only, and the custom ones of the draft.
     Comments,
@@ -53,10 +51,8 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
-        Self::Fonts,
-        Self::Animations,
         Self::Diff,
         Self::Comments,
         Self::Editor,
@@ -68,8 +64,6 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance & UI",
-            Self::Fonts => "Fonts",
-            Self::Animations => "Animations & Motion",
             Self::Diff => "Diff & Navigation",
             Self::Comments => glintdiff_core::comment_label_settings::SECTION_LABEL,
             Self::Editor => "Editor Handoff",
@@ -82,8 +76,6 @@ impl SettingsSection {
     pub fn glyph(self) -> &'static str {
         match self {
             Self::Appearance => "◐",
-            Self::Fonts => "Aa",
-            Self::Animations => "✦",
             Self::Diff => "⇄",
             Self::Comments => "◆",
             Self::Editor => "✎",
@@ -97,8 +89,6 @@ impl SettingsSection {
     pub fn changes_section(self) -> Section {
         match self {
             Self::Appearance => Section::Appearance,
-            Self::Fonts => Section::Fonts,
-            Self::Animations => Section::Animations,
             Self::Diff => Section::Diff,
             Self::Comments => Section::Comments,
             Self::Editor => Section::Editor,
@@ -111,8 +101,6 @@ impl SettingsSection {
     pub fn key_id(self) -> &'static str {
         match self {
             Self::Appearance => "settings-nav-appearance",
-            Self::Fonts => "settings-nav-fonts",
-            Self::Animations => "settings-nav-animations",
             Self::Diff => "settings-nav-diff",
             Self::Comments => "settings-nav-comments",
             Self::Editor => "settings-nav-editor",
@@ -595,14 +583,15 @@ fn section_match_count(
     };
     entries
         + match sec {
-            SettingsSection::Appearance => count(&[
-                (SettingId::InspectorOpen, INSPECTOR_KEYWORDS),
-                (SettingId::RememberRecent, RECENT_KEYWORDS),
-                (SettingId::TerminalMouse, TERMINAL_MOUSE_KEYWORDS),
-                (SettingId::Theme, THEME_KEYWORDS),
-            ]),
-            SettingsSection::Fonts => fonts::match_count(marks, query),
-            SettingsSection::Animations => count(&ANIMATION_ROWS),
+            SettingsSection::Appearance => {
+                count(&[
+                    (SettingId::InspectorOpen, INSPECTOR_KEYWORDS),
+                    (SettingId::RememberRecent, RECENT_KEYWORDS),
+                    (SettingId::TerminalMouse, TERMINAL_MOUSE_KEYWORDS),
+                    (SettingId::Theme, THEME_KEYWORDS),
+                ]) + fonts::match_count(marks, query)
+                    + count(&ANIMATION_ROWS)
+            }
             SettingsSection::Diff => count(&DIFF_ROWS),
             SettingsSection::Comments => labels::match_count(s, marks, query),
             SettingsSection::Editor => count(&[(SettingId::EditorCommand, EDITOR_KEYWORDS)]),
@@ -975,15 +964,16 @@ fn render_right_pane(
 
     if !filtering {
         body = match s.settings.section {
-            SettingsSection::Appearance => {
-                append_appearance_groups(s, theme, kit, system_dark, "", marks, body)
-            }
-            SettingsSection::Fonts => {
-                fonts::append_fonts_groups(s, theme, kit, system_dark, "", marks, body)
-            }
-            SettingsSection::Animations => {
-                append_animations_groups(s, theme, kit, system_reduced_motion, "", marks, body)
-            }
+            SettingsSection::Appearance => append_appearance_groups(
+                s,
+                theme,
+                kit,
+                system_dark,
+                system_reduced_motion,
+                "",
+                marks,
+                body,
+            ),
             SettingsSection::Diff => {
                 append_diff_groups(s, theme, kit, system_dark, "", marks, body)
             }
@@ -1036,9 +1026,16 @@ fn render_right_pane(
                 )),
         );
     } else {
-        body = append_appearance_groups(s, theme, kit, system_dark, query, marks, body);
-        body = fonts::append_fonts_groups(s, theme, kit, system_dark, query, marks, body);
-        body = append_animations_groups(s, theme, kit, system_reduced_motion, query, marks, body);
+        body = append_appearance_groups(
+            s,
+            theme,
+            kit,
+            system_dark,
+            system_reduced_motion,
+            query,
+            marks,
+            body,
+        );
         body = append_diff_groups(s, theme, kit, system_dark, query, marks, body);
         body = labels::append_labels_groups(s, theme, kit, query, marks, body);
         body = append_editor_groups(s, theme, kit, query, marks, body);
@@ -1060,11 +1057,42 @@ fn render_right_pane(
     )
 }
 
+fn append_subsection(
+    mut body: El,
+    has_prior: &mut bool,
+    key: &'static str,
+    title: &'static str,
+    groups: Vec<El>,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    if groups.is_empty() {
+        return body;
+    }
+    if *has_prior {
+        body = body.child(el().w_full().h(1.0).mt(4.0).fill(theme.border_subtle));
+    }
+    body = body.child(
+        text(title)
+            .key(key)
+            .px(2.0)
+            .font(theme.ui_semibold(kit))
+            .color(theme.ink),
+    );
+    for group in groups {
+        body = body.child(group);
+    }
+    *has_prior = true;
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_appearance_groups(
     s: &AppState,
     theme: &GuiTheme,
     kit: &Kit,
     system_dark: bool,
+    system_reduced_motion: bool,
     query: &str,
     marks: &Marks<'_>,
     mut body: El,
@@ -1074,6 +1102,7 @@ fn append_appearance_groups(
     let show_mouse = marks.shows(SettingId::TerminalMouse, query, TERMINAL_MOUSE_KEYWORDS);
     let show_themes = marks.shows(SettingId::Theme, query, THEME_KEYWORDS);
 
+    let mut theme_window_groups = Vec::new();
     let mut workspace_rows = Vec::new();
     if show_inspector {
         let sw = Switch::new(s.settings.draft.ui.inspector_open)
@@ -1147,7 +1176,7 @@ fn append_appearance_groups(
         ));
     }
     if !workspace_rows.is_empty() {
-        body = body.child(settings_group("Workspace", workspace_rows, theme, kit));
+        theme_window_groups.push(settings_group("Workspace", workspace_rows, theme, kit));
     }
 
     if show_themes {
@@ -1233,7 +1262,7 @@ fn append_appearance_groups(
             grid_rows = grid_rows.child(r);
         }
 
-        body = body.child(
+        theme_window_groups.push(
             col()
                 .w_full()
                 .gap(6.0)
@@ -1264,21 +1293,53 @@ fn append_appearance_groups(
 
     let entries = marks.entry_rows(Section::Appearance, query, theme, kit);
     if !entries.is_empty() {
-        body = body.child(settings_group("Config File Entries", entries, theme, kit));
+        theme_window_groups.push(settings_group("Config File Entries", entries, theme, kit));
     }
+
+    let mut has_prior = false;
+    body = append_subsection(
+        body,
+        &mut has_prior,
+        "settings-subsection-theme-window",
+        "Theme & Window",
+        theme_window_groups,
+        theme,
+        kit,
+    );
+
+    let font_groups = fonts::font_groups(s, theme, kit, system_dark, query, marks);
+    body = append_subsection(
+        body,
+        &mut has_prior,
+        "settings-subsection-fonts",
+        "Fonts",
+        font_groups,
+        theme,
+        kit,
+    );
+
+    let anim_groups = animations_groups(s, theme, kit, system_reduced_motion, query, marks);
+    body = append_subsection(
+        body,
+        &mut has_prior,
+        "settings-subsection-animations",
+        "Animations & Motion",
+        anim_groups,
+        theme,
+        kit,
+    );
 
     body
 }
 
-fn append_animations_groups(
+fn animations_groups(
     s: &AppState,
     theme: &GuiTheme,
     kit: &Kit,
     system_reduced_motion: bool,
     query: &str,
     marks: &Marks<'_>,
-    mut body: El,
-) -> El {
+) -> Vec<El> {
     let system_dark = marks.system_dark;
     let anim = &s.settings.draft.ui.animations;
     let shows = |index: usize| {
@@ -1288,6 +1349,7 @@ fn append_animations_groups(
     let effective_reduced = anim.is_reduced_motion(system_reduced_motion);
     let effective_scale = anim.effective_speed_scale(system_reduced_motion);
 
+    let mut groups = Vec::new();
     let show_mode = shows(0);
     let show_speed = shows(1);
 
@@ -1418,7 +1480,7 @@ fn append_animations_groups(
             ));
         }
 
-        body = body.child(settings_group("Motion", motion_rows, theme, kit));
+        groups.push(settings_group("Motion", motion_rows, theme, kit));
     }
 
     let mut effect_rows = Vec::new();
@@ -1507,10 +1569,10 @@ fn append_animations_groups(
         ));
     }
     if !effect_rows.is_empty() {
-        body = body.child(settings_group("Granular Effects", effect_rows, theme, kit));
+        groups.push(settings_group("Granular Effects", effect_rows, theme, kit));
     }
 
-    body
+    groups
 }
 
 fn append_diff_groups(
