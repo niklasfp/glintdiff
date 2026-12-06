@@ -9683,6 +9683,12 @@ fn enter_on_a_pull_request_thread_goes_where_it_maps_and_says_why_not() {
             thread("notes.txt", Some(900), DiffSide::New),
             thread("src/elsewhere.rs", Some(3), DiffSide::New),
             thread("other.txt", None, DiffSide::New),
+            PrReviewThread {
+                id: "PRRT_outdated".into(),
+                original_line: Some(10),
+                is_outdated: true,
+                ..thread("notes.txt", None, DiffSide::Old)
+            },
         ],
         fetched_at: chrono::Utc::now(),
         ..Default::default()
@@ -9718,6 +9724,10 @@ fn enter_on_a_pull_request_thread_goes_where_it_maps_and_says_why_not() {
 
     enter_on(&mut model, &mut ws, 3);
     assert_eq!(model.focused_path.as_deref(), Some("other.txt"));
+
+    // An outdated thread goes to the line it was written on.
+    enter_on(&mut model, &mut ws, 4);
+    assert_eq!(at(&model), ("notes.txt".to_string(), DiffSide::Old, 10));
 
     // A citation of a line the file does not have, while the file is open in Source view:
     // said there too, and the cursor stays.

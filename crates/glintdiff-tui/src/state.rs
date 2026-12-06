@@ -4782,7 +4782,8 @@ fn jump_to_pr_thread(
         model.status_message = Some(comment_location::not_in_changes_message(&thread.path));
         return;
     };
-    match thread.line {
+    // An outdated thread goes to the line it was written on.
+    match thread.line.or(thread.original_line) {
         Some(line) => navigate(
             model,
             thread.path.clone(),

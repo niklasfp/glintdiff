@@ -16795,6 +16795,12 @@ fn pull_request_threads_jump_where_they_map_and_say_why_not() {
             thread(LONG, Some(9_000), DiffSide::New),
             thread("src/elsewhere.rs", Some(3), DiffSide::New),
             thread(LONG, Some(800), DiffSide::New),
+            PrReviewThread {
+                id: "PRRT_outdated".into(),
+                original_line: Some(460),
+                is_outdated: true,
+                ..thread(LONG, None, DiffSide::Old)
+            },
         ],
         fetched_at: Utc::now(),
         ..Default::default()
@@ -16841,6 +16847,11 @@ fn pull_request_threads_jump_where_they_map_and_say_why_not() {
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
     assert_eq!(focused_path(&rt.state), Some(LONG));
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 800)));
+
+    // An outdated thread: the line it was written on.
+    rt.update(|s, tx| s.jump_to_pr_thread("PRRT_outdated", Some(tx)));
+    settle_frames(&mut rt);
+    assert_eq!(cursor_line(&rt), Some((DiffSide::Old, 460)));
 }
 
 #[test]
