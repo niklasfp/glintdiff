@@ -18,13 +18,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use glintdiff_core::image_diff::{compare_images, difference_unavailable};
+use glintdiff_core::image_diff::{ImageDifference, compare_images, difference_unavailable};
 use glintdiff_core::markdown::{MarkdownDoc, parse_markdown_file};
 use glintdiff_core::preview::{
-    BlobPreview, DiffPreview, PreviewDefaults, PreviewKind, PreviewMode, decode_image,
+    BlobPreview, DecodedImage, DiffPreview, MAX_IMAGE_SIDE, PreviewDefaults, PreviewKind,
+    PreviewMode, decode_image, scale_decoded_image,
 };
 
-use crate::graphics::{self, CellSize, GraphicsProtocol, Placement};
+use crate::graphics::{self, CellSize, GraphicsProtocol, Placement, WindowGeometry};
 use crate::markdown_view::{MdLine, layout_markdown};
 use crate::state::{AppModel, DiffVisualRow, FocusPane, MainViewMode, Msg, Overlay};
 use crate::view::{border_track, render_scrollbar};
@@ -100,7 +101,8 @@ pub enum Picture {
 }
 
 /// Identifies one prepared image: a picture of the file loaded as `generation`, fitted into
-/// an area of `columns` × `rows` cells.
+/// an area of `columns` × `rows` cells (or `0` × `0` for a size-independent Kitty image scaled
+/// at placement time).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageKey {
     pub generation: u64,
@@ -109,15 +111,52 @@ pub struct ImageKey {
     pub rows: u16,
 }
 
+impl ImageKey {
+    /// Key for a size-independent Kitty image transmitted once and placed at any cell rect.
+    pub const fn reusable(generation: u64, picture: Picture) -> Self {
+        Self {
+            generation,
+            picture,
+            columns: 0,
+            rows: 0,
+        }
+    }
+
+    /// Whether this key holds a size-independent Kitty image.
+    pub const fn is_reusable(self) -> bool {
+        self.columns == 0 && self.rows == 0
+    }
+}
+
+/// Metadata for a Kitty image transmitted once under `id` (`a=t,i=<id>`) and displayed via
+/// `a=p,i=<id>` without re-transmitting on overlay toggles, flips, or resizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KittyPrepared {
+    /// Positive Kitty image id (`i=<id>`) embedded in `payload`.
+    pub id: u32,
+    /// Natural pixel size of the image (or shared canvas for `Flip`).
+    pub source_width: u32,
+    pub source_height: u32,
+    /// Whether the transmitted image was capped smaller than `(source_width, source_height)`.
+    pub downscaled: bool,
+    /// Whether `a=p` can scale this image to any `(columns, rows)` rect (`Side` and `Flip`
+    /// with known window pixel geometry). `Difference` is fitted per-size so 1-pixel diffs
+    /// never disappear.
+    pub resizable: bool,
+}
+
 /// An image ready to be written to the terminal.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PreparedImage {
     pub placement: Placement,
-    /// The protocol's escape sequence, written with the cursor at the area's top-left cell.
+    /// The protocol's escape sequence: written with the cursor at the area's top-left cell, or
+    /// transmitted once (`a=t,i=<id>`) when `kitty` is `Some`.
     pub payload: Vec<u8>,
     /// What preparing the image found that the reader should be told: for a difference
     /// image, how many pixels differ and where.
     pub note: Option<String>,
+    /// Present for Kitty images transmitted by ID so the runtime can re-place them cheaply.
+    pub kitty: Option<KittyPrepared>,
 }
 
 /// What the worker makes an image from. It owns the bytes: the file can be replaced in the
@@ -177,6 +216,64 @@ pub struct ImageSlot {
     pub hidden: bool,
 }
 
+/// Maximum side length (in pixels) used when pre-decoding a reusable Kitty image or caching a
+/// decoded side on the image worker. Keeps memory bounded while staying crisp on Retina panes.
+const DISPLAY_DECODE_CAP: u32 = 2400;
+
+/// Content fingerprint of the focused file's image bytes so metadata reloads (marking reviewed,
+/// adding or resolving comments) keep prepared images instead of re-decoding them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImageFingerprint {
+    old: Option<(usize, u64, u64)>,
+    new: Option<(usize, u64, u64)>,
+}
+
+fn hash_bytes(bytes: &[u8]) -> (usize, u64, u64) {
+    // Two independent 64-bit FNV-1a accumulators (forward & strided) give a fast 128-bit
+    // content check with zero extra dependencies.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (i, &b) in bytes.iter().enumerate() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(b).wrapping_add((i as u64).wrapping_mul(31));
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (bytes.len(), h1, h2)
+}
+
+fn image_fingerprint(model: &AppModel) -> Option<ImageFingerprint> {
+    let subject = subject(model)?;
+    if !matches!(subject.kind, PreviewKind::Image(_)) {
+        return None;
+    }
+    match model.main_view_mode {
+        MainViewMode::Source => {
+            let bytes = model.source_view.as_ref()?.blob.bytes.as_deref();
+            Some(ImageFingerprint {
+                old: None,
+                new: bytes.map(hash_bytes),
+            })
+        }
+        MainViewMode::Diff => {
+            let focused = model.focused.as_ref()?;
+            Some(ImageFingerprint {
+                old: focused.blobs.old_bytes.as_deref().map(hash_bytes),
+                new: focused.blobs.new_bytes.as_deref().map(hash_bytes),
+            })
+        }
+    }
+}
+
+/// What the terminal currently displays for one image placement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawnImage {
+    pub key: ImageKey,
+    pub area: Rect,
+    /// Exact Kitty placement sequence (`a=p,...`) used, when drawn via Kitty image IDs.
+    pub placement_cmd: Option<Vec<u8>>,
+}
+
 /// Preview state of the main pane.
 #[derive(Debug, Default)]
 pub struct PreviewState {
@@ -189,8 +286,10 @@ pub struct PreviewState {
     /// The terminal's graphics protocol, detected at startup. `None` in tests and on
     /// terminals that draw no images.
     pub graphics: Option<GraphicsProtocol>,
-    /// Bumped whenever a file is loaded; work prepared for an earlier load is ignored.
+    /// Bumped whenever a file's content changes; work prepared for an earlier load is ignored.
     pub generation: u64,
+    /// Content fingerprint of the image blobs currently associated with `generation`.
+    image_fingerprint: Option<ImageFingerprint>,
     /// How a changed image is compared, as last chosen this session.
     pub compare: CompareMode,
     /// The picture [`CompareMode::Flip`] shows now.
@@ -212,7 +311,13 @@ pub struct PreviewState {
     /// so resizing or paging through images never queues more than a couple of decodes.
     pub in_flight: usize,
     /// Images on screen now, as the runtime last wrote them.
-    pub drawn: Vec<(ImageKey, Rect)>,
+    pub drawn: Vec<DrawnImage>,
+    /// Next positive Kitty image id to assign (`>= 1`).
+    pub next_kitty_id: u32,
+    /// Kitty image ids currently stored in the terminal's RAM for `kitty_uploaded_generation`.
+    pub kitty_uploaded: HashSet<u32>,
+    /// Generation whose Kitty images are currently uploaded in the terminal.
+    pub kitty_uploaded_generation: u64,
     /// Draw the next frame with ordinary blank cells where images go, so the frame after it
     /// rewrites those cells and erases what the terminal has there.
     pub blank_images: bool,
@@ -228,12 +333,23 @@ impl PreviewState {
         }
     }
 
+    /// Allocates the next positive Kitty image ID (`>= 1`).
+    pub fn alloc_kitty_id(&mut self) -> u32 {
+        self.next_kitty_id = self.next_kitty_id.wrapping_add(1);
+        if self.next_kitty_id == 0 {
+            self.next_kitty_id = 1;
+        }
+        self.next_kitty_id
+    }
+
     /// Keeps a finished image preparation. Each pane size the file is shown at has its own,
     /// so the oldest sizes are dropped once a few have piled up (resizing, toggling panes).
+    /// Size-independent reusable Kitty images of the active file are kept until the file changes.
     pub fn remember_prepared(&mut self, key: ImageKey, result: Result<PreparedImage, String>) {
-        if self.prepared.len() >= MAX_PREPARED_IMAGES {
-            let shown: Vec<ImageKey> = self.drawn.iter().map(|(key, _)| *key).collect();
-            self.prepared.retain(|key, _| shown.contains(key));
+        if !key.is_reusable() && self.prepared.len() >= MAX_PREPARED_IMAGES {
+            let shown: Vec<ImageKey> = self.drawn.iter().map(|d| d.key).collect();
+            self.prepared
+                .retain(|k, _| shown.contains(k) || k.is_reusable());
         }
         self.prepared.insert(key, result);
     }
@@ -247,6 +363,51 @@ impl PreviewState {
     pub fn top_source_line(&self) -> Option<u32> {
         self.lines.get(self.scroll).map(|l| l.source_line)
     }
+}
+
+/// Whether both sides of the focused changed image have identical pixel dimensions.
+/// When true, `Picture::Flip(side)` has the exact same layout as `Picture::Side(side)` and can
+/// reuse an already-uploaded Kitty image with zero re-decoding or re-transmission.
+pub fn sides_have_same_size(model: &AppModel) -> bool {
+    let Some(focused) = &model.focused else {
+        return false;
+    };
+    match (
+        focused.preview.old.as_ref().and_then(|p| p.image),
+        focused.preview.new.as_ref().and_then(|p| p.image),
+    ) {
+        (Some(a), Some(b)) => (a.width, a.height) == (b.width, b.height),
+        _ => false,
+    }
+}
+
+/// Finds the prepared key matching `(picture, area)` for the current generation, preferring an
+/// exact `(columns, rows)` entry and falling back to a size-independent Kitty image (and
+/// sharing `Side(side)` for `Flip(side)` when both sides have equal dimensions).
+pub fn lookup_prepared_key(model: &AppModel, picture: Picture, area: Rect) -> Option<ImageKey> {
+    let generation = model.preview.generation;
+    let exact = ImageKey {
+        generation,
+        picture,
+        columns: area.width,
+        rows: area.height,
+    };
+    if model.preview.prepared.contains_key(&exact) {
+        return Some(exact);
+    }
+    let reusable = ImageKey::reusable(generation, picture);
+    if model.preview.prepared.contains_key(&reusable) {
+        return Some(reusable);
+    }
+    if let Picture::Flip(side) = picture
+        && sides_have_same_size(model)
+    {
+        let shared = ImageKey::reusable(generation, Picture::Side(side));
+        if model.preview.prepared.contains_key(&shared) {
+            return Some(shared);
+        }
+    }
+    None
 }
 
 /// What the focused file can be previewed as in the current view, if anything.
@@ -296,16 +457,25 @@ pub fn subject(model: &AppModel) -> Option<PreviewSubject> {
 
 /// Settles the preview after a file was loaded into the main pane. `kept` says the same file
 /// was reloaded in the same view while its preview was showing, which keeps it showing.
+/// When the underlying image bytes did not change (e.g. marking reviewed or adding a comment),
+/// `generation` and the prepared image cache are preserved so nothing is re-decoded or redrawn.
 pub fn on_file_loaded(model: &mut AppModel, kept: bool) {
+    let fingerprint = image_fingerprint(model);
+    let same_images =
+        kept && fingerprint.is_some() && fingerprint == model.preview.image_fingerprint;
+
     let preview = &mut model.preview;
-    preview.generation += 1;
     preview.doc = None;
     preview.lines.clear();
     preview.lines_width = 0;
     preview.pending_line = None;
-    preview.image_slots.clear();
-    preview.prepared.clear();
-    preview.requested.clear();
+    if !same_images {
+        preview.generation += 1;
+        preview.image_fingerprint = fingerprint;
+        preview.image_slots.clear();
+        preview.prepared.clear();
+        preview.requested.clear();
+    }
     if !kept {
         preview.scroll = 0;
         preview.flip_side = PictureSide::New;
@@ -798,7 +968,6 @@ fn render_pictures(model: &mut AppModel, frame: &mut Frame<'_>, inner: Rect) {
         ])
         .split(body);
 
-    let generation = model.preview.generation;
     // An overlay is drawn in cells an image would cover, so images wait until it closes.
     let images_shown = model.overlay == Overlay::None && !model.preview.blank_images;
     let mut slots = Vec::new();
@@ -813,13 +982,8 @@ fn render_pictures(model: &mut AppModel, frame: &mut Frame<'_>, inner: Rect) {
             width: column.width.saturating_sub(2),
             height: column.height.saturating_sub(panel.caption_rows),
         };
-        let key = ImageKey {
-            generation,
-            picture: panel.picture,
-            columns: picture.width,
-            rows: picture.height,
-        };
-        let prepared = model.preview.prepared.get(&key);
+        let prepared = lookup_prepared_key(model, panel.picture, picture)
+            .and_then(|k| model.preview.prepared.get(&k));
         // What preparing the picture found is part of what it is called.
         let caption = match prepared {
             Some(Ok(PreparedImage {
@@ -1081,6 +1245,236 @@ pub fn prepare(
         placement,
         payload,
         note,
+        kitty: None,
+    })
+}
+
+/// Per-generation decoded/diff cache owned by the background image worker so resizes and mode
+/// switches never re-decode source blobs or re-run pixel comparisons. Strictly bounded to the
+/// single focused file (cleared whenever `generation` changes).
+#[derive(Default)]
+pub struct ImageDecodeCache {
+    generation: u64,
+    decoded_sides: HashMap<PictureSide, DecodedImage>,
+    difference: Option<ImageDifference>,
+}
+
+impl ImageDecodeCache {
+    fn reset_if_stale(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.decoded_sides.clear();
+            self.difference = None;
+        }
+    }
+
+    fn decoded_side(
+        &mut self,
+        side: PictureSide,
+        path: &str,
+        bytes: &[u8],
+        need_w: u32,
+        need_h: u32,
+    ) -> Result<DecodedImage, String> {
+        let need_w = need_w.max(1);
+        let need_h = need_h.max(1);
+        let sufficient = self.decoded_sides.get(&side).is_some_and(|img| {
+            let w_ok = img.width >= need_w || img.width >= img.source_width;
+            let h_ok = img.height >= need_h || img.height >= img.source_height;
+            w_ok && h_ok
+        });
+        if !sufficient {
+            let cap_w = need_w.clamp(DISPLAY_DECODE_CAP, MAX_IMAGE_SIDE);
+            let cap_h = need_h.clamp(DISPLAY_DECODE_CAP, MAX_IMAGE_SIDE);
+            let decoded = decode_image(path, bytes, cap_w, cap_h)?;
+            self.decoded_sides.insert(side, decoded);
+        }
+        let cached = self
+            .decoded_sides
+            .get(&side)
+            .expect("decoded side was just inserted");
+        Ok(scale_decoded_image(cached, need_w, need_h))
+    }
+}
+
+/// Fits `width` × `height` into `max_width` × `max_height`, keeping aspect ratio and never
+/// scaling up.
+fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    let (w, h) = (u64::from(width), u64::from(height));
+    let (mw, mh) = (u64::from(max_width.max(1)), u64::from(max_height.max(1)));
+    if w == 0 || h == 0 || (w <= mw && h <= mh) {
+        return (width.max(1), height.max(1));
+    }
+    let (num, den) = if w * mh >= h * mw { (mw, w) } else { (mh, h) };
+    (
+        (w * num / den).clamp(1, mw) as u32,
+        (h * num / den).clamp(1, mh) as u32,
+    )
+}
+
+/// Prepares an image on the background image worker, reusing `cache` across resizes of the same
+/// `key.generation` and emitting Kitty transmit-once (`a=t,i=<id>`) payloads when `kitty_id` is
+/// supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_cached(
+    cache: &mut ImageDecodeCache,
+    key: ImageKey,
+    source: ImageSource,
+    window: Option<WindowGeometry>,
+    protocol: GraphicsProtocol,
+    background: [u8; 3],
+    kitty_id: Option<u32>,
+) -> Result<PreparedImage, String> {
+    cache.reset_if_stale(key.generation);
+    let cell = cell_size(window.map(WindowGeometry::cell_size), protocol)?;
+    let no_room = || "there is no room to draw the image".to_string();
+
+    // Size-independent Kitty transmit-once path for `Side` and `Flip`: decode once up to the
+    // window/display cap, transmit under `id`, and let Kitty place & scale it at any rect.
+    if let (GraphicsProtocol::Kitty, Some(id), true) = (protocol, kitty_id, key.is_reusable()) {
+        let cap_w = window
+            .map_or(DISPLAY_DECODE_CAP, |w| u32::from(w.pixel_width))
+            .clamp(DISPLAY_DECODE_CAP, MAX_IMAGE_SIDE);
+        let cap_h = window
+            .map_or(DISPLAY_DECODE_CAP, |w| u32::from(w.pixel_height))
+            .clamp(DISPLAY_DECODE_CAP, MAX_IMAGE_SIDE);
+        let side = match key.picture {
+            Picture::Side(s) | Picture::Flip(s) => s,
+            Picture::Difference => PictureSide::New,
+        };
+        let (image, source_width, source_height) = match source {
+            ImageSource::Alone { path, bytes } => {
+                let decoded = cache.decoded_side(side, &path, &bytes, cap_w, cap_h)?;
+                let (sw, sh) = (decoded.source_width, decoded.source_height);
+                (decoded, sw, sh)
+            }
+            ImageSource::Paired {
+                path,
+                bytes,
+                size,
+                shared,
+            } => {
+                let (canvas_w, canvas_h) = fit_dimensions(shared.0, shared.1, cap_w, cap_h);
+                let share = |s: u32, of: u32, fitted: u32| {
+                    (u64::from(s) * u64::from(fitted) / u64::from(of.max(1))).max(1) as u32
+                };
+                let target_w = share(size.0, shared.0, canvas_w);
+                let target_h = share(size.1, shared.1, canvas_h);
+                let decoded = cache.decoded_side(side, &path, &bytes, target_w, target_h)?;
+                let image = if decoded.width == canvas_w && decoded.height == canvas_h {
+                    decoded
+                } else {
+                    DecodedImage {
+                        width: canvas_w,
+                        height: canvas_h,
+                        rgba: graphics::pad_to_canvas(&decoded, canvas_w, canvas_h),
+                        source_width: shared.0,
+                        source_height: shared.1,
+                    }
+                };
+                (image, shared.0, shared.1)
+            }
+            ImageSource::Difference { .. } => {
+                return Err("difference image requires an exact viewport size".to_string());
+            }
+        };
+        let payload = graphics::encode_kitty_transmit(&image, id)?;
+        let downscaled = image.width < source_width || image.height < source_height;
+        let placement = Placement {
+            columns: 0,
+            rows: 0,
+            pixel_width: image.width,
+            pixel_height: image.height,
+        };
+        return Ok(PreparedImage {
+            placement,
+            payload,
+            note: None,
+            kitty: Some(KittyPrepared {
+                id,
+                source_width,
+                source_height,
+                downscaled,
+                resizable: true,
+            }),
+        });
+    }
+
+    // Per-size path: Difference mode (so 1-pixel diffs survive downscaling), Sixel, iTerm2, or
+    // Kitty without reported window pixel geometry.
+    let area = Rect::new(0, 0, key.columns, key.rows);
+    let (max_width, max_height) = (
+        u32::from(key.columns) * u32::from(cell.width),
+        u32::from(key.rows) * u32::from(cell.height),
+    );
+    let side = match key.picture {
+        Picture::Side(s) | Picture::Flip(s) => s,
+        Picture::Difference => PictureSide::New,
+    };
+    let (decoded, note) = match source {
+        ImageSource::Alone { path, bytes } => (
+            cache.decoded_side(side, &path, &bytes, max_width, max_height)?,
+            None,
+        ),
+        ImageSource::Paired {
+            path,
+            bytes,
+            size,
+            shared,
+        } => {
+            let fitted = graphics::fit(shared.0, shared.1, area, cell).ok_or_else(no_room)?;
+            let share = |s: u32, of: u32, fitted: u32| {
+                (u64::from(s) * u64::from(fitted) / u64::from(of.max(1))).max(1) as u32
+            };
+            let decoded = cache.decoded_side(
+                side,
+                &path,
+                &bytes,
+                share(size.0, shared.0, fitted.pixel_width),
+                share(size.1, shared.1, fitted.pixel_height),
+            )?;
+            (decoded, None)
+        }
+        ImageSource::Difference {
+            old_path,
+            old_bytes,
+            new_path,
+            new_bytes,
+        } => {
+            if cache.difference.is_none() {
+                let diff = compare_images(&old_path, &old_bytes, &new_path, &new_bytes)?;
+                cache.difference = Some(diff);
+            }
+            let diff = cache
+                .difference
+                .as_ref()
+                .expect("difference was just computed");
+            let found = diff.stats.describe();
+            (diff.fitted(max_width, max_height), Some(found))
+        }
+    };
+    let placement = graphics::fit(decoded.width, decoded.height, area, cell).ok_or_else(no_room)?;
+    if let (GraphicsProtocol::Kitty, Some(id)) = (protocol, kitty_id) {
+        let payload = graphics::encode_kitty_transmit_padded(&decoded, placement, cell, id)?;
+        return Ok(PreparedImage {
+            placement,
+            payload,
+            note,
+            kitty: Some(KittyPrepared {
+                id,
+                source_width: decoded.width,
+                source_height: decoded.height,
+                downscaled: false,
+                resizable: false,
+            }),
+        });
+    }
+    let payload = graphics::encode(protocol, &decoded, placement, cell, background)?;
+    Ok(PreparedImage {
+        placement,
+        payload,
+        note,
+        kitty: None,
     })
 }
 
