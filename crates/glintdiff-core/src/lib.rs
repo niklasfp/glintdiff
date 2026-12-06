@@ -1199,9 +1199,13 @@ impl ReviewWorkspace {
             let pr = cached.ok_or_else(|| {
                 CoreError::Provider("this review has no pull request".to_string())
             })?;
-            let thread = pr.threads.iter().find(|t| t.id == thread_id).ok_or_else(|| {
-                CoreError::Provider("the thread is no longer on the pull request".to_string())
-            })?;
+            let thread = pr
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .ok_or_else(|| {
+                    CoreError::Provider("the thread is no longer on the pull request".to_string())
+                })?;
             if let Some(why) = action.refusal(thread) {
                 return Err(CoreError::Provider(why.to_string()));
             }

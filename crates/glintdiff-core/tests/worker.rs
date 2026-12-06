@@ -504,8 +504,9 @@ fn a_thread_action_is_checked_against_the_synced_thread_before_anything_is_sent(
     // The review has no pull request: nothing to act on.
     assert!(act("PRRT_1", ThreadAction::Resolve).contains("no pull request"));
 
-    let ws = glintdiff_core::ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree)
-        .unwrap();
+    let ws =
+        glintdiff_core::ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree)
+            .unwrap();
     let pr = PullRequestInfo {
         number: 7,
         threads: vec![PrReviewThread {

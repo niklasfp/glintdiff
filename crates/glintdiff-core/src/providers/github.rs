@@ -1244,9 +1244,15 @@ impl PullRequestProvider for GitHubMcpProvider {
         let mut client = McpClient::connect(&self.server_config, &self.repository)?;
         let tools = client.list_tools()?;
         let candidates: &[&str] = if resolved {
-            &["resolve_review_thread", "resolve_pull_request_review_thread"]
+            &[
+                "resolve_review_thread",
+                "resolve_pull_request_review_thread",
+            ]
         } else {
-            &["unresolve_review_thread", "unresolve_pull_request_review_thread"]
+            &[
+                "unresolve_review_thread",
+                "unresolve_pull_request_review_thread",
+            ]
         };
         let tool = Self::find_tool(&tools, candidates)
             .ok_or_else(|| {
@@ -2052,7 +2058,10 @@ mod tests {
         let refused = provider.set_thread_resolved("PRRT_1", true).unwrap_err();
         assert!(refused.to_string().contains("not accessible"), "{refused}");
         let unchanged = provider.set_thread_resolved("PRRT_1", true).unwrap_err();
-        assert!(unchanged.to_string().contains("did not change"), "{unchanged}");
+        assert!(
+            unchanged.to_string().contains("did not change"),
+            "{unchanged}"
+        );
         // A thread read over REST has a comment's id: nothing is sent for it.
         let rest = provider.set_thread_resolved("4242", true).unwrap_err();
         assert!(rest.to_string().contains("GraphQL id"), "{rest}");

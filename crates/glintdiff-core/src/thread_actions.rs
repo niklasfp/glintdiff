@@ -8,6 +8,8 @@
 //! These are the reviewer's actions. They are not review tools: the assistant and MCP clients
 //! never reply to, resolve or reopen a thread on GitHub.
 
+use std::collections::HashMap;
+
 use crate::providers::{PrReviewThread, SyncReport};
 
 /// The most characters of a reply. GitHub takes 65536; a reply is short.
@@ -163,6 +165,102 @@ impl PendingThreadAction {
     }
 }
 
+/// Said when a thread action is asked for while another is on its way.
+pub const RUNNING_MESSAGE: &str = "A change to a GitHub thread is on its way: wait for it.";
+
+/// The thread actions of one frontend: the one on its way, and the replies GitHub did not
+/// take, kept per thread for the next time its reply composer opens. One per frontend, in
+/// memory only; neither frontend keeps this state itself.
+#[derive(Clone, Debug, Default)]
+pub struct ThreadActions {
+    running: Option<PendingThreadAction>,
+    /// The review was left while the action was on its way: its answer is of another review.
+    running_elsewhere: bool,
+    kept_replies: HashMap<String, String>,
+}
+
+/// What a frontend does with the answer to a thread action.
+#[derive(Debug)]
+pub struct Finished {
+    /// What the status line says.
+    pub message: String,
+    /// The review's context read again after the action, to show as a sync's. `None` when
+    /// the action failed, the pull request could not be read, or the app shows another
+    /// review now.
+    pub report: Option<Box<SyncReport>>,
+}
+
+impl ThreadActions {
+    /// `action` on `thread`, to confirm; refused while another is on its way, and when
+    /// [`ThreadAction::refusal`] refuses it.
+    pub fn ask(
+        &self,
+        thread: &PrReviewThread,
+        action: ThreadAction,
+    ) -> Result<PendingThreadAction, &'static str> {
+        if self.running.is_some() {
+            return Err(RUNNING_MESSAGE);
+        }
+        PendingThreadAction::ask(thread, action)
+    }
+
+    /// The confirmed `pending` is sent. A reply kept for its thread is in it now.
+    pub fn start(&mut self, pending: PendingThreadAction) {
+        if matches!(pending.action, ThreadAction::Reply(_)) {
+            self.kept_replies.remove(&pending.thread_id);
+        }
+        self.running = Some(pending);
+        self.running_elsewhere = false;
+    }
+
+    /// The action on its way, if any.
+    pub fn running(&self) -> Option<&PendingThreadAction> {
+        self.running.as_ref()
+    }
+
+    /// The reply to `thread_id` GitHub did not take, or that was put aside unsent.
+    pub fn kept_reply(&self, thread_id: &str) -> Option<&str> {
+        self.kept_replies.get(thread_id).map(String::as_str)
+    }
+
+    /// Keeps the text of a reply composer closed without sending, for the next time.
+    pub fn keep_reply(&mut self, thread_id: &str, body: &str) {
+        if body.trim().is_empty() {
+            self.kept_replies.remove(thread_id);
+        } else {
+            self.kept_replies
+                .insert(thread_id.to_string(), body.to_string());
+        }
+    }
+
+    /// The worker answered the action on `thread_id`.
+    pub fn finish(
+        &mut self,
+        thread_id: &str,
+        action: ThreadAction,
+        outcome: ThreadOutcome,
+    ) -> Finished {
+        let elsewhere = std::mem::take(&mut self.running_elsewhere);
+        self.running = None;
+        let message = outcome.message(&action);
+        if let (ThreadAction::Reply(body), false, false) = (&action, outcome.done(), elsewhere) {
+            self.keep_reply(thread_id, body);
+        }
+        let report = match outcome {
+            ThreadOutcome::Done(report) if !elsewhere => Some(report),
+            _ => None,
+        };
+        Finished { message, report }
+    }
+
+    /// The app shows another review: the kept replies were to its threads, and the answer
+    /// of an action on its way changes nothing shown.
+    pub fn review_changed(&mut self) {
+        self.kept_replies.clear();
+        self.running_elsewhere = self.running.is_some();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +334,57 @@ mod tests {
     }
 
     #[test]
+    fn one_action_at_a_time_and_a_reply_github_did_not_take_is_kept() {
+        let open = thread("PRRT_1", false);
+        let mut actions = ThreadActions::default();
+        let reply = ThreadAction::Reply("Fixed in abc123.".into());
+        let pending = actions.ask(&open, reply.clone()).unwrap();
+        actions.start(pending);
+        assert_eq!(
+            actions.ask(&open, ThreadAction::Resolve),
+            Err(RUNNING_MESSAGE)
+        );
+        let done = actions.finish(
+            "PRRT_1",
+            reply.clone(),
+            ThreadOutcome::Failed("offline".into()),
+        );
+        assert!(done.report.is_none());
+        assert_eq!(actions.kept_reply("PRRT_1"), Some("Fixed in abc123."));
+        assert!(actions.running().is_none());
+
+        // Sent again and taken: the kept text is gone.
+        actions.start(actions.ask(&open, reply.clone()).unwrap());
+        assert_eq!(actions.kept_reply("PRRT_1"), None);
+        let done = actions.finish("PRRT_1", reply.clone(), ThreadOutcome::Done(Box::default()));
+        assert!(done.report.is_some());
+        assert_eq!(done.message, "Replied on GitHub.");
+    }
+
+    #[test]
+    fn an_answer_after_the_review_was_left_changes_nothing_shown() {
+        let open = thread("PRRT_1", false);
+        let mut actions = ThreadActions::default();
+        actions.keep_reply("PRRT_1", "draft");
+        actions.start(actions.ask(&open, ThreadAction::Resolve).unwrap());
+        actions.review_changed();
+        assert_eq!(actions.kept_reply("PRRT_1"), None);
+        let done = actions.finish(
+            "PRRT_1",
+            ThreadAction::Resolve,
+            ThreadOutcome::Done(Box::default()),
+        );
+        assert!(
+            done.report.is_none(),
+            "the other review's threads are not shown"
+        );
+        assert_eq!(done.message, "Resolved on GitHub.");
+        // A reply put aside empty is not kept.
+        actions.keep_reply("PRRT_1", "  ");
+        assert_eq!(actions.kept_reply("PRRT_1"), None);
+    }
+
+    #[test]
     fn an_outcome_says_whether_github_took_it() {
         let reply = ThreadAction::Reply("Done.".into());
         let failed = ThreadOutcome::Failed("offline".into());
@@ -246,6 +395,10 @@ mod tests {
         );
         let unread = ThreadOutcome::DoneNotRead("timeout".into());
         assert!(unread.done());
-        assert!(unread.message(&ThreadAction::Resolve).starts_with("Resolved on GitHub."));
+        assert!(
+            unread
+                .message(&ThreadAction::Resolve)
+                .starts_with("Resolved on GitHub.")
+        );
     }
 }

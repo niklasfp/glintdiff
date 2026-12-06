@@ -25,9 +25,9 @@ use crate::diff::DiffOptions;
 use crate::git::{DiffTarget, FileChangeStat, RepoContext};
 use crate::nav::{DefinitionMatch, PeekSnippet};
 use crate::providers::{ExternalReviewContext, PublishReviewRequest, SyncReport};
-use crate::thread_actions::{ThreadAction, ThreadOutcome};
 use crate::pull_request::{OpenedPullRequest, PullRequestOpening, PullRequestRef};
 use crate::store::{DiffSide, ReviewComment, ReviewSession};
+use crate::thread_actions::{ThreadAction, ThreadOutcome};
 use crate::{
     FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
 };
