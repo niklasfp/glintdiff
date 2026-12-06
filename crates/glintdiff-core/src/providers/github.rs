@@ -22,10 +22,10 @@ use crate::config::{GitHubConfig, McpServerConfig, resolve_secret_spec};
 use crate::error::{CoreError, Result};
 use crate::mcp_client::{McpClient, McpToolInfo};
 use crate::providers::{
-    CiCheck, IssueInfo, IssueTrackerProvider, MAX_CONVERSATION_COMMENTS, MAX_REVIEW_SUMMARIES,
-    MAX_REVIEW_THREADS, MAX_THREAD_COMMENTS, PrDiscussion, PrReviewSummary, PrReviewThread,
-    PrThreadComment, PublishReviewRequest, PullRequestInfo, PullRequestLookup, PullRequestProvider,
-    ReviewState, ReviewVerdict,
+    CiCheck, DiscussionCut, IssueInfo, IssueTrackerProvider, MAX_CONVERSATION_COMMENTS,
+    MAX_REST_REVIEW_COMMENTS, MAX_REVIEW_SUMMARIES, MAX_REVIEW_THREADS, MAX_THREAD_COMMENTS,
+    PrDiscussion, PrReviewSummary, PrReviewThread, PrThreadComment, PublishReviewRequest,
+    PullRequestInfo, PullRequestLookup, PullRequestProvider, ReviewState, ReviewVerdict,
 };
 use crate::references::{clip_at_word, github_issue_number};
 use crate::store::DiffSide;
@@ -37,7 +37,6 @@ const GRAPHQL_PAGE: usize = 100;
 /// Items asked for per REST page: GitHub's largest.
 const REST_PAGE: usize = 100;
 /// The most review comments read over REST, which lists them flat across all threads.
-const MAX_REST_REVIEW_COMMENTS: usize = 5000;
 /// The most pages of one list read over REST without a GitHub login. GitHub allows an
 /// anonymous client 60 requests an hour; opening a pull request takes a few besides these.
 const ANONYMOUS_REST_PAGES: usize = 3;
@@ -419,9 +418,8 @@ impl GitHubRestProvider {
             .map(Ok)
             .unwrap_or_else(|| self.rest_threads(pr_number));
         let threads = match threads {
-            Ok((threads, threads_cut, long_threads)) => {
-                discussion.cut.threads = threads_cut;
-                discussion.cut.long_threads = long_threads;
+            Ok((threads, cut)) => {
+                discussion.cut = cut;
                 threads
             }
             Err(_) => {
@@ -457,7 +455,8 @@ impl GitHubRestProvider {
         }
         let cut = &mut discussion.cut;
         // Without a login, a list stops at the page budget long before its cap.
-        cut.anonymous = !graphql && (cut.threads || cut.reviews || cut.conversation);
+        cut.anonymous =
+            !graphql && (cut.threads || cut.review_comments || cut.reviews || cut.conversation);
         (threads, discussion)
     }
 
@@ -536,7 +535,7 @@ impl GitHubRestProvider {
 
     /// The review threads over GraphQL, with whether the thread cap cut them and how many
     /// threads the comment cap cut.
-    fn graphql_threads(&self, pr_number: u64) -> Result<(Vec<PrReviewThread>, bool, u32)> {
+    fn graphql_threads(&self, pr_number: u64) -> Result<(Vec<PrReviewThread>, DiscussionCut)> {
         let (thread_nodes, threads_cut) = self.graphql_pages(
             THREADS_QUERY,
             self.graphql_vars(pr_number),
@@ -590,7 +589,12 @@ impl GitHubRestProvider {
                 .filter(|&n| n as usize > thread.comments.len());
             threads.push(thread);
         }
-        Ok((threads, threads_cut, long_threads))
+        let cut = DiscussionCut {
+            threads: threads_cut,
+            long_threads,
+            ..DiscussionCut::default()
+        };
+        Ok((threads, cut))
     }
 
     fn graphql_reviews(&self, pr_number: u64) -> Result<(Vec<PrReviewSummary>, bool)> {
@@ -666,28 +670,30 @@ impl GitHubRestProvider {
         )
     }
 
-    /// The review threads over REST, which lists their comments flat, oldest first.
-    fn rest_threads(&self, pr_number: u64) -> Result<(Vec<PrReviewThread>, bool, u32)> {
+    /// The review threads over REST, which lists their comments flat, oldest first: what is
+    /// cut is the comments, of any thread, so a stop there is said as such.
+    fn rest_threads(&self, pr_number: u64) -> Result<(Vec<PrReviewThread>, DiscussionCut)> {
         let (comments, comments_cut) = self.rest_pages(
             &format!("{}/pulls/{pr_number}/comments", self.rest_base()),
             MAX_REST_REVIEW_COMMENTS,
         )?;
         let mut threads = group_rest_pr_comments(&Value::Array(comments));
-        // A list that was cut may have left out comments of any thread, and whole threads.
-        let mut cut = comments_cut;
+        let mut cut = DiscussionCut {
+            review_comments: comments_cut,
+            ..DiscussionCut::default()
+        };
         if threads.len() > MAX_REVIEW_THREADS {
             threads.truncate(MAX_REVIEW_THREADS);
-            cut = true;
+            cut.threads = true;
         }
-        let mut long_threads = 0;
         for thread in &mut threads {
             if thread.comments.len() > MAX_THREAD_COMMENTS {
                 thread.total_comments = Some(thread.comments.len() as u32);
                 thread.comments.truncate(MAX_THREAD_COMMENTS);
-                long_threads += 1;
+                cut.long_threads += 1;
             }
         }
-        Ok((threads, cut, long_threads))
+        Ok((threads, cut))
     }
 
     fn rest_reviews(&self, pr_number: u64) -> Result<(Vec<PrReviewSummary>, bool)> {
@@ -961,13 +967,22 @@ impl GitHubMcpProvider {
                     pr.checks.extend(parse_commit_statuses(&val));
                 }
             }
-            if let Ok(res) =
-                client.call_tool(read, self.pull_request_args(number, "get_review_comments"))
-                && let Ok(val) = res.parse_json_value()
-            {
-                let (threads, more) = parse_mcp_review_threads(&val);
-                pr.threads = threads;
-                pr.discussion.cut.mcp_threads = more;
+            let answer = client
+                .call_tool(read, self.pull_request_args(number, "get_review_comments"))
+                .ok()
+                .and_then(|res| res.parse_json_value().ok());
+            match answer {
+                Some(val) => {
+                    let (threads, more) = parse_mcp_review_threads(&val);
+                    pr.discussion.cut.long_threads = threads
+                        .iter()
+                        .filter(|t| t.total_comments.is_some())
+                        .count() as u32;
+                    pr.threads = threads;
+                    pr.discussion.cut.mcp_threads = more;
+                }
+                // Not an empty list: what an earlier sync read is kept.
+                None => pr.discussion.unread.threads = true,
             }
             return;
         }
@@ -987,10 +1002,15 @@ impl GitHubMcpProvider {
                 "list_pull_request_comments",
                 "get_pull_request_review_comments",
             ],
-        ) && let Ok(res) = client.call_tool(comments_tool, self.pull_request_args(number, "get"))
-            && let Ok(val) = res.parse_json_value()
-        {
-            pr.threads = group_rest_pr_comments(&val);
+        ) {
+            match client
+                .call_tool(comments_tool, self.pull_request_args(number, "get"))
+                .ok()
+                .and_then(|res| res.parse_json_value().ok())
+            {
+                Some(val) => pr.threads = group_rest_pr_comments(&val),
+                None => pr.discussion.unread.threads = true,
+            }
         }
     }
 
@@ -2221,7 +2241,13 @@ mod tests {
 
     /// A GitHub MCP server that answers `pull_request_read` with the recorded responses.
     fn serve_github_mcp() -> String {
-        let addr = serve_http(|first_line, raw| {
+        serve_github_mcp_answering(Some(MCP_REVIEW_COMMENTS))
+    }
+
+    /// The recorded GitHub MCP server, answering `get_review_comments` with `review_comments`,
+    /// or with an error when there is none.
+    fn serve_github_mcp_answering(review_comments: Option<&'static str>) -> String {
+        let addr = serve_http(move |first_line, raw| {
             if first_line.starts_with("DELETE ") {
                 return (200, String::new());
             }
@@ -2277,7 +2303,19 @@ mod tests {
                         "get" => MCP_GET,
                         "get_check_runs" => MCP_CHECK_RUNS,
                         "get_status" => MCP_STATUS,
-                        "get_review_comments" => MCP_REVIEW_COMMENTS,
+                        "get_review_comments" => match review_comments {
+                            Some(text) => text,
+                            None => {
+                                return (
+                                    200,
+                                    json!({"jsonrpc": "2.0", "id": id, "result": {
+                                        "isError": true,
+                                        "content": [{ "type": "text", "text": "rate limited" }]
+                                    }})
+                                    .to_string(),
+                                );
+                            }
+                        },
                         other => panic!("unexpected pull_request_read method {other}"),
                     };
                     json!({ "content": [{ "type": "text", "text": text }] })
@@ -2378,6 +2416,59 @@ mod tests {
         );
 
         assert_eq!(provider.fetch_for_branch("no-such-branch").unwrap(), None);
+    }
+
+    fn mcp_provider(url: String) -> GitHubMcpProvider {
+        GitHubMcpProvider::new(
+            GitHubRepoRef {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                repo: "app".into(),
+            },
+            McpServerConfig::StreamableHttp {
+                url,
+                bearer_token_env: None,
+                headers: BTreeMap::new(),
+            },
+            Path::new("/acme/platform"),
+        )
+    }
+
+    #[test]
+    fn review_threads_the_mcp_server_could_not_send_are_unread_not_empty() {
+        let provider = mcp_provider(serve_github_mcp_answering(None));
+        let lookup = provider.fetch_by_number(7).unwrap().expect("PR 7");
+        assert!(lookup.info.threads.is_empty());
+        assert!(lookup.info.discussion.unread.threads);
+
+        // What an earlier sync read is kept, and the sentence says so.
+        let earlier = mcp_provider(serve_github_mcp())
+            .fetch_by_number(7)
+            .unwrap()
+            .expect("PR 7")
+            .info;
+        let mut info = lookup.info;
+        info.keep_unread_from(Some(&earlier));
+        assert_eq!(info.threads, earlier.threads);
+        let notes = info.discussion.notes().join(" ");
+        assert!(notes.contains("earlier sync"), "{notes}");
+    }
+
+    #[test]
+    fn a_long_thread_from_the_mcp_server_is_counted() {
+        const LONG_THREAD: &str = r#"{"review_threads":[{"is_resolved":false,"is_outdated":false,
+            "total_count":620,"comments":[{"html_url":"https://github.com/acme/app/pull/7#discussion_r1",
+            "author":"reviewer","body":"First.","created_at":"2026-01-01T00:00:00Z",
+            "path":"a.rs","line":3,"side":"RIGHT"}]}],"pageInfo":{"hasNextPage":false}}"#;
+        let info = mcp_provider(serve_github_mcp_answering(Some(LONG_THREAD)))
+            .fetch_by_number(7)
+            .unwrap()
+            .expect("PR 7")
+            .info;
+        assert_eq!(info.threads.len(), 1);
+        assert_eq!(info.discussion.cut.long_threads, 1);
+        let said = info.discussion.cut.sentence().unwrap_or_default();
+        assert!(said.contains("comments of 1 thread"), "{said}");
     }
 
     #[test]
@@ -2855,7 +2946,7 @@ mod tests {
         });
         let (threads, discussion) = rest_provider(addr, None).fetch_discussion(42);
         assert_eq!(threads.len(), ANONYMOUS_REST_PAGES * REST_PAGE);
-        assert!(discussion.cut.threads && discussion.cut.anonymous);
+        assert!(discussion.cut.review_comments && discussion.cut.anonymous);
         assert!(
             discussion
                 .cut

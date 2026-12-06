@@ -226,6 +226,8 @@ impl<'a> DiscussionEntry<'a> {
 pub const MAX_REVIEW_THREADS: usize = 1000;
 /// The most comments read of one review thread.
 pub const MAX_THREAD_COMMENTS: usize = 500;
+/// The most review comments read over REST, which lists them flat across all threads.
+pub const MAX_REST_REVIEW_COMMENTS: usize = 5000;
 /// The most review summaries read of one pull request.
 pub const MAX_REVIEW_SUMMARIES: usize = 500;
 /// The most conversation comments read of one pull request.
@@ -249,6 +251,11 @@ pub struct DiscussionCut {
     /// The GitHub MCP server returned fewer threads than the pull request has.
     #[serde(default)]
     pub mcp_threads: bool,
+    /// The review comments read over REST, which lists them flat across all threads, stopped
+    /// at [`MAX_REST_REVIEW_COMMENTS`]: any thread may miss comments, and whole threads may be
+    /// missing.
+    #[serde(default)]
+    pub review_comments: bool,
     /// Without a GitHub login, fewer pages were read than the caps allow, to stay inside
     /// GitHub's small allowance of requests for anonymous clients.
     #[serde(default)]
@@ -260,14 +267,19 @@ impl DiscussionCut {
         *self == Self::default()
     }
 
-    /// The sentence both apps show where the discussion is listed, `None` when nothing was
-    /// left out.
+    /// The sentence that says what was left out (`glintdiff sync` and `summary`, the
+    /// assistant's tools), `None` when nothing was.
     pub fn sentence(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.mcp_threads {
             parts.push("the review threads the GitHub MCP server returned".to_string());
         } else if self.threads && !self.anonymous {
             parts.push(format!("the first {MAX_REVIEW_THREADS} review threads"));
+        }
+        if self.review_comments && !self.anonymous {
+            parts.push(format!(
+                "the first {MAX_REST_REVIEW_COMMENTS} review comments"
+            ));
         }
         if self.long_threads > 0 {
             let threads = if self.long_threads == 1 {
@@ -287,7 +299,9 @@ impl DiscussionCut {
                 "the first {MAX_CONVERSATION_COMMENTS} conversation comments"
             ));
         }
-        if self.anonymous && (self.threads || self.reviews || self.conversation) {
+        if self.anonymous
+            && (self.threads || self.review_comments || self.reviews || self.conversation)
+        {
             parts.push("the first pages of the discussion, read without a GitHub login".into());
         }
         if parts.is_empty() {
@@ -323,8 +337,9 @@ impl UnreadParts {
         self.threads || self.reviews || self.conversation
     }
 
-    /// The sentence both apps show while a part is unread: what could not be read, and that
-    /// what is shown of it is from before (or that nothing is).
+    /// The sentence said while a part is unread (`glintdiff sync` and `summary`, the
+    /// assistant's tools): what could not be read, and that what is shown of it is from
+    /// before (or that nothing is).
     pub fn sentence(&self, kept_earlier: bool) -> Option<String> {
         let mut parts = Vec::new();
         if self.threads {
@@ -375,8 +390,8 @@ pub struct PrDiscussion {
 }
 
 impl PrDiscussion {
-    /// The sentences both apps show above the discussion: what a cap left out and what could
-    /// not be read.
+    /// The sentences said with the discussion: what a cap left out and what could not be
+    /// read.
     pub fn notes(&self) -> Vec<String> {
         self.cut
             .sentence()
@@ -418,22 +433,31 @@ impl PullRequestInfo {
             return;
         };
         let mut kept = false;
+        let mut kept_cut = false;
         if unread.threads && !cached.threads.is_empty() {
             self.threads = cached.threads.clone();
             self.discussion.cut.threads = cached.discussion.cut.threads;
             self.discussion.cut.long_threads = cached.discussion.cut.long_threads;
             self.discussion.cut.mcp_threads = cached.discussion.cut.mcp_threads;
+            self.discussion.cut.review_comments = cached.discussion.cut.review_comments;
+            kept_cut |= cached.discussion.cut.threads || cached.discussion.cut.review_comments;
             kept = true;
         }
         if unread.reviews && !cached.discussion.reviews.is_empty() {
             self.discussion.reviews = cached.discussion.reviews.clone();
             self.discussion.cut.reviews = cached.discussion.cut.reviews;
+            kept_cut |= cached.discussion.cut.reviews;
             kept = true;
         }
         if unread.conversation && !cached.discussion.conversation.is_empty() {
             self.discussion.conversation = cached.discussion.conversation.clone();
             self.discussion.cut.conversation = cached.discussion.cut.conversation;
+            kept_cut |= cached.discussion.cut.conversation;
             kept = true;
+        }
+        // A part kept from a read without a login stopped at its page budget, not its cap.
+        if kept_cut && cached.discussion.cut.anonymous {
+            self.discussion.cut.anonymous = true;
         }
         self.discussion.kept_earlier = kept;
     }
@@ -1331,6 +1355,41 @@ mod tests {
              the first 500 reviews and the first 500 conversation comments; the rest are on \
              the pull request's page."
         );
+    }
+
+    #[test]
+    fn review_comments_cut_over_rest_are_said_as_comments_not_threads() {
+        let rest = DiscussionCut {
+            review_comments: true,
+            ..DiscussionCut::default()
+        };
+        assert_eq!(
+            rest.sentence().unwrap(),
+            "Showing only the first 5000 review comments; the rest are on the pull request's \
+             page."
+        );
+    }
+
+    #[test]
+    fn a_part_kept_from_a_read_without_a_login_is_said_as_one() {
+        let mut earlier = PullRequestInfo {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+            threads: vec![PrReviewThread::default()],
+            ..PullRequestInfo::default()
+        };
+        earlier.discussion.cut.review_comments = true;
+        earlier.discussion.cut.anonymous = true;
+        let mut now = PullRequestInfo {
+            number: 7,
+            url: earlier.url.clone(),
+            ..PullRequestInfo::default()
+        };
+        now.discussion.unread.threads = true;
+        now.keep_unread_from(Some(&earlier));
+        let said = now.discussion.cut.sentence().unwrap();
+        assert!(said.contains("without a GitHub login"), "{said}");
+        assert!(!said.contains("5000"), "{said}");
     }
 
     #[test]
