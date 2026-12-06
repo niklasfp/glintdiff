@@ -473,3 +473,54 @@ fn the_change_list_arrives_without_stats_and_they_are_computed_on_request() {
     assert!(stats[0].stats_pending);
     assert_eq!(stats[1], done);
 }
+
+#[test]
+fn a_thread_action_is_checked_against_the_synced_thread_before_anything_is_sent() {
+    use glintdiff_core::providers::{PrReviewThread, PullRequestInfo};
+    use glintdiff_core::thread_actions::{ThreadAction, ThreadOutcome};
+
+    let dir = repo();
+    let worker = spawn(dir.path());
+    let act = |thread_id: &str, action: ThreadAction| {
+        worker.send(WorkerReq::ThreadAction {
+            config: Box::default(),
+            thread_id: thread_id.into(),
+            action: action.clone(),
+        });
+        let Resp::ThreadActed {
+            thread_id: answered,
+            action: acted,
+            outcome,
+        } = next(&worker)
+        else {
+            panic!("the action answers");
+        };
+        assert_eq!((answered.as_str(), &acted), (thread_id, &action));
+        match outcome {
+            ThreadOutcome::Failed(why) => why,
+            other => panic!("nothing could be sent, yet: {other:?}"),
+        }
+    };
+    // The review has no pull request: nothing to act on.
+    assert!(act("PRRT_1", ThreadAction::Resolve).contains("no pull request"));
+
+    let ws = glintdiff_core::ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree)
+        .unwrap();
+    let pr = PullRequestInfo {
+        number: 7,
+        threads: vec![PrReviewThread {
+            id: "PRRT_1".into(),
+            path: "lib.rs".into(),
+            line: Some(5),
+            is_resolved: true,
+            viewer_can_unresolve: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+    // Resolved since the app showed it open, or gone: refused where it is sent, offline.
+    assert!(act("PRRT_1", ThreadAction::Resolve).contains("resolved already"));
+    assert!(act("PRRT_9", ThreadAction::Reopen).contains("no longer on the pull request"));
+    assert!(act("PRRT_1", ThreadAction::Reply(" ".into())).contains("empty"));
+}

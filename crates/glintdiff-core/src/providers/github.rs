@@ -4,8 +4,8 @@
 //! - [`GitHubMcpProvider`]: opt-in backend talking to a configured GitHub MCP server via
 //!   [`crate::mcp_client::McpClient`].
 //!
-//! Enforces `AGENTS.md` Core Invariant #7: write methods (`publish_review`, `reply_to_thread`)
-//! are only invoked after explicit human confirmation in the UI/CLI.
+//! Enforces `AGENTS.md` Core Invariant #7: write methods (`publish_review`, `reply_to_thread`,
+//! `set_thread_resolved`) are only invoked after explicit human confirmation in the UI/CLI.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -898,6 +898,44 @@ impl PullRequestProvider for GitHubRestProvider {
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("replied to thread {thread_id}")))
     }
+
+    fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<String> {
+        // The REST API has no way to resolve a thread, and a thread read over REST carries
+        // the id of its first comment instead of the thread's.
+        if thread_id.parse::<u64>().is_ok() {
+            return Err(CoreError::Provider(
+                "GitHub resolves a thread only by its GraphQL id: sync with a GitHub login \
+                 (gh or GITHUB_TOKEN) first"
+                    .to_string(),
+            ));
+        }
+        let field = if resolved {
+            "resolveReviewThread"
+        } else {
+            "unresolveReviewThread"
+        };
+        let mutation = format!(
+            "mutation($threadId: ID!) {{ {field}(input: {{ threadId: $threadId }}) \
+             {{ thread {{ id isResolved }} }} }}"
+        );
+        let resp = self.graphql(&mutation, &json!({ "threadId": thread_id }))?;
+        match resp
+            .pointer(&format!("/data/{field}/thread/isResolved"))
+            .and_then(Value::as_bool)
+        {
+            Some(now) if now == resolved => Ok(if resolved {
+                "resolved the thread".to_string()
+            } else {
+                "reopened the thread".to_string()
+            }),
+            Some(_) => Err(CoreError::Provider(format!(
+                "GitHub answered {field} but the thread did not change"
+            ))),
+            None => Err(CoreError::Provider(format!(
+                "GitHub's answer to {field} did not say what the thread is now"
+            ))),
+        }
+    }
 }
 
 /// Issue details for `#N` references of the repository's own GitHub remote, read through the
@@ -1200,6 +1238,39 @@ impl PullRequestProvider for GitHubMcpProvider {
         } else {
             Ok(text)
         }
+    }
+
+    fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<String> {
+        let mut client = McpClient::connect(&self.server_config, &self.repository)?;
+        let tools = client.list_tools()?;
+        let candidates: &[&str] = if resolved {
+            &["resolve_review_thread", "resolve_pull_request_review_thread"]
+        } else {
+            &["unresolve_review_thread", "unresolve_pull_request_review_thread"]
+        };
+        let tool = Self::find_tool(&tools, candidates)
+            .ok_or_else(|| {
+                CoreError::Mcp(format!(
+                    "GitHub MCP server does not expose a tool to {} a review thread",
+                    if resolved { "resolve" } else { "reopen" }
+                ))
+            })?
+            .to_string();
+        let res = client.call_tool(
+            &tool,
+            json!({
+                "owner": self.repo.owner,
+                "repo": self.repo.repo,
+                "threadId": thread_id,
+                "thread_id": thread_id,
+            }),
+        )?;
+        let text = res.text_content();
+        Ok(if text.trim().is_empty() {
+            format!("{tool} on thread {thread_id}")
+        } else {
+            text
+        })
     }
 }
 
@@ -1943,6 +2014,66 @@ mod tests {
             Some("test-token".into()),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn threads_are_resolved_and_reopened_through_graphql_only() {
+        let (base_url, server) = serve(vec![
+            (
+                200,
+                r#"{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":true}}}}"#
+                    .to_string(),
+            ),
+            (
+                200,
+                r#"{"data":{"unresolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":false}}}}"#
+                    .to_string(),
+            ),
+            (
+                200,
+                r#"{"errors":[{"message":"Resource not accessible by integration"}]}"#
+                    .to_string(),
+            ),
+            (
+                200,
+                r#"{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":false}}}}"#
+                    .to_string(),
+            ),
+        ]);
+        let provider = provider_at(&base_url);
+        assert_eq!(
+            provider.set_thread_resolved("PRRT_1", true).unwrap(),
+            "resolved the thread"
+        );
+        assert_eq!(
+            provider.set_thread_resolved("PRRT_1", false).unwrap(),
+            "reopened the thread"
+        );
+        let refused = provider.set_thread_resolved("PRRT_1", true).unwrap_err();
+        assert!(refused.to_string().contains("not accessible"), "{refused}");
+        let unchanged = provider.set_thread_resolved("PRRT_1", true).unwrap_err();
+        assert!(unchanged.to_string().contains("did not change"), "{unchanged}");
+        // A thread read over REST has a comment's id: nothing is sent for it.
+        let rest = provider.set_thread_resolved("4242", true).unwrap_err();
+        assert!(rest.to_string().contains("GraphQL id"), "{rest}");
+        assert_eq!(server.join().unwrap(), ["POST /graphql HTTP/1.1"; 4]);
+    }
+
+    #[test]
+    fn resolving_needs_a_login() {
+        let provider = GitHubRestProvider::with_endpoints(
+            GitHubRepoRef {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                repo: "app".into(),
+            },
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9/graphql".into(),
+            None,
+        )
+        .unwrap();
+        let err = provider.set_thread_resolved("PRRT_1", true).unwrap_err();
+        assert!(err.to_string().contains("authentication required"), "{err}");
     }
 
     /// The body GitHub's list-autolinks endpoint returns, as recorded from the API.

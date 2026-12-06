@@ -538,6 +538,10 @@ pub trait PullRequestProvider: Send + Sync {
 
     /// Replies to an existing PR review thread after explicit human confirmation.
     fn reply_to_thread(&self, pr_number: u64, thread_id: &str, body: &str) -> Result<String>;
+
+    /// Resolves the review thread with the host's id `thread_id` (`resolved`), or opens it
+    /// again, after explicit human confirmation. Never offered to an agent.
+    fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<String>;
 }
 
 /// Linked Confluence or specification document attached to an issue.

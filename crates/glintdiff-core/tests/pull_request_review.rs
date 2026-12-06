@@ -408,6 +408,10 @@ impl PullRequestProvider for FakeHost {
     fn reply_to_thread(&self, _pr_number: u64, thread_id: &str, _body: &str) -> Result<String> {
         Ok(format!("replied to thread {thread_id}"))
     }
+
+    fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<String> {
+        Ok(format!("thread {thread_id} resolved: {resolved}"))
+    }
 }
 
 #[test]

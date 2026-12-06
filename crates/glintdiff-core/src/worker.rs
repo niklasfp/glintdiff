@@ -25,6 +25,7 @@ use crate::diff::DiffOptions;
 use crate::git::{DiffTarget, FileChangeStat, RepoContext};
 use crate::nav::{DefinitionMatch, PeekSnippet};
 use crate::providers::{ExternalReviewContext, PublishReviewRequest, SyncReport};
+use crate::thread_actions::{ThreadAction, ThreadOutcome};
 use crate::pull_request::{OpenedPullRequest, PullRequestOpening, PullRequestRef};
 use crate::store::{DiffSide, ReviewComment, ReviewSession};
 use crate::{
@@ -101,6 +102,13 @@ pub enum WorkerReq<F: WorkerFrontend> {
     PublishReview {
         config: Box<AppConfig>,
         request: Box<PublishReviewRequest>,
+    },
+    /// Reply to, resolve or reopen a review thread of the review's pull request on GitHub,
+    /// which the reviewer confirmed, then sync. Answered by [`WorkerResp::ThreadActed`].
+    ThreadAction {
+        config: Box<AppConfig>,
+        thread_id: String,
+        action: ThreadAction,
     },
     /// Copy the GitHub repository's autolink references into the stored issue tracker
     /// patterns. A network request, sent only when the import is activated in Settings.
@@ -182,6 +190,12 @@ pub enum WorkerResp<F: WorkerFrontend> {
     },
     ReviewPublished {
         message: String,
+    },
+    /// How a [`WorkerReq::ThreadAction`] ended.
+    ThreadActed {
+        thread_id: String,
+        action: ThreadAction,
+        outcome: ThreadOutcome,
     },
     /// What the import did, or why nothing was imported.
     PatternsImported {
@@ -283,6 +297,18 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             },
             Err(e) => failed(0, WorkerTask::Sync, e),
         },
+        WorkerReq::ThreadAction {
+            config,
+            thread_id,
+            action,
+        } => {
+            let outcome = ws.act_on_pr_thread(&config, &thread_id, &action);
+            WorkerResp::ThreadActed {
+                thread_id,
+                action,
+                outcome,
+            }
+        }
         WorkerReq::PublishReview { config, request } => {
             match ws.publish_review_to_pr(&config, &request) {
                 Ok(message) => WorkerResp::ReviewPublished { message },
