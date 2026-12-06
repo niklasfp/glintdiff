@@ -123,6 +123,9 @@ struct MarkdownPreview {
     images: Rc<HashMap<String, Image>>,
     /// Where pressing an image goes, by its link as written: the link it stands alone in.
     image_links: Rc<HashMap<String, String>>,
+    /// The picture each `:name:` in the document stands for, by name: an image in a heading,
+    /// a table cell, emphasis or a link, which the component draws on the line instead.
+    inline_images: Rc<HashMap<String, String>>,
 }
 
 /// Preview state of the main pane.
@@ -265,6 +268,18 @@ impl PreviewUi {
     /// Number of repository images the Markdown preview shows.
     pub fn markdown_image_count(&self) -> usize {
         self.markdown.as_ref().map_or(0, |m| m.images.len())
+    }
+
+    /// The document as the Markdown component draws it, once the preview was read (tests).
+    #[cfg(test)]
+    pub(crate) fn markdown_body(&self) -> Option<&str> {
+        self.markdown.as_ref().map(|m| m.body.as_str())
+    }
+
+    /// How many `:name:` pictures the Markdown preview draws on a line (tests).
+    #[cfg(test)]
+    pub(crate) fn markdown_inline_image_count(&self) -> usize {
+        self.markdown.as_ref().map_or(0, |m| m.inline_images.len())
     }
 
     /// The front matter the previewed Markdown file opens with, if it has any.
@@ -699,6 +714,7 @@ impl AppState {
             document,
             images: Rc::new(images),
             image_links: Rc::new(prepared.image_links),
+            inline_images: Rc::new(prepared.inline_images),
         });
     }
 
@@ -899,6 +915,7 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
     let body = loaded.map_or(source, |m| m.body.as_str());
     let images = loaded.map(|m| m.images.clone()).unwrap_or_default();
     let image_links = loaded.map(|m| m.image_links.clone()).unwrap_or_default();
+    let inline_images = loaded.map(|m| m.inline_images.clone()).unwrap_or_default();
     let style = markdown_style(theme, kit, syn);
     // A text that has not been read yet is drawn whole, its alerts as the quotes they are
     // written as.
@@ -916,7 +933,9 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
         |markdown| {
             let images = images.clone();
             let image_links = image_links.clone();
-            Markdown::new(markdown)
+            let inline_images = inline_images.clone();
+            let emoji_images = images.clone();
+            let mut md = Markdown::new(markdown)
                 .tasks_read_only()
                 .selectable(true)
                 .images(move |src| images.get(src).cloned())
@@ -924,7 +943,19 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
                     Some(url) => linked_image(image, url.clone()),
                     None => image,
                 })
-                .on_link_tx(|st: &mut AppState, url, tx| st.open_preview_link(url, tx))
+                .on_link_tx(|st: &mut AppState, url, tx| st.open_preview_link(url, tx));
+            // An image in a heading, a table cell, emphasis or a link is a `:name:` in the
+            // prepared text; draw it on the line, as tall as the line. A text with none is
+            // drawn exactly as before.
+            if !inline_images.is_empty() {
+                md = md.emoji(move |name| {
+                    inline_images
+                        .get(name)
+                        .and_then(|src| emoji_images.get(src))
+                        .map(|image| image.pixels().clone())
+                });
+            }
+            md
         },
     );
 

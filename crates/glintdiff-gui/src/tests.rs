@@ -2677,6 +2677,62 @@ fn markdown_toggles_between_source_and_a_native_rendered_preview() {
     assert!(!rt.state.preview.active, "and in source once switched back");
 }
 
+const INLINE_IMAGES_MD: &str = "# ![Logo](assets/logo.png) Inline images\n\n| Kind | Picture |\n|:-----|--------:|\n| Badge | ![New](assets/new.png) |\n\n[![Logo](assets/logo.png)](https://a.example) [![New](assets/new.png)](https://b.example)\n";
+
+#[test]
+fn markdown_draws_images_in_a_table_cell_a_heading_and_a_row_of_badges() {
+    use rune::render::KIND_IMAGE;
+
+    let fx = create_preview_fixture();
+    std::fs::write(fx.config.repo_path.join("INLINE.md"), INLINE_IMAGES_MD).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("INLINE.md", true);
+    state.toggle_preview();
+    assert!(state.preview.active);
+
+    // Two distinct repository images: the heading and a badge share one, the cell and the
+    // other badge share the other.
+    assert_eq!(state.preview.markdown_image_count(), 2);
+    assert_eq!(state.preview.markdown_inline_image_count(), 2);
+    let body = state.preview.markdown_body().unwrap_or_default();
+    assert!(body.contains("# :glintdiffimg0: Inline images"), "{body}");
+    assert!(body.contains("| Badge | :glintdiffimg1: |"), "{body}");
+    assert!(
+        body.contains("[:glintdiffimg0:](https://a.example)"),
+        "{body}"
+    );
+    assert!(
+        body.contains("[:glintdiffimg1:](https://b.example)"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("![Logo]") && !body.contains("![New]"),
+        "{body}"
+    );
+
+    let mut rt = runtime(state, true);
+    rt.state.preview.wait_for_images();
+    rt.frame(2.0 / 60.0);
+
+    // Heading, cell and both badges draw a picture on their line.
+    let pictures = rt
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == KIND_IMAGE)
+        .count();
+    assert!(
+        pictures >= 4,
+        "expected four inline pictures, got {pictures}"
+    );
+    let drawn = drawn_text(&rt);
+    assert!(drawn.contains("Inline images"), "{drawn}");
+    assert!(drawn.contains("Badge"), "{drawn}");
+    assert!(
+        !drawn.contains("![Logo]") && !drawn.contains("![New]"),
+        "{drawn}"
+    );
+}
+
 #[test]
 fn a_markdown_link_opens_a_repository_file_and_nothing_outside_it() {
     let fx = create_preview_fixture();
@@ -3490,9 +3546,13 @@ fn the_markdown_preview_shows_html_as_text_marks_remote_images_and_links_a_lone_
         !live().any(|e| e.role == "image" && e.label.as_deref() == Some("remote")),
         "a remote image is drawn as no image"
     );
-    // The plain image is a picture; the one in the table cell stays its alt text.
+    // The plain image is a picture; the one in the table cell is a picture on the cell's line,
+    // written as a `:name:` and drawn through the image hook.
     assert_eq!(live().filter(|e| e.role == "image").count(), 1);
-    assert!(shown.contains("cell"), "{shown}");
+    assert_eq!(rt.state.preview.markdown_inline_image_count(), 1);
+    let body = rt.state.preview.markdown_body().unwrap_or_default();
+    assert!(body.contains("| :glintdiffimg0: |"), "{body}");
+    assert!(!body.contains("![cell]"), "{body}");
 
     // The linked image alone in its paragraph is a picture that follows the link.
     let linked = live()
