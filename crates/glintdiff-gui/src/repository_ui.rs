@@ -530,6 +530,14 @@ impl AppState {
         if typed(&self.publish_summary) {
             drafts.push("The review summary you are writing");
         }
+        let reply_confirming = matches!(
+            &self.thread_dialog,
+            Some(crate::thread_actions_ui::ThreadDialog::Confirm { pending, .. })
+                if matches!(pending.action, glintdiff_core::thread_actions::ThreadAction::Reply(_))
+        );
+        if typed(&self.thread_reply) || reply_confirming {
+            drafts.push("The reply to a GitHub thread you are writing");
+        }
         if typed(&self.assistant_input) {
             drafts.push("The question to the assistant you have not sent");
         }
@@ -557,6 +565,16 @@ impl AppState {
             self.pending_focus = Some(COMPOSER_INPUT_KEY);
         } else if self.publish_open {
             self.pending_focus = Some(PUBLISH_INPUT_KEY);
+        } else {
+            match &self.thread_dialog {
+                Some(crate::thread_actions_ui::ThreadDialog::Reply { .. }) => {
+                    self.pending_focus = Some(crate::thread_actions_ui::THREAD_REPLY_INPUT_KEY);
+                }
+                Some(crate::thread_actions_ui::ThreadDialog::Confirm { .. }) => {
+                    self.pending_focus = Some(crate::thread_actions_ui::THREAD_CONFIRM_KEY);
+                }
+                None => {}
+            }
         }
     }
 

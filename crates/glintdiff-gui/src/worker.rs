@@ -558,7 +558,7 @@ impl AppState {
     /// The worker thread has ended (it could not open the repository, or it failed): nothing
     /// it was asked will be answered, and nothing can be asked of it again. What is on screen
     /// stays, and so does everything that does not need the repository.
-    fn worker_stopped(&mut self, reason: Option<String>) {
+    pub(crate) fn worker_stopped(&mut self, reason: Option<String>) {
         if let Some(pending) = self.background.reload.take() {
             self.config.target = pending.previous;
         }
@@ -572,6 +572,8 @@ impl AppState {
         self.background.repo_files_requested = false;
         self.background.syncing = false;
         self.background.publishing = false;
+        // An action on a GitHub thread that was on its way will not be answered.
+        self.thread_actions.stopped();
         self.status_message = Some(match reason {
             Some(reason) => format!("Repository work stopped: {reason}"),
             None => "Repository work stopped unexpectedly. Restart GlintDiff to load files again."
@@ -1292,15 +1294,14 @@ impl AppState {
                     return;
                 }
                 let pending = self.background.reload.take();
+                // Another review (a pull request, the branch again, another branch checked
+                // out under the app): nothing the reviewer asked to see whole in the one it
+                // left holds here, and neither do its threads, their dialog and its replies.
+                if matches!(&self.workspace, Some(ws) if ws.session.id != session.id) {
+                    self.background.whole_files.review_changed();
+                    self.threads_review_changed();
+                }
                 if let Some(ws) = &mut self.workspace {
-                    // Another review (a pull request, the branch again, another branch
-                    // checked out under the app): nothing the reviewer asked to see whole in
-                    // the one it left holds here.
-                    if ws.session.id != session.id {
-                        self.background.whole_files.review_changed();
-                        self.thread_folds.clear();
-                        self.comment_filter = glintdiff_core::review_threads::CommentFilter::All;
-                    }
                     // The worker resolved the review; this workspace follows it.
                     if pending.is_some() || ws.context != *context || ws.session.id != session.id {
                         ws.adopt(*context, *session, self.config.target.clone());

@@ -12238,3 +12238,133 @@ fn the_thread_card_under_the_diff_cursor_takes_c_and_r() {
 
     assert_eq!(model.thread_actions.kept_reply("t-open"), Some("x"));
 }
+
+#[test]
+fn a_thread_action_waits_for_the_one_on_its_way_and_c_is_refused_meanwhile() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::thread_actions::{RUNNING_MESSAGE, ThreadAction};
+
+    let (_dir, _ws, mut model) = thread_action_model("t-open");
+    key_effects(&mut model, KeyCode::Char('R'));
+    let Overlay::ThreadActionConfirm { pending, .. } = model.overlay.clone() else {
+        panic!("{:?}", model.overlay);
+    };
+    // Another action got on its way while the confirmation was open (a second confirmation
+    // in another place): confirming this one sends nothing.
+    model.thread_actions.start(pending);
+    assert!(key_effects(&mut model, KeyCode::Enter).is_empty());
+    assert_eq!(model.status_message.as_deref(), Some(RUNNING_MESSAGE));
+    assert!(key_effects(&mut model, KeyCode::Char('y')).is_empty());
+    assert!(matches!(model.overlay, Overlay::ThreadActionConfirm { .. }));
+    key_effects(&mut model, KeyCode::Esc);
+
+    // `c` on a thread opens no composer while an action is on its way.
+    model.status_message = None;
+    key_effects(&mut model, KeyCode::Char('c'));
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.status_message.as_deref(), Some(RUNNING_MESSAGE));
+    assert_eq!(
+        model.thread_actions.running().map(|p| &p.action),
+        Some(&ThreadAction::Resolve)
+    );
+}
+
+#[test]
+fn another_review_closes_a_thread_dialog_and_an_old_answer_changes_nothing_shown() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::providers::SyncReport;
+    use glintdiff_core::thread_actions::{ThreadAction, ThreadOutcome};
+
+    let (_dir, ws, mut model) = thread_action_model("t-open");
+    // An action on its way, a reply kept for another thread and a reply being written.
+    key_effects(&mut model, KeyCode::Char('R'));
+    key_effects(&mut model, KeyCode::Enter);
+    assert!(model.thread_actions.running().is_some());
+    model.thread_actions.keep_reply("t-done", "kept");
+    model.overlay = Overlay::ThreadReply {
+        thread_id: "t-done".into(),
+        body: "being written".into(),
+    };
+
+    // The reload answers with another session: another branch was checked out.
+    let (entries, summary) = ws.load_change_list().unwrap();
+    model.reload_seq += 1;
+    let seq = model.reload_seq;
+    let external_before = model.external.clone();
+    let _ = update(
+        &mut model,
+        Msg::WorkerReloaded {
+            seq,
+            context: Box::new(ws.context.clone()),
+            session_id: ws.session.id + 1000,
+            entries,
+            summary,
+            all_comments: Vec::new(),
+            external: Box::new(external_before.clone()),
+        },
+    );
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.thread_actions.kept_reply("t-done"), None);
+
+    // The answer of the action sent in the other review: said, not shown.
+    let mut theirs = external_before.clone();
+    theirs.pull_request.as_mut().unwrap().threads[0].is_resolved = true;
+    let _ = update(
+        &mut model,
+        Msg::WorkerThreadActed {
+            thread_id: "t-open".into(),
+            action: ThreadAction::Resolve,
+            outcome: ThreadOutcome::Done(Box::new(SyncReport {
+                context: theirs,
+                warnings: Vec::new(),
+            })),
+        },
+    );
+    assert_eq!(model.status_message.as_deref(), Some("Resolved on GitHub."));
+    assert!(!model.pr_threads()[0].is_resolved);
+    assert!(model.thread_actions.running().is_none());
+}
+
+#[test]
+fn a_long_reply_is_cut_in_its_confirmation_and_the_keys_stay_on_screen() {
+    use crossterm::event::KeyCode;
+
+    let (_dir, _ws, mut model) = thread_action_model("t-open");
+    key_effects(&mut model, KeyCode::Char('c'));
+    let long: String = (0..400)
+        .map(|i| format!("Line {i} of a long reply. "))
+        .collect();
+    if let Overlay::ThreadReply { body, .. } = &mut model.overlay {
+        *body = long.chars().take(10_000).collect();
+    }
+    key_effects(&mut model, KeyCode::Enter);
+    assert!(matches!(model.overlay, Overlay::ThreadActionConfirm { .. }));
+    let shown = render_to_string(&mut model, 140, 36);
+    assert!(shown.contains("Esc: back"), "{shown}");
+    assert!(shown.contains("Press Enter or y to send it"), "{shown}");
+    assert!(shown.contains("more lines, all of them sent"), "{shown}");
+    assert!(shown.contains("│ Line 0 of a long reply."), "{shown}");
+}
+
+#[test]
+fn a_preview_hides_the_thread_cards_from_the_keys_of_the_diff() {
+    use crossterm::event::KeyCode;
+
+    let (_dir, mut ws, mut model) = thread_action_model("t-open");
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+    model.focus = FocusPane::Diff;
+    let heading = thread_headings(&model)
+        .into_iter()
+        .find(|(id, _)| id == "t-open")
+        .unwrap()
+        .1;
+    model.diff_cursor = heading;
+    assert!(model.selected_thread().is_some());
+    model.preview.active = true;
+    assert_eq!(model.selected_thread(), None);
+    key_effects(&mut model, KeyCode::Char('R'));
+    assert!(!matches!(
+        model.overlay,
+        Overlay::ThreadActionConfirm { .. }
+    ));
+}

@@ -1221,10 +1221,10 @@ impl ReviewWorkspace {
         })();
         match sent {
             Err(e) => ThreadOutcome::Failed(e.to_string()),
-            Ok(_) => match self.sync_external_context(config) {
-                Ok(report) => ThreadOutcome::Done(Box::new(report)),
-                Err(e) => ThreadOutcome::DoneNotRead(e.to_string()),
-            },
+            Ok(_) => ThreadOutcome::after_sync(
+                self.sync_external_context(config)
+                    .map_err(|e| e.to_string()),
+            ),
         }
     }
 

@@ -18057,7 +18057,7 @@ fn a_github_thread_is_replied_to_resolved_and_reopened_only_after_a_confirmation
 
     // `R` asks first, and `Esc` sends nothing.
     text_key(&mut rt, "R");
-    let Some(ThreadDialog::Confirm { pending }) = &rt.state.thread_dialog else {
+    let Some(ThreadDialog::Confirm { pending, .. }) = &rt.state.thread_dialog else {
         panic!("{:?}", rt.state.thread_dialog);
     };
     assert_eq!(pending.action, ThreadAction::Resolve);
@@ -18110,7 +18110,7 @@ fn a_github_thread_is_replied_to_resolved_and_reopened_only_after_a_confirmation
         text_of_key(&rt, "thread-confirm-reply"),
         "Fixed in the next commit."
     );
-    click(&mut rt, "thread-dialog-cancel");
+    click(&mut rt, "thread-dialog-back");
     settle_frames(&mut rt);
     assert!(matches!(
         rt.state.thread_dialog,
@@ -18170,4 +18170,163 @@ fn a_github_thread_is_replied_to_resolved_and_reopened_only_after_a_confirmation
         Some("Resolved on GitHub.")
     );
     assert!(rt.find("thread-reopen-btn-gh-800").is_some());
+}
+
+/// Opens the reply dialog of thread `gh-800` with `body` typed.
+fn thread_reply_runtime(fx: &Fixture, body: &str) -> Runtime<AppState> {
+    let (mut rt, _ids) = comment_jump_runtime(fx);
+    let context = github_threads_context_to_act_on(&rt);
+    rt.update(|s, _| {
+        s.set_external(context);
+        s.open_thread_reply("gh-800");
+        s.thread_reply.insert(body);
+    });
+    rest(&mut rt);
+    rt
+}
+
+#[test]
+fn a_second_press_on_review_reply_does_not_send_the_reply() {
+    use crate::thread_actions_ui::{Step, ThreadDialog};
+
+    let fx = create_rows_fixture(0);
+    let mut rt = thread_reply_runtime(&fx, "Fixed.");
+    // Both presses of a double click land before a frame shows the confirmation: the second
+    // is a press on "Review reply…", not on the button the confirmation puts in its place.
+    rt.update(|s, _| {
+        s.press_step(Step::Next);
+        s.press_step(Step::Next);
+        // Nor does a press meant for the confirmation send what no frame has shown yet.
+        s.press_step(Step::Send);
+        s.confirm_thread_action();
+    });
+    assert!(rt.state.thread_actions.running().is_none());
+    assert!(matches!(
+        rt.state.thread_dialog,
+        Some(ThreadDialog::Confirm { .. })
+    ));
+    // The confirmation asks for the keyboard: it has no field of its own.
+    assert_eq!(
+        rt.state.pending_focus,
+        Some(crate::thread_actions_ui::THREAD_CONFIRM_KEY)
+    );
+    // Shown, it sends on the press meant for it.
+    rest(&mut rt);
+    rt.update(|s, _| s.press_step(Step::Next));
+    assert!(rt.state.thread_actions.running().is_none());
+    rt.update(|s, _| s.press_step(Step::Send));
+    // The worker answers at once here, and refuses: this pull request was never synced.
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(said.starts_with("The reply was not sent"), "{said}");
+    // And not a second one while one is on its way.
+    rt.update(|s, _| {
+        s.thread_actions
+            .start(glintdiff_core::thread_actions::PendingThreadAction {
+                thread_id: "gh-800".into(),
+                action: glintdiff_core::thread_actions::ThreadAction::Reopen,
+            });
+        s.thread_dialog = Some(ThreadDialog::confirm(
+            glintdiff_core::thread_actions::PendingThreadAction {
+                thread_id: "gh-800".into(),
+                action: glintdiff_core::thread_actions::ThreadAction::Resolve,
+            },
+        ));
+    });
+    rt.frame(1.0);
+    rt.update(|s, _| s.confirm_thread_action());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::thread_actions::RUNNING_MESSAGE)
+    );
+}
+
+#[test]
+fn a_thread_dialog_closes_when_its_thread_leaves_and_keeps_the_reply() {
+    let fx = create_rows_fixture(0);
+    let mut rt = thread_reply_runtime(&fx, "Half a reply");
+    assert!(
+        rt.state
+            .unsaved_drafts()
+            .contains(&"The reply to a GitHub thread you are writing")
+    );
+    let mut gone = github_threads_context_to_act_on(&rt);
+    gone.pull_request
+        .as_mut()
+        .unwrap()
+        .threads
+        .retain(|t| t.id != "gh-800");
+    rt.update(|s, _| s.set_external(gone));
+    rest(&mut rt);
+    assert!(rt.state.thread_dialog.is_none());
+    assert!(
+        rt.find(crate::thread_actions_ui::THREAD_REPLY_INPUT_KEY)
+            .is_none()
+    );
+    assert_eq!(rt.state.thread_reply.text, "");
+    assert!(
+        rt.state.unsaved_drafts().is_empty(),
+        "{:?}",
+        rt.state.unsaved_drafts()
+    );
+    // The thread comes back: so does the reply.
+    let back = github_threads_context_to_act_on(&rt);
+    rt.update(|s, _| {
+        s.set_external(back);
+        s.open_thread_reply("gh-800");
+    });
+    assert_eq!(rt.state.thread_reply.text, "Half a reply");
+}
+
+#[test]
+fn a_stopped_worker_ends_the_thread_action_on_its_way() {
+    use crate::thread_actions_ui::Step;
+
+    let fx = create_rows_fixture(0);
+    let mut rt = thread_reply_runtime(&fx, "Sent into the void");
+    rt.update(|s, _| s.press_step(Step::Next));
+    rest(&mut rt);
+    rt.update(|s, _| {
+        // Held back, so the worker does not answer before it stops.
+        let pending = match &s.thread_dialog {
+            Some(crate::thread_actions_ui::ThreadDialog::Confirm { pending, .. }) => {
+                pending.clone()
+            }
+            other => panic!("{other:?}"),
+        };
+        s.thread_dialog = None;
+        s.thread_actions.start(pending);
+        s.worker_stopped(None);
+    });
+    assert!(rt.state.thread_actions.running().is_none());
+    // The reply was not sent: it is kept.
+    rt.update(|s, _| s.open_thread_reply("gh-800"));
+    assert_eq!(rt.state.thread_reply.text, "Sent into the void");
+}
+
+#[test]
+fn another_branch_checked_out_under_the_app_closes_the_thread_dialog() {
+    let fx = create_rows_fixture(0);
+    let mut rt = thread_reply_runtime(&fx, "About the old branch");
+    let repo = fx._dir.path().join("repo");
+    let out = Command::new("git")
+        .args(["checkout", "-q", "-b", "feat/other"])
+        .current_dir(&repo)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = rt.state.workspace.as_ref().unwrap().session.id;
+    rt.update(|s, _| s.reload_repo());
+    settle_frames(&mut rt);
+    assert_ne!(rt.state.workspace.as_ref().unwrap().session.id, before);
+    assert!(rt.state.thread_dialog.is_none());
+    assert_eq!(rt.state.thread_reply.text, "");
+    rt.update(|s, _| s.open_thread_reply("gh-800"));
+    assert_eq!(
+        rt.state.thread_reply.text, "",
+        "a reply of the review left behind"
+    );
 }

@@ -41,6 +41,9 @@ impl ThreadAction {
         // A thread read over REST (no login when it was synced) has the id of its first
         // comment, not GitHub's id of the thread, and the REST API cannot resolve one.
         let rest_id = thread.id.parse::<u64>().is_ok();
+        if thread.id.trim().is_empty() {
+            return Some("GitHub did not say which thread this is: sync again.");
+        }
         match self {
             Self::Reply(body) if body.trim().is_empty() => Some("The reply is empty."),
             Self::Reply(body) if body.chars().count() > MAX_REPLY_CHARS => {
@@ -49,9 +52,12 @@ impl ThreadAction {
             Self::Reply(_) => None,
             Self::Resolve if thread.is_resolved => Some("This thread is resolved already."),
             Self::Reopen if !thread.is_resolved => Some("This thread is open already."),
+            // Over REST or the GitHub MCP server a thread carries a comment's id, and only
+            // GraphQL resolves a thread.
             Self::Resolve | Self::Reopen if rest_id => Some(
-                "GitHub can resolve or reopen this thread only after a sync with a GitHub \
-                 login (gh or GITHUB_TOKEN).",
+                "GitHub resolves or reopens a thread only as its GraphQL API reads it: sync \
+                 with a GitHub login (gh or GITHUB_TOKEN), not without one or through the \
+                 GitHub MCP server.",
             ),
             Self::Resolve if !thread.viewer_can_resolve => {
                 Some("GitHub does not let you resolve this thread.")
@@ -126,6 +132,27 @@ pub enum ThreadOutcome {
 }
 
 impl ThreadOutcome {
+    /// The outcome of an action GitHub took, from the sync that read the pull request again.
+    /// A sync can end well and still not have read the threads (GitHub's part failed and is
+    /// a warning, or the threads were not read this time): then what the threads show is
+    /// not what the action made of them, and the outcome says so.
+    pub fn after_sync(sync: Result<SyncReport, String>) -> Self {
+        let report = match sync {
+            Ok(report) => report,
+            Err(error) => return Self::DoneNotRead(error),
+        };
+        if let Some(warning) = report.warnings.iter().find(|w| w.starts_with("GitHub")) {
+            return Self::DoneNotRead(warning.clone());
+        }
+        match &report.context.pull_request {
+            None => Self::DoneNotRead("the pull request was not found".to_string()),
+            Some(pr) if pr.discussion.unread.threads => {
+                Self::DoneNotRead("its review threads could not be read".to_string())
+            }
+            Some(_) => Self::Done(Box::new(report)),
+        }
+    }
+
     /// Whether GitHub took the action.
     pub fn done(&self) -> bool {
         !matches!(self, Self::Failed(_))
@@ -253,6 +280,19 @@ impl ThreadActions {
         Finished { message, report }
     }
 
+    /// The worker stopped: the action on its way will not be answered. A reply in it is kept
+    /// for its thread, since whether GitHub took it is not known.
+    pub fn stopped(&mut self) {
+        if let Some(PendingThreadAction {
+            thread_id,
+            action: ThreadAction::Reply(body),
+        }) = self.running.take()
+        {
+            self.keep_reply(&thread_id, &body);
+        }
+        self.running_elsewhere = false;
+    }
+
     /// The app shows another review: the kept replies were to its threads, and the answer
     /// of an action on its way changes nothing shown.
     pub fn review_changed(&mut self) {
@@ -301,6 +341,13 @@ mod tests {
                 .refusal(&rest)
                 .unwrap()
                 .contains("sync with a GitHub login")
+        );
+        let mut nameless = open.clone();
+        nameless.id = String::new();
+        assert!(
+            ThreadAction::Reply("Fixed.".into())
+                .refusal(&nameless)
+                .is_some()
         );
         assert_eq!(ThreadAction::Reply("Fixed.".into()).refusal(&rest), None);
 
@@ -381,6 +428,65 @@ mod tests {
         assert_eq!(done.message, "Resolved on GitHub.");
         // A reply put aside empty is not kept.
         actions.keep_reply("PRRT_1", "  ");
+        assert_eq!(actions.kept_reply("PRRT_1"), None);
+    }
+
+    #[test]
+    fn a_sync_that_did_not_read_the_threads_is_not_a_done_that_shows_them() {
+        use crate::providers::{ExternalReviewContext, PullRequestInfo};
+
+        let read = |unread: bool| {
+            let mut pr = PullRequestInfo::default();
+            pr.discussion.unread.threads = unread;
+            SyncReport {
+                context: ExternalReviewContext {
+                    pull_request: Some(pr),
+                    ..Default::default()
+                },
+                warnings: Vec::new(),
+            }
+        };
+        assert!(matches!(
+            ThreadOutcome::after_sync(Ok(read(false))),
+            ThreadOutcome::Done(_)
+        ));
+        assert!(matches!(
+            ThreadOutcome::after_sync(Ok(read(true))),
+            ThreadOutcome::DoneNotRead(_)
+        ));
+        let mut failed = read(false);
+        failed.warnings.push("GitHub sync: 502 Bad Gateway".into());
+        let ThreadOutcome::DoneNotRead(why) = ThreadOutcome::after_sync(Ok(failed)) else {
+            panic!("GitHub's part of the sync failed");
+        };
+        assert!(why.contains("502"), "{why}");
+        let mut jira = read(false);
+        jira.warnings.push("Atlassian provider: offline".into());
+        assert!(matches!(
+            ThreadOutcome::after_sync(Ok(jira)),
+            ThreadOutcome::Done(_)
+        ));
+        assert!(matches!(
+            ThreadOutcome::after_sync(Ok(SyncReport::default())),
+            ThreadOutcome::DoneNotRead(_)
+        ));
+        assert!(matches!(
+            ThreadOutcome::after_sync(Err("locked".into())),
+            ThreadOutcome::DoneNotRead(_)
+        ));
+
+        // Taken but not read again: a reply is not kept, it is on GitHub.
+        let open = thread("PRRT_1", false);
+        let mut actions = ThreadActions::default();
+        let reply = ThreadAction::Reply("Done.".into());
+        actions.start(actions.ask(&open, reply.clone()).unwrap());
+        let done = actions.finish("PRRT_1", reply, ThreadOutcome::after_sync(Ok(read(true))));
+        assert!(done.report.is_none());
+        assert!(
+            done.message.starts_with("Replied on GitHub."),
+            "{}",
+            done.message
+        );
         assert_eq!(actions.kept_reply("PRRT_1"), None);
     }
 

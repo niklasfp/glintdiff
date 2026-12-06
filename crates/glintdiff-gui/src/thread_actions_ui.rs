@@ -7,10 +7,12 @@
 //! says and what is kept when GitHub does not take a reply are decided in
 //! `glintdiff-core::thread_actions`; this module only draws it and routes the keys.
 
+use std::cell::Cell;
+
 use glintdiff_core::providers::PrReviewThread;
 use glintdiff_core::thread_actions::{PendingThreadAction, ThreadAction};
 use glintdiff_core::worker::WorkerReq;
-use rune::{Cursor, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::AppState;
@@ -23,12 +25,97 @@ pub const THREAD_REPLY_INPUT_KEY: &str = "thread-reply-input";
 #[derive(Clone, Debug)]
 pub enum ThreadDialog {
     /// Writing a reply to the thread; the text is [`AppState::thread_reply`].
-    Reply {
-        thread_id: String,
-    },
+    Reply { thread_id: String },
     Confirm {
         pending: PendingThreadAction,
+        /// Whether a frame has drawn this confirmation. Until one has, nothing confirms it: a
+        /// second press of the button that opened it, or a second `Enter`, lands on a
+        /// confirmation the reviewer has not seen.
+        shown: Cell<bool>,
     },
+}
+
+impl ThreadDialog {
+    pub(crate) fn confirm(pending: PendingThreadAction) -> Self {
+        Self::Confirm {
+            pending,
+            shown: Cell::new(false),
+        }
+    }
+
+    /// The thread the dialog is about.
+    pub fn thread_id(&self) -> &str {
+        match self {
+            Self::Reply { thread_id } => thread_id,
+            Self::Confirm { pending, .. } => &pending.thread_id,
+        }
+    }
+}
+
+/// The key of the confirmation, which takes the keyboard while it is open.
+pub const THREAD_CONFIRM_KEY: &str = "thread-action-dialog";
+
+/// What a button of the thread dialog does. Each acts only in the step it is drawn in, so a
+/// press that reaches the dialog after it moved on does nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Reply → its confirmation.
+    Next,
+    /// Confirmation → sent.
+    Send,
+    /// Confirmation → back to the reply, or closed for resolve and reopen.
+    LeaveConfirm,
+    /// Reply → closed, the text kept.
+    LeaveReply,
+}
+
+impl AppState {
+    pub(crate) fn press_step(&mut self, step: Step) {
+        let confirming = matches!(self.thread_dialog, Some(ThreadDialog::Confirm { .. }));
+        match (step, confirming) {
+            (Step::Next, false) => self.submit_thread_reply(),
+            (Step::Send, true) => self.confirm_thread_action(),
+            (Step::LeaveConfirm, true) | (Step::LeaveReply, false) => self.cancel_thread_dialog(),
+            _ => {}
+        }
+    }
+
+    /// The context was replaced: a dialog about a thread that is no longer on the pull
+    /// request closes, and a reply being written is kept for it.
+    pub(crate) fn thread_dialog_follows_context(&mut self) {
+        let Some(id) = self
+            .thread_dialog
+            .as_ref()
+            .map(|d| d.thread_id().to_string())
+        else {
+            return;
+        };
+        if self.pr_thread(&id).is_some() {
+            return;
+        }
+        let text = match self.thread_dialog.take() {
+            Some(ThreadDialog::Confirm {
+                pending:
+                    PendingThreadAction {
+                        action: ThreadAction::Reply(text),
+                        ..
+                    },
+                ..
+            }) => text,
+            _ => self.thread_reply.text.clone(),
+        };
+        self.thread_reply = TextEdit::default();
+        self.thread_actions.keep_reply(&id, &text);
+        self.status_message = Some(
+            "The thread is no longer on the pull request: the dialog about it closed.".to_string(),
+        );
+    }
+
+    /// Opens the confirmation of `pending`, with the keyboard.
+    fn open_confirmation(&mut self, pending: PendingThreadAction) {
+        self.thread_dialog = Some(ThreadDialog::confirm(pending));
+        self.pending_focus = Some(THREAD_CONFIRM_KEY);
+    }
 }
 
 impl AppState {
@@ -39,7 +126,7 @@ impl AppState {
             return;
         };
         match self.thread_actions.ask(&thread, action) {
-            Ok(pending) => self.thread_dialog = Some(ThreadDialog::Confirm { pending }),
+            Ok(pending) => self.open_confirmation(pending),
             Err(why) => self.status_message = Some(why.to_string()),
         }
     }
@@ -92,7 +179,7 @@ impl AppState {
             &thread,
             ThreadAction::Reply(self.thread_reply.text.trim().to_string()),
         ) {
-            Ok(pending) => self.thread_dialog = Some(ThreadDialog::Confirm { pending }),
+            Ok(pending) => self.open_confirmation(pending),
             Err(why) => self.status_message = Some(why.to_string()),
         }
     }
@@ -112,6 +199,7 @@ impl AppState {
                         thread_id,
                         action: ThreadAction::Reply(text),
                     },
+                ..
             }) => {
                 self.thread_reply = TextEdit::default();
                 self.thread_reply.insert(&text);
@@ -124,9 +212,16 @@ impl AppState {
 
     /// The reviewer confirmed: the action goes to the worker, and the dialog closes.
     pub fn confirm_thread_action(&mut self) {
-        let Some(ThreadDialog::Confirm { pending }) = self.thread_dialog.clone() else {
+        let Some(ThreadDialog::Confirm { pending, shown }) = self.thread_dialog.clone() else {
             return;
         };
+        if !shown.get() {
+            return;
+        }
+        if self.thread_actions.running().is_some() {
+            self.status_message = Some(glintdiff_core::thread_actions::RUNNING_MESSAGE.to_string());
+            return;
+        }
         if !self.has_worker() {
             self.thread_dialog = None;
             return;
@@ -176,6 +271,9 @@ pub fn thread_dialog_key(s: &mut AppState, e: &KeyEvent) -> bool {
     match &e.key {
         Key::Escape => s.cancel_thread_dialog(),
         Key::Enter if confirming => s.confirm_thread_action(),
+        // `Tab` would take the keyboard to what is behind the scrim; an input method that
+        // composes keeps it.
+        Key::Tab if confirming || s.thread_reply.preedit().is_none() => {}
         Key::Text(t) if confirming && !e.mods.cmd && !e.mods.ctrl => match t.as_str() {
             "y" => s.confirm_thread_action(),
             "n" => s.cancel_thread_dialog(),
@@ -283,13 +381,14 @@ pub(crate) fn mount_thread_dialog(
     let Some(dialog) = &s.thread_dialog else {
         return;
     };
-    let thread_id = match dialog {
-        ThreadDialog::Reply { thread_id, .. } => thread_id,
-        ThreadDialog::Confirm { pending } => &pending.thread_id,
-    };
-    let Some(thread) = s.pr_thread(thread_id) else {
+    // `thread_dialog_follows_context` closes a dialog whose thread is gone; until then the
+    // dialog is not drawn and takes no key that sends.
+    let Some(thread) = s.pr_thread(dialog.thread_id()) else {
         return;
     };
+    if let ThreadDialog::Confirm { shown, .. } = dialog {
+        shown.set(true);
+    }
     let place = glintdiff_core::review_threads::location_label(thread);
 
     let scrim = el()
@@ -300,7 +399,7 @@ pub(crate) fn mount_thread_dialog(
         .fill(theme.scrim)
         .on_press(|st: &mut AppState| st.cancel_thread_dialog());
 
-    let button = |key: &'static str, label: String, fill, ink, confirm: bool| {
+    let button = |key: &'static str, label: String, fill, ink, step: Step| {
         row()
             .key(key)
             .role("button")
@@ -309,22 +408,16 @@ pub(crate) fn mount_thread_dialog(
             .radius(5.0)
             .fill(fill)
             .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut AppState| {
-                if confirm {
-                    match st.thread_dialog {
-                        Some(ThreadDialog::Reply { .. }) => st.submit_thread_reply(),
-                        _ => st.confirm_thread_action(),
-                    }
-                } else {
-                    st.cancel_thread_dialog();
-                }
-            })
+            .on_press(move |st: &mut AppState| st.press_step(step))
             .child(text(label).font(theme.small(kit)).color(ink))
     };
 
     let mut card = col()
-        .key("thread-action-dialog")
+        .key(THREAD_CONFIRM_KEY)
         .role("dialog")
+        // The confirmation has no field: the dialog itself takes the keyboard.
+        .focusable(true)
+        .no_focus_ring()
         .w(560.0)
         .radius(9.0)
         .padding(14.0)
@@ -367,18 +460,18 @@ pub(crate) fn mount_thread_dialog(
                             "Cancel".into(),
                             theme.panel,
                             theme.muted,
-                            false,
+                            Step::LeaveReply,
                         ))
                         .child(button(
                             "thread-dialog-next",
                             "Review reply…".into(),
                             theme.accent,
                             theme.on_accent,
-                            true,
+                            Step::Next,
                         )),
                 );
         }
-        ThreadDialog::Confirm { pending } => {
+        ThreadDialog::Confirm { pending, .. } => {
             let label = pending.action.label();
             card = card
                 .label(format!("Confirm: {label} on GitHub"))
@@ -395,9 +488,13 @@ pub(crate) fn mount_thread_dialog(
                         .color(theme.ink_secondary),
                 );
             if let ThreadAction::Reply(reply) = &pending.action {
+                // A long reply scrolls inside the dialog, so its buttons stay on screen.
                 card = card.child(
                     col()
+                        .key("thread-confirm-reply-box")
                         .w_full()
+                        .max_h(220.0)
+                        .scroll(ScrollSpec::default())
                         .padding(8.0)
                         .radius(5.0)
                         .fill(theme.comment_bg)
@@ -421,23 +518,29 @@ pub(crate) fn mount_thread_dialog(
                             .color(theme.muted),
                     )
                     .child(el().grow(1.0))
-                    .child(button(
-                        "thread-dialog-cancel",
-                        if matches!(pending.action, ThreadAction::Reply(_)) {
-                            "Back".into()
-                        } else {
-                            "Cancel".into()
-                        },
-                        theme.panel,
-                        theme.muted,
-                        false,
-                    ))
+                    .child(if matches!(pending.action, ThreadAction::Reply(_)) {
+                        button(
+                            "thread-dialog-back",
+                            "Back".into(),
+                            theme.panel,
+                            theme.muted,
+                            Step::LeaveConfirm,
+                        )
+                    } else {
+                        button(
+                            "thread-dialog-cancel",
+                            "Cancel".into(),
+                            theme.panel,
+                            theme.muted,
+                            Step::LeaveConfirm,
+                        )
+                    })
                     .child(button(
                         "thread-action-confirm",
                         format!("{label} on GitHub"),
                         theme.accent,
                         theme.on_accent,
-                        true,
+                        Step::Send,
                     )),
             );
         }

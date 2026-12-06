@@ -1206,6 +1206,8 @@ impl AppState {
             != external.pull_request.as_ref().map(|pr| &pr.threads);
         self.external = external;
         self.refresh_comment_bodies();
+        // A dialog about a thread that is no longer there closes; its reply is kept.
+        self.thread_dialog_follows_context();
         // The threads are rows of the diff in the pane.
         if threads_changed {
             self.main_rows_changed();

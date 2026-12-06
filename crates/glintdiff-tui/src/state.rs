@@ -46,7 +46,7 @@ use glintdiff_core::store::{
 use glintdiff_core::symbol_list::SymbolList;
 use glintdiff_core::theme::{Theme, ThemeRegistry};
 use glintdiff_core::thread_actions::{
-    PendingThreadAction, ThreadAction, ThreadActions, ThreadOutcome,
+    PendingThreadAction, RUNNING_MESSAGE, ThreadAction, ThreadActions, ThreadOutcome,
 };
 use glintdiff_core::whole_files::WholeFiles;
 use glintdiff_core::{
@@ -1043,7 +1043,8 @@ impl AppModel {
                     CommentItem::Local(_) => None,
                 }
             }
-            FocusPane::Diff => {
+            // A rendered preview hides the cards of the diff: none of them is selected.
+            FocusPane::Diff if !self.preview.active => {
                 let rows = &self.diff_rows;
                 let cursor = self.diff_cursor;
                 rows.get(cursor).filter(|row| row.is_comment())?;
@@ -2947,6 +2948,14 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.whole_files.review_changed();
                 model.thread_folds.clear();
                 model.thread_actions.review_changed();
+                // A reply being written, or a confirmation, was about a thread of the review
+                // left behind.
+                if matches!(
+                    model.overlay,
+                    Overlay::ThreadReply { .. } | Overlay::ThreadActionConfirm { .. }
+                ) {
+                    model.overlay = Overlay::None;
+                }
                 // What another review's list was filtered to says nothing about this one.
                 model.comment_filter = CommentFilter::All;
             }
@@ -3984,6 +3993,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             };
             model.rebuild_nav_rows();
         }
+        Msg::OpenCommentComposer
+            if model.selected_thread().is_some() && model.thread_actions.running().is_some() =>
+        {
+            model.status_message = Some(RUNNING_MESSAGE.to_string());
+        }
         Msg::OpenCommentComposer if model.selected_thread().is_some() => {
             if let Some(thread) = model
                 .selected_thread()
@@ -4526,6 +4540,10 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     },
                     _ => Overlay::None,
                 };
+            }
+            Msg::OverlayConfirm if model.thread_actions.running().is_some() => {
+                // Nothing is sent twice: the confirmation stays until the one on its way is in.
+                model.status_message = Some(RUNNING_MESSAGE.to_string());
             }
             Msg::OverlayConfirm => {
                 let pending = pending.clone();

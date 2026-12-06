@@ -880,20 +880,19 @@ impl PullRequestProvider for GitHubRestProvider {
                 }
             }
         "#;
-        let resp = self.post_json(
-            &self.graphql_url,
-            &json!({
-                "query": mutation,
-                "variables": { "threadId": thread_id, "body": body }
-            }),
-        )?;
-        if let Some(errs) = resp.get("errors") {
-            return Err(CoreError::Provider(format!(
-                "GitHub GraphQL reply failed: {errs}"
-            )));
+        let resp = self.graphql(mutation, &json!({ "threadId": thread_id, "body": body }))?;
+        let comment = resp.pointer("/data/addPullRequestReviewThreadReply/comment");
+        if comment
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            return Err(CoreError::Provider(
+                "GitHub's answer to the reply did not name the comment it made".to_string(),
+            ));
         }
-        Ok(resp
-            .pointer("/data/addPullRequestReviewThreadReply/comment/url")
+        Ok(comment
+            .and_then(|c| c.get("url"))
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("replied to thread {thread_id}")))
@@ -1240,43 +1239,14 @@ impl PullRequestProvider for GitHubMcpProvider {
         }
     }
 
-    fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<String> {
-        let mut client = McpClient::connect(&self.server_config, &self.repository)?;
-        let tools = client.list_tools()?;
-        let candidates: &[&str] = if resolved {
-            &[
-                "resolve_review_thread",
-                "resolve_pull_request_review_thread",
-            ]
-        } else {
-            &[
-                "unresolve_review_thread",
-                "unresolve_pull_request_review_thread",
-            ]
-        };
-        let tool = Self::find_tool(&tools, candidates)
-            .ok_or_else(|| {
-                CoreError::Mcp(format!(
-                    "GitHub MCP server does not expose a tool to {} a review thread",
-                    if resolved { "resolve" } else { "reopen" }
-                ))
-            })?
-            .to_string();
-        let res = client.call_tool(
-            &tool,
-            json!({
-                "owner": self.repo.owner,
-                "repo": self.repo.repo,
-                "threadId": thread_id,
-                "thread_id": thread_id,
-            }),
-        )?;
-        let text = res.text_content();
-        Ok(if text.trim().is_empty() {
-            format!("{tool} on thread {thread_id}")
-        } else {
-            text
-        })
+    fn set_thread_resolved(&self, _thread_id: &str, _resolved: bool) -> Result<String> {
+        // The threads the MCP server reads carry a comment's id, not the thread's, and say
+        // nothing of whether the viewer may resolve them: only GraphQL can.
+        Err(CoreError::Mcp(
+            "a review thread is resolved or reopened through GitHub's GraphQL API, which needs \
+             a GitHub login (gh or GITHUB_TOKEN), not through the GitHub MCP server"
+                .to_string(),
+        ))
     }
 }
 
@@ -2069,6 +2039,40 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_to_a_graphql_thread_goes_through_graphql_and_is_checked() {
+        let (base_url, server) = serve(vec![
+            (
+                200,
+                r#"{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"PRRC_9","url":"https://github.com/acme/app/pull/42#discussion_r9"}}}}"#
+                    .to_string(),
+            ),
+            (
+                200,
+                r#"{"errors":[{"message":"Could not resolve to a node with the global id"}]}"#
+                    .to_string(),
+            ),
+            (
+                200,
+                r#"{"data":{"addPullRequestReviewThreadReply":null}}"#.to_string(),
+            ),
+        ]);
+        let provider = provider_at(&base_url);
+        assert_eq!(
+            provider.reply_to_thread(42, "PRRT_1", "Fixed.").unwrap(),
+            "https://github.com/acme/app/pull/42#discussion_r9"
+        );
+        let refused = provider
+            .reply_to_thread(42, "PRRT_1", "Fixed.")
+            .unwrap_err();
+        assert!(refused.to_string().contains("global id"), "{refused}");
+        let empty = provider
+            .reply_to_thread(42, "PRRT_1", "Fixed.")
+            .unwrap_err();
+        assert!(empty.to_string().contains("did not name"), "{empty}");
+        assert_eq!(server.join().unwrap(), ["POST /graphql HTTP/1.1"; 3]);
+    }
+
+    #[test]
     fn resolving_needs_a_login() {
         let provider = GitHubRestProvider::with_endpoints(
             GitHubRepoRef {
@@ -2082,6 +2086,10 @@ mod tests {
         )
         .unwrap();
         let err = provider.set_thread_resolved("PRRT_1", true).unwrap_err();
+        assert!(err.to_string().contains("authentication required"), "{err}");
+        let err = provider
+            .reply_to_thread(42, "PRRT_1", "Fixed.")
+            .unwrap_err();
         assert!(err.to_string().contains("authentication required"), "{err}");
     }
 
