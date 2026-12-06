@@ -798,16 +798,41 @@ impl<'a> ReviewTools<'a> {
             .map(|pr| pr.discussion.notes().join(" "))
             .filter(|notes| !notes.is_empty());
         // The issues come before the pull request, whose discussion can be long: what does
-        // not fit is the end of the discussion, never the acceptance criteria.
-        to_pretty(&json!({
-            "note": note,
-            "primary_issue": external.primary_issue,
-            "references": external.references,
-            "issue_keys": external.issue_keys,
-            "issues": external.issues,
-            "discussion_note": discussion_note,
-            "pull_request": external.pull_request.as_ref().map(bounded_pull_request),
-        }))
+        // not fit is the end of the discussion, never the acceptance criteria. The size is
+        // measured on the answer as it is sent, so the cut is never in the middle of it.
+        let answer = |keep: usize| {
+            to_pretty(&json!({
+                "note": note,
+                "primary_issue": external.primary_issue,
+                "references": external.references,
+                "issue_keys": external.issue_keys,
+                "issues": external.issues,
+                "discussion_note": discussion_note,
+                "pull_request": external
+                    .pull_request
+                    .as_ref()
+                    .map(|pr| bounded_pull_request(pr, keep)),
+            }))
+        };
+        let all = external
+            .pull_request
+            .as_ref()
+            .map_or(0, |pr| pr.threads.len() + pr.discussion_entries().len());
+        let whole = answer(all)?;
+        if whole.len() <= MAX_ANSWER_CHARS {
+            return Ok(whole);
+        }
+        // The most threads and entries that fit: `fits` always does or is none at all.
+        let (mut fits, mut over) = (0, all);
+        while over - fits > 1 {
+            let mid = fits + (over - fits) / 2;
+            if answer(mid)?.len() <= MAX_ANSWER_CHARS {
+                fits = mid;
+            } else {
+                over = mid;
+            }
+        }
+        answer(fits)
     }
 
     fn author<'b>(&'b self, args: &'b Value) -> &'b str {
@@ -819,10 +844,10 @@ impl<'a> ReviewTools<'a> {
     }
 }
 
-/// The most characters of the pull request's threads and discussion that the context tool
-/// returns; the rest is counted in a note. Leaves room in [`MAX_TOOL_OUTPUT_CHARS`] for the
-/// issues and the description.
-const MAX_DISCUSSION_CHARS: usize = 14_000;
+/// The most characters of the context tool's answer as it is sent. Below
+/// [`MAX_TOOL_OUTPUT_CHARS`], so the answer is never cut: what does not fit is the end of the
+/// threads and the discussion, and a note counts it.
+const MAX_ANSWER_CHARS: usize = MAX_TOOL_OUTPUT_CHARS - 1_000;
 /// The most characters of one comment of a thread or the discussion in the context tool.
 const MAX_DISCUSSION_COMMENT_CHARS: usize = 1_200;
 /// The most comments of one thread in the context tool.
@@ -856,10 +881,10 @@ fn compact_pull_request(pr: &crate::providers::PullRequestInfo) -> Value {
     })
 }
 
-/// A pull request as the context tool gives it: its description, checks, threads and
-/// discussion, bounded by [`MAX_DISCUSSION_CHARS`] with a note of what was left out. A
+/// A pull request as the context tool gives it: its description, checks, and the first
+/// `keep` of its threads and then its discussion entries, with a note of what was left out. A
 /// thread's diff hunk is left out: the diff tools show the code.
-fn bounded_pull_request(pr: &crate::providers::PullRequestInfo) -> Value {
+fn bounded_pull_request(pr: &crate::providers::PullRequestInfo, keep: usize) -> Value {
     let comment = |c: &crate::providers::PrThreadComment| {
         json!({
             "author": c.author,
@@ -868,14 +893,9 @@ fn bounded_pull_request(pr: &crate::providers::PullRequestInfo) -> Value {
             "url": c.url,
         })
     };
-    let mut budget = MAX_DISCUSSION_CHARS;
+    let mut budget = keep;
     let mut take = |value: Value| -> Option<Value> {
-        let size = value.to_string().len();
-        if size > budget {
-            budget = 0;
-            return None;
-        }
-        budget -= size;
+        budget = budget.checked_sub(1)?;
         Some(value)
     };
     let mut threads = Vec::new();
@@ -1741,6 +1761,46 @@ mod tests {
         );
         let summary = tools.call("get_review_summary", &json!({})).unwrap();
         assert!(summary.len() < 10_000, "{}", summary.len());
+    }
+
+    #[test]
+    fn many_short_comments_and_a_long_description_still_answer_whole_json() {
+        let (dir, _) = fixture();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut pr = crate::providers::sample_discussion_context()
+            .pull_request
+            .unwrap();
+        pr.body = "A description that says a lot. ".repeat(200);
+        let template = pr.threads[0].clone();
+        // Short comments are where pretty-printing adds the most to what compact JSON counts.
+        pr.threads = (0..2_000)
+            .map(|i| {
+                let mut t = template.clone();
+                t.id = format!("t{i}");
+                t.comments.truncate(1);
+                t.comments[0].body = "ok".into();
+                t
+            })
+            .collect();
+        ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+        let tools = ReviewTools::new(&ws, "assistant");
+        let text = tools.call("get_pr_and_issue_context", &json!({})).unwrap();
+        assert!(text.len() <= MAX_TOOL_OUTPUT_CHARS, "{}", text.len());
+        let out: Value = serde_json::from_str(&text).expect("the answer is whole JSON");
+        assert!(
+            out["pull_request"]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("A description")
+        );
+        let shown = out["pull_request"]["threads"].as_array().unwrap().len();
+        assert!(shown > 0 && shown < 2_000, "{shown}");
+        assert!(
+            out["pull_request"]["omitted"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{} more review threads", 2_000 - shown))
+        );
     }
 
     #[test]
