@@ -950,7 +950,8 @@ impl GitHubMcpProvider {
     /// Adds a pull request's checks and review threads, as far as the server offers them.
     ///
     /// Current GitHub MCP servers have one `pull_request_read` tool with a `method` argument;
-    /// older ones have a tool per method. A call that fails leaves that part empty.
+    /// older ones have a tool per method. A call that fails marks the threads unread, so what an
+    /// earlier sync read of them is kept; checks it cannot read are left empty.
     fn add_checks_and_threads(
         &self,
         client: &mut McpClient,

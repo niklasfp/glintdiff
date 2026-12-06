@@ -19,8 +19,9 @@ use ratatui::widgets::Paragraph;
 
 use glintdiff_core::description::{Description, parse_prepared};
 use glintdiff_core::markdown::{MarkdownDoc, MdBlock, MdBlockKind, MdSpan, plain_text_doc};
-use glintdiff_core::providers::{IssueRow, PullRequestInfo};
+use glintdiff_core::providers::{DiscussionEntry, IssueRow, PullRequestInfo};
 use glintdiff_core::references::{IssuePin, LinkResolver};
+use glintdiff_core::review_threads::location_label;
 
 use crate::comment_view::{BodyLayout, body_lines, link_display};
 use crate::links::{key_span, link_span, linked_spans};
@@ -641,6 +642,19 @@ fn pull_request_lines(model: &AppModel, pr: &PullRequestInfo, out: &mut Rows) {
         }
     }
 
+    // What of the discussion could not be read, or was cut off, before what was read.
+    for note in pr.discussion.notes() {
+        out.plain(&format!(" {note}"), Style::default().fg(t.warn));
+    }
+
+    let body_layout = |out: &Rows, indent: usize| BodyLayout {
+        width: out.width.saturating_sub(indent as u16 + 1).max(1),
+        links: link_display(model.links.enabled),
+        surface: MdSurface::Panel,
+        theme: t,
+        known: &model.external.links,
+    };
+
     if !pr.threads.is_empty() {
         out.plain(
             &format!(" PR Threads ({}):", pr.threads.len()),
@@ -649,14 +663,13 @@ fn pull_request_lines(model: &AppModel, pr: &PullRequestInfo, out: &mut Rows) {
                 .add_modifier(Modifier::BOLD),
         );
         for (idx, th) in pr.threads.iter().enumerate() {
-            let loc = glintdiff_core::review_threads::location_label(th);
             let first = th.comments.first();
             let mut head = vec![
                 Span::styled(
                     if th.is_resolved { "  ✓ " } else { "  ● " },
                     Style::default().fg(if th.is_resolved { t.good } else { t.warn }),
                 ),
-                Span::styled(loc, Style::default().fg(t.info)),
+                Span::styled(location_label(th), Style::default().fg(t.info)),
             ];
             if let Some(c) = first {
                 head.push(Span::styled(
@@ -666,24 +679,63 @@ fn pull_request_lines(model: &AppModel, pr: &PullRequestInfo, out: &mut Rows) {
                         .add_modifier(Modifier::BOLD),
                 ));
             }
+            let more = th.comments.len().saturating_sub(1);
+            if more > 0 {
+                head.push(Span::styled(
+                    format!("  +{more} {}", if more == 1 { "reply" } else { "replies" }),
+                    Style::default().fg(t.muted),
+                ));
+            }
             out.item(Line::from(head), PrTabItem::Thread(idx));
             // The first comment of the thread, as Markdown under its author.
             if let Some(c) = first {
                 let lines = body_lines(
                     &model.comment_bodies,
                     &c.body,
-                    BodyLayout {
-                        width: out
-                            .width
-                            .saturating_sub(THREAD_BODY_INDENT as u16 + 1)
-                            .max(1),
-                        links: link_display(model.links.enabled),
-                        surface: MdSurface::Panel,
-                        theme: t,
-                        known: &model.external.links,
-                    },
+                    body_layout(out, THREAD_BODY_INDENT),
                 );
                 out.item_text(&lines, THREAD_BODY_INDENT, PrTabItem::Thread(idx));
+            }
+        }
+    }
+
+    // The reviews' summaries and the comments on the conversation, oldest first.
+    let entries = pr.discussion_entries();
+    if !entries.is_empty() {
+        out.plain(
+            &format!(" Discussion ({}):", entries.len()),
+            Style::default()
+                .fg(t.ink_secondary)
+                .add_modifier(Modifier::BOLD),
+        );
+        for (idx, entry) in entries.iter().enumerate() {
+            let review = matches!(entry, DiscussionEntry::Review(_));
+            out.item(
+                Line::from(vec![
+                    Span::styled(
+                        if review { "  ◆ " } else { "  ○ " },
+                        Style::default().fg(t.info),
+                    ),
+                    Span::styled(
+                        format!("@{}", entry.author()),
+                        Style::default()
+                            .fg(t.ink_secondary)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {} · {}", entry.phrase(), model.clock.short(entry.at())),
+                        Style::default().fg(t.muted),
+                    ),
+                ]),
+                PrTabItem::Discussion(idx),
+            );
+            if !entry.body().trim().is_empty() {
+                let lines = body_lines(
+                    &model.comment_bodies,
+                    entry.body(),
+                    body_layout(out, THREAD_BODY_INDENT),
+                );
+                out.item_text(&lines, THREAD_BODY_INDENT, PrTabItem::Discussion(idx));
             }
         }
     }

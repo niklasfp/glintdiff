@@ -24,6 +24,8 @@ use std::rc::Rc;
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::{FlatTreeRow, flatten_directory_tree};
+use glintdiff_core::providers::PrReviewThread;
+use glintdiff_core::review_threads::{PlacedThread, ThreadPlace};
 use glintdiff_core::store::{AnchorKind, DerivedStatus, DiffSide, ReviewComment};
 use glintdiff_core::{FocusedFileView, ReviewedFileEntry};
 
@@ -50,6 +52,12 @@ pub enum DiffRow {
     /// A comment inside the card of hunk `hunk`: under the line it is anchored to, or, for a
     /// comment on the hunk itself, under the hunk's header.
     LineComment { hunk: usize, comment: usize },
+    /// A pull request thread on the file as a whole, or one that cannot be placed on a line
+    /// (it says why), above the hunks. `thread` indexes [`DiffRows::threads`].
+    FileThread { thread: usize },
+    /// A pull request thread under the line it is on, inside the card of hunk `hunk`.
+    /// `thread` indexes [`DiffRows::threads`].
+    LineThread { hunk: usize, thread: usize },
 }
 
 impl DiffRow {
@@ -57,7 +65,21 @@ impl DiffRow {
     pub fn in_card(self) -> bool {
         matches!(
             self,
-            Self::HunkHeader { .. } | Self::Line { .. } | Self::LineComment { .. }
+            Self::HunkHeader { .. }
+                | Self::Line { .. }
+                | Self::LineComment { .. }
+                | Self::LineThread { .. }
+        )
+    }
+
+    /// Whether the row is a comment card: a comment of the reviewer's or a thread from GitHub.
+    pub fn is_card(self) -> bool {
+        matches!(
+            self,
+            Self::FileComment { .. }
+                | Self::LineComment { .. }
+                | Self::FileThread { .. }
+                | Self::LineThread { .. }
         )
     }
 
@@ -65,7 +87,10 @@ impl DiffRow {
     pub fn starts_block(self) -> bool {
         matches!(
             self,
-            Self::FileComment { .. } | Self::Gap { .. } | Self::HunkHeader { .. }
+            Self::FileComment { .. }
+                | Self::FileThread { .. }
+                | Self::Gap { .. }
+                | Self::HunkHeader { .. }
         )
     }
 }
@@ -96,6 +121,11 @@ pub struct DiffRows {
     /// same changed lines have one hash, and the comment is under each. `n` counts the hunks
     /// above that show it. By row.
     repeats: Vec<(usize, usize)>,
+    /// The pull request threads of the file the rows show, with their places; the thread
+    /// rows index it. A thread is shown once.
+    threads: Vec<PlacedThread>,
+    /// The host's id of each of `threads`, for the rows' keys.
+    thread_ids: Vec<String>,
 }
 
 impl DiffRows {
@@ -106,17 +136,51 @@ impl DiffRows {
             old_lines: Vec::new(),
             new_lines: Vec::new(),
             repeats: Vec::new(),
+            threads: Vec::new(),
+            thread_ids: Vec::new(),
         }
     }
 
-    /// The rows of `focused` in `layout`.
+    /// The rows of `focused` in `layout`, without pull request threads.
     pub fn build(focused: Option<&FocusedFileView>, layout: DiffLayoutMode) -> Self {
+        Self::build_with_threads(focused, layout, &[], &[])
+    }
+
+    /// The rows of `focused` in `layout`, with `threads`, the pull request's threads placed in
+    /// the file's diff (`review_threads::placed_in_file`); `all` is the pull request's threads,
+    /// which they index. A thread on a line goes under it after the reviewer's comments there;
+    /// one on the file, or one that has no line in the diff, goes above the hunks after the
+    /// file's comments.
+    pub fn build_with_threads(
+        focused: Option<&FocusedFileView>,
+        layout: DiffLayoutMode,
+        threads: &[PlacedThread],
+        all: &[PrReviewThread],
+    ) -> Self {
         let mut out = Self::empty(layout);
         let Some(focused) = focused else {
             return out;
         };
         if focused.has_no_lines() {
             return out;
+        }
+        let mut threads_on_old: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut threads_on_new: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut file_threads: Vec<usize> = Vec::new();
+        for placed in threads {
+            let Some(thread) = all.get(placed.index) else {
+                continue;
+            };
+            let at = out.threads.len();
+            out.threads.push(*placed);
+            out.thread_ids.push(thread.id.clone());
+            match placed.place {
+                ThreadPlace::Line { side, line } => match side {
+                    DiffSide::Old => threads_on_old.entry(line).or_default().push(at),
+                    DiffSide::New => threads_on_new.entry(line).or_default().push(at),
+                },
+                ThreadPlace::File | ThreadPlace::Unplaced(_) => file_threads.push(at),
+            }
         }
 
         // The comments under a line or a hunk's header, found once instead of once per row.
@@ -148,6 +212,11 @@ impl DiffRows {
                 AnchorKind::Branch => {}
             }
         }
+        out.rows.extend(
+            file_threads
+                .into_iter()
+                .map(|thread| DiffRow::FileThread { thread }),
+        );
 
         for (hunk_index, hunk) in focused.diff.hunks.iter().enumerate() {
             if hunk.hidden_before > 0 {
@@ -212,6 +281,19 @@ impl DiffRows {
                         hunk: hunk_index,
                         comment,
                     }));
+                let mut thread_rows: Vec<usize> = Vec::new();
+                if let Some(found) = old.and_then(|n| threads_on_old.remove(&n)) {
+                    thread_rows.extend(found);
+                }
+                if let Some(found) = new.and_then(|n| threads_on_new.remove(&n)) {
+                    thread_rows.extend(found);
+                }
+                thread_rows.sort_unstable();
+                out.rows
+                    .extend(thread_rows.into_iter().map(|thread| DiffRow::LineThread {
+                        hunk: hunk_index,
+                        thread,
+                    }));
             }
         }
         if focused.diff.hidden_after > 0 {
@@ -253,7 +335,9 @@ impl DiffRows {
         self.get(row).is_some_and(DiffRow::in_card)
             && !matches!(
                 self.get(row + 1),
-                Some(DiffRow::Line { .. } | DiffRow::LineComment { .. })
+                Some(
+                    DiffRow::Line { .. } | DiffRow::LineComment { .. } | DiffRow::LineThread { .. }
+                )
             )
     }
 
@@ -335,8 +419,9 @@ impl DiffRows {
         match self.get(row)? {
             DiffRow::HunkHeader { hunk }
             | DiffRow::Line { hunk, .. }
-            | DiffRow::LineComment { hunk, .. } => Some(hunk),
-            DiffRow::FileComment { .. } | DiffRow::Gap { .. } => None,
+            | DiffRow::LineComment { hunk, .. }
+            | DiffRow::LineThread { hunk, .. } => Some(hunk),
+            DiffRow::FileComment { .. } | DiffRow::FileThread { .. } | DiffRow::Gap { .. } => None,
         }
     }
 
@@ -429,7 +514,14 @@ impl DiffRows {
             Some(c) => format!("diff-comment-{}", c.id),
             None => format!("diff-comment-at-{row}"),
         };
+        let thread_key = |thread: usize| match self.thread_ids.get(thread) {
+            Some(id) => format!("diff-thread-{id}"),
+            None => format!("diff-thread-at-{row}"),
+        };
         match self.get(row) {
+            Some(DiffRow::FileThread { thread } | DiffRow::LineThread { thread, .. }) => {
+                thread_key(thread)
+            }
             Some(DiffRow::FileComment { comment }) => comment_key(comment),
             Some(DiffRow::LineComment { comment, .. }) => {
                 // A comment on a hunk has a row under every hunk with that hash: the rows
@@ -511,6 +603,29 @@ fn side_tag(side: DiffSide) -> &'static str {
     match side {
         DiffSide::Old => "old",
         DiffSide::New => "new",
+    }
+}
+
+impl DiffRows {
+    /// The pull request thread a row shows, when the row is a thread: where it is in the pull
+    /// request's threads, and where it was placed.
+    pub fn thread_of_row(&self, row: DiffRow) -> Option<PlacedThread> {
+        match row {
+            DiffRow::FileThread { thread } | DiffRow::LineThread { thread, .. } => {
+                self.threads.get(thread).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// The host's id of the thread a row shows.
+    pub fn thread_id_of_row(&self, row: DiffRow) -> Option<&str> {
+        match row {
+            DiffRow::FileThread { thread } | DiffRow::LineThread { thread, .. } => {
+                self.thread_ids.get(thread).map(String::as_str)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1117,7 +1232,15 @@ impl AppState {
         self.rows.diff.get(
             key,
             &self.rows.builds,
-            || DiffRows::build(self.focused.as_ref(), self.diff_layout),
+            || {
+                let threads = self.threads_in_pane();
+                DiffRows::build_with_threads(
+                    self.focused.as_ref(),
+                    self.diff_layout,
+                    &threads,
+                    self.pr_threads(),
+                )
+            },
             |held, fresh| held == fresh,
         )
     }

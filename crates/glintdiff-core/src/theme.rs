@@ -204,6 +204,10 @@ pub struct DiffPalette {
     /// The outline of a comment card in the diff, one colour for every label: at least 3:1
     /// against the background of the pane, so a card stands out in every theme.
     pub comment_border: Rgb,
+    /// The outline of the card of a pull request thread from GitHub: at least 3:1 against the
+    /// background of the pane, like `comment_border`, and another colour than it, so the
+    /// host's comments are told from the reviewer's own at a glance.
+    pub github_border: Rgb,
     pub cursor_bg: Rgb,
 }
 
@@ -425,6 +429,7 @@ impl Theme {
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x252438),
                 comment_border: Rgb::from_hex(0x676878),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0x2c3448),
             },
             status: StatusPalette {
@@ -494,6 +499,7 @@ impl Theme {
             hunk_fg: theme.chrome.info,
             comment_bg: Rgb::from_hex(0x15141f),
             comment_border: Rgb::from_hex(0x595a64),
+            github_border: theme.chrome.accent,
             cursor_bg: Rgb::from_hex(0x232c3d),
         };
         theme
@@ -538,6 +544,7 @@ impl Theme {
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xf3f0ff),
                 comment_border: Rgb::from_hex(0x92929d),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0xdbe8fc),
             },
             status: StatusPalette {
@@ -616,6 +623,7 @@ impl Theme {
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x1e1b38),
                 comment_border: chrome.border,
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0x1f4b82),
             },
             status: StatusPalette {
@@ -694,6 +702,7 @@ impl Theme {
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xede7ff),
                 comment_border: chrome.border,
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0xb6d7ff),
             },
             status: StatusPalette {
@@ -773,6 +782,7 @@ impl Theme {
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x2a2135),
                 comment_border: Rgb::from_hex(0x696575),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0x2d3a52),
             },
             status: StatusPalette {
@@ -851,6 +861,7 @@ impl Theme {
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xf8edf5),
                 comment_border: Rgb::from_hex(0x97939a),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0xd6ebff),
             },
             status: StatusPalette {
@@ -929,6 +940,7 @@ impl Theme {
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x2a263f),
                 comment_border: Rgb::from_hex(0x686984),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0x313244),
             },
             status: StatusPalette {
@@ -1007,6 +1019,7 @@ impl Theme {
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xe8e2f5),
                 comment_border: Rgb::from_hex(0x8988a0),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0xd1dff8),
             },
             status: StatusPalette {
@@ -1085,6 +1098,7 @@ impl Theme {
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x24233b),
                 comment_border: Rgb::from_hex(0x626685),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0x292e42),
             },
             status: StatusPalette {
@@ -1163,6 +1177,7 @@ impl Theme {
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0x383649),
                 comment_border: Rgb::from_hex(0x7c7c8a),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0x434c5e),
             },
             status: StatusPalette {
@@ -1241,6 +1256,7 @@ impl Theme {
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0x382c36),
                 comment_border: Rgb::from_hex(0x7c6f65),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0x3c3836),
             },
             status: StatusPalette {
@@ -1319,6 +1335,7 @@ impl Theme {
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x352c4a),
                 comment_border: Rgb::from_hex(0x777183),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0x44475a),
             },
             status: StatusPalette {
@@ -1397,6 +1414,7 @@ impl Theme {
                 hunk_fg: chrome.info,
                 comment_bg: Rgb::from_hex(0x15364d),
                 comment_border: Rgb::from_hex(0x5d737d),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0x0f4c63),
             },
             status: StatusPalette {
@@ -1475,6 +1493,7 @@ impl Theme {
                 hunk_fg: chrome.accent,
                 comment_bg: Rgb::from_hex(0xece6f2),
                 comment_border: Rgb::from_hex(0x839199),
+                github_border: chrome.accent,
                 cursor_bg: Rgb::from_hex(0xd3e6f2),
             },
             status: StatusPalette {
@@ -1665,6 +1684,7 @@ pub struct DiffPaletteOverride {
     pub hunk_fg: Option<Rgb>,
     pub comment_bg: Option<Rgb>,
     pub comment_border: Option<Rgb>,
+    pub github_border: Option<Rgb>,
     pub cursor_bg: Option<Rgb>,
 }
 
@@ -1699,6 +1719,9 @@ impl DiffPaletteOverride {
         }
         if let Some(v) = self.comment_border {
             dst.comment_border = v;
+        }
+        if let Some(v) = self.github_border {
+            dst.github_border = v;
         }
         if let Some(v) = self.cursor_bg {
             dst.cursor_bg = v;
@@ -2020,6 +2043,10 @@ impl ThemeRegistry {
         // than one picked for a preset's background.
         if ov.extends.is_none() && ov.diff.comment_border.is_none() && base_id != id {
             theme.diff.comment_border = theme.chrome.border;
+        }
+        // And for the outline of GitHub's threads: the theme's own accent.
+        if ov.extends.is_none() && ov.diff.github_border.is_none() && base_id != id {
+            theme.diff.github_border = theme.chrome.accent;
         }
         theme.id = id.to_string();
         if ov.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
@@ -2559,6 +2586,56 @@ security = "#aa00aa"
                 "{id}: comment border against the background is {ratio:.2}, below 3:1"
             );
         }
+    }
+
+    #[test]
+    fn github_threads_have_an_outline_of_their_own_that_stands_out_in_every_builtin_preset() {
+        let reg = ThemeRegistry::builtin();
+        for &id in BUILTIN_THEME_IDS {
+            let theme = &reg.resolve(id, true, None).theme;
+            let ratio = theme.diff.github_border.contrast_ratio(theme.chrome.bg);
+            assert!(
+                ratio >= 3.0,
+                "{id}: GitHub border against the background is {ratio:.2}, below 3:1"
+            );
+            assert_ne!(
+                theme.diff.github_border, theme.diff.comment_border,
+                "{id}: GitHub threads and own comments share an outline"
+            );
+        }
+    }
+
+    #[test]
+    fn a_theme_of_its_own_outlines_github_threads_in_its_accent() {
+        let mut reg = ThemeRegistry::builtin();
+        let ov: ThemeOverride = toml::from_str(
+            r##"
+[chrome]
+accent = "#123456"
+"##,
+        )
+        .unwrap();
+        reg.register_override("mine", &ov);
+        assert_eq!(
+            reg.resolve("mine", true, None).theme.diff.github_border,
+            Rgb::from_hex(0x123456)
+        );
+        let ov: ThemeOverride = toml::from_str(
+            r##"
+extends = "light"
+[diff]
+github_border = "#654321"
+"##,
+        )
+        .unwrap();
+        reg.register_override("mine-light", &ov);
+        assert_eq!(
+            reg.resolve("mine-light", true, None)
+                .theme
+                .diff
+                .github_border,
+            Rgb::from_hex(0x654321)
+        );
     }
 
     #[test]

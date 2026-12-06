@@ -14,6 +14,8 @@
 
 use glintdiff_core::comment_fold;
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
+use glintdiff_core::providers::PrReviewThread;
+use glintdiff_core::review_threads::{self, CommentItem, CommentKey};
 use glintdiff_core::store::{CommentState, ReviewComment};
 use rune::{Cursor, El, Tx, col, row, text};
 use rune_kit::Kit;
@@ -30,22 +32,56 @@ pub fn comment_card_key(id: i64) -> String {
     format!("comment-card-{id}")
 }
 
+/// The key of the card of an entry of the Comments tab.
+pub fn entry_card_key(key: &CommentKey) -> String {
+    match key {
+        CommentKey::Local(id) => comment_card_key(*id),
+        CommentKey::GitHub(id) => crate::github_ui::thread_card_key(id),
+    }
+}
+
 impl AppState {
-    /// The index in `all_comments` of the comment the tab's cursor is on: the one it was put
-    /// on while the list still has it, else the first.
+    /// The index in [`AppState::comment_entries`] of the entry the tab's cursor is on: the
+    /// one it was put on while the list still has it, else the first.
     pub fn comment_cursor_index(&self) -> Option<usize> {
-        if self.all_comments.is_empty() {
+        self.cursor_index_in(&self.comment_entries())
+    }
+
+    /// The index of the cursor's entry among `entries`, the tab's list as it was worked out.
+    fn cursor_index_in(&self, entries: &[CommentItem<'_>]) -> Option<usize> {
+        if entries.is_empty() {
             return None;
         }
-        let kept = self
-            .comment_cursor
-            .and_then(|id| self.all_comments.iter().position(|c| c.id == id));
+        let kept = self.comment_cursor.as_ref().and_then(|key| {
+            entries
+                .iter()
+                .position(|e| e.key(&self.all_comments).as_ref() == Some(key))
+        });
         Some(kept.unwrap_or(0))
     }
 
-    /// The comment the tab's cursor is on.
+    /// What the tab's cursor is on.
+    pub fn cursor_entry(&self) -> Option<CommentKey> {
+        let at = self.comment_cursor_index()?;
+        self.comment_entries().get(at)?.key(&self.all_comments)
+    }
+
+    /// The reviewer's comment the tab's cursor is on; none on a GitHub thread.
     pub fn cursor_comment(&self) -> Option<&ReviewComment> {
-        self.all_comments.get(self.comment_cursor_index()?)
+        match self.cursor_entry()? {
+            CommentKey::Local(id) => self.all_comments.iter().find(|c| c.id == id),
+            CommentKey::GitHub(_) => None,
+        }
+    }
+
+    /// Says that a key which changes a comment does not change a GitHub thread, when the
+    /// cursor is on one. Returns whether it was.
+    fn cursor_on_github(&mut self) -> bool {
+        let on = matches!(self.cursor_entry(), Some(CommentKey::GitHub(_)));
+        if on {
+            self.status_message = Some(review_threads::ON_GITHUB_MESSAGE.to_string());
+        }
+        on
     }
 
     /// A key of the Comments tab while the side panel has the keyboard. Returns whether the
@@ -54,11 +90,20 @@ impl AppState {
         let Some(at) = self.comment_cursor_index() else {
             return !matches!(step, Move::Right);
         };
-        let last = self.all_comments.len() - 1;
+        let keys: Vec<CommentKey> = self
+            .comment_entries()
+            .iter()
+            .filter_map(|e| e.key(&self.all_comments))
+            .collect();
+        let Some(last) = keys.len().checked_sub(1) else {
+            return true;
+        };
         let to = match step {
             Move::Activate => {
-                let id = self.all_comments[at].id;
-                self.jump_to_comment(id, Some(tx));
+                match keys[at.min(last)].clone() {
+                    CommentKey::Local(id) => self.jump_to_comment(id, Some(tx)),
+                    CommentKey::GitHub(id) => self.jump_to_thread(&id, Some(tx)),
+                }
                 return true;
             }
             Move::Right | Move::Left => return false,
@@ -69,9 +114,15 @@ impl AppState {
                 at.saturating_add_signed(delta).min(last)
             }
         };
-        let id = self.all_comments[to].id;
-        self.comment_cursor = Some(id);
-        tx.scroll_into_view_in(SIDE_PANEL_SCROLL_KEY, comment_card_key(id));
+        let key = keys[to].clone();
+        // The first entry brings the filter chips above it along.
+        let shown = if to == 0 && self.github_thread_count() > 0 {
+            "comment-filter".to_string()
+        } else {
+            entry_card_key(&key)
+        };
+        tx.scroll_into_view_in(SIDE_PANEL_SCROLL_KEY, shown);
+        self.comment_cursor = Some(key);
         true
     }
 
@@ -82,7 +133,7 @@ impl AppState {
         let Some(comment) = self.all_comments.iter().find(|c| c.id == id).cloned() else {
             return;
         };
-        self.comment_cursor = Some(id);
+        self.comment_cursor = Some(CommentKey::Local(id));
         let Some(path) = Anchor::of(&comment).path().map(str::to_string) else {
             self.status_message = Some(comment_location::BRANCH_COMMENT_MESSAGE.to_string());
             return;
@@ -97,6 +148,9 @@ impl AppState {
 
     /// `R` in the Comments tab: resolves the comment under the cursor (the reviewer's action).
     pub fn resolve_cursor_comment(&mut self) {
+        if self.cursor_on_github() {
+            return;
+        }
         if let Some(c) = self.cursor_comment()
             && c.state != CommentState::Resolved
         {
@@ -126,8 +180,9 @@ impl AppState {
     /// `z` in the Comments tab: folds or opens the card of the comment under the cursor in
     /// the diff.
     pub fn fold_cursor_comment(&mut self) {
-        match self.cursor_comment().map(|c| c.id) {
-            Some(id) => self.toggle_comment_fold(id),
+        match self.cursor_entry() {
+            Some(CommentKey::Local(id)) => self.toggle_comment_fold(id),
+            Some(CommentKey::GitHub(id)) => self.toggle_thread_fold(&id),
             None => self.status_message = Some(FOLD_KEY_HINT.to_string()),
         }
     }
@@ -152,28 +207,44 @@ impl AppState {
             rows.rows()
                 .iter()
                 .skip(row + 1)
-                .map_while(|r| match r {
-                    crate::rows::DiffRow::LineComment { comment, .. } => Some(*comment),
-                    _ => None,
-                })
-                .collect::<Vec<usize>>()
+                .take_while(|r| r.is_card())
+                .copied()
+                .collect::<Vec<crate::rows::DiffRow>>()
         };
-        let mut at = cards_after(row);
+        let mut cards = cards_after(row);
         if let Some(hunk) = rows.hunk_at(row)
             && rows.first_line_of_hunk(hunk) == Some(row)
             && let Some(header) = rows.hunk_header_row(hunk)
         {
-            at.extend(cards_after(header));
+            cards.extend(cards_after(header));
         }
+        let at: Vec<usize> = cards
+            .iter()
+            .filter_map(|r| match r {
+                crate::rows::DiffRow::LineComment { comment, .. } => Some(*comment),
+                _ => None,
+            })
+            .collect();
+        let threads: Vec<PrReviewThread> = cards
+            .iter()
+            .filter_map(|r| rows.thread_of_row(*r))
+            .filter_map(|placed| self.pr_threads().get(placed.index).cloned())
+            .collect();
         let under: Vec<&ReviewComment> = at
             .iter()
             .filter_map(|&index| focused.comments.get(index))
             .collect();
-        if under.is_empty() {
+        if under.is_empty() && threads.is_empty() {
             self.status_message = Some(FOLD_KEY_HINT.to_string());
             return;
         }
-        let fold = !under.iter().all(|c| comment_fold::is_folded(c));
+        let fold = !(under.iter().all(|c| comment_fold::is_folded(c))
+            && threads.iter().all(|t| self.thread_folds.is_folded(t)));
+        for thread in &threads {
+            if self.thread_folds.is_folded(thread) != fold {
+                self.thread_folds.toggle(thread);
+            }
+        }
         let changes: Vec<(i64, Option<bool>)> = under
             .iter()
             .map(|c| {
@@ -210,6 +281,9 @@ impl AppState {
 
     /// `U` in the Comments tab: edits the comment under the cursor.
     pub fn edit_cursor_comment(&mut self) {
+        if self.cursor_on_github() {
+            return;
+        }
         match self.cursor_comment().map(|c| c.id) {
             Some(id) => self.open_comment_editor(id),
             None => {
@@ -221,6 +295,9 @@ impl AppState {
 
     /// `o` in the Comments tab: reopens the comment under the cursor.
     pub fn reopen_cursor_comment(&mut self) {
+        if self.cursor_on_github() {
+            return;
+        }
         if let Some(c) = self.cursor_comment()
             && c.state != CommentState::Open
         {
@@ -229,33 +306,10 @@ impl AppState {
         }
     }
 
-    /// Goes to the pull request thread `id` of the `PR & Jira` tab: its line in the diff, when
-    /// its file is among the review's changes and the file has that line. A thread on a file
-    /// as a whole opens the file. Otherwise the status line says why nothing moved: a remote
-    /// thread's place is never guessed.
+    /// Goes to the pull request thread `id` of the `PR & Jira` tab, as the Comments tab does
+    /// ([`AppState::jump_to_thread`]).
     pub fn jump_to_pr_thread(&mut self, id: &str, tx: Option<&mut Tx>) {
-        let Some(thread) = self
-            .external
-            .pull_request
-            .as_ref()
-            .and_then(|pr| pr.threads.iter().find(|t| t.id == id))
-            .cloned()
-        else {
-            return;
-        };
-        if !self.entries.iter().any(|e| e.stat.path == thread.path) {
-            self.status_message = Some(comment_location::not_in_changes_message(&thread.path));
-            return;
-        }
-        // An outdated thread goes to the line it was written on.
-        match thread.line.or(thread.original_line) {
-            Some(line) => self.navigate_to_line_in_diff(thread.path, line, thread.side, tx),
-            None => {
-                self.select_file(&thread.path);
-                self.status_message =
-                    Some(comment_location::thread_without_line_message(&thread.path));
-            }
-        }
+        self.jump_to_thread(id, tx);
     }
 }
 
@@ -267,18 +321,28 @@ fn path_chars(width: f32, size: f32) -> usize {
     ((room / (size * 0.58).max(1.0)) as usize).max(12)
 }
 
-/// The Comments tab: the cards, each under the line that says where its comment is.
+/// The Comments tab: the filter chips when the review has threads from GitHub, then the
+/// cards, each under the line that says where its comment or thread is.
 pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let mut list = col().key("comments-list").w_full().gap(6.0);
-    if s.all_comments.is_empty() {
+    // Worked out once for the frame: the chips, the cards and the cursor all read it.
+    let comments = s.comment_list();
+    if let Some(chips) = crate::github_ui::render_filter_chips(s, &comments, theme, kit) {
+        list = list.child(chips);
+    }
+    let entries = &comments.items;
+    if entries.is_empty() {
+        // Without GitHub threads the filter is All, and this says the review has no comments.
         return list.child(
-            text("No review comments yet. Press c to add one.")
+            text(comments.filter.empty_sentence())
+                .key("comments-empty")
+                .wrap()
                 .font(theme.small(kit))
                 .color(theme.muted),
         );
     }
     let syn = crate::syntax::syntax_theme(theme, kit);
-    let cursor = s.comment_cursor_index();
+    let cursor = s.cursor_index_in(entries);
     let panel_has_keys = s.focused_pane() == glintdiff_core::focus::FocusPane::Inspector;
     let mono = theme.mono_small(kit);
     let budget = path_chars(s.inspector_width, mono.size);
@@ -286,84 +350,151 @@ pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let changed: std::collections::HashSet<&str> =
         s.entries.iter().map(|e| e.stat.path.as_str()).collect();
     let in_changes = |p: &str| changed.contains(p);
-    for (index, c) in s.all_comments.iter().enumerate() {
-        let id = c.id;
-        let anchor = Anchor::of(c);
-        let outdated = comment_location::anchor_state(c, in_changes) == AnchorState::NotInChanges;
-        // The place and the mark keep their room; the path gives way, from the left.
-        // The place is in the proportional font, narrower than the path's.
-        let beside = (anchor.place().chars().count() + if outdated { 17 } else { 0 }) * 4 / 5 + 2;
-        let file_name = anchor
-            .path()
-            .map_or(0, |p| p.rsplit('/').next().unwrap_or(p).chars().count() + 2);
-        let room = budget.saturating_sub(beside).max(file_name);
-        let mut location = row()
-            .key(format!("comment-location-{id}"))
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .center_y();
-        if let Some(path) = anchor.path() {
-            location = location.child(
-                col().min_w(0.0).shrink().clip_rounded(0.0).child(
-                    text(comment_location::shorten_path(path, room).into_owned())
-                        .truncate()
-                        .font(mono)
-                        .color(if outdated { theme.muted } else { theme.accent }),
-                ),
-            );
-        }
-        location = location.child(
-            text(anchor.place())
-                .font(theme.small(kit))
-                .color(theme.muted),
-        );
-        if outdated {
-            location = location.child(
-                text("not in this diff")
-                    .key(format!("comment-outdated-{id}"))
-                    .font(theme.small(kit))
-                    .color(theme.warn),
-            );
-        }
+    for (index, entry) in entries.iter().enumerate() {
         let selected = cursor == Some(index);
         let ring = match (selected, panel_has_keys) {
             (true, true) => theme.border_focus,
             (true, false) => theme.accent.alpha(0.5),
             (false, _) => theme.border_subtle,
         };
-        let card = col()
-            .key(comment_card_key(id))
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .padding(4.0)
-            .radius(6.0)
-            .border(if selected { 2.0 } else { 1.0 }, ring)
-            .fill(if selected {
-                theme.selected_bg
-            } else {
-                theme.panel
-            })
-            .cursor(Cursor::Pointer)
-            .on_background_press_tx(move |st: &mut AppState, tx: &mut Tx| {
-                // An id is one of the repository the card was drawn for.
-                if st.acts_on_drawn_repository() {
-                    st.jump_to_comment(id, Some(tx));
+        let frame = |key: String| {
+            col()
+                .key(key)
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .padding(4.0)
+                .radius(6.0)
+                .border(if selected { 2.0 } else { 1.0 }, ring)
+                .fill(if selected {
+                    theme.selected_bg
+                } else {
+                    theme.panel
+                })
+                .cursor(Cursor::Pointer)
+        };
+        let card = match entry {
+            CommentItem::Local(at) => {
+                let Some(c) = s.all_comments.get(*at) else {
+                    continue;
+                };
+                let id = c.id;
+                frame(comment_card_key(id))
+                    .on_background_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                        // An id is one of the repository the card was drawn for.
+                        if st.acts_on_drawn_repository() {
+                            st.jump_to_comment(id, Some(tx));
+                        }
+                    })
+                    .child(comment_location_row(c, budget, &in_changes, theme, kit))
+                    .child(crate::views::render_inline_comment_card(
+                        s,
+                        c,
+                        theme,
+                        kit,
+                        &syn,
+                        crate::views::CardPlace::CommentsTab,
+                    ))
+            }
+            CommentItem::GitHub(shown) => {
+                let thread = shown.thread;
+                let id = thread.id.clone();
+                let outdated = !in_changes(&thread.path);
+                let label = review_threads::location_label_within(thread, budget);
+                let mut location = row()
+                    .key(format!("thread-location-{id}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(col().min_w(0.0).shrink().clip_rounded(0.0).child(
+                        text(label).truncate().font(mono).color(if outdated {
+                            theme.muted
+                        } else {
+                            theme.accent
+                        }),
+                    ));
+                if outdated {
+                    location = location.child(
+                        text("not in this diff")
+                            .key(format!("thread-not-in-diff-{id}"))
+                            .font(theme.small(kit))
+                            .color(theme.warn),
+                    );
                 }
-            })
-            .child(location)
-            .child(crate::views::render_inline_comment_card(
-                s,
-                c,
-                theme,
-                kit,
-                &syn,
-                crate::views::CardPlace::CommentsTab,
-            ));
+                let jump = id.clone();
+                frame(crate::github_ui::thread_card_key(&id))
+                    .on_background_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                        if st.acts_on_drawn_repository() {
+                            st.jump_to_thread(&jump, Some(tx));
+                        }
+                    })
+                    .child(location)
+                    .child(crate::github_ui::render_thread_card(
+                        s,
+                        *shown,
+                        None,
+                        theme,
+                        kit,
+                        &syn,
+                        crate::views::CardPlace::CommentsTab,
+                    ))
+            }
+        };
         list = list.child(card);
     }
     list
+}
+
+/// The line over a comment's card in the tab: its file, shortened from the left to what the
+/// panel has room for, and its place, marked when its file is not among the changes.
+fn comment_location_row(
+    c: &ReviewComment,
+    budget: usize,
+    in_changes: &dyn Fn(&str) -> bool,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let id = c.id;
+    let anchor = Anchor::of(c);
+    let outdated = comment_location::anchor_state(c, in_changes) == AnchorState::NotInChanges;
+    // The place and the mark keep their room; the path gives way, from the left.
+    // The place is in the proportional font, narrower than the path's.
+    let beside = (anchor.place().chars().count() + if outdated { 17 } else { 0 }) * 4 / 5 + 2;
+    let file_name = anchor
+        .path()
+        .map_or(0, |p| p.rsplit('/').next().unwrap_or(p).chars().count() + 2);
+    let room = budget.saturating_sub(beside).max(file_name);
+    let mut location = row()
+        .key(format!("comment-location-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y();
+    if let Some(path) = anchor.path() {
+        location = location.child(
+            col().min_w(0.0).shrink().clip_rounded(0.0).child(
+                text(comment_location::shorten_path(path, room).into_owned())
+                    .truncate()
+                    .font(theme.mono_small(kit))
+                    .color(if outdated { theme.muted } else { theme.accent }),
+            ),
+        );
+    }
+    location = location.child(
+        text(anchor.place())
+            .font(theme.small(kit))
+            .color(theme.muted),
+    );
+    if outdated {
+        location = location.child(
+            text("not in this diff")
+                .key(format!("comment-outdated-{id}"))
+                .font(theme.small(kit))
+                .color(theme.warn),
+        );
+    }
+    location
 }
 
 /// What `z` says when there is no comment to fold.

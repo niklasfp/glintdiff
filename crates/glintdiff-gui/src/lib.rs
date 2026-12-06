@@ -13,6 +13,7 @@ pub mod crash_ui;
 pub mod description_ui;
 pub mod focus_ui;
 pub mod front_matter_ui;
+pub mod github_ui;
 pub mod links_ui;
 pub mod login_env;
 pub mod markdown_ui;
@@ -58,6 +59,7 @@ use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippe
 use glintdiff_core::providers::{ExternalReviewContext, PublishDefaults, ReviewVerdict};
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
 use glintdiff_core::references::IssuePin;
+use glintdiff_core::review_threads::{CommentFilter, CommentKey, ThreadFolds};
 use glintdiff_core::store::{
     AnchorKind, CommentEdit, DerivedStatus, DiffSide, EditOutcome, NewComment, ReviewComment,
     ReviewStatus,
@@ -476,9 +478,16 @@ pub struct AppState {
     pub entries: Vec<ReviewedFileEntry>,
     pub summary: ReviewProgressSummary,
     pub all_comments: Vec<ReviewComment>,
-    /// The comment the cursor of the Comments tab is on, by id: it stays on its comment
-    /// when the list is loaded again, and is dropped with the review it belongs to.
-    pub comment_cursor: Option<i64>,
+    /// The entry the cursor of the Comments tab is on: a comment of the reviewer's by its id,
+    /// or a thread from GitHub by the host's id. It stays on its entry when the list is
+    /// loaded again, and is dropped with the review it belongs to.
+    pub comment_cursor: Option<CommentKey>,
+    /// Which comments the Comments tab lists (`H`, or its chips). For as long as the app
+    /// runs; never stored.
+    pub comment_filter: CommentFilter,
+    /// The cards of GitHub threads the reviewer folded or opened by hand, in memory only and
+    /// forgotten with the review.
+    pub thread_folds: ThreadFolds,
     /// The review's pull request and issues. Set through [`AppState::set_external`], which
     /// also prepares what the PR card draws from it.
     pub external: ExternalReviewContext,
@@ -784,6 +793,8 @@ impl AppState {
             summary: ReviewProgressSummary::default(),
             all_comments: Vec::new(),
             comment_cursor: None,
+            comment_filter: CommentFilter::default(),
+            thread_folds: ThreadFolds::default(),
             external: ExternalReviewContext::default(),
             pr_description: Description::Empty,
             pr_description_document: markdown_ui::Document::default(),
@@ -1180,8 +1191,14 @@ impl AppState {
             };
             self.pr_description_document = description_ui::document_of(&self.pr_description);
         }
+        let threads_changed = self.external.pull_request.as_ref().map(|pr| &pr.threads)
+            != external.pull_request.as_ref().map(|pr| &pr.threads);
         self.external = external;
         self.refresh_comment_bodies();
+        // The threads are rows of the diff in the pane.
+        if threads_changed {
+            self.main_rows_changed();
+        }
     }
 
     /// Prepares the comment, reply and review thread bodies that are shown and not prepared
@@ -1197,14 +1214,12 @@ impl AppState {
             .flat_map(|c| {
                 std::iter::once(c.body.as_str()).chain(c.replies.iter().map(|r| r.body.as_str()))
             })
-            .chain(
-                self.external
-                    .pull_request
+            .chain(self.external.pull_request.iter().flat_map(|pr| {
+                pr.threads
                     .iter()
-                    .flat_map(|pr| pr.threads.iter())
-                    .filter_map(|thread| thread.comments.first())
-                    .map(|c| c.body.as_str()),
-            );
+                    .flat_map(|thread| thread.comments.iter().map(|c| c.body.as_str()))
+                    .chain(pr.discussion_entries().into_iter().map(|e| e.body()))
+            }));
         self.comment_bodies.refresh(
             &self.external.links,
             bodies,
@@ -1935,6 +1950,15 @@ impl AppState {
                 .and_then(|r| rows::comment_of_row(r, focused))
                 .is_some_and(|c| c.id == id)
         })?;
+        Some(self.main_row_key(&rows.key(row, focused)))
+    }
+
+    /// The key of the row of the card of pull request thread `id` in the diff in the pane.
+    pub fn diff_thread_key(&self, id: &str) -> Option<String> {
+        let focused = self.focused.as_ref()?;
+        let rows = self.diff_rows();
+        let row = (0..rows.len())
+            .find(|&row| rows.get(row).and_then(|r| rows.thread_id_of_row(r)) == Some(id))?;
         Some(self.main_row_key(&rows.key(row, focused)))
     }
 
@@ -3179,6 +3203,17 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return s.move_in_focused_pane(step, tx);
     }
 
+    // `H` cycles which comments the Comments tab lists, while the tab is shown.
+    if let Key::Text(t) = &e.key
+        && !cmd
+        && t == "H"
+        && s.inspector_open
+        && s.inspector_tab == InspectorTab::Comments
+    {
+        s.cycle_comment_filter();
+        return true;
+    }
+
     // `R` / `o` resolve and reopen the comment under the cursor of the Comments tab while the
     // side panel has the keyboard; elsewhere `o` switches between diff and source.
     if let Key::Text(t) = &e.key
@@ -3487,6 +3522,40 @@ fn cursor_scene(s: &mut AppState, layout: DiffLayoutMode) {
 }
 
 /// Opens the side panel on the PR tab with every overlay closed, for the scenes that show it.
+/// The canned pull request discussion with its threads moved onto the file in the pane, for
+/// the scenes of GitHub threads: the first open on the file's first changed line, the second
+/// resolved on the file as a whole, the third outdated, written on a line that reads
+/// otherwise now.
+fn github_scene_context(s: &AppState) -> ExternalReviewContext {
+    let mut context = glintdiff_core::providers::sample_discussion_context();
+    let (Some(focused), Some(pr)) = (&s.focused, &mut context.pull_request) else {
+        return context;
+    };
+    let line = first_changed_line_cursor(focused).map_or(1, |(_, line, _)| line);
+    for thread in &mut pr.threads {
+        thread.path = focused.stat.path.clone();
+    }
+    if let Some(open) = pr.threads.get_mut(0) {
+        open.line = Some(line);
+        open.side = DiffSide::New;
+        open.diff_hunk = None;
+    }
+    if let Some(on_file) = pr.threads.get_mut(1) {
+        on_file.line = None;
+        on_file.original_line = None;
+    }
+    context
+}
+
+/// A clock that stands at the time the canned discussion was read, so its times read the
+/// same in every render.
+fn discussion_clock(context: &ExternalReviewContext) -> glintdiff_core::comment_time::Clock {
+    match &context.pull_request {
+        Some(pr) => glintdiff_core::comment_time::Clock::fixed(pr.fetched_at),
+        None => glintdiff_core::comment_time::sample_clock(),
+    }
+}
+
 fn show_pr_tab(s: &mut AppState) {
     s.inspector_open = true;
     s.inspector_tab = InspectorTab::PrAndIssues;
@@ -3664,7 +3733,7 @@ pub const SCENES: &[SceneDef] = &[
             s.all_comments.splice(0..0, comments);
             s.refresh_comment_bodies();
         }
-        s.comment_cursor = s.all_comments.get(1).map(|c| c.id);
+        s.comment_cursor = s.all_comments.get(1).map(|c| CommentKey::Local(c.id));
         s.inspector_open = true;
         s.inspector_tab = InspectorTab::Comments;
         s.focus = FocusPane::Inspector;
@@ -3725,6 +3794,52 @@ pub const SCENES: &[SceneDef] = &[
     ("pr-threads", |s| {
         // A canned pull request with review threads whose bodies are Markdown.
         s.set_external(glintdiff_core::providers::sample_threads_context());
+        show_pr_tab(s);
+    }),
+    ("github-threads", |s| {
+        // The canned discussion with its threads moved onto the file in the pane: one open
+        // under its line, one resolved on the file as a whole, one outdated that has no line
+        // here any more. The last two start folded.
+        s.diff_layout = DiffLayoutMode::SideBySide;
+        let context = github_scene_context(s);
+        s.clock = discussion_clock(&context);
+        s.set_external(context);
+        s.inspector_open = false;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    ("comments-github", |s| {
+        // The Comments tab of the same review: the filter chips, the reviewer's comments and
+        // the threads from GitHub, with the side panel's keyboard and the cursor on a thread.
+        let context = github_scene_context(s);
+        s.clock = discussion_clock(&context);
+        s.set_external(context);
+        s.comment_cursor = Some(CommentKey::GitHub("t1".to_string()));
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Comments;
+        s.focus = FocusPane::Inspector;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+    }),
+    ("pr-discussion", |s| {
+        // A canned pull request with review summaries, a conversation comment and threads, of
+        // which GitHub sent only the first page.
+        let mut context = glintdiff_core::providers::sample_discussion_context();
+        if let Some(pr) = &mut context.pull_request {
+            pr.discussion.cut.threads = true;
+        }
+        s.clock = discussion_clock(&context);
+        s.set_external(context);
         show_pr_tab(s);
     }),
     ("comments-markdown", |s| {
@@ -4309,7 +4424,7 @@ fn comment_edit_scene(s: &mut AppState, composer: bool) {
         s.main_rows_changed();
         s.refresh_comment_bodies();
     }
-    s.comment_cursor = s.all_comments.first().map(|c| c.id);
+    s.comment_cursor = s.all_comments.first().map(|c| CommentKey::Local(c.id));
     s.inspector_open = true;
     s.inspector_tab = InspectorTab::Comments;
     s.focus = FocusPane::Inspector;
@@ -4320,7 +4435,7 @@ fn comment_edit_scene(s: &mut AppState, composer: bool) {
     s.about_open = false;
     s.peek_snippet = None;
     s.def_picker = None;
-    if composer && let Some(id) = s.comment_cursor {
+    if composer && let Some(CommentKey::Local(id)) = s.comment_cursor {
         // A scene sets the state up before its first frame: the repository is the one drawn.
         s.repository_drawn();
         s.open_comment_editor(id);

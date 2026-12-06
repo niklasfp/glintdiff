@@ -15,6 +15,7 @@ use tempfile::TempDir;
 
 use crate::compare_ui::CompareMode;
 use crate::{AppState, DiffLayoutMode, GuiConfig, SCENES, handle_key, view};
+use glintdiff_core::review_threads::CommentKey;
 
 struct Fixture {
     _dir: TempDir,
@@ -1351,7 +1352,7 @@ fn comment_cards_fold_in_the_diff_by_state_and_by_hand() {
     // `z` on the comment in the Comments tab opens its card, and it stays addressed.
     rt.update(|s, _| {
         s.focus = FocusPane::Inspector;
-        s.comment_cursor = Some(id);
+        s.comment_cursor = Some(CommentKey::Local(id));
     });
     window_key(&mut rt, Key::Text("z".into()), plain());
     assert_eq!(count_of_key(&rt, &folded), 0);
@@ -1573,7 +1574,7 @@ fn u_edits_the_comment_under_the_cursor_and_esc_leaves_it_unchanged() {
     let before = rt.state.all_comments[0].clone();
     rt.update(|s, _| {
         s.focus = FocusPane::Inspector;
-        s.comment_cursor = Some(id);
+        s.comment_cursor = Some(CommentKey::Local(id));
     });
     settle_frames(&mut rt);
     window_key(&mut rt, Key::Text("U".into()), shift());
@@ -1668,7 +1669,7 @@ fn a_comment_published_to_github_offers_no_edit_and_says_why() {
     // `U` on it opens nothing, and the status bar says why.
     rt.update(|s, _| {
         s.focus = FocusPane::Inspector;
-        s.comment_cursor = Some(id);
+        s.comment_cursor = Some(CommentKey::Local(id));
     });
     window_key(&mut rt, Key::Text("U".into()), shift());
     assert!(!rt.state.composer_open);
@@ -16559,7 +16560,10 @@ fn a_click_on_a_card_goes_to_its_line_in_another_file_and_the_same_file() {
     assert_eq!(focused_path(&rt.state), Some(LONG));
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 800)));
     assert!(line_and_card_show(&rt, DiffSide::New, 800, ids.long_800));
-    assert_eq!(rt.state.comment_cursor, Some(ids.long_800));
+    assert_eq!(
+        rt.state.comment_cursor,
+        Some(CommentKey::Local(ids.long_800))
+    );
     // It stays where it landed.
     let card = rt.state.diff_comment_key(ids.long_800).unwrap();
     lands_and_stays(&mut rt, crate::preview::DIFF_SCROLL_KEY, &card, "down");
@@ -16652,14 +16656,14 @@ fn the_comments_tab_keys_move_jump_resolve_and_reopen() {
     let order: Vec<i64> = rt.state.all_comments.iter().map(|c| c.id).collect();
     assert_eq!(order.len(), 8);
     text_key(&mut rt, "j");
-    assert_eq!(rt.state.comment_cursor, Some(order[1]));
+    assert_eq!(rt.state.comment_cursor, Some(CommentKey::Local(order[1])));
     text_key(&mut rt, "k");
-    assert_eq!(rt.state.comment_cursor, Some(order[0]));
+    assert_eq!(rt.state.comment_cursor, Some(CommentKey::Local(order[0])));
     text_key(&mut rt, "G");
-    assert_eq!(rt.state.comment_cursor, Some(order[7]));
+    assert_eq!(rt.state.comment_cursor, Some(CommentKey::Local(order[7])));
     text_key(&mut rt, "g");
     text_key(&mut rt, "g");
-    assert_eq!(rt.state.comment_cursor, Some(order[0]));
+    assert_eq!(rt.state.comment_cursor, Some(CommentKey::Local(order[0])));
     // Moving the cursor never moves the main pane.
     assert_eq!(focused_path(&rt.state), Some(WIDE));
 
@@ -16683,7 +16687,7 @@ fn the_comments_tab_keys_move_jump_resolve_and_reopen() {
     );
     assert_eq!(
         rt.state.comment_cursor,
-        Some(ids.long_100),
+        Some(CommentKey::Local(ids.long_100)),
         "the cursor stays on it"
     );
     text_key(&mut rt, "o");
@@ -16819,12 +16823,20 @@ fn pull_request_threads_jump_where_they_map_and_say_why_not() {
     let line = rt.state.diff_line_key(DiffSide::Old, 450);
     assert!(row_is_visible(&rt, crate::preview::DIFF_SCROLL_KEY, &line));
 
-    // A line the file does not have: said, and the cursor stays.
+    // A line the file does not have: said, the cursor stays, and the thread's card is at the
+    // top of the file with the reason.
     rt.update(|s, tx| s.jump_to_pr_thread(&format!("PRRT_{LONG}:9000"), Some(tx)));
     settle_frames(&mut rt);
     assert_eq!(cursor_line(&rt), Some((DiffSide::Old, 450)));
-    let said = rt.state.status_message.clone().unwrap_or_default();
-    assert!(said.contains("Line 9000"), "{said}");
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::review_threads::Unplaced::LineNotInDiff.sentence())
+    );
+    let card = rt
+        .state
+        .diff_thread_key(&format!("PRRT_{LONG}:9000"))
+        .expect("the card of the thread");
+    assert!(row_is_visible(&rt, crate::preview::DIFF_SCROLL_KEY, &card));
 
     // A file that is not among the changes: said, nothing opened.
     rt.update(|s, tx| s.jump_to_pr_thread("PRRT_src/elsewhere.rs:3", Some(tx)));
@@ -16848,10 +16860,388 @@ fn pull_request_threads_jump_where_they_map_and_say_why_not() {
     assert_eq!(focused_path(&rt.state), Some(LONG));
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 800)));
 
-    // An outdated thread: the line it was written on.
+    // An outdated thread without its hunk to compare: not put on the line it was written on,
+    // and the status line says why.
     rt.update(|s, tx| s.jump_to_pr_thread("PRRT_outdated", Some(tx)));
     settle_frames(&mut rt);
-    assert_eq!(cursor_line(&rt), Some((DiffSide::Old, 460)));
+    assert_ne!(cursor_line(&rt), Some((DiffSide::Old, 460)));
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::review_threads::Unplaced::Outdated.sentence())
+    );
+}
+
+/// The threads of a canned pull request on the files of the rows fixture: one open on line
+/// 800 of the long file, one resolved on the wide file as a whole, one outdated on the long
+/// file whose line reads otherwise now, and one on a file that is not among the changes.
+fn github_threads_context(
+    rt: &Runtime<AppState>,
+) -> glintdiff_core::providers::ExternalReviewContext {
+    use chrono::Utc;
+    use glintdiff_core::providers::{PrReviewThread, PrThreadComment, PullRequestInfo};
+
+    let comment = |id: &str, body: &str| PrThreadComment {
+        id: id.into(),
+        author: "reviewer".into(),
+        body: body.into(),
+        created_at: Utc::now(),
+        url: Some(format!(
+            "https://github.com/acme/platform/pull/7#discussion_{id}"
+        )),
+        ..Default::default()
+    };
+    let thread = |id: &str, path: &str, line: Option<u32>| PrReviewThread {
+        id: id.into(),
+        path: path.into(),
+        line,
+        side: DiffSide::New,
+        comments: vec![comment(&format!("{id}-1"), &format!("Remark {id}."))],
+        ..Default::default()
+    };
+    let mut resolved = thread("gh-file", WIDE, None);
+    resolved.is_resolved = true;
+    resolved.comments.push(comment("gh-file-2", "Fixed."));
+    let mut outdated = thread("gh-old", LONG, None);
+    outdated.is_outdated = true;
+    outdated.original_line = Some(100);
+    outdated.diff_hunk = Some("@@ -99,2 +99,2 @@\n line 99 as it was\n+line 100 as it was".into());
+    let mut context = rt.state.external.clone();
+    context.pull_request = Some(PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        url: "https://github.com/acme/platform/pull/7".into(),
+        title: "PROJ-7: Rows".into(),
+        base_ref: "main".into(),
+        head_ref: "feature/proj-7-rows".into(),
+        state: "open".into(),
+        threads: vec![
+            thread("gh-800", LONG, Some(800)),
+            resolved,
+            outdated,
+            thread("gh-gone", "src/elsewhere.rs", Some(3)),
+        ],
+        fetched_at: Utc::now(),
+        ..Default::default()
+    });
+    context
+}
+
+#[test]
+fn github_threads_are_cards_in_the_diff_where_they_are_placed() {
+    use crate::rows::DiffRow;
+
+    let fx = create_rows_fixture(0);
+    let (mut rt, _ids) = comment_jump_runtime(&fx);
+    let context = github_threads_context(&rt);
+    rt.update(|s, _| s.set_external(context));
+    rt.update(|s, tx| s.jump_to_thread("gh-800", Some(tx)));
+    settle_frames(&mut rt);
+    assert_eq!(focused_path(&rt.state), Some(LONG));
+    assert_eq!(cursor_line(&rt), Some((DiffSide::New, 800)));
+
+    // The open thread is under its line, after the reviewer's own card there.
+    let rows = rt.state.diff_rows();
+    let line_row = rows.row_of_line(DiffSide::New, 800).expect("line 800");
+    let after: Vec<DiffRow> = rows.rows()[line_row + 1..]
+        .iter()
+        .copied()
+        .take_while(|r| r.is_card())
+        .collect();
+    assert!(
+        matches!(after.first(), Some(DiffRow::LineComment { .. })),
+        "{after:?}"
+    );
+    let threads: Vec<&str> = after
+        .iter()
+        .filter_map(|r| rows.thread_id_of_row(*r))
+        .collect();
+    assert_eq!(threads, ["gh-800"]);
+    let card = rt.state.diff_thread_key("gh-800").unwrap();
+    assert!(row_is_visible(&rt, crate::preview::DIFF_SCROLL_KEY, &card));
+    assert!(rt.find("thread-github-gh-800").is_some());
+    assert!(
+        rt.find("thread-folded-gh-800").is_none(),
+        "an open thread is whole"
+    );
+
+    // The outdated thread has no line here: above the hunks, folded, with the reason.
+    rt.update(|s, tx| s.jump_to_thread("gh-old", Some(tx)));
+    settle_frames(&mut rt);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::review_threads::Unplaced::Outdated.sentence())
+    );
+    assert_eq!(
+        cursor_line(&rt),
+        Some((DiffSide::New, 800)),
+        "the cursor stays"
+    );
+    assert!(rt.find("thread-unplaced-gh-old").is_some());
+    assert!(rt.find("thread-folded-gh-old").is_some());
+
+    // Its chevron opens it, and opens it only on screen: the rows stay the rows.
+    let before = rt.state.diff_rows();
+    click(&mut rt, "thread-fold-btn-gh-old");
+    settle_frames(&mut rt);
+    assert!(rt.find("thread-folded-gh-old").is_none());
+    assert_eq!(*rt.state.diff_rows(), *before);
+
+    // `z` on line 800 folds the cards under it, the thread's too.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    text_key(&mut rt, "z");
+    settle_frames(&mut rt);
+    assert!(rt.find("thread-folded-gh-800").is_some());
+
+    // The resolved thread on the wide file as a whole: at the top of its diff, folded.
+    rt.update(|s, tx| s.jump_to_thread("gh-file", Some(tx)));
+    settle_frames(&mut rt);
+    assert_eq!(focused_path(&rt.state), Some(WIDE));
+    assert!(matches!(
+        rt.state.diff_rows().rows().first(),
+        Some(DiffRow::FileComment { .. } | DiffRow::FileThread { .. })
+    ));
+    assert!(rt.find("thread-resolved-gh-file").is_some());
+    assert!(rt.find("thread-folded-gh-file").is_some());
+
+    // A thread on a file that is not among the changes moves nothing.
+    rt.update(|s, tx| s.jump_to_thread("gh-gone", Some(tx)));
+    settle_frames(&mut rt);
+    assert_eq!(focused_path(&rt.state), Some(WIDE));
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(said.contains("src/elsewhere.rs"), "{said}");
+}
+
+#[test]
+fn the_comments_tab_lists_github_threads_and_h_picks_which() {
+    use glintdiff_core::review_threads::CommentFilter;
+
+    let fx = create_rows_fixture(0);
+    let (mut rt, _ids) = comment_jump_runtime(&fx);
+    let local = rt.state.all_comments.len();
+    let context = github_threads_context(&rt);
+    rt.update(|s, _| {
+        s.set_external(context);
+        s.inspector_open = true;
+        s.inspector_tab = crate::InspectorTab::Comments;
+    });
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    rest(&mut rt);
+    assert_eq!(rt.state.comment_entries().len(), local + 4);
+    assert!(rt.find("comment-filter-all").is_some());
+    assert_eq!(
+        text_of_key(&rt, "comment-count"),
+        format!("{local} + 4 GitHub")
+    );
+
+    // `H` goes All, Mine, GitHub, All.
+    text_key(&mut rt, "H");
+    assert_eq!(rt.state.comment_filter, CommentFilter::Mine);
+    assert_eq!(rt.state.comment_entries().len(), local);
+    text_key(&mut rt, "H");
+    assert_eq!(rt.state.comment_filter, CommentFilter::GitHub);
+    assert_eq!(rt.state.comment_entries().len(), 4);
+    rest(&mut rt);
+    assert!(rt.find("comment-card-gh-gh-800").is_some());
+    assert!(
+        rt.find(&crate::comments_ui::comment_card_key(
+            rt.state.all_comments[0].id
+        ))
+        .is_none()
+    );
+
+    // The cursor is on a thread: `R` changes nothing and says where a thread is resolved.
+    text_key(&mut rt, "G");
+    let last = rt.state.cursor_entry();
+    assert!(matches!(last, Some(CommentKey::GitHub(_))), "{last:?}");
+    text_key(&mut rt, "R");
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::review_threads::ON_GITHUB_MESSAGE)
+    );
+
+    // `Enter` on the thread on line 800 goes there.
+    text_key(&mut rt, "g");
+    text_key(&mut rt, "g");
+    let first = rt.state.cursor_entry();
+    let Some(CommentKey::GitHub(id)) = first else {
+        panic!("{first:?}");
+    };
+    let line = rt.state.pr_thread(&id).and_then(|t| t.line);
+    press(&mut rt, Key::Enter, plain());
+    settle_frames(&mut rt);
+    if line == Some(800) {
+        assert_eq!(cursor_line(&rt), Some((DiffSide::New, 800)));
+    }
+    assert_eq!(rt.state.comment_cursor, Some(CommentKey::GitHub(id)));
+
+    // A press on a chip picks its filter.
+    click(&mut rt, "comment-filter-all");
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.comment_filter, CommentFilter::All);
+
+    // `H` is the Comments tab's: on another tab it does nothing.
+    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::PrAndIssues);
+    text_key(&mut rt, "H");
+    assert_eq!(rt.state.comment_filter, CommentFilter::All);
+}
+
+#[test]
+fn without_github_threads_h_does_nothing_and_a_filter_picked_before_lists_everything() {
+    use glintdiff_core::review_threads::CommentFilter;
+
+    let fx = create_rows_fixture(0);
+    let (mut rt, _ids) = comment_jump_runtime(&fx);
+    let local = rt.state.all_comments.len();
+    assert!(local > 0);
+    let with_threads = github_threads_context(&rt);
+    let mut without = with_threads.clone();
+    if let Some(pr) = without.pull_request.as_mut() {
+        pr.threads.clear();
+    }
+    rt.update(|s, _| {
+        s.inspector_open = true;
+        s.inspector_tab = crate::InspectorTab::Comments;
+    });
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    rest(&mut rt);
+
+    // No threads: no chips, and `H` picks nothing.
+    assert!(rt.find("comment-filter-all").is_none());
+    text_key(&mut rt, "H");
+    assert_eq!(rt.state.comment_filter, CommentFilter::All);
+
+    // GitHub picked, then a sync without threads: every comment is listed again.
+    rt.update(|s, _| s.set_external(with_threads));
+    text_key(&mut rt, "H");
+    text_key(&mut rt, "H");
+    assert_eq!(rt.state.comment_filter, CommentFilter::GitHub);
+    rt.update(|s, _| s.set_external(without));
+    rest(&mut rt);
+    assert!(rt.find("comment-filter-all").is_none());
+    assert_eq!(rt.state.comment_entries().len(), local);
+    let first = rt.state.all_comments[0].id;
+    assert!(
+        rt.find(&crate::comments_ui::comment_card_key(first))
+            .is_some()
+    );
+
+    // A review without comments says so, not what a filter left out.
+    rt.update(|s, _| s.all_comments.clear());
+    rest(&mut rt);
+    assert_eq!(
+        text_of_key(&rt, "comments-empty"),
+        CommentFilter::All.empty_sentence()
+    );
+}
+
+#[test]
+fn another_review_forgets_the_thread_folds_and_the_filter() {
+    use glintdiff_core::review_threads::{CommentFilter, ThreadFolds};
+
+    let fx = create_rows_fixture(0);
+    let (mut rt, _ids) = comment_jump_runtime(&fx);
+    let context = github_threads_context(&rt);
+    rt.update(|s, _| {
+        s.set_external(context);
+        s.toggle_thread_fold("gh-800");
+        s.set_comment_filter(CommentFilter::GitHub);
+    });
+    assert_ne!(rt.state.thread_folds, ThreadFolds::default());
+    rt.update(|s, _| {
+        s.set_target(DiffTarget::Range {
+            base: "main".into(),
+            head: "feat/rows".into(),
+        })
+    });
+    settle_frames(&mut rt);
+    assert!(rt.state.config.target.range_head().is_some());
+    assert_eq!(rt.state.thread_folds, ThreadFolds::default());
+    assert_eq!(rt.state.comment_filter, CommentFilter::All);
+}
+
+#[test]
+fn a_file_without_lines_shows_its_github_threads_under_its_comments() {
+    use chrono::Utc;
+    use glintdiff_core::providers::{PrReviewThread, PrThreadComment, PullRequestInfo};
+
+    const BINARY: &str = "assets/broken.png";
+    let fx = create_preview_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = false;
+    let own = store_file_comment(&state, BINARY, "Is this file meant to be here?");
+    let mut context = state.external.clone();
+    let thread = |id: &str, line: Option<u32>, url: &str| PrReviewThread {
+        id: id.into(),
+        path: BINARY.into(),
+        line,
+        side: DiffSide::New,
+        comments: vec![PrThreadComment {
+            id: format!("{id}-1"),
+            author: "reviewer".into(),
+            body: "Does this decode?".into(),
+            created_at: Utc::now(),
+            url: Some(url.into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    context.pull_request = Some(PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        url: "https://github.com/acme/platform/pull/7".into(),
+        title: "PROJ-7: Assets".into(),
+        state: "open".into(),
+        threads: vec![
+            thread(
+                "gh-file",
+                None,
+                "https://github.com/acme/platform/pull/7#r1",
+            ),
+            thread("gh-line", Some(3), "javascript:alert(1)"),
+        ],
+        fetched_at: Utc::now(),
+        ..Default::default()
+    });
+    state.refresh_entries();
+    state.select_file(BINARY);
+    let mut rt = window_runtime(state);
+    rt.update(|s, _| s.set_external(context));
+    settle_frames(&mut rt);
+    assert!(rt.state.focused.as_ref().unwrap().has_no_lines());
+
+    // Both threads are under the reviewer's own comment, the one on a line with its reason.
+    let (own_top, _) = span_of_key(&rt, &format!("inline-comment-{own}")).expect("own comment");
+    let (file_top, _) = span_of_key(&rt, "thread-card-gh-file").expect("the file's thread");
+    let (line_top, _) = span_of_key(&rt, "thread-card-gh-line").expect("the line's thread");
+    assert!(own_top < file_top && file_top < line_top);
+    assert!(rt.find("thread-unplaced-gh-line").is_some());
+    // A link only where it is a web address.
+    assert!(rt.find("thread-open-gh-file").is_some());
+    assert!(rt.find("thread-open-gh-line").is_none());
+}
+
+#[test]
+fn the_pr_tab_shows_the_discussion_and_what_it_left_out() {
+    let fx = create_issue_fixture();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    let setup = SCENES
+        .iter()
+        .find(|(scene, _)| *scene == "pr-discussion")
+        .expect("the pr-discussion scene")
+        .1;
+    rt.update(|s, _| setup(s));
+    settle_frames(&mut rt);
+    assert!(rt.find("pr-discussion-note-0").is_some());
+    assert!(rt.find("pr-discussion-0").is_some());
+    assert!(rt.find("pr-discussion-2").is_some());
+    // Every body the tab shows was prepared when the context was set.
+    let pr = rt.state.external.pull_request.clone().unwrap();
+    for entry in pr.discussion_entries() {
+        assert!(rt.state.comment_bodies.get(entry.body()).is_some());
+    }
+    for comment in pr.threads.iter().flat_map(|t| t.comments.iter()) {
+        assert!(rt.state.comment_bodies.get(&comment.body).is_some());
+    }
 }
 
 #[test]

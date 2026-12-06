@@ -177,15 +177,16 @@ A label's colour is its own slot for a system label, then the theme's colour for
 
 ## Comment card colours in themes
 
-A comment card in the diff has a background and an outline, the same for every label. Both are theme colours under `[diff]`, in a theme file, in `[themes.<name>.diff]` and in `[ui.theme_overrides.diff]`:
+A comment card in the diff has a background and an outline, the same for every label, and a review thread from GitHub has an outline of its own. All three are theme colours under `[diff]`, in a theme file, in `[themes.<name>.diff]` and in `[ui.theme_overrides.diff]`:
 
 ```toml
 [diff]
 comment_bg = "#252438"      # the card's background
 comment_border = "#676878"  # the card's outline
+github_border = "#4a7bd0"   # the outline of a review thread from GitHub
 ```
 
-Every built-in theme's `comment_border` has at least 3:1 contrast against the pane's background, so a card stands out in light and dark themes alike. A theme that `extends` another inherits its outline; a theme of its own that sets no `comment_border` outlines cards in its `[chrome] border` colour.
+Every built-in theme's `comment_border` and `github_border` have at least 3:1 contrast against the pane's background, so a card stands out in light and dark themes alike. A theme that `extends` another inherits both outlines; a theme of its own that sets no `comment_border` outlines cards in its `[chrome] border` colour, and one that sets no `github_border` outlines GitHub's threads in its `[chrome] accent` colour.
 
 ## Recent repositories state
 

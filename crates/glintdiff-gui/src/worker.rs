@@ -120,6 +120,10 @@ struct PendingJump {
     /// A jump to this review comment: `line` and `side` are found in the diff of `path` once
     /// it is in the pane, and the comment's card is what is scrolled into view.
     comment: Option<i64>,
+    /// A jump to this pull request thread, by the host's id: its place is found in the diff of
+    /// `path` once it is in the pane (`review_threads::place_in_diff`), and its card is what
+    /// is scrolled into view.
+    thread: Option<String>,
     /// The line is one of the diff of a changed file, also when the file is open in Source
     /// view: a comment and a pull request thread are shown there only. A Source view that
     /// arrives in its place ends the jump.
@@ -950,6 +954,7 @@ impl AppState {
             line,
             side,
             comment: None,
+            thread: None,
             in_diff: false,
         };
         self.start_jump(jump, record_history, tx);
@@ -966,25 +971,22 @@ impl AppState {
             line: 0,
             side: DiffSide::New,
             comment: Some(id),
+            thread: None,
             in_diff: true,
         };
         self.start_jump(jump, true, tx);
     }
 
-    /// Goes to `line` of `side` in the diff of the changed file `path`, as a pull request
-    /// thread does: the diff also when the file is open in Source view.
-    pub(crate) fn navigate_to_line_in_diff(
-        &mut self,
-        path: String,
-        line: u32,
-        side: DiffSide,
-        tx: Option<&mut Tx>,
-    ) {
+    /// Goes to pull request thread `id` on the changed file `path`: the diff of the file, the
+    /// cursor on the thread's line when it has one there and the thread's card in view. A
+    /// thread that has no line in the diff shows its card at the top of the file, saying why.
+    pub(crate) fn navigate_to_thread(&mut self, path: String, id: String, tx: Option<&mut Tx>) {
         let jump = PendingJump {
             path,
-            line,
-            side,
+            line: 0,
+            side: DiffSide::New,
             comment: None,
+            thread: Some(id),
             in_diff: true,
         };
         self.start_jump(jump, true, tx);
@@ -1051,6 +1053,41 @@ impl AppState {
     /// whole file shown, or a hunk the diff does not have, is said in the status line, and
     /// nothing moves.
     fn continue_diff_jump(&mut self, mut jump: PendingJump) {
+        if let Some(id) = jump.thread.clone() {
+            let Some(thread) = self.pr_threads().iter().find(|t| t.id == id).cloned() else {
+                self.status_message =
+                    Some("That thread is not in this pull request any more.".into());
+                return;
+            };
+            let place = self
+                .focused
+                .as_ref()
+                .map(|f| glintdiff_core::review_threads::place_in_diff(&thread, &f.diff));
+            use glintdiff_core::review_threads::{ThreadPlace, Unplaced};
+            match place {
+                Some(ThreadPlace::Line { side, line }) => (jump.side, jump.line) = (side, line),
+                // The line may be inside collapsed context: look again with the whole file.
+                Some(ThreadPlace::Unplaced(Unplaced::LineNotInDiff))
+                    if !self.diff_opts.expand_all_context =>
+                {
+                    self.diff_opts.expand_all_context = true;
+                    let path = jump.path.clone();
+                    self.background.jump = Some(jump);
+                    self.select_file(&path);
+                    return;
+                }
+                other => {
+                    // Its card is above the hunks; the cursor stays where it is.
+                    self.pending_scroll_key = self.diff_thread_key(&id);
+                    self.pending_scroll_then = None;
+                    self.status_message = Some(match other {
+                        Some(ThreadPlace::Unplaced(why)) => why.sentence().to_string(),
+                        _ => comment_location::thread_without_line_message(&jump.path),
+                    });
+                    return;
+                }
+            }
+        }
         if let Some(id) = jump.comment {
             let Some(comment) = self.comment_in_pane(id) else {
                 self.status_message = Some("That comment is not in this review any more.".into());
@@ -1118,10 +1155,15 @@ impl AppState {
         self.highlighted_line = Some((jump.path.clone(), jump.line, jump.side));
         self.active_diff_cursor = Some((jump.side, jump.line, None));
         self.pending_scroll_key = Some(self.diff_line_key(jump.side, jump.line));
-        self.pending_scroll_then = jump.comment.and_then(|id| self.diff_comment_key(id));
-        self.status_message = Some(match jump.comment {
-            Some(_) => format!("The comment on {}:{}", jump.path, jump.line),
-            None => format!("Jumped to {}:{}", jump.path, jump.line),
+        self.pending_scroll_then = match (&jump.comment, &jump.thread) {
+            (Some(id), _) => self.diff_comment_key(*id),
+            (None, Some(id)) => self.diff_thread_key(id),
+            (None, None) => None,
+        };
+        self.status_message = Some(match (&jump.comment, &jump.thread) {
+            (Some(_), _) => format!("The comment on {}:{}", jump.path, jump.line),
+            (None, Some(_)) => format!("The GitHub thread on {}:{}", jump.path, jump.line),
+            (None, None) => format!("Jumped to {}:{}", jump.path, jump.line),
         });
     }
 
@@ -1256,6 +1298,8 @@ impl AppState {
                     // the one it left holds here.
                     if ws.session.id != session.id {
                         self.background.whole_files.review_changed();
+                        self.thread_folds.clear();
+                        self.comment_filter = glintdiff_core::review_threads::CommentFilter::All;
                     }
                     // The worker resolved the review; this workspace follows it.
                     if pending.is_some() || ws.context != *context || ws.session.id != session.id {
@@ -1553,6 +1597,7 @@ impl AppState {
             // Nor is a file the reviewer asked to see whole there asked for here, also when
             // the two reviews share a session.
             self.background.whole_files.review_changed();
+            self.threads_review_changed();
             // The conversation and its drafts belong to the review; a running turn is dropped.
             if let Some(ws) = &self.workspace {
                 self.assistant_runner = glintdiff_core::assistant::AssistantRunner::load(

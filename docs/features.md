@@ -209,6 +209,16 @@ A folded card keeps its label, its state and when it was written, and adds how m
 
 Every card has an outline in one colour for all labels, the theme's `comment_border` ([Configuration](configuration.md#comment-card-colours-in-themes)), so it stands apart from the code around it in light and dark themes alike; in the terminal a card is a box with its heading in the top edge.
 
+### Review threads from GitHub
+
+The review threads of a pull request (see [What is read from GitHub](pull-requests.md#what-is-read-from-github)) are shown where your own comments are, read-only, in both apps:
+
+- **In the diff.** A thread is a card under the line it is on, after your own cards there, with an outline of its own colour, a `GitHub` chip, its author, `Resolved` and `Outdated` chips, its comments and replies with their times, and a link to it on the pull request's page (`Open on GitHub` in the desktop app; in the terminal the `GitHub` word in its heading is the link, where the terminal shows links). A thread on a file as a whole goes at the top of the file's diff. A thread is put on a line only when the last lines of the diff GitHub showed with it (up to four) read the same here: a thread whose line now reads otherwise, an outdated one whose line is gone, or one on a line the diff does not have, goes at the top of the file's diff instead and says why (`Outdated: the line it was written on has changed since, so it is not shown in the diff.`). Its place is never guessed.
+- **Folding.** Resolved and outdated threads start folded to their heading and a line that says how many comments they hold and how the first begins. `z` and the chevron fold and open them as they do your own cards; that choice lasts until the app shows another review and is not stored.
+- **In the `Comments` tab.** The threads are listed after your own comments, by file and line, each under the line that says where it is (`src/lib.rs:12`, `src/lib.rs:17 (outdated)`, `src/lib.rs · file comment`). `H`, or the filter row above the list, lists all comments, only yours (`Mine`) or only GitHub's; the row says how many there are (`3 + 5 GitHub`). The row is there only while the review has threads from GitHub, and another review starts with all comments listed. `Enter` on a thread goes to it as it does for a comment.
+- **Your published comments are shown once.** A comment you published with [Publish](pull-requests.md#publishing-a-review) comes back from GitHub as a thread. When the thread's first comment came in the review you published, on the same file, line and side, and says what your comment says, your card stands for it: the thread is not shown again, and replies to it on GitHub are shown as a thread of replies. A comment edited on GitHub since says something else and is shown twice.
+- **Read-only.** Resolving, reopening, editing or replying to a thread is done on the pull request's page; `R`, `o` and `U` on a thread say so.
+
 ## Crash reports
 
 When the terminal UI (`glintdiff`) or the desktop app (`glintdiff-gui`) panics, it still prints Rust's usual message on stderr, and also saves a crash report on this computer (where: [Configuration](configuration.md#crash-reports)). Nothing is sent by itself.

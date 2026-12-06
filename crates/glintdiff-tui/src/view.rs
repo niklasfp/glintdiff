@@ -14,6 +14,7 @@ use glintdiff_core::comment_time::Clock;
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
+use glintdiff_core::review_threads::{self, CommentFilter, CommentItem, ShownThread};
 use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
 
 use crate::assistant_view::{render_assistant_prompt, render_assistant_tab};
@@ -831,6 +832,112 @@ fn diff_row_line(
             t.comment_bg,
             inner.width,
         ),
+        DiffVisualRow::ThreadHeading { thread, copy_of } => {
+            let mut line = card_outline(
+                render_thread_heading(model, *thread, *copy_of, t),
+                CardEdge::Top,
+                t.github_border,
+                t.comment_bg,
+                inner.width,
+            );
+            // Rows are where they are drawn only while no line above them wraps.
+            if !model.soft_wrap
+                && let Some(thread) = model.pr_threads().get(*thread)
+            {
+                let shown = glintdiff_core::review_threads::ShownThread {
+                    thread,
+                    copy_of: *copy_of,
+                };
+                place_thread_link(model, shown, &mut line, inner.x, row_y);
+            }
+            line
+        }
+        DiffVisualRow::ThreadNote { text } => card_outline(
+            comment_view::fill(
+                Line::from(Span::styled(
+                    format!("    {text}"),
+                    Style::default().fg(t.warn).bg(t.comment_bg),
+                )),
+                Style::default().bg(t.comment_bg),
+                inner.width,
+            ),
+            CardEdge::Side,
+            t.github_border,
+            t.comment_bg,
+            inner.width,
+        ),
+        DiffVisualRow::ThreadAuthor { author, created_at } => card_outline(
+            comment_view::fill(
+                Line::from(vec![
+                    Span::styled("    ↳ ", Style::default().fg(t.muted).bg(t.comment_bg)),
+                    Span::styled(
+                        format!("@{author}"),
+                        Style::default()
+                            .fg(t.ink_secondary)
+                            .bg(t.comment_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" · {}", model.clock.short(*created_at)),
+                        Style::default().fg(t.muted).bg(t.comment_bg),
+                    ),
+                ]),
+                Style::default().bg(t.comment_bg),
+                inner.width,
+            ),
+            CardEdge::Side,
+            t.github_border,
+            t.comment_bg,
+            inner.width,
+        ),
+        DiffVisualRow::ThreadText { body, line, reply } => {
+            let indent = crate::state::thread_body_indent(*reply);
+            let lines = comment_view::body_lines(
+                &model.comment_bodies,
+                body,
+                model.diff_comment_layout(indent),
+            );
+            let background = Style::default().bg(t.comment_bg);
+            match lines.get(*line) {
+                Some(laid_out) => {
+                    if !model.soft_wrap {
+                        for link in &laid_out.links {
+                            let x = inner
+                                .x
+                                .saturating_add(indent as u16)
+                                .saturating_add(link.start);
+                            model.links.place(x, row_y, &link.text, &link.url);
+                        }
+                        model.links.mark_foreign(Rect {
+                            y: row_y,
+                            height: 1,
+                            ..inner
+                        });
+                    }
+                    card_outline(
+                        comment_view::card_line(&laid_out.line, indent, background, inner.width),
+                        CardEdge::Side,
+                        t.github_border,
+                        t.comment_bg,
+                        inner.width,
+                    )
+                }
+                None => card_outline(
+                    Line::default(),
+                    CardEdge::Side,
+                    t.github_border,
+                    t.comment_bg,
+                    inner.width,
+                ),
+            }
+        }
+        DiffVisualRow::ThreadEnd => card_outline(
+            Line::default(),
+            CardEdge::Bottom,
+            t.github_border,
+            t.comment_bg,
+            inner.width,
+        ),
         DiffVisualRow::Notice { text } => Line::from(Span::styled(
             format!(" {text}"),
             Style::default().fg(t.warn),
@@ -1252,6 +1359,83 @@ fn render_inline_comment(comment: &ReviewComment, clock: &Clock, t: &TuiTheme) -
     line
 }
 
+/// The heading of the card of thread `index` of the pull request: `GitHub`, who started it
+/// (or, for the replies to a comment of the reviewer's, who replied first) and when, whether
+/// it is resolved or outdated, and for a folded card what is folded away.
+fn render_thread_heading(
+    model: &AppModel,
+    index: usize,
+    copy_of: Option<i64>,
+    t: &TuiTheme,
+) -> Line<'static> {
+    let bg = t.comment_bg;
+    let Some(thread) = model.pr_threads().get(index) else {
+        return Line::default();
+    };
+    let shown = glintdiff_core::review_threads::ShownThread { thread, copy_of };
+    let folded = model.thread_folds.is_folded(thread);
+    let mut spans = thread_heading_spans(&shown, folded, &model.clock, t);
+    for span in &mut spans {
+        span.style = span.style.bg(bg);
+    }
+    if folded {
+        spans.push(Span::styled(
+            format!(" · {}", shown.folded_line()),
+            Style::default().fg(t.ink_secondary).bg(bg),
+        ));
+    }
+    spans.push(Span::styled(" ", Style::default().bg(bg)));
+    Line::from(spans)
+}
+
+/// The words a thread's heading starts with, in the diff and in the Comments tab: a folded
+/// or open marker, the `GitHub` chip, the author of the first comment it shows and when it
+/// was written, and the `resolved` and `outdated` chips.
+pub(crate) fn thread_heading_spans(
+    shown: &glintdiff_core::review_threads::ShownThread<'_>,
+    folded: bool,
+    clock: &Clock,
+    t: &TuiTheme,
+) -> Vec<Span<'static>> {
+    let thread = shown.thread;
+    let mut spans = vec![
+        Span::styled(
+            if folded { " ▸ " } else { " ● " },
+            Style::default().fg(t.github_border),
+        ),
+        Span::styled(
+            "GitHub",
+            Style::default()
+                .fg(t.github_border)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(first) = shown.comments().first() {
+        let lead = if shown.copy_of.is_some() {
+            " reply by @"
+        } else {
+            " @"
+        };
+        spans.push(Span::styled(
+            format!("{lead}{}", first.author),
+            Style::default()
+                .fg(t.ink_secondary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" · {}", clock.short(first.created_at)),
+            Style::default().fg(t.muted),
+        ));
+    }
+    if thread.is_resolved {
+        spans.push(Span::styled(" resolved", Style::default().fg(t.good)));
+    }
+    if thread.is_outdated {
+        spans.push(Span::styled(" outdated", Style::default().fg(t.warn)));
+    }
+    spans
+}
+
 /// Which part of a comment card's outline a row of the card draws.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CardEdge {
@@ -1261,6 +1445,37 @@ enum CardEdge {
     Side,
     /// The row under the card: `└──────┘`.
     Bottom,
+}
+
+/// Makes the `GitHub` word of a thread's heading, drawn as `line` from cell `x` of row `y`, a
+/// link to the thread on its pull request's page, when GitHub gave an http(s) link to it.
+fn place_thread_link(
+    model: &AppModel,
+    shown: glintdiff_core::review_threads::ShownThread<'_>,
+    line: &mut Line<'static>,
+    x: u16,
+    y: u16,
+) {
+    // The thread's first comment, or, for the replies to a published comment, the first reply.
+    let Some(url) = shown
+        .thread
+        .comments
+        .first()
+        .and_then(|c| c.url.as_deref())
+        .or_else(|| shown.comments().first().and_then(|c| c.url.as_deref()))
+        .filter(|url| glintdiff_core::references::is_http_url(url))
+    else {
+        return;
+    };
+    let mut at = x;
+    for span in &mut line.spans {
+        if span.content == "GitHub" {
+            span.style = span.style.add_modifier(Modifier::UNDERLINED);
+            model.links.place(at, y, "GitHub", url);
+            return;
+        }
+        at = at.saturating_add(unicode_width::UnicodeWidthStr::width(span.content.as_ref()) as u16);
+    }
 }
 
 /// Draws `line` as a row of a comment card's outline, `width` cells wide, in the theme's
@@ -1483,7 +1698,7 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
 const TAB_BODY_INDENT: usize = 3;
 const TAB_REPLY_INDENT: usize = 5;
 
-/// One row of a comment card in the Comments tab.
+/// One row of a card in the Comments tab.
 enum CardRow<'a> {
     Heading(&'a ReviewComment),
     /// Where the comment is, under its heading.
@@ -1494,27 +1709,143 @@ enum CardRow<'a> {
         indent: usize,
     },
     Reply(&'a glintdiff_core::store::CommentReply),
+    /// The heading of a thread from GitHub.
+    ThreadHeading(ShownThread<'a>),
+    /// Where the thread is, under its heading.
+    ThreadLocation(&'a glintdiff_core::providers::PrReviewThread),
+    /// Who wrote a later comment of a thread, and when.
+    ThreadAuthor(&'a glintdiff_core::providers::PrThreadComment),
 }
 
-/// The Comments tab: a card per comment, its heading (tag, state, where it is) the row the
-/// cursor rests on, then its body and its replies as Markdown. Each body was laid out once
-/// for the panel's width; only the rows in view are built.
+/// The rows of the card of `item` in the Comments tab, each body laid out by `count`.
+fn tab_card_rows<'a>(
+    model: &'a AppModel,
+    item: &CommentItem<'a>,
+    count: &dyn Fn(&str, usize) -> usize,
+) -> Vec<CardRow<'a>> {
+    let mut card = Vec::new();
+    let text = |card: &mut Vec<CardRow<'a>>, body: &'a str, indent: usize| {
+        card.extend((0..count(body, indent)).map(|line| CardRow::Text { body, line, indent }));
+    };
+    match item {
+        CommentItem::Local(index) => {
+            let Some(c) = model.all_comments.get(*index) else {
+                return card;
+            };
+            card.push(CardRow::Heading(c));
+            card.push(CardRow::Location(c));
+            text(&mut card, &c.body, TAB_BODY_INDENT);
+            for reply in &c.replies {
+                card.push(CardRow::Reply(reply));
+                text(&mut card, &reply.body, TAB_REPLY_INDENT);
+            }
+        }
+        CommentItem::GitHub(shown) => {
+            card.push(CardRow::ThreadHeading(*shown));
+            card.push(CardRow::ThreadLocation(shown.thread));
+            for (index, comment) in shown.comments().iter().enumerate() {
+                if index > 0 {
+                    card.push(CardRow::ThreadAuthor(comment));
+                }
+                text(
+                    &mut card,
+                    &comment.body,
+                    if index > 0 {
+                        TAB_REPLY_INDENT
+                    } else {
+                        TAB_BODY_INDENT
+                    },
+                );
+            }
+        }
+    }
+    card
+}
+
+/// The filter row of the Comments tab, shown while the review has threads from GitHub: the
+/// three filters, the one in use highlighted and each one clickable, then how many comments
+/// there are of each kind.
+fn render_comment_filters(
+    model: &AppModel,
+    list: &review_threads::CommentList<'_>,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    t: &TuiTheme,
+) {
+    let mut spans = vec![Span::raw(" ")];
+    let mut x = area.x.saturating_add(1);
+    for filter in CommentFilter::ALL {
+        let label = format!(" {} ", filter.label());
+        let width = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+        let right = area.right().min(x.saturating_add(width));
+        if x < right {
+            model.hits.add(
+                Rect {
+                    x,
+                    width: right - x,
+                    ..area
+                },
+                Hit::CommentFilter(filter),
+            );
+        }
+        spans.push(Span::styled(
+            label,
+            if filter == list.filter {
+                t.badge_style()
+            } else {
+                Style::default().fg(t.muted)
+            },
+        ));
+        spans.push(Span::raw(" "));
+        x = x.saturating_add(width + 1);
+    }
+    if let Some(count) = review_threads::count_label(model.all_comments.len(), list.github_threads)
+    {
+        // Said only where the whole of it fits: a cut count reads as another number.
+        let count = format!(" {count}");
+        let width = unicode_width::UnicodeWidthStr::width(count.as_str()) as u16;
+        if x.saturating_add(width) <= area.right() {
+            spans.push(Span::styled(count, Style::default().fg(t.muted)));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(t.panel_style()),
+        area,
+    );
+}
+
+/// The Comments tab: a card per comment of the reviewer's and per thread from GitHub, its
+/// heading (tag or `GitHub`, state, where it is) the row the cursor rests on, then its body
+/// and its replies as Markdown. Each body was laid out once for the panel's width; only the
+/// rows in view are built.
 fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, body: Rect) {
     let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Inspector;
+    // The list is worked out once for the frame, from the fields it reads, so the tab's own
+    // scroll state can still change below.
+    let list = review_threads::comment_list(
+        &model.all_comments,
+        model
+            .external
+            .pull_request
+            .as_ref()
+            .map_or(&[][..], |pr| pr.threads.as_slice()),
+        &model.comment_labels,
+        model.comment_filter,
+    );
+    // The filters take the first row while there is something to filter.
+    let body = if list.github_threads > 0 && body.height > 1 {
+        render_comment_filters(model, &list, frame, Rect { height: 1, ..body }, &t);
+        Rect {
+            y: body.y + 1,
+            height: body.height - 1,
+            ..body
+        }
+    } else {
+        body
+    };
     let viewport = usize::from(body.height);
     if viewport == 0 {
-        return;
-    }
-    if model.all_comments.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                " No comments yet (press c)",
-                Style::default().fg(t.muted),
-            ))
-            .style(t.panel_style()),
-            body,
-        );
         return;
     }
     let layout = |indent: usize| comment_view::BodyLayout {
@@ -1524,18 +1855,29 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
         theme: &t,
         known: &model.external.links,
     };
-    // How many rows each card takes, and where the card under the cursor starts and ends.
-    let rows_of = |c: &ReviewComment| {
-        let text = |body: &str, indent| {
-            comment_view::body_lines(&model.comment_bodies, body, layout(indent)).len()
-        };
-        2 + text(&c.body, TAB_BODY_INDENT)
-            + c.replies
-                .iter()
-                .map(|r| 1 + text(&r.body, TAB_REPLY_INDENT))
-                .sum::<usize>()
+    let count = |text: &str, indent: usize| {
+        comment_view::body_lines(&model.comment_bodies, text, layout(indent)).len()
     };
-    let heights: Vec<usize> = model.all_comments.iter().map(rows_of).collect();
+    // How many rows each card takes, and where the card under the cursor starts and ends.
+    let heights: Vec<usize> = list
+        .items
+        .iter()
+        .map(|item| tab_card_rows(model, item, &count).len())
+        .collect();
+    if heights.is_empty() {
+        let text = if model.all_comments.is_empty() && list.github_threads == 0 {
+            " No comments yet (press c)".to_string()
+        } else {
+            format!(" {}", list.filter.empty_sentence())
+        };
+        frame.render_widget(
+            Paragraph::new(Line::styled(text, Style::default().fg(t.muted)))
+                .wrap(Wrap { trim: false })
+                .style(t.panel_style()),
+            body,
+        );
+        return;
+    }
     let total: usize = heights.iter().sum();
     let cursor = model.inspector_cursor.min(heights.len() - 1);
     let card_start: usize = heights[..cursor].iter().sum();
@@ -1544,47 +1886,29 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
         .comments_tab
         .scroll_for(cursor, card_start..card_end, viewport);
 
+    let model = &*model;
     // Whether a comment's file has left the review's changes.
     let comment_outdated = |c: &ReviewComment| {
         use glintdiff_core::comment_location::{AnchorState, anchor_state};
         anchor_state(c, |p: &str| model.entries.iter().any(|e| e.stat.path == p))
             == AnchorState::NotInChanges
     };
+    let items = &list.items;
     let mut visible: Vec<Line<'static>> = Vec::with_capacity(viewport);
     let mut row = 0;
-    'cards: for (idx, c) in model.all_comments.iter().enumerate() {
+    'cards: for (idx, item) in items.iter().enumerate() {
         if row + heights[idx] <= scroll {
             row += heights[idx];
             continue;
         }
-        let count = |body: &str, indent| {
-            comment_view::body_lines(&model.comment_bodies, body, layout(indent)).len()
-        };
-        let mut card = vec![CardRow::Heading(c), CardRow::Location(c)];
-        card.extend(
-            (0..count(&c.body, TAB_BODY_INDENT)).map(|line| CardRow::Text {
-                body: c.body.as_str(),
-                line,
-                indent: TAB_BODY_INDENT,
-            }),
-        );
-        for reply in &c.replies {
-            card.push(CardRow::Reply(reply));
-            card.extend(
-                (0..count(&reply.body, TAB_REPLY_INDENT)).map(|line| CardRow::Text {
-                    body: reply.body.as_str(),
-                    line,
-                    indent: TAB_REPLY_INDENT,
-                }),
-            );
-        }
-        for card_row in card {
+        for card_row in tab_card_rows(model, item, &count) {
             if row >= scroll + viewport {
                 break 'cards;
             }
             if row >= scroll {
                 let y = body.y + (row - scroll) as u16;
                 model.hits.add_row(body, y, 1, Hit::SideRow(idx));
+                let on_cursor = active && idx == cursor;
                 let line = match card_row {
                     CardRow::Heading(c) => {
                         // A comment whose file is not among the changes says so here, where
@@ -1594,7 +1918,7 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                         } else {
                             ""
                         };
-                        let line = Line::from(vec![
+                        let mut line = Line::from(vec![
                             Span::styled(" ● ", Style::default().fg(t.tag_color(&c.label))),
                             Span::styled(
                                 display_name(&c.label),
@@ -1609,13 +1933,23 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                             ),
                             Span::styled(marker, Style::default().fg(t.warn)),
                         ]);
-                        let mut line = line;
                         line.spans.extend(card_times(c, &model.clock, &t));
-                        if active && idx == cursor {
+                        if on_cursor {
                             fill_row(line, t.cursor_style(), body.width)
                         } else {
                             line
                         }
+                    }
+                    CardRow::ThreadHeading(shown) => {
+                        let line =
+                            Line::from(thread_heading_spans(&shown, false, &model.clock, &t));
+                        let mut line = if on_cursor {
+                            fill_row(line, t.cursor_style(), body.width)
+                        } else {
+                            line
+                        };
+                        place_thread_link(model, shown, &mut line, body.x, y);
+                        line
                     }
                     CardRow::Text {
                         body: text,
@@ -1659,6 +1993,28 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                             ),
                         ])
                     }
+                    CardRow::ThreadLocation(thread) => {
+                        let in_changes = model.entries.iter().any(|e| e.stat.path == thread.path);
+                        let marker = " · not in this diff";
+                        let room = usize::from(body.width)
+                            .saturating_sub(TAB_BODY_INDENT + 1)
+                            .saturating_sub(if in_changes {
+                                0
+                            } else {
+                                marker.chars().count()
+                            });
+                        let mut spans = vec![
+                            Span::raw(" ".repeat(TAB_BODY_INDENT)),
+                            Span::styled(
+                                review_threads::location_label_within(thread, room),
+                                Style::default().fg(if in_changes { t.info } else { t.muted }),
+                            ),
+                        ];
+                        if !in_changes {
+                            spans.push(Span::styled(marker, Style::default().fg(t.warn)));
+                        }
+                        Line::from(spans)
+                    }
                     CardRow::Reply(reply) => Line::from(vec![
                         Span::styled("   ↳ ", Style::default().fg(t.muted)),
                         Span::styled(
@@ -1673,6 +2029,19 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
                                 reply.author_kind.as_str(),
                                 model.clock.short(reply.created_at)
                             ),
+                            Style::default().fg(t.muted),
+                        ),
+                    ]),
+                    CardRow::ThreadAuthor(comment) => Line::from(vec![
+                        Span::styled("   ↳ ", Style::default().fg(t.muted)),
+                        Span::styled(
+                            format!("@{}", comment.author),
+                            Style::default()
+                                .fg(t.ink_secondary)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" · {}", model.clock.short(comment.created_at)),
                             Style::default().fg(t.muted),
                         ),
                     ]),
@@ -1803,6 +2172,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               U Edit the selected comment (in the diff: the card under the cursor)",
                 ),
                 Line::raw("               z Fold or open the selected comment's card in the diff"),
+                Line::raw(
+                    "               H Show all comments, only yours, or only GitHub's threads (All / Mine / GitHub)",
+                ),
                 Line::raw(
                     " Fuzzy jump:   ↑/↓, Tab/Shift-Tab or Ctrl-n/p Move the selection   Enter Jump   Esc Close",
                 ),
@@ -2572,7 +2944,7 @@ fn render_open_pull_request(
 
 /// Breaks `text` into lines of at most `width` characters at spaces. A word longer than a line
 /// is cut.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut current = String::new();
