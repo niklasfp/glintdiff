@@ -649,10 +649,7 @@ fn pull_request_lines(model: &AppModel, pr: &PullRequestInfo, out: &mut Rows) {
                 .add_modifier(Modifier::BOLD),
         );
         for (idx, th) in pr.threads.iter().enumerate() {
-            let loc = match th.line {
-                Some(ln) => format!("{}:{ln}", th.path),
-                None => th.path.clone(),
-            };
+            let loc = glintdiff_core::review_threads::location_label(th);
             let first = th.comments.first();
             let mut head = vec![
                 Span::styled(

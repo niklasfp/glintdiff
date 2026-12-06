@@ -39,6 +39,7 @@ pub mod providers;
 pub mod pull_request;
 pub mod recent;
 pub mod references;
+pub mod review_threads;
 pub mod settings_changes;
 pub mod stats_fill;
 pub mod store;
@@ -1048,11 +1049,11 @@ impl ReviewWorkspace {
                         }
                         None => provider
                             .fetch_for_branch(&self.context.branch_name)
-                            .and_then(|pr| {
-                                if let Some(pr) = &pr {
-                                    self.store.upsert_pr_cache(self.session.id, pr)?;
+                            .and_then(|pr| match pr {
+                                Some(pr) => {
+                                    Ok(Some(self.store.upsert_pr_cache(self.session.id, &pr)?))
                                 }
-                                Ok(pr)
+                                None => Ok(None),
                             }),
                     };
                     match synced {

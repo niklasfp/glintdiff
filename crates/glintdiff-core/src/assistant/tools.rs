@@ -211,7 +211,7 @@ pub fn review_tool_specs_for(labels: &LabelSet) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_pr_and_issue_context",
-            description: "Returns the cached pull request (title, description, CI checks, review threads), the review's primary issue with its link and the source it was found in (branch name, pull request, commits, or pinned by the reviewer), every other issue reference with its link, and the fetched issues with acceptance criteria and linked documents. Use it to check a change against its stated requirements. Reads the local cache only.",
+            description: "Returns the cached pull request (title, description, CI checks, review threads with whether each is resolved or outdated and the line it was written on, review summaries and conversation comments), the review's primary issue with its link and the source it was found in (branch name, pull request, commits, or pinned by the reviewer), every other issue reference with its link, and the fetched issues with acceptance criteria and linked documents. Use it to check a change against its stated requirements. Reads the local cache only.",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
     ]
@@ -363,7 +363,7 @@ impl<'a> ReviewTools<'a> {
             "additions": summary.total_additions,
             "deletions": summary.total_deletions,
             "files": files,
-            "pull_request": external.pull_request,
+            "pull_request": external.pull_request.as_ref().map(compact_pull_request),
             "primary_issue": external.primary_issue,
             "references": external.references,
             "issue_keys": external.issue_keys,
@@ -792,14 +792,47 @@ impl<'a> ReviewTools<'a> {
         } else {
             None
         };
-        to_pretty(&json!({
-            "pull_request": external.pull_request,
-            "primary_issue": external.primary_issue,
-            "references": external.references,
-            "issue_keys": external.issue_keys,
-            "issues": external.issues,
-            "note": note
-        }))
+        let discussion_note = external
+            .pull_request
+            .as_ref()
+            .map(|pr| pr.discussion.notes().join(" "))
+            .filter(|notes| !notes.is_empty());
+        // The issues come before the pull request, whose discussion can be long: what does
+        // not fit is the end of the discussion, never the acceptance criteria. The size is
+        // measured on the answer as it is sent, so the cut is never in the middle of it.
+        let answer = |keep: usize| {
+            to_pretty(&json!({
+                "note": note,
+                "primary_issue": external.primary_issue,
+                "references": external.references,
+                "issue_keys": external.issue_keys,
+                "issues": external.issues,
+                "discussion_note": discussion_note,
+                "pull_request": external
+                    .pull_request
+                    .as_ref()
+                    .map(|pr| bounded_pull_request(pr, keep)),
+            }))
+        };
+        let all = external
+            .pull_request
+            .as_ref()
+            .map_or(0, |pr| pr.threads.len() + pr.discussion_entries().len());
+        let whole = answer(all)?;
+        if whole.len() <= MAX_ANSWER_CHARS {
+            return Ok(whole);
+        }
+        // The most threads and entries that fit: `fits` always does or is none at all.
+        let (mut fits, mut over) = (0, all);
+        while over - fits > 1 {
+            let mid = fits + (over - fits) / 2;
+            if answer(mid)?.len() <= MAX_ANSWER_CHARS {
+                fits = mid;
+            } else {
+                over = mid;
+            }
+        }
+        answer(fits)
     }
 
     fn author<'b>(&'b self, args: &'b Value) -> &'b str {
@@ -809,6 +842,120 @@ impl<'a> ReviewTools<'a> {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.agent_name)
     }
+}
+
+/// The most characters of the context tool's answer as it is sent. Below
+/// [`MAX_TOOL_OUTPUT_CHARS`], so the answer is never cut: what does not fit is the end of the
+/// threads and the discussion, and a note counts it.
+const MAX_ANSWER_CHARS: usize = MAX_TOOL_OUTPUT_CHARS - 1_000;
+/// The most characters of one comment of a thread or the discussion in the context tool.
+const MAX_DISCUSSION_COMMENT_CHARS: usize = 1_200;
+/// The most comments of one thread in the context tool.
+const MAX_THREAD_COMMENTS_SHOWN: usize = 8;
+/// The most characters of the pull request description in the context tool.
+const MAX_DESCRIPTION_CHARS: usize = 6_000;
+
+/// A pull request as the review summary gives it: what it is and how much discussion it has,
+/// not the discussion itself (`get_pr_and_issue_context` has that).
+fn compact_pull_request(pr: &crate::providers::PullRequestInfo) -> Value {
+    let unresolved = pr.threads.iter().filter(|t| !t.is_resolved).count();
+    let outdated = pr.threads.iter().filter(|t| t.is_outdated).count();
+    json!({
+        "number": pr.number,
+        "url": pr.url,
+        "title": pr.title,
+        "state": pr.state,
+        "base_ref": pr.base_ref,
+        "head_ref": pr.head_ref,
+        "checks": pr.checks.iter().map(|c| json!({
+            "name": c.name,
+            "status": c.status,
+            "conclusion": c.conclusion,
+        })).collect::<Vec<_>>(),
+        "review_threads": pr.threads.len(),
+        "unresolved_threads": unresolved,
+        "outdated_threads": outdated,
+        "review_summaries": pr.discussion.reviews.len(),
+        "conversation_comments": pr.discussion.conversation.len(),
+        "discussion_note": Some(pr.discussion.notes().join(" ")).filter(|n| !n.is_empty()),
+    })
+}
+
+/// A pull request as the context tool gives it: its description, checks, and the first
+/// `keep` of its threads and then its discussion entries, with a note of what was left out. A
+/// thread's diff hunk is left out: the diff tools show the code.
+fn bounded_pull_request(pr: &crate::providers::PullRequestInfo, keep: usize) -> Value {
+    let comment = |c: &crate::providers::PrThreadComment| {
+        json!({
+            "author": c.author,
+            "created_at": c.created_at,
+            "body": clip_chars(&c.body, MAX_DISCUSSION_COMMENT_CHARS),
+            "url": c.url,
+        })
+    };
+    let mut budget = keep;
+    let mut take = |value: Value| -> Option<Value> {
+        budget = budget.checked_sub(1)?;
+        Some(value)
+    };
+    let mut threads = Vec::new();
+    for t in &pr.threads {
+        let shown = t.comments.len().min(MAX_THREAD_COMMENTS_SHOWN);
+        let value = json!({
+            "id": t.id,
+            "path": t.path,
+            "line": t.line,
+            "original_line": t.original_line,
+            "side": t.side,
+            "is_resolved": t.is_resolved,
+            "is_outdated": t.is_outdated,
+            "comments": t.comments[..shown].iter().map(comment).collect::<Vec<_>>(),
+            "more_comments": t
+                .total_comments
+                .map_or(t.comments.len(), |n| n as usize)
+                .saturating_sub(shown),
+        });
+        match take(value) {
+            Some(v) => threads.push(v),
+            None => break,
+        }
+    }
+    let entries = pr.discussion_entries();
+    let mut discussion = Vec::new();
+    for entry in &entries {
+        let value = json!({
+            "author": entry.author(),
+            "what": entry.phrase(),
+            "at": entry.at(),
+            "body": clip_chars(entry.body(), MAX_DISCUSSION_COMMENT_CHARS),
+            "url": entry.url(),
+        });
+        match take(value) {
+            Some(v) => discussion.push(v),
+            None => break,
+        }
+    }
+    let left_threads = pr.threads.len() - threads.len();
+    let left_entries = entries.len() - discussion.len();
+    let omitted = (left_threads > 0 || left_entries > 0).then(|| {
+        format!(
+            "{left_threads} more review threads and {left_entries} more review summaries or \
+             conversation comments are not shown here, to keep this answer short."
+        )
+    });
+    json!({
+        "number": pr.number,
+        "url": pr.url,
+        "title": pr.title,
+        "state": pr.state,
+        "base_ref": pr.base_ref,
+        "head_ref": pr.head_ref,
+        "body": clip_chars(&pr.body, MAX_DESCRIPTION_CHARS),
+        "checks": pr.checks,
+        "omitted": omitted,
+        "threads": threads,
+        "discussion": discussion,
+    })
 }
 
 fn to_pretty(value: &Value) -> Result<String, String> {
@@ -979,8 +1126,8 @@ fn truncate_output(output: String) -> String {
     // End on a whole line so a cut never splits a diff row.
     let cut = output[..cut].rfind('\n').map(|i| i + 1).unwrap_or(cut);
     format!(
-        "{}\n[output cut at {MAX_TOOL_OUTPUT_CHARS} characters; request a single hunk with \
-         get_hunk or a narrower line range]\n",
+        "{}\n[output cut at {MAX_TOOL_OUTPUT_CHARS} characters; ask for less: a single hunk \
+         with get_hunk, a narrower line range, or one file]\n",
         &output[..cut]
     )
 }
@@ -1514,6 +1661,145 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("Nothing is cached")
+        );
+    }
+
+    #[test]
+    fn the_context_tool_carries_the_discussion_and_says_what_was_cut() {
+        let (_dir, ws) = fixture();
+        let mut pr = crate::providers::sample_discussion_context()
+            .pull_request
+            .unwrap();
+        pr.discussion.cut.conversation = true;
+        ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+        let tools = ReviewTools::new(&ws, "assistant");
+        let out: Value =
+            serde_json::from_str(&tools.call("get_pr_and_issue_context", &json!({})).unwrap())
+                .unwrap();
+        let pr_out = &out["pull_request"];
+        assert_eq!(pr_out["discussion"][0]["what"], "requested changes");
+        assert_eq!(pr_out["discussion"][1]["author"], "author");
+        let outdated = pr_out["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["is_outdated"] == true)
+            .unwrap();
+        assert_eq!(outdated["original_line"], 17);
+        assert!(outdated["line"].is_null());
+        assert!(outdated.get("diff_hunk").is_none());
+        assert!(pr_out["omitted"].is_null());
+        assert!(
+            out["discussion_note"]
+                .as_str()
+                .unwrap()
+                .contains("conversation comments")
+        );
+
+        let summary: Value =
+            serde_json::from_str(&tools.call("get_review_summary", &json!({})).unwrap()).unwrap();
+        assert_eq!(summary["pull_request"]["review_threads"], 3);
+        assert_eq!(summary["pull_request"]["outdated_threads"], 1);
+        assert!(summary["pull_request"].get("threads").is_none());
+    }
+
+    #[test]
+    fn a_long_discussion_never_pushes_the_issues_out_of_the_context_tool() {
+        let (dir, _) = fixture();
+        git(dir.path(), &["checkout", "-b", "fix/proj-12-tools"]);
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut pr = crate::providers::sample_discussion_context()
+            .pull_request
+            .unwrap();
+        let long = "A remark that goes on for a while about the code under it. ".repeat(40);
+        let template = pr.threads[0].clone();
+        pr.threads = (0..300)
+            .map(|i| {
+                let mut t = template.clone();
+                t.id = format!("t{i}");
+                t.diff_hunk = Some("@@ -1 +1 @@\n+let x = 1;\n".repeat(50));
+                t.comments[0].body = long.clone();
+                t
+            })
+            .collect();
+        ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+        ws.store
+            .upsert_issue_cache(&crate::providers::IssueInfo {
+                key: "PROJ-12".into(),
+                provider: "jira".into(),
+                url: "https://jira.example.com/browse/PROJ-12".into(),
+                title: "Tools".into(),
+                status: "Open".into(),
+                description_md: String::new(),
+                acceptance_criteria_md: Some("- Every tool answers in bounded output".into()),
+                linked_docs: Vec::new(),
+                fetched_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        ws.store
+            .upsert_autolink(&crate::autolinks::Autolink {
+                key_prefix: "PROJ-".into(),
+                url_template: "https://jira.example.com/browse/PROJ-<num>".into(),
+                is_alphanumeric: false,
+            })
+            .unwrap();
+        let tools = ReviewTools::new(&ws, "assistant");
+        let text = tools.call("get_pr_and_issue_context", &json!({})).unwrap();
+        assert!(text.len() <= MAX_TOOL_OUTPUT_CHARS, "{}", text.len());
+        let out: Value = serde_json::from_str(&text).expect("the answer is whole JSON");
+        assert_eq!(
+            out["issues"][0]["acceptance_criteria_md"],
+            "- Every tool answers in bounded output"
+        );
+        let shown = out["pull_request"]["threads"].as_array().unwrap().len();
+        assert!(shown > 0 && shown < 300, "{shown}");
+        assert!(
+            out["pull_request"]["omitted"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{} more review threads", 300 - shown))
+        );
+        let summary = tools.call("get_review_summary", &json!({})).unwrap();
+        assert!(summary.len() < 10_000, "{}", summary.len());
+    }
+
+    #[test]
+    fn many_short_comments_and_a_long_description_still_answer_whole_json() {
+        let (dir, _) = fixture();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut pr = crate::providers::sample_discussion_context()
+            .pull_request
+            .unwrap();
+        pr.body = "A description that says a lot. ".repeat(200);
+        let template = pr.threads[0].clone();
+        // Short comments are where pretty-printing adds the most to what compact JSON counts.
+        pr.threads = (0..2_000)
+            .map(|i| {
+                let mut t = template.clone();
+                t.id = format!("t{i}");
+                t.comments.truncate(1);
+                t.comments[0].body = "ok".into();
+                t
+            })
+            .collect();
+        ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+        let tools = ReviewTools::new(&ws, "assistant");
+        let text = tools.call("get_pr_and_issue_context", &json!({})).unwrap();
+        assert!(text.len() <= MAX_TOOL_OUTPUT_CHARS, "{}", text.len());
+        let out: Value = serde_json::from_str(&text).expect("the answer is whole JSON");
+        assert!(
+            out["pull_request"]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("A description")
+        );
+        let shown = out["pull_request"]["threads"].as_array().unwrap().len();
+        assert!(shown > 0 && shown < 2_000, "{shown}");
+        assert!(
+            out["pull_request"]["omitted"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{} more review threads", 2_000 - shown))
         );
     }
 

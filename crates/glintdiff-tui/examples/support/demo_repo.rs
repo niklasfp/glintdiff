@@ -228,6 +228,7 @@ fn add_external_context(ws: &ReviewWorkspace) -> DemoResult<()> {
         author: author.to_string(),
         body: body.to_string(),
         created_at: fetched_at,
+        ..Default::default()
     };
     ws.store.upsert_pr_cache(
         ws.session.id,
@@ -260,6 +261,7 @@ fn add_external_context(ws: &ReviewWorkspace) -> DemoResult<()> {
                         ),
                         thread_comment("c2", "jonas", "Good catch, I will clamp it in the API."),
                     ],
+                    ..Default::default()
                 },
                 PrReviewThread {
                     id: "thread-2".to_string(),
@@ -272,9 +274,11 @@ fn add_external_context(ws: &ReviewWorkspace) -> DemoResult<()> {
                         "mira",
                         "Math.floor matches the server's integer division.",
                     )],
+                    ..Default::default()
                 },
             ],
             fetched_at,
+            ..Default::default()
         },
     )?;
     for issue in [

@@ -138,6 +138,7 @@ fn stdio_mcp_client_drives_glintdiff_mcp_server_and_summary_surfaces_cached_pr_a
                 }],
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
+                ..Default::default()
             },
         )
         .unwrap();

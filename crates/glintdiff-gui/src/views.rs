@@ -3224,10 +3224,7 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             );
             for (idx, th) in pr.threads.iter().enumerate() {
                 let thread_id = th.id.clone();
-                let loc = match th.line {
-                    Some(ln) => format!("{}:{ln}", th.path),
-                    None => th.path.clone(),
-                };
+                let loc = glintdiff_core::review_threads::location_label(th);
                 let mut thread = col()
                     .key(format!("pr-thread-{idx}"))
                     .w_full()

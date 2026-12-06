@@ -366,6 +366,7 @@ fn lookup(
             checks: Vec::new(),
             threads: Vec::new(),
             fetched_at: Utc::now(),
+            ..Default::default()
         },
         head_sha: head_sha.map(str::to_string),
         base_sha: base_sha.map(str::to_string),

@@ -247,7 +247,8 @@ impl AppState {
             self.status_message = Some(comment_location::not_in_changes_message(&thread.path));
             return;
         }
-        match thread.line {
+        // An outdated thread goes to the line it was written on.
+        match thread.line.or(thread.original_line) {
             Some(line) => self.navigate_to_line_in_diff(thread.path, line, thread.side, tx),
             None => {
                 self.select_file(&thread.path);

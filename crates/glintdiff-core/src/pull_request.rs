@@ -625,7 +625,7 @@ pub fn fetch_for_review(
     cancel: &AtomicBool,
 ) -> Result<OpenedPullRequest> {
     let number = key.number();
-    let lookup = provider
+    let mut lookup = provider
         .fetch_by_number(number)
         .map_err(|e| {
             CoreError::PullRequest(format!(
@@ -646,7 +646,7 @@ pub fn fetch_for_review(
     let session = store.ensure_session(&key.review_name(), None, None)?;
 
     let fetched = fetch_pull_request(git, key, &lookup, cancel, FETCH_TIMEOUT)?;
-    store.upsert_pr_cache(session.id, &lookup.info)?;
+    lookup.info = store.upsert_pr_cache(session.id, &lookup.info)?;
     // Pruning is housekeeping: a failure must not stop the review that was just fetched.
     let _ = prune_stale_refs(git, store, key, Utc::now());
 
@@ -774,7 +774,7 @@ impl ReviewWorkspace {
         let lookup = provider.fetch_by_number(number)?.ok_or_else(|| {
             CoreError::PullRequest(format!("PR #{number} was not found at its host any more."))
         })?;
-        self.store.upsert_pr_cache(self.session.id, &lookup.info)?;
+        let info = self.store.upsert_pr_cache(self.session.id, &lookup.info)?;
         let moved = match (lookup.head_sha.as_deref(), self.context.head_oid.as_deref()) {
             (Some(theirs), Some(ours)) if !theirs.eq_ignore_ascii_case(ours) => Some(format!(
                 "PR #{number} has new commits ({}): open it again to fetch them",
@@ -782,7 +782,7 @@ impl ReviewWorkspace {
             )),
             _ => None,
         };
-        Ok((lookup.info, moved))
+        Ok((info, moved))
     }
 }
 
@@ -1627,6 +1627,7 @@ mod tests {
             checks: Vec::new(),
             threads: Vec::new(),
             fetched_at: Utc::now(),
+            ..Default::default()
         };
 
         // A branch review is its branch, with or without a pull request.
@@ -1660,6 +1661,7 @@ mod tests {
                 checks: Vec::new(),
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
+                ..Default::default()
             },
             head_sha: None,
             base_sha: base_sha.map(str::to_string),

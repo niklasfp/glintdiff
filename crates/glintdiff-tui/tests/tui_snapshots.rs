@@ -1290,9 +1290,12 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
                         author: "alice".into(),
                         body: "Consider checked_add instead.".into(),
                         created_at: Utc::now(),
+                        ..Default::default()
                     }],
+                    ..Default::default()
                 }],
                 fetched_at: Utc::now(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5127,6 +5130,7 @@ fn issue_repo() -> (tempfile::TempDir, ReviewWorkspace) {
                 checks: Vec::new(),
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5432,6 +5436,7 @@ fn the_cursor_row_stays_in_view_when_the_pr_tab_wraps() {
                 checks: Vec::new(),
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5475,6 +5480,7 @@ fn pr_tab_with_description(body: &str) -> (tempfile::TempDir, ReviewWorkspace, A
                 checks: Vec::new(),
                 threads: Vec::new(),
                 fetched_at: chrono::Utc::now(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5892,6 +5898,7 @@ fn pull_request_info() -> PullRequestInfo {
         checks: Vec::new(),
         threads: Vec::new(),
         fetched_at: chrono::Utc::now(),
+        ..Default::default()
     }
 }
 
@@ -9656,7 +9663,9 @@ fn enter_on_a_pull_request_thread_goes_where_it_maps_and_says_why_not() {
             author: "reviewer".into(),
             body: "A remark.".into(),
             created_at: chrono::Utc::now(),
+            ..Default::default()
         }],
+        ..Default::default()
     };
     let mut context = model.external.clone();
     context.pull_request = Some(PullRequestInfo {
@@ -9674,8 +9683,15 @@ fn enter_on_a_pull_request_thread_goes_where_it_maps_and_says_why_not() {
             thread("notes.txt", Some(900), DiffSide::New),
             thread("src/elsewhere.rs", Some(3), DiffSide::New),
             thread("other.txt", None, DiffSide::New),
+            PrReviewThread {
+                id: "PRRT_outdated".into(),
+                original_line: Some(10),
+                is_outdated: true,
+                ..thread("notes.txt", None, DiffSide::Old)
+            },
         ],
         fetched_at: chrono::Utc::now(),
+        ..Default::default()
     });
     model.set_external(context);
     model.inspector_open = true;
@@ -9708,6 +9724,10 @@ fn enter_on_a_pull_request_thread_goes_where_it_maps_and_says_why_not() {
 
     enter_on(&mut model, &mut ws, 3);
     assert_eq!(model.focused_path.as_deref(), Some("other.txt"));
+
+    // An outdated thread goes to the line it was written on.
+    enter_on(&mut model, &mut ws, 4);
+    assert_eq!(at(&model), ("notes.txt".to_string(), DiffSide::Old, 10));
 
     // A citation of a line the file does not have, while the file is open in Source view:
     // said there too, and the cursor stays.
@@ -9778,6 +9798,7 @@ fn a_published_comment_is_written_with_the_configured_labels() {
                 checks: Vec::new(),
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -9930,6 +9951,7 @@ fn the_publish_dialog_requests_changes_for_a_blocking_comment_and_warns_on_appro
                 checks: Vec::new(),
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
+                ..Default::default()
             },
         )
         .unwrap();
