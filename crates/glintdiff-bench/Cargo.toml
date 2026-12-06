@@ -21,7 +21,10 @@ bench = false
 # has no disk to spare for that. Check with
 # `cargo tree --manifest-path crates/glintdiff-gui/Cargo.toml -e features` before and after.
 [dependencies]
-glintdiff-core = { path = "../glintdiff-core" }
+# The benchmarks time the tokenizer on the code languages of their fixtures; the markup and
+# configuration grammars are not built, so the desktop workspace (which dev-depends on this
+# crate) does not compile them either.
+glintdiff-core = { path = "../glintdiff-core", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 

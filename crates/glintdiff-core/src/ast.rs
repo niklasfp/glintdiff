@@ -4,12 +4,14 @@
 //! generated or minified files never stall the UI or consume unbounded memory.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Language, Node, Parser};
 
 use crate::MAX_SYNTAX_HIGHLIGHT_BYTES;
+
+#[cfg(feature = "syntax-languages")]
+mod markup;
 
 /// Kind of structural AST symbol surfaced in the outline, fuzzy jump, and code navigation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -221,12 +223,22 @@ pub enum AstLanguage {
 }
 
 impl AstLanguage {
-    /// Detects the `tree-sitter` language from a file path extension.
+    /// Detects the `tree-sitter` language from a file's name or extension.
+    ///
+    /// A name with no extension (or a dotfile, whose name starts with the dot) is matched by
+    /// name first: `.bashrc`, `.zshrc`, `.profile` and their siblings are Bash, and the
+    /// extensionless scripts (`Gemfile`, `Rakefile`, `Podfile`) are Ruby. Markup and
+    /// configuration names (`Dockerfile`, `Makefile`, `Containerfile`) are not listed here:
+    /// they have no symbol outline and are handled by the syntax-only grammars.
     pub fn from_path(path: &str) -> Option<Self> {
-        let ext = Path::new(path)
-            .extension()
-            .and_then(|s| s.to_str())?
-            .to_ascii_lowercase();
+        let name = path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())?;
+        if let Some(lang) = Self::from_file_name(name) {
+            return Some(lang);
+        }
+        let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
         match ext.as_str() {
             "rs" => Some(Self::Rust),
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
@@ -240,6 +252,40 @@ impl AstLanguage {
             "cs" => Some(Self::CSharp),
             "rb" => Some(Self::Ruby),
             "sh" | "bash" | "zsh" => Some(Self::Bash),
+            _ => None,
+        }
+    }
+
+    /// Detects the language from a file name that has no extension, or whose extension is not
+    /// what names it (a dotfile). Matched without case.
+    fn from_file_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".profile"
+            | ".zshrc" | ".zshenv" | ".zprofile" | ".zlogin" | ".zlogout" => Some(Self::Bash),
+            "gemfile" | "rakefile" | "podfile" | "brewfile" | "vagrantfile" | "guardfile"
+            | "capfile" | "thorfile" | "berksfile" => Some(Self::Ruby),
+            _ => None,
+        }
+    }
+
+    /// Detects the language from a Markdown fence's info string (`yaml`, `html`, `c++`,
+    /// `shell`, ...), matched without case. A fence may carry attributes after its language
+    /// (`rust,ignore`, `js title="main.js"`) and wrap it in braces (`{.yaml}`); only the first
+    /// word names the language.
+    pub fn from_fence(lang: &str) -> Option<Self> {
+        match fence_word(lang)?.as_str() {
+            "rust" | "rs" => Some(Self::Rust),
+            "typescript" | "ts" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
+            "javascript" | "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "python" | "py" => Some(Self::Python),
+            "go" | "golang" => Some(Self::Go),
+            "c" | "h" => Some(Self::C),
+            "cpp" | "c++" | "cxx" | "cc" | "hpp" => Some(Self::Cpp),
+            "java" => Some(Self::Java),
+            "csharp" | "cs" | "c#" => Some(Self::CSharp),
+            "ruby" | "rb" => Some(Self::Ruby),
+            "sh" | "bash" | "shell" | "zsh" | "console" => Some(Self::Bash),
             _ => None,
         }
     }
@@ -1285,27 +1331,79 @@ fn is_inside_kind(node: Node<'_>, kinds: &[&str]) -> bool {
 
 /// Tokenizes `source` per line using `tree-sitter` for fast terminal syntax highlighting.
 /// Enforces the 256 KiB cap (`MAX_SYNTAX_HIGHLIGHT_BYTES`).
+///
+/// A markup, data or configuration file (YAML, HTML, JSON, TOML, CSS, SQL, XML/SVG, Markdown,
+/// Dockerfile, Make, PHP, HCL, Protocol Buffers, diff) is coloured by its own grammar when the
+/// `syntax-languages` feature is on; every other file by the language of its extension.
 pub fn tokenize_lines(path: &str, source: &str) -> Vec<Vec<SyntaxSpan>> {
+    if source.is_empty() || source.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
+        return empty_lines(source);
+    }
+    #[cfg(feature = "syntax-languages")]
+    if let Some(lang) = markup::Language::from_path(path) {
+        return markup::tokenize(lang, source);
+    }
+    match AstLanguage::from_path(path) {
+        Some(lang) => tokenize_with(lang, source),
+        None => empty_lines(source),
+    }
+}
+
+/// Tokenizes the code of one Markdown fenced code block. `fence_lang` is the fence's info string
+/// (`yaml`, `html`, `rust`, `c++`, `shell`, ...), matched without case, and may carry attributes
+/// after the language. Returns one empty list per line for a fence whose language is not known.
+pub fn tokenize_fence_lines(fence_lang: &str, source: &str) -> Vec<Vec<SyntaxSpan>> {
+    if source.is_empty() || source.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
+        return empty_lines(source);
+    }
+    #[cfg(feature = "syntax-languages")]
+    if let Some(lang) = markup::Language::from_fence(fence_lang) {
+        return markup::tokenize(lang, source);
+    }
+    match AstLanguage::from_fence(fence_lang) {
+        Some(lang) => tokenize_with(lang, source),
+        None => empty_lines(source),
+    }
+}
+
+/// The language name of a Markdown fence info string: its first word, without a surrounding
+/// `{.` / `}` and in lowercase.
+pub(super) fn fence_word(lang: &str) -> Option<String> {
+    let word = lang
+        .trim()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .next()?
+        .trim_start_matches(['{', '.'])
+        .trim_end_matches('}');
+    (!word.is_empty()).then(|| word.to_ascii_lowercase())
+}
+
+fn empty_lines(source: &str) -> Vec<Vec<SyntaxSpan>> {
+    vec![Vec::new(); compute_line_starts(source).len()]
+}
+
+fn tokenize_with(lang: AstLanguage, source: &str) -> Vec<Vec<SyntaxSpan>> {
+    let mut parser = Parser::new();
+    if parser.set_language(&lang.ts_language()).is_err() {
+        return empty_lines(source);
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return empty_lines(source);
+    };
+    let mut raw_tokens: Vec<(usize, usize, SyntaxTokenKind)> = Vec::new();
+    collect_leaf_tokens(tree.root_node(), source, &mut raw_tokens);
+    spans_by_line(source, raw_tokens)
+}
+
+/// Splits byte-range tokens into per-line spans: a token that runs over several lines is cut at
+/// each of them, and CRLF's `\r` is left out of the span.
+fn spans_by_line(
+    source: &str,
+    raw_tokens: Vec<(usize, usize, SyntaxTokenKind)>,
+) -> Vec<Vec<SyntaxSpan>> {
     let line_starts = compute_line_starts(source);
     let line_count = line_starts.len();
     let mut per_line: Vec<Vec<SyntaxSpan>> = vec![Vec::new(); line_count];
-
-    if source.is_empty() || source.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
-        return per_line;
-    }
-    let Some(lang) = AstLanguage::from_path(path) else {
-        return per_line;
-    };
-    let mut parser = Parser::new();
-    if parser.set_language(&lang.ts_language()).is_err() {
-        return per_line;
-    }
-    let Some(tree) = parser.parse(source, None) else {
-        return per_line;
-    };
-
-    let mut raw_tokens: Vec<(usize, usize, SyntaxTokenKind)> = Vec::new();
-    collect_leaf_tokens(tree.root_node(), source, &mut raw_tokens);
 
     for (start, end, kind) in raw_tokens {
         if kind == SyntaxTokenKind::Plain || start >= end || end > source.len() {
@@ -2359,6 +2457,193 @@ fn test_compute() {
         assert!(huge.len() > MAX_SYNTAX_HIGHLIGHT_BYTES);
         let huge_tokens = tokenize_lines("src/huge.rs", &huge);
         assert!(huge_tokens.iter().all(|l| l.is_empty()));
+    }
+
+    /// Every token kind `tokenize_lines` gave a file, once each and in a stable order.
+    fn token_kinds(path: &str, source: &str) -> Vec<SyntaxTokenKind> {
+        let mut kinds: Vec<SyntaxTokenKind> = tokenize_lines(path, source)
+            .into_iter()
+            .flatten()
+            .map(|token| token.kind)
+            .collect();
+        kinds.sort_by_key(|kind| format!("{kind:?}"));
+        kinds.dedup();
+        kinds
+    }
+
+    #[test]
+    fn colours_markup_data_and_configuration_languages() {
+        use SyntaxTokenKind::{Attribute, Comment, Constant, Keyword, Number, String, Type};
+
+        const CASES: &[(&str, &str, &[SyntaxTokenKind])] = &[
+            (
+                "config.yaml",
+                "# note\nname: glintdiff\nenabled: true\nlist:\n  - a\n",
+                &[Attribute, Comment, Constant, String],
+            ),
+            (
+                "page.html",
+                "<!DOCTYPE html>\n<html lang=\"en\"><!-- note --><p>Hi &amp; bye</p></html>\n",
+                &[Attribute, Comment, Constant, Keyword, String, Type],
+            ),
+            (
+                "data.json",
+                "{\"name\": \"x\", \"n\": 42, \"ok\": true}\n",
+                &[Attribute, Constant, Number, String],
+            ),
+            (
+                "Cargo.toml",
+                "# note\n[package]\nname = \"x\"\nversion = 1\n",
+                &[Attribute, Comment, Number, String],
+            ),
+            (
+                "style.css",
+                "/* note */\nbody > .main { color: #fff; margin: 1px; }\n",
+                &[Attribute, Comment, Number, String, Type],
+            ),
+            (
+                "query.sql",
+                "-- note\nSELECT id FROM users WHERE name = 'x' AND n = 42;\n",
+                &[Comment, Keyword, Number, String],
+            ),
+            (
+                "feed.xml",
+                "<!-- note -->\n<note id=\"1\"><to>Tove</to></note>\n",
+                &[Attribute, Comment, String, Type],
+            ),
+            ("README.md", "# Title\n\n- item\n", &[Keyword]),
+            (
+                "Dockerfile",
+                "# note\nFROM rust:1.80 AS build\nRUN echo hi\n",
+                &[Comment, Keyword, String, Type],
+            ),
+            (
+                "Makefile",
+                "# note\nCC := gcc\nall: build\n\t$(CC) -o app\n",
+                &[Attribute, Comment, String, Type],
+            ),
+            (
+                "index.php",
+                "<?php\n// note\nclass A { function f() { return 'x'; } }\n$n = 42;\n",
+                &[Comment, Keyword, Number, String],
+            ),
+            (
+                "main.tf",
+                "# note\nresource \"aws_instance\" \"web\" {\n  count = 2\n}\n",
+                &[Attribute, Comment, Keyword, Number, String],
+            ),
+            (
+                "user.proto",
+                "// note\nmessage User {\n  string name = 1;\n}\n",
+                &[Comment, Keyword, Number, String],
+            ),
+            (
+                "change.diff",
+                "diff --git a/x b/x\n@@ -1,3 +1,3 @@\n-old line\n+new line\n",
+                &[Attribute, Number, String],
+            ),
+        ];
+
+        for (path, source, expected) in CASES {
+            let kinds = token_kinds(path, source);
+            for kind in *expected {
+                assert!(kinds.contains(kind), "{path} has no {kind:?}: {kinds:?}");
+            }
+            assert!(
+                kinds.iter().any(|kind| !matches!(
+                    kind,
+                    SyntaxTokenKind::Plain | SyntaxTokenKind::Punctuation
+                )),
+                "{path} carries no meaningful token: {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn finds_languages_by_file_name_and_by_dotfile() {
+        use SyntaxTokenKind::{Keyword, String, Type};
+
+        // Extensionless names, a name with a suffix, and a dotted suffix.
+        for path in [
+            "Dockerfile",
+            "Dockerfile.dev",
+            "app.dockerfile",
+            "Containerfile",
+            "Containerfile.debug",
+            "deploy/Containerfile",
+        ] {
+            let kinds = token_kinds(path, "FROM alpine:3.20 AS build\n");
+            assert!(kinds.contains(&Keyword), "{path}: {kinds:?}");
+            assert!(kinds.contains(&Type), "{path}: {kinds:?}");
+        }
+        for path in ["Makefile", "GNUmakefile", "makefile", "rules.mk"] {
+            let kinds = token_kinds(path, "all: build\n");
+            assert!(kinds.contains(&Type), "{path}: {kinds:?}");
+        }
+        for path in [".bashrc", ".zshrc", ".profile", "src/.bash_profile"] {
+            let kinds = token_kinds(path, "export PATH=\"$PATH:/opt/bin\"\n");
+            assert!(kinds.contains(&Keyword), "{path}: {kinds:?}");
+            assert!(kinds.contains(&String), "{path}: {kinds:?}");
+        }
+        for path in ["Gemfile", "Rakefile"] {
+            let kinds = token_kinds(path, "source \"https://example.test\"\n");
+            assert!(kinds.contains(&String), "{path}: {kinds:?}");
+        }
+
+        // Punctuation-only and unknown names stay plain.
+        assert!(
+            tokenize_lines("notes.txt", "a: 1\n")
+                .iter()
+                .all(Vec::is_empty)
+        );
+        assert!(tokenize_lines("LICENSE", "MIT\n").iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn syntax_only_languages_have_no_symbol_outline() {
+        assert!(extract_symbols("config.yaml", "name: glintdiff\n").is_empty());
+        assert!(extract_symbols("Makefile", "all: build\n").is_empty());
+    }
+
+    #[test]
+    fn resolves_a_markdown_fence_language() {
+        use SyntaxTokenKind::{Attribute, Keyword, Type};
+
+        const CASES: &[(&str, &str, SyntaxTokenKind)] = &[
+            ("yaml", "name: glintdiff\n", Attribute),
+            ("HTML", "<p class=\"a\">Hi</p>\n", Type),
+            ("json", "{\"name\": \"x\"}\n", Attribute),
+            ("{.toml}", "name = \"x\"\n", Attribute),
+            ("ts", "const x = 1;\n", Keyword),
+            ("c++", "int main() { return 0; }\n", Keyword),
+            ("rust,ignore", "fn main() {}\n", Keyword),
+            ("sql", "SELECT 1;\n", Keyword),
+            ("Docker", "FROM alpine\n", Keyword),
+        ];
+        for (fence, source, expected) in CASES {
+            let tokens = tokenize_fence_lines(fence, source);
+            assert!(
+                tokens.iter().flatten().any(|token| token.kind == *expected),
+                "fence {fence:?} has no {expected:?}"
+            );
+        }
+
+        // One empty list per line for a fence nothing colours, as the view expects.
+        let plain = tokenize_fence_lines("text", "a\nb\n");
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn markup_and_fences_respect_the_size_cap() {
+        let huge = "name: value\n".repeat(30_000);
+        assert!(huge.len() > MAX_SYNTAX_HIGHLIGHT_BYTES);
+        assert!(tokenize_lines("huge.yaml", &huge).iter().all(Vec::is_empty));
+        assert!(
+            tokenize_fence_lines("yaml", &huge)
+                .iter()
+                .all(Vec::is_empty)
+        );
     }
 
     #[test]

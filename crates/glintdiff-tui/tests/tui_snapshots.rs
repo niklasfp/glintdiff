@@ -876,6 +876,18 @@ fn a_comment_is_edited_in_the_composer_and_its_card_says_when() {
 
 /// The modifiers of the first cell of `word` inside the row of `buf` that reads `line`.
 fn word_style(buf: &ratatui::buffer::Buffer, line: &str, word: &str) -> ratatui::style::Modifier {
+    let (x, y) = word_position(buf, line, word);
+    buf[(x, y)].modifier
+}
+
+/// The foreground colour of the first cell of `word` inside the row of `buf` that reads `line`.
+fn word_color(buf: &ratatui::buffer::Buffer, line: &str, word: &str) -> ratatui::style::Color {
+    let (x, y) = word_position(buf, line, word);
+    buf[(x, y)].fg
+}
+
+/// The cell where `word` starts, inside the row of `buf` that reads `line`.
+fn word_position(buf: &ratatui::buffer::Buffer, line: &str, word: &str) -> (u16, u16) {
     let area = buf.area;
     for y in 0..area.height {
         let cells: Vec<&str> = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
@@ -887,9 +899,17 @@ fn word_style(buf: &ratatui::buffer::Buffer, line: &str, word: &str) -> ratatui:
             .find(|&x| cells[x..].concat().starts_with(line))
             .expect("the line on its row");
         let offset = line.find(word).expect("the word in the line");
-        return buf[((start + offset) as u16, y)].modifier;
+        return ((start + offset) as u16, y);
     }
     panic!("no row reads {line:?}");
+}
+
+/// The drawn frame, for reading cell colours.
+fn rendered_buffer(model: &mut AppModel, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(model, f)).unwrap();
+    terminal.backend().buffer().clone()
 }
 
 #[test]
@@ -4020,6 +4040,81 @@ fn focus_changed_file(model: &mut AppModel, ws: &mut ReviewWorkspace, path: &str
         ws,
     );
     model.focus = FocusPane::Diff;
+}
+
+#[test]
+fn yaml_and_html_are_coloured_in_the_diff_the_source_view_and_markdown_previews() {
+    use glintdiff_core::ast::SyntaxTokenKind;
+
+    let dir = setup_repo();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "# note\nname: glintdiff\nenabled: true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("page.html"),
+        "<html><body class=\"main\">Hi</body></html>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("GUIDE.md"),
+        "# Guide\n\n```yaml\nname: glintdiff\n```\n\n```html\n<p class=\"main\">Hi</p>\n```\n",
+    )
+    .unwrap();
+
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // The Diff view's syntax tables, and the colours they are drawn in.
+    for (path, kind) in [
+        ("config.yaml", SyntaxTokenKind::Attribute),
+        ("config.yaml", SyntaxTokenKind::Constant),
+        ("config.yaml", SyntaxTokenKind::Comment),
+        ("page.html", SyntaxTokenKind::Type),
+        ("page.html", SyntaxTokenKind::Attribute),
+        ("page.html", SyntaxTokenKind::String),
+    ] {
+        focus_changed_file(&mut model, &mut ws, path);
+        let kinds: Vec<SyntaxTokenKind> = model
+            .new_syntax
+            .iter()
+            .flatten()
+            .map(|span| span.kind)
+            .collect();
+        assert!(kinds.contains(&kind), "{path} has no {kind:?} in its diff");
+    }
+
+    focus_changed_file(&mut model, &mut ws, "config.yaml");
+    let attribute = model.tui_theme.syntax_color(SyntaxTokenKind::Attribute);
+    let constant = model.tui_theme.syntax_color(SyntaxTokenKind::Constant);
+    let buf = rendered_buffer(&mut model, 160, 40);
+    assert_eq!(word_color(&buf, "name: glintdiff", "name"), attribute);
+    assert_eq!(word_color(&buf, "enabled: true", "true"), constant);
+
+    // The Source view tokenizes through the same language.
+    model.load_source_sync(&ws, "config.yaml", false).unwrap();
+    model.focus = FocusPane::Diff;
+    let kinds: Vec<SyntaxTokenKind> = model
+        .source_syntax
+        .iter()
+        .flatten()
+        .map(|span| span.kind)
+        .collect();
+    assert!(kinds.contains(&SyntaxTokenKind::Attribute));
+    let buf = rendered_buffer(&mut model, 160, 40);
+    assert_eq!(word_color(&buf, "name: glintdiff", "name"), attribute);
+
+    // A Markdown fence in the preview is coloured in the language it names.
+    model.load_source_sync(&ws, "GUIDE.md", false).unwrap();
+    let _ = update(&mut model, Msg::TogglePreview);
+    model.focus = FocusPane::Diff;
+    let buf = rendered_buffer(&mut model, 160, 40);
+    assert_eq!(word_color(&buf, "name: glintdiff", "name"), attribute);
+    assert_eq!(
+        word_color(&buf, "<p class=\"main\">Hi</p>", "class"),
+        attribute
+    );
 }
 
 #[test]

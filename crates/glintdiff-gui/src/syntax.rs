@@ -17,9 +17,60 @@ use crate::theme::{GuiTheme, from_rgb};
 const MAX_HIGHLIGHT_BYTES: usize = 128 * 1024;
 
 /// Resolves a `rune_kit::syntax` language name from a repo-relative file path.
+///
+/// `rune_kit`'s table matches a file name or extension case-sensitively, and it lists neither
+/// `.svg` nor `Containerfile`, `GNUmakefile` or a shell dotfile. Those are resolved here, so a
+/// file is coloured as the same kind of file in both apps.
 pub fn resolve_language(path: &str) -> Option<String> {
-    let by_path = lang_for_path(path)?;
-    known(by_path).then(|| by_path.to_string())
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    [
+        lang_for_path(path),
+        lang_for_path(&lower),
+        from_file_name(&lower),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|lang| known(lang))
+    .map(str::to_string)
+}
+
+/// The language of a name `rune_kit`'s table does not list: a Dockerfile or Containerfile with a
+/// suffix, `GNUmakefile`, a shell dotfile, or a file of the XML family (`svg`, `xsd`, `plist`,
+/// `csproj`, `props`, `targets`), which the highlighter knows as `xml`.
+fn from_file_name(lower: &str) -> Option<&'static str> {
+    if lower == "containerfile"
+        || lower.starts_with("containerfile.")
+        || lower.starts_with("dockerfile.")
+    {
+        return Some("dockerfile");
+    }
+    if lower == "gnumakefile" || lower.starts_with("gnumakefile.") {
+        return Some("makefile");
+    }
+    if matches!(
+        lower,
+        ".bashrc"
+            | ".bash_profile"
+            | ".bash_login"
+            | ".bash_logout"
+            | ".profile"
+            | ".zshrc"
+            | ".zshenv"
+            | ".zprofile"
+            | ".zlogin"
+            | ".zlogout"
+    ) {
+        return Some(if lower.starts_with(".z") {
+            "zsh"
+        } else {
+            "bash"
+        });
+    }
+    match lower.rsplit_once('.')?.1 {
+        "svg" | "xsd" | "plist" | "csproj" | "props" | "targets" => Some("xml"),
+        _ => None,
+    }
 }
 
 /// Highlights an entire file document in one pass (preserving multi-line strings/comments)
@@ -329,4 +380,74 @@ fn parse_ident_link_id(id: &str) -> Option<(DiffSide, u32, usize)> {
     let line: u32 = parts.next()?.parse().ok()?;
     let col: usize = parts.next()?.parse().ok()?;
     Some((side, line, col))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_the_names_rune_kit_does_not_list() {
+        for (path, expected) in [
+            ("src/config.yaml", "yaml"),
+            ("src/config.YAML", "yaml"),
+            ("src/config.YML", "yml"),
+            ("docs/page.HTML", "html"),
+            ("data/response.JSON", "json"),
+            ("db/seed.SQL", "sql"),
+            ("Dockerfile", "dockerfile"),
+            ("Dockerfile.dev", "dockerfile"),
+            ("deploy/app.dockerfile", "dockerfile"),
+            ("deploy/Containerfile", "dockerfile"),
+            ("deploy/Containerfile.debug", "dockerfile"),
+            ("GNUmakefile", "makefile"),
+            ("build/rules.mk", "makefile"),
+            ("logo.svg", "xml"),
+            ("assets/LOGO.SVG", "xml"),
+            ("App.csproj", "xml"),
+            (".bashrc", "bash"),
+            ("src/.bash_profile", "bash"),
+            (".zshrc", "zsh"),
+            ("home/.zprofile", "zsh"),
+        ] {
+            assert_eq!(
+                resolve_language(path).as_deref(),
+                Some(expected),
+                "{path} should be {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_unknown_and_text_files_plain() {
+        for path in ["notes.txt", "LICENSE", "Makefile.in", "a.unknownext"] {
+            assert_eq!(resolve_language(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn highlights_yaml_html_and_svg_sources() {
+        for (path, source) in [
+            ("config.yaml", "name: glintdiff\nenabled: true\n# note\n"),
+            (
+                "page.html",
+                "<html><body class=\"main\"><!-- note -->Hi</body></html>\n",
+            ),
+            ("logo.svg", "<svg viewBox=\"0 0 1 1\"><!-- note --></svg>\n"),
+            (
+                "App.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+            ),
+            (
+                "Dockerfile.dev",
+                "FROM rust:1.80 AS build\nRUN cargo build\n",
+            ),
+        ] {
+            let highlighted = highlight_document(path, source);
+            assert!(
+                highlighted.iter().any(|line| !line.is_empty()),
+                "{path} drew no highlight"
+            );
+        }
+    }
 }

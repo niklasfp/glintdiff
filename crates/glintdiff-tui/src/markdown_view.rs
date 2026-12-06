@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use glintdiff_core::ast::tokenize_lines;
+use glintdiff_core::ast::tokenize_fence_lines;
 use glintdiff_core::front_matter::{
     Field, FieldValue, FrontMatter, Property, PropertyValue, highlight_raw, list_item, value_urls,
 };
@@ -376,8 +376,7 @@ impl Layout<'_> {
         let bg = self.code_bg;
         let syntax = lang
             .as_deref()
-            .and_then(extension_for_fence)
-            .map(|ext| tokenize_lines(&format!("fence.{ext}"), code))
+            .map(|lang| tokenize_fence_lines(lang, code))
             .unwrap_or_default();
         let width = self.text_width(prefix);
         // One cell of padding before the code; the rest of the row is the code's.
@@ -936,25 +935,6 @@ fn link_text_names_url(spans: &[MdSpan], end: usize, url: &str) -> bool {
     text == url || url.strip_prefix("mailto:") == Some(text.as_str())
 }
 
-/// The file extension the syntax highlighter knows a fence language by.
-fn extension_for_fence(lang: &str) -> Option<&'static str> {
-    Some(match lang.to_ascii_lowercase().as_str() {
-        "rust" | "rs" => "rs",
-        "typescript" | "ts" => "ts",
-        "tsx" => "tsx",
-        "javascript" | "js" | "jsx" | "mjs" => "js",
-        "python" | "py" => "py",
-        "go" | "golang" => "go",
-        "c" | "h" => "c",
-        "cpp" | "c++" | "cxx" | "cc" | "hpp" => "cpp",
-        "java" => "java",
-        "csharp" | "cs" | "c#" => "cs",
-        "ruby" | "rb" => "rb",
-        "sh" | "bash" | "shell" | "zsh" | "console" => "sh",
-        _ => return None,
-    })
-}
-
 fn row_width(pieces: &[Piece]) -> usize {
     pieces.iter().map(|p| p.span.content.width()).sum()
 }
@@ -1429,6 +1409,69 @@ mod tests {
         let lines = render("> quoted text\n\n```rust\nfn main() {}\n```\n", 30);
         assert_eq!(lines[0], "▎ quoted text");
         assert_eq!(lines[2], " fn main() {}");
+    }
+
+    #[test]
+    fn a_fenced_code_block_is_coloured_in_the_language_it_names() {
+        use glintdiff_core::ast::SyntaxTokenKind;
+
+        let t = theme();
+        let cases = [
+            (
+                "```yaml\nname: glintdiff\n```\n",
+                "name",
+                SyntaxTokenKind::Attribute,
+            ),
+            (
+                "```html\n<p class=\"main\">Hi</p>\n```\n",
+                "class",
+                SyntaxTokenKind::Attribute,
+            ),
+            (
+                "```json\n{\"name\": \"x\"}\n```\n",
+                "\"name\"",
+                SyntaxTokenKind::Attribute,
+            ),
+            (
+                "```toml\nname = \"x\"\n```\n",
+                "name",
+                SyntaxTokenKind::Attribute,
+            ),
+            (
+                "```sql\nSELECT id FROM t\n```\n",
+                "SELECT",
+                SyntaxTokenKind::Keyword,
+            ),
+        ];
+        for (source, token, kind) in cases {
+            let expected = t.syntax_color(kind);
+            let lines = layout_markdown(&parse_markdown(source), 40, &t);
+            let code = lines
+                .iter()
+                .find(|line| text_of(line).contains(token))
+                .unwrap_or_else(|| panic!("{source:?} lost {token:?}"));
+            let coloured = code
+                .line
+                .spans
+                .iter()
+                .any(|span| span.content.as_ref() == token && span.style.fg == Some(expected));
+            assert!(coloured, "{source:?} does not colour {token:?}");
+        }
+
+        // A fence no grammar names keeps its text in the plain colour.
+        let attribute = t.syntax_color(SyntaxTokenKind::Attribute);
+        let lines = layout_markdown(&parse_markdown("```\nname: glintdiff\n```\n"), 40, &t);
+        let code = lines
+            .iter()
+            .find(|line| text_of(line).contains("name"))
+            .expect("the code line");
+        assert!(
+            code.line
+                .spans
+                .iter()
+                .all(|span| span.style.fg != Some(attribute)),
+            "an unnamed fence took a syntax colour"
+        );
     }
 
     #[test]
