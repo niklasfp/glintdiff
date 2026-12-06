@@ -2,8 +2,8 @@
 //! (GitHub & Atlassian / Jira + Confluence).
 //!
 //! All provider results are normalized into typed structs cached in `.git/glintdiff.db`.
-//! Secrets are never stored in SQLite; write operations (`publish_review`, `reply_to_thread`)
-//! are only executed after explicit human confirmation.
+//! Secrets are never stored in SQLite; write operations (`publish_review`, `reply_to_thread`,
+//! `set_thread_resolved`) are only executed after explicit human confirmation.
 
 pub mod atlassian;
 pub mod github;

@@ -19,7 +19,8 @@ has them. `?` shows the key map inside the terminal UI.
 | `c` | Open the inline review comment composer on the cursor line (a new comment starts on Comment; `Tab` cycles the label: Blocker → Change → Question → Nit → Comment, then the labels of `[comments] labels`; in `glintdiff-gui` a click on a label selects it; typing `nit: ` at the start selects Nit). On a file that shows no lines (binary, over the size cap, a submodule pointer) the comment is about the file |
 | `U` | Edit the selected comment in the composer: the one under the cursor in the `Comments` tab while the side panel has the keyboard, and in `glintdiff` also the card the diff cursor is on (`Edit` on a card in `glintdiff-gui`). A comment published to GitHub cannot be edited, nor can a thread from GitHub: the status line says so |
 | `Ctrl-B` in the comment composer | Make the comment block, or stop it blocking (`⌘B` too, or a press on `Blocking`, in `glintdiff-gui`) |
-| `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view). On a thread from GitHub they change nothing, and the status line says that it is resolved or reopened on the pull request's page |
+| `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view). On a thread from GitHub they resolve / reopen it on GitHub after a confirmation (`Enter` or `y` sends, `Esc` or `n` sends nothing); in `glintdiff` also on the thread card the diff cursor is on, in `glintdiff-gui` also with the `Resolve` / `Reopen` button of a thread card |
+| `c` on a thread from GitHub | Reply to it on GitHub: in the `Comments` tab while the side panel has the keyboard, in `glintdiff` also on the thread card the diff cursor is on (`Reply` on a thread card in `glintdiff-gui`). `Enter` shows the reply in a confirmation, and only `Enter` or `y` there sends it; `Esc` puts the reply aside (it is kept for the thread) or, in the confirmation, goes back to it |
 | `z` | Fold or open a comment card in the diff: in `glintdiff` the card the diff cursor is on, in `glintdiff-gui` the cards under the cursor line (a press on a card's chevron folds one); in the `Comments` tab, the comment under the cursor. Resolved and addressed comments start folded, and so do resolved and outdated threads from GitHub |
 | `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`) |
 | `w` / `W` | Toggle ignore whitespace / soft-wrap |
@@ -131,7 +132,8 @@ the keyboard:
     `Space` do nothing here.
   - **Side panel:** `AST Symbols` moves its list cursor (`Enter` / `Space` jump to the
     symbol); `Comments` moves its comment cursor (`Enter` / `Space` go to the comment, `R` /
-    `o` resolve / reopen it, `U` edits it, `z` folds or opens its card in the diff); the other tabs scroll. `h` / `←` goes back to the main pane.
+    `o` resolve / reopen it (a thread from GitHub after a confirmation), `c` replies to a
+    thread from GitHub, `U` edits it, `z` folds or opens its card in the diff); the other tabs scroll. `h` / `←` goes back to the main pane.
 - `n` / `p` go to the next / previous hunk from any pane.
 - `x` / `X` mark / flag the hunk the cursor is in, `E` shows 20 more lines of the context
   hidden around it, `F` toggles the whole file, `c` comments on the cursor line, on the
