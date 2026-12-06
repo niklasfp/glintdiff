@@ -8,7 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ratatui::layout::Rect;
 
-use glintdiff_core::preview::{DecodedImage, encode_png};
+use glintdiff_core::preview::{DecodedImage, encode_png_fast};
 
 /// A protocol the terminal draws images with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,13 +79,53 @@ impl GraphicsProtocol {
         None
     }
 
-    /// The bytes that remove every image this protocol drew, when it needs any. iTerm2 and
-    /// Sixel images are part of the cell grid and go away when the cells are repainted.
+    /// The bytes that remove every image this protocol drew AND free any stored image data in
+    /// the terminal, when it needs any. iTerm2 and Sixel images are part of the cell grid and
+    /// go away when the cells are repainted.
     pub fn clear_sequence(self) -> &'static [u8] {
         match self {
             Self::Kitty => b"\x1b_Ga=d,d=A,q=2\x1b\\",
             Self::Iterm2 | Self::Sixel => b"",
         }
+    }
+
+    /// The bytes that hide every visible image placement without freeing stored image data in
+    /// the terminal, so previously uploaded images can be placed again without re-transmitting
+    /// their bytes.
+    pub fn clear_placements_sequence(self) -> &'static [u8] {
+        match self {
+            Self::Kitty => b"\x1b_Ga=d,d=a,q=2\x1b\\",
+            Self::Iterm2 | Self::Sixel => b"",
+        }
+    }
+}
+
+/// Terminal window geometry reported by `TIOCGWINSZ`: cell grid and pixel dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WindowGeometry {
+    pub columns: u16,
+    pub rows: u16,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+}
+
+impl WindowGeometry {
+    /// Builds a validated window geometry. Returns `None` when the terminal reports no pixel
+    /// size or a zero cell dimension.
+    pub fn new(columns: u16, rows: u16, pixel_width: u16, pixel_height: u16) -> Option<Self> {
+        CellSize::from_window(columns, rows, pixel_width, pixel_height)?;
+        Some(Self {
+            columns,
+            rows,
+            pixel_width,
+            pixel_height,
+        })
+    }
+
+    /// Pixel size of one terminal cell derived from this geometry.
+    pub fn cell_size(self) -> CellSize {
+        CellSize::from_window(self.columns, self.rows, self.pixel_width, self.pixel_height)
+            .unwrap_or(CellSize::ASSUMED)
     }
 }
 
@@ -175,11 +215,11 @@ pub fn encode(
     let canvas = pad_to_canvas(image, canvas_width, canvas_height);
     match protocol {
         GraphicsProtocol::Kitty => {
-            let png = encode_png(canvas_width, canvas_height, &canvas)?;
+            let png = encode_png_fast(canvas_width, canvas_height, &canvas)?;
             Ok(encode_kitty(&png, placement.columns, placement.rows))
         }
         GraphicsProtocol::Iterm2 => {
-            let png = encode_png(canvas_width, canvas_height, &canvas)?;
+            let png = encode_png_fast(canvas_width, canvas_height, &canvas)?;
             Ok(encode_iterm2(&png, placement.columns, placement.rows))
         }
         GraphicsProtocol::Sixel => Ok(encode_sixel(
@@ -191,8 +231,89 @@ pub fn encode(
     }
 }
 
+/// Encodes `image` as a Kitty transmit-only (`a=t,i=<id>`) PNG payload without cell padding,
+/// so the terminal stores it once and [`encode_kitty_place`] can display or resize it at any
+/// cell rectangle without re-decoding or re-transmitting.
+pub fn encode_kitty_transmit(image: &DecodedImage, image_id: u32) -> Result<Vec<u8>, String> {
+    let png = encode_png_fast(image.width, image.height, &image.rgba)?;
+    Ok(encode_kitty_id_chunks(&png, image_id))
+}
+
+/// Encodes `image` padded to `placement`'s exact cell rectangle as a Kitty transmit-only
+/// (`a=t,i=<id>`) PNG payload, for images that are fitted per-size (such as a pixel diff) yet
+/// still reused across overlay toggles without re-transmitting.
+pub fn encode_kitty_transmit_padded(
+    image: &DecodedImage,
+    placement: Placement,
+    cell: CellSize,
+    image_id: u32,
+) -> Result<Vec<u8>, String> {
+    let canvas_width = u32::from(placement.columns) * u32::from(cell.width.max(1));
+    let canvas_height = u32::from(placement.rows) * u32::from(cell.height.max(1));
+    let canvas = pad_to_canvas(image, canvas_width, canvas_height);
+    let png = encode_png_fast(canvas_width, canvas_height, &canvas)?;
+    Ok(encode_kitty_id_chunks(&png, image_id))
+}
+
+/// Kitty placement command (`a=p`) for a previously transmitted image (`image_id`) whose natural
+/// pixel size is `image_width` × `image_height`, fitted into `area` without stretching and
+/// without enlarging. Uses exact `window` pixel geometry to choose the binding axis (`c=` or
+/// `r=`) so integer cell-size rounding never overflows `area`.
+pub fn encode_kitty_place(
+    image_id: u32,
+    image_width: u32,
+    image_height: u32,
+    downscaled: bool,
+    area: Rect,
+    window: WindowGeometry,
+) -> Option<Vec<u8>> {
+    if image_id == 0 || image_width == 0 || image_height == 0 || area.width == 0 || area.height == 0
+    {
+        return None;
+    }
+    let area_w_scaled = u128::from(area.width) * u128::from(window.pixel_width);
+    let area_h_scaled = u128::from(area.height) * u128::from(window.pixel_height);
+    let fits_w = u128::from(image_width) * u128::from(window.columns) <= area_w_scaled;
+    let fits_h = u128::from(image_height) * u128::from(window.rows) <= area_h_scaled;
+
+    let cmd = if fits_w && fits_h {
+        if downscaled {
+            // The transmitted copy was capped smaller than the image's natural size, while the
+            // pane has grown large enough to hold the natural size: place at natural width.
+            let cols = fit(image_width, image_height, area, window.cell_size())
+                .map_or(area.width, |p| p.columns.min(area.width));
+            format!("\x1b_Ga=p,i={image_id},q=2,C=1,c={cols}\x1b\\")
+        } else {
+            // Fits naturally at 1:1 pixels: omit c and r so the terminal never enlarges it.
+            format!("\x1b_Ga=p,i={image_id},q=2,C=1\x1b\\")
+        }
+    } else {
+        // Width-limited iff image_width / image_height >= area_real_w / area_real_h.
+        let lhs = u128::from(image_width)
+            * u128::from(area.height)
+            * u128::from(window.pixel_height)
+            * u128::from(window.columns);
+        let rhs = u128::from(image_height)
+            * u128::from(area.width)
+            * u128::from(window.pixel_width)
+            * u128::from(window.rows);
+        if lhs >= rhs {
+            format!("\x1b_Ga=p,i={image_id},q=2,C=1,c={}\x1b\\", area.width)
+        } else {
+            format!("\x1b_Ga=p,i={image_id},q=2,C=1,r={}\x1b\\", area.height)
+        }
+    };
+    Some(cmd.into_bytes())
+}
+
+/// Kitty placement command (`a=p`) displaying a previously transmitted, cell-padded image at an
+/// exact `columns` × `rows` rectangle.
+pub fn encode_kitty_place_exact(image_id: u32, columns: u16, rows: u16) -> Vec<u8> {
+    format!("\x1b_Ga=p,i={image_id},q=2,C=1,c={columns},r={rows}\x1b\\").into_bytes()
+}
+
 /// Copies `image` into the top-left of a transparent `width` × `height` RGBA canvas.
-fn pad_to_canvas(image: &DecodedImage, width: u32, height: u32) -> Vec<u8> {
+pub(crate) fn pad_to_canvas(image: &DecodedImage, width: u32, height: u32) -> Vec<u8> {
     let mut canvas = vec![0u8; width as usize * height as usize * 4];
     let copy_w = image.width.min(width) as usize;
     let copy_h = image.height.min(height) as usize;
@@ -202,6 +323,28 @@ fn pad_to_canvas(image: &DecodedImage, width: u32, height: u32) -> Vec<u8> {
         canvas[dst..dst + copy_w * 4].copy_from_slice(&image.rgba[src..src + copy_w * 4]);
     }
     canvas
+}
+
+/// Kitty graphics protocol: transmit a PNG under `image_id` without displaying it (`a=t`).
+/// Subsequent [`encode_kitty_place`] / [`encode_kitty_place_exact`] calls display it instantly.
+fn encode_kitty_id_chunks(png: &[u8], image_id: u32) -> Vec<u8> {
+    const CHUNK: usize = 4096;
+    let payload = STANDARD.encode(png);
+    let chunks: Vec<&[u8]> = payload.as_bytes().chunks(CHUNK).collect();
+    let mut out = Vec::with_capacity(payload.len() + chunks.len() * 16 + 64);
+    for (i, chunk) in chunks.iter().enumerate() {
+        let more = u8::from(i + 1 < chunks.len());
+        out.extend_from_slice(b"\x1b_G");
+        if i == 0 {
+            out.extend_from_slice(format!("a=t,f=100,i={image_id},q=2,m={more}").as_bytes());
+        } else {
+            out.extend_from_slice(format!("m={more}").as_bytes());
+        }
+        out.push(b';');
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+    out
 }
 
 /// Kitty graphics protocol: transmit a PNG and display it over `columns` × `rows` cells
@@ -623,7 +766,65 @@ mod tests {
     #[test]
     fn only_kitty_needs_an_explicit_clear() {
         assert!(!GraphicsProtocol::Kitty.clear_sequence().is_empty());
+        assert_eq!(
+            GraphicsProtocol::Kitty.clear_sequence(),
+            b"\x1b_Ga=d,d=A,q=2\x1b\\"
+        );
+        assert_eq!(
+            GraphicsProtocol::Kitty.clear_placements_sequence(),
+            b"\x1b_Ga=d,d=a,q=2\x1b\\"
+        );
         assert!(GraphicsProtocol::Iterm2.clear_sequence().is_empty());
+        assert!(
+            GraphicsProtocol::Iterm2
+                .clear_placements_sequence()
+                .is_empty()
+        );
         assert!(GraphicsProtocol::Sixel.clear_sequence().is_empty());
+        assert!(
+            GraphicsProtocol::Sixel
+                .clear_placements_sequence()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn kitty_transmit_and_place_reuse_image_ids_without_stretching() {
+        let image = solid(64, 32, [20, 140, 220, 255]);
+        let tx = encode_kitty_transmit(&image, 7).unwrap();
+        let text = String::from_utf8(tx).unwrap();
+        assert!(text.starts_with("\x1b_Ga=t,f=100,i=7,q=2,m="), "{text}");
+        assert!(text.ends_with("\x1b\\"));
+
+        let window = WindowGeometry::new(100, 40, 1000, 800).unwrap(); // 10×20 px cells
+
+        // Fits naturally without shrinking -> omit c and r so the terminal never enlarges it.
+        let natural =
+            encode_kitty_place(7, 64, 32, false, Rect::new(0, 0, 40, 10), window).unwrap();
+        assert_eq!(natural, b"\x1b_Ga=p,i=7,q=2,C=1\x1b\\");
+
+        // Width-limited (wide image) -> specify only c so height preserves exact aspect ratio.
+        let wide =
+            encode_kitty_place(7, 1200, 300, false, Rect::new(0, 0, 40, 20), window).unwrap();
+        assert_eq!(wide, b"\x1b_Ga=p,i=7,q=2,C=1,c=40\x1b\\");
+
+        // Height-limited (tall image) -> specify only r so width preserves exact aspect ratio.
+        let tall =
+            encode_kitty_place(7, 300, 1200, false, Rect::new(0, 0, 40, 20), window).unwrap();
+        assert_eq!(tall, b"\x1b_Ga=p,i=7,q=2,C=1,r=20\x1b\\");
+
+        // Exact fractional cell width: window 1890×1440 over 100×40 (18.9×36 px/cell).
+        // Area 100×40 is 1890×1440 (ratio 1.3125); a larger image of ratio 1.25 (3600×2880) is
+        // taller than the area and must bind on r=40 (not c=100, which would overflow 2 rows).
+        let frac = WindowGeometry::new(100, 40, 1890, 1440).unwrap();
+        let bounded =
+            encode_kitty_place(7, 3600, 2880, false, Rect::new(0, 0, 100, 40), frac).unwrap();
+        assert_eq!(bounded, b"\x1b_Ga=p,i=7,q=2,C=1,r=40\x1b\\");
+
+        // Exact cell-padded placement (used by Difference mode across overlay toggles).
+        assert_eq!(
+            encode_kitty_place_exact(9, 40, 20),
+            b"\x1b_Ga=p,i=9,q=2,C=1,c=40,r=20\x1b\\"
+        );
     }
 }

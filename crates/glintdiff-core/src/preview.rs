@@ -585,11 +585,56 @@ pub fn decode_image(
     })
 }
 
+/// Scales an already-decoded RGBA image down to fit `max_width` × `max_height`, keeping its
+/// aspect ratio. Never scales up: an image that already fits is cloned as-is.
+pub fn scale_decoded_image(image: &DecodedImage, max_width: u32, max_height: u32) -> DecodedImage {
+    let (max_width, max_height) = (max_width.max(1), max_height.max(1));
+    if image.width == 0
+        || image.height == 0
+        || (image.width <= max_width && image.height <= max_height)
+    {
+        return image.clone();
+    }
+    let Some(view) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        image.width,
+        image.height,
+        &image.rgba,
+    ) else {
+        return image.clone();
+    };
+    let (w, h) = (u64::from(image.width), u64::from(image.height));
+    let (mw, mh) = (u64::from(max_width), u64::from(max_height));
+    let (num, den) = if w * mh >= h * mw { (mw, w) } else { (mh, h) };
+    let target_w = (w * num / den).clamp(1, mw) as u32;
+    let target_h = (h * num / den).clamp(1, mh) as u32;
+    let resized = image::imageops::thumbnail(&view, target_w, target_h);
+    DecodedImage {
+        width: resized.width(),
+        height: resized.height(),
+        rgba: resized.into_raw(),
+        source_width: image.source_width,
+        source_height: image.source_height,
+    }
+}
+
 /// Encodes straight-alpha RGBA pixels as a PNG.
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     use image::ImageEncoder;
     let mut out = Vec::new();
     image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("could not encode PNG: {e}"))?;
+    Ok(out)
+}
+
+/// Encodes straight-alpha RGBA pixels as a PNG optimised for low encoding latency rather than
+/// smallest file size (fast deflate + Sub row filter). Intended for transient terminal graphics
+/// payloads.
+pub fn encode_png_fast(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub)
         .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| format!("could not encode PNG: {e}"))?;
     Ok(out)
@@ -832,6 +877,19 @@ mod tests {
 
         let small = decode_image("a.png", &png(8, 4, [1, 2, 3, 4]), 100, 100).unwrap();
         assert_eq!((small.width, small.height), (8, 4));
+
+        // Scaling an already-decoded image matches decode_image's caps and never enlarges.
+        let full = decode_image("a.png", &data, 400, 200).unwrap();
+        let rescaled = scale_decoded_image(&full, 100, 100);
+        assert_eq!((rescaled.width, rescaled.height), (100, 50));
+        assert_eq!((rescaled.source_width, rescaled.source_height), (400, 200));
+        assert_eq!(&rescaled.rgba[..4], &[10, 20, 30, 255]);
+        assert_eq!(scale_decoded_image(&small, 100, 100), small);
+
+        // Fast PNG encoding round-trips pixel-identically.
+        let fast = encode_png_fast(small.width, small.height, &small.rgba).unwrap();
+        let decoded_fast = decode_image("a.png", &fast, 100, 100).unwrap();
+        assert_eq!(decoded_fast.rgba, small.rgba);
     }
 
     #[test]

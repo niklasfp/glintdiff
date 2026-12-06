@@ -5060,6 +5060,251 @@ fn sixel_needs_the_terminal_cell_size_and_says_so() {
 }
 
 #[test]
+fn unchanged_image_reload_preserves_generation_and_prepared_cache() {
+    use glintdiff_tui::graphics::{GraphicsProtocol, WindowGeometry};
+    use glintdiff_tui::preview::{
+        ImageDecodeCache, ImageKey, Picture, PictureSide, image_source, prepare_cached,
+    };
+
+    let dir = setup_preview_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    model.preview.graphics = Some(GraphicsProtocol::Kitty);
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    let _ = render_to_string(&mut model, 150, 30);
+
+    let generation = model.preview.generation;
+    let window = WindowGeometry::new(150, 30, 1500, 600);
+    let mut cache = ImageDecodeCache::default();
+    for side in [PictureSide::Old, PictureSide::New] {
+        let key = ImageKey::reusable(generation, Picture::Side(side));
+        let source = image_source(&model, key.picture).unwrap();
+        let id = model.preview.alloc_kitty_id();
+        let result = prepare_cached(
+            &mut cache,
+            key,
+            source,
+            window,
+            GraphicsProtocol::Kitty,
+            [0, 0, 0],
+            Some(id),
+        );
+        let _ = update(&mut model, Msg::WorkerImagePrepared { key, result });
+    }
+    assert_eq!(model.preview.prepared.len(), 2);
+
+    // Reloading the same unchanged image (e.g. after marking reviewed or commenting) keeps the
+    // generation and cached preparations intact with no "Rendering image…" flicker.
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    assert_eq!(model.preview.generation, generation);
+    assert_eq!(model.preview.prepared.len(), 2);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(!screen.contains("Rendering image…"), "{screen}");
+
+    // When the image on disk actually changes, reloading bumps generation and drops the cache.
+    std::fs::write(
+        dir.path().join("assets/logo.png"),
+        png_bytes(8, 4, [255, 255, 0, 255]),
+    )
+    .unwrap();
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    assert_eq!(model.preview.generation, generation + 1);
+    assert!(model.preview.prepared.is_empty());
+}
+
+#[test]
+fn reusable_kitty_images_survive_resizes_and_share_same_size_flip() {
+    use crossterm::event::KeyCode;
+    use glintdiff_tui::graphics::{GraphicsProtocol, WindowGeometry};
+    use glintdiff_tui::preview::{
+        CompareMode, ImageDecodeCache, ImageKey, Picture, PictureSide, image_source, prepare_cached,
+    };
+
+    let dir = setup_preview_repo();
+    // Overwrite assets/logo.png with the same 4×2 dimensions as main so Old and New match sizes.
+    std::fs::write(
+        dir.path().join("assets/logo.png"),
+        png_bytes(4, 2, [0, 255, 0, 255]),
+    )
+    .unwrap();
+    let (mut ws, mut model) = preview_model(&dir);
+    model.preview.graphics = Some(GraphicsProtocol::Kitty);
+    focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    let _ = render_to_string(&mut model, 150, 30);
+
+    let generation = model.preview.generation;
+    let window = WindowGeometry::new(150, 30, 1500, 600);
+    let mut cache = ImageDecodeCache::default();
+    for side in [PictureSide::Old, PictureSide::New] {
+        let key = ImageKey::reusable(generation, Picture::Side(side));
+        let source = image_source(&model, key.picture).unwrap();
+        let id = model.preview.alloc_kitty_id();
+        let result = prepare_cached(
+            &mut cache,
+            key,
+            source,
+            window,
+            GraphicsProtocol::Kitty,
+            [0, 0, 0],
+            Some(id),
+        );
+        let prepared = result.as_ref().unwrap();
+        assert!(prepared.payload.starts_with(b"\x1b_Ga=t,f=100,i="));
+        assert!(prepared.kitty.is_some_and(|k| k.resizable && k.id == id));
+        let _ = update(&mut model, Msg::WorkerImagePrepared { key, result });
+    }
+
+    // Resizing to arbitrary terminal widths and heights reuses the uploaded Kitty images
+    // without flashing "Rendering image…".
+    for (cols, rows) in [(120, 24), (160, 40), (95, 22), (200, 50)] {
+        let screen = render_to_string(&mut model, cols, rows);
+        assert!(
+            !screen.contains("Rendering image…"),
+            "resize {cols}x{rows} flashed placeholder:\n{screen}"
+        );
+    }
+
+    // Switching from Side-by-Side to Flip reuses the already-prepared Side images directly
+    // when Old and New have the same dimensions, for both New and Old sides.
+    press(&mut model, &mut ws, KeyCode::Char('I'));
+    assert_eq!(model.preview.compare, CompareMode::Flip);
+    let flip_new = render_to_string(&mut model, 150, 30);
+    assert!(!flip_new.contains("Rendering image…"), "{flip_new}");
+    press(&mut model, &mut ws, KeyCode::Char('<'));
+    let flip_old = render_to_string(&mut model, 150, 30);
+    assert!(!flip_old.contains("Rendering image…"), "{flip_old}");
+}
+
+#[test]
+fn image_worker_coalesces_resizes_drops_stale_generations_and_caches_diff() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use glintdiff_tui::graphics::{GraphicsProtocol, WindowGeometry};
+    use glintdiff_tui::preview::{
+        ImageDecodeCache, ImageKey, ImageSource, Picture, PictureSide, prepare_cached,
+    };
+    use glintdiff_tui::worker::{ImageJob, ImageWorker};
+
+    // 1. Per-generation diff cache reuses the computed difference across viewport resizes.
+    let mut cache = ImageDecodeCache::default();
+    let old_png = png_bytes(32, 32, [10, 10, 10, 255]);
+    let mut changed = vec![10u8; 32 * 32 * 4];
+    changed[0] = 250;
+    changed[3] = 255;
+    let new_png = glintdiff_core::preview::encode_png(32, 32, &changed).unwrap();
+    let window = WindowGeometry::new(100, 40, 1000, 800);
+
+    let first = prepare_cached(
+        &mut cache,
+        ImageKey {
+            generation: 5,
+            picture: Picture::Difference,
+            columns: 20,
+            rows: 10,
+        },
+        ImageSource::Difference {
+            old_path: "a.png".to_string(),
+            old_bytes: old_png.clone(),
+            new_path: "a.png".to_string(),
+            new_bytes: new_png.clone(),
+        },
+        window,
+        GraphicsProtocol::Kitty,
+        [0, 0, 0],
+        Some(1),
+    )
+    .unwrap();
+    assert!(first.kitty.is_some_and(|k| !k.resizable && k.id == 1));
+    assert!(
+        first
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("pixels differ"))
+    );
+
+    // Pass invalid bytes for the same generation: succeeds because cache.difference is reused.
+    let resized = prepare_cached(
+        &mut cache,
+        ImageKey {
+            generation: 5,
+            picture: Picture::Difference,
+            columns: 12,
+            rows: 6,
+        },
+        ImageSource::Difference {
+            old_path: "a.png".to_string(),
+            old_bytes: b"not-redecoded".to_vec(),
+            new_path: "a.png".to_string(),
+            new_bytes: b"not-redecoded".to_vec(),
+        },
+        window,
+        GraphicsProtocol::Kitty,
+        [0, 0, 0],
+        Some(2),
+    )
+    .unwrap();
+    assert_eq!(resized.note, first.note);
+
+    // 2. ImageWorker notifies on completion and drops older generations cleanly.
+    let notify = Arc::new(AtomicBool::new(false));
+    let worker = ImageWorker::spawn(Arc::clone(&notify));
+    let key = ImageKey::reusable(1, Picture::Side(PictureSide::New));
+    let dropped = worker.submit(ImageJob {
+        key,
+        source: ImageSource::Alone {
+            path: "a.png".to_string(),
+            bytes: old_png,
+        },
+        window,
+        protocol: GraphicsProtocol::Kitty,
+        background: [0, 0, 0],
+        kitty_id: Some(11),
+    });
+    assert!(dropped.is_empty());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let done = loop {
+        if let Some(done) = worker.try_recv() {
+            break done;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ImageWorker"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(done.key, key);
+    assert!(done.result.is_ok());
+    assert!(notify.load(Ordering::Acquire));
+
+    // Submitting a stale generation after set_generation(2) returns an immediate superseded error.
+    let _ = worker.set_generation(2);
+    let stale_key = ImageKey::reusable(1, Picture::Side(PictureSide::Old));
+    let _ = worker.submit(ImageJob {
+        key: stale_key,
+        source: ImageSource::Alone {
+            path: "a.png".to_string(),
+            bytes: b"never-decoded".to_vec(),
+        },
+        window,
+        protocol: GraphicsProtocol::Kitty,
+        background: [0, 0, 0],
+        kitty_id: Some(12),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stale = loop {
+        if let Some(done) = worker.try_recv() {
+            break done;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for stale job");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(stale.key, stale_key);
+    assert!(stale.result.is_err());
+}
+
+#[test]
 fn svg_stays_source_in_the_terminal() {
     let dir = setup_repo();
     std::fs::write(

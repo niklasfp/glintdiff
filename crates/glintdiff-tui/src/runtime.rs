@@ -4,10 +4,10 @@
 use std::io;
 use std::path::Path;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::cursor::MoveTo;
@@ -33,14 +33,19 @@ use glintdiff_core::git::DiffTarget;
 use glintdiff_core::store::EditOutcome;
 use glintdiff_core::watch::DirtyWatcher;
 
-use crate::graphics::{CellSize, GraphicsProtocol};
+use crate::graphics::{
+    GraphicsProtocol, WindowGeometry, encode_kitty_place, encode_kitty_place_exact,
+};
 use crate::links::{detect_hyperlinks, osc52_copy, write_hyperlinks};
-use crate::preview::{ImageKey, MAX_IMAGE_JOBS, PictureSide, image_source, rgb_of};
+use crate::preview::{
+    DrawnImage, ImageKey, MAX_IMAGE_JOBS, Picture, PictureSide, image_source, lookup_prepared_key,
+    rgb_of, sides_have_same_size,
+};
 use crate::state::{AppModel, Effect, InspectorTab, Msg, Overlay, update};
 use crate::symbols_view::SymbolFilterMsg;
 use crate::theme::{ColorSupport, detect_terminal_dark};
 use crate::view::render;
-use crate::worker::{ImagePrepared, PrepareImage, WorkerHandle, WorkerReq, WorkerResp};
+use crate::worker::{ImageJob, ImagePrepared, ImageWorker, WorkerHandle, WorkerReq, WorkerResp};
 
 /// Why the event loop returned.
 enum Flow {
@@ -54,12 +59,23 @@ enum Flow {
     },
 }
 
+/// Debounce window after a terminal resize before dispatching per-size image jobs (such as
+/// `Difference` mode, Sixel, or iTerm2). Reusable Kitty placements update immediately on every
+/// resize frame without waiting for this window.
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
+
+/// Short poll slice used while background Git or image work is in flight so completed answers
+/// reach the screen promptly without spinning when idle.
+const ACTIVE_POLL_SLICE: Duration = Duration::from_millis(4);
+
 /// Everything that belongs to one open review. Switching reviews replaces all of it, the same
 /// way starting the app builds it, so nothing of the previous review's state is carried over.
 struct ReviewUi {
     workspace: ReviewWorkspace,
     model: AppModel,
     worker: WorkerHandle,
+    images: ImageWorker,
+    worker_ready: Arc<AtomicBool>,
     watcher: Option<DirtyWatcher>,
     assistant: AssistantRunner,
 }
@@ -80,11 +96,17 @@ impl ReviewUi {
         // The worker starts before the model is built and lists the changes meanwhile: the
         // first frame is drawn without them, and the list, the first file and the stats of
         // the rows arrive as answers.
+        let worker_ready = Arc::new(AtomicBool::new(false));
         let worker = WorkerHandle::spawn(
             workspace.context.workdir.clone(),
             cli_base.clone(),
             target.clone(),
         );
+        let notify_flag = Arc::clone(&worker_ready);
+        worker.set_notify(Arc::new(move || {
+            notify_flag.store(true, Ordering::Release);
+        }));
+        let images = ImageWorker::spawn(Arc::clone(&worker_ready));
         let mut model = AppModel::starting(
             &workspace,
             config,
@@ -130,6 +152,8 @@ impl ReviewUi {
             workspace,
             model,
             worker,
+            images,
+            worker_ready,
             watcher,
             assistant,
         })
@@ -271,6 +295,8 @@ pub fn run_tui(
             &mut ui.model,
             &mut ui.workspace,
             &ui.worker,
+            &ui.images,
+            &ui.worker_ready,
             ui.watcher.as_ref(),
             &mut ui.assistant,
         );
@@ -328,15 +354,23 @@ pub fn run_tui(
     run_result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     model: &mut AppModel,
     workspace: &mut ReviewWorkspace,
     worker: &WorkerHandle,
+    images: &ImageWorker,
+    worker_ready: &AtomicBool,
     watcher: Option<&DirtyWatcher>,
     assistant: &mut AssistantRunner,
 ) -> Result<Flow> {
+    let mut last_resize_at: Option<Instant> = None;
+    let mut synced_image_generation = model.preview.generation;
     loop {
+        // Clear before draining so any completion arriving during or after drain sets it again.
+        worker_ready.store(false, Ordering::Release);
+
         // 0. Drain streamed assistant progress (never blocks typing, scrolling, or navigation).
         for update_msg in assistant.poll() {
             let (msg, finished) = match update_msg {
@@ -441,6 +475,23 @@ fn event_loop(
             }
         }
 
+        // 1a. Drain completed background image preparations.
+        while let Some(ImagePrepared { key, result }) = images.try_recv() {
+            let effects = update(model, Msg::WorkerImagePrepared { key, result });
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
+        // Drop any queued image jobs that belong to a file we have already left.
+        if model.preview.generation != synced_image_generation {
+            synced_image_generation = model.preview.generation;
+            drop_superseded_image_jobs(model, images.set_generation(synced_image_generation));
+        }
+
         // 1b. A pull request being opened in the background has an outcome.
         if let Some(outcome) = worker.poll_pull_request() {
             let outcome = outcome.map_err(|e| e.to_string());
@@ -471,11 +522,23 @@ fn event_loop(
         // The mouse follows the setting, which Settings can change while the app runs.
         sync_mouse_capture(terminal.backend_mut(), model.config.ui.terminal_mouse)?;
         terminal.draw(|frame| render(model, frame))?;
-        sync_terminal_images(terminal, model, worker)?;
+        let debounce_until = sync_terminal_images(terminal, model, images, last_resize_at)?;
         sync_terminal_links(terminal, model)?;
 
-        // 4. Poll input with a short tick so worker/watcher updates stay responsive.
-        if let Some(msg) = next_input(terminal, model)? {
+        // 4. Poll input, waking promptly when background Git/image work or a resize debounce
+        // finishes.
+        let active_work = model.loading_file
+            || model.changes_loading
+            || model.preview.in_flight > 0
+            || debounce_until.is_some();
+        if let Some(msg) = next_input(
+            terminal,
+            model,
+            worker_ready,
+            active_work,
+            debounce_until,
+            &mut last_resize_at,
+        )? {
             let effects = update(model, msg);
             match execute_effects(
                 effects, model, workspace, worker, watcher, assistant, terminal,
@@ -487,20 +550,57 @@ fn event_loop(
     }
 }
 
+fn drop_superseded_image_jobs(model: &mut AppModel, dropped: Vec<ImageKey>) {
+    for key in dropped {
+        model.preview.requested.remove(&key);
+        model.preview.in_flight = model.preview.in_flight.saturating_sub(1);
+    }
+}
+
 /// Waits up to one tick for input that means something and returns its message. Events that
 /// mean nothing (the pointer moving, a drag, a released button or key) are read and dropped
-/// within the same tick, so moving the mouse never wakes a redraw. A resize returns at once
-/// with no message, so the next frame is drawn, and its hit regions recorded, before any
-/// later click is looked up.
+/// within the same tick, so moving the mouse never wakes a redraw. A resize records its
+/// timestamp and returns at once with no message, so the next frame is drawn (and any
+/// already-uploaded Kitty images are re-placed immediately), while per-size worker decodes
+/// wait out [`RESIZE_DEBOUNCE`].
 fn next_input(
     terminal: &Terminal<CrosstermBackend<io::Stdout>>,
     model: &mut AppModel,
+    worker_ready: &AtomicBool,
+    active_work: bool,
+    debounce_until: Option<Instant>,
+    last_resize_at: &mut Option<Instant>,
 ) -> Result<Option<Msg>> {
-    let deadline = std::time::Instant::now() + Duration::from_millis(50);
-    loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if !event::poll(left)? {
+    if worker_ready.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let now = Instant::now();
+    let mut deadline = now + Duration::from_millis(50);
+    if let Some(until) = debounce_until {
+        if now >= until {
             return Ok(None);
+        }
+        deadline = deadline.min(until);
+    }
+    loop {
+        if worker_ready.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let left = deadline.saturating_duration_since(now);
+        if left.is_zero() {
+            return Ok(None);
+        }
+        let slice = if active_work {
+            left.min(ACTIVE_POLL_SLICE)
+        } else {
+            left
+        };
+        if !event::poll(slice)? {
+            if !active_work || Instant::now() >= deadline {
+                return Ok(None);
+            }
+            continue;
         }
         match event::read()? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -521,30 +621,51 @@ fn next_input(
                 }
                 return Ok(Some(msg));
             }
-            Event::Resize(..) => return Ok(None),
+            Event::Resize(..) => {
+                *last_resize_at = Some(Instant::now());
+                return Ok(None);
+            }
             _ => {}
         }
     }
 }
 
-/// Brings the images on the terminal in line with the frame just drawn: asks the worker to
-/// prepare the ones the picture preview reserved room for, and writes them once they are
-/// ready. Does nothing on a terminal without a graphics protocol.
+/// Brings the images on the terminal in line with the frame just drawn: asks the dedicated
+/// image worker to prepare any missing pictures, uploads Kitty images once by ID and places
+/// them via lightweight `a=p` commands, and writes cell-grid protocols (iTerm2/Sixel) only
+/// when placements change. Returns a wakeup instant when a per-size job was deferred by
+/// [`RESIZE_DEBOUNCE`].
 fn sync_terminal_images(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     model: &mut AppModel,
-    worker: &WorkerHandle,
-) -> Result<()> {
+    images: &ImageWorker,
+    last_resize_at: Option<Instant>,
+) -> Result<Option<Instant>> {
     let Some(protocol) = model.preview.graphics else {
-        return Ok(());
+        return Ok(None);
     };
 
-    // A resized terminal was cleared by `draw`, images included.
+    // A resized terminal was cleared by `draw` (`CSI 2 J`), which clears visible placements
+    // while keeping Kitty's stored image data intact.
     let size = terminal.size()?;
     let screen = (size.width, size.height);
-    if model.preview.drawn_on != Some(screen) {
+    let resized = model.preview.drawn_on != Some(screen);
+    if resized {
         model.preview.drawn.clear();
         model.preview.drawn_on = Some(screen);
+    }
+
+    // Switching files frees stored Kitty image memory in the terminal so RAM never grows.
+    let mut needs_flush = false;
+    if protocol == GraphicsProtocol::Kitty
+        && !model.preview.kitty_uploaded.is_empty()
+        && model.preview.kitty_uploaded_generation != model.preview.generation
+    {
+        io::Write::write_all(terminal.backend_mut(), protocol.clear_sequence())?;
+        model.preview.kitty_uploaded.clear();
+        model.preview.drawn.clear();
+        model.preview.kitty_uploaded_generation = model.preview.generation;
+        needs_flush = true;
     }
 
     // No images while an overlay is up: it is drawn in cells they would cover.
@@ -554,68 +675,150 @@ fn sync_terminal_images(
         Vec::new()
     };
 
+    let window = crossterm::terminal::window_size()
+        .ok()
+        .and_then(|w| WindowGeometry::new(w.columns, w.rows, w.width, w.height));
     let generation = model.preview.generation;
-    let mut ready: Vec<(ImageKey, ratatui::layout::Rect)> = Vec::new();
+    let debounce_deadline = last_resize_at
+        .map(|at| at + RESIZE_DEBOUNCE)
+        .filter(|&until| Instant::now() < until);
+    let mut deferred_until: Option<Instant> = None;
+
+    let mut ready: Vec<DrawnImage> = Vec::new();
     for slot in &slots {
-        let key = ImageKey {
-            generation,
-            picture: slot.picture,
-            columns: slot.area.width,
-            rows: slot.area.height,
-        };
-        match model.preview.prepared.get(&key) {
-            // A hidden slot is prepared for the key that shows it, and not drawn until then.
-            Some(Ok(_)) if slot.hidden => {}
-            Some(Ok(_)) => ready.push((key, slot.area)),
-            Some(Err(_)) => {}
-            None => {
-                // One decode per side at a time: a size that is superseded while it is
-                // being prepared is followed by the current one, not queued behind it.
-                if model.preview.in_flight < MAX_IMAGE_JOBS
-                    && !model.preview.requested.contains(&key)
-                    && let Some(source) = image_source(model, slot.picture)
-                {
-                    model.preview.requested.insert(key);
-                    model.preview.in_flight += 1;
-                    let cell = crossterm::terminal::window_size()
-                        .ok()
-                        .and_then(|w| CellSize::from_window(w.columns, w.rows, w.width, w.height));
-                    worker.send(WorkerReq::Job(PrepareImage {
-                        key,
-                        source,
-                        cell,
-                        protocol,
-                        background: rgb_of(model.tui_theme.bg),
-                    }));
+        if let Some(found_key) = lookup_prepared_key(model, slot.picture, slot.area) {
+            match model.preview.prepared.get(&found_key) {
+                // A hidden slot is prepared for the key that shows it, and not drawn until then.
+                Some(Ok(_)) if slot.hidden => {}
+                Some(Ok(prepared)) => {
+                    let placement_cmd = match (prepared.kitty, window) {
+                        (Some(kitty), Some(win)) if kitty.resizable => encode_kitty_place(
+                            kitty.id,
+                            kitty.source_width,
+                            kitty.source_height,
+                            kitty.downscaled,
+                            slot.area,
+                            win,
+                        ),
+                        (Some(kitty), _) => Some(encode_kitty_place_exact(
+                            kitty.id,
+                            prepared.placement.columns,
+                            prepared.placement.rows,
+                        )),
+                        (None, _) => None,
+                    };
+                    ready.push(DrawnImage {
+                        key: found_key,
+                        area: slot.area,
+                        placement_cmd,
+                    });
                 }
+                Some(Err(_)) | None => {}
             }
+            continue;
+        }
+
+        let reusable_kitty = protocol == GraphicsProtocol::Kitty
+            && window.is_some()
+            && !matches!(slot.picture, Picture::Difference);
+        if !reusable_kitty && let Some(until) = debounce_deadline {
+            // Defer per-size decode/encode while the user is actively dragging the window edge.
+            deferred_until = Some(until);
+            continue;
+        }
+
+        let request_key = if reusable_kitty {
+            let picture = match slot.picture {
+                Picture::Flip(side) if sides_have_same_size(model) => Picture::Side(side),
+                other => other,
+            };
+            ImageKey::reusable(generation, picture)
+        } else {
+            ImageKey {
+                generation,
+                picture: slot.picture,
+                columns: slot.area.width,
+                rows: slot.area.height,
+            }
+        };
+
+        if model.preview.in_flight < MAX_IMAGE_JOBS
+            && !model.preview.requested.contains(&request_key)
+            && let Some(source) = image_source(model, request_key.picture)
+        {
+            let kitty_id =
+                (protocol == GraphicsProtocol::Kitty).then(|| model.preview.alloc_kitty_id());
+            let dropped = images.submit(ImageJob {
+                key: request_key,
+                source,
+                window,
+                protocol,
+                background: rgb_of(model.tui_theme.bg),
+                kitty_id,
+            });
+            drop_superseded_image_jobs(model, dropped);
+            model.preview.requested.insert(request_key);
+            model.preview.in_flight += 1;
         }
     }
 
     if ready == model.preview.drawn {
-        return Ok(());
+        if needs_flush {
+            io::Write::flush(terminal.backend_mut())?;
+        }
+        return Ok(deferred_until);
     }
 
-    // Images are not cells, so the terminal diff does not know to repaint them. Kitty removes
-    // its images on request. The other protocols draw into the cell grid: a frame with plain
-    // blanks under the images, then the normal one, makes the diff rewrite those cells.
-    io::Write::write_all(terminal.backend_mut(), protocol.clear_sequence())?;
+    if protocol == GraphicsProtocol::Kitty {
+        // Kitty images live outside the cell grid: clear placements only (`d=a`) so already
+        // uploaded images stay in terminal RAM and can be re-placed with a ~35-byte `a=p`.
+        if !model.preview.drawn.is_empty() || (resized && !model.preview.kitty_uploaded.is_empty())
+        {
+            io::Write::write_all(terminal.backend_mut(), protocol.clear_placements_sequence())?;
+        }
+        for item in &ready {
+            let Some(Ok(image)) = model.preview.prepared.get(&item.key) else {
+                continue;
+            };
+            if let Some(kitty) = image.kitty {
+                if !model.preview.kitty_uploaded.contains(&kitty.id) {
+                    io::Write::write_all(terminal.backend_mut(), &image.payload)?;
+                    model.preview.kitty_uploaded.insert(kitty.id);
+                    model.preview.kitty_uploaded_generation = model.preview.generation;
+                }
+                if let Some(place) = &item.placement_cmd {
+                    execute!(terminal.backend_mut(), MoveTo(item.area.x, item.area.y))?;
+                    io::Write::write_all(terminal.backend_mut(), place)?;
+                }
+            } else {
+                execute!(terminal.backend_mut(), MoveTo(item.area.x, item.area.y))?;
+                io::Write::write_all(terminal.backend_mut(), &image.payload)?;
+            }
+        }
+        io::Write::flush(terminal.backend_mut())?;
+        model.preview.drawn = ready;
+        return Ok(deferred_until);
+    }
+
+    // iTerm2 and Sixel draw into the cell grid: when replacing existing images, a frame with
+    // plain blanks under them followed by the normal frame makes the terminal diff rewrite
+    // those cells. When `drawn` was empty, the outer `terminal.draw` already drew the frame.
     if !model.preview.drawn.is_empty() {
         model.preview.blank_images = true;
         let blanked = terminal.draw(|frame| render(model, frame)).map(|_| ());
         model.preview.blank_images = false;
         blanked?;
+        terminal.draw(|frame| render(model, frame))?;
     }
-    terminal.draw(|frame| render(model, frame))?;
-    for (key, area) in &ready {
-        if let Some(Ok(image)) = model.preview.prepared.get(key) {
-            execute!(terminal.backend_mut(), MoveTo(area.x, area.y))?;
+    for item in &ready {
+        if let Some(Ok(image)) = model.preview.prepared.get(&item.key) {
+            execute!(terminal.backend_mut(), MoveTo(item.area.x, item.area.y))?;
             io::Write::write_all(terminal.backend_mut(), &image.payload)?;
         }
     }
     io::Write::flush(terminal.backend_mut())?;
     model.preview.drawn = ready;
-    Ok(())
+    Ok(deferred_until)
 }
 
 /// Turns the links of the frame just drawn into terminal hyperlinks (OSC 8). The cells are
@@ -1046,6 +1249,7 @@ fn execute_effects(
                 let _ = terminal.clear();
                 // The cleared screen holds no images and no hyperlinks any more.
                 model.preview.drawn.clear();
+                model.preview.kitty_uploaded.clear();
                 model.links.forget_drawn();
                 match status {
                     Ok(s) if s.success() => {

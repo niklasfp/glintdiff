@@ -74,3 +74,22 @@ tree-sitter-ruby = "0.23"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 unicode-width = "0.2"
+
+# Pure-Rust image codecs and deflate run ~40x faster with optimizations on, keeping `cargo run`
+# image previews responsive without slowing down incremental builds of workspace crates.
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.fdeflate]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.zlib-rs]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+[profile.dev.package.image-webp]
+opt-level = 2
