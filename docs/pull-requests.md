@@ -29,15 +29,15 @@ The switch itself is described with the others in [Command line](cli.md#switches
 
 ## What is read from GitHub
 
-Opening a pull request and a sync (`S`) read its discussion; nothing else talks to GitHub. It is kept with the review, so it is there offline until the next sync.
+Opening a pull request and a sync (`S`) read its discussion, along with its title, description and checks. It is kept with the review, so it is there offline until the next sync.
 
 - **Review threads**, each with its file, its line and side, whether it is resolved, whether it is outdated (newer commits changed the lines it is on) and the line it was written on, and its comments with author, time and link.
 - **Review summaries**: what a reviewer wrote with an **Approve**, **Request changes** or **Comment** review. A review that only carried inline comments has no summary.
 - **Conversation comments**: the comments on the pull request itself, outside any review.
 
-Reading stops at 1000 review threads, 500 comments per thread, 500 reviews and 500 conversation comments. When a pull request has more, `glintdiff sync` and `glintdiff summary` say what was left out (`Showing only the first 1000 review threads; the rest are on the pull request's page.`), and so do the review assistant's tools. A part that could not be read this time (`Could not read the review summaries from GitHub …`) is said the same way, and what an earlier sync read of it is kept.
+Reading stops at 1000 review threads, 500 comments per thread, 500 reviews and 500 conversation comments, and over the REST API at 5000 review comments in all. When a pull request has more, `glintdiff sync` and `glintdiff summary` say what was left out (`Showing only the first 1000 review threads; the rest are on the pull request's page.`), and so do the review assistant's tools. A part that could not be read this time (`Could not read the review summaries from GitHub …`) is said the same way, and what an earlier sync read of it is kept.
 
-With a GitHub login (`gh`, `GITHUB_TOKEN`) everything is read through GitHub's GraphQL API. Without one, or when that fails, the REST API is used: it does not say whether a thread is resolved, and a comment whose line is gone counts as outdated. The GitHub MCP server returns the threads in one page and no summaries or conversation comments; when it has more threads than it returns, the review says so.
+With a GitHub login (`gh`, `GITHUB_TOKEN`) the discussion is read through GitHub's GraphQL API; the pull request itself, its checks, publishing a review and importing issue patterns use the REST API. Without a login, or when GraphQL fails, the discussion is read over REST as well: it does not say whether a thread is resolved, and a comment whose line is gone counts as outdated. The GitHub MCP server returns the threads in one page and no summaries or conversation comments; when it has more threads than it returns, the review says so.
 
 An outdated thread keeps the line it was written on, never the line that is there now.
 
