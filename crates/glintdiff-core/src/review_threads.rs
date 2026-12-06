@@ -355,6 +355,38 @@ pub fn published_copy(
         .map(|c| c.id)
 }
 
+/// The thread on the host that holds the published copy of the local comment `id`, once a
+/// sync has read it. A reply to the comment on the host goes to this thread: its card is not
+/// shown while it holds nothing but the copy ([`shown_threads`]), so the comment's own card is
+/// where the reviewer finds it.
+pub fn thread_of_published<'a>(
+    threads: &'a [PrReviewThread],
+    local: &[ReviewComment],
+    labels: &LabelSet,
+    id: i64,
+) -> Option<&'a PrReviewThread> {
+    threads
+        .iter()
+        .find(|thread| published_copy(thread, local, labels) == Some(id))
+}
+
+/// Where "published to GitHub" on a comment's card leads: the published copy itself once a
+/// sync has read its `thread`, else the review it went out in. Only a web address; a comment
+/// published through an MCP server stored only the review's number and has no link.
+pub fn published_link(comment: &ReviewComment, thread: Option<&PrReviewThread>) -> Option<String> {
+    let web = |url: &&str| crate::references::is_http_url(url);
+    thread
+        .and_then(|t| t.comments.first())
+        .and_then(|c| c.url.as_deref())
+        .filter(web)
+        .or_else(|| comment.github_comment_id.as_deref().filter(web))
+        .map(str::to_string)
+}
+
+/// What replying to a published comment says before a sync has read its thread on the host.
+pub const PUBLISHED_NOT_SYNCED_MESSAGE: &str =
+    "Its thread on GitHub has not been read yet: sync (S) to reply to it there.";
+
 /// The number of the review a published comment went out in, from what was stored when it
 /// was published: the review's page (`…/pull/7#pullrequestreview-123`) or `review #123`.
 pub fn published_review_id(stored: &str) -> Option<u64> {
@@ -823,6 +855,52 @@ mod tests {
         assert_eq!(shown.len(), 1, "only the other thread is shown");
         assert_eq!(shown[0].thread.id, threads[1].id);
         assert_eq!(shown[0].copy_of, None);
+    }
+
+    #[test]
+    fn a_published_comment_links_to_its_copy_once_read_and_to_its_review_before() {
+        let local = published_local();
+        assert_eq!(
+            published_link(&local, None).as_deref(),
+            Some("https://github.com/acme/platform/pull/7#pullrequestreview-77")
+        );
+        let mut thread = published_thread();
+        thread.comments[0].url =
+            Some("https://github.com/acme/platform/pull/7#discussion_r5".into());
+        assert_eq!(
+            published_link(&local, Some(&thread)).as_deref(),
+            Some("https://github.com/acme/platform/pull/7#discussion_r5")
+        );
+        let mut by_mcp = local.clone();
+        by_mcp.github_comment_id = Some("review #77".into());
+        assert_eq!(published_link(&by_mcp, None), None);
+        // A copy whose address is not a web address leads to the review instead, and to
+        // nothing when that has none either.
+        let mut odd = thread.clone();
+        odd.comments[0].url = Some("file:///etc/passwd".into());
+        assert_eq!(
+            published_link(&local, Some(&odd)).as_deref(),
+            Some("https://github.com/acme/platform/pull/7#pullrequestreview-77")
+        );
+        assert_eq!(published_link(&by_mcp, Some(&odd)), None);
+    }
+
+    #[test]
+    fn a_published_comment_is_replied_to_in_the_thread_that_holds_its_copy() {
+        let labels = LabelSet::default();
+        let local = vec![published_local()];
+        let threads = vec![thread(Some(1)), published_thread()];
+        assert_eq!(
+            thread_of_published(&threads, &local, &labels, 9).map(|t| t.id.as_str()),
+            Some(threads[1].id.as_str())
+        );
+        // Not before a sync read it, and not for a comment it is no copy of.
+        assert!(thread_of_published(&threads[..1], &local, &labels, 9).is_none());
+        assert!(thread_of_published(&threads, &local, &labels, 10).is_none());
+        // A copy edited on GitHub is a thread of its own, shown with its card.
+        let mut edited = published_thread();
+        edited.comments[0].body = "nit: Rename this, please.".into();
+        assert!(thread_of_published(&[edited], &local, &labels, 9).is_none());
     }
 
     #[test]

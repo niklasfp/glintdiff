@@ -10,7 +10,7 @@
 use std::cell::Cell;
 
 use glintdiff_core::providers::PrReviewThread;
-use glintdiff_core::thread_actions::{PendingThreadAction, ThreadAction};
+use glintdiff_core::thread_actions::{PendingThreadAction, PublishedFollow, ThreadAction};
 use glintdiff_core::worker::WorkerReq;
 use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
@@ -244,14 +244,88 @@ impl AppState {
         self.send_worker(req);
     }
 
-    /// `c` in the Comments tab on a GitHub thread. Returns whether the cursor was on one.
+    /// `c` in the Comments tab on a GitHub thread, or on a comment published to GitHub (a
+    /// reply to its thread there). Returns whether the cursor was on one.
     pub fn reply_to_cursor_thread(&mut self) -> bool {
-        match self.cursor_thread() {
-            Some(id) => {
-                self.open_thread_reply(&id);
+        if let Some(id) = self.cursor_thread() {
+            self.open_thread_reply(&id);
+            return true;
+        }
+        match self.cursor_comment() {
+            Some(c) if c.github_comment_id.is_some() => {
+                let cid = c.id;
+                self.reply_to_published(cid);
                 true
             }
-            None => false,
+            _ => false,
+        }
+    }
+
+    /// Whether `c` in the Comments tab replies on GitHub: the cursor is on a GitHub thread or
+    /// on a comment published there.
+    pub fn cursor_replies_on_github(&self) -> bool {
+        self.cursor_thread().is_some()
+            || self
+                .cursor_comment()
+                .is_some_and(|c| c.github_comment_id.is_some())
+    }
+
+    /// The GitHub thread that holds the published copy of comment `cid`, once a sync read it.
+    pub fn published_thread(&self, cid: i64) -> Option<&PrReviewThread> {
+        glintdiff_core::review_threads::thread_of_published(
+            self.pr_threads(),
+            &self.all_comments,
+            &self.comment_labels,
+            cid,
+        )
+    }
+
+    /// Comment `cid` was resolved or reopened here (`action`): when it is published to GitHub,
+    /// the same is offered for its thread there, behind the usual confirmation.
+    pub(crate) fn follow_published_comment(&mut self, cid: i64, action: ThreadAction) {
+        if !self
+            .all_comments
+            .iter()
+            .any(|c| c.id == cid && c.github_comment_id.is_some())
+        {
+            return;
+        }
+        if self.is_reloading() {
+            // What is resolved here stays so; GitHub is asked about it in the review it is
+            // in, not the one on its way out.
+            self.status_message = Some(RELOADING_FOLLOW_MESSAGE.to_string());
+            return;
+        }
+        let thread = self.published_thread(cid).cloned();
+        match self
+            .thread_actions
+            .follow_published(thread.as_ref(), action)
+        {
+            PublishedFollow::Ask(pending) => self.open_confirmation(pending),
+            PublishedFollow::Say(said) => self.status_message = Some(said),
+            PublishedFollow::Nothing => {}
+        }
+    }
+
+    /// Replies on GitHub to published comment `cid`: in the thread its copy is in, which a
+    /// sync has to have read first.
+    pub fn reply_to_published(&mut self, cid: i64) {
+        // A press can arrive after a switch of repository, where `cid` is another comment.
+        if !self.acts_on_drawn_repository() {
+            return;
+        }
+        if self.is_reloading() {
+            self.status_message = Some(
+                "The review is being reloaded. Change the thread when it is done.".to_string(),
+            );
+            return;
+        }
+        match self.published_thread(cid).map(|t| t.id.clone()) {
+            Some(id) => self.open_thread_reply(&id),
+            None => {
+                self.status_message =
+                    Some(glintdiff_core::review_threads::PUBLISHED_NOT_SYNCED_MESSAGE.to_string());
+            }
         }
     }
 
@@ -263,6 +337,10 @@ impl AppState {
         }
     }
 }
+
+/// What resolving or reopening a published comment says while the review is being reloaded.
+const RELOADING_FOLLOW_MESSAGE: &str = "Done here. The review is being reloaded: do it again \
+     when it is done to do the same on GitHub.";
 
 /// Keys of the thread dialog: `Esc` closes it (a reply's text is kept); in the confirmation
 /// `Enter` or `y` sends and `n` cancels.

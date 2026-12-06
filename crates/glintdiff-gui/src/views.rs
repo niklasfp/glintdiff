@@ -2343,6 +2343,45 @@ pub(crate) enum CardPlace {
     CommentsTab,
 }
 
+/// What a comment published to GitHub has where its Edit button would be: "published to
+/// GitHub", a link to it there when there is one, and `Reply`, which replies in its thread on
+/// GitHub (said to need a sync while that thread has not been read).
+fn published_controls(s: &AppState, c: &ReviewComment, theme: &GuiTheme, kit: &Kit) -> El {
+    let cid = c.id;
+    let thread = s.published_thread(cid);
+    let link = glintdiff_core::review_threads::published_link(c, thread);
+    // A link as every link to GitHub is drawn: it opens the page in the browser.
+    let label = match link {
+        Some(url) => crate::links_ui::link_label("published to GitHub", Some(&url), theme)
+            .help("Open it on GitHub. Published comments are edited there, not here."),
+        None => text("published to GitHub")
+            .color(theme.info)
+            .help("Published comments are edited on GitHub, not here."),
+    }
+    .key(format!("comment-locked-{cid}"))
+    .font(theme.small(kit));
+    row().gap(8.0).center_y().child(label).child(
+        row()
+            .key(format!("published-reply-btn-{cid}"))
+            .role("button")
+            .label("Reply on GitHub")
+            .help("Reply in its thread on GitHub")
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .fill(theme.panel)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                st.reply_to_published(cid);
+                if st.thread_dialog.is_some() {
+                    tx.focus_when_shown(crate::thread_actions_ui::THREAD_REPLY_INPUT_KEY, false);
+                    st.pending_focus = None;
+                }
+            })
+            .child(text("Reply").font(theme.small(kit)).color(theme.muted)),
+    )
+}
+
 pub(crate) fn render_inline_comment_card(
     s: &AppState,
     c: &ReviewComment,
@@ -2408,11 +2447,7 @@ pub(crate) fn render_inline_comment_card(
                         .gap(8.0)
                         .center_y()
                         .child(if c.github_comment_id.is_some() {
-                            text("published to GitHub")
-                                .key(format!("comment-locked-{cid}"))
-                                .help("Published comments are edited on GitHub, not here.")
-                                .font(theme.small(kit))
-                                .color(theme.info)
+                            published_controls(s, c, theme, kit)
                         } else {
                             row()
                                 .key(format!("edit-btn-{cid}"))

@@ -46,7 +46,8 @@ use glintdiff_core::store::{
 use glintdiff_core::symbol_list::SymbolList;
 use glintdiff_core::theme::{Theme, ThemeRegistry};
 use glintdiff_core::thread_actions::{
-    PendingThreadAction, RUNNING_MESSAGE, ThreadAction, ThreadActions, ThreadOutcome,
+    PendingThreadAction, PublishedFollow, RUNNING_MESSAGE, ThreadAction, ThreadActions,
+    ThreadOutcome,
 };
 use glintdiff_core::whole_files::WholeFiles;
 use glintdiff_core::{
@@ -959,6 +960,23 @@ impl AppModel {
             }));
         }
         rows.push(DiffVisualRow::ThreadEnd);
+    }
+
+    /// The GitHub thread that holds the published copy of comment `id`, once a sync read it.
+    pub fn published_thread(&self, id: i64) -> Option<&PrReviewThread> {
+        review_threads::thread_of_published(
+            self.pr_threads(),
+            &self.all_comments,
+            &self.comment_labels,
+            id,
+        )
+    }
+
+    /// The comment published to GitHub under the cursor: the Comments tab's, or the card the
+    /// diff cursor is in.
+    pub fn selected_published_comment(&self) -> Option<&ReviewComment> {
+        self.comment_to_edit()
+            .filter(|c| c.github_comment_id.is_some())
     }
 
     /// The review threads of the review's pull request.
@@ -2310,7 +2328,8 @@ impl AppModel {
             FocusPane::Inspector if self.inspector_tab == InspectorTab::Comments => {
                 self.selected_tab_comment()
             }
-            FocusPane::Diff => {
+            // A rendered preview hides the cards of the diff: none of them is selected.
+            FocusPane::Diff if !self.preview.active => {
                 let rows = &self.diff_rows;
                 let cursor = self.diff_cursor;
                 rows.get(cursor).filter(|row| row.is_comment())?;
@@ -4012,6 +4031,30 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.overlay = Overlay::ThreadReply { thread_id, body };
             }
         }
+        // A comment published to GitHub is replied to in its thread there.
+        Msg::OpenCommentComposer if model.selected_published_comment().is_some() => {
+            let id = model.selected_published_comment().map(|c| c.id);
+            match id
+                .and_then(|id| model.published_thread(id))
+                .map(|t| t.id.clone())
+            {
+                None => {
+                    model.status_message =
+                        Some(review_threads::PUBLISHED_NOT_SYNCED_MESSAGE.to_string());
+                }
+                Some(_) if model.thread_actions.running().is_some() => {
+                    model.status_message = Some(RUNNING_MESSAGE.to_string());
+                }
+                Some(thread_id) => {
+                    let body = model
+                        .thread_actions
+                        .kept_reply(&thread_id)
+                        .unwrap_or_default()
+                        .to_string();
+                    model.overlay = Overlay::ThreadReply { thread_id, body };
+                }
+            }
+        }
         Msg::OpenCommentComposer => {
             let path = model.focused_path.clone();
             // The line and the hunk are of the file in the pane. While the selected file is
@@ -4249,22 +4292,46 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 ask_thread_action(model, &thread, action);
             }
         }
-        Msg::ResolveSelectedComment => {
-            if model.focus == FocusPane::Inspector
+        Msg::ResolveSelectedComment | Msg::ReopenSelectedComment => {
+            let resolve = matches!(msg, Msg::ResolveSelectedComment);
+            // Any comment under the Comments tab's cursor; in the diff, the card of a comment
+            // published to GitHub, whose thread there the key also acts on.
+            let target = if model.focus == FocusPane::Inspector
                 && model.inspector_tab == InspectorTab::Comments
-                && let Some(c) = model.selected_tab_comment()
-                && c.state != CommentState::Resolved
             {
-                effects.push(Effect::ResolveComment { comment_id: c.id });
+                model.selected_tab_comment()
+            } else {
+                model.selected_published_comment()
+            };
+            if let Some(c) = target {
+                let comment_id = c.id;
+                // Already so here (resolved before its thread on GitHub was read): only
+                // GitHub is left to follow.
+                if resolve && c.state != CommentState::Resolved {
+                    effects.push(Effect::ResolveComment { comment_id });
+                } else if !resolve && c.state != CommentState::Open {
+                    effects.push(Effect::ReopenComment { comment_id });
+                }
+                let action = if resolve {
+                    ThreadAction::Resolve
+                } else {
+                    ThreadAction::Reopen
+                };
+                follow_published(model, comment_id, action);
             }
         }
-        Msg::ReopenSelectedComment => {
-            if model.focus == FocusPane::Inspector
-                && model.inspector_tab == InspectorTab::Comments
-                && let Some(c) = model.selected_tab_comment()
-                && c.state != CommentState::Open
-            {
-                effects.push(Effect::ReopenComment { comment_id: c.id });
+        Msg::CopyLink
+            if model.focused_reference().is_none()
+                && model.selected_published_comment().is_some() =>
+        {
+            let link = model
+                .selected_published_comment()
+                .and_then(|c| review_threads::published_link(c, model.published_thread(c.id)));
+            match link {
+                Some(url) => effects.push(Effect::CopyText(url)),
+                None => {
+                    model.status_message = Some("GitHub gave no link to this comment.".to_string());
+                }
             }
         }
         Msg::CopyLink => match model.focused_reference() {
@@ -5414,6 +5481,33 @@ const REFERENCE_KEY_HINT: &str =
 /// The matcher of the `/` fuzzy jump, shared with the filter of the AST Symbols tab.
 fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     glintdiff_core::symbol_list::fuzzy_matches(haystack, needle)
+}
+
+/// Comment `id` was resolved or reopened here (`action`): when it is published to GitHub, the
+/// same is offered for its thread there, behind the usual confirmation.
+fn follow_published(model: &mut AppModel, id: i64, action: ThreadAction) {
+    if !model
+        .all_comments
+        .iter()
+        .any(|c| c.id == id && c.github_comment_id.is_some())
+    {
+        return;
+    }
+    let thread = model.published_thread(id).cloned();
+    match model
+        .thread_actions
+        .follow_published(thread.as_ref(), action)
+    {
+        PublishedFollow::Ask(pending) => {
+            let sentence = thread
+                .as_ref()
+                .map(|t| pending.action.confirm_sentence(t))
+                .unwrap_or_default();
+            model.overlay = Overlay::ThreadActionConfirm { pending, sentence };
+        }
+        PublishedFollow::Say(said) => model.status_message = Some(said),
+        PublishedFollow::Nothing => {}
+    }
 }
 
 /// Asks for `action` on `thread`: its confirmation, or the status line says why it cannot be

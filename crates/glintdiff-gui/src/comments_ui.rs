@@ -153,11 +153,14 @@ impl AppState {
             self.ask_thread_action(&id, ThreadAction::Resolve);
             return;
         }
-        if let Some(c) = self.cursor_comment()
-            && c.state != CommentState::Resolved
-        {
+        if let Some(c) = self.cursor_comment() {
             let id = c.id;
-            self.resolve_comment(id);
+            if c.state != CommentState::Resolved {
+                self.resolve_comment(id);
+            } else {
+                // Resolved here before its thread on GitHub was read: resolved there now.
+                self.follow_published_comment(id, ThreadAction::Resolve);
+            }
         }
     }
 
@@ -301,11 +304,13 @@ impl AppState {
             self.ask_thread_action(&id, ThreadAction::Reopen);
             return;
         }
-        if let Some(c) = self.cursor_comment()
-            && c.state != CommentState::Open
-        {
+        if let Some(c) = self.cursor_comment() {
             let id = c.id;
-            self.reopen_comment(id);
+            if c.state != CommentState::Open {
+                self.reopen_comment(id);
+            } else {
+                self.follow_published_comment(id, ThreadAction::Reopen);
+            }
         }
     }
 
