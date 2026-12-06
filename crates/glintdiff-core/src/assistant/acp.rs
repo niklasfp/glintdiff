@@ -2621,13 +2621,17 @@ done
         let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
         assert!(run.result.unwrap().proposals_changed);
 
-        // An agent that writes a file without asking permission is stopped.
+        // An agent that writes a file without asking permission is stopped at once. What it is
+        // sent after that is read by a reader in a session of its own, which the stop of the
+        // agent's process group leaves running: the agent itself is stopped before it could
+        // read, let alone log, the `session/cancel` it was sent.
         let dir = tempfile::tempdir().unwrap();
         let on_prompt = r#"
+      perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV' -- sh -c 'exec cat >> "$0"' "$LOG"
       notify '{"sessionUpdate":"tool_call","toolCallId":"w1","name":"write","title":"Write notes.txt","kind":"edit","status":"in_progress"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"w1","status":"completed"}'
       notify '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}'
-      while read -r next; do printf '%s\n' "$next" >> "$LOG"; done
+      exec sleep 30
 "#;
         let script = fake_agent(dir.path(), "{}", on_prompt, "");
         let mut history = Vec::new();
@@ -2639,8 +2643,18 @@ done
         );
         assert!(!text_of(&run.events).contains("Done."));
         assert_eq!(history.len(), 1);
-        let log = received(dir.path());
-        assert!(request(&log, "session/cancel").is_some());
+        // The reader logs it on its own time, and ends with the agent's input.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while request(&received(dir.path()), "session/cancel").is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            request(&received(dir.path()), "session/cancel").is_some(),
+            "{:?}",
+            received(dir.path())
+        );
 
         // A command is a command whatever its title says: one that reads like a review tool
         // of the GlintDiff server stops the turn like any other. And what the agent started
