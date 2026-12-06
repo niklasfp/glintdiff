@@ -109,6 +109,7 @@ pub fn render_app(
     mount_palette(s, theme, kit, &mut overlays);
     mount_composer(s, theme, kit, &mut overlays);
     mount_publish_modal(s, theme, kit, &mut overlays);
+    crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
     mount_open_pull_request(s, theme, kit, &mut overlays);
     mount_def_picker(s, theme, kit, &mut overlays);
     mount_peek_modal(s, theme, kit, &mut overlays);

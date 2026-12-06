@@ -309,6 +309,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::MarkCrashReportsRead(_)
             | Effect::SyncExternal
             | Effect::PublishPrReview { .. }
+            | Effect::ActOnThread { .. }
             | Effect::SaveConfig(_)
             | Effect::AssistantSend { .. }
             | Effect::AssistantCancel
@@ -11615,7 +11616,7 @@ fn the_comments_tab_filters_with_h_and_a_click_and_keeps_its_cursor_through_a_re
 }
 
 #[test]
-fn enter_on_a_github_entry_goes_to_its_thread_and_r_says_it_is_on_github() {
+fn enter_on_a_github_entry_goes_to_its_thread_and_u_says_it_is_edited_on_github() {
     use crossterm::event::KeyCode;
     use glintdiff_core::review_threads::ON_GITHUB_MESSAGE;
 
@@ -11661,17 +11662,207 @@ fn enter_on_a_github_entry_goes_to_its_thread_and_r_says_it_is_on_github() {
     );
     assert!(model.pending_thread.is_none());
 
-    // Resolving, reopening and editing belong to GitHub.
-    for key in ['R', 'o', 'U'] {
-        model.status_message = None;
-        model.focus = FocusPane::Inspector;
-        press(&mut model, &mut ws, KeyCode::Char(key));
-        assert_eq!(
-            model.status_message.as_deref(),
-            Some(ON_GITHUB_MESSAGE),
-            "{key}"
-        );
+    // Editing a comment of a thread belongs to GitHub's page.
+    model.status_message = None;
+    model.focus = FocusPane::Inspector;
+    press(&mut model, &mut ws, KeyCode::Char('U'));
+    assert_eq!(model.status_message.as_deref(), Some(ON_GITHUB_MESSAGE));
+}
+
+/// The update of the key `code`, with its effects returned instead of run.
+fn key_effects(model: &mut AppModel, code: crossterm::event::KeyCode) -> Vec<Effect> {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    let key = KeyEvent::new(code, KeyModifiers::NONE);
+    glintdiff_tui::runtime::map_key(key, model, 10)
+        .map(|msg| update(model, msg))
+        .unwrap_or_default()
+}
+
+/// A review whose pull request has an open thread `t-open` and a resolved one `t-done`, with
+/// the Comments tab's cursor on `id`.
+fn thread_action_model(id: &str) -> (tempfile::TempDir, ReviewWorkspace, AppModel) {
+    let dir = setup_comment_jump_repo();
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut open = gh_thread("t-open", "notes.txt", Some(10), "alice", "Rename this.");
+        open.viewer_can_resolve = true;
+        let mut done = gh_thread("t-done", "notes.txt", Some(12), "bob", "Typo.");
+        done.is_resolved = true;
+        done.viewer_can_unresolve = true;
+        cache_github_pr(&ws, vec![open, done]);
     }
+    let (ws, mut model) = preview_model(&dir);
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.focus = FocusPane::Inspector;
+    model.inspector_cursor = model
+        .comment_tab_items()
+        .iter()
+        .position(|item| matches!(item, glintdiff_core::review_threads::CommentItem::GitHub(s) if s.thread.id == id))
+        .unwrap();
+    (dir, ws, model)
+}
+
+#[test]
+fn r_and_o_on_a_github_thread_ask_first_and_send_only_when_confirmed() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::thread_actions::ThreadAction;
+
+    let (_dir, _ws, mut model) = thread_action_model("t-open");
+    // R asks; Esc sends nothing.
+    assert!(key_effects(&mut model, KeyCode::Char('R')).is_empty());
+    let Overlay::ThreadActionConfirm { pending, sentence } = &model.overlay else {
+        panic!("R asks first: {:?}", model.overlay);
+    };
+    assert_eq!(pending.action, ThreadAction::Resolve);
+    assert!(sentence.contains("notes.txt:10"), "{sentence}");
+    let shown = render_to_string(&mut model, 140, 36);
+    assert!(shown.contains("Resolve on GitHub"), "{shown}");
+    assert!(shown.contains("resolved for everyone"), "{shown}");
+    assert!(key_effects(&mut model, KeyCode::Esc).is_empty());
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(model.thread_actions.running().is_none());
+
+    // Asked again and confirmed: one request, and the status line says it is on its way.
+    key_effects(&mut model, KeyCode::Char('R'));
+    assert_eq!(
+        key_effects(&mut model, KeyCode::Enter),
+        vec![Effect::ActOnThread {
+            thread_id: "t-open".into(),
+            action: ThreadAction::Resolve,
+        }]
+    );
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Resolving the thread on GitHub…")
+    );
+    // One at a time.
+    key_effects(&mut model, KeyCode::Char('R'));
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::thread_actions::RUNNING_MESSAGE)
+    );
+
+    // `o` on an open thread is refused with why; `y` confirms like Enter.
+    let (_dir, _ws, mut model) = thread_action_model("t-open");
+    key_effects(&mut model, KeyCode::Char('o'));
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("This thread is open already.")
+    );
+    let (_dir, _ws, mut model) = thread_action_model("t-done");
+    key_effects(&mut model, KeyCode::Char('R'));
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("This thread is resolved already.")
+    );
+    key_effects(&mut model, KeyCode::Char('o'));
+    assert_eq!(
+        key_effects(&mut model, KeyCode::Char('y')),
+        vec![Effect::ActOnThread {
+            thread_id: "t-done".into(),
+            action: ThreadAction::Reopen,
+        }]
+    );
+}
+
+#[test]
+fn c_on_a_github_thread_writes_a_reply_that_is_confirmed_and_kept_when_github_refuses_it() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::providers::SyncReport;
+    use glintdiff_core::thread_actions::{ThreadAction, ThreadOutcome};
+
+    let (_dir, _ws, mut model) = thread_action_model("t-open");
+    key_effects(&mut model, KeyCode::Char('c'));
+    assert!(
+        matches!(&model.overlay, Overlay::ThreadReply { thread_id, body } if thread_id == "t-open" && body.is_empty())
+    );
+    // An empty reply goes nowhere.
+    key_effects(&mut model, KeyCode::Enter);
+    assert!(matches!(model.overlay, Overlay::ThreadReply { .. }));
+    assert_eq!(model.status_message.as_deref(), Some("The reply is empty."));
+    for ch in "Done in abc123.".chars() {
+        key_effects(&mut model, KeyCode::Char(ch));
+    }
+    let shown = render_to_string(&mut model, 140, 36);
+    assert!(shown.contains("Reply on GitHub @ notes.txt:10"), "{shown}");
+    // Enter shows what is sent; Esc goes back to the text.
+    assert!(key_effects(&mut model, KeyCode::Enter).is_empty());
+    let shown = render_to_string(&mut model, 140, 36);
+    assert!(shown.contains("Post this reply"), "{shown}");
+    assert!(shown.contains("│ Done in abc123."), "{shown}");
+    key_effects(&mut model, KeyCode::Esc);
+    assert!(
+        matches!(&model.overlay, Overlay::ThreadReply { body, .. } if body == "Done in abc123.")
+    );
+    key_effects(&mut model, KeyCode::Enter);
+    let reply = ThreadAction::Reply("Done in abc123.".into());
+    assert_eq!(
+        key_effects(&mut model, KeyCode::Enter),
+        vec![Effect::ActOnThread {
+            thread_id: "t-open".into(),
+            action: reply.clone(),
+        }]
+    );
+
+    // GitHub refuses it: the text is kept for the next reply to that thread.
+    let _ = update(
+        &mut model,
+        Msg::WorkerThreadActed {
+            thread_id: "t-open".into(),
+            action: reply.clone(),
+            outcome: ThreadOutcome::Failed("offline".into()),
+        },
+    );
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("The reply was not sent (it is kept): offline")
+    );
+    key_effects(&mut model, KeyCode::Char('c'));
+    assert!(
+        matches!(&model.overlay, Overlay::ThreadReply { body, .. } if body == "Done in abc123.")
+    );
+    // An answer leaves an open dialog alone; a reply put aside with Esc is kept too.
+    key_effects(&mut model, KeyCode::Char('!'));
+    key_effects(&mut model, KeyCode::Esc);
+    assert_eq!(
+        model.thread_actions.kept_reply("t-open"),
+        Some("Done in abc123.!")
+    );
+
+    // Sent and taken: the pull request as read again is shown.
+    key_effects(&mut model, KeyCode::Char('c'));
+    key_effects(&mut model, KeyCode::Enter);
+    key_effects(&mut model, KeyCode::Enter);
+    let mut context = model.external.clone();
+    let pr = context.pull_request.as_mut().unwrap();
+    pr.threads[0]
+        .comments
+        .push(glintdiff_core::providers::PrThreadComment {
+            id: "t-open-c2".into(),
+            author: "me".into(),
+            body: "Done in abc123.!".into(),
+            created_at: chrono::Utc::now(),
+            ..Default::default()
+        });
+    let _ = update(
+        &mut model,
+        Msg::WorkerThreadActed {
+            thread_id: "t-open".into(),
+            action: ThreadAction::Reply("Done in abc123.!".into()),
+            outcome: ThreadOutcome::Done(Box::new(SyncReport {
+                context,
+                warnings: Vec::new(),
+            })),
+        },
+    );
+    assert_eq!(model.status_message.as_deref(), Some("Replied on GitHub."));
+    assert_eq!(model.pr_threads()[0].comments.len(), 2);
+    assert_eq!(model.thread_actions.kept_reply("t-open"), None);
+    assert!(model.thread_actions.running().is_none());
 }
 
 #[test]
@@ -12013,4 +12204,37 @@ fn threads_are_laid_out_again_when_the_pane_narrows_without_another_layout() {
         edge.starts_with('└'),
         "the card ends after its body: {wide}"
     );
+}
+
+#[test]
+fn the_thread_card_under_the_diff_cursor_takes_c_and_r() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::thread_actions::ThreadAction;
+
+    let (_dir, mut ws, mut model) = thread_action_model("t-open");
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+    model.focus = FocusPane::Diff;
+    let heading = thread_headings(&model)
+        .into_iter()
+        .find(|(id, _)| id == "t-open")
+        .unwrap()
+        .1;
+    model.diff_cursor = heading;
+    key_effects(&mut model, KeyCode::Char('c'));
+    assert!(
+        matches!(&model.overlay, Overlay::ThreadReply { thread_id, .. } if thread_id == "t-open"),
+        "{:?}",
+        model.overlay
+    );
+    key_effects(&mut model, KeyCode::Char('x'));
+    key_effects(&mut model, KeyCode::Esc);
+    model.diff_cursor = heading;
+    key_effects(&mut model, KeyCode::Char('R'));
+    assert!(matches!(
+        &model.overlay,
+        Overlay::ThreadActionConfirm { pending, .. } if pending.action == ThreadAction::Resolve
+    ));
+    key_effects(&mut model, KeyCode::Esc);
+
+    assert_eq!(model.thread_actions.kept_reply("t-open"), Some("x"));
 }

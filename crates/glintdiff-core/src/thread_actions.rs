@@ -114,7 +114,7 @@ impl ThreadAction {
 }
 
 /// How a thread action the reviewer confirmed ended, as the worker answers it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ThreadOutcome {
     /// GitHub took it, and the pull request was read again: the threads show what it did.
     Done(Box<SyncReport>),

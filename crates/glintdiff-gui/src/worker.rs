@@ -245,7 +245,7 @@ impl AppState {
     }
 
     /// Whether there is a worker to ask: a repository is open and its worker runs.
-    fn has_worker(&self) -> bool {
+    pub(crate) fn has_worker(&self) -> bool {
         self.workspace.is_some() && self.background.worker.is_some()
     }
 
@@ -454,7 +454,7 @@ impl AppState {
         false
     }
 
-    fn send_worker(&mut self, req: WorkerReq) {
+    pub(crate) fn send_worker(&mut self, req: WorkerReq) {
         let Some(worker) = &self.background.worker else {
             return;
         };
@@ -1467,6 +1467,18 @@ impl AppState {
                 if let Some(path) = self.selected_path.clone() {
                     self.select_file(&path);
                 }
+            }
+            WorkerResp::ThreadActed {
+                thread_id,
+                action,
+                outcome,
+            } => {
+                // The dialog and a reply being written are left as they are.
+                let finished = self.thread_actions.finish(&thread_id, action, outcome);
+                if let Some(report) = finished.report {
+                    self.set_external(report.context);
+                }
+                self.status_message = Some(finished.message);
             }
             // The GUI imports patterns on its own thread (`settings/patterns.rs`).
             WorkerResp::PatternsImported { .. } => {}

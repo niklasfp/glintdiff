@@ -251,6 +251,15 @@ fn worker_msg(resp: WorkerResp) -> Msg {
         },
         WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
         WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
+        WorkerResp::ThreadActed {
+            thread_id,
+            action,
+            outcome,
+        } => Msg::WorkerThreadActed {
+            thread_id,
+            action,
+            outcome,
+        },
         WorkerResp::DefinitionResolved {
             seq,
             query_name,
@@ -288,6 +297,7 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         WorkerResp::JobDone(_) => "image_prepared",
         WorkerResp::ExternalSynced { .. }
         | WorkerResp::ReviewPublished { .. }
+        | WorkerResp::ThreadActed { .. }
         | WorkerResp::PatternsImported { .. }
         | WorkerResp::Error { .. } => "other",
     }

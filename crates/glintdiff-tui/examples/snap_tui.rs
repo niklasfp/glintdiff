@@ -57,6 +57,8 @@ const SCENES: &[&str] = &[
     "pr-threads",
     "github-threads",
     "comments-github",
+    "thread-resolve-confirm",
+    "thread-reply",
     "pr-discussion",
     "comments-markdown",
     "publish",
@@ -354,7 +356,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.focus = glintdiff_tui::FocusPane::Inspector;
             model.inspector_cursor = 1;
         }
-        "github-threads" | "comments-github" | "pr-discussion" => {
+        "github-threads"
+        | "comments-github"
+        | "pr-discussion"
+        | "thread-resolve-confirm"
+        | "thread-reply" => {
             // The canned discussion of a pull request, its threads moved onto the file in the
             // pane: one on a changed line, a resolved one folded on the next, one on the file
             // as a whole and an outdated one, which has no line in the diff.
@@ -365,7 +371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.set_external(context);
             model.links.enabled = true;
             match scene.as_str() {
-                "github-threads" => {
+                "github-threads" | "thread-resolve-confirm" | "thread-reply" => {
                     model.inspector_open = false;
                     model.focus = glintdiff_tui::FocusPane::Diff;
                     // The cursor on the first thread's card.
@@ -377,6 +383,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }) {
                         model.diff_cursor = at;
                         model.diff_scroll = at.saturating_sub(6);
+                    }
+                    // `R` on that card asks to resolve it; `c` writes a reply to it.
+                    if scene == "thread-resolve-confirm" {
+                        let _ = glintdiff_tui::state::update(
+                            &mut model,
+                            glintdiff_tui::state::Msg::ResolveSelectedComment,
+                        );
+                    } else if scene == "thread-reply" {
+                        let _ = glintdiff_tui::state::update(
+                            &mut model,
+                            glintdiff_tui::state::Msg::OpenCommentComposer,
+                        );
+                        for ch in "Renamed it in the next commit, thanks!".chars() {
+                            let _ = glintdiff_tui::state::update(
+                                &mut model,
+                                glintdiff_tui::state::Msg::OverlayChar(ch),
+                            );
+                        }
                     }
                 }
                 "comments-github" => {

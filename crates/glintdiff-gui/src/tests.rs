@@ -17049,15 +17049,25 @@ fn the_comments_tab_lists_github_threads_and_h_picks_which() {
         .is_none()
     );
 
-    // The cursor is on a thread: `R` changes nothing and says where a thread is resolved.
+    // The cursor is on a thread: `U` changes nothing and says where a thread is edited, and
+    // `R` asks GitHub only for what GitHub lets the reviewer do (here nothing).
     text_key(&mut rt, "G");
     let last = rt.state.cursor_entry();
-    assert!(matches!(last, Some(CommentKey::GitHub(_))), "{last:?}");
-    text_key(&mut rt, "R");
+    let Some(CommentKey::GitHub(last)) = last else {
+        panic!("{last:?}");
+    };
+    text_key(&mut rt, "U");
     assert_eq!(
         rt.state.status_message.as_deref(),
         Some(glintdiff_core::review_threads::ON_GITHUB_MESSAGE)
     );
+    text_key(&mut rt, "R");
+    let thread = rt.state.pr_thread(&last).unwrap();
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        glintdiff_core::thread_actions::ThreadAction::Resolve.refusal(thread)
+    );
+    assert!(rt.state.thread_dialog.is_none());
 
     // `Enter` on the thread on line 800 goes there.
     text_key(&mut rt, "g");
@@ -18009,4 +18019,155 @@ fn the_terminal_mouse_switch_is_marked_when_changed_and_found_by_search() {
     rt.update(|s, _| s.settings.search_query.text = "font size".to_string());
     rt.frame(8.0 / 60.0);
     assert!(rt.find("settings-toggle-terminal-mouse").is_none());
+}
+
+/// The canned threads, with GitHub letting the reviewer resolve the open ones and reopen the
+/// resolved one.
+fn github_threads_context_to_act_on(
+    rt: &Runtime<AppState>,
+) -> glintdiff_core::providers::ExternalReviewContext {
+    let mut context = github_threads_context(rt);
+    for thread in &mut context.pull_request.as_mut().unwrap().threads {
+        thread.viewer_can_resolve = !thread.is_resolved;
+        thread.viewer_can_unresolve = thread.is_resolved;
+    }
+    context
+}
+
+#[test]
+fn a_github_thread_is_replied_to_resolved_and_reopened_only_after_a_confirmation() {
+    use crate::thread_actions_ui::ThreadDialog;
+    use glintdiff_core::thread_actions::{ThreadAction, ThreadOutcome};
+
+    let fx = create_rows_fixture(0);
+    let (mut rt, _ids) = comment_jump_runtime(&fx);
+    let context = github_threads_context_to_act_on(&rt);
+    rt.update(|s, _| {
+        s.set_external(context.clone());
+        s.inspector_open = true;
+        s.inspector_tab = crate::InspectorTab::Comments;
+        s.comment_filter = glintdiff_core::review_threads::CommentFilter::GitHub;
+        s.comment_cursor = Some(CommentKey::GitHub("gh-800".into()));
+    });
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    rest(&mut rt);
+    assert!(rt.find("thread-reply-btn-gh-800").is_some());
+    assert!(rt.find("thread-resolve-btn-gh-800").is_some());
+    assert!(rt.find("thread-reopen-btn-gh-file").is_some());
+
+    // `R` asks first, and `Esc` sends nothing.
+    text_key(&mut rt, "R");
+    let Some(ThreadDialog::Confirm { pending }) = &rt.state.thread_dialog else {
+        panic!("{:?}", rt.state.thread_dialog);
+    };
+    assert_eq!(pending.action, ThreadAction::Resolve);
+    let said = text_of_key(&rt, "thread-confirm-sentence");
+    assert!(said.contains(":800"), "{said}");
+    assert!(said.contains("everyone on the pull request"), "{said}");
+    press(&mut rt, Key::Escape, plain());
+    assert!(rt.state.thread_dialog.is_none());
+    assert!(rt.state.thread_actions.running().is_none());
+
+    // `o` on an open thread is refused with GitHub's reason, and nothing opens.
+    text_key(&mut rt, "o");
+    assert!(rt.state.thread_dialog.is_none());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("This thread is open already.")
+    );
+
+    // The card's button asks the same. Confirmed, it goes to the worker, which refuses it
+    // here: the pull request was never synced into this repository's store, and nothing is
+    // sent anywhere.
+    click(&mut rt, "thread-resolve-btn-gh-800");
+    settle_frames(&mut rt);
+    assert!(
+        matches!(rt.state.thread_dialog, Some(ThreadDialog::Confirm { .. })),
+        "{:?} {:?} {:?}",
+        rt.state.status_message,
+        rt.find("thread-resolve-btn-gh-800"),
+        rt.state.focused.as_ref().map(|f| f.stat.path.clone())
+    );
+    text_key(&mut rt, "y");
+    settle_frames(&mut rt);
+    assert!(rt.state.thread_dialog.is_none());
+    assert!(rt.state.thread_actions.running().is_none());
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(said.starts_with("The thread was not resolved"), "{said}");
+
+    // `c` writes a reply; the confirmation shows it, `Back` returns to it.
+    text_key(&mut rt, "c");
+    assert!(matches!(
+        rt.state.thread_dialog,
+        Some(ThreadDialog::Reply { .. })
+    ));
+    rt.update(|s, _| {
+        s.thread_reply.insert("Fixed in the next commit.");
+        s.submit_thread_reply();
+    });
+    rest(&mut rt);
+    assert_eq!(
+        text_of_key(&rt, "thread-confirm-reply"),
+        "Fixed in the next commit."
+    );
+    click(&mut rt, "thread-dialog-cancel");
+    settle_frames(&mut rt);
+    assert!(matches!(
+        rt.state.thread_dialog,
+        Some(ThreadDialog::Reply { .. })
+    ));
+    assert_eq!(rt.state.thread_reply.text, "Fixed in the next commit.");
+
+    // Sent, and not taken: the text is kept for the next reply to the thread.
+    rt.update(|s, _| s.submit_thread_reply());
+    rest(&mut rt);
+    click(&mut rt, "thread-action-confirm");
+    settle_frames(&mut rt);
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(
+        said.starts_with("The reply was not sent (it is kept)"),
+        "{said}"
+    );
+    rt.update(|s, _| s.open_thread_reply("gh-800"));
+    assert_eq!(rt.state.thread_reply.text, "Fixed in the next commit.");
+    press(&mut rt, Key::Escape, plain());
+    assert!(rt.state.thread_dialog.is_none());
+
+    // GitHub took a resolve: the pull request read again shows it.
+    let mut after = context.clone();
+    after.pull_request.as_mut().unwrap().threads[0].is_resolved = true;
+    rt.update(|s, _| {
+        let thread = s.pr_thread("gh-800").unwrap().clone();
+        let pending = s
+            .thread_actions
+            .ask(&thread, ThreadAction::Resolve)
+            .unwrap();
+        s.thread_actions.start(pending);
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("thread-sending-gh-800").is_some());
+    // One at a time.
+    text_key(&mut rt, "c");
+    assert!(rt.state.thread_dialog.is_none());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::thread_actions::RUNNING_MESSAGE)
+    );
+    rt.update(|s, _| {
+        s.apply_worker_resp(crate::worker::WorkerResp::ThreadActed {
+            thread_id: "gh-800".into(),
+            action: ThreadAction::Resolve,
+            outcome: ThreadOutcome::Done(Box::new(glintdiff_core::providers::SyncReport {
+                context: after,
+                warnings: Vec::new(),
+            })),
+        })
+    });
+    settle_frames(&mut rt);
+    assert!(rt.state.pr_thread("gh-800").unwrap().is_resolved);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("Resolved on GitHub.")
+    );
+    assert!(rt.find("thread-reopen-btn-gh-800").is_some());
 }

@@ -17,6 +17,7 @@ use glintdiff_core::comment_location::{self, Anchor, AnchorState};
 use glintdiff_core::providers::PrReviewThread;
 use glintdiff_core::review_threads::{self, CommentItem, CommentKey};
 use glintdiff_core::store::{CommentState, ReviewComment};
+use glintdiff_core::thread_actions::ThreadAction;
 use rune::{Cursor, El, Tx, col, row, text};
 use rune_kit::Kit;
 
@@ -74,8 +75,8 @@ impl AppState {
         }
     }
 
-    /// Says that a key which changes a comment does not change a GitHub thread, when the
-    /// cursor is on one. Returns whether it was.
+    /// Says that a GitHub thread's comments are edited on GitHub, when the cursor is on one.
+    /// Returns whether it was.
     fn cursor_on_github(&mut self) -> bool {
         let on = matches!(self.cursor_entry(), Some(CommentKey::GitHub(_)));
         if on {
@@ -148,7 +149,8 @@ impl AppState {
 
     /// `R` in the Comments tab: resolves the comment under the cursor (the reviewer's action).
     pub fn resolve_cursor_comment(&mut self) {
-        if self.cursor_on_github() {
+        if let Some(id) = self.cursor_thread() {
+            self.ask_thread_action(&id, ThreadAction::Resolve);
             return;
         }
         if let Some(c) = self.cursor_comment()
@@ -295,7 +297,8 @@ impl AppState {
 
     /// `o` in the Comments tab: reopens the comment under the cursor.
     pub fn reopen_cursor_comment(&mut self) {
-        if self.cursor_on_github() {
+        if let Some(id) = self.cursor_thread() {
+            self.ask_thread_action(&id, ThreadAction::Reopen);
             return;
         }
         if let Some(c) = self.cursor_comment()
