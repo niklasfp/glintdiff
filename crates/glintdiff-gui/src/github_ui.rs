@@ -5,7 +5,8 @@
 //! What a thread is shown with, and where, is decided in `glintdiff-core::review_threads`: its
 //! place in the diff (never guessed), the copies of comments GlintDiff published (shown once,
 //! as the reviewer's card, with the replies under the thread), and whether a card starts
-//! folded. Nothing here writes to GitHub or to the store.
+//! folded. Nothing here writes to GitHub or to the store: the buttons of a card that do are
+//! `thread_actions_ui.rs`.
 
 use glintdiff_core::providers::PrReviewThread;
 use glintdiff_core::review_threads::{
@@ -96,6 +97,10 @@ impl AppState {
     pub(crate) fn threads_review_changed(&mut self) {
         self.thread_folds.clear();
         self.comment_filter = CommentFilter::All;
+        // The reply being written and the kept replies were to the threads left behind.
+        self.thread_actions.review_changed();
+        self.thread_dialog = None;
+        self.thread_reply = rune::TextEdit::default();
     }
 
     /// The thread of the review's pull request with the host's id `id`.
@@ -225,6 +230,9 @@ pub(crate) fn render_thread_card(
             )
         }))
         .child(el_grow())
+        .child(crate::thread_actions_ui::thread_action_buttons(
+            s, thread, theme, kit,
+        ))
         .children(url.map(|url| {
             link_label("Open on GitHub", Some(url), theme)
                 .key(format!("thread-open-{id}"))

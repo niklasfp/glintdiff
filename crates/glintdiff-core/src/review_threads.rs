@@ -304,10 +304,10 @@ impl ShownThread<'_> {
     }
 }
 
-/// Said when a key that changes a comment (resolve, reopen, edit) is pressed on a thread
-/// from GitHub.
+/// Said when the key that edits a comment is pressed on a thread from GitHub. Replying,
+/// resolving and reopening are [`crate::thread_actions`].
 pub const ON_GITHUB_MESSAGE: &str =
-    "This thread is on GitHub: resolve, reopen or edit it on the pull request's page.";
+    "This thread is on GitHub: its comments are edited on the pull request's page.";
 
 /// The threads of `threads` to show next to `local`, in their order. A thread whose first
 /// comment is the copy of a comment GlintDiff published is shown only when somebody replied

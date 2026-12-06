@@ -401,6 +401,15 @@ fn event_loop(
                 },
                 WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
                 WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
+                WorkerResp::ThreadActed {
+                    thread_id,
+                    action,
+                    outcome,
+                } => Msg::WorkerThreadActed {
+                    thread_id,
+                    action,
+                    outcome,
+                },
                 WorkerResp::DefinitionResolved {
                     seq,
                     query_name,
@@ -676,7 +685,15 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
 
     // Text-entry overlays capture printable keys directly.
     match overlay {
+        Overlay::ThreadActionConfirm { .. } => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Enter | KeyCode::Char('y') => Some(Msg::OverlayConfirm),
+                _ => None,
+            };
+        }
         Overlay::CommentComposer { .. }
+        | Overlay::ThreadReply { .. }
         | Overlay::FuzzyJump { .. }
         | Overlay::PublishReview { .. }
         | Overlay::OpenPullRequest { .. }
@@ -1046,6 +1063,13 @@ fn execute_effects(
             Effect::SyncExternal => {
                 worker.send(WorkerReq::SyncExternal {
                     config: Box::new(model.config.clone()),
+                });
+            }
+            Effect::ActOnThread { thread_id, action } => {
+                worker.send(WorkerReq::ThreadAction {
+                    config: Box::new(model.config.clone()),
+                    thread_id,
+                    action,
                 });
             }
             Effect::PublishPrReview { request } => {

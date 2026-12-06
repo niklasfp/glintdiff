@@ -2106,7 +2106,10 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
 
     let t = &model.tui_theme;
     let popup = centered_rect(72, 65, area);
-    frame.render_widget(Clear, popup);
+    // A thread action's confirmation clears only the rows it takes.
+    if !matches!(model.overlay, Overlay::ThreadActionConfirm { .. }) {
+        frame.render_widget(Clear, popup);
+    }
 
     match &model.overlay {
         Overlay::None | Overlay::Settings(_) | Overlay::OpenPullRequest { .. } => {}
@@ -2167,6 +2170,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     " Comments tab: Enter Jump to the comment   R Resolve   o Reopen the selected comment",
+                ),
+                Line::raw(
+                    "               On a GitHub thread: c Reply   R Resolve   o Reopen on GitHub (each confirmed first)",
                 ),
                 Line::raw(
                     "               U Edit the selected comment (in the diff: the card under the cursor)",
@@ -2399,6 +2405,148 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     .block(block)
                     .wrap(Wrap { trim: false }),
                 popup,
+            );
+        }
+        Overlay::ThreadReply { thread_id, body } => {
+            let place = model
+                .pr_threads()
+                .iter()
+                .find(|thread| thread.id == *thread_id)
+                .map(review_threads::location_label)
+                .unwrap_or_default();
+            let block = Block::default()
+                .title(format!(
+                    " Reply on GitHub @ {place} (Enter: review and send, Esc: put aside) "
+                ))
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.github_border));
+            let lines = vec![
+                Line::styled(
+                    " Your reply, in Markdown. Nothing is sent before you confirm it.",
+                    Style::default().fg(t.muted),
+                ),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(body.clone(), Style::default().fg(t.ink)),
+                    Span::styled("█", Style::default().fg(t.accent)),
+                ]),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .style(t.surface_style())
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
+        Overlay::ThreadActionConfirm { pending, sentence } => {
+            let reply = match &pending.action {
+                glintdiff_core::thread_actions::ThreadAction::Reply(body) => Some(body.as_str()),
+                _ => None,
+            };
+            // `Esc` on a reply's confirmation goes back to its text.
+            let esc = if reply.is_some() {
+                "Esc: back"
+            } else {
+                "Esc: cancel"
+            };
+            let title_lead = format!(" {} on GitHub (", pending.action.label());
+            model.hits.add_segments(
+                popup.x.saturating_add(1),
+                popup.y,
+                popup.right().saturating_sub(1),
+                &[
+                    (&title_lead, None),
+                    ("Enter: send", Some(Action::Confirm)),
+                    (", ", None),
+                    (esc, Some(Action::Cancel)),
+                ],
+            );
+            let block = Block::default()
+                .title(format!("{title_lead}Enter: send, {esc}) "))
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.github_border));
+            let inner = usize::from(popup.width.saturating_sub(2)).max(1);
+            let rows_of = |lines: &[Line]| -> usize {
+                lines
+                    .iter()
+                    .map(|line| line.width().div_ceil(inner).max(1))
+                    .sum()
+            };
+            let head = vec![
+                Line::styled(
+                    format!(" {sentence}"),
+                    Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+                ),
+                Line::raw(""),
+            ];
+            let tail = vec![
+                Line::raw(""),
+                Line::styled(
+                    if reply.is_some() {
+                        " Press Enter or y to send it to GitHub, or Esc or n to go back to it."
+                    } else {
+                        " Press Enter or y to send it to GitHub, or Esc or n to send nothing."
+                    },
+                    Style::default().fg(t.muted),
+                ),
+            ];
+            let mut lines = head;
+            if let Some(body) = reply {
+                // The reply as rows of the dialog's width, as many as fit between the
+                // sentence and the keys; the keys are never pushed out of the dialog.
+                let width = inner.saturating_sub(3).max(1);
+                let rows: Vec<String> = body
+                    .lines()
+                    .flat_map(|line| {
+                        let chars: Vec<char> = line.chars().collect();
+                        if chars.is_empty() {
+                            vec![String::new()]
+                        } else {
+                            chars
+                                .chunks(width)
+                                .map(|c| c.iter().collect::<String>())
+                                .collect()
+                        }
+                    })
+                    .collect();
+                let room = usize::from(popup.height.saturating_sub(2))
+                    .saturating_sub(rows_of(&lines) + rows_of(&tail));
+                let shown = if rows.len() <= room {
+                    rows.len()
+                } else {
+                    room.saturating_sub(1)
+                };
+                lines.extend(rows[..shown].iter().map(|row| {
+                    Line::from(vec![
+                        Span::styled(" │ ", Style::default().fg(t.github_border)),
+                        Span::styled(row.clone(), Style::default().fg(t.ink)),
+                    ])
+                }));
+                if shown < rows.len() && room > 0 {
+                    lines.push(Line::styled(
+                        format!(" │ … {} more lines, all of them sent", rows.len() - shown),
+                        Style::default().fg(t.muted),
+                    ));
+                }
+            }
+            lines.extend(tail);
+            // As tall as what it says, from the top of the popup's place.
+            let rows = rows_of(&lines);
+            let height = u16::try_from(rows + 2)
+                .unwrap_or(u16::MAX)
+                .min(popup.height);
+            let area = Rect { height, ..popup };
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .style(t.surface_style())
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                area,
             );
         }
         Overlay::PublishReview {

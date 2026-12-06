@@ -45,6 +45,7 @@ pub mod stats_fill;
 pub mod store;
 pub mod symbol_list;
 pub mod theme;
+pub mod thread_actions;
 pub mod watch;
 pub mod whole_files;
 pub mod worker;
@@ -1179,6 +1180,52 @@ impl ReviewWorkspace {
         })?;
         let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
         provider.reply_to_thread(pr_number, thread_id, body)
+    }
+
+    /// Does `action` to the review thread `thread_id` of the review's pull request on GitHub,
+    /// after explicit human confirmation, and reads the pull request again so the threads show
+    /// what it did. The thread is looked up in what was last synced and the action refused
+    /// there for the same reasons the apps refuse it, so a request that went stale (the thread
+    /// was resolved meanwhile, the pull request is another one) changes nothing.
+    pub fn act_on_pr_thread(
+        &self,
+        config: &AppConfig,
+        thread_id: &str,
+        action: &thread_actions::ThreadAction,
+    ) -> thread_actions::ThreadOutcome {
+        use thread_actions::{ThreadAction, ThreadOutcome};
+        let sent = (|| -> Result<String> {
+            let cached = self.store.get_pr_cache(self.session.id)?;
+            let pr = cached.ok_or_else(|| {
+                CoreError::Provider("this review has no pull request".to_string())
+            })?;
+            let thread = pr
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .ok_or_else(|| {
+                    CoreError::Provider("the thread is no longer on the pull request".to_string())
+                })?;
+            if let Some(why) = action.refusal(thread) {
+                return Err(CoreError::Provider(why.to_string()));
+            }
+            let remote_url = self.review_remote_url().ok_or_else(|| {
+                CoreError::Config("repository has no Git remote configured for PR writes".into())
+            })?;
+            let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
+            match action {
+                ThreadAction::Reply(body) => provider.reply_to_thread(pr.number, thread_id, body),
+                ThreadAction::Resolve => provider.set_thread_resolved(thread_id, true),
+                ThreadAction::Reopen => provider.set_thread_resolved(thread_id, false),
+            }
+        })();
+        match sent {
+            Err(e) => ThreadOutcome::Failed(e.to_string()),
+            Ok(_) => ThreadOutcome::after_sync(
+                self.sync_external_context(config)
+                    .map_err(|e| e.to_string()),
+            ),
+        }
     }
 
     /// Resolves candidate symbol definitions at 1-based `line` (and optional 0-based byte `col`)

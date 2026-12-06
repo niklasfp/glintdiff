@@ -45,6 +45,9 @@ use glintdiff_core::store::{
 };
 use glintdiff_core::symbol_list::SymbolList;
 use glintdiff_core::theme::{Theme, ThemeRegistry};
+use glintdiff_core::thread_actions::{
+    PendingThreadAction, RUNNING_MESSAGE, ThreadAction, ThreadActions, ThreadOutcome,
+};
 use glintdiff_core::whole_files::WholeFiles;
 use glintdiff_core::{
     FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
@@ -420,6 +423,18 @@ pub enum Overlay {
         /// the comment's anchor: the fields above are only shown.
         editing: Option<i64>,
     },
+    /// The reply to a review thread from GitHub being written (`c` on the thread). `Enter`
+    /// goes on to its confirmation; nothing is sent from here.
+    ThreadReply {
+        thread_id: String,
+        body: String,
+    },
+    /// Explicit human confirmation before a reply, resolve or reopen is sent to GitHub.
+    ThreadActionConfirm {
+        pending: PendingThreadAction,
+        /// What the action will do, from [`ThreadAction::confirm_sentence`].
+        sentence: String,
+    },
     /// Explicit human confirmation modal before publishing a PR review to GitHub.
     PublishReview {
         pr_number: u64,
@@ -533,6 +548,11 @@ pub enum Effect {
     PublishPrReview {
         request: PublishReviewRequest,
     },
+    /// Send a confirmed thread action to GitHub on the worker.
+    ActOnThread {
+        thread_id: String,
+        action: ThreadAction,
+    },
     ResolveDefinition {
         seq: u64,
         line: u32,
@@ -621,6 +641,8 @@ pub struct AppModel {
     pub comment_filter: CommentFilter,
     /// The cards of pull request threads folded or opened by hand, in memory only.
     pub thread_folds: ThreadFolds,
+    /// The thread action on its way to GitHub, and the replies GitHub did not take.
+    pub thread_actions: ThreadActions,
     /// Every comment, reply and review thread body shown, prepared and parsed once
     /// ([`AppModel::refresh_comment_bodies`]).
     pub comment_bodies: crate::comment_view::CommentBodies,
@@ -1021,7 +1043,8 @@ impl AppModel {
                     CommentItem::Local(_) => None,
                 }
             }
-            FocusPane::Diff => {
+            // A rendered preview hides the cards of the diff: none of them is selected.
+            FocusPane::Diff if !self.preview.active => {
                 let rows = &self.diff_rows;
                 let cursor = self.diff_cursor;
                 rows.get(cursor).filter(|row| row.is_comment())?;
@@ -1231,6 +1254,7 @@ impl AppModel {
             comments_tab: Default::default(),
             comment_filter: CommentFilter::default(),
             thread_folds: ThreadFolds::default(),
+            thread_actions: ThreadActions::default(),
             comment_bodies: Default::default(),
             syncing_external: false,
             focus: FocusPane::Files,
@@ -2749,6 +2773,12 @@ pub enum Msg {
     WorkerReviewPublished {
         message: String,
     },
+    /// How a thread action ended.
+    WorkerThreadActed {
+        thread_id: String,
+        action: ThreadAction,
+        outcome: ThreadOutcome,
+    },
     WorkerDefinitionResolved {
         seq: u64,
         query_name: String,
@@ -2917,6 +2947,15 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             if session_id != model.session_id {
                 model.whole_files.review_changed();
                 model.thread_folds.clear();
+                model.thread_actions.review_changed();
+                // A reply being written, or a confirmation, was about a thread of the review
+                // left behind.
+                if matches!(
+                    model.overlay,
+                    Overlay::ThreadReply { .. } | Overlay::ThreadActionConfirm { .. }
+                ) {
+                    model.overlay = Overlay::None;
+                }
                 // What another review's list was filtered to says nothing about this one.
                 model.comment_filter = CommentFilter::All;
             }
@@ -3105,6 +3144,19 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             };
             model.set_external(report.context);
             model.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn_suffix}"));
+            return effects;
+        }
+        Msg::WorkerThreadActed {
+            thread_id,
+            action,
+            outcome,
+        } => {
+            // Only the status line and the threads change: an open dialog or a draft stays.
+            let finished = model.thread_actions.finish(&thread_id, action, outcome);
+            if let Some(report) = finished.report {
+                model.set_external(report.context);
+            }
+            model.status_message = Some(finished.message);
             return effects;
         }
         Msg::WorkerReviewPublished { message } => {
@@ -3941,6 +3993,25 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             };
             model.rebuild_nav_rows();
         }
+        Msg::OpenCommentComposer
+            if model.selected_thread().is_some() && model.thread_actions.running().is_some() =>
+        {
+            model.status_message = Some(RUNNING_MESSAGE.to_string());
+        }
+        Msg::OpenCommentComposer if model.selected_thread().is_some() => {
+            if let Some(thread) = model
+                .selected_thread()
+                .and_then(|index| model.pr_threads().get(index))
+            {
+                let thread_id = thread.id.clone();
+                let body = model
+                    .thread_actions
+                    .kept_reply(&thread_id)
+                    .unwrap_or_default()
+                    .to_string();
+                model.overlay = Overlay::ThreadReply { thread_id, body };
+            }
+        }
         Msg::OpenCommentComposer => {
             let path = model.focused_path.clone();
             // The line and the hunk are of the file in the pane. While the selected file is
@@ -4163,11 +4234,20 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::ResolveSelectedComment | Msg::ReopenSelectedComment
-            if model.focus == FocusPane::Inspector
-                && model.inspector_tab == InspectorTab::Comments
-                && model.selected_thread().is_some() =>
+            if model.selected_thread().is_some() =>
         {
-            model.status_message = Some(review_threads::ON_GITHUB_MESSAGE.to_string());
+            let action = if matches!(msg, Msg::ResolveSelectedComment) {
+                ThreadAction::Resolve
+            } else {
+                ThreadAction::Reopen
+            };
+            if let Some(thread) = model
+                .selected_thread()
+                .and_then(|index| model.pr_threads().get(index))
+                .cloned()
+            {
+                ask_thread_action(model, &thread, action);
+            }
         }
         Msg::ResolveSelectedComment => {
             if model.focus == FocusPane::Inspector
@@ -4419,6 +4499,61 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         comment: new_comment,
                     });
                 }
+            }
+            _ => {}
+        },
+        Overlay::ThreadReply { thread_id, body } => match msg {
+            Msg::OverlayCancel => {
+                // Closed unsent: the text waits for the next reply to this thread.
+                model.thread_actions.keep_reply(thread_id, body);
+                model.overlay = Overlay::None;
+            }
+            Msg::OverlayChar(ch) => body.push(ch),
+            Msg::OverlayBackspace => {
+                body.pop();
+            }
+            Msg::OverlayConfirm => {
+                let action = ThreadAction::Reply(body.trim().to_string());
+                let thread_id = thread_id.clone();
+                match model
+                    .pr_threads()
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .cloned()
+                {
+                    Some(thread) => ask_thread_action(model, &thread, action),
+                    None => {
+                        model.status_message =
+                            Some("The thread is no longer on the pull request.".to_string());
+                    }
+                }
+            }
+            _ => {}
+        },
+        Overlay::ThreadActionConfirm { pending, .. } => match msg {
+            Msg::OverlayCancel => {
+                // Back to the reply's text, or out of the dialog: nothing was sent.
+                model.overlay = match &pending.action {
+                    ThreadAction::Reply(body) => Overlay::ThreadReply {
+                        thread_id: pending.thread_id.clone(),
+                        body: body.clone(),
+                    },
+                    _ => Overlay::None,
+                };
+            }
+            Msg::OverlayConfirm if model.thread_actions.running().is_some() => {
+                // Nothing is sent twice: the confirmation stays until the one on its way is in.
+                model.status_message = Some(RUNNING_MESSAGE.to_string());
+            }
+            Msg::OverlayConfirm => {
+                let pending = pending.clone();
+                model.overlay = Overlay::None;
+                model.status_message = Some(pending.action.sending_message().to_string());
+                effects.push(Effect::ActOnThread {
+                    thread_id: pending.thread_id.clone(),
+                    action: pending.action.clone(),
+                });
+                model.thread_actions.start(pending);
             }
             _ => {}
         },
@@ -5279,4 +5414,16 @@ const REFERENCE_KEY_HINT: &str =
 /// The matcher of the `/` fuzzy jump, shared with the filter of the AST Symbols tab.
 fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     glintdiff_core::symbol_list::fuzzy_matches(haystack, needle)
+}
+
+/// Asks for `action` on `thread`: its confirmation, or the status line says why it cannot be
+/// done (another action is on its way, the thread is resolved already, …).
+fn ask_thread_action(model: &mut AppModel, thread: &PrReviewThread, action: ThreadAction) {
+    match model.thread_actions.ask(thread, action) {
+        Ok(pending) => {
+            let sentence = pending.action.confirm_sentence(thread);
+            model.overlay = Overlay::ThreadActionConfirm { pending, sentence };
+        }
+        Err(why) => model.status_message = Some(why.to_string()),
+    }
 }

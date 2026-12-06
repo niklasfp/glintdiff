@@ -28,6 +28,7 @@ pub mod submodule_ui;
 pub mod symbols_ui;
 pub mod syntax;
 pub mod theme;
+pub mod thread_actions_ui;
 pub mod views;
 pub mod worker;
 
@@ -609,6 +610,13 @@ pub struct AppState {
     pub publish_defaults: PublishDefaults,
     pub publish_summary: TextEdit,
 
+    /// Thread actions on GitHub: the one on its way and the replies kept per thread.
+    pub thread_actions: glintdiff_core::thread_actions::ThreadActions,
+    /// The reply dialog or the confirmation of a thread action, while it is open.
+    pub thread_dialog: Option<crate::thread_actions_ui::ThreadDialog>,
+    /// The text of the reply dialog.
+    pub thread_reply: TextEdit,
+
     /// Review assistant transcript and pending draft comments (shared model with the TUI).
     pub assistant: AssistantChat,
     /// Background runner that answers assistant questions without blocking the UI.
@@ -866,6 +874,9 @@ impl AppState {
             publish_verdict: ReviewVerdict::Comment,
             publish_defaults: PublishDefaults::for_comments(&[]),
             publish_summary: TextEdit::default(),
+            thread_actions: Default::default(),
+            thread_dialog: None,
+            thread_reply: TextEdit::default(),
             assistant: AssistantChat::default(),
             assistant_runner: AssistantRunner::default(),
             assistant_input: TextEdit::default(),
@@ -1195,6 +1206,8 @@ impl AppState {
             != external.pull_request.as_ref().map(|pr| &pr.threads);
         self.external = external;
         self.refresh_comment_bodies();
+        // A dialog about a thread that is no longer there closes; its reply is kept.
+        self.thread_dialog_follows_context();
         // The threads are rows of the diff in the pane.
         if threads_changed {
             self.main_rows_changed();
@@ -3127,6 +3140,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return publish_key(s, e);
     }
 
+    if s.thread_dialog.is_some() {
+        s.pending_g = false;
+        return thread_actions_ui::thread_dialog_key(s, e);
+    }
+
     if s.open_pr.open {
         s.pending_g = false;
         return open_pull_request_key(s, e);
@@ -3232,6 +3250,14 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "z" => {
                 s.fold_cursor_comment();
+                return true;
+            }
+            "c" if s.cursor_thread().is_some() => {
+                s.reply_to_cursor_thread();
+                if s.thread_dialog.is_some() {
+                    tx.focus_when_shown(thread_actions_ui::THREAD_REPLY_INPUT_KEY, false);
+                    s.pending_focus = None;
+                }
                 return true;
             }
             "U" => {
@@ -3830,6 +3856,39 @@ pub const SCENES: &[SceneDef] = &[
         s.about_open = false;
         s.peek_snippet = None;
         s.def_picker = None;
+    }),
+    ("thread-resolve-confirm", |s| {
+        // The confirmation `R` opens on the thread under the Comments tab's cursor.
+        let context = github_scene_context(s);
+        s.clock = discussion_clock(&context);
+        s.set_external(context);
+        s.comment_cursor = Some(CommentKey::GitHub("t1".to_string()));
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Comments;
+        s.focus = FocusPane::Inspector;
+        let resolved = s.pr_thread("t1").is_some_and(|t| t.is_resolved);
+        s.ask_thread_action(
+            "t1",
+            if resolved {
+                glintdiff_core::thread_actions::ThreadAction::Reopen
+            } else {
+                glintdiff_core::thread_actions::ThreadAction::Resolve
+            },
+        );
+    }),
+    ("thread-reply", |s| {
+        // The reply dialog `c` opens on the same thread, with a reply written.
+        let context = github_scene_context(s);
+        s.clock = discussion_clock(&context);
+        s.set_external(context);
+        s.comment_cursor = Some(CommentKey::GitHub("t1".to_string()));
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Comments;
+        s.focus = FocusPane::Inspector;
+        s.open_thread_reply("t1");
+        s.thread_reply
+            .insert("Fixed in the next commit: the token now expires after 15 minutes.");
+        s.pending_focus = None;
     }),
     ("pr-discussion", |s| {
         // A canned pull request with review summaries, a conversation comment and threads, of
