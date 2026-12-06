@@ -143,6 +143,23 @@ A feature that ships in only one frontend must say so explicitly in the PR descr
 - **Agent / chat messages:** Use the host's attachment upload API rather than committing images to the repo.
 - **Permanent repo assets:** Only commit images to `assets/` when explicitly intended as permanent branding or documentation assets of `README.md` and the pages under `docs/` (such as `assets/hero.png`, `assets/social-preview.png`, and `assets/screenshots/`, so their links work locally). Never commit ephemeral PR/review screenshots.
 
+## Filing Issues, Sub-Issues & Types
+
+- **Epics and tracking issues use real sub-issues:** when filing an epic or tracking issue, link every child issue as a GitHub sub-issue, not only as a checklist in the body. The checklist stays as prose; the sub-issue panel is where progress is tracked. Add children in the order the epic lists them, and skip a child that is already a sub-issue.
+- **Every new issue gets the right issue type** when the repository has issue types (`Task`, `Bug`, `Feature` here; there is no epic type, so a tracking issue is a `Feature`). Features and enhancements are `Feature`, bugs are `Bug`, and everything else is `Task`. If the API reports no issue types, do not fake them with labels; say so instead.
+- The commands:
+
+  ```bash
+  # The id in sub_issue_id is the issue's numeric id, never its number.
+  child_id=$(gh api repos/niklasfp/glintdiff/issues/<child> -q .id)
+  gh api -X POST repos/niklasfp/glintdiff/issues/<parent>/sub_issues -F sub_issue_id="$child_id"
+  gh api repos/niklasfp/glintdiff/issues/<parent>/sub_issues   # verify, in order
+
+  # Which types this repository offers; setting one by name.
+  gh api graphql -f query='query { repository(owner:"niklasfp",name:"glintdiff"){ issueTypes(first:20){ nodes{ id name } } } }'
+  gh api -X PATCH repos/niklasfp/glintdiff/issues/<n> -f type=Feature
+  ```
+
 ## Core Invariants (Do Not Break)
 
 1. **`#![forbid(unsafe_code)]`** in every crate.
