@@ -4120,6 +4120,38 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert!(rt.find("settings-subsection-fonts").is_none());
     assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "6");
 
+    // Searching "window" finds the Theme & Window workspace toggles under Appearance & UI.
+    rt.update(|s, _| s.settings.search_query.text = "window".to_string());
+    rt.frame(3.6 / 60.0);
+    assert!(rt.find("settings-toggle-inspector").is_some());
+    assert!(rt.find("settings-toggle-recent").is_some());
+    assert!(rt.find("settings-subsection-theme-window").is_some());
+    assert!(rt.find("settings-subsection-fonts").is_none());
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "2");
+
+    // Queries that only match extra preview/reset keywords must not render an orphan Fonts
+    // subsection header, preview-only cards, or a lone Reset button.
+    for query in ["preview", "default"] {
+        rt.update(|s, _| s.settings.search_query.text = query.to_string());
+        rt.frame(3.7 / 60.0);
+        assert!(
+            rt.find("settings-subsection-fonts").is_none(),
+            "orphan Fonts subsection rendered for query {query:?}"
+        );
+        assert!(
+            rt.find("settings-font-code-preview").is_none(),
+            "orphan code preview rendered for query {query:?}"
+        );
+        assert!(
+            rt.find("settings-font-interface-preview").is_none(),
+            "orphan interface preview rendered for query {query:?}"
+        );
+        assert!(
+            rt.find("settings-font-reset").is_none(),
+            "orphan font reset button rendered for query {query:?}"
+        );
+    }
+
     rt.update(|s, _| {
         s.settings.search_query.text.clear();
         s.settings.section = SettingsSection::Appearance;
@@ -4209,13 +4241,15 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert_eq!(rt.state.composer_body.text, "in-progress draft");
     assert!(!cfg_path.exists(), "cancel must not write the config");
 
-    // 7. "Reset fonts" resets only the fonts of the draft, keeping Theme, Animations, and Diff.
+    // 7. "Reset fonts" resets only the fonts of the draft, keeping Theme, Animations, Diff, and
+    //    unsaved text edits in other sections.
     rt.update(|s, _| {
         s.open_settings();
         s.settings.section = SettingsSection::Appearance;
         s.settings.draft.ui.theme = "nord".to_string();
         s.settings.draft.ui.animations.smooth_scroll = false;
         s.settings.draft.diff.context_lines = 7;
+        s.settings.editor_command.text = "nvim +{line} {path}".to_string();
         s.step_font_setting(FontRole::Code, FontField::LineHeight, 2, true);
         s.choose_font_family(FontRole::Interface, "Georgia", true);
         s.reset_font_settings(true);
@@ -4224,6 +4258,11 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert_eq!(rt.state.settings.draft.ui.theme, "nord");
     assert!(!rt.state.settings.draft.ui.animations.smooth_scroll);
     assert_eq!(rt.state.settings.draft.diff.context_lines, 7);
+    assert_eq!(
+        rt.state.settings.draft.editor.command.as_deref(),
+        Some("nvim +{line} {path}")
+    );
+    assert_eq!(rt.state.settings.editor_command.text, "nvim +{line} {path}");
     assert!(rt.state.fonts_ui.interface_family.text.is_empty());
 
     // 8. Save persists the fonts and keeps them applied after the dialog closes.

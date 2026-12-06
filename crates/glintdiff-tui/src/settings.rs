@@ -783,20 +783,46 @@ pub fn render_settings_overlay(
     } else {
         build_search_lines(model, settings, &changes, &query)
     };
-    let visible_height = v_chunks[1].height as usize;
-    let total_lines = body_lines.len();
+    let body = v_chunks[1];
+    let visible_height = body.height as usize;
+    let line_heights: Vec<usize> = body_lines
+        .iter()
+        .map(|line| {
+            Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(body.width)
+                .max(1)
+        })
+        .collect();
+    let total_visual_rows: usize = line_heights.iter().sum();
     let cursor_line = body_lines
         .iter()
         .position(is_cursor_line)
-        .unwrap_or(settings.field_index);
-    let max_scroll = total_lines.saturating_sub(visible_height);
-    let scroll_offset = if cursor_line >= visible_height.saturating_sub(2) {
-        (cursor_line + 3)
-            .saturating_sub(visible_height)
-            .min(max_scroll)
-    } else {
-        0
-    };
+        .unwrap_or_else(|| settings.field_index.min(body_lines.len().saturating_sub(1)));
+    let mut scroll_offset = 0usize;
+    if !line_heights.is_empty() && visible_height > 0 {
+        let cursor_line = cursor_line.min(line_heights.len() - 1);
+        // 1. Ensure the focused row (all of its wrapped lines) fits inside the viewport.
+        let mut height_to_cursor: usize = line_heights[..=cursor_line].iter().sum();
+        while height_to_cursor > visible_height && scroll_offset < cursor_line {
+            height_to_cursor -= line_heights[scroll_offset];
+            scroll_offset += 1;
+        }
+        // 2. Keep up to 2 visual rows of lookahead below the cursor without creating blank
+        //    trailing space at the bottom of the viewport.
+        let mut height_from_scroll: usize = line_heights[scroll_offset..].iter().sum();
+        let rows_below_cursor = height_from_scroll.saturating_sub(height_to_cursor);
+        let lookahead = rows_below_cursor.min(2);
+        while height_to_cursor + lookahead > visible_height
+            && scroll_offset < cursor_line
+            && height_from_scroll.saturating_sub(line_heights[scroll_offset]) >= visible_height
+        {
+            height_to_cursor -= line_heights[scroll_offset];
+            height_from_scroll -= line_heights[scroll_offset];
+            scroll_offset += 1;
+        }
+    }
+    let scrolled_visual_rows: usize = line_heights[..scroll_offset].iter().sum();
     let sliced: Vec<Line<'_>> = body_lines
         .into_iter()
         .skip(scroll_offset)
@@ -805,16 +831,16 @@ pub fn render_settings_overlay(
     // Where each line is drawn, for the mouse: a line is as tall as it wraps to. The lines of
     // a search span sections and are not clicked.
     if query.is_empty() {
-        let body = v_chunks[1];
         let mut y = body.y;
-        for (offset, line) in sliced.iter().enumerate() {
+        for (offset, &rows) in line_heights
+            .iter()
+            .skip(scroll_offset)
+            .take(sliced.len())
+            .enumerate()
+        {
             if y >= body.bottom() {
                 break;
             }
-            let rows = Paragraph::new(line.clone())
-                .wrap(Wrap { trim: false })
-                .line_count(body.width)
-                .max(1);
             let rows = u16::try_from(rows).unwrap_or(u16::MAX);
             model.hits.add_row(
                 body,
@@ -829,16 +855,16 @@ pub fn render_settings_overlay(
         Paragraph::new(sliced)
             .style(t.surface_style())
             .wrap(Wrap { trim: false }),
-        v_chunks[1],
+        body,
     );
     render_scrollbar(
         frame,
         t,
-        border_track(popup, v_chunks[1]),
+        border_track(popup, body),
         Style::default().fg(t.border_focus),
-        total_lines,
+        total_visual_rows,
         visible_height,
-        scroll_offset,
+        scrolled_visual_rows,
     );
 
     // 3. Footer: a removal to confirm, the active text editor, OR validation / config path
@@ -954,13 +980,18 @@ fn line_search_keywords(line: &Line<'_>, section: SettingsSection) -> &'static s
         .content
         .trim_start_matches([' ', CURSOR_MARK])
         .trim();
-    for (role, field) in glintdiff_core::font_settings::font_rows() {
-        let info = glintdiff_core::font_settings::field_info(role, field);
-        if info.label == label {
-            return info.keywords;
+    match label {
+        "Side panel open" | "Remember recent repositories" => "window workspace",
+        _ => {
+            for (role, field) in glintdiff_core::font_settings::font_rows() {
+                let info = glintdiff_core::font_settings::field_info(role, field);
+                if info.label == label {
+                    return info.keywords;
+                }
+            }
+            ""
         }
     }
-    ""
 }
 
 fn build_search_lines<'a>(

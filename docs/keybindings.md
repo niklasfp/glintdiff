@@ -73,7 +73,7 @@ UI only.
 ## The mouse in the terminal UI
 
 `glintdiff` takes the mouse while `[ui] terminal_mouse` is on, which it is unless you turn it
-off (Settings → Appearance → Mouse, or [Configuration](configuration.md#the-mouse-in-the-terminal-ui)).
+off (Settings → Appearance & UI → Mouse, or [Configuration](configuration.md#the-mouse-in-the-terminal-ui)).
 Every click does what a key does, and the keys work as before:
 
 - A click in the file navigator, the main pane or the side panel gives that pane the keyboard,

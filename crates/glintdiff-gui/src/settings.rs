@@ -273,11 +273,11 @@ pub(crate) fn matches_query(query: &str, haystack: &str) -> bool {
 }
 
 const RECENT_KEYWORDS: &str =
-    "workspace remember recent repositories start page open recent list history privacy";
+    "workspace window remember recent repositories start page open recent list history privacy";
 const TERMINAL_MOUSE_KEYWORDS: &str =
     "workspace terminal tui mouse click scroll wheel select text capture";
 const INSPECTOR_KEYWORDS: &str =
-    "appearance ui side panel inspector drawer default open sidebar ast comments pr jira ai";
+    "appearance ui window side panel inspector drawer default open sidebar ast comments pr jira ai";
 const THEME_KEYWORDS: &str = "appearance theme color palette dark light catppuccin tokyo nord gruvbox dracula solarized high contrast colorblind auto";
 const EDITOR_KEYWORDS: &str =
     "editor handoff command template visual vi vim nvim code cursor zed {path} {line}";

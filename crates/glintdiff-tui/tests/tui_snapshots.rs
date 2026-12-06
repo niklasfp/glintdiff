@@ -11077,6 +11077,46 @@ fn a_click_on_a_settings_row_selects_it_and_a_second_toggles_it() {
 }
 
 #[test]
+fn settings_appearance_wrapped_rows_keep_cursor_visible_in_narrow_terminal() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenSettings);
+    // Navigate all the way to the last row of Appearance & UI (`Interface letter spacing`).
+    let last_index = settings_state(&model).field_count() - 1;
+    for _ in 0..last_index {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+
+    for (cols, rows) in [(100u16, 24u16), (80u16, 24u16)] {
+        let screen = render_to_string(&mut model, cols, rows);
+        assert!(
+            screen.contains("▸ Interface letter spacing"),
+            "focused bottom row must stay visible at {cols}x{rows} even when earlier lines wrap:\n{screen}"
+        );
+        assert!(
+            screen.contains('█'),
+            "scrollbar must be shown at {cols}x{rows}:\n{screen}"
+        );
+    }
+
+    // Searching "window" returns the window rows under Appearance & UI, not an orphan heading.
+    let _ = update(&mut model, Msg::SettingsStartSearch);
+    for ch in "window".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let found = render_to_string(&mut model, 120, 30);
+    assert!(
+        found.contains("Appearance & UI")
+            && found.contains("Side panel open")
+            && found.contains("Remember recent repositories"),
+        "expected window rows in search results:\n{found}"
+    );
+}
+
+#[test]
 fn the_crash_notice_and_its_report_take_clicks_on_their_actions() {
     use glintdiff_core::crash::{self, CrashNotice};
 
