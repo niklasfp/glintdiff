@@ -190,6 +190,40 @@ fn line_text(diff: &FileDiff, side: DiffSide, line: u32) -> Option<&str> {
     })
 }
 
+/// A thread of a file's diff: its index in the pull request's threads, the local comment
+/// whose copy opens it, and where it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedThread {
+    pub index: usize,
+    pub copy_of: Option<i64>,
+    pub place: ThreadPlace,
+}
+
+/// The threads of `threads` on the file at `path` that are shown next to `local`
+/// ([`shown_threads`]), each with its place in `diff`, the file's diff, in their order.
+pub fn placed_in_file(
+    threads: &[PrReviewThread],
+    local: &[ReviewComment],
+    labels: &LabelSet,
+    path: &str,
+    diff: &FileDiff,
+) -> Vec<PlacedThread> {
+    threads
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.path == path)
+        .filter_map(|(index, thread)| {
+            let copy_of = published_copy(thread, local, labels);
+            let shown = ShownThread { thread, copy_of };
+            (copy_of.is_none() || !shown.comments().is_empty()).then(|| PlacedThread {
+                index,
+                copy_of,
+                place: place_in_diff(thread, diff),
+            })
+        })
+        .collect()
+}
+
 /// Where a thread is, as one line of text: `src/lib.rs:12`, `src/lib.rs:12 (old)`,
 /// `src/lib.rs:12 (outdated)`, or `src/lib.rs · file comment`.
 pub fn location_label(thread: &PrReviewThread) -> String {
@@ -236,6 +270,29 @@ impl<'a> ShownThread<'a> {
         }
     }
 }
+
+impl ShownThread<'_> {
+    /// What a folded card says after its heading: how many comments it folds away and the
+    /// first line of the first, `2 comments — Is this still needed?`.
+    pub fn folded_line(&self) -> String {
+        let comments = self.comments();
+        let count = match comments.len() {
+            1 => "1 comment".to_string(),
+            n => format!("{n} comments"),
+        };
+        match comments.first() {
+            Some(first) => {
+                format!("{count} — {}", crate::comment_fold::first_line(&first.body))
+            }
+            None => count,
+        }
+    }
+}
+
+/// Said when a key that changes a comment (resolve, reopen, edit) is pressed on a thread
+/// from GitHub.
+pub const ON_GITHUB_MESSAGE: &str =
+    "This thread is on GitHub: resolve, reopen or edit it on the pull request's page.";
 
 /// The threads of `threads` to show next to `local`, in their order. A thread whose first
 /// comment is the copy of a comment GlintDiff published is shown only when somebody replied
@@ -294,6 +351,109 @@ pub fn published_review_id(stored: &str) -> Option<u64> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(digits.len());
     digits[..end].parse().ok()
+}
+
+/// Which comments the Comments tab lists: all of them, the reviewer's own, or GitHub's.
+/// `H` cycles it in both frontends; it lasts as long as the app runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommentFilter {
+    #[default]
+    All,
+    Mine,
+    GitHub,
+}
+
+impl CommentFilter {
+    /// The filter `H` goes to next.
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Mine,
+            Self::Mine => Self::GitHub,
+            Self::GitHub => Self::All,
+        }
+    }
+
+    /// The filter's name on its chip and in the status line.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Mine => "Mine",
+            Self::GitHub => "GitHub",
+        }
+    }
+
+    pub const ALL: [Self; 3] = [Self::All, Self::Mine, Self::GitHub];
+
+    /// What the tab says when the filter leaves nothing to list but there are comments.
+    pub fn empty_sentence(self) -> &'static str {
+        match self {
+            Self::All => "No review comments yet. Press c to add one.",
+            Self::Mine => "None of the comments are yours. Press H to show all of them.",
+            Self::GitHub => "No comments from GitHub. Press H to show all of them.",
+        }
+    }
+}
+
+/// What the cursor of the Comments tab is on: a comment of the reviewer's, by its id, or a
+/// thread from GitHub, by the host's id. Neither moves when the list is loaded again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CommentKey {
+    Local(i64),
+    GitHub(String),
+}
+
+/// One entry of the Comments tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentItem<'a> {
+    /// A comment of the reviewer's: its index in the list of local comments.
+    Local(usize),
+    /// A thread from GitHub.
+    GitHub(ShownThread<'a>),
+}
+
+impl CommentItem<'_> {
+    /// The key the cursor keeps for this entry.
+    pub fn key(&self, local: &[ReviewComment]) -> Option<CommentKey> {
+        match self {
+            Self::Local(index) => local.get(*index).map(|c| CommentKey::Local(c.id)),
+            Self::GitHub(shown) => Some(CommentKey::GitHub(shown.thread.id.clone())),
+        }
+    }
+}
+
+/// The entries of the Comments tab under `filter`: the reviewer's comments in their order,
+/// then GitHub's threads by file and line. A thread that is only the copy of a published
+/// comment is the local comment's entry ([`shown_threads`]).
+pub fn comment_items<'a>(
+    local: &[ReviewComment],
+    threads: &'a [PrReviewThread],
+    labels: &LabelSet,
+    filter: CommentFilter,
+) -> Vec<CommentItem<'a>> {
+    let mut items: Vec<CommentItem<'a>> = Vec::new();
+    if filter != CommentFilter::GitHub {
+        items.extend((0..local.len()).map(CommentItem::Local));
+    }
+    if filter != CommentFilter::Mine {
+        let mut shown = shown_threads(threads, local, labels);
+        shown.sort_by(|a, b| {
+            let line = |t: &PrReviewThread| t.line.or(t.original_line).unwrap_or(0);
+            (a.thread.path.as_str(), line(a.thread)).cmp(&(b.thread.path.as_str(), line(b.thread)))
+        });
+        items.extend(shown.into_iter().map(CommentItem::GitHub));
+    }
+    items
+}
+
+/// How many comments the review has, as the side panel's tab says it: `3` or `3 + 5 GitHub`.
+/// `None` when there are none of either.
+pub fn count_label(local: usize, github: usize) -> Option<String> {
+    match (local, github) {
+        (0, 0) => None,
+        (n, 0) => Some(n.to_string()),
+        (0, g) => Some(format!("{g} GitHub")),
+        (n, g) => Some(format!("{n} + {g} GitHub")),
+    }
 }
 
 /// Whether a thread's card starts folded: once it is resolved or outdated, like a resolved
@@ -485,6 +645,56 @@ mod tests {
     }
 
     #[test]
+    fn the_threads_of_a_file_are_placed_in_its_diff() {
+        let labels = LabelSet::default();
+        let mut other = thread(Some(2));
+        other.path = "src/b.rs".into();
+        let mut outdated = thread(None);
+        outdated.is_outdated = true;
+        let threads = vec![thread(Some(2)), other, outdated, published_thread()];
+        let placed = placed_in_file(&threads, &[published_local()], &labels, "src/a.rs", &diff());
+        let got: Vec<(usize, ThreadPlace)> = placed.iter().map(|p| (p.index, p.place)).collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    0,
+                    ThreadPlace::Line {
+                        side: DiffSide::New,
+                        line: 2
+                    }
+                ),
+                (2, ThreadPlace::Unplaced(Unplaced::Outdated)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folded_thread_says_how_many_comments_it_folds_away() {
+        let mut t = thread(Some(2));
+        t.comments = vec![
+            PrThreadComment {
+                body: "Is this still needed?\nIt was added for the old reader.".into(),
+                ..Default::default()
+            },
+            PrThreadComment {
+                body: "Yes.".into(),
+                ..Default::default()
+            },
+        ];
+        let shown = ShownThread {
+            thread: &t,
+            copy_of: None,
+        };
+        assert_eq!(shown.folded_line(), "2 comments — Is this still needed?");
+        let replies = ShownThread {
+            thread: &t,
+            copy_of: Some(1),
+        };
+        assert_eq!(replies.folded_line(), "1 comment — Yes.");
+    }
+
+    #[test]
     fn labels_say_where_a_thread_is() {
         let mut t = thread(Some(12));
         assert_eq!(location_label(&t), "src/a.rs:12");
@@ -587,6 +797,39 @@ mod tests {
             published_copy(&published_thread(), &[unpublished], &labels),
             None
         );
+    }
+
+    #[test]
+    fn the_comments_tab_lists_own_comments_then_github_threads_by_place() {
+        let labels = LabelSet::default();
+        let local = vec![published_local()];
+        let mut later = thread(Some(9));
+        later.id = "later".into();
+        let mut earlier = thread(Some(1));
+        earlier.id = "earlier".into();
+        let threads = vec![published_thread(), later, earlier];
+        let keys = |filter| -> Vec<CommentKey> {
+            comment_items(&local, &threads, &labels, filter)
+                .iter()
+                .filter_map(|item| item.key(&local))
+                .collect()
+        };
+        assert_eq!(
+            keys(CommentFilter::All),
+            [
+                CommentKey::Local(9),
+                CommentKey::GitHub("earlier".into()),
+                CommentKey::GitHub("later".into()),
+            ]
+        );
+        assert_eq!(keys(CommentFilter::Mine), [CommentKey::Local(9)]);
+        assert_eq!(keys(CommentFilter::GitHub).len(), 2);
+        assert_eq!(CommentFilter::All.next(), CommentFilter::Mine);
+        assert_eq!(CommentFilter::GitHub.next(), CommentFilter::All);
+        assert_eq!(count_label(0, 0), None);
+        assert_eq!(count_label(3, 0).as_deref(), Some("3"));
+        assert_eq!(count_label(3, 5).as_deref(), Some("3 + 5 GitHub"));
+        assert_eq!(count_label(0, 5).as_deref(), Some("5 GitHub"));
     }
 
     #[test]

@@ -640,6 +640,15 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
     if key.code == KeyCode::Esc && model.symbol_list_focused() && model.symbols.is_filtered() {
         return Some(Msg::SymbolFilter(SymbolFilterMsg::Clear));
     }
+    // `H` cycles the filter of the Comments tab, and means nothing while that tab is hidden.
+    if key.code == KeyCode::Char('H')
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        && model.overlay == Overlay::None
+        && model.inspector_open
+        && model.inspector_tab == crate::state::InspectorTab::Comments
+    {
+        return Some(Msg::CycleCommentFilter);
+    }
     map_key_event(key, &model.overlay, half_page)
 }
 

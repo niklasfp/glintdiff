@@ -1648,6 +1648,27 @@ fn diff_row_el(s: &AppState, rows: &DiffRows, index: usize, look: &RowLook) -> E
                 None => return el(),
             }
         }
+        DiffRow::FileThread { .. } | DiffRow::LineThread { .. } => {
+            let Some(placed) = rows.thread_of_row(row) else {
+                return el();
+            };
+            let Some(thread) = s.pr_threads().get(placed.index) else {
+                return el();
+            };
+            let shown = glintdiff_core::review_threads::ShownThread {
+                thread,
+                copy_of: placed.copy_of,
+            };
+            crate::github_ui::render_thread_card(
+                s,
+                shown,
+                Some(placed.place),
+                theme,
+                kit,
+                &look.syn,
+                CardPlace::Diff,
+            )
+        }
         DiffRow::Gap { gap } => {
             let hidden = match focused.diff.hunks.get(gap) {
                 Some(hunk) => hunk.hidden_before,
@@ -1712,10 +1733,7 @@ fn diff_row_el(s: &AppState, rows: &DiffRows, index: usize, look: &RowLook) -> E
     } else {
         body
     };
-    let is_comment = matches!(
-        row,
-        DiffRow::FileComment { .. } | DiffRow::LineComment { .. }
-    );
+    let is_comment = row.is_card();
     let row_el = col()
         .w_full()
         .pt(if row.starts_block() && index > 0 {
@@ -3215,6 +3233,18 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             }
         }
 
+        // What the discussion could not bring this time: a cap, or a part GitHub did not
+        // answer for.
+        for (index, note) in pr.discussion.notes().into_iter().enumerate() {
+            pr_card = pr_card.child(
+                text(note)
+                    .key(format!("pr-discussion-note-{index}"))
+                    .wrap()
+                    .font(theme.small(kit))
+                    .color(theme.warn),
+            );
+        }
+
         if !pr.threads.is_empty() {
             pr_card = pr_card.child(
                 text(format!("PR THREADS ({})", pr.threads.len()))
@@ -3224,7 +3254,17 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             );
             for (idx, th) in pr.threads.iter().enumerate() {
                 let thread_id = th.id.clone();
-                let loc = glintdiff_core::review_threads::location_label(th);
+                let mut place = row().w_full().gap(6.0).center_y().child(
+                    text(glintdiff_core::review_threads::location_label(th))
+                        .truncate()
+                        .min_w(0.0)
+                        .shrink()
+                        .font(theme.mono_small(kit))
+                        .color(theme.accent),
+                );
+                if th.is_resolved {
+                    place = place.child(text("resolved").font(theme.small(kit)).color(theme.good));
+                }
                 let mut thread = col()
                     .key(format!("pr-thread-{idx}"))
                     .w_full()
@@ -3238,17 +3278,22 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                             st.jump_to_pr_thread(&thread_id, Some(tx));
                         }
                     })
-                    .child(text(loc).font(theme.mono_small(kit)).color(theme.accent));
+                    .child(place);
                 // The first comment of the thread, as Markdown under its author.
                 if let Some(first) = th.comments.first() {
+                    let replies = th.comments.len() - 1;
                     thread = thread
                         .child(
-                            text(format!("@{}", first.author))
-                                .font(rune::TextStyle {
-                                    weight: 600.0,
-                                    ..theme.small(kit)
-                                })
-                                .color(theme.ink_secondary),
+                            text(match replies {
+                                0 => format!("@{}", first.author),
+                                1 => format!("@{} · 1 reply", first.author),
+                                n => format!("@{} · {n} replies", first.author),
+                            })
+                            .font(rune::TextStyle {
+                                weight: 600.0,
+                                ..theme.small(kit)
+                            })
+                            .color(theme.ink_secondary),
                         )
                         .child(render_comment_body(
                             s,
@@ -3261,6 +3306,65 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                         ));
                 }
                 pr_card = pr_card.child(thread);
+            }
+        }
+
+        // Review summaries and conversation comments, in the order they were written.
+        let entries = pr.discussion_entries();
+        if !entries.is_empty() {
+            pr_card = pr_card.child(
+                text(format!("DISCUSSION ({})", entries.len()))
+                    .mt(4.0)
+                    .font(theme.section_heading(kit))
+                    .color(theme.muted),
+            );
+            for (idx, entry) in entries.iter().enumerate() {
+                let mut heading = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text(format!("@{} {}", entry.author(), entry.phrase()))
+                            .font(rune::TextStyle {
+                                weight: 600.0,
+                                ..theme.small(kit)
+                            })
+                            .color(theme.ink_secondary),
+                    )
+                    .child(
+                        text(s.clock.short(entry.at()))
+                            .help(s.clock.full(entry.at()))
+                            .font(theme.small(kit))
+                            .color(theme.muted),
+                    );
+                if let Some(url) = entry.url() {
+                    heading = heading.child(el().grow(1.0)).child(
+                        link_label("Open", Some(url), theme)
+                            .key(format!("pr-discussion-open-{idx}"))
+                            .font(theme.small(kit)),
+                    );
+                }
+                let mut item = col()
+                    .key(format!("pr-discussion-{idx}"))
+                    .w_full()
+                    .padding(6.0)
+                    .gap(2.0)
+                    .radius(4.0)
+                    .fill(theme.panel)
+                    .child(heading);
+                if !entry.body().trim().is_empty() {
+                    item = item.child(render_comment_body(
+                        s,
+                        entry.body(),
+                        "pr-discussion-body",
+                        theme.small(kit),
+                        theme,
+                        kit,
+                        &syn,
+                    ));
+                }
+                pr_card = pr_card.child(item);
             }
         }
 

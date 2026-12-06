@@ -38,6 +38,8 @@ pub enum Hit {
     SideRow(usize),
     /// The filter row of the AST Symbols tab.
     SymbolFilter,
+    /// A filter of the Comments tab: a click shows the comments it lets through.
+    CommentFilter(glintdiff_core::review_threads::CommentFilter),
     /// Anywhere in a dialog: a click there does not reach the panes under it.
     Dialog,
     /// An item of a dialog's list: its index.
@@ -289,6 +291,9 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
                 model,
                 Msg::SymbolFilter(crate::symbols_view::SymbolFilterMsg::Focus),
             ));
+        }
+        Hit::CommentFilter(filter) => {
+            effects.extend(crate::state::update(model, Msg::SetCommentFilter(filter)));
         }
         Hit::Pane(_)
         | Hit::Dialog

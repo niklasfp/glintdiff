@@ -17,10 +17,10 @@ has them. `?` shows the key map inside the terminal UI.
 | `v` / `V` | Toggle file `Reviewed` / cycle status (`Unreviewed` / `Reviewed` / `Flagged` / `Question`) |
 | `x` / `X` | Toggle the hunk under the cursor `Reviewed` / flag it |
 | `c` | Open the inline review comment composer on the cursor line (a new comment starts on Comment; `Tab` cycles the label: Blocker → Change → Question → Nit → Comment, then the labels of `[comments] labels`; in `glintdiff-gui` a click on a label selects it; typing `nit: ` at the start selects Nit). On a file that shows no lines (binary, over the size cap, a submodule pointer) the comment is about the file |
-| `U` | Edit the selected comment in the composer: the one under the cursor in the `Comments` tab while the side panel has the keyboard, and in `glintdiff` also the card the diff cursor is on (`Edit` on a card in `glintdiff-gui`). A comment published to GitHub cannot be edited |
+| `U` | Edit the selected comment in the composer: the one under the cursor in the `Comments` tab while the side panel has the keyboard, and in `glintdiff` also the card the diff cursor is on (`Edit` on a card in `glintdiff-gui`). A comment published to GitHub cannot be edited, nor can a thread from GitHub: the status line says so |
 | `Ctrl-B` in the comment composer | Make the comment block, or stop it blocking (`⌘B` too, or a press on `Blocking`, in `glintdiff-gui`) |
-| `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view) |
-| `z` | Fold or open a comment card in the diff: in `glintdiff` the card the diff cursor is on, in `glintdiff-gui` the cards under the cursor line (a press on a card's chevron folds one); in the `Comments` tab, the comment under the cursor. Resolved and addressed comments start folded |
+| `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view). On a thread from GitHub they change nothing, and the status line says that it is resolved or reopened on the pull request's page |
+| `z` | Fold or open a comment card in the diff: in `glintdiff` the card the diff cursor is on, in `glintdiff-gui` the cards under the cursor line (a press on a card's chevron folds one); in the `Comments` tab, the comment under the cursor. Resolved and addressed comments start folded, and so do resolved and outdated threads from GitHub |
 | `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`) |
 | `w` / `W` | Toggle ignore whitespace / soft-wrap |
 | `E` / `F` | Expand `+20` context lines around the hunk under the cursor / toggle full file |
@@ -52,8 +52,9 @@ has them. `?` shows the key map inside the terminal UI.
 | `#` | Open a pull request by number or URL and review it without checking it out (`Enter` opens, `Esc` cancels or stops the fetch; also "Open Pull Request…" in the `glintdiff-gui` command palette) |
 | `j` / `k`, `Ctrl-d` / `Ctrl-u`, `gg` / `G` in the `PR & Jira` tab (`glintdiff`) | Go to the next / previous row the cursor rests on (the pull request, its threads, the issues) while it is in view, and scroll one row otherwise, which is how a long description is read; scroll half a page; jump to the top / bottom (in `glintdiff-gui`: scroll the panel) |
 | `j` / `k` in the `Comments` tab | Go to the next / previous comment. In `glintdiff`, scroll one row first while the comment under the cursor goes on below / above the panel, which is how a comment taller than the panel is read; in `glintdiff-gui` the panel scrolls the comment into view |
-| `Enter` / `Space` in the `Comments` tab | Go to the comment under the cursor: the diff of its file, the cursor on its line (the first line of a range, the first changed line of a hunk) and the comment in view; a comment on a file as a whole shows at the top of its diff. `Ctrl-o` returns. When the file is not among the changes, or the line or hunk is not in the file any more, the status line says so and the cursor does not move. In `glintdiff-gui` a click on a card does the same; its Resolve / Reopen button, its links and a selection of its text do not |
-| `Enter` on a thread in the `PR & Jira` tab | Go to the thread's line on its side of the diff (in `glintdiff-gui`: click the thread). A thread on a file that is not among the changes, or on a line the file does not have, is not guessed at: the status line says so |
+| `H` in the `Comments` tab | Which comments the tab lists, in turn: all of them, yours (`Mine`), or the threads from GitHub (`GitHub`). Only while the tab is shown, and for as long as the app runs. The filter row above the list shows the choice, and a click on one of its labels picks it, in both apps |
+| `Enter` / `Space` in the `Comments` tab | Go to the comment or GitHub thread under the cursor: the diff of its file, the cursor on its line (the first line of a range, the first changed line of a hunk) and the comment in view; a comment on a file as a whole shows at the top of its diff. `Ctrl-o` returns. When the file is not among the changes, or the line or hunk is not in the file any more, the status line says so and the cursor does not move. In `glintdiff-gui` a click on a card does the same; its Resolve / Reopen button, its links and a selection of its text do not |
+| `Enter` on a thread in the `PR & Jira` tab | Go to the thread's line on its side of the diff, as `Enter` on it in the `Comments` tab does (in `glintdiff-gui`: click the thread). A thread on a file that is not among the changes is not guessed at: the status line says so. One that has no line in the diff (outdated, or its line reads otherwise here) shows its card at the top of its file's diff with the reason |
 | `Enter` / `y` in the `PR & Jira` tab (`glintdiff`) | Open the pull request or issue under the cursor in the browser / copy its link (in `glintdiff-gui`: click a link, secondary-click for Copy Link) |
 | `*` / `-` in the `PR & Jira` tab (`glintdiff`) | Pin the issue under the cursor as the review's primary issue (again: deduce it) / say the review has no primary issue (`Pin` and `No primary issue` buttons in `glintdiff-gui`) |
 | `e` | Open focused file at exact line in `$VISUAL` / `$EDITOR` (not in a pull request review, where the file on disk is another version) |
@@ -82,7 +83,9 @@ Every click does what a key does, and the keys work as before:
   hidden lines shows 20 more, as `Enter` does.
 - A click on a row of the side panel (a symbol, a comment, a row of `PR & Jira`, a draft or
   citation of `AI`) puts its cursor there; a click on the selected row of the pane that has the
-  keyboard is `Enter` on it. A click on the filter row of `AST Symbols` is `/`.
+  keyboard is `Enter` on it. A click on the filter row of `AST Symbols` is `/`, and a click on
+  a label of the filter row of `Comments` (`All`, `Mine`, `GitHub`) lists those comments, as `H`
+  does.
 - In a dialog with a list (diff modes, themes, the fuzzy jump, definitions) a click selects an
   item and a click on the selected one chooses it, as `Enter` does. In Settings a click on a
   section opens it, a click on a row selects it and a click on the selected row is `Enter` on it

@@ -55,6 +55,9 @@ const SCENES: &[&str] = &[
     "pr-description-plain",
     "pr-alerts",
     "pr-threads",
+    "github-threads",
+    "comments-github",
+    "pr-discussion",
     "comments-markdown",
     "publish",
     "publish-blocking",
@@ -350,6 +353,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.inspector_tab = InspectorTab::PrAndIssues;
             model.focus = glintdiff_tui::FocusPane::Inspector;
             model.inspector_cursor = 1;
+        }
+        "github-threads" | "comments-github" | "pr-discussion" => {
+            // The canned discussion of a pull request, its threads moved onto the file in the
+            // pane: one on a changed line, a resolved one folded on the next, one on the file
+            // as a whole and an outdated one, which has no line in the diff.
+            let context = github_scene_context(&model);
+            if let Some(pr) = &context.pull_request {
+                model.clock = glintdiff_core::comment_time::Clock::fixed(pr.fetched_at);
+            }
+            model.set_external(context);
+            model.links.enabled = true;
+            match scene.as_str() {
+                "github-threads" => {
+                    model.inspector_open = false;
+                    model.focus = glintdiff_tui::FocusPane::Diff;
+                    // The cursor on the first thread's card.
+                    if let Some(at) = model.diff_rows.iter().position(|row| {
+                        matches!(
+                            row,
+                            glintdiff_tui::state::DiffVisualRow::ThreadHeading { .. }
+                        )
+                    }) {
+                        model.diff_cursor = at;
+                        model.diff_scroll = at.saturating_sub(6);
+                    }
+                }
+                "comments-github" => {
+                    model.inspector_open = true;
+                    model.inspector_tab = InspectorTab::Comments;
+                    model.focus = glintdiff_tui::FocusPane::Inspector;
+                    // The cursor on the first thread from GitHub.
+                    model.inspector_cursor = model.all_comments.len();
+                }
+                _ => {
+                    model.inspector_open = true;
+                    model.inspector_tab = InspectorTab::PrAndIssues;
+                    model.focus = glintdiff_tui::FocusPane::Inspector;
+                    // The cursor on the first entry of the discussion, which scrolls it in.
+                    model.inspector_cursor = model
+                        .pr_tab_items()
+                        .iter()
+                        .position(|item| {
+                            matches!(item, glintdiff_tui::state::PrTabItem::Discussion(_))
+                        })
+                        .unwrap_or(1);
+                }
+            }
         }
         "comments-markdown" => {
             // Canned comments whose bodies are Markdown, on the file in the pane: as a card
@@ -1280,4 +1330,46 @@ fn render_buffer_json(
     }
     out.push_str("]}\n");
     out
+}
+
+/// [`glintdiff_core::providers::sample_discussion_context`] with its threads on the file in
+/// the pane: the first two on its first changed lines, the outdated one where it was, and one
+/// more on the file as a whole. The conversation could not be read this time, so the PR tab
+/// says so.
+fn github_scene_context(model: &AppModel) -> glintdiff_core::providers::ExternalReviewContext {
+    let mut context = glintdiff_core::providers::sample_discussion_context();
+    let Some(focused) = &model.focused else {
+        return context;
+    };
+    let path = focused.stat.path.clone();
+    let changed: Vec<u32> = focused
+        .diff
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .filter(|l| l.kind == glintdiff_core::diff::DiffLineKind::Added)
+        .filter_map(|l| l.new_line)
+        .collect();
+    if let Some(pr) = &mut context.pull_request {
+        for (index, thread) in pr.threads.iter_mut().enumerate() {
+            thread.path = path.clone();
+            if !thread.is_outdated {
+                thread.line = changed.get(index * 3).or(changed.first()).copied();
+            }
+        }
+        let mut file_thread = pr.threads[0].clone();
+        file_thread.id = "t4".into();
+        file_thread.line = None;
+        file_thread.is_resolved = false;
+        file_thread.comments.truncate(1);
+        if let Some(first) = file_thread.comments.first_mut() {
+            first.id = "t4-1".into();
+            first.author = "maintainer".into();
+            first.body = "Worth a note in the changelog.".into();
+        }
+        pr.threads.push(file_thread);
+        pr.discussion.unread.conversation = true;
+        pr.discussion.kept_earlier = true;
+    }
+    context
 }

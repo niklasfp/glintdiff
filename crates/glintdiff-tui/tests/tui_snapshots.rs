@@ -9653,7 +9653,8 @@ fn enter_on_a_pull_request_thread_goes_where_it_maps_and_says_why_not() {
     let dir = setup_comment_jump_repo();
     let (mut ws, mut model) = preview_model(&dir);
     let thread = |path: &str, line: Option<u32>, side: DiffSide| PrReviewThread {
-        id: format!("PRRT_{path}"),
+        // The host's ids are unique: a jump finds its thread by it.
+        id: format!("PRRT_{path}_{line:?}"),
         path: path.into(),
         line,
         side,
@@ -9725,9 +9726,16 @@ fn enter_on_a_pull_request_thread_goes_where_it_maps_and_says_why_not() {
     enter_on(&mut model, &mut ws, 3);
     assert_eq!(model.focused_path.as_deref(), Some("other.txt"));
 
-    // An outdated thread goes to the line it was written on.
+    // An outdated thread without its hunk to compare: not put on the line it was written on,
+    // and the status line says why.
+    model.highlighted_line = None;
     enter_on(&mut model, &mut ws, 4);
-    assert_eq!(at(&model), ("notes.txt".to_string(), DiffSide::Old, 10));
+    assert_eq!(model.focused_path.as_deref(), Some("notes.txt"));
+    assert!(model.highlighted_line.is_none());
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::review_threads::Unplaced::Outdated.sentence())
+    );
 
     // A citation of a line the file does not have, while the file is open in Source view:
     // said there too, and the cursor stays.
@@ -11251,4 +11259,493 @@ fn the_wheel_over_the_preview_scrolls_it() {
     );
     let _ = wheel(&mut model, inside, false);
     assert_eq!(model.preview.scroll, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The review threads of the pull request on GitHub, next to the reviewer's own comments.
+// ---------------------------------------------------------------------------------------------
+
+/// A thread from GitHub with one comment.
+fn gh_thread(
+    id: &str,
+    path: &str,
+    line: Option<u32>,
+    author: &str,
+    body: &str,
+) -> glintdiff_core::providers::PrReviewThread {
+    use glintdiff_core::providers::{PrReviewThread, PrThreadComment};
+    PrReviewThread {
+        id: id.into(),
+        path: path.into(),
+        line,
+        side: glintdiff_core::store::DiffSide::New,
+        comments: vec![PrThreadComment {
+            id: format!("{id}-c1"),
+            author: author.into(),
+            body: body.into(),
+            created_at: chrono::Utc::now(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// The pull request of the branch of `setup_comment_jump_repo`, with `threads`, cached for the
+/// review as a sync would leave it.
+fn cache_github_pr(ws: &ReviewWorkspace, threads: Vec<glintdiff_core::providers::PrReviewThread>) {
+    ws.store
+        .upsert_pr_cache(
+            ws.session.id,
+            &PullRequestInfo {
+                provider: "github".into(),
+                number: 7,
+                url: "https://github.com/acme/platform/pull/7".into(),
+                title: "PROJ-7: Notes".into(),
+                base_ref: "main".into(),
+                head_ref: "feature/proj-109-jump".into(),
+                state: "open".into(),
+                threads,
+                fetched_at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+/// The diff rows of the thread cards, as (thread id, the index of its heading).
+fn thread_headings(model: &AppModel) -> Vec<(String, usize)> {
+    let threads = &model.external.pull_request.as_ref().unwrap().threads;
+    model
+        .diff_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| match row {
+            DiffVisualRow::ThreadHeading { thread, .. } => Some((threads[*thread].id.clone(), i)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The index of the diff row that shows line `line` of the new side.
+fn new_line_row(model: &AppModel, line: u32) -> usize {
+    model
+        .diff_rows
+        .iter()
+        .position(|row| match row {
+            DiffVisualRow::SplitRow { row, .. } => {
+                row.right.as_ref().and_then(|l| l.new_line) == Some(line)
+            }
+            DiffVisualRow::UnifiedLine { line: l, .. } => l.new_line == Some(line),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("line {line} is not in the diff"))
+}
+
+#[test]
+fn github_threads_are_cards_under_their_line_or_at_the_top_with_the_reason() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_comment_jump_repo();
+    let outdated = glintdiff_core::providers::PrReviewThread {
+        is_outdated: true,
+        original_line: Some(20),
+        ..gh_thread("t-old", "notes.txt", None, "carol", "Old remark.")
+    };
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        cache_github_pr(
+            &ws,
+            vec![
+                gh_thread("t-line", "notes.txt", Some(10), "alice", "Rename **this**."),
+                gh_thread("t-file", "notes.txt", None, "bob", "About the file."),
+                gh_thread("t-gone", "notes.txt", Some(30), "dave", "Not shown here."),
+                outdated,
+            ],
+        );
+    }
+    let (mut ws, mut model) = preview_model(&dir);
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+    model.inspector_open = false;
+    model.diff_scroll = 0;
+
+    let headings = thread_headings(&model);
+    let at = |id: &str| headings.iter().find(|(t, _)| t == id).unwrap().1;
+    // The card on a line is under that line; the others come before the first hunk.
+    let first_line = new_line_row(&model, 7);
+    assert!(at("t-line") > new_line_row(&model, 10), "{headings:?}");
+    assert!(at("t-line") < new_line_row(&model, 11), "{headings:?}");
+    for id in ["t-file", "t-gone", "t-old"] {
+        assert!(at(id) < first_line, "{id} {headings:?}");
+    }
+
+    let screen = render_to_string(&mut model, 156, 60);
+    assert!(screen.contains("GitHub @alice"), "{screen}");
+    assert!(screen.contains("Rename this."), "{screen}");
+    assert!(screen.contains("About the file."), "{screen}");
+    assert!(
+        screen.contains(review_threads_sentence::NOT_IN_DIFF),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Outdated: the line it was written on"),
+        "{screen}"
+    );
+    // The outdated card starts folded to its heading, which says what it holds.
+    let old_row = screen.lines().find(|l| l.contains("@carol")).unwrap();
+    assert!(old_row.contains("outdated"), "{old_row}");
+    assert!(old_row.contains(" · 1 comment — Old remark."), "{old_row}");
+    assert_eq!(screen.matches("Old remark.").count(), 1, "{screen}");
+
+    // `z` on a card opens and folds it; the choice is kept in memory only.
+    model.focus = FocusPane::Diff;
+    model.diff_cursor = at("t-old");
+    press(&mut model, &mut ws, KeyCode::Char('z'));
+    let screen = render_to_string(&mut model, 156, 60);
+    assert_eq!(screen.matches("Old remark.").count(), 1, "{screen}");
+    assert!(
+        !screen
+            .lines()
+            .any(|l| l.contains("@carol") && l.contains("Old remark.")),
+        "the open card has its body below the heading:\n{screen}"
+    );
+    let line_card = thread_headings(&model)
+        .into_iter()
+        .find(|(t, _)| t == "t-line")
+        .unwrap()
+        .1;
+    model.diff_cursor = line_card;
+    press(&mut model, &mut ws, KeyCode::Char('z'));
+    let screen = render_to_string(&mut model, 156, 60);
+    assert!(
+        screen
+            .lines()
+            .any(|l| l.contains("@alice") && l.contains(" · 1 comment — Rename **this**.")),
+        "{screen}"
+    );
+}
+
+/// The sentences of `glintdiff_core::review_threads::Unplaced`, as the tests read them.
+mod review_threads_sentence {
+    pub const NOT_IN_DIFF: &str = "Its line is not part of the diff.";
+}
+
+#[test]
+fn a_thread_that_opens_with_a_published_comment_shows_only_its_replies() {
+    use glintdiff_core::providers::PrThreadComment;
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment, PublishedComment};
+
+    let dir = setup_comment_jump_repo();
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let published = |line: u32, body: &str| {
+            let comment = ws
+                .store
+                .add_comment(&NewComment {
+                    session_id: ws.session.id,
+                    path: Some("notes.txt".into()),
+                    anchor_kind: AnchorKind::Line,
+                    side: DiffSide::New,
+                    start_line: Some(line),
+                    end_line: Some(line),
+                    hunk_hash: None,
+                    label: "comment".into(),
+                    blocking: false,
+                    body: body.into(),
+                    snippet: None,
+                })
+                .unwrap();
+            ws.store
+                .mark_comments_published(
+                    &[PublishedComment::from(&comment)],
+                    "https://github.com/acme/platform/pull/7#pullrequestreview-55",
+                )
+                .unwrap();
+        };
+        published(10, "Rename this.");
+        published(40, "Check 40.");
+        let copy = |id: &str, line: u32, body: &str| {
+            let mut thread = gh_thread(id, "notes.txt", Some(line), "me", body);
+            thread.comments[0].review_id = Some(55);
+            thread
+        };
+        let mut answered = copy("t-answered", 10, "Rename this.");
+        answered.comments.push(PrThreadComment {
+            id: "t-answered-c2".into(),
+            author: "alice".into(),
+            body: "Done in the next commit.".into(),
+            created_at: chrono::Utc::now(),
+            ..Default::default()
+        });
+        cache_github_pr(&ws, vec![answered, copy("t-copy", 40, "Check 40.")]);
+    }
+    let (mut ws, mut model) = preview_model(&dir);
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+    model.inspector_open = false;
+
+    // The copy with nothing more is the local card alone; the answered one shows the reply.
+    let headings = thread_headings(&model);
+    assert_eq!(
+        headings.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+        ["t-answered"]
+    );
+    let screen = render_to_string(&mut model, 156, 60);
+    assert_eq!(screen.matches("Rename this.").count(), 1, "{screen}");
+    assert_eq!(screen.matches("Check 40.").count(), 1, "{screen}");
+    assert!(screen.contains("reply by @alice"), "{screen}");
+    assert!(screen.contains("Done in the next commit."), "{screen}");
+    // The Comments tab lists the published comment once, as the reviewer's.
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    assert_eq!(model.comment_tab_items().len(), 3);
+}
+
+#[test]
+fn the_comments_tab_filters_with_h_and_a_click_and_keeps_its_cursor_through_a_reload() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::review_threads::{CommentFilter, CommentKey};
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let dir = setup_comment_jump_repo();
+    let add_local = |ws: &ReviewWorkspace, line: u32, body: &str| {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("notes.txt".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(line),
+                end_line: Some(line),
+                hunk_hash: None,
+                label: "nit".into(),
+                blocking: false,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap();
+    };
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        add_local(&ws, 40, "Mine on 40.");
+        cache_github_pr(
+            &ws,
+            vec![
+                gh_thread("t-a", "notes.txt", Some(10), "alice", "From Alice."),
+                gh_thread("t-b", "other.txt", Some(5), "bob", "From Bob."),
+            ],
+        );
+    }
+    let (mut ws, mut model) = preview_model(&dir);
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.focus = FocusPane::Inspector;
+
+    let screen = render_to_string(&mut model, 156, 40);
+    assert!(screen.contains(" All "), "{screen}");
+    // How many there are, said only where the whole of it fits.
+    assert!(!screen.contains(" 1 + 2"), "{screen}");
+    let wide = render_to_string(&mut model, 260, 40);
+    assert!(wide.contains("1 + 2 GitHub"), "{wide}");
+    assert!(screen.contains("From Alice."), "{screen}");
+    assert!(screen.contains("Mine on 40."), "{screen}");
+
+    // `H` cycles: yours only, GitHub's only, all again. The diff keeps showing every card.
+    let panel = |model: &mut AppModel| {
+        let screen = render_to_string(model, 156, 40);
+        let x = usize::from(cell_of(&screen, "Side panel", None).0);
+        screen
+            .lines()
+            .map(|l| l.chars().skip(x).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    press(&mut model, &mut ws, KeyCode::Char('H'));
+    assert_eq!(model.comment_filter, CommentFilter::Mine);
+    let shown = panel(&mut model);
+    assert!(shown.contains("Mine on 40."), "{shown}");
+    assert!(!shown.contains("From Alice."), "{shown}");
+    assert!(render_to_string(&mut model, 156, 40).contains("From Alice."));
+    press(&mut model, &mut ws, KeyCode::Char('H'));
+    assert_eq!(model.comment_filter, CommentFilter::GitHub);
+    let shown = panel(&mut model);
+    assert!(!shown.contains("Mine on 40."), "{shown}");
+    assert!(shown.contains("From Bob."), "{shown}");
+    press(&mut model, &mut ws, KeyCode::Char('H'));
+    assert_eq!(model.comment_filter, CommentFilter::All);
+
+    // A click on a filter's label picks it.
+    let screen = render_to_string(&mut model, 156, 40);
+    let _ = click(&mut model, cell_of(&screen, " GitHub ", Some(" Mine ")));
+    assert_eq!(model.comment_filter, CommentFilter::GitHub);
+    let _ = click(&mut model, cell_of(&screen, " All ", Some(" Mine ")));
+    assert_eq!(model.comment_filter, CommentFilter::All);
+
+    // `H` is the filter only while the Comments tab shows.
+    model.inspector_tab = InspectorTab::PrAndIssues;
+    press(&mut model, &mut ws, KeyCode::Char('H'));
+    assert_eq!(model.comment_filter, CommentFilter::All);
+    model.inspector_tab = InspectorTab::Comments;
+
+    // The cursor is on a thread, and stays on it when a comment before it arrives.
+    let bob = model
+        .comment_tab_items()
+        .iter()
+        .position(|item| matches!(item, glintdiff_core::review_threads::CommentItem::GitHub(s) if s.thread.id == "t-b"))
+        .unwrap();
+    model.inspector_cursor = bob;
+    add_local(&ws, 10, "Another of mine.");
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.all_comments.len(), 2);
+    assert_eq!(model.inspector_cursor, bob + 1);
+    assert_eq!(
+        model.comment_tab_cursor_key(),
+        Some(CommentKey::GitHub("t-b".into()))
+    );
+
+    // A filter that leaves nothing says so.
+    let _ = update(&mut model, Msg::SetCommentFilter(CommentFilter::Mine));
+    ws.store
+        .delete_comment(model.all_comments[0].id)
+        .and_then(|_| ws.store.delete_comment(model.all_comments[1].id))
+        .unwrap();
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let shown = panel(&mut model);
+    assert!(shown.contains("None of the"), "{shown}");
+}
+
+#[test]
+fn enter_on_a_github_entry_goes_to_its_thread_and_r_says_it_is_on_github() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::review_threads::ON_GITHUB_MESSAGE;
+
+    let dir = setup_comment_jump_repo();
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        cache_github_pr(
+            &ws,
+            vec![
+                gh_thread("t-other", "other.txt", Some(5), "alice", "On other."),
+                gh_thread("t-far", "notes.txt", Some(25), "bob", "Far from a hunk."),
+            ],
+        );
+    }
+    let (mut ws, mut model) = preview_model(&dir);
+    focus_changed_file(&mut model, &mut ws, "notes.txt");
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    let enter_on = |model: &mut AppModel, ws: &mut ReviewWorkspace, id: &str| {
+        model.focus = FocusPane::Inspector;
+        model.inspector_cursor = model
+            .comment_tab_items()
+            .iter()
+            .position(|item| matches!(item, glintdiff_core::review_threads::CommentItem::GitHub(s) if s.thread.id == id))
+            .unwrap();
+        press(model, ws, KeyCode::Enter);
+    };
+
+    // In another file: that file opens on the thread's line.
+    enter_on(&mut model, &mut ws, "t-other");
+    assert_eq!(model.focused_path.as_deref(), Some("other.txt"));
+    assert_eq!(
+        model.highlighted_line.clone().map(|(p, l, _)| (p, l)),
+        Some(("other.txt".to_string(), 5))
+    );
+
+    // A line outside the hunks: the file is shown whole, and the jump lands on it.
+    enter_on(&mut model, &mut ws, "t-far");
+    assert_eq!(model.focused_path.as_deref(), Some("notes.txt"));
+    assert_eq!(
+        model.highlighted_line.clone().map(|(p, l, _)| (p, l)),
+        Some(("notes.txt".to_string(), 25))
+    );
+    assert!(model.pending_thread.is_none());
+
+    // Resolving, reopening and editing belong to GitHub.
+    for key in ['R', 'o', 'U'] {
+        model.status_message = None;
+        model.focus = FocusPane::Inspector;
+        press(&mut model, &mut ws, KeyCode::Char(key));
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(ON_GITHUB_MESSAGE),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn the_pr_tab_lists_the_discussion_and_says_what_could_not_be_read() {
+    use glintdiff_core::providers::{PrReviewSummary, PrThreadComment, ReviewState};
+
+    let dir = setup_comment_jump_repo();
+    let (mut ws, mut model) = preview_model(&dir);
+    let now = chrono::Utc::now();
+    let mut context = model.external.clone();
+    let mut pr = PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        url: "https://github.com/acme/platform/pull/7".into(),
+        title: "PROJ-7: Notes".into(),
+        base_ref: "main".into(),
+        head_ref: "feature/proj-109-jump".into(),
+        state: "open".into(),
+        threads: vec![gh_thread(
+            "t-a",
+            "notes.txt",
+            Some(10),
+            "alice",
+            "A remark.",
+        )],
+        fetched_at: now,
+        ..Default::default()
+    };
+    pr.discussion.reviews.push(PrReviewSummary {
+        id: "R1".into(),
+        author: "bob".into(),
+        state: ReviewState::ChangesRequested,
+        body: "Please split the **notes**.".into(),
+        submitted_at: now - chrono::Duration::hours(2),
+        url: Some("https://github.com/acme/platform/pull/7#pullrequestreview-1".into()),
+    });
+    pr.discussion.conversation.push(PrThreadComment {
+        id: "IC1".into(),
+        author: "carol".into(),
+        body: "Looks good otherwise.".into(),
+        created_at: now - chrono::Duration::hours(1),
+        url: None,
+        ..Default::default()
+    });
+    pr.discussion.unread.conversation = true;
+    pr.discussion.kept_earlier = true;
+    context.pull_request = Some(pr);
+    model.set_external(context);
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::PrAndIssues;
+    model.focus = FocusPane::Inspector;
+
+    let screen = render_to_string(&mut model, 200, 50);
+    assert!(
+        screen.contains("Could not read the conversation"),
+        "{screen}"
+    );
+    assert!(screen.contains("notes.txt:10"), "{screen}");
+    assert!(screen.contains("Discussion (2)"), "{screen}");
+    let bob = screen.lines().position(|l| l.contains("@bob")).unwrap();
+    let carol = screen.lines().position(|l| l.contains("@carol")).unwrap();
+    assert!(bob < carol, "in time order:\n{screen}");
+    assert!(screen.contains("Please split the notes."), "{screen}");
+    assert!(screen.contains("Looks good otherwise."), "{screen}");
+
+    // An entry without a page says so instead of opening nothing.
+    let carol_item = (0..20).find(|&i| {
+        model.inspector_cursor = i;
+        model
+            .focused_reference()
+            .is_some_and(|(label, url)| label.contains("@carol") && url.is_none())
+    });
+    assert!(carol_item.is_some(), "{screen}");
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Enter);
+    let said = model.status_message.clone().unwrap_or_default();
+    assert!(said.ends_with("GitHub gave no link to it."), "{said}");
 }
