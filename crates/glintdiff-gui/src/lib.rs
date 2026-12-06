@@ -1840,6 +1840,11 @@ impl AppState {
         if let Some(ws) = &self.workspace {
             let _ = ws.store.resolve_comment_by_human(comment_id);
         }
+        // Offered for the thread on screen, before the reload replaces what is shown.
+        self.follow_published_comment(
+            comment_id,
+            glintdiff_core::thread_actions::ThreadAction::Resolve,
+        );
         self.refresh_entries();
         if let Some(path) = self.selected_path.clone() {
             self.select_file(&path);
@@ -1854,6 +1859,11 @@ impl AppState {
         if let Some(ws) = &self.workspace {
             let _ = ws.store.reopen_comment(comment_id);
         }
+        // Offered for the thread on screen, before the reload replaces what is shown.
+        self.follow_published_comment(
+            comment_id,
+            glintdiff_core::thread_actions::ThreadAction::Reopen,
+        );
         self.refresh_entries();
         if let Some(path) = self.selected_path.clone() {
             self.select_file(&path);
@@ -3252,7 +3262,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.fold_cursor_comment();
                 return true;
             }
-            "c" if s.cursor_thread().is_some() => {
+            "c" if s.cursor_replies_on_github() => {
                 s.reply_to_cursor_thread();
                 if s.thread_dialog.is_some() {
                     tx.focus_when_shown(thread_actions_ui::THREAD_REPLY_INPUT_KEY, false);
@@ -3573,6 +3583,96 @@ fn github_scene_context(s: &AppState) -> ExternalReviewContext {
     context
 }
 
+/// The id of the published comment of the `comment-published` scene, made in memory only.
+const SCENE_PUBLISHED_COMMENT_ID: i64 = -2;
+
+/// A comment published to GitHub on the first changed line of the file in the pane, made in
+/// memory (a scene never writes to the store of the repository it renders), and the thread a
+/// sync read its copy into; the Comments tab has the keyboard and its cursor on the comment.
+fn published_comment_scene(s: &mut AppState) {
+    let mut context = github_scene_context(s);
+    s.clock = discussion_clock(&context);
+    let Some(focused) = &s.focused else {
+        s.set_external(context);
+        return;
+    };
+    let (side, line) = first_changed_line_cursor(focused)
+        .map_or((DiffSide::New, 1), |(side, line, _)| (side, line));
+    let path = focused.stat.path.clone();
+    let at = context
+        .pull_request
+        .as_ref()
+        .map(|pr| pr.fetched_at)
+        .unwrap_or_default();
+    let comment = ReviewComment {
+        id: SCENE_PUBLISHED_COMMENT_ID,
+        session_id: 0,
+        path: Some(path.clone()),
+        anchor_kind: AnchorKind::Line,
+        side,
+        start_line: Some(line),
+        end_line: Some(line),
+        hunk_hash: None,
+        label: "question".into(),
+        blocking: false,
+        state: glintdiff_core::store::CommentState::Open,
+        body: "Should this be configurable?".to_string(),
+        snippet: None,
+        github_comment_id: Some(
+            "https://github.com/acme/platform/pull/7#pullrequestreview-55".to_string(),
+        ),
+        created_at: at,
+        updated_at: at,
+        edited_at: None,
+        fold: Default::default(),
+        replies: Vec::new(),
+    };
+    if let Some(pr) = &mut context.pull_request {
+        pr.threads.push(glintdiff_core::providers::PrReviewThread {
+            id: "t-published".into(),
+            path,
+            line: Some(line),
+            original_line: Some(line),
+            side,
+            viewer_can_resolve: true,
+            comments: vec![glintdiff_core::providers::PrThreadComment {
+                id: "t-published-1".into(),
+                author: "reviewer".into(),
+                body: s
+                    .comment_labels
+                    .written(&comment.label, comment.blocking, &comment.body),
+                created_at: at,
+                url: Some("https://github.com/acme/platform/pull/7#discussion_r55".into()),
+                review_id: Some(55),
+            }],
+            ..Default::default()
+        });
+    }
+    // The Comments tab lists the review's comments, the diff those of the file in the pane.
+    if let Some(focused) = &mut s.focused
+        && !focused.comments.iter().any(|c| c.id == comment.id)
+    {
+        focused.comments.push(comment.clone());
+    }
+    if !s.all_comments.iter().any(|c| c.id == comment.id) {
+        s.all_comments.insert(0, comment);
+    }
+    s.main_rows_changed();
+    s.set_external(context);
+    s.comment_filter = glintdiff_core::review_threads::CommentFilter::Mine;
+    s.comment_cursor = Some(CommentKey::Local(SCENE_PUBLISHED_COMMENT_ID));
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::Comments;
+    s.focus = FocusPane::Inspector;
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+}
+
 /// A clock that stands at the time the canned discussion was read, so its times read the
 /// same in every render.
 fn discussion_clock(context: &ExternalReviewContext) -> glintdiff_core::comment_time::Clock {
@@ -3889,6 +3989,11 @@ pub const SCENES: &[SceneDef] = &[
         s.thread_reply
             .insert("Fixed in the next commit: the token now expires after 15 minutes.");
         s.pending_focus = None;
+    }),
+    ("comment-published", |s| {
+        // A comment published to GitHub, whose copy a sync read into a thread there: its card
+        // in the Comments tab links to it and replies in that thread.
+        published_comment_scene(s);
     }),
     ("pr-discussion", |s| {
         // A canned pull request with review summaries, a conversation comment and threads, of

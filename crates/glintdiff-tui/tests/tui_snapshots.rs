@@ -12368,3 +12368,265 @@ fn a_preview_hides_the_thread_cards_from_the_keys_of_the_diff() {
         Overlay::ThreadActionConfirm { .. }
     ));
 }
+
+/// A review with two comments published to GitHub, `Check 40.`, whose copy a sync read into
+/// thread `t-copy`, and `Rename this.`, whose thread has not been read, and `Local only.`,
+/// never published. The Comments tab has the keyboard, its cursor on the comment `body`.
+fn published_comment_model(body: &str) -> (tempfile::TempDir, ReviewWorkspace, AppModel, i64) {
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment, PublishedComment};
+
+    let dir = setup_comment_jump_repo();
+    {
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let add = |line: u32, text: &str| {
+            ws.store
+                .add_comment(&NewComment {
+                    session_id: ws.session.id,
+                    path: Some("notes.txt".into()),
+                    anchor_kind: AnchorKind::Line,
+                    side: DiffSide::New,
+                    start_line: Some(line),
+                    end_line: Some(line),
+                    hunk_hash: None,
+                    label: "comment".into(),
+                    blocking: false,
+                    body: text.into(),
+                    snippet: None,
+                })
+                .unwrap()
+        };
+        // One that was never published.
+        add(40, "Local only.");
+        for (line, text) in [(10, "Rename this."), (40, "Check 40.")] {
+            let comment = ws
+                .store
+                .add_comment(&NewComment {
+                    session_id: ws.session.id,
+                    path: Some("notes.txt".into()),
+                    anchor_kind: AnchorKind::Line,
+                    side: DiffSide::New,
+                    start_line: Some(line),
+                    end_line: Some(line),
+                    hunk_hash: None,
+                    label: "comment".into(),
+                    blocking: false,
+                    body: text.into(),
+                    snippet: None,
+                })
+                .unwrap();
+            ws.store
+                .mark_comments_published(
+                    &[PublishedComment::from(&comment)],
+                    "https://github.com/acme/platform/pull/7#pullrequestreview-55",
+                )
+                .unwrap();
+        }
+        let mut copy = gh_thread("t-copy", "notes.txt", Some(40), "me", "Check 40.");
+        copy.comments[0].review_id = Some(55);
+        copy.comments[0].url =
+            Some("https://github.com/acme/platform/pull/7#discussion_r40".into());
+        copy.viewer_can_resolve = true;
+        cache_github_pr(&ws, vec![copy]);
+    }
+    let (ws, mut model) = preview_model(&dir);
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.focus = FocusPane::Inspector;
+    let id = model
+        .all_comments
+        .iter()
+        .find(|c| c.body == body)
+        .map(|c| c.id)
+        .unwrap();
+    model.inspector_cursor = model
+        .comment_tab_items()
+        .iter()
+        .position(|item| {
+            matches!(item, glintdiff_core::review_threads::CommentItem::Local(i)
+                if model.all_comments[*i].id == id)
+        })
+        .unwrap();
+    (dir, ws, model, id)
+}
+
+#[test]
+fn a_published_comment_is_replied_to_resolved_and_linked_on_github() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::thread_actions::ThreadAction;
+
+    let (_dir, _ws, mut model, id) = published_comment_model("Check 40.");
+    // `c` replies in the thread its copy is in, not with a new comment here.
+    assert!(key_effects(&mut model, KeyCode::Char('c')).is_empty());
+    assert!(
+        matches!(&model.overlay, Overlay::ThreadReply { thread_id, .. } if thread_id == "t-copy"),
+        "{:?}",
+        model.overlay
+    );
+    key_effects(&mut model, KeyCode::Esc);
+    // `y` copies its link on GitHub.
+    assert_eq!(
+        key_effects(&mut model, KeyCode::Char('y')),
+        vec![Effect::CopyText(
+            "https://github.com/acme/platform/pull/7#discussion_r40".into()
+        )]
+    );
+    // `R` resolves it here, and asks to resolve its thread on GitHub too.
+    assert_eq!(
+        key_effects(&mut model, KeyCode::Char('R')),
+        vec![Effect::ResolveComment { comment_id: id }]
+    );
+    let Overlay::ThreadActionConfirm { pending, sentence } = &model.overlay else {
+        panic!("{:?}", model.overlay);
+    };
+    assert_eq!(pending.thread_id, "t-copy");
+    assert_eq!(pending.action, ThreadAction::Resolve);
+    assert!(sentence.contains("notes.txt:40"), "{sentence}");
+    // `n` leaves GitHub alone; the comment stays resolved here.
+    key_effects(&mut model, KeyCode::Char('n'));
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(model.thread_actions.running().is_none());
+}
+
+#[test]
+fn a_published_comment_whose_thread_was_not_read_says_to_sync() {
+    use crossterm::event::KeyCode;
+
+    let (_dir, _ws, mut model, id) = published_comment_model("Rename this.");
+    assert!(key_effects(&mut model, KeyCode::Char('c')).is_empty());
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::review_threads::PUBLISHED_NOT_SYNCED_MESSAGE)
+    );
+    // Its review's page is the link until then.
+    assert_eq!(
+        key_effects(&mut model, KeyCode::Char('y')),
+        vec![Effect::CopyText(
+            "https://github.com/acme/platform/pull/7#pullrequestreview-55".into()
+        )]
+    );
+    assert_eq!(
+        key_effects(&mut model, KeyCode::Char('R')),
+        vec![Effect::ResolveComment { comment_id: id }]
+    );
+    assert_eq!(model.overlay, Overlay::None);
+    let said = model.status_message.clone().unwrap_or_default();
+    assert!(said.starts_with("Resolved here."), "{said}");
+}
+
+/// The diff row of the card of comment `id`, with the diff cursor on it.
+fn cursor_on_card(model: &mut AppModel, ws: &mut ReviewWorkspace, id: i64) {
+    focus_changed_file(model, ws, "notes.txt");
+    model.focus = FocusPane::Diff;
+    model.diff_cursor = model
+        .diff_rows
+        .iter()
+        .position(|row| matches!(row, DiffVisualRow::InlineComment { comment } if comment.id == id))
+        .unwrap();
+}
+
+#[test]
+fn r_and_o_on_a_published_card_in_the_diff_also_act_on_github() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::thread_actions::ThreadAction;
+
+    let (_dir, mut ws, mut model, id) = published_comment_model("Check 40.");
+    cursor_on_card(&mut model, &mut ws, id);
+    assert_eq!(
+        key_effects(&mut model, KeyCode::Char('R')),
+        vec![Effect::ResolveComment { comment_id: id }]
+    );
+    let Overlay::ThreadActionConfirm { pending, .. } = &model.overlay else {
+        panic!("{:?}", model.overlay);
+    };
+    assert_eq!(pending.thread_id, "t-copy");
+    assert_eq!(pending.action, ThreadAction::Resolve);
+    key_effects(&mut model, KeyCode::Esc);
+
+    // A comment that was never published keeps `R` to the Comments tab.
+    let (_dir, mut ws, mut model, local) = published_comment_model("Local only.");
+    cursor_on_card(&mut model, &mut ws, local);
+    assert!(key_effects(&mut model, KeyCode::Char('R')).is_empty());
+    assert_eq!(model.overlay, Overlay::None);
+}
+
+#[test]
+fn a_published_comment_resolved_before_the_sync_is_resolved_on_github_by_r_again() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::thread_actions::ThreadAction;
+
+    let (_dir, _ws, mut model, id) = published_comment_model("Check 40.");
+    // Resolved here already; its thread on GitHub, read since, is still open.
+    for c in &mut model.all_comments {
+        if c.id == id {
+            c.state = glintdiff_core::store::CommentState::Resolved;
+        }
+    }
+    assert!(key_effects(&mut model, KeyCode::Char('R')).is_empty());
+    let Overlay::ThreadActionConfirm { pending, .. } = &model.overlay else {
+        panic!("{:?}", model.overlay);
+    };
+    assert_eq!(pending.action, ThreadAction::Resolve);
+    key_effects(&mut model, KeyCode::Esc);
+
+    // Resolved on both sides: `o` reopens it here and asks to reopen it on GitHub.
+    let pr = model.external.pull_request.as_mut().unwrap();
+    pr.threads[0].is_resolved = true;
+    pr.threads[0].viewer_can_unresolve = true;
+    assert_eq!(
+        key_effects(&mut model, KeyCode::Char('o')),
+        vec![Effect::ReopenComment { comment_id: id }]
+    );
+    let Overlay::ThreadActionConfirm { pending, .. } = &model.overlay else {
+        panic!("{:?}", model.overlay);
+    };
+    assert_eq!(pending.thread_id, "t-copy");
+    assert_eq!(pending.action, ThreadAction::Reopen);
+    // And `R` on it while GitHub has it resolved asks nothing more.
+    key_effects(&mut model, KeyCode::Esc);
+    assert!(key_effects(&mut model, KeyCode::Char('R')).is_empty());
+    assert_eq!(model.overlay, Overlay::None);
+}
+
+#[test]
+fn c_on_a_comment_that_was_never_published_writes_a_comment_here() {
+    use crossterm::event::KeyCode;
+
+    let (_dir, _ws, mut model, _id) = published_comment_model("Local only.");
+    assert!(key_effects(&mut model, KeyCode::Char('c')).is_empty());
+    assert!(
+        matches!(model.overlay, Overlay::CommentComposer { .. }),
+        "{:?}",
+        model.overlay
+    );
+}
+
+#[test]
+fn a_preview_hides_the_published_cards_from_the_keys_of_the_diff() {
+    use crossterm::event::KeyCode;
+
+    let (_dir, mut ws, mut model, id) = published_comment_model("Check 40.");
+    cursor_on_card(&mut model, &mut ws, id);
+    assert!(model.selected_published_comment().is_some());
+    model.preview.active = true;
+    assert!(model.comment_to_edit().is_none());
+    assert!(model.selected_published_comment().is_none());
+    key_effects(&mut model, KeyCode::Char('c'));
+    assert!(!matches!(model.overlay, Overlay::ThreadReply { .. }));
+    model.overlay = Overlay::None;
+    let effects = key_effects(&mut model, KeyCode::Char('y'));
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::CopyText(_))),
+        "{effects:?}"
+    );
+    key_effects(&mut model, KeyCode::Char('U'));
+    assert_ne!(
+        model.status_message.as_deref(),
+        Some(glintdiff_tui::PUBLISHED_LOCK_STATUS)
+    );
+    assert!(key_effects(&mut model, KeyCode::Char('R')).is_empty());
+    assert!(!matches!(
+        model.overlay,
+        Overlay::ThreadActionConfirm { .. }
+    ));
+}

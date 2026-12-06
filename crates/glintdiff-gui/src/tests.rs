@@ -6283,8 +6283,10 @@ fn a_click_meant_for_the_repository_before_stores_nothing_in_the_new_one() {
         s.accept_proposal(1);
         s.dismiss_proposal(1);
         s.set_issue_pin(glintdiff_core::references::IssuePin::Cleared);
+        s.reply_to_published(app_comment);
     });
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&platform)));
+    assert!(rt.state.thread_dialog.is_none());
     assert_eq!(comment_state(&rt.state), CommentState::Open);
     assert_eq!(
         rt.state.status_message.as_deref(),
@@ -13232,6 +13234,45 @@ fn toggling_diff_and_source_twice_before_the_answer_goes_back() {
 }
 
 #[test]
+fn a_published_comment_is_not_taken_to_github_while_the_review_reloads() {
+    use glintdiff_core::thread_actions::ThreadAction;
+
+    let fx = create_fixture();
+    let mut state = background_state(&fx);
+    let cid = store_file_comment(&state, PRICING, "Round the totals");
+    {
+        let ws = state.workspace.as_ref().unwrap();
+        let comments = ws.store.list_comments(ws.session.id, None).unwrap();
+        let comment = comments.iter().find(|c| c.id == cid).unwrap();
+        ws.store
+            .mark_comments_published(
+                &[comment.into()],
+                "https://github.com/acme/platform/pull/7#pullrequestreview-55",
+            )
+            .unwrap();
+        state.all_comments = ws.store.list_comments(ws.session.id, None).unwrap();
+    }
+
+    state.reload_repo();
+    assert!(state.is_reloading());
+    state.reply_to_published(cid);
+    assert!(state.thread_dialog.is_none());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("The review is being reloaded. Change the thread when it is done.")
+    );
+    state.follow_published_comment(cid, ThreadAction::Resolve);
+    assert!(state.thread_dialog.is_none());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(
+            "Done here. The review is being reloaded: do it again when it is done to do the \
+             same on GitHub."
+        )
+    );
+}
+
+#[test]
 fn the_change_list_asked_for_during_a_reload_comes_with_the_reload() {
     let fx = create_fixture();
     let mut state = background_state(&fx);
@@ -18389,4 +18430,127 @@ fn another_branch_checked_out_under_the_app_closes_the_thread_dialog() {
         rt.state.thread_reply.text, "",
         "a reply of the review left behind"
     );
+}
+
+#[test]
+fn a_published_comment_is_replied_to_and_resolved_on_github_in_its_thread() {
+    use crate::thread_actions_ui::ThreadDialog;
+    use glintdiff_core::providers::{PrReviewThread, PrThreadComment};
+    use glintdiff_core::thread_actions::ThreadAction;
+
+    let fx = create_rows_fixture(0);
+    let (mut rt, ids) = comment_jump_runtime(&fx);
+    let id = ids.long_800;
+    {
+        let ws = rt.state.workspace.as_ref().unwrap();
+        let comment = ws
+            .store
+            .list_comments(ws.session.id, None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap();
+        ws.store
+            .mark_comments_published(
+                &[(&comment).into()],
+                "https://github.com/acme/platform/pull/7#pullrequestreview-55",
+            )
+            .unwrap();
+    }
+    rt.update(|s, _| s.refresh_entries());
+    settle_frames(&mut rt);
+    let mut context = github_threads_context(&rt);
+    let written = {
+        let c = rt.state.all_comments.iter().find(|c| c.id == id).unwrap();
+        assert!(c.github_comment_id.is_some());
+        rt.state
+            .comment_labels
+            .written(&c.label, c.blocking, &c.body)
+    };
+    let copy = PrReviewThread {
+        id: "gh-copy".into(),
+        path: LONG.into(),
+        line: Some(800),
+        original_line: Some(800),
+        side: DiffSide::New,
+        viewer_can_resolve: true,
+        comments: vec![PrThreadComment {
+            id: "gh-copy-1".into(),
+            author: "me".into(),
+            body: written,
+            created_at: chrono::Utc::now(),
+            url: Some("https://github.com/acme/platform/pull/7#discussion_r800".into()),
+            review_id: Some(55),
+        }],
+        ..Default::default()
+    };
+    // Before a sync has read its thread, a reply says to sync first.
+    rt.update(|s, _| {
+        s.inspector_open = true;
+        s.inspector_tab = crate::InspectorTab::Comments;
+        s.comment_filter = glintdiff_core::review_threads::CommentFilter::Mine;
+        s.comment_cursor = Some(CommentKey::Local(id));
+    });
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    rest(&mut rt);
+    text_key(&mut rt, "c");
+    assert!(rt.state.thread_dialog.is_none());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::review_threads::PUBLISHED_NOT_SYNCED_MESSAGE)
+    );
+
+    // Read: its copy is not shown as a thread of its own, and its card replies there.
+    // Stored as a sync leaves it, so the reload after a resolve reads it back.
+    context.pull_request.as_mut().unwrap().threads.push(copy);
+    {
+        let ws = rt.state.workspace.as_ref().unwrap();
+        ws.store
+            .upsert_pr_cache(ws.session.id, context.pull_request.as_ref().unwrap())
+            .unwrap();
+    }
+    rt.update(|s, _| s.set_external(context));
+    rest(&mut rt);
+    assert!(rt.find("thread-card-gh-copy").is_none());
+    text_key(&mut rt, "c");
+    assert!(
+        matches!(&rt.state.thread_dialog, Some(ThreadDialog::Reply { thread_id }) if thread_id == "gh-copy"),
+        "{:?} {:?}",
+        rt.state.thread_dialog,
+        rt.state.status_message
+    );
+    press(&mut rt, Key::Escape, plain());
+    assert!(rt.state.thread_dialog.is_none());
+    // The card's button does the same; the cursor moving onto the card shows it.
+    text_key(&mut rt, "k");
+    text_key(&mut rt, "j");
+    rest(&mut rt);
+    assert_eq!(rt.state.comment_cursor, Some(CommentKey::Local(id)));
+    click(&mut rt, &format!("published-reply-btn-{id}"));
+    settle_frames(&mut rt);
+    assert!(matches!(
+        &rt.state.thread_dialog,
+        Some(ThreadDialog::Reply { thread_id }) if thread_id == "gh-copy"
+    ));
+    press(&mut rt, Key::Escape, plain());
+
+    // `R` resolves it here and asks to resolve its thread on GitHub too.
+    text_key(&mut rt, "R");
+    settle_frames(&mut rt);
+    let Some(ThreadDialog::Confirm { pending, .. }) = &rt.state.thread_dialog else {
+        panic!("{:?} {:?}", rt.state.thread_dialog, rt.state.status_message);
+    };
+    assert_eq!(pending.thread_id, "gh-copy");
+    assert_eq!(pending.action, ThreadAction::Resolve);
+    assert_eq!(
+        rt.state
+            .all_comments
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .state,
+        glintdiff_core::store::CommentState::Resolved
+    );
+    press(&mut rt, Key::Escape, plain());
+    assert!(rt.state.thread_actions.running().is_none());
 }

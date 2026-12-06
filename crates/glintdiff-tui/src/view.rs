@@ -2172,12 +2172,14 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Comments tab: Enter Jump to the comment   R Resolve   o Reopen the selected comment",
                 ),
                 Line::raw(
-                    "               On a GitHub thread: c Reply   R Resolve   o Reopen on GitHub (each confirmed first)",
+                    "               GitHub thread or published comment: c Reply  R Resolve  o Reopen on GitHub, confirmed",
                 ),
                 Line::raw(
                     "               U Edit the selected comment (in the diff: the card under the cursor)",
                 ),
-                Line::raw("               z Fold or open the selected comment's card in the diff"),
+                Line::raw(
+                    "               z Fold or open the selected comment's card in the diff   y Copy its link if published",
+                ),
                 Line::raw(
                     "               H Show all comments, only yours, or only GitHub's threads (All / Mine / GitHub)",
                 ),

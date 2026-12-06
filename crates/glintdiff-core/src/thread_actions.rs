@@ -217,6 +217,17 @@ pub struct Finished {
     pub report: Option<Box<SyncReport>>,
 }
 
+/// What follows a published comment resolved or reopened here: [`ThreadActions::follow_published`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishedFollow {
+    /// The same on GitHub, to confirm.
+    Ask(PendingThreadAction),
+    /// Why it is not done on GitHub, for the status line.
+    Say(String),
+    /// The thread on GitHub is in that state already.
+    Nothing,
+}
+
 impl ThreadActions {
     /// `action` on `thread`, to confirm; refused while another is on its way, and when
     /// [`ThreadAction::refusal`] refuses it.
@@ -229,6 +240,38 @@ impl ThreadActions {
             return Err(RUNNING_MESSAGE);
         }
         PendingThreadAction::ask(thread, action)
+    }
+
+    /// A comment published to GitHub was resolved or reopened here (`action` is `Resolve` or
+    /// `Reopen`): the same on its thread there, to confirm, or the sentence that says why not.
+    /// `thread` is the thread that holds its copy, none before a sync has read it. A thread
+    /// already in that state needs nothing.
+    pub fn follow_published(
+        &self,
+        thread: Option<&PrReviewThread>,
+        action: ThreadAction,
+    ) -> PublishedFollow {
+        let here = match action {
+            ThreadAction::Resolve => "Resolved here",
+            ThreadAction::Reopen => "Reopened here",
+            ThreadAction::Reply(_) => return PublishedFollow::Nothing,
+        };
+        let Some(thread) = thread else {
+            let again = match action {
+                ThreadAction::Resolve => "resolve it again to resolve",
+                _ => "reopen it again to reopen",
+            };
+            return PublishedFollow::Say(format!(
+                "{here}. Its thread on GitHub has not been read yet: sync (S), then {again} it there too."
+            ));
+        };
+        if thread.is_resolved == matches!(action, ThreadAction::Resolve) {
+            return PublishedFollow::Nothing;
+        }
+        match self.ask(thread, action) {
+            Ok(pending) => PublishedFollow::Ask(pending),
+            Err(why) => PublishedFollow::Say(format!("{here}, not on GitHub: {why}")),
+        }
     }
 
     /// The confirmed `pending` is sent. A reply kept for its thread is in it now.
@@ -317,6 +360,53 @@ mod tests {
             viewer_can_unresolve: resolved,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_published_comment_resolved_here_is_offered_to_github() {
+        let actions = ThreadActions::default();
+        let open = thread("PRRT_1", false);
+        let resolved = thread("PRRT_2", true);
+        assert_eq!(
+            actions.follow_published(Some(&open), ThreadAction::Resolve),
+            PublishedFollow::Ask(PendingThreadAction {
+                thread_id: "PRRT_1".into(),
+                action: ThreadAction::Resolve,
+            })
+        );
+        assert!(matches!(
+            actions.follow_published(Some(&resolved), ThreadAction::Reopen),
+            PublishedFollow::Ask(_)
+        ));
+        // Already so on GitHub: nothing to ask.
+        assert_eq!(
+            actions.follow_published(Some(&resolved), ThreadAction::Resolve),
+            PublishedFollow::Nothing
+        );
+        // Not read yet, or not to be resolved there: said.
+        let PublishedFollow::Say(said) = actions.follow_published(None, ThreadAction::Resolve)
+        else {
+            panic!()
+        };
+        assert!(said.starts_with("Resolved here."), "{said}");
+        assert!(said.contains("sync (S)"), "{said}");
+        let rest = thread("123", false);
+        let PublishedFollow::Say(said) =
+            actions.follow_published(Some(&rest), ThreadAction::Resolve)
+        else {
+            panic!()
+        };
+        assert!(said.starts_with("Resolved here, not on GitHub: "), "{said}");
+        // One at a time.
+        let mut busy = ThreadActions::default();
+        busy.start(PendingThreadAction {
+            thread_id: "PRRT_9".into(),
+            action: ThreadAction::Resolve,
+        });
+        assert_eq!(
+            busy.follow_published(Some(&open), ThreadAction::Resolve),
+            PublishedFollow::Say(format!("Resolved here, not on GitHub: {RUNNING_MESSAGE}"))
+        );
     }
 
     #[test]
