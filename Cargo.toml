@@ -82,7 +82,12 @@ tree-sitter-proto = "0.6"
 tree-sitter-python = "0.25"
 tree-sitter-ruby = "0.23"
 tree-sitter-rust = "0.24"
-tree-sitter-sequel = "0.3"
+# Pinned: 0.3.12 and later grow the SQL parse table about tenfold (a 2.35 MB object becomes
+# about 12 MB, and the release binary grows by that much) for the same highlighting. 0.3.11's
+# build script asks for `cc ~1.2.1`, which holds the root workspace at cc 1.2.x; the desktop
+# workspace does not build it and keeps a newer cc. If that ceiling ever blocks a resolve, give
+# SQL a small lexical highlighter in `glintdiff-core::ast` instead of taking the size back.
+tree-sitter-sequel = "=0.3.11"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-typescript = "0.23"
 tree-sitter-xml = "0.7"
