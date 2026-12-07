@@ -12,6 +12,16 @@ use tree_sitter::{Language as TsLanguage, Node, Parser};
 
 use super::{SyntaxSpan, SyntaxTokenKind, empty_lines, fence_word, spans_by_line};
 
+/// The deepest YAML nesting the grammar's scanner can serialize. It keeps two `int16_t` per
+/// indentation level behind ten bytes of header in a 1 KiB buffer, and tree-sitter asserts that
+/// the serialized length fits: past about 253 levels its C parser calls `abort()`, which a release
+/// build keeps (the grammar has no `NDEBUG`). This bound leaves generous headroom.
+const MAX_YAML_NESTING_DEPTH: usize = 200;
+
+/// The deepest element nesting the XML and HTML grammars are asked to parse. Both take time
+/// quadratic in it, and a fence is tokenized on a UI thread, so a deeper document stays plain.
+const MAX_MARKUP_NESTING_DEPTH: usize = 256;
+
 /// A language with no symbol outline, coloured only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Language {
@@ -114,6 +124,9 @@ impl Language {
 
 /// Tokenizes `source` in `lang`, cut into one list of spans per line.
 pub(super) fn tokenize(lang: Language, source: &str) -> Vec<Vec<SyntaxSpan>> {
+    if nesting_too_deep(lang, source) {
+        return empty_lines(source);
+    }
     let mut parser = Parser::new();
     if parser.set_language(&lang.ts_language()).is_err() {
         return empty_lines(source);
@@ -124,6 +137,188 @@ pub(super) fn tokenize(lang: Language, source: &str) -> Vec<Vec<SyntaxSpan>> {
     let mut raw: Vec<(usize, usize, SyntaxTokenKind)> = Vec::new();
     collect(tree.root_node(), source, lang, &mut raw);
     spans_by_line(source, raw)
+}
+
+/// Whether `source` could nest deeper than its grammar can be asked to take: the YAML scanner
+/// overruns a buffer and aborts the process, the XML and HTML parsers take quadratic time. The
+/// scan is one pass over the bytes and errs towards plain, which only loses colour.
+fn nesting_too_deep(lang: Language, source: &str) -> bool {
+    match lang {
+        Language::Yaml => yaml_nesting_too_deep(source),
+        Language::Xml => markup_nesting_too_deep(source, false),
+        Language::Html => markup_nesting_too_deep(source, true),
+        _ => false,
+    }
+}
+
+/// Whether a YAML document nests deeper than its grammar can read safely.
+///
+/// The scanner's indentation stack grows once per block level, so a line's leading whitespace
+/// column (a nested block is always indented further than its parent) plus the `- `, `? ` and
+/// `: ` indicators that open a further level on that same line is an upper bound on the levels
+/// it reaches. Flow brackets are counted across lines, and brackets inside a scalar are counted
+/// too: the scan may see more nesting than the grammar does, never less.
+fn yaml_nesting_too_deep(source: &str) -> bool {
+    let mut flow_depth: usize = 0;
+    for line in source.lines() {
+        let content = line.trim_start_matches([' ', '\t']);
+        let indent = line.len() - content.len();
+        let mut indicators: usize = 0;
+        let mut rest = content;
+        loop {
+            rest = rest.trim_start_matches([' ', '\t']);
+            if let Some(tail) = rest
+                .strip_prefix("- ")
+                .or_else(|| rest.strip_prefix("? "))
+                .or_else(|| rest.strip_prefix(": "))
+            {
+                indicators += 1;
+                rest = tail;
+            } else if matches!(rest, "-" | "?" | ":") {
+                indicators += 1;
+                break;
+            } else {
+                break;
+            }
+        }
+        if indent + indicators > MAX_YAML_NESTING_DEPTH {
+            return true;
+        }
+        for byte in content.bytes() {
+            match byte {
+                b'[' | b'{' => {
+                    flow_depth += 1;
+                    if flow_depth > MAX_YAML_NESTING_DEPTH {
+                        return true;
+                    }
+                }
+                b']' | b'}' => flow_depth = flow_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether an XML or HTML document nests deeper than those grammars are asked to parse, read
+/// without a parser.
+///
+/// A tag is opened on `<name` and closed on `</name`: a closing tag pops only the name it names,
+/// so a stream of unrelated closers cannot hide real nesting, and a name that never comes back
+/// leaves its level on the stack, so optional end tags only make the estimate larger. Comments,
+/// CDATA sections, processing instructions and the doctype are jumped over whole, void HTML
+/// elements never open a level, and a quoted attribute value is never searched for `>`.
+fn markup_nesting_too_deep(source: &str, html: bool) -> bool {
+    let bytes = source.as_bytes();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i..];
+        if rest.starts_with(b"<!--") {
+            i = skip_past(bytes, i + 4, b"-->");
+        } else if rest.starts_with(b"<![CDATA[") {
+            i = skip_past(bytes, i + 9, b"]]>");
+        } else if rest.starts_with(b"<!") || rest.starts_with(b"<?") {
+            i = skip_past(bytes, i + 2, b">");
+        } else if rest.starts_with(b"</") {
+            let (name_start, name_end) = tag_name(bytes, i + 2);
+            if name_end > name_start {
+                let closes_top = stack.last().is_some_and(|&(start, end)| {
+                    name_matches(&bytes[start..end], &bytes[name_start..name_end], html)
+                });
+                if closes_top {
+                    stack.pop();
+                }
+            }
+            i = skip_past(bytes, i + 2, b">");
+        } else {
+            let (name_start, name_end) = tag_name(bytes, i + 1);
+            let Some(end) = tag_end(bytes, i + 1) else {
+                return false;
+            };
+            if name_end > name_start
+                && bytes[end - 2] != b'/'
+                && !is_void_element(&bytes[name_start..name_end], html)
+            {
+                stack.push((name_start, name_end));
+                if stack.len() > MAX_MARKUP_NESTING_DEPTH {
+                    return true;
+                }
+            }
+            i = end;
+        }
+    }
+    false
+}
+
+/// The byte range of a tag name that starts at `start`, or an empty range when no name starts
+/// there (a `<` that is text, as in `a < b`).
+fn tag_name(bytes: &[u8], start: usize) -> (usize, usize) {
+    let mut end = start;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b':' | b'.'))
+    {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// The index just past the next occurrence of `needle` at or after `from`, or the end of the
+/// input when it does not occur.
+fn skip_past(bytes: &[u8], from: usize, needle: &[u8]) -> usize {
+    let mut i = from;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            return i + needle.len();
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// The index just past the `>` that ends a tag starting at `from`, skipping quoted attribute
+/// values, or `None` when the tag is never closed.
+fn tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote = 0u8;
+    let mut i = from;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if quote != 0 {
+            if byte == quote {
+                quote = 0;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = byte;
+        } else if byte == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn name_matches(open: &[u8], close: &[u8], html: bool) -> bool {
+    if html {
+        open.eq_ignore_ascii_case(close)
+    } else {
+        open == close
+    }
+}
+
+/// An HTML element that never has content, so its tag opens no level.
+fn is_void_element(name: &[u8], html: bool) -> bool {
+    if !html {
+        return false;
+    }
+    const VOID: [&[u8]; 14] = [
+        b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta",
+        b"param", b"source", b"track", b"wbr",
+    ];
+    VOID.iter().any(|void| name.eq_ignore_ascii_case(void))
 }
 
 /// Walks the tree iteratively, so a document nested thousands of levels deep cannot exhaust the
@@ -142,8 +337,13 @@ fn collect(
     loop {
         let node = cursor.node();
         let parent_kind = ancestors.last().copied().unwrap_or("");
-        let in_key = in_keys.last().copied().unwrap_or(false)
-            || is_key_field(parent_kind, cursor.field_name());
+        let in_key = match (is_pair(parent_kind), cursor.field_name()) {
+            (true, Some("key")) => true,
+            // A value of a pair is never part of a key, even inside a complex key: the mapping
+            // written as `? {a: "b"}` has `"b"` as the value of its own pair.
+            (true, Some("value")) => false,
+            _ => in_keys.last().copied().unwrap_or(false),
+        };
         let mut descend = true;
 
         // A comment can hold children (an HTML comment inside a doctype) and some grammars spell
@@ -186,9 +386,10 @@ fn is_comment(kind: &str) -> bool {
     kind.contains("comment") || kind.eq_ignore_ascii_case("comment")
 }
 
-/// Whether `field`, the field of a node in a parent of `parent_kind`, is a mapping key.
-fn is_key_field(parent_kind: &str, field: Option<&str>) -> bool {
-    field == Some("key") && matches!(parent_kind, "pair" | "block_mapping_pair" | "flow_pair")
+/// Whether a node of `parent_kind` is a mapping pair, whose `key` and `value` fields say which
+/// side of the mapping a child is.
+fn is_pair(parent_kind: &str) -> bool {
+    matches!(parent_kind, "pair" | "block_mapping_pair" | "flow_pair")
 }
 
 /// The token kind of a node that is coloured whole, whatever its children.
