@@ -36,8 +36,9 @@ pub fn resolve_language(path: &str) -> Option<String> {
 }
 
 /// The language of a name `rune_kit`'s table does not list: a Dockerfile or Containerfile with a
-/// suffix, `GNUmakefile`, a shell dotfile, or a file of the XML family (`svg`, `xsd`, `plist`,
-/// `csproj`, `props`, `targets`), which the highlighter knows as `xml`.
+/// suffix, `GNUmakefile`, a shell dotfile, `Podfile`, or a file of the XML or Markdown family
+/// whose extension the table spells differently, which the highlighter knows as `xml`, `html`,
+/// `markdown` and `makefile`.
 fn from_file_name(lower: &str) -> Option<&'static str> {
     if lower == "containerfile"
         || lower.starts_with("containerfile.")
@@ -47,6 +48,9 @@ fn from_file_name(lower: &str) -> Option<&'static str> {
     }
     if lower == "gnumakefile" || lower.starts_with("gnumakefile.") {
         return Some("makefile");
+    }
+    if lower == "podfile" {
+        return Some("ruby");
     }
     if matches!(
         lower,
@@ -69,8 +73,18 @@ fn from_file_name(lower: &str) -> Option<&'static str> {
     }
     match lower.rsplit_once('.')?.1 {
         "svg" | "xsd" | "plist" | "csproj" | "props" | "targets" => Some("xml"),
+        "xhtml" => Some("html"),
+        "mdown" | "mkd" => Some("markdown"),
+        "mak" => Some("makefile"),
         _ => None,
     }
+}
+
+/// The highlighter the rendered Markdown is drawn with: the built-in one, named here so the
+/// preview and the description use the same one and a test can ask what it does with a fence's
+/// language. `rune_kit::Markdown` keeps the highlights it gets per language and code.
+pub(crate) fn highlight_fence(lang: Option<&str>, code: &str) -> Vec<Highlight> {
+    highlight(lang, code).to_vec()
 }
 
 /// Highlights an entire file document in one pass (preserving multi-line strings/comments)
@@ -393,6 +407,9 @@ mod tests {
             ("src/config.YAML", "yaml"),
             ("src/config.YML", "yml"),
             ("docs/page.HTML", "html"),
+            ("docs/page.xhtml", "html"),
+            ("docs/guide.mdown", "markdown"),
+            ("docs/guide.mkd", "markdown"),
             ("data/response.JSON", "json"),
             ("db/seed.SQL", "sql"),
             ("Dockerfile", "dockerfile"),
@@ -402,6 +419,7 @@ mod tests {
             ("deploy/Containerfile.debug", "dockerfile"),
             ("GNUmakefile", "makefile"),
             ("build/rules.mk", "makefile"),
+            ("build/rules.mak", "makefile"),
             ("logo.svg", "xml"),
             ("assets/LOGO.SVG", "xml"),
             ("App.csproj", "xml"),
@@ -409,6 +427,7 @@ mod tests {
             ("src/.bash_profile", "bash"),
             (".zshrc", "zsh"),
             ("home/.zprofile", "zsh"),
+            ("ios/Podfile", "ruby"),
         ] {
             assert_eq!(
                 resolve_language(path).as_deref(),

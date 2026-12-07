@@ -122,6 +122,7 @@ fn render_prepared(
             };
             let document = markdown_ui::render(markdown, document, &look, theme, kit, |markdown| {
                 Markdown::new(markdown)
+                    .highlight(crate::syntax::highlight_fence)
                     .tasks_read_only()
                     .selectable(true)
                     // Every link is written out by the time the text gets here: the

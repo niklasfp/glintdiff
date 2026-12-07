@@ -126,45 +126,84 @@ pub(super) fn tokenize(lang: Language, source: &str) -> Vec<Vec<SyntaxSpan>> {
     spans_by_line(source, raw)
 }
 
+/// Walks the tree iteratively, so a document nested thousands of levels deep cannot exhaust the
+/// stack. A comment or a string/key that is coloured whole has its children left unvisited. The
+/// walk carries the ancestors' kinds and whether it is inside a mapping key, because
+/// `Node::parent` searches from the root and the walk would otherwise be quadratic in the depth.
 fn collect(
-    node: Node<'_>,
+    root: Node<'_>,
     source: &str,
     lang: Language,
     out: &mut Vec<(usize, usize, SyntaxTokenKind)>,
 ) {
-    let kind = node.kind();
-    // A comment can hold children (an HTML comment inside a doctype) and some grammars spell the
-    // node with a capital (`Comment` in XML).
-    if kind.contains("comment") || kind.eq_ignore_ascii_case("comment") {
-        out.push((node.start_byte(), node.end_byte(), SyntaxTokenKind::Comment));
-        return;
-    }
-    // A string, key or value that the grammar wraps round its content is coloured as one span,
-    // never split into its delimiters and the text between them.
-    if let Some(token) = atom(lang, node) {
-        out.push((node.start_byte(), node.end_byte(), token));
-        return;
-    }
-    if node.child_count() == 0 {
-        let token = classify_leaf(lang, node, source);
-        if token != SyntaxTokenKind::Plain {
+    let mut cursor = root.walk();
+    let mut ancestors: Vec<&str> = Vec::new();
+    let mut in_keys: Vec<bool> = Vec::new();
+    loop {
+        let node = cursor.node();
+        let parent_kind = ancestors.last().copied().unwrap_or("");
+        let in_key = in_keys.last().copied().unwrap_or(false)
+            || is_key_field(parent_kind, cursor.field_name());
+        let mut descend = true;
+
+        // A comment can hold children (an HTML comment inside a doctype) and some grammars spell
+        // the node with a capital (`Comment` in XML).
+        if is_comment(node.kind()) {
+            out.push((node.start_byte(), node.end_byte(), SyntaxTokenKind::Comment));
+            descend = false;
+        } else if let Some(token) = atom(lang, node, in_key) {
+            // A string or key that the grammar wraps round its content is coloured as one span,
+            // never split into its delimiters and the text between them.
             out.push((node.start_byte(), node.end_byte(), token));
+            descend = false;
+        } else if node.child_count() == 0 {
+            let token = classify_leaf(lang, node, parent_kind, in_key, source);
+            if token != SyntaxTokenKind::Plain {
+                out.push((node.start_byte(), node.end_byte(), token));
+            }
+            descend = false;
         }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect(child, source, lang, out);
+
+        if descend && cursor.goto_first_child() {
+            ancestors.push(node.kind());
+            in_keys.push(in_key);
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return;
+            }
+            ancestors.pop();
+            in_keys.pop();
+        }
     }
 }
 
+fn is_comment(kind: &str) -> bool {
+    kind.contains("comment") || kind.eq_ignore_ascii_case("comment")
+}
+
+/// Whether `field`, the field of a node in a parent of `parent_kind`, is a mapping key.
+fn is_key_field(parent_kind: &str, field: Option<&str>) -> bool {
+    field == Some("key") && matches!(parent_kind, "pair" | "block_mapping_pair" | "flow_pair")
+}
+
 /// The token kind of a node that is coloured whole, whatever its children.
-fn atom(lang: Language, node: Node<'_>) -> Option<SyntaxTokenKind> {
+fn atom(lang: Language, node: Node<'_>, in_key: bool) -> Option<SyntaxTokenKind> {
     use SyntaxTokenKind::{Attribute, Number, String};
     Some(match (lang, node.kind()) {
-        (Language::Yaml, "double_quote_scalar" | "single_quote_scalar" | "block_scalar") => String,
+        (Language::Yaml, "double_quote_scalar" | "single_quote_scalar" | "block_scalar") => {
+            if in_key {
+                Attribute
+            } else {
+                String
+            }
+        }
         (Language::Json, "string") => {
-            if inside_field(node, &["pair"], "key") {
+            if in_key {
                 Attribute
             } else {
                 String
@@ -185,21 +224,13 @@ fn atom(lang: Language, node: Node<'_>) -> Option<SyntaxTokenKind> {
     })
 }
 
-/// Whether `node` lies within the `field` of the nearest ancestor whose kind is in `parents`.
-fn inside_field(node: Node<'_>, parents: &[&str], field: &str) -> bool {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
-        if parents.contains(&parent.kind()) {
-            return parent.child_by_field_name(field).is_some_and(|value| {
-                value.start_byte() <= node.start_byte() && node.end_byte() <= value.end_byte()
-            });
-        }
-        cur = parent;
-    }
-    false
-}
-
-fn classify_leaf(lang: Language, node: Node<'_>, source: &str) -> SyntaxTokenKind {
+fn classify_leaf(
+    lang: Language,
+    node: Node<'_>,
+    parent_kind: &str,
+    in_key: bool,
+    source: &str,
+) -> SyntaxTokenKind {
     use SyntaxTokenKind::{Attribute, Constant, Keyword, Number, Punctuation, String, Type};
     let kind = node.kind();
     let text = node.utf8_text(source.as_bytes()).unwrap_or("");
@@ -214,14 +245,13 @@ fn classify_leaf(lang: Language, node: Node<'_>, source: &str) -> SyntaxTokenKin
     match lang {
         Language::Yaml => match kind {
             "string_scalar" => {
-                if inside_field(node, &["block_mapping_pair", "flow_pair"], "key") {
+                if in_key {
                     Attribute
                 } else {
                     String
                 }
             }
             "boolean_scalar" | "null_scalar" => Constant,
-            "integer_scalar" | "float_scalar" => Number,
             "anchor_name" | "alias_name" | "tag" => Attribute,
             _ => plain_token(node, text),
         },
@@ -234,14 +264,12 @@ fn classify_leaf(lang: Language, node: Node<'_>, source: &str) -> SyntaxTokenKin
             _ => plain_token(node, text),
         },
         Language::Json => match kind {
-            "number" => Number,
             "true" | "false" | "null" => Constant,
             _ => plain_token(node, text),
         },
         Language::Toml => match kind {
             "bare_key" => Attribute,
             "boolean" => Constant,
-            "integer" | "float" => Number,
             "offset_date_time" | "local_date_time" | "local_date" | "local_time" => Number,
             _ => plain_token(node, text),
         },
@@ -265,9 +293,9 @@ fn classify_leaf(lang: Language, node: Node<'_>, source: &str) -> SyntaxTokenKin
             _ => plain_token(node, text),
         },
         Language::Xml => match kind {
-            "Name" => match node.parent().map(|parent| parent.kind()) {
-                Some("Attribute") | Some("PITarget") => Attribute,
-                Some("EntityRef") => Constant,
+            "Name" => match parent_kind {
+                "Attribute" | "PITarget" => Attribute,
+                "EntityRef" => Constant,
                 _ => Type,
             },
             "EntityRef" => Constant,
@@ -292,9 +320,9 @@ fn classify_leaf(lang: Language, node: Node<'_>, source: &str) -> SyntaxTokenKin
             _ => plain_token(node, text),
         },
         Language::Make => match kind {
-            "word" => match node.parent().map(|parent| parent.kind()) {
-                Some("variable_reference") => Constant,
-                Some("variable_assignment") => Attribute,
+            "word" => match parent_kind {
+                "variable_reference" => Constant,
+                "variable_assignment" => Attribute,
                 _ => Type,
             },
             "text" => String,
@@ -305,12 +333,11 @@ fn classify_leaf(lang: Language, node: Node<'_>, source: &str) -> SyntaxTokenKin
             _ => plain_token(node, text),
         },
         Language::Hcl => match kind {
-            "identifier" => match node.parent().map(|parent| parent.kind()) {
-                Some("block") => Keyword,
-                Some("variable_expr") => Constant,
+            "identifier" => match parent_kind {
+                "block" => Keyword,
+                "variable_expr" => Constant,
                 _ => Attribute,
             },
-            "numeric_lit" => Number,
             "template_literal" => String,
             "quoted_template_start" | "quoted_template_end" => String,
             _ => plain_token(node, text),

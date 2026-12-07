@@ -1460,56 +1460,79 @@ fn compute_line_starts(source: &str) -> Vec<usize> {
     starts
 }
 
+/// Walks the tree iteratively, so a file nested thousands of levels deep cannot exhaust the
+/// stack. A comment, a string literal or an attribute is coloured whole and its children are not
+/// visited. The walk carries the ancestors' kinds and the field of the node it is on, because
+/// `Node::parent` searches from the root and the walk would otherwise be quadratic in the depth.
 fn collect_leaf_tokens(
-    node: Node<'_>,
+    root: Node<'_>,
     source: &str,
     out: &mut Vec<(usize, usize, SyntaxTokenKind)>,
 ) {
-    let kind = node.kind();
+    let mut cursor = root.walk();
+    let mut ancestors: Vec<&str> = Vec::new();
+    loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        let parent_kind = ancestors.last().copied().unwrap_or("");
+        let mut descend = true;
 
-    // Treat comments and string literals as atomic highlighted spans (even if they have children).
-    if kind.contains("comment") {
-        out.push((node.start_byte(), node.end_byte(), SyntaxTokenKind::Comment));
-        return;
-    }
-    if matches!(
-        kind,
-        "string_literal"
-            | "raw_string_literal"
-            | "char_literal"
-            | "string"
-            | "template_string"
-            | "interpreted_string_literal"
-            | "raw_string"
-            | "string_content"
-    ) {
-        out.push((node.start_byte(), node.end_byte(), SyntaxTokenKind::String));
-        return;
-    }
-    if kind == "attribute_item" || kind == "inner_attribute_item" || kind == "decorator" {
-        out.push((
-            node.start_byte(),
-            node.end_byte(),
-            SyntaxTokenKind::Attribute,
-        ));
-        return;
-    }
-
-    if node.child_count() == 0 {
-        let tok_kind = classify_leaf(node, source);
-        if tok_kind != SyntaxTokenKind::Plain {
-            out.push((node.start_byte(), node.end_byte(), tok_kind));
+        // Treat comments and string literals as atomic highlighted spans (even if they have
+        // children).
+        if kind.contains("comment") {
+            out.push((node.start_byte(), node.end_byte(), SyntaxTokenKind::Comment));
+            descend = false;
+        } else if matches!(
+            kind,
+            "string_literal"
+                | "raw_string_literal"
+                | "char_literal"
+                | "string"
+                | "template_string"
+                | "interpreted_string_literal"
+                | "raw_string"
+                | "string_content"
+        ) {
+            out.push((node.start_byte(), node.end_byte(), SyntaxTokenKind::String));
+            descend = false;
+        } else if kind == "attribute_item" || kind == "inner_attribute_item" || kind == "decorator"
+        {
+            out.push((
+                node.start_byte(),
+                node.end_byte(),
+                SyntaxTokenKind::Attribute,
+            ));
+            descend = false;
+        } else if node.child_count() == 0 {
+            let token = classify_leaf(node, parent_kind, cursor.field_name(), source);
+            if token != SyntaxTokenKind::Plain {
+                out.push((node.start_byte(), node.end_byte(), token));
+            }
+            descend = false;
         }
-        return;
-    }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_leaf_tokens(child, source, out);
+        if descend && cursor.goto_first_child() {
+            ancestors.push(kind);
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return;
+            }
+            ancestors.pop();
+        }
     }
 }
 
-fn classify_leaf(node: Node<'_>, source: &str) -> SyntaxTokenKind {
+fn classify_leaf(
+    node: Node<'_>,
+    parent_kind: &str,
+    field: Option<&str>,
+    source: &str,
+) -> SyntaxTokenKind {
     let kind = node.kind();
     let text = node.utf8_text(source.as_bytes()).unwrap_or("");
 
@@ -1534,17 +1557,13 @@ fn classify_leaf(node: Node<'_>, source: &str) -> SyntaxTokenKind {
     }
 
     if kind == "identifier" || kind == "field_identifier" {
-        if let Some(parent) = node.parent() {
-            let pk = parent.kind();
-            if (pk.contains("function")
-                || pk.contains("method")
-                || pk == "call_expression"
-                || pk == "call")
-                && (parent.child_by_field_name("name").map(|n| n.id()) == Some(node.id())
-                    || parent.child_by_field_name("function").map(|n| n.id()) == Some(node.id()))
-            {
-                return SyntaxTokenKind::Function;
-            }
+        if (parent_kind.contains("function")
+            || parent_kind.contains("method")
+            || parent_kind == "call_expression"
+            || parent_kind == "call")
+            && matches!(field, Some("name") | Some("function"))
+        {
+            return SyntaxTokenKind::Function;
         }
         if text.len() >= 2
             && text
@@ -2460,6 +2479,7 @@ fn test_compute() {
     }
 
     /// Every token kind `tokenize_lines` gave a file, once each and in a stable order.
+    #[cfg(feature = "syntax-languages")]
     fn token_kinds(path: &str, source: &str) -> Vec<SyntaxTokenKind> {
         let mut kinds: Vec<SyntaxTokenKind> = tokenize_lines(path, source)
             .into_iter()
@@ -2471,6 +2491,7 @@ fn test_compute() {
         kinds
     }
 
+    #[cfg(feature = "syntax-languages")]
     #[test]
     fn colours_markup_data_and_configuration_languages() {
         use SyntaxTokenKind::{Attribute, Comment, Constant, Keyword, Number, String, Type};
@@ -2559,6 +2580,7 @@ fn test_compute() {
         }
     }
 
+    #[cfg(feature = "syntax-languages")]
     #[test]
     fn finds_languages_by_file_name_and_by_dotfile() {
         use SyntaxTokenKind::{Keyword, String, Type};
@@ -2605,6 +2627,7 @@ fn test_compute() {
         assert!(extract_symbols("Makefile", "all: build\n").is_empty());
     }
 
+    #[cfg(feature = "syntax-languages")]
     #[test]
     fn resolves_a_markdown_fence_language() {
         use SyntaxTokenKind::{Attribute, Keyword, Type};
@@ -2634,6 +2657,7 @@ fn test_compute() {
         assert!(plain.iter().all(Vec::is_empty));
     }
 
+    #[cfg(feature = "syntax-languages")]
     #[test]
     fn markup_and_fences_respect_the_size_cap() {
         let huge = "name: value\n".repeat(30_000);
@@ -2643,6 +2667,81 @@ fn test_compute() {
             tokenize_fence_lines("yaml", &huge)
                 .iter()
                 .all(Vec::is_empty)
+        );
+    }
+
+    /// Runs `f` on a thread with the worker's 2 MiB stack, so a recursive walk fails here the
+    /// way it would fail in the app.
+    fn on_worker_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn")
+            .join()
+            .expect("the tokenizer did not overflow the worker's stack");
+    }
+
+    #[test]
+    fn a_deeply_nested_tree_does_not_overflow_the_worker_stack() {
+        // The walk is iterative in both tokenizers; a recursive one exhausts 2 MiB here.
+        on_worker_stack(|| {
+            let js = "(".repeat(30_000);
+            assert!(!tokenize_lines("deep.js", &js).iter().all(Vec::is_empty));
+        });
+    }
+
+    #[cfg(feature = "syntax-languages")]
+    #[test]
+    fn a_deeply_nested_markup_tree_does_not_overflow_the_worker_stack() {
+        on_worker_stack(|| {
+            let json = "[".repeat(30_000);
+            assert!(!tokenize_lines("deep.json", &json).iter().all(Vec::is_empty));
+            let html = "<div>".repeat(8_000);
+            assert!(!tokenize_lines("deep.html", &html).iter().all(Vec::is_empty));
+        });
+    }
+
+    #[cfg(feature = "syntax-languages")]
+    #[test]
+    fn deeply_nested_keys_and_flow_sequences_are_coloured_in_linear_time() {
+        let started = std::time::Instant::now();
+
+        let depth = 400;
+        let mut json = String::new();
+        for _ in 0..depth {
+            json.push_str("{\"a\":");
+        }
+        json.push('1');
+        for _ in 0..depth {
+            json.push('}');
+        }
+        assert!(!tokenize_lines("deep.json", &json).iter().all(Vec::is_empty));
+        assert!(
+            !tokenize_fence_lines("json", &json)
+                .iter()
+                .all(Vec::is_empty)
+        );
+
+        let mut yaml = "[".repeat(depth);
+        yaml.push_str("\"x\"");
+        yaml.push_str(&"]".repeat(depth));
+        assert!(!tokenize_lines("deep.yaml", &yaml).iter().all(Vec::is_empty));
+
+        let mut mapping = "{a: ".repeat(depth);
+        mapping.push_str("\"x\"");
+        mapping.push_str(&"}".repeat(depth));
+        assert!(
+            !tokenize_lines("deep.yaml", &mapping)
+                .iter()
+                .all(Vec::is_empty)
+        );
+
+        // These were seconds per kilobyte when the key check walked ancestors; a generous bound
+        // still catches a return to that shape without being flaky on a loaded CI machine.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "deeply nested markup took {elapsed:?}"
         );
     }
 
