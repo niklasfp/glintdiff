@@ -388,19 +388,19 @@ fn review_marking_inline_comment_inspector_and_dirty_banner() {
     let with_comment = render_to_string(&mut model, 140, 32);
     assert!(with_comment.contains("Check overflow behavior"));
 
-    // Toggle right inspector drawer (`i`) -> AST Symbols tab shows modified `add`
+    // Toggle right inspector drawer (`i`) -> the Comments tab shows the persisted comment
     let _ = update(&mut model, Msg::ToggleInspector);
     assert!(model.inspector_open);
-    let with_ast = render_to_string(&mut model, 150, 32);
-    assert!(with_ast.contains("AST Symbols"));
-    assert!(with_ast.contains("add"));
-
-    // Switch inspector to Comments Rollup (`]`) -> shows persisted comment
-    let _ = update(&mut model, Msg::ToggleInspectorTab);
-    assert_eq!(model.inspector_tab, InspectorTab::Comments);
     let with_comments_tab = render_to_string(&mut model, 150, 32);
     assert!(with_comments_tab.contains("Check overflow behavior"));
     assert!(with_comments_tab.contains("● Question (open)"));
+
+    // Switch inspector to AST Symbols (`]`) -> shows modified `add`
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
+    let with_ast = render_to_string(&mut model, 150, 32);
+    assert!(with_ast.contains("AST Symbols"));
+    assert!(with_ast.contains("add"));
 
     // Mark file reviewed (`v`) and verify progress updates
     let effects = update(&mut model, Msg::ToggleFileReviewed);
@@ -1067,7 +1067,7 @@ fn side_panel_wording_and_header_indicator() {
 
     // The panel, the footer, the keymap and Settings all call it the side panel.
     let screen = render_to_string(&mut model, 150, 32);
-    assert!(screen.contains("Side panel: [AST Symbols]"), "{screen}");
+    assert!(screen.contains("Side panel: [Comments]"), "{screen}");
     assert!(screen.contains("i:side panel  s:split"), "{screen}");
     assert!(!screen.to_lowercase().contains("inspector"), "{screen}");
 
@@ -1335,10 +1335,10 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
 
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
 
-    // Open inspector (`i`) and cycle `]` twice to reach PR & Jira tab.
+    // Open inspector (`i`) on the Comments tab, then cycle `]` twice to reach PR & Jira.
     let _ = update(&mut model, Msg::ToggleInspector);
-    let _ = update(&mut model, Msg::ToggleInspectorTab);
     assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    let _ = update(&mut model, Msg::ToggleInspectorTab);
     let _ = update(&mut model, Msg::ToggleInspectorTab);
     assert_eq!(model.inspector_tab, InspectorTab::PrAndIssues);
 
@@ -10252,7 +10252,6 @@ fn the_composer_offers_the_configured_labels_and_a_typed_prefix_picks_one() {
     let screen = render_to_string(&mut model, 140, 32);
     assert!(screen.contains("● Security · blocking (open)"), "{screen}");
     let _ = update(&mut model, Msg::ToggleInspector);
-    let _ = update(&mut model, Msg::ToggleInspectorTab);
     assert_eq!(model.inspector_tab, InspectorTab::Comments);
     let screen = render_to_string(&mut model, 160, 36);
     assert!(screen.contains(" ● Security · blocking (open)"), "{screen}");
@@ -10351,9 +10350,9 @@ fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
 
     for (digit, tab) in [
         ('3', InspectorTab::PrAndIssues),
-        ('2', InspectorTab::Comments),
         ('4', InspectorTab::Assistant),
-        ('1', InspectorTab::AstSymbols),
+        ('2', InspectorTab::AstSymbols),
+        ('1', InspectorTab::Comments),
     ] {
         model.inspector_open = false;
         press(&mut model, &mut ws, KeyCode::Char(digit));
@@ -10364,6 +10363,7 @@ fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
     }
 
     // The same tab again keeps the panel open and the tab's cursor where it is.
+    model.inspector_tab = InspectorTab::Comments;
     model.inspector_cursor = 2;
     press(&mut model, &mut ws, KeyCode::Char('1'));
     assert!(model.inspector_open);
@@ -10374,7 +10374,7 @@ fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
     // Other digits are not keys.
     press(&mut model, &mut ws, KeyCode::Char('5'));
     press(&mut model, &mut ws, KeyCode::Char('0'));
-    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
 }
 
 #[test]
@@ -10385,7 +10385,7 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     let (mut ws, mut model) = preview_model(&dir);
     model.inspector_open = false;
     model.focus = FocusPane::Diff;
-    model.inspector_tab = InspectorTab::AstSymbols;
+    model.inspector_tab = InspectorTab::Comments;
     let nav_mode = model.nav_mode;
 
     // `g` says what may follow it, `t` and `T` among them.
@@ -10397,7 +10397,7 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     );
     press(&mut model, &mut ws, KeyCode::Char('t'));
     assert!(model.inspector_open, "gt opens the side panel");
-    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
     assert_eq!(model.focus, FocusPane::Diff);
     assert_eq!(
         model.nav_mode, nav_mode,
@@ -10407,7 +10407,7 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     for tab in [
         InspectorTab::PrAndIssues,
         InspectorTab::Assistant,
-        InspectorTab::AstSymbols,
+        InspectorTab::Comments,
     ] {
         type_text(&mut model, &mut ws, "gt");
         assert_eq!(model.inspector_tab, tab);
@@ -10425,8 +10425,8 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     );
     for tab in [
         InspectorTab::PrAndIssues,
-        InspectorTab::Comments,
         InspectorTab::AstSymbols,
+        InspectorTab::Comments,
     ] {
         type_text(&mut model, &mut ws, "gT");
         assert_eq!(model.inspector_tab, tab);
@@ -10435,24 +10435,24 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     // `]` still goes to the next tab, wrapping too.
     model.inspector_tab = InspectorTab::Assistant;
     press(&mut model, &mut ws, KeyCode::Char(']'));
-    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
-    press(&mut model, &mut ws, KeyCode::Char(']'));
     assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    press(&mut model, &mut ws, KeyCode::Char(']'));
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
 
     // Alone, `t` cycles the navigator view and `T` opens the theme picker.
     press(&mut model, &mut ws, KeyCode::Char('t'));
     assert_ne!(model.nav_mode, nav_mode);
-    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
     press(&mut model, &mut ws, KeyCode::Char('T'));
     assert!(matches!(model.overlay, Overlay::ThemePicker { .. }));
-    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
     press(&mut model, &mut ws, KeyCode::Esc);
 
     // A `g` followed by another key forgets the `g`: the `t` after it is `t` alone.
     let nav_mode = model.nav_mode;
     type_text(&mut model, &mut ws, "gjt");
     assert_ne!(model.nav_mode, nav_mode);
-    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
 }
 
 #[test]
@@ -10496,7 +10496,7 @@ fn the_keymap_names_the_side_panel_tab_keys() {
     let help = render_to_string(&mut model, 156, 40);
     assert!(
         help.contains(
-            "1-4 Side panel tab (Symbols, Comments, PR, AI)   ] / gt Next tab   gT Previous tab"
+            "1-4 Side panel tab (Comments, Symbols, PR, AI)   ] / gt Next tab   gT Previous tab"
         ),
         "{help}"
     );
@@ -10874,6 +10874,20 @@ fn a_click_on_a_side_panel_tab_shows_it() {
         };
         assert!(screen.contains(title), "{screen}");
     }
+}
+
+#[test]
+fn the_side_panel_opens_on_comments_before_ast_symbols() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = mouse_model(&ws);
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(screen.contains("Side panel: [Comments]"), "{screen}");
+    // The tab row shows them in that order, `1` before `2`.
+    let comments = cell_of(&screen, " Comments ", None);
+    let ast = cell_of(&screen, " AST ", None);
+    assert!(comments.0 < ast.0, "Comments comes first:\n{screen}");
 }
 
 #[test]

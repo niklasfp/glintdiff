@@ -158,8 +158,8 @@ impl DiffLayoutPref {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InspectorTab {
     #[default]
-    AstSymbols,
     Comments,
+    AstSymbols,
     PrAndIssues,
     Assistant,
 }
@@ -167,19 +167,19 @@ pub enum InspectorTab {
 impl InspectorTab {
     pub fn toggle(self) -> Self {
         match self {
-            Self::AstSymbols => Self::Comments,
-            Self::Comments => Self::PrAndIssues,
+            Self::Comments => Self::AstSymbols,
+            Self::AstSymbols => Self::PrAndIssues,
             Self::PrAndIssues => Self::Assistant,
-            Self::Assistant => Self::AstSymbols,
+            Self::Assistant => Self::Comments,
         }
     }
 
     /// The tab before this one, in the order the tabs are shown.
     pub fn previous(self) -> Self {
         match self {
-            Self::AstSymbols => Self::Assistant,
-            Self::Comments => Self::AstSymbols,
-            Self::PrAndIssues => Self::Comments,
+            Self::Comments => Self::Assistant,
+            Self::AstSymbols => Self::Comments,
+            Self::PrAndIssues => Self::AstSymbols,
             Self::Assistant => Self::PrAndIssues,
         }
     }
@@ -187,8 +187,8 @@ impl InspectorTab {
     /// The tab a digit key picks: `1` is the first tab shown, `4` the last.
     pub fn numbered(digit: char) -> Option<Self> {
         match digit {
-            '1' => Some(Self::AstSymbols),
-            '2' => Some(Self::Comments),
+            '1' => Some(Self::Comments),
+            '2' => Some(Self::AstSymbols),
             '3' => Some(Self::PrAndIssues),
             '4' => Some(Self::Assistant),
             _ => None,
@@ -1301,7 +1301,7 @@ impl AppModel {
             diff_cursor: 0,
             diff_scroll: 0,
             loading_file: false,
-            inspector_tab: InspectorTab::AstSymbols,
+            inspector_tab: InspectorTab::Comments,
             inspector_cursor: 0,
             symbols: SymbolList::default(),
             symbol_filter_focused: false,

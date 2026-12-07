@@ -1632,8 +1632,8 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         }
     };
     let labels = [
-        (" AST ", InspectorTab::AstSymbols),
         (" Comments ", InspectorTab::Comments),
+        (" AST ", InspectorTab::AstSymbols),
         (" PR & Jira ", InspectorTab::PrAndIssues),
         (" AI ", InspectorTab::Assistant),
     ];
@@ -2139,7 +2139,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel",
                 ),
                 Line::raw(
-                    "               1-4 Side panel tab (Symbols, Comments, PR, AI)   ] / gt Next tab   gT Previous tab",
+                    "               1-4 Side panel tab (Comments, Symbols, PR, AI)   ] / gt Next tab   gT Previous tab",
                 ),
                 Line::raw(
                     " Mouse:        Click Pane, tab, file, line or row   Wheel Scroll under the pointer   Shift-drag Select text",

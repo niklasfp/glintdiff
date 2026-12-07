@@ -588,7 +588,7 @@ pub struct UiConfig {
     /// Theme preset or custom name (`"auto"`, `"dark"`, `"black"`, `"light"`, `"high-contrast-dark"`,
     /// `"high-contrast-light"`, `"colorblind-dark"`, `"colorblind-light"`, or a user theme).
     pub theme: String,
-    /// Whether the right side panel (`AST Symbols`, `Comments`, `PR & Jira`, `AI`) is open at
+    /// Whether the right side panel (`Comments`, `AST Symbols`, `PR & Jira`, `AI`) is open at
     /// start. The key keeps the panel's earlier name.
     pub inspector_open: bool,
     /// Whether the desktop app remembers the repositories it opened, for its start page and

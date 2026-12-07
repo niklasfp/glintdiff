@@ -17771,6 +17771,17 @@ fn a_pasted_prefix_with_more_lines_leaves_no_line_break_in_the_field() {
 }
 
 #[test]
+fn the_side_panel_opens_on_comments_before_ast_symbols() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    assert_eq!(state.inspector_tab, crate::InspectorTab::Comments);
+    state.inspector_open = true;
+    let rt = runtime(state, true);
+    // The tab bar shows them in that order, `1` before `2`.
+    assert!(rect_of_key(&rt, "tab-comments")[0] < rect_of_key(&rt, "tab-ast")[0]);
+}
+
+#[test]
 fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
     let fx = create_fixture();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
@@ -17779,9 +17790,9 @@ fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
 
     for (digit, tab) in [
         ("3", crate::InspectorTab::PrAndIssues),
-        ("2", crate::InspectorTab::Comments),
         ("4", crate::InspectorTab::Assistant),
-        ("1", crate::InspectorTab::AstSymbols),
+        ("2", crate::InspectorTab::AstSymbols),
+        ("1", crate::InspectorTab::Comments),
     ] {
         rt.update(|s, _| s.inspector_open = false);
         window_key(&mut rt, Key::Text(digit.into()), plain());
@@ -17795,16 +17806,19 @@ fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
     // Other digits are not tab keys.
     window_key(&mut rt, Key::Text("5".into()), plain());
     window_key(&mut rt, Key::Text("0".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
 
     // With the keyboard in the side panel, on the list of the AST Symbols tab, the panel
     // keeps it through a switch of tab and back.
-    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    rt.update(|s, tx| {
+        s.inspector_tab = crate::InspectorTab::AstSymbols;
+        s.focus_pane(FocusPane::Inspector, tx);
+    });
     settle_frames(&mut rt);
-    window_key(&mut rt, Key::Text("2".into()), plain());
+    window_key(&mut rt, Key::Text("1".into()), plain());
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
-    window_key(&mut rt, Key::Text("1".into()), plain());
+    window_key(&mut rt, Key::Text("2".into()), plain());
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
 }
@@ -17816,7 +17830,7 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     rt.update(|s, _| {
         s.focus = FocusPane::Diff;
         s.inspector_open = false;
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
+        s.inspector_tab = crate::InspectorTab::Comments;
     });
     rt.frame(1.0 / 60.0);
     let nav_mode = rt.state.nav_mode;
@@ -17831,14 +17845,14 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     );
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert!(rt.state.inspector_open, "gt opens the side panel");
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     assert_eq!(rt.state.nav_mode, nav_mode, "gt is not t");
 
     for tab in [
         crate::InspectorTab::PrAndIssues,
         crate::InspectorTab::Assistant,
-        crate::InspectorTab::AstSymbols,
+        crate::InspectorTab::Comments,
     ] {
         window_key(&mut rt, Key::Text("g".into()), plain());
         window_key(&mut rt, Key::Text("t".into()), plain());
@@ -17854,8 +17868,8 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     assert_eq!(rt.state.theme_spec, theme, "gT is not T");
     for tab in [
         crate::InspectorTab::PrAndIssues,
-        crate::InspectorTab::Comments,
         crate::InspectorTab::AstSymbols,
+        crate::InspectorTab::Comments,
     ] {
         window_key(&mut rt, Key::Text("g".into()), plain());
         window_key(&mut rt, Key::Text("T".into()), shift());
@@ -17865,17 +17879,17 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     // `]` still goes to the next tab, wrapping too.
     rt.update(|s, _| s.inspector_tab = crate::InspectorTab::Assistant);
     window_key(&mut rt, Key::Text("]".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
-    window_key(&mut rt, Key::Text("]".into()), plain());
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    window_key(&mut rt, Key::Text("]".into()), plain());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
 
     // Alone, `t` cycles the navigator view and `T` the theme.
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert_ne!(rt.state.nav_mode, nav_mode);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
     window_key(&mut rt, Key::Text("T".into()), shift());
     assert_ne!(rt.state.theme_spec, theme);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
 }
 
 #[test]
@@ -17885,7 +17899,7 @@ fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
     rt.update(|s, _| {
         s.focus = FocusPane::Diff;
         s.inspector_open = true;
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
+        s.inspector_tab = crate::InspectorTab::Comments;
     });
     rt.frame(1.0 / 60.0);
 
@@ -17893,7 +17907,7 @@ fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
     window_key(&mut rt, Key::Text("g".into()), plain());
     assert!(rt.state.status_message.is_some());
     window_key(&mut rt, Key::Text("t".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
     assert_eq!(rt.state.status_message, None);
 
     // A `g` before Settings opens is forgotten: after it closes, `t` is the navigator view.
@@ -17906,7 +17920,7 @@ fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
     assert!(!rt.state.settings.open);
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert_ne!(rt.state.nav_mode, nav_mode);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
 }
 
 #[test]
@@ -17937,7 +17951,7 @@ fn one_is_actual_size_while_an_image_preview_shows_and_a_tab_otherwise() {
     settle_frames(&mut rt);
     assert!(!rt.state.picture_preview_showing());
     window_key(&mut rt, Key::Text("1".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
 }
 
 #[test]

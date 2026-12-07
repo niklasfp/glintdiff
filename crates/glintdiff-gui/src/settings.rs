@@ -1121,7 +1121,7 @@ fn append_appearance_groups(
             setting_row(
                 "settings-toggle-inspector",
                 "Open side panel by default",
-                "Show the panel with AST Symbols, Comments, PR & Jira and AI on launch",
+                "Show the panel with Comments, AST Symbols, PR & Jira and AI on launch",
                 sw,
                 theme,
                 kit,

@@ -1,5 +1,5 @@
 //! The two side panel toggles at the ends of the title bar: the file navigator on the left
-//! (`b`) and the side panel with the `AST Symbols`, `Comments`, `PR & Jira` and `AI` tabs on
+//! (`b`) and the side panel with the `Comments`, `AST Symbols`, `PR & Jira` and `AI` tabs on
 //! the right (`i`).
 //!
 //! Each is an icon of a window with the pane it controls marked: a line where the pane begins
@@ -17,7 +17,7 @@ use crate::theme::GuiTheme;
 pub enum SidePanel {
     /// The file navigator, on the left.
     Navigator,
-    /// The panel with the `AST Symbols`, `Comments`, `PR & Jira` and `AI` tabs, on the right.
+    /// The panel with the `Comments`, `AST Symbols`, `PR & Jira` and `AI` tabs, on the right.
     Inspector,
 }
 
