@@ -936,7 +936,6 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
             let inline_images = inline_images.clone();
             let emoji_images = images.clone();
             let mut md = Markdown::new(markdown)
-                .highlight(crate::syntax::highlight_fence)
                 .tasks_read_only()
                 .selectable(true)
                 .images(move |src| images.get(src).cloned())

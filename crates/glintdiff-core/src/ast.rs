@@ -1349,11 +1349,17 @@ pub fn tokenize_lines(path: &str, source: &str) -> Vec<Vec<SyntaxSpan>> {
     }
 }
 
+/// The size cap on a Markdown fence tokenized by [`tokenize_fence_lines`]. A fence is laid out on
+/// a frontend's UI thread (the terminal app reads a document's fences while it draws), while a
+/// file is tokenized on the worker, so a fence is cut sooner: the longest fenced block that still
+/// gets colours, and anything above it stays plain.
+pub const MAX_FENCE_HIGHLIGHT_BYTES: usize = 64 * 1024;
+
 /// Tokenizes the code of one Markdown fenced code block. `fence_lang` is the fence's info string
 /// (`yaml`, `html`, `rust`, `c++`, `shell`, ...), matched without case, and may carry attributes
 /// after the language. Returns one empty list per line for a fence whose language is not known.
 pub fn tokenize_fence_lines(fence_lang: &str, source: &str) -> Vec<Vec<SyntaxSpan>> {
-    if source.is_empty() || source.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
+    if source.is_empty() || source.len() > MAX_FENCE_HIGHLIGHT_BYTES {
         return empty_lines(source);
     }
     #[cfg(feature = "syntax-languages")]
@@ -2696,9 +2702,122 @@ fn test_compute() {
         on_worker_stack(|| {
             let json = "[".repeat(30_000);
             assert!(!tokenize_lines("deep.json", &json).iter().all(Vec::is_empty));
+            // HTML deeper than the pre-scan allows is answered plain without the grammar, and
+            // one within it still walks the tree iteratively.
             let html = "<div>".repeat(8_000);
+            assert!(tokenize_lines("deep.html", &html).iter().all(Vec::is_empty));
+            let html = "<div>".repeat(150);
             assert!(!tokenize_lines("deep.html", &html).iter().all(Vec::is_empty));
         });
+    }
+
+    #[cfg(feature = "syntax-languages")]
+    #[test]
+    fn a_yaml_document_too_deep_for_its_scanner_is_left_plain() {
+        // tree-sitter-yaml 0.7.2's scanner overruns its 1 KiB serialization buffer at about 255
+        // levels of block nesting, and the parser asserts that length in release builds too: a C
+        // `abort()` no Rust panic hook sees. Both shapes must come back plain, on the worker's
+        // stack and on the UI thread's smaller one alike.
+        on_worker_stack(|| {
+            let dashes = format!("{}x", "- ".repeat(300));
+            assert!(dashes.len() < MAX_SYNTAX_HIGHLIGHT_BYTES);
+            assert!(
+                tokenize_lines("deep.yaml", &dashes)
+                    .iter()
+                    .all(Vec::is_empty)
+            );
+            assert!(
+                tokenize_fence_lines("yaml", &dashes)
+                    .iter()
+                    .all(Vec::is_empty)
+            );
+
+            let mut keys = String::new();
+            for level in 1..=300 {
+                keys.push_str(&" ".repeat(level));
+                keys.push_str("k:\n");
+            }
+            assert!(keys.len() < MAX_SYNTAX_HIGHLIGHT_BYTES);
+            assert!(tokenize_lines("deep.yaml", &keys).iter().all(Vec::is_empty));
+            assert!(
+                tokenize_fence_lines("yaml", &keys)
+                    .iter()
+                    .all(Vec::is_empty)
+            );
+        });
+    }
+
+    #[cfg(feature = "syntax-languages")]
+    #[test]
+    fn a_quoted_yaml_key_is_an_attribute_and_its_complex_value_stays_a_string() {
+        use SyntaxTokenKind::{Attribute, String};
+
+        let text = "\"name\": glintdiff\n";
+        let spans = &tokenize_lines("key.yaml", text)[0];
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.kind == Attribute && &text[span.start..span.end] == "\"name\""),
+            "a quoted key is not an attribute: {spans:?}"
+        );
+
+        // Inside a complex key the inner mapping is still a mapping: its own value is a string,
+        // not part of the outer key.
+        let text = "? {a: \"b\"}\n";
+        let spans = &tokenize_lines("key.yaml", text)[0];
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.kind == Attribute && &text[span.start..span.end] == "a"),
+            "the inner key is not an attribute: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.kind == String && &text[span.start..span.end] == "\"b\""),
+            "the value of a complex key is not a string: {spans:?}"
+        );
+    }
+
+    #[cfg(feature = "syntax-languages")]
+    #[test]
+    fn deeply_nested_xml_and_html_are_left_plain_quickly() {
+        // The XML and HTML grammars parse nesting quadratically. A fence is tokenized on the
+        // UI thread, so a document deep enough to freeze it is not parsed at all.
+        let started = std::time::Instant::now();
+
+        let xml = "<a>".repeat(37_000);
+        assert!(xml.len() < MAX_SYNTAX_HIGHLIGHT_BYTES);
+        assert!(tokenize_lines("deep.xml", &xml).iter().all(Vec::is_empty));
+
+        let html = "<div>".repeat(30_000);
+        assert!(html.len() < MAX_SYNTAX_HIGHLIGHT_BYTES);
+        assert!(tokenize_lines("deep.html", &html).iter().all(Vec::is_empty));
+        assert!(
+            tokenize_fence_lines("html", &"<div>".repeat(8_000))
+                .iter()
+                .all(Vec::is_empty)
+        );
+
+        // A generous bound that still catches a return to the grammars' own parsers.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "deeply nested XML and HTML took {elapsed:?}"
+        );
+    }
+
+    #[cfg(feature = "syntax-languages")]
+    #[test]
+    fn a_large_fence_is_left_plain_but_the_same_file_is_coloured() {
+        // A fence is laid out on the terminal app's UI thread on every frame it is shown; a file
+        // is tokenized on the worker. The smaller fence cap keeps a long code block from freezing
+        // the UI without costing the file its colours.
+        let big = "let x = 1;\n".repeat(8_000);
+        assert!(big.len() > MAX_FENCE_HIGHLIGHT_BYTES);
+        assert!(big.len() < MAX_SYNTAX_HIGHLIGHT_BYTES);
+        assert!(tokenize_fence_lines("rust", &big).iter().all(Vec::is_empty));
+        assert!(!tokenize_lines("big.rs", &big).iter().all(Vec::is_empty));
     }
 
     #[cfg(feature = "syntax-languages")]
@@ -2706,13 +2825,13 @@ fn test_compute() {
     fn deeply_nested_keys_and_flow_sequences_are_coloured_in_linear_time() {
         let started = std::time::Instant::now();
 
-        let depth = 400;
+        // JSON has no nesting bound.
         let mut json = String::new();
-        for _ in 0..depth {
+        for _ in 0..400 {
             json.push_str("{\"a\":");
         }
         json.push('1');
-        for _ in 0..depth {
+        for _ in 0..400 {
             json.push('}');
         }
         assert!(!tokenize_lines("deep.json", &json).iter().all(Vec::is_empty));
@@ -2722,6 +2841,8 @@ fn test_compute() {
                 .all(Vec::is_empty)
         );
 
+        // Below the YAML pre-scan's bound, so the grammar still reads these.
+        let depth = 150;
         let mut yaml = "[".repeat(depth);
         yaml.push_str("\"x\"");
         yaml.push_str(&"]".repeat(depth));

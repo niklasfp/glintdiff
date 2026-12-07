@@ -80,13 +80,6 @@ fn from_file_name(lower: &str) -> Option<&'static str> {
     }
 }
 
-/// The highlighter the rendered Markdown is drawn with: the built-in one, named here so the
-/// preview and the description use the same one and a test can ask what it does with a fence's
-/// language. `rune_kit::Markdown` keeps the highlights it gets per language and code.
-pub(crate) fn highlight_fence(lang: Option<&str>, code: &str) -> Vec<Highlight> {
-    highlight(lang, code).to_vec()
-}
-
 /// Highlights an entire file document in one pass (preserving multi-line strings/comments)
 /// and slices token ranges per 0-based line.
 pub fn highlight_document(path: &str, source: &str) -> Vec<Vec<Highlight>> {
