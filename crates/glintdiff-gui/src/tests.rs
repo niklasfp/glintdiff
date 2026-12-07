@@ -100,6 +100,66 @@ fn runtime(state: AppState, dark: bool) -> Runtime<AppState> {
 }
 
 #[test]
+fn a_previewed_markdown_fence_is_highlighted_in_the_language_it_names() {
+    // The preview draws fenced code through `syntax::highlight_fence` (the built-in highlighter
+    // with the app's syntax colours); a YAML fence must come back coloured, not plain.
+    let spans = crate::syntax::highlight_fence(Some("yaml"), "name: glintdiff\nenabled: true\n");
+    assert!(
+        !spans.is_empty(),
+        "the preview's highlighter leaves a YAML fence plain"
+    );
+
+    let fx = create_preview_fixture();
+    std::fs::write(
+        fx.config.repo_path.join("FENCE.md"),
+        "# Fence\n\n```yaml\nname: glintdiff\n```\n",
+    )
+    .unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
+    state.open_repo_file("FENCE.md", true);
+    state.toggle_preview();
+    let rt = runtime(state, true);
+    assert!(rt.find("preview-markdown").is_some());
+    assert!(
+        drawn_text(&rt).contains("name: glintdiff"),
+        "the preview does not draw the fence's code"
+    );
+}
+
+#[test]
+fn yaml_and_html_are_highlighted_in_the_diff_and_the_source_view() {
+    let fx = create_fixture();
+    let repo = fx.config.repo_path.clone();
+    std::fs::write(
+        repo.join("config.yaml"),
+        "# note\nname: glintdiff\nenabled: true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("PAGE.HTML"),
+        "<html><body class=\"main\">Hi</body></html>\n",
+    )
+    .unwrap();
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
+
+    for path in ["config.yaml", "PAGE.HTML"] {
+        state.select_file(path);
+        assert!(
+            state.new_highlights.iter().any(|line| !line.is_empty()),
+            "expected syntax highlights in the diff of {path}"
+        );
+        state.open_repo_file(path, true);
+        assert!(
+            state.source_highlights.iter().any(|line| !line.is_empty()),
+            "expected syntax highlights in the Source view of {path}"
+        );
+    }
+}
+
+#[test]
 fn renders_all_named_scenes_in_dark_and_light_themes() {
     let fx = create_fixture();
 

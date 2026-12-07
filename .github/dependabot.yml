@@ -14,6 +14,12 @@ updates:
     open-pull-requests-limit: 6
     commit-message:
       prefix: "build(deps)"
+    ignore:
+      # 0.3.12 and later grow the SQL parse table about tenfold for the same highlighting; the
+      # pin and its cc ceiling are explained in Cargo.toml.
+      - dependency-name: "tree-sitter-sequel"
+        versions:
+          - ">= 0.3.12"
     groups:
       gitoxide:
         patterns:
