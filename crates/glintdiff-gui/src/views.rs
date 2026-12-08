@@ -348,26 +348,43 @@ fn render_toolbar(
         .clip_rounded(0.0);
 
     // The way back to the start page, beside the file navigator toggle and before the
-    // review's controls. It goes through Close Repository, so unsaved drafts are still
-    // asked about.
-    if !s.shows_start_page() {
+    // review's controls. Over an open review it toggles the page without closing anything,
+    // so a second press (or Esc there) returns to the review.
+    if s.workspace.is_some() {
         let side = theme.fonts.small.line_height;
+        let open = s.start_page_open;
         bar = bar.child(
             row()
                 .key("btn-start-page")
                 .role("button")
                 .label("Home")
-                .help("Return to the start page")
+                .help(if open {
+                    "Back to the review"
+                } else {
+                    "Show the start page"
+                })
+                .checked(open)
                 .px(6.0)
                 .py(4.0)
                 .center()
                 .radius(5.0)
-                .fill(theme.panel)
-                .border(1.0, theme.border_subtle)
-                .on_press(|st: &mut AppState| st.close_repository())
+                .fill(if open { theme.selected_bg } else { theme.panel })
+                .border(
+                    1.0,
+                    if open {
+                        theme.accent
+                    } else {
+                        theme.border_subtle
+                    },
+                )
+                .on_press(|st: &mut AppState| st.toggle_start_page())
                 .child(
                     icon(&HOME_ICON, side)
-                        .color(theme.ink_secondary)
+                        .color(if open {
+                            theme.accent
+                        } else {
+                            theme.ink_secondary
+                        })
                         .a11y_hidden(),
                 ),
         );
@@ -2692,7 +2709,13 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let msg = s.status_message.as_deref().unwrap_or(if s.shows_start_page() {
+    let msg = s.status_message.as_deref().unwrap_or(if s.start_page_open {
+        if cfg!(target_os = "macos") {
+            "Start page · Esc back to review · o open a repository · # open a pull request · ⌘K palette"
+        } else {
+            "Start page · Esc back to review · o open a repository · # open a pull request · Ctrl+K palette"
+        }
+    } else if s.shows_start_page() {
         if cfg!(target_os = "macos") {
             "No repository open · o open a repository · # open a pull request · ⌘K palette"
         } else {

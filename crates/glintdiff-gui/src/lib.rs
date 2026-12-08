@@ -471,6 +471,10 @@ pub struct AppState {
     /// what a start without `--repo` outside any repository shows (from Finder or an
     /// application menu), and what Close Repository goes back to.
     pub no_repository: bool,
+    /// The start page was toggled over a review that is still open: the workspace, its
+    /// drafts and its scroll position stay as they are until the reviewer goes back or
+    /// chooses another repository.
+    pub start_page_open: bool,
     /// The start page, the list of repositories opened before, and what switching to
     /// another repository is waiting for. Session-wide: it outlives the review on screen.
     pub start: start_ui::StartUi,
@@ -798,6 +802,7 @@ impl AppState {
             watcher: None,
             startup_error: None,
             no_repository: false,
+            start_page_open: false,
             start: start_ui::StartUi::default(),
             crash: crash_ui::CrashUi::default(),
             repository: repository_ui::RepositoryUi::default(),
@@ -1538,6 +1543,9 @@ impl AppState {
     }
 
     pub(crate) fn switch_target(&mut self, target: DiffTarget, then: AfterReload) {
+        // A review that starts showing another target is the review on screen, not the page
+        // that covered it: a pull request opened from there lands on its diff.
+        self.close_start_page();
         self.config.target = target;
         self.request_reload(then);
     }
@@ -2440,6 +2448,25 @@ impl AppState {
         self.palette_open = false;
         self.palette_query = TextEdit::default();
         self.palette_index = 0;
+
+        // A command that acts on the review takes the start page away first; the ones that
+        // belong to the page, or open a dialog over it, leave it in place.
+        let stays_on_page = matches!(
+            &action,
+            PaletteAction::OpenRepository
+                | PaletteAction::OpenRecent(_)
+                | PaletteAction::ClearRecent
+                | PaletteAction::OpenPullRequest
+                | PaletteAction::OpenSettings
+                | PaletteAction::OpenAbout
+                | PaletteAction::CycleTheme
+                | PaletteAction::OpenThemePicker
+                | PaletteAction::SelectTheme(_)
+                | PaletteAction::CloseRepository
+        );
+        if self.start_page_open && !stays_on_page {
+            self.close_start_page();
+        }
 
         match action {
             PaletteAction::SelectFile(path) => self.open_repo_file(&path, false),
@@ -3547,6 +3574,10 @@ pub const START_PAGE_SCENE: &str = "start-page";
 /// again either.
 pub const START_PAGE_RECENT_SCENE: &str = "start-page-recent";
 
+/// The scene of the start page toggled over a review that stays open, with the way back to
+/// it. Unlike the scenes of a start outside a repository it can be left again.
+pub const HOME_SCENE: &str = "home";
+
 /// The scene of a review with the notice about a crash of an earlier run.
 pub const CRASH_NOTICE_SCENE: &str = "crash-notice";
 
@@ -4348,6 +4379,7 @@ pub const SCENES: &[SceneDef] = &[
     (CRASH_REPORT_SCENE, |s| s.crash_scene(true)),
     (START_PAGE_SCENE, |s| s.start_page_scene(false)),
     (START_PAGE_RECENT_SCENE, |s| s.start_page_scene(true)),
+    (HOME_SCENE, |s| s.toggle_start_page()),
     ("tree", |s| {
         s.palette_open = false;
         s.composer_open = false;

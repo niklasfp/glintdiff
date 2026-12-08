@@ -27,7 +27,7 @@ use glintdiff_core::store::ReviewGlance;
 use rune::{El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
-use crate::focus_ui::Move;
+use crate::focus_ui::{MAIN_PANE_KEY, Move};
 use crate::repository_ui::{OPEN_REPOSITORY_KEY_LABEL, PALETTE_KEY_LABEL, SETTINGS_KEY_LABEL};
 use crate::theme::GuiTheme;
 use crate::{AppState, OPEN_PR_INPUT_KEY, PALETTE_INPUT_KEY};
@@ -38,6 +38,8 @@ pub const START_PAGE_KEY: &str = "start-page";
 pub const START_OPEN_REPOSITORY_KEY: &str = "start-open-repository";
 /// Rune key of the Open Pull Request button.
 pub const START_OPEN_PULL_REQUEST_KEY: &str = "start-open-pull-request";
+/// Rune key of the button that returns from the start page to the review still open.
+pub const START_BACK_KEY: &str = "start-back-to-review";
 /// Rune key of the list of repositories opened before.
 pub const START_RECENT_LIST_KEY: &str = "start-recent";
 /// Rune key of what the page says in place of the list when there is none.
@@ -292,9 +294,39 @@ impl AppState {
 
     // ----- The page -----------------------------------------------------------------------
 
-    /// Whether the window shows the start page: no repository is open.
+    /// Whether the window shows the start page: no repository is open, or the review is
+    /// still open behind the page the Home button toggled over it.
     pub fn shows_start_page(&self) -> bool {
-        self.workspace.is_none()
+        self.workspace.is_none() || self.start_page_open
+    }
+
+    /// The title bar's Home button: over an open review it shows the start page without
+    /// closing anything, and a second press goes back to the review. Without a repository
+    /// there is nothing to toggle.
+    pub fn toggle_start_page(&mut self) {
+        if self.workspace.is_none() {
+            return;
+        }
+        if self.start_page_open {
+            self.close_start_page();
+        } else {
+            self.start_page_open = true;
+            self.pending_focus = Some(START_PAGE_KEY);
+            self.show_start_page();
+        }
+    }
+
+    /// Back to the review that stayed open under the start page. The review was never torn
+    /// down, so nothing is read or reloaded.
+    pub fn close_start_page(&mut self) {
+        if !self.start_page_open {
+            return;
+        }
+        self.start_page_open = false;
+        self.start.run = None;
+        if self.workspace.is_some() {
+            self.pending_focus = Some(MAIN_PANE_KEY);
+        }
     }
 
     /// The start page comes on screen: the list is read again and its repositories are
@@ -369,6 +401,7 @@ impl AppState {
         self.main_file_changed();
         self.status_message = None;
         self.no_repository = true;
+        self.start_page_open = false;
         self.start.run = None;
         self.start.cursor = 0;
         self.start.glances.clear();
@@ -489,6 +522,11 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.mods.alt || e.mods.cmd || e.mods.ctrl {
         return false;
     }
+    // The page was toggled over a review that is still open: Esc is the way back.
+    if e.key == Key::Escape && s.start_page_open {
+        s.close_start_page();
+        return true;
+    }
     if e.key == Key::Tab {
         let step = if e.mods.shift { Move::Up } else { Move::Down };
         s.move_start_cursor(step, tx);
@@ -550,7 +588,7 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let cursor = s.start_cursor();
     let line = theme.fonts.small.line_height;
 
-    let header = row()
+    let mut header = row()
         .w_full()
         .gap(14.0)
         .center_y()
@@ -569,6 +607,30 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                         .color(theme.muted),
                 ),
         );
+    // The page was toggled over a review that is still open: say plainly how to go back.
+    if s.start_page_open {
+        header = header.child(el().grow(1.0)).child(
+            row()
+                .key(START_BACK_KEY)
+                .role("button")
+                .label("Back to review")
+                .help("Back to the review (Esc)")
+                .px(10.0)
+                .py(5.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(theme.panel)
+                .border(1.0, theme.border_subtle)
+                .on_press(|st: &mut AppState| st.close_start_page())
+                .child(
+                    text("← Back to review")
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.accent),
+                )
+                .child(text("Esc").font(theme.mono_small(kit)).color(theme.muted)),
+        );
+    }
 
     let action = |key: &'static str,
                   title: &'static str,
@@ -724,36 +786,42 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     }
     page = page.child(list);
 
-    page = page.child(
-        col()
-            .key("start-hints")
-            .w_full()
-            .gap(4.0)
-            .child(
-                text(format!(
-                    "↑ ↓ move · Enter open · x remove from the list · {PALETTE_KEY_LABEL} \
-                     commands · {SETTINGS_KEY_LABEL} settings"
-                ))
-                .font(theme.small(kit))
-                .color(theme.muted),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        text("From a terminal:")
-                            .font(theme.small(kit))
-                            .color(theme.muted),
-                    )
-                    .child(
-                        text(OPEN_REPOSITORY_COMMAND)
-                            .key("no-repository-command")
-                            .font(theme.mono_small(kit))
-                            .color(theme.ink_secondary),
-                    ),
-            ),
-    );
+    let hints = if s.start_page_open {
+        format!(
+            "Esc back to review · ↑ ↓ move · Enter open · x remove from the list · \
+             {PALETTE_KEY_LABEL} commands · {SETTINGS_KEY_LABEL} settings"
+        )
+    } else {
+        format!(
+            "↑ ↓ move · Enter open · x remove from the list · {PALETTE_KEY_LABEL} \
+             commands · {SETTINGS_KEY_LABEL} settings"
+        )
+    };
+    let mut hints_col = col()
+        .key("start-hints")
+        .w_full()
+        .gap(4.0)
+        .child(text(hints).font(theme.small(kit)).color(theme.muted));
+    // The command that starts without a repository is no help to a review already open.
+    if !s.start_page_open {
+        hints_col = hints_col.child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text("From a terminal:")
+                        .font(theme.small(kit))
+                        .color(theme.muted),
+                )
+                .child(
+                    text(OPEN_REPOSITORY_COMMAND)
+                        .key("no-repository-command")
+                        .font(theme.mono_small(kit))
+                        .color(theme.ink_secondary),
+                ),
+        );
+    }
+    page = page.child(hints_col);
 
     col()
         .key(START_PAGE_KEY)
