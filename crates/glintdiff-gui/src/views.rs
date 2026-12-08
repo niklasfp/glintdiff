@@ -1837,6 +1837,11 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
         line_row = line_row.fill(theme.cursor_bg);
     }
     let line_row = cursor.draw(line_row, s, theme);
+    let code_line = crate::copy_ui::CodeLine {
+        side: DiffSide::New,
+        line: line_no,
+        rows_stamp: stamp,
+    };
     // The row is the list's, under the list's key for it; the line keeps its own key inside.
     col().w_full().child(
         line_row
@@ -1868,7 +1873,9 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
                         theme.mono(kit),
                     )
                     .selection_color(kit.selection())
-                    .on_secondary_press(crate::copy_ui::code_menu),
+                    .on_secondary_press(move |s: &mut AppState, at, tx| {
+                        crate::copy_ui::code_menu(s, Some(code_line), at, tx);
+                    }),
                 ),
             ),
     )
@@ -2030,6 +2037,11 @@ fn render_unified_line_row(
             of_line(&s.old_identifiers, line.old_line),
         ),
     };
+    let code_line = ln.map(|line_no| crate::copy_ui::CodeLine {
+        side,
+        line: line_no,
+        rows_stamp: stamp,
+    });
 
     let is_highlighted = active_highlight.is_some_and(|(h_ln, h_side)| match h_side {
         DiffSide::New => line.new_line == Some(h_ln),
@@ -2098,7 +2110,9 @@ fn render_unified_line_row(
                 theme.mono(kit),
             )
             .selection_color(kit.selection())
-            .on_secondary_press(crate::copy_ui::code_menu),
+            .on_secondary_press(move |s: &mut AppState, at, tx| {
+                crate::copy_ui::code_menu(s, code_line, at, tx);
+            }),
         ),
     )
 }
@@ -2185,6 +2199,11 @@ fn render_split_cell(
             of_line(&s.new_identifiers, line.new_line),
         ),
     };
+    let code_line = ln.map(|line_no| crate::copy_ui::CodeLine {
+        side,
+        line: line_no,
+        rows_stamp: stamp,
+    });
     let is_highlighted =
         active_highlight.is_some_and(|(h_ln, h_side)| h_side == side && ln == Some(h_ln));
     let no_str = ln
@@ -2250,7 +2269,9 @@ fn render_split_cell(
                     theme.mono(kit),
                 )
                 .selection_color(kit.selection())
-                .on_secondary_press(crate::copy_ui::code_menu),
+                .on_secondary_press(move |s: &mut AppState, at, tx| {
+                    crate::copy_ui::code_menu(s, code_line, at, tx);
+                }),
                 s.code_selection_side.is_some_and(|on| on != side),
             )),
     )
