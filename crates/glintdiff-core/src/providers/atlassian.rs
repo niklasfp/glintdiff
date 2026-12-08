@@ -21,6 +21,13 @@ use crate::providers::{IssueInfo, IssueTrackerProvider, LinkedDocument};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The host of a provider's base URL, for a failure that names it.
+fn host_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+}
+
 /// First-class Atlassian MCP provider (Jira tickets + linked Confluence specs).
 pub struct AtlassianMcpProvider {
     server_config: McpServerConfig,
@@ -336,8 +343,8 @@ impl JiraRestProvider {
             // A refused login is the one failure this backend can name beyond its sentence.
             if status.as_u16() == 401 {
                 return Err(CoreError::ProviderRequest(ProviderError {
-                    provider: "atlassian".to_string(),
-                    host: None,
+                    provider: self.provider_name().to_string(),
+                    host: host_of(&self.base_url),
                     kind: ProviderErrorKind::Unauthenticated,
                     retry_at: None,
                     message,
@@ -867,6 +874,47 @@ mod tests {
             Some("- Passes CI")
         );
 
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_jira_401_is_unauthenticated_and_names_its_provider_and_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"errorMessages":["Unauthorized"]}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let cloud =
+            JiraRestProvider::cloud(base_url.clone(), "dev@acme.com".into(), "api-tok".into())
+                .unwrap();
+        let dc = JiraRestProvider::data_center(base_url, "pat-secret".into()).unwrap();
+        for (provider_name, provider) in [("jira-cloud-rest", cloud), ("jira-dc-rest", dc)] {
+            let error = provider.fetch_issue("PROJ-1").unwrap_err();
+            let failure = error.provider_error().expect("a typed provider failure");
+            assert_eq!(failure.kind, ProviderErrorKind::Unauthenticated);
+            assert_eq!(failure.provider, provider_name);
+            assert_eq!(failure.host.as_deref(), Some("127.0.0.1"));
+            assert!(
+                failure.message.contains("returned 401"),
+                "{}",
+                failure.message
+            );
+        }
         server.join().unwrap();
     }
 

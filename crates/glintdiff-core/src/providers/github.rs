@@ -110,6 +110,10 @@ const RATE_LIMIT_REMAINING: &str = "X-RateLimit-Remaining";
 const RATE_LIMIT_RESET: &str = "X-RateLimit-Reset";
 const RETRY_AFTER: &str = "Retry-After";
 
+/// What the app says when GitHub refuses a request for want of a login.
+const GITHUB_SIGN_IN: &str =
+    "GitHub authentication required: run `gh auth login` or set GITHUB_TOKEN";
+
 /// What a GitHub response means as a failure, independent of the request it answered: `None`
 /// when it is not one. `has_token` says whether the request carried a login, which tells a
 /// refused request from a signed-out one; `now` fixes the instant a `Retry-After` counts from.
@@ -120,34 +124,47 @@ fn classify_response(
     has_token: bool,
     now: DateTime<Utc>,
 ) -> Option<(ProviderErrorKind, Option<DateTime<Utc>>)> {
-    let rate_limited = |retry_at| Some((ProviderErrorKind::RateLimited, retry_at));
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    classify(status, headers, parsed.as_ref(), body, has_token, now)
+}
+
+/// [`classify_response`] on a body that was already parsed, so a caller reads an answer once.
+fn classify(
+    status: u16,
+    headers: &HeaderMap,
+    parsed: Option<&Value>,
+    body: &str,
+    has_token: bool,
+    now: DateTime<Utc>,
+) -> Option<(ProviderErrorKind, Option<DateTime<Utc>>)> {
+    let rate_limited = || {
+        Some((
+            ProviderErrorKind::RateLimited,
+            rate_limit_retry_at(headers, body, now),
+        ))
+    };
 
     if (200..300).contains(&status) {
         // A GraphQL answer is a 200 even when it failed: the kind is in its `errors`.
-        match serde_json::from_str::<Value>(body) {
-            Ok(parsed) if has_graphql_rate_limit(&parsed) => {
-                return rate_limited(reset_at(headers));
-            }
-            Ok(_) => return None,
-            Err(_) if body.trim().is_empty() => return None,
-            Err(_) => return Some((ProviderErrorKind::Unreachable, None)),
-        }
+        return match parsed {
+            Some(value) if has_graphql_rate_limit(value) => rate_limited(),
+            Some(_) => None,
+            None if body.trim().is_empty() => None,
+            None => Some((ProviderErrorKind::Unreachable, None)),
+        };
     }
     if status == 401 {
         return Some((ProviderErrorKind::Unauthenticated, None));
     }
     if status == 429 {
-        return rate_limited(retry_after(headers, now).or_else(|| reset_at(headers)));
+        return rate_limited();
     }
     if status == 403 {
-        if header_number(headers, RATE_LIMIT_REMAINING) == Some(0) {
-            return rate_limited(reset_at(headers));
-        }
-        if let Some(at) = retry_after(headers, now) {
-            return rate_limited(Some(at));
-        }
-        if is_secondary_rate_limit(body) {
-            return rate_limited(Some(now + TimeDelta::seconds(60)));
+        if headers.contains_key(RETRY_AFTER)
+            || header_number(headers, RATE_LIMIT_REMAINING) == Some(0)
+            || is_secondary_rate_limit(body)
+        {
+            return rate_limited();
         }
         return Some((
             if has_token {
@@ -165,6 +182,24 @@ fn classify_response(
         return Some((ProviderErrorKind::Unreachable, None));
     }
     Some((ProviderErrorKind::Other, None))
+}
+
+/// When a rate-limited request may be sent again, by one order for every rate limit:
+/// `Retry-After` first, then `X-RateLimit-Reset` once the allowance is spent, then the wait a
+/// secondary limit asks for, else no time at all. Every header value is read without trusting
+/// it: a malformed, negative or oversized one gives no time, never a panic.
+fn rate_limit_retry_at(
+    headers: &HeaderMap,
+    body: &str,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    after_retry_after(headers, now)
+        .or_else(|| reset_at(headers, now))
+        .or_else(|| {
+            is_secondary_rate_limit(body)
+                .then(|| now.checked_add_signed(TimeDelta::seconds(60)))
+                .flatten()
+        })
 }
 
 /// Whether a GraphQL answer carries an error of `type: "RATE_LIMITED"`, which GitHub sends
@@ -193,15 +228,103 @@ fn header_number(headers: &HeaderMap, name: &str) -> Option<i64> {
     headers.get(name)?.to_str().ok()?.trim().parse().ok()
 }
 
-/// The instant `X-RateLimit-Reset` names, in epoch seconds.
-fn reset_at(headers: &HeaderMap) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(header_number(headers, RATE_LIMIT_RESET)?, 0)
+/// The instant `X-RateLimit-Reset` names, in epoch seconds, and only once the allowance is
+/// spent: a reset with requests left says nothing about when requests are accepted again.
+fn reset_at(headers: &HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if header_number(headers, RATE_LIMIT_REMAINING) != Some(0) {
+        return None;
+    }
+    let seconds = header_number(headers, RATE_LIMIT_RESET)?;
+    future(DateTime::from_timestamp(seconds, 0), now)
 }
 
-/// The instant a `Retry-After` in seconds counts to.
-fn retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let seconds = header_number(headers, RETRY_AFTER)?;
-    (seconds >= 0).then(|| now + TimeDelta::seconds(seconds))
+/// The instant a `Retry-After` names, in seconds from `now` or as an HTTP date.
+fn after_retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<i64>() {
+        if seconds < 0 {
+            return None;
+        }
+        return future(
+            now.checked_add_signed(TimeDelta::try_seconds(seconds)?),
+            now,
+        );
+    }
+    future(
+        DateTime::parse_from_rfc2822(value)
+            .ok()
+            .map(|at| at.with_timezone(&Utc)),
+        now,
+    )
+}
+
+/// `at` when it still lies ahead: a time that has passed says nothing about when to try again.
+fn future(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    at.filter(|at| *at > now)
+}
+
+/// What a rate-limited request tells the user: when it may be tried again, named in `tz`, or
+/// that the limit is simply used up. It says nothing about whether anything was changed,
+/// because the same sentence follows a read and a write. `now` fixes what counts as later
+/// today, so a test can fix the instant and the zone.
+fn rate_limit_message<Tz: chrono::TimeZone>(
+    retry_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Some(at) = retry_at.filter(|at| *at > now) else {
+        return "GitHub's request limit is used up. Try again in a few minutes.".to_string();
+    };
+    let at = at.with_timezone(tz);
+    let now = now.with_timezone(tz);
+    let until = if at.date_naive() == now.date_naive() {
+        at.format("%H:%M").to_string()
+    } else {
+        at.format("%a %-d %b %H:%M").to_string()
+    };
+    format!("GitHub's request limit is used up until {until}. Try again then.")
+}
+
+/// The sentence a GitHub failure shows for a kind that GitHub itself reported.
+fn failure_message(
+    kind: ProviderErrorKind,
+    retry_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    method: &str,
+    url: &str,
+    status: u16,
+    body: &str,
+) -> String {
+    match kind {
+        ProviderErrorKind::RateLimited => rate_limit_message(retry_at, now, &Local),
+        ProviderErrorKind::Unauthenticated => GITHUB_SIGN_IN.to_string(),
+        ProviderErrorKind::Forbidden => format!(
+            "GitHub refused the request for {url} (HTTP {status}: {}). The GitHub token in \
+             use is not allowed to do this: run `gh auth login`, or set GITHUB_TOKEN to a \
+             token that has access.",
+            github_error_message(body)
+        ),
+        ProviderErrorKind::NotFound => format!(
+            "GitHub has nothing at {url} (HTTP {status}: {}).",
+            github_error_message(body)
+        ),
+        ProviderErrorKind::Unreachable if (500..600).contains(&status) => format!(
+            "GitHub API {method} {url} returned {status}: {}. It may be down or behind a \
+             proxy; try again later.",
+            truncate_error(body)
+        ),
+        ProviderErrorKind::Unreachable => format!(
+            "GitHub API {method} {url} answered with something that is not its API. It may \
+             be down or behind a proxy; try again later."
+        ),
+        _ => format!(
+            "GitHub answered {method} {url} with HTTP {status}: {}.",
+            truncate_error(body)
+        ),
+    }
 }
 
 /// Parsed GitHub host + owner + repository tuple from a Git remote URL.
@@ -364,137 +487,108 @@ impl GitHubRestProvider {
         self.failure(
             ProviderErrorKind::Unauthenticated,
             None,
-            "GitHub authentication required: run `gh auth login` or set GITHUB_TOKEN.".to_string(),
+            GITHUB_SIGN_IN.to_string(),
         )
     }
 
-    fn rate_limit_error(
-        &self,
-        retry_at: Option<DateTime<Utc>>,
-        method: &str,
-        url: &str,
-        status: u16,
-        body: &str,
-    ) -> CoreError {
-        let message = self.failure_message(
-            ProviderErrorKind::RateLimited,
-            retry_at,
-            method,
-            url,
-            status,
-            body,
-        );
+    fn rate_limit_error(&self, retry_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> CoreError {
+        let message = rate_limit_message(retry_at, now, &Local);
         self.failure(ProviderErrorKind::RateLimited, retry_at, message)
     }
 
-    /// The failure a response is, or `None` when it answered the request. Only JSON answers
-    /// are classified, because only they are what GitHub's API is.
-    fn classified(
+    /// The failure a response is, or `None` when it answered the request. `parsed` is the body
+    /// already read as JSON, so an answer is never read twice.
+    fn response_failure(
         &self,
         method: &str,
         url: &str,
         status: u16,
         headers: &HeaderMap,
+        parsed: Option<&Value>,
         body: &str,
     ) -> Option<CoreError> {
-        let (kind, retry_at) =
-            classify_response(status, headers, body, self.token.is_some(), Utc::now())?;
-        let message = self.failure_message(kind, retry_at, method, url, status, body);
+        let now = Utc::now();
+        let (kind, retry_at) = classify(status, headers, parsed, body, self.token.is_some(), now)?;
+        if kind == ProviderErrorKind::RateLimited {
+            return Some(self.rate_limit_error(retry_at, now));
+        }
+        let message = failure_message(kind, retry_at, now, method, url, status, body);
         Some(self.failure(kind, retry_at, message))
     }
 
-    fn failure_message(
+    /// The kind of a response that is known not to have succeeded: every status outside 2xx
+    /// has one.
+    fn refusal(
         &self,
-        kind: ProviderErrorKind,
-        retry_at: Option<DateTime<Utc>>,
-        method: &str,
-        url: &str,
         status: u16,
+        headers: &HeaderMap,
         body: &str,
-    ) -> String {
-        match kind {
-            ProviderErrorKind::RateLimited => match retry_at {
-                Some(at) => format!(
-                    "GitHub's request limit is used up until {}. Nothing was changed; try \
-                     again then.",
-                    at.with_timezone(&Local).format("%H:%M")
-                ),
-                None => "GitHub's request limit is used up. Nothing was changed; try again in \
-                         a few minutes."
-                    .to_string(),
-            },
-            ProviderErrorKind::Unauthenticated => {
-                "GitHub authentication required: run `gh auth login` or set GITHUB_TOKEN."
-                    .to_string()
-            }
-            ProviderErrorKind::Forbidden => format!(
-                "GitHub refused the request for {url} (HTTP {status}: {}). The GitHub token in \
-                 use is not allowed to do this: run `gh auth login`, or set GITHUB_TOKEN to a \
-                 token that has access.",
-                github_error_message(body)
-            ),
-            ProviderErrorKind::NotFound => format!(
-                "GitHub has nothing at {url} (HTTP {status}: {}).",
-                github_error_message(body)
-            ),
-            ProviderErrorKind::Unreachable if (500..600).contains(&status) => format!(
-                "GitHub API {method} {url} returned {status}: {}. It may be down or behind a \
-                 proxy; try again later.",
-                truncate_error(body)
-            ),
-            ProviderErrorKind::Unreachable => format!(
-                "GitHub API {method} {url} answered with something that is not its API. It may \
-                 be down or behind a proxy; try again later."
-            ),
-            ProviderErrorKind::NotConfigured => {
-                "GitHub is not configured: name a host and a login before asking it anything."
-                    .to_string()
-            }
-            ProviderErrorKind::Unsupported => "GitHub does not support this request.".to_string(),
-            ProviderErrorKind::Other => format!(
-                "GitHub answered {method} {url} with HTTP {status}: {}.",
-                truncate_error(body)
-            ),
-        }
+        now: DateTime<Utc>,
+    ) -> (ProviderErrorKind, Option<DateTime<Utc>>) {
+        classify_response(status, headers, body, self.token.is_some(), now)
+            .unwrap_or((ProviderErrorKind::Other, None))
     }
 
-    /// A failure to send the request at all: no connection, no answer in time.
-    fn transport_failure(&self, method: &str, url: &str, error: &reqwest::Error) -> CoreError {
+    /// A failure to send the request: no connection, or no answer in time.
+    fn send_failure(&self, method: &str, url: &str, error: &reqwest::Error) -> CoreError {
         let what = if error.is_timeout() {
             "the request timed out"
         } else if error.is_connect() {
             "the connection failed"
         } else {
-            "the request could not be sent"
+            "the request did not get an answer"
         };
-        let message = format!(
-            "GitHub could not be reached: {what} for {method} {url}. Check your connection and \
-             try again."
-        );
+        // A write that did not fail to connect may have been taken even though its answer
+        // never arrived, so it must not say it was not sent.
+        let message = if method == "GET" || error.is_connect() {
+            format!(
+                "GitHub could not be reached: {what} for {method} {url}. Check your connection \
+                 and try again."
+            )
+        } else {
+            format!(
+                "GitHub could not be reached: {what} for {method} {url}. It is not known \
+                 whether GitHub took the request: look at the pull request before sending it \
+                 again."
+            )
+        };
         self.failure(ProviderErrorKind::Unreachable, None, message)
+    }
+
+    /// A failure to read the answer of a request whose status already arrived.
+    fn read_failure(&self, method: &str, url: &str) -> CoreError {
+        let message = if method == "GET" {
+            format!("GitHub answered {method} {url}, but its answer could not be read. Try again.")
+        } else {
+            format!(
+                "GitHub answered {method} {url}, but its answer could not be read. It is not \
+                 known whether GitHub took the request: look at the pull request before \
+                 sending it again."
+            )
+        };
+        self.failure(ProviderErrorKind::Unreachable, None, message)
+    }
+
+    fn not_its_api(&self, method: &str, url: &str) -> CoreError {
+        self.failure(
+            ProviderErrorKind::Unreachable,
+            None,
+            format!(
+                "GitHub API {method} {url} answered with something that is not its API. It may \
+                 be down or behind a proxy; try again later."
+            ),
+        )
     }
 
     fn get_json(&self, url: &str) -> Result<Value> {
         let (status, headers, text) = self.get_text(url)?;
-        if let Some(error) = self.classified("GET", url, status, &headers, &text) {
+        let parsed = serde_json::from_str::<Value>(&text).ok();
+        if let Some(error) =
+            self.response_failure("GET", url, status, &headers, parsed.as_ref(), &text)
+        {
             return Err(error);
         }
-        serde_json::from_str(&text).map_err(|_| {
-            self.failure(
-                ProviderErrorKind::Unreachable,
-                None,
-                format!(
-                    "GitHub API GET {url} answered with something that is not its API. It may \
-                     be down or behind a proxy; try again later."
-                ),
-            )
-        })
-    }
-
-    /// GETs `url` and returns the HTTP status, the headers and the body, for callers that tell
-    /// a missing resource from a refused request.
-    fn get_with_status(&self, url: &str) -> Result<(u16, HeaderMap, String)> {
-        self.get_text(url)
+        parsed.ok_or_else(|| self.not_its_api("GET", url))
     }
 
     fn post_json(&self, url: &str, body: &Value) -> Result<Value> {
@@ -507,28 +601,20 @@ impl GitHubRestProvider {
             .headers(self.headers()?)
             .json(body)
             .send()
-            .map_err(|e| self.transport_failure("POST", url, &e))?;
+            .map_err(|e| self.send_failure("POST", url, &e))?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let text = resp
-            .text()
-            .map_err(|e| self.transport_failure("POST", url, &e))?;
-        if let Some(error) = self.classified("POST", url, status, &headers, &text) {
+        let text = resp.text().map_err(|_| self.read_failure("POST", url))?;
+        let parsed = serde_json::from_str::<Value>(&text).ok();
+        if let Some(error) =
+            self.response_failure("POST", url, status, &headers, parsed.as_ref(), &text)
+        {
             return Err(error);
         }
         if text.trim().is_empty() {
             return Ok(json!({}));
         }
-        serde_json::from_str(&text).map_err(|_| {
-            self.failure(
-                ProviderErrorKind::Unreachable,
-                None,
-                format!(
-                    "GitHub API POST {url} answered with something that is not its API. It may \
-                     be down or behind a proxy; try again later."
-                ),
-            )
-        })
+        parsed.ok_or_else(|| self.not_its_api("POST", url))
     }
 
     /// GETs `url` and returns the status, the headers and the body, whatever the status is.
@@ -538,12 +624,10 @@ impl GitHubRestProvider {
             .get(url)
             .headers(self.headers()?)
             .send()
-            .map_err(|e| self.transport_failure("GET", url, &e))?;
+            .map_err(|e| self.send_failure("GET", url, &e))?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let text = resp
-            .text()
-            .map_err(|e| self.transport_failure("GET", url, &e))?;
+        let text = resp.text().map_err(|_| self.read_failure("GET", url))?;
         Ok((status, headers, text))
     }
 
@@ -553,37 +637,29 @@ impl GitHubRestProvider {
         let slug = format!("{}/{}", self.repo.owner, self.repo.repo);
         let url = format!("{}/repos/{slug}/autolinks?per_page=100", self.api_base_url);
         let (status, headers, text) = self.get_text(&url)?;
-        match status {
-            200..=299 => autolinks::parse_github_json(&text),
-            401 => Err(self.unauthenticated()),
-            403 | 404 => {
-                if let Some((ProviderErrorKind::RateLimited, retry_at)) =
-                    classify_response(status, &headers, &text, self.token.is_some(), Utc::now())
-                {
-                    return Err(self.rate_limit_error(retry_at, "GET", &url, status, &text));
-                }
-                Err(CoreError::AutolinkImport {
-                    reason: format!("reading autolinks needs admin access to {slug} on GitHub"),
-                    cli_hint: format!(
-                        "ask an admin to run `gh api repos/{slug}/autolinks > autolinks.json` and \
-                         import that file with `glintdiff autolink import autolinks.json`, or add \
-                         them with `glintdiff autolink add`"
-                    ),
-                })
-            }
-            _ => Err(self
-                .classified("GET", &url, status, &headers, &text)
-                .unwrap_or_else(|| {
-                    self.failure(
-                        ProviderErrorKind::Other,
-                        None,
-                        format!(
-                            "GitHub API GET {url} returned {status}: {}.",
-                            truncate_error(&text)
-                        ),
-                    )
-                })),
+        if (200..300).contains(&status) {
+            return autolinks::parse_github_json(&text);
         }
+        if status == 401 {
+            return Err(self.unauthenticated());
+        }
+        let now = Utc::now();
+        let (kind, retry_at) = self.refusal(status, &headers, &text, now);
+        if kind == ProviderErrorKind::RateLimited {
+            return Err(self.rate_limit_error(retry_at, now));
+        }
+        if matches!(status, 403 | 404) {
+            return Err(CoreError::AutolinkImport {
+                reason: format!("reading autolinks needs admin access to {slug} on GitHub"),
+                cli_hint: format!(
+                    "ask an admin to run `gh api repos/{slug}/autolinks > autolinks.json` and \
+                     import that file with `glintdiff autolink import autolinks.json`, or add \
+                     them with `glintdiff autolink add`"
+                ),
+            });
+        }
+        let message = failure_message(kind, retry_at, now, "GET", &url, status, &text);
+        Err(self.failure(kind, retry_at, message))
     }
 
     /// Reads issue or pull request `number` of the repository. GitHub answers for both under
@@ -594,34 +670,21 @@ impl GitHubRestProvider {
             self.api_base_url, self.repo.owner, self.repo.repo
         );
         let (status, headers, text) = self.get_text(&url)?;
-        match status {
-            200..=299 => {
-                let val: Value = serde_json::from_str(&text).map_err(|_| {
-                    self.failure(
-                        ProviderErrorKind::Unreachable,
-                        None,
-                        format!(
-                            "GitHub API GET {url} answered with something that is not its API. \
-                             It may be down or behind a proxy; try again later."
-                        ),
-                    )
-                })?;
-                Ok(Some(normalize_github_issue(&val, number)))
-            }
-            404 | 410 => Ok(None),
-            _ => Err(self
-                .classified("GET", &url, status, &headers, &text)
-                .unwrap_or_else(|| {
-                    self.failure(
-                        ProviderErrorKind::Other,
-                        None,
-                        format!(
-                            "GitHub API GET {url} returned {status}: {}.",
-                            truncate_error(&text)
-                        ),
-                    )
-                })),
+        if (200..300).contains(&status) {
+            let val: Value =
+                serde_json::from_str(&text).map_err(|_| self.not_its_api("GET", &url))?;
+            return Ok(Some(normalize_github_issue(&val, number)));
         }
+        if matches!(status, 404 | 410) {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let (kind, retry_at) = self.refusal(status, &headers, &text, now);
+        if kind == ProviderErrorKind::RateLimited {
+            return Err(self.rate_limit_error(retry_at, now));
+        }
+        let message = failure_message(kind, retry_at, now, "GET", &url, status, &text);
+        Err(self.failure(kind, retry_at, message))
     }
 
     fn fetch_checks(&self, head_sha: &str) -> Vec<CiCheck> {
@@ -1015,26 +1078,22 @@ impl PullRequestProvider for GitHubRestProvider {
             "{}/repos/{}/{}/pulls/{number}",
             self.api_base_url, self.repo.owner, self.repo.repo
         );
-        let (status, headers, text) = self.get_with_status(&url)?;
-        match status {
-            200..=299 => {}
+        let (status, headers, text) = self.get_text(&url)?;
+        if !(200..300).contains(&status) {
             // GitHub also answers 404 for a private repository the token cannot read.
-            404 => return Ok(None),
-            401 | 403 => {
-                if let Some((ProviderErrorKind::RateLimited, retry_at)) =
-                    classify_response(status, &headers, &text, self.token.is_some(), Utc::now())
-                {
-                    return Err(self.rate_limit_error(retry_at, "GET", &url, status, &text));
-                }
+            if status == 404 {
+                return Ok(None);
+            }
+            let now = Utc::now();
+            let (kind, retry_at) = self.refusal(status, &headers, &text, now);
+            if kind == ProviderErrorKind::RateLimited {
+                return Err(self.rate_limit_error(retry_at, now));
+            }
+            if matches!(status, 401 | 403) {
                 let signed_in = if self.token.is_some() {
                     "The GitHub token in use is not allowed to read it"
                 } else {
                     "No GitHub login was found"
-                };
-                let kind = if status == 401 || self.token.is_none() {
-                    ProviderErrorKind::Unauthenticated
-                } else {
-                    ProviderErrorKind::Forbidden
                 };
                 let message = format!(
                     "GitHub refused the request for PR #{number} of {}/{} (HTTP {status}: {}). \
@@ -1046,33 +1105,11 @@ impl PullRequestProvider for GitHubRestProvider {
                 );
                 return Err(self.failure(kind, None, message));
             }
-            _ => {
-                return Err(self
-                    .classified("GET", &url, status, &headers, &text)
-                    .unwrap_or_else(|| {
-                        self.failure(
-                            ProviderErrorKind::Other,
-                            None,
-                            format!(
-                                "GitHub answered HTTP {status} for PR #{number} of {}/{}: {}.",
-                                self.repo.owner,
-                                self.repo.repo,
-                                github_error_message(&text)
-                            ),
-                        )
-                    }));
-            }
+            let message = failure_message(kind, retry_at, now, "GET", &url, status, &text);
+            return Err(self.failure(kind, retry_at, message));
         }
-        let pr_val: Value = serde_json::from_str(&text).map_err(|_| {
-            self.failure(
-                ProviderErrorKind::Unreachable,
-                None,
-                format!(
-                    "GitHub API GET {url} answered with something that is not its API. It may \
-                     be down or behind a proxy; try again later."
-                ),
-            )
-        })?;
+        let pr_val: Value =
+            serde_json::from_str(&text).map_err(|_| self.not_its_api("GET", &url))?;
         let mut lookup = lookup_from_payload(&pr_val, self.provider_name())?;
         if let Some(sha) = lookup.head_sha.as_deref() {
             lookup.info.checks = self.fetch_checks(sha);
@@ -2561,6 +2598,23 @@ mod tests {
         addr
     }
 
+    /// Serves what `respond` writes for every request, after reading it; the listener stays
+    /// bound for the test process, so no other test can take the port.
+    fn serve_raw(
+        respond: impl Fn(&mut std::net::TcpStream) + Send + 'static,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 16384];
+                let _ = stream.read(&mut buf);
+                respond(&mut stream);
+            }
+        });
+        addr
+    }
+
     fn rest_provider(addr: std::net::SocketAddr, token: Option<&str>) -> GitHubRestProvider {
         let base_url = format!("http://{addr}");
         GitHubRestProvider::with_endpoints(
@@ -2705,7 +2759,10 @@ mod tests {
 
     #[test]
     fn a_successful_graphql_answer_with_a_rate_limit_error_is_a_rate_limit() {
-        let headers = header_map(&[("X-RateLimit-Reset", "1800000000")]);
+        let headers = header_map(&[
+            ("X-RateLimit-Remaining", "0"),
+            ("X-RateLimit-Reset", "1800000000"),
+        ]);
         let body = json!({
             "data": Value::Null,
             "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]
@@ -2895,7 +2952,10 @@ mod tests {
         let reset = 1_800_000_000_i64;
         let (base_url, server) = serve_canned(vec![Canned::with_headers(
             200,
-            &[("X-RateLimit-Reset", "1800000000")],
+            &[
+                ("X-RateLimit-Remaining", "0"),
+                ("X-RateLimit-Reset", "1800000000"),
+            ],
             json!({
                 "data": Value::Null,
                 "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]
@@ -2934,10 +2994,8 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_that_cannot_be_made_is_unreachable() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+    fn a_connection_that_brings_no_answer_is_unreachable() {
+        let addr = serve_raw(|_| {});
         let error = rest_provider(addr, Some("test-token"))
             .fetch_by_number(7)
             .unwrap_err();
@@ -2947,6 +3005,272 @@ mod tests {
             failure.message.contains("could not be reached"),
             "{}",
             failure.message
+        );
+    }
+
+    /// A publish against `addr`, which is enough of a write to show how a lost answer is said.
+    fn publish_against(addr: std::net::SocketAddr) -> CoreError {
+        rest_provider(addr, Some("test-token"))
+            .publish_review(&PublishReviewRequest {
+                pr_number: 7,
+                verdict: ReviewVerdict::Comment,
+                summary_body: String::new(),
+                comments: vec![DraftPrComment {
+                    path: "src/lib.rs".into(),
+                    line: 3,
+                    side: DiffSide::New,
+                    body: "here".into(),
+                }],
+                commit_id: None,
+                published: Vec::new(),
+            })
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_write_whose_answer_never_arrives_says_github_may_have_taken_it() {
+        let addr = serve_raw(|_| {});
+        let error = publish_against(addr);
+        let failure = error.provider_error().expect("a typed provider failure");
+        assert_eq!(failure.kind, ProviderErrorKind::Unreachable);
+        assert!(
+            failure
+                .message
+                .contains("not known whether GitHub took the request"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            !failure.message.contains("could not be sent"),
+            "a write whose answer was lost must not claim it was not sent: {}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn a_write_whose_answer_cannot_be_read_says_github_may_have_taken_it() {
+        let addr = serve_raw(|stream| {
+            // A status and the promise of a body that then stops short.
+            let _ = stream.write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\
+                  Connection: close\r\n\r\n{\"id\"",
+            );
+        });
+        let error = publish_against(addr);
+        let failure = error.provider_error().expect("a typed provider failure");
+        assert_eq!(failure.kind, ProviderErrorKind::Unreachable);
+        assert!(
+            failure.message.contains("could not be read"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure
+                .message
+                .contains("not known whether GitHub took the request"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn the_rate_limit_time_follows_one_order_for_403_and_429() {
+        let now = fixed_now();
+        let thirty = Some(now + TimeDelta::seconds(30));
+        let reset = reset_at_epoch(1_800_000_000);
+        let retry = header_map(&[("Retry-After", "30")]);
+        let spent = header_map(&[
+            ("X-RateLimit-Remaining", "0"),
+            ("X-RateLimit-Reset", "1800000000"),
+        ]);
+        let all = header_map(&[
+            ("Retry-After", "30"),
+            ("X-RateLimit-Remaining", "0"),
+            ("X-RateLimit-Reset", "1800000000"),
+        ]);
+        let not_spent = header_map(&[
+            ("X-RateLimit-Remaining", "4990"),
+            ("X-RateLimit-Reset", "1800000000"),
+        ]);
+        let reset_only = header_map(&[("X-RateLimit-Reset", "1800000000")]);
+        let spent_no_reset = header_map(&[("X-RateLimit-Remaining", "0")]);
+
+        // Every 429 is a rate limit, even without headers.
+        assert_eq!(
+            classify_response(429, &header_map(&[]), "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, None))
+        );
+        assert_eq!(
+            classify_response(429, &spent_no_reset, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, None)),
+            "a spent allowance without a reset names no time"
+        );
+        assert_eq!(
+            classify_response(429, &reset_only, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, None)),
+            "a reset names no time while requests are left"
+        );
+        assert_eq!(
+            classify_response(429, &not_spent, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, None)),
+            "a reset names no time while requests are left"
+        );
+        assert_eq!(
+            classify_response(429, &spent, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, reset))
+        );
+        assert_eq!(
+            classify_response(429, &retry, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, thirty))
+        );
+        assert_eq!(
+            classify_response(429, &all, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, thirty)),
+            "Retry-After comes before the reset time"
+        );
+
+        // A 403 is a rate limit when a header or the message says so, and forbidden otherwise.
+        assert_eq!(
+            classify_response(403, &spent, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, reset))
+        );
+        assert_eq!(
+            classify_response(403, &retry, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, thirty))
+        );
+        assert_eq!(
+            classify_response(403, &all, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, thirty)),
+            "Retry-After comes before the reset time"
+        );
+        assert_eq!(
+            classify_response(403, &not_spent, "{}", true, now),
+            Some((ProviderErrorKind::Forbidden, None)),
+            "a reset with requests left does not make a 403 a rate limit"
+        );
+        assert_eq!(
+            classify_response(403, &spent_no_reset, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, None)),
+            "a spent allowance is a rate limit even without a reset"
+        );
+        assert_eq!(
+            classify_response(403, &reset_only, "{}", true, now),
+            Some((ProviderErrorKind::Forbidden, None)),
+            "a reset without a spent allowance does not make a 403 a rate limit"
+        );
+        assert_eq!(
+            classify_response(403, &header_map(&[]), "{}", true, now),
+            Some((ProviderErrorKind::Forbidden, None))
+        );
+
+        let secondary = json!({"message": "You have exceeded a secondary rate limit."}).to_string();
+        assert_eq!(
+            classify_response(403, &header_map(&[]), &secondary, true, now),
+            Some((
+                ProviderErrorKind::RateLimited,
+                Some(now + TimeDelta::seconds(60))
+            ))
+        );
+        assert_eq!(
+            classify_response(403, &retry, &secondary, true, now),
+            Some((ProviderErrorKind::RateLimited, thirty)),
+            "a named time is never discarded for the secondary wait"
+        );
+    }
+
+    #[test]
+    fn an_unusable_retry_after_is_no_time_and_never_a_panic() {
+        let now = fixed_now();
+        for value in [
+            "100000000000000",
+            "9223372036854775807",
+            "-1",
+            "-9223372036854775808",
+            "not-a-number",
+            "",
+            "0",
+        ] {
+            let headers = header_map(&[("Retry-After", value)]);
+            for status in [403, 429] {
+                assert_eq!(
+                    classify_response(status, &headers, "{}", true, now),
+                    Some((ProviderErrorKind::RateLimited, None)),
+                    "Retry-After: {value:?} on {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_huge_retry_after_through_the_provider_is_a_rate_limit_without_a_time() {
+        for value in ["100000000000000", "9223372036854775807"] {
+            let addr = serve_http_with_headers(move |_, _| {
+                (
+                    429,
+                    vec![("Retry-After".to_string(), value.to_string())],
+                    "{}".to_string(),
+                )
+            });
+            let error = rest_provider(addr, Some("test-token"))
+                .fetch_by_number(7)
+                .unwrap_err();
+            let failure = error.provider_error().expect("a typed provider failure");
+            assert_eq!(failure.kind, ProviderErrorKind::RateLimited);
+            assert_eq!(failure.retry_at, None, "Retry-After: {value}");
+            assert!(failure.message.contains("used up"), "{}", failure.message);
+        }
+    }
+
+    #[test]
+    fn an_http_date_retry_after_is_read_and_a_past_one_is_no_time() {
+        let now = fixed_now();
+        let at = |raw: &str| {
+            DateTime::parse_from_rfc2822(raw)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let later = header_map(&[("Retry-After", "Thu, 16 Nov 2023 10:00:00 GMT")]);
+        assert_eq!(
+            classify_response(403, &later, "{}", true, now),
+            Some((
+                ProviderErrorKind::RateLimited,
+                Some(at("Thu, 16 Nov 2023 10:00:00 GMT"))
+            ))
+        );
+        let past = header_map(&[("Retry-After", "Mon, 13 Nov 2023 10:00:00 GMT")]);
+        assert_eq!(
+            classify_response(403, &past, "{}", true, now),
+            Some((ProviderErrorKind::RateLimited, None))
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_sentence_names_the_time_only_when_it_lies_ahead() {
+        let tz = chrono::FixedOffset::east_opt(2 * 3600).expect("a fixed zone");
+        let now = DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+            .expect("a fixed instant")
+            .with_timezone(&Utc);
+        let at = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .expect("a fixed instant")
+                .with_timezone(&Utc)
+        };
+
+        assert_eq!(
+            rate_limit_message(Some(at("2026-12-09T12:32:00Z")), now, &tz),
+            "GitHub's request limit is used up until 14:32. Try again then."
+        );
+        assert_eq!(
+            rate_limit_message(Some(at("2026-12-10T09:00:00Z")), now, &tz),
+            "GitHub's request limit is used up until Thu 10 Dec 11:00. Try again then."
+        );
+        assert_eq!(
+            rate_limit_message(None, now, &tz),
+            "GitHub's request limit is used up. Try again in a few minutes."
+        );
+        assert_eq!(
+            rate_limit_message(Some(at("1970-01-01T00:00:30Z")), now, &tz),
+            "GitHub's request limit is used up. Try again in a few minutes."
         );
     }
 
