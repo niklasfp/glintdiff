@@ -7,7 +7,10 @@
 
 use std::fmt;
 
-use crate::review_queue::{CiRollup, Known, QueueItem, QueueRow, Reviewer, ThreadCount};
+use crate::review_queue::text::clipped_line;
+use crate::review_queue::{
+    CiRollup, Known, QueueItem, QueueRow, Reviewer, ThreadCount, viewer_involvement,
+};
 
 /// The parsed form of a view query.
 #[derive(Clone, Debug, PartialEq)]
@@ -207,7 +210,9 @@ impl Filter {
         match self {
             Self::Bare(text) => Tri::of(bare_matches(item, text)),
             Self::ReviewRequestedMe => Tri::of(item.involvement.review_requested),
-            Self::UserReviewRequestedMe => Tri::of(directly_requested(item, viewer)),
+            Self::UserReviewRequestedMe => {
+                Tri::of(viewer_involvement(item, viewer).directly_requested)
+            }
             Self::TeamReviewRequested(team) => Tri::of(item.requested.iter().any(|request| {
                 matches!(&request.who, Reviewer::Team(name) if name.eq_ignore_ascii_case(team))
             })),
@@ -274,17 +279,14 @@ impl Filter {
             Self::Files(range) => item.size.map_or(Tri::Unknown, |size| {
                 Tri::of(range.contains(u64::from(size.changed_files)))
             }),
-            Self::Why(why) => Tri::of(match why {
-                Why::Me => directly_requested(item, viewer),
-                Why::Team => {
-                    !directly_requested(item, viewer)
-                        && item
-                            .requested
-                            .iter()
-                            .any(|request| matches!(request.who, Reviewer::Team(_)))
-                }
-                Why::CodeOwner => item.requested.iter().any(|request| request.code_owner),
-            }),
+            Self::Why(why) => {
+                let involvement = viewer_involvement(item, viewer);
+                Tri::of(match why {
+                    Why::Me => involvement.directly_requested,
+                    Why::Team => involvement.team_requested,
+                    Why::CodeOwner => involvement.code_owner,
+                })
+            }
             Self::Local(kind) => match &row.local {
                 Known::Unknown => Tri::Unknown,
                 Known::Known(local) => Tri::of(match kind {
@@ -381,12 +383,6 @@ fn bare_matches(item: &QueueItem, text: &str) -> bool {
         || item.key.repo_path.to_lowercase().contains(&needle)
         || item.author.login.to_lowercase().contains(&needle)
         || format!("#{}", item.key.number).contains(&needle)
-}
-
-fn directly_requested(item: &QueueItem, viewer: &str) -> bool {
-    item.requested
-        .iter()
-        .any(|request| matches!(&request.who, Reviewer::User(login) if login.eq_ignore_ascii_case(viewer)))
 }
 
 fn re_review(item: &QueueItem, viewer: &str) -> Tri {
@@ -534,10 +530,11 @@ fn parse_sort(
     value: &str,
     span: std::ops::Range<usize>,
 ) -> std::result::Result<(SortKey, bool), QueryError> {
-    let (name, descending) = if let Some(name) = value.strip_suffix("-asc") {
-        (name, false)
-    } else if let Some(name) = value.strip_suffix("-desc") {
-        (name, true)
+    let lower = value.to_ascii_lowercase();
+    let (name, descending) = if lower.ends_with("-asc") {
+        (&value[..value.len() - 4], false)
+    } else if lower.ends_with("-desc") {
+        (&value[..value.len() - 5], true)
     } else {
         (value, true)
     };
@@ -550,11 +547,21 @@ fn parse_sort(
             return Err(QueryError::new(
                 span.start,
                 span.end,
-                format!("\"{value}\" is not a sort. The keys are updated, created, size and repo."),
+                format!(
+                    "\"{}\" is not a sort. The keys are updated, created, size and repo.",
+                    echo(value)
+                ),
             ));
         }
     };
     Ok((key, descending))
+}
+
+/// A value echoed in an error sentence: one short line, never the whole of a long token.
+const MAX_ERROR_ECHO_CHARS: usize = 60;
+
+fn echo(text: &str) -> String {
+    clipped_line(text, MAX_ERROR_ECHO_CHARS)
 }
 
 fn parse_filter(
@@ -565,7 +572,9 @@ fn parse_filter(
     let error = |message: String| QueryError::new(span.start, span.end, message);
     let unknown_value = |values: &str| {
         error(format!(
-            "\"{value}\" is not a value for {qualifier}:. The values are {values}."
+            "\"{}\" is not a value for {}:. The values are {values}.",
+            echo(value),
+            echo(qualifier)
         ))
     };
 
@@ -613,7 +622,8 @@ fn parse_filter(
                 .is_none_or(|(owner, repo)| owner.is_empty() || repo.is_empty())
             {
                 return Err(error(format!(
-                    "\"{value}\" is not a repository; write it as owner/name."
+                    "\"{}\" is not a repository; write it as owner/name.",
+                    echo(value)
                 )));
             }
             Filter::Repo(value.to_string())
@@ -660,7 +670,8 @@ fn parse_filter(
         }),
         _ => {
             return Err(error(format!(
-                "\"{qualifier}:\" is not a filter GlintDiff knows"
+                "\"{}:\" is not a filter GlintDiff knows.",
+                echo(qualifier)
             )));
         }
     })
@@ -676,7 +687,7 @@ fn non_empty(
         return Err(QueryError::new(
             span.start,
             span.end,
-            format!("\"{qualifier}:\" needs a value."),
+            format!("\"{}:\" needs a value.", echo(qualifier)),
         ));
     }
     Ok(build(value.to_string()))
@@ -693,7 +704,11 @@ fn require_me(
     Err(QueryError::new(
         span.start,
         span.end,
-        format!("\"{qualifier}:\" accepts only @me, not \"{value}\"."),
+        format!(
+            "\"{}:\" accepts only @me, not \"{}\".",
+            echo(qualifier),
+            echo(value)
+        ),
     ))
 }
 
@@ -710,16 +725,26 @@ fn user_ref(
             return Err(QueryError::new(
                 span.start,
                 span.end,
-                format!("\"{qualifier}:\" needs an app name after app/."),
+                format!("\"{}:\" needs an app name after app/.", echo(qualifier)),
             ));
         }
         return Ok(UserRef::App(name.to_string()));
+    }
+    if let Some(login) = value.strip_prefix('@') {
+        if login.is_empty() {
+            return Err(QueryError::new(
+                span.start,
+                span.end,
+                format!("\"{}:\" needs a login or @me.", echo(qualifier)),
+            ));
+        }
+        return Ok(UserRef::Login(login.to_string()));
     }
     if value.is_empty() {
         return Err(QueryError::new(
             span.start,
             span.end,
-            format!("\"{qualifier}:\" needs a login or @me."),
+            format!("\"{}:\" needs a login or @me.", echo(qualifier)),
         ));
     }
     Ok(UserRef::Login(value.to_string()))
@@ -731,11 +756,26 @@ fn number_range(
     span: &std::ops::Range<usize>,
 ) -> std::result::Result<NumberRange, QueryError> {
     let number = |text: &str| {
+        if text.starts_with('+') || text.starts_with('-') {
+            return Err(QueryError::new(
+                span.start,
+                span.end,
+                format!(
+                    "\"{}:\" needs a number, not \"{}\".",
+                    echo(qualifier),
+                    echo(text)
+                ),
+            ));
+        }
         text.parse::<u64>().map_err(|_| {
             QueryError::new(
                 span.start,
                 span.end,
-                format!("\"{qualifier}:\" needs a number, not \"{text}\"."),
+                format!(
+                    "\"{}:\" needs a number, not \"{}\".",
+                    echo(qualifier),
+                    echo(text)
+                ),
             )
         })
     };
@@ -753,8 +793,10 @@ fn number_range(
                 span.start,
                 span.end,
                 format!(
-                    "\"{qualifier}:\" needs a range whose first number is not larger than its \
-                     second, not \"{value}\"."
+                    "\"{}:\" needs a range whose first number is not larger than its second, \
+                     not \"{}\".",
+                    echo(qualifier),
+                    echo(value)
                 ),
             ));
         }
@@ -763,7 +805,11 @@ fn number_range(
     Err(QueryError::new(
         span.start,
         span.end,
-        format!("\"{qualifier}:\" needs a range written <N, >N or N..M, not \"{value}\"."),
+        format!(
+            "\"{}:\" needs a range written <N, >N or N..M, not \"{}\".",
+            echo(qualifier),
+            echo(value)
+        ),
     ))
 }
 
@@ -810,11 +856,11 @@ mod tests {
             requested: vec![
                 RequestedReviewer {
                     who: Reviewer::User("niklas".to_string()),
-                    code_owner: false,
+                    code_owner: true,
                 },
                 RequestedReviewer {
                     who: Reviewer::Team("acme/platform".to_string()),
-                    code_owner: true,
+                    code_owner: false,
                 },
             ],
             involvement: Involvement {
@@ -885,6 +931,10 @@ mod tests {
         assert_eq!(one("in:queue"), (Filter::InQueue, false));
         assert_eq!(
             one("author:maria"),
+            (Filter::Author(UserRef::Login("maria".to_string())), false)
+        );
+        assert_eq!(
+            one("author:@maria"),
             (Filter::Author(UserRef::Login("maria".to_string())), false)
         );
         assert_eq!(one("author:@me"), (Filter::Author(UserRef::Me), false));
@@ -1017,6 +1067,10 @@ mod tests {
             (SortKey::Repo, true)
         );
         assert_eq!(
+            ViewQuery::parse("sort:updated-ASC").unwrap().sort(),
+            (SortKey::Updated, false)
+        );
+        assert_eq!(
             ViewQuery::parse("sort:repo sort:updated-asc")
                 .unwrap()
                 .sort(),
@@ -1035,7 +1089,7 @@ mod tests {
             QueryError {
                 start: 0,
                 end: 14,
-                message: "\"milestone:\" is not a filter GlintDiff knows".to_string(),
+                message: "\"milestone:\" is not a filter GlintDiff knows.".to_string(),
             }
         );
     }
@@ -1068,6 +1122,19 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_number_is_not_a_number() {
+        let error = ViewQuery::parse("size:<+5").unwrap_err();
+        assert_eq!(
+            error,
+            QueryError {
+                start: 0,
+                end: 8,
+                message: "\"size:\" needs a number, not \"+5\".".to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn unterminated_quote_reports_its_span() {
         let text = "label:\"needs review";
         let error = ViewQuery::parse(text).unwrap_err();
@@ -1083,6 +1150,82 @@ mod tests {
             error.message,
             "\"review-requested:\" accepts only @me, not \"maria\"."
         );
+    }
+
+    #[test]
+    fn every_error_reports_its_span_and_sentence_after_multibyte_text() {
+        // The prefix is five bytes, so every span is neither at zero nor at a character
+        // boundary a caller could get by counting characters.
+        let prefix = "café ";
+        let cases = [
+            ("-", "A filter cannot be empty."),
+            ("\"\"", "A filter cannot be empty."),
+            ("author:", "\"author:\" needs a login or @me."),
+            ("label:", "\"label:\" needs a value."),
+            (
+                "size:10..5",
+                "\"size:\" needs a range whose first number is not larger than its second, not \"10..5\".",
+            ),
+            (
+                "files:abc",
+                "\"files:\" needs a range written <N, >N or N..M, not \"abc\".",
+            ),
+            ("-sort:repo", "\"sort:\" cannot be negated."),
+            (
+                "sort:stars",
+                "\"stars\" is not a sort. The keys are updated, created, size and repo.",
+            ),
+            (
+                "team-review-requested:platform",
+                "\"team-review-requested:\" takes a team written as org/team.",
+            ),
+            (
+                "repo:acme",
+                "\"acme\" is not a repository; write it as owner/name.",
+            ),
+            ("author:app/", "\"author:\" needs an app name after app/."),
+            (
+                "reviewed-by:me",
+                "\"reviewed-by:\" accepts only @me, not \"me\".",
+            ),
+            (
+                "ci:green",
+                "\"green\" is not a value for ci:. The values are passing, failing, pending and none.",
+            ),
+            ("size:<x", "\"size:\" needs a number, not \"x\"."),
+            ("size:<+5", "\"size:\" needs a number, not \"+5\"."),
+            (
+                "assignee:app/x",
+                "\"app/x\" is not a value for assignee:. The values are a login or @me.",
+            ),
+            (
+                "milestone:done",
+                "\"milestone:\" is not a filter GlintDiff knows.",
+            ),
+        ];
+        for (term, message) in cases {
+            let text = format!("{prefix}{term}");
+            let error = ViewQuery::parse(&text).unwrap_err();
+            assert_eq!(error.start, prefix.len(), "{term}");
+            assert_eq!(error.end, prefix.len() + term.len(), "{term}");
+            assert_eq!(error.message, message, "{term}");
+        }
+
+        let quote = "label:\"needs review";
+        let text = format!("{prefix}{quote}");
+        let error = ViewQuery::parse(&text).unwrap_err();
+        assert_eq!(error.start, prefix.len() + "label:".len());
+        assert_eq!(error.end, text.len());
+        assert_eq!(error.message, "A quoted value is not closed.");
+    }
+
+    #[test]
+    fn a_long_value_in_an_error_is_cut_to_one_short_line() {
+        let value = format!("a\n{}", "a".repeat(300));
+        let error = ViewQuery::parse(&format!("is:\"{value}\"")).unwrap_err();
+        assert!(error.message.chars().count() < 160, "{}", error.message);
+        assert!(!error.message.contains('\n'), "{}", error.message);
+        assert!(error.message.contains('…'), "{}", error.message);
     }
 
     #[test]
@@ -1128,12 +1271,15 @@ mod tests {
         for text in [
             "-in:queue",
             "author:alice",
+            "author:@me",
+            "author:app/maria",
             "assignee:maria",
             "repo:other/app",
             "org:other",
             "label:frontend",
             "base:release",
             "is:draft",
+            "is:bot",
             "threads:resolved",
             "re-review:no",
             "ci:failing",
@@ -1148,6 +1294,150 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn bot_and_app_author_terms_are_evaluated() {
+        let mut row = base_row();
+        assert_eq!(
+            ViewQuery::parse("is:bot").unwrap().matches(&row, VIEWER),
+            Tri::No
+        );
+        assert_eq!(
+            ViewQuery::parse("author:app/maria")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::No
+        );
+
+        row.item.author = QueueAuthor {
+            login: "dependabot".to_string(),
+            is_bot: true,
+        };
+        assert_eq!(
+            ViewQuery::parse("is:bot").unwrap().matches(&row, VIEWER),
+            Tri::Yes
+        );
+        assert_eq!(
+            ViewQuery::parse("author:app/dependabot")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::Yes
+        );
+        assert_eq!(
+            ViewQuery::parse("author:@me")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::No
+        );
+
+        row.item.author.login = VIEWER.to_string();
+        assert_eq!(
+            ViewQuery::parse("author:@me")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::Yes
+        );
+    }
+
+    #[test]
+    fn local_terms_have_no_cases() {
+        let mut row = base_row();
+        row.local = Known::Known(crate::review_queue::LocalFacts {
+            clone: None,
+            remote: None,
+            reviewed_files: 0,
+            flagged_files: 0,
+            open_comments: 0,
+            unpublished_comments: 0,
+            last_opened_head: None,
+        });
+        assert_eq!(
+            ViewQuery::parse("local:cloned")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::No
+        );
+        assert_eq!(
+            ViewQuery::parse("local:started")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::No
+        );
+        assert_eq!(
+            ViewQuery::parse("local:drafts")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::No
+        );
+    }
+
+    #[test]
+    fn why_terms_count_only_the_viewers_own_requests() {
+        let mut row = base_row();
+        // A team request on a row that is not requested of the viewer is not theirs.
+        row.item.requested = vec![RequestedReviewer {
+            who: Reviewer::Team("acme/platform".to_string()),
+            code_owner: false,
+        }];
+        row.item.involvement.review_requested = false;
+        assert_eq!(
+            ViewQuery::parse("why:team").unwrap().matches(&row, VIEWER),
+            Tri::No
+        );
+        assert_eq!(
+            ViewQuery::parse("why:codeowner")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::No
+        );
+
+        // Another person's code-owner request is not the viewer's either.
+        row.item.requested = vec![RequestedReviewer {
+            who: Reviewer::User("alice".to_string()),
+            code_owner: true,
+        }];
+        assert_eq!(
+            ViewQuery::parse("why:codeowner")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::No
+        );
+
+        // The viewer's own direct request carries its code-owner flag.
+        row.item.requested = vec![RequestedReviewer {
+            who: Reviewer::User(VIEWER.to_string()),
+            code_owner: true,
+        }];
+        row.item.involvement.review_requested = true;
+        assert_eq!(
+            ViewQuery::parse("why:me").unwrap().matches(&row, VIEWER),
+            Tri::Yes
+        );
+        assert_eq!(
+            ViewQuery::parse("why:codeowner")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::Yes
+        );
+
+        // A code-owner request on another user does not leak into the viewer's direct one.
+        row.item.requested = vec![
+            RequestedReviewer {
+                who: Reviewer::User(VIEWER.to_string()),
+                code_owner: false,
+            },
+            RequestedReviewer {
+                who: Reviewer::User("alice".to_string()),
+                code_owner: true,
+            },
+        ];
+        assert_eq!(
+            ViewQuery::parse("why:codeowner")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::No
+        );
     }
 
     #[test]
@@ -1287,11 +1577,15 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_search_carries_its_host_terms_with_negation() {
-        let source = ViewQuery::parse("author:alice -label:wip org:acme sort:size-asc")
-            .unwrap()
-            .source()
-            .unwrap();
+    fn a_custom_search_carries_all_eleven_host_term_kinds() {
+        let source = ViewQuery::parse(
+            "author:alice assignee:bob repo:acme/app org:acme label:wip base:main is:draft \
+             team-review-requested:acme/platform -review-requested:@me \
+             -user-review-requested:@me -reviewed-by:@me sort:size-asc",
+        )
+        .unwrap()
+        .source()
+        .unwrap();
         let Source::Search(search) = source else {
             panic!("expected a search");
         };
@@ -1303,12 +1597,44 @@ mod tests {
                     kind: HostTermKind::Author(UserRef::Login("alice".to_string())),
                 },
                 HostTerm {
-                    negated: true,
-                    kind: HostTermKind::Label("wip".to_string()),
+                    negated: false,
+                    kind: HostTermKind::Assignee(UserRef::Login("bob".to_string())),
+                },
+                HostTerm {
+                    negated: false,
+                    kind: HostTermKind::Repo("acme/app".to_string()),
                 },
                 HostTerm {
                     negated: false,
                     kind: HostTermKind::Org("acme".to_string()),
+                },
+                HostTerm {
+                    negated: false,
+                    kind: HostTermKind::Label("wip".to_string()),
+                },
+                HostTerm {
+                    negated: false,
+                    kind: HostTermKind::Base("main".to_string()),
+                },
+                HostTerm {
+                    negated: false,
+                    kind: HostTermKind::Draft(true),
+                },
+                HostTerm {
+                    negated: false,
+                    kind: HostTermKind::TeamReviewRequested("acme/platform".to_string()),
+                },
+                HostTerm {
+                    negated: true,
+                    kind: HostTermKind::ReviewRequestedMe,
+                },
+                HostTerm {
+                    negated: true,
+                    kind: HostTermKind::UserReviewRequestedMe,
+                },
+                HostTerm {
+                    negated: true,
+                    kind: HostTermKind::ReviewedByMe,
                 },
             ]
         );

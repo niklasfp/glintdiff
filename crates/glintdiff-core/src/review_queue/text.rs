@@ -3,15 +3,18 @@
 //! Every string here is plain text. A title or login a host wrote is text, never Markdown or
 //! markup: [`one_line`] cuts it to a single line before it is shown.
 
-use crate::review_queue::{CiRollup, DiffSize, Known, QueueItem, QueueRow, Reviewer, ThreadCount};
+use crate::review_queue::{
+    CiRollup, DiffSize, Known, QueueItem, QueueRow, Reviewer, ThreadCount, viewer_involvement,
+};
+use crate::store::is_bidi_control;
 
-/// A single line of text from a host: whitespace runs become one space and control characters
-/// are dropped. The text is never interpreted.
+/// A single line of text from a host: whitespace runs become one space, and control and
+/// bidirectional characters are dropped. The text is never interpreted.
 pub fn one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
     for ch in text.chars() {
-        if ch.is_whitespace() || ch.is_control() {
+        if ch.is_whitespace() || ch.is_control() || is_bidi_control(ch) {
             pending_space = !out.is_empty();
         } else {
             if pending_space {
@@ -24,16 +27,23 @@ pub fn one_line(text: &str) -> String {
     out
 }
 
+/// At most `max_chars` characters of [`one_line`]'s text; `…` marks what was left out.
+pub fn clipped_line(text: &str, max_chars: usize) -> String {
+    let line = one_line(text);
+    if line.chars().count() <= max_chars {
+        return line;
+    }
+    let mut out: String = line.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
 /// `+182 −40 · 6 files`, or nothing when the size is not known.
 pub fn size_text(size: Option<&DiffSize>) -> String {
     let Some(size) = size else {
         return String::new();
     };
-    let files = if size.changed_files == 1 {
-        "file"
-    } else {
-        "files"
-    };
+    let files = files_word(u64::from(size.changed_files));
     format!(
         "+{} −{} · {} {files}",
         size.additions, size.deletions, size.changed_files
@@ -61,27 +71,24 @@ pub fn ci_badge(ci: &Known<CiRollup>) -> &'static str {
 }
 
 /// Why the viewer is on the pull request: `you`, `team: platform`, `you · code owner`, or
-/// nothing when no request names them.
+/// nothing when no request names them. Only the viewer's own requests count.
 pub fn why_text(item: &QueueItem, viewer: &str) -> String {
+    let involvement = viewer_involvement(item, viewer);
     let mut parts = Vec::new();
-    let directly = item
-        .requested
-        .iter()
-        .any(|request| matches!(&request.who, Reviewer::User(login) if login.eq_ignore_ascii_case(viewer)));
-    if directly {
+    if involvement.directly_requested {
         parts.push("you".to_string());
-    } else {
+    } else if involvement.team_requested {
         for request in &item.requested {
             if let Reviewer::Team(team) = &request.who {
                 let slug = team.rsplit('/').next().unwrap_or(team);
-                let text = format!("team: {}", one_line(slug));
+                let text = format!("team: {}", clipped_line(slug, 60));
                 if !parts.contains(&text) {
                     parts.push(text);
                 }
             }
         }
     }
-    if item.requested.iter().any(|request| request.code_owner) {
+    if involvement.code_owner {
         parts.push("code owner".to_string());
     }
     parts.join(" · ")
@@ -98,23 +105,37 @@ pub fn local_line(row: &QueueRow) -> Option<String> {
     }
 
     let mut parts = Vec::new();
-    if local.reviewed_files > 0 {
-        match row.item.size.map(|size| size.changed_files) {
-            Some(total) if total > 0 => {
-                parts.push(format!(
-                    "{} of {total} files reviewed",
-                    local.reviewed_files
-                ));
+    let reviewed = local.reviewed_files;
+    if reviewed > 0 {
+        let total = row.item.size.map(|size| u64::from(size.changed_files));
+        let text = match total {
+            Some(total) if total > 0 && reviewed <= total => {
+                format!("{reviewed} of {total} {} reviewed", files_word(total))
             }
-            _ => parts.push(format!("{} files reviewed", local.reviewed_files)),
-        }
+            _ => format!("{reviewed} {} reviewed", files_word(reviewed)),
+        };
+        parts.push(text);
     } else if local.flagged_files > 0 {
-        parts.push(format!("{} files flagged", local.flagged_files));
+        parts.push(format!(
+            "{} {} flagged",
+            local.flagged_files,
+            files_word(local.flagged_files)
+        ));
     } else if local.open_comments > 0 {
-        parts.push(format!("{} open comments", local.open_comments));
+        let comments = if local.open_comments == 1 {
+            "comment"
+        } else {
+            "comments"
+        };
+        parts.push(format!("{} open {comments}", local.open_comments));
     }
     if local.unpublished_comments > 0 {
-        parts.push(format!("{} local drafts", local.unpublished_comments));
+        let drafts = if local.unpublished_comments == 1 {
+            "draft"
+        } else {
+            "drafts"
+        };
+        parts.push(format!("{} local {drafts}", local.unpublished_comments));
     }
     if parts.is_empty() {
         None
@@ -123,12 +144,18 @@ pub fn local_line(row: &QueueRow) -> Option<String> {
     }
 }
 
+fn files_word(count: u64) -> &'static str {
+    if count == 1 { "file" } else { "files" }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
 
     use super::*;
-    use crate::review_queue::{LocalFacts, QueueAuthor, QueueItemKey};
+    use crate::review_queue::{
+        Involvement, LocalFacts, QueueAuthor, QueueItemKey, RequestedReviewer,
+    };
 
     fn item(size: Option<DiffSize>) -> QueueItem {
         let at = Utc.with_ymd_and_hms(2026, 12, 8, 9, 30, 0).unwrap();
@@ -155,7 +182,7 @@ mod tests {
             size,
             review_decision: None,
             requested: Vec::new(),
-            involvement: crate::review_queue::Involvement {
+            involvement: Involvement {
                 review_requested: false,
                 reviewed: false,
             },
@@ -230,20 +257,35 @@ mod tests {
     }
 
     #[test]
-    fn why_text_names_the_request() {
+    fn why_text_names_only_the_viewers_own_request() {
         let mut item = item(None);
         assert_eq!(why_text(&item, "niklas"), "");
 
-        item.requested = vec![crate::review_queue::RequestedReviewer {
+        // A team request on a row that is not requested of the viewer is not theirs.
+        item.requested = vec![RequestedReviewer {
             who: Reviewer::Team("acme/platform".to_string()),
+            code_owner: true,
+        }];
+        assert_eq!(why_text(&item, "niklas"), "");
+
+        item.involvement.review_requested = true;
+        assert_eq!(why_text(&item, "niklas"), "team: platform · code owner");
+
+        // Another person's code-owner request is not the viewer's either.
+        item.requested = vec![RequestedReviewer {
+            who: Reviewer::User("alice".to_string()),
+            code_owner: true,
+        }];
+        assert_eq!(why_text(&item, "niklas"), "");
+
+        item.requested = vec![RequestedReviewer {
+            who: Reviewer::User("niklas".to_string()),
             code_owner: false,
         }];
-        assert_eq!(why_text(&item, "niklas"), "team: platform");
+        item.involvement.review_requested = true;
+        assert_eq!(why_text(&item, "niklas"), "you");
 
-        item.requested.push(crate::review_queue::RequestedReviewer {
-            who: Reviewer::User("niklas".to_string()),
-            code_owner: true,
-        });
+        item.requested[0].code_owner = true;
         assert_eq!(why_text(&item, "niklas"), "you · code owner");
     }
 
@@ -255,8 +297,41 @@ mod tests {
             Some("3 of 31 files reviewed · 2 local drafts")
         );
 
-        local.reviewed_files = 0;
+        local.reviewed_files = 1;
+        local.unpublished_comments = 1;
+        assert_eq!(
+            local_line(&row(Known::Known(local.clone()))).as_deref(),
+            Some("1 of 31 files reviewed · 1 local draft")
+        );
+
+        local.reviewed_files = 40;
+        assert_eq!(
+            local_line(&row(Known::Known(local.clone()))).as_deref(),
+            Some("40 files reviewed · 1 local draft")
+        );
+
+        local.reviewed_files = 1;
         local.unpublished_comments = 0;
+        let mut no_size = row(Known::Known(local.clone()));
+        no_size.item.size = None;
+        assert_eq!(local_line(&no_size).as_deref(), Some("1 file reviewed"));
+
+        local.reviewed_files = 0;
+        local.flagged_files = 1;
+        local.open_comments = 0;
+        assert_eq!(
+            local_line(&row(Known::Known(local.clone()))).as_deref(),
+            Some("1 file flagged")
+        );
+
+        local.flagged_files = 0;
+        local.open_comments = 1;
+        assert_eq!(
+            local_line(&row(Known::Known(local.clone()))).as_deref(),
+            Some("1 open comment")
+        );
+
+        local.open_comments = 0;
         assert_eq!(local_line(&row(Known::Known(local.clone()))), None);
 
         local.clone = None;
@@ -268,9 +343,12 @@ mod tests {
     }
 
     #[test]
-    fn one_line_never_leaves_a_line_break() {
+    fn one_line_never_leaves_a_line_break_or_a_bidi_control() {
         assert_eq!(one_line("maria\n  fixes\ttokens"), "maria fixes tokens");
         assert_eq!(one_line("  padded  "), "padded");
         assert_eq!(one_line("\u{7}bell"), "bell");
+        assert_eq!(one_line("safe\u{202E}txet"), "safe txet");
+        assert_eq!(clipped_line("abcdef", 4), "abcd…");
+        assert_eq!(clipped_line("abcd", 4), "abcd");
     }
 }

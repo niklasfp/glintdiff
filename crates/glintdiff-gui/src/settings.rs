@@ -13,7 +13,7 @@ use glintdiff_core::assistant_setup::{self, AssistantField};
 use glintdiff_core::config::{
     ANIMATION_SPEED_PRESETS, AnimationConfig, AnimationMode, AppConfig, MAX_ANIMATION_SPEED_SCALE,
     MAX_CONTEXT_LINES, MAX_SIDE_BY_SIDE_MIN_COLS, MIN_ANIMATION_SPEED_SCALE, MIN_CONTEXT_LINES,
-    MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus, ValidationIssue,
+    MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus, ValidationIssue, blocks_settings_save,
 };
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::preview::{PreviewClass, PreviewMode};
@@ -1958,12 +1958,17 @@ fn render_footer(
     system_dark: bool,
     marks: &Marks<'_>,
 ) -> El {
-    let has_errors = !s.settings.validation_errors.is_empty();
+    let first_error = s
+        .settings
+        .validation_errors
+        .iter()
+        .find(|issue| blocks_settings_save(issue));
+    let has_errors = first_error.is_some();
     let unsaved = marks.changes.total().unsaved;
     // Save reads as inactive when there is nothing to write or the draft is invalid.
     let inactive = has_errors || unsaved == 0;
     let section = s.settings.section;
-    let left_text = if let Some(err) = s.settings.validation_errors.first() {
+    let left_text = if let Some(err) = first_error {
         format!("✗ {}: {}", err.field, err.message)
     } else {
         match &s.settings.config_path_override {

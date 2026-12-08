@@ -207,7 +207,8 @@ impl ReviewQueueConfig {
     }
 
     /// The views the tabs show: the configured ones, or the built-ins when none are
-    /// configured.
+    /// configured. A view whose query is flagged by validation is returned too;
+    /// [`Self::usable_views`] is the one that skips it.
     pub fn effective_views(&self) -> Vec<QueueView> {
         if self.views.is_empty() {
             builtin_views()
@@ -215,6 +216,52 @@ impl ReviewQueueConfig {
             self.views.clone()
         }
     }
+
+    /// The effective views that parse and have a source, each with its parsed query. When none
+    /// of them is usable, the built-ins are returned instead.
+    pub fn usable_views(&self) -> Vec<(QueueView, ViewQuery)> {
+        let views = parse_usable_views(self.effective_views());
+        if views.is_empty() {
+            parse_usable_views(builtin_views())
+        } else {
+            views
+        }
+    }
+}
+
+fn parse_usable_views(views: Vec<QueueView>) -> Vec<(QueueView, ViewQuery)> {
+    views
+        .into_iter()
+        .filter_map(|view| {
+            let query = ViewQuery::parse(&view.query).ok()?;
+            query.source().ok()?;
+            Some((view, query))
+        })
+        .collect()
+}
+
+/// Whether a validation problem in `field` belongs to `[review_queue]`, the section Settings
+/// does not show until it can edit it.
+fn is_review_queue_field(field: &str) -> bool {
+    field == "review_queue" || field.starts_with("review_queue.")
+}
+
+/// Whether a validation problem stops a Settings save. A problem in `[review_queue]` is
+/// reported at start and edited in `config.toml`, so it never blocks saving the other
+/// settings.
+pub fn blocks_settings_save(issue: &ValidationIssue) -> bool {
+    !is_review_queue_field(&issue.field)
+}
+
+/// The problems in `[review_queue]` as a start reports them, one sentence each: the section is
+/// edited in `config.toml` until Settings shows it.
+pub fn review_queue_startup_warnings(config: &AppConfig) -> Vec<String> {
+    config
+        .validate(None)
+        .into_iter()
+        .filter(|issue| is_review_queue_field(&issue.field))
+        .map(|issue| format!("{} Edit [review_queue] in config.toml.", issue.message))
+        .collect()
 }
 
 /// External editor / IDE launch preferences (`e` key).
@@ -1365,10 +1412,11 @@ impl AppConfig {
         let mut names = HashSet::new();
         for (index, view) in queue.views.iter().enumerate() {
             let name = view.name.trim();
+            let shown = crate::review_queue::text::clipped_line(name, 60);
             let label = if name.is_empty() {
                 format!("view {}", index + 1)
             } else {
-                format!("\"{name}\"")
+                format!("\"{shown}\"")
             };
             if name.is_empty() {
                 issues.push(ValidationIssue::new(
@@ -1378,18 +1426,22 @@ impl AppConfig {
             } else if !names.insert(name.to_string()) {
                 issues.push(ValidationIssue::new(
                     format!("review_queue.views[{index}].name"),
-                    format!("The view name \"{name}\" is used more than once."),
+                    format!("The view name \"{shown}\" is used more than once."),
                 ));
             }
-            let problem = match ViewQuery::parse(&view.query) {
-                Err(error) => Some(error.message),
-                Ok(query) => query.source().err().map(|error| error.message),
-            };
-            if let Some(message) = problem {
-                issues.push(ValidationIssue::new(
+            match ViewQuery::parse(&view.query) {
+                Err(error) => issues.push(ValidationIssue::new(
                     format!("review_queue.views[{index}].query"),
-                    format!("The query of {label} could not be read: {message}"),
-                ));
+                    format!("The view {label} could not be read: {}", error.message),
+                )),
+                Ok(query) => {
+                    if let Err(error) = query.source() {
+                        issues.push(ValidationIssue::new(
+                            format!("review_queue.views[{index}].query"),
+                            format!("The view {label} names nothing to list. {}", error.message),
+                        ));
+                    }
+                }
             }
         }
 
@@ -1568,7 +1620,7 @@ impl AppConfig {
     /// creating parent directories if needed so partial writes never corrupt `config.toml`.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let issues = self.validate(None);
-        if let Some(first) = issues.first() {
+        if let Some(first) = issues.iter().find(|issue| blocks_settings_save(issue)) {
             return Err(CoreError::Config(format!(
                 "invalid configuration ({}): {}",
                 first.field, first.message
@@ -2782,16 +2834,133 @@ line_height = 1.5
         );
         assert!(
             messages.iter().any(|message| message
-                == &"The query of \"Broken\" could not be read: \"milestone:\" is not a filter \
-                    GlintDiff knows"),
+                == &"The view \"Broken\" could not be read: \"milestone:\" is not a filter \
+                    GlintDiff knows."),
             "{messages:?}"
         );
         assert!(
             messages.iter().any(|message| message.contains(
-                "The query of \"No source\" could not be read: Say which pull requests to list"
+                "The view \"No source\" names nothing to list. Say which pull requests to list"
             )),
             "{messages:?}"
         );
         assert_eq!(issues.len(), 5, "{messages:?}");
+
+        // None of them blocks a Settings save; the start names the section that holds them.
+        assert!(issues.iter().all(|issue| !blocks_settings_save(issue)));
+        let warnings = review_queue_startup_warnings(&cfg);
+        assert_eq!(warnings.len(), issues.len());
+        for warning in &warnings {
+            assert!(
+                warning.ends_with("Edit [review_queue] in config.toml."),
+                "{warning}"
+            );
+        }
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("The view \"Broken\" could not be read")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn only_non_review_queue_issues_block_a_save() {
+        assert!(!blocks_settings_save(&ValidationIssue::new(
+            "review_queue.views[0].query",
+            "The view \"Broken\" could not be read: \"milestone:\" is not a filter GlintDiff knows."
+        )));
+        assert!(!blocks_settings_save(&ValidationIssue::new(
+            "review_queue.refresh_after_minutes",
+            "Refresh after minutes must be between 1 and 1440."
+        )));
+        assert!(blocks_settings_save(&ValidationIssue::new(
+            "diff.context_lines",
+            "must be between 0 and 50"
+        )));
+    }
+
+    #[test]
+    fn an_invalid_review_queue_does_not_block_saving_other_settings() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+            [diff]
+            context_lines = 5
+
+            [review_queue]
+            refresh_after_minutes = 0
+
+            [[review_queue.views]]
+            name = "Broken"
+            query = "milestone:done"
+            "#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        cfg.save_to(&path)
+            .expect("the queue does not block the save");
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded, cfg);
+    }
+
+    #[test]
+    fn usable_views_skip_flagged_views_and_fall_back_to_the_builtins() {
+        use crate::review_queue::QueueView;
+
+        let config = |views: Vec<QueueView>| ReviewQueueConfig {
+            enabled: true,
+            refresh_after_minutes: DEFAULT_REVIEW_QUEUE_REFRESH_MINUTES,
+            views,
+        };
+        let view = |name: &str, query: &str| QueueView {
+            name: name.to_string(),
+            query: query.to_string(),
+        };
+
+        // All valid: each comes back with its parsed query.
+        let valid = config(vec![
+            view("Needs review", "review-requested:@me"),
+            view("Mine", "author:@me"),
+        ]);
+        let usable = valid.usable_views();
+        assert_eq!(usable.len(), 2);
+        assert_eq!(usable[0].0.name, "Needs review");
+        assert_eq!(
+            usable[1].1.source().unwrap(),
+            crate::review_queue::query::Source::Search(crate::review_queue::query::HostSearch {
+                terms: vec![crate::review_queue::query::HostTerm {
+                    negated: false,
+                    kind: crate::review_queue::query::HostTermKind::Author(
+                        crate::review_queue::query::UserRef::Me
+                    ),
+                }],
+            })
+        );
+
+        // Mixed: only the usable views are listed.
+        let mixed = config(vec![
+            view("Good", "author:@me"),
+            view("Broken", "milestone:done"),
+            view("No source", "threads:resolved"),
+        ]);
+        let usable = mixed.usable_views();
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].0.name, "Good");
+
+        // None usable: the built-ins are listed instead.
+        let broken = config(vec![view("Broken", "milestone:done")]);
+        let usable = broken.usable_views();
+        assert_eq!(usable.len(), builtin_views().len());
+        assert_eq!(
+            usable
+                .iter()
+                .map(|(view, _)| view.name.as_str())
+                .collect::<Vec<_>>(),
+            builtin_views()
+                .iter()
+                .map(|view| view.name.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 }

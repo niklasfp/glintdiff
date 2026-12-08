@@ -763,14 +763,16 @@ impl ChangeTracker {
 
     /// Resets every setting in this tracker's [`Scope`] to its built-in default. Settings
     /// outside the scope (such as `[ui.animations]` under [`Scope::WithoutAnimations`]) keep
-    /// what `draft` holds.
+    /// what `draft` holds, and so does `[review_queue]`, which Settings does not show yet.
     pub fn reset_all(&self, draft: &mut AppConfig, providers: &mut ProviderSetups) {
         let animations = (self.scope == Scope::WithoutAnimations)
             .then(|| std::mem::take(&mut draft.ui.animations));
+        let review_queue = std::mem::take(&mut draft.review_queue);
         *draft = self.default.clone();
         if let Some(animations) = animations {
             draft.ui.animations = animations;
         }
+        draft.review_queue = review_queue;
         *providers = ProviderSetups::from_config(draft);
     }
 
@@ -1066,6 +1068,7 @@ mod tests {
     use crate::config::{AnimationMode, McpServerConfig};
     use crate::preview::PreviewMode;
     use crate::provider_setup::ConnectionMethod;
+    use crate::review_queue::QueueView;
     use crate::theme::ThemeOverride;
 
     const CODE_SIZE: SettingId = SettingId::Font(FontRole::Code, FontField::Size);
@@ -1766,6 +1769,29 @@ mod tests {
                 modified: 0,
                 unsaved: 3
             }
+        );
+    }
+
+    #[test]
+    fn reset_all_preserves_review_queue_settings() {
+        let mut saved = AppConfig::default();
+        saved.ui.theme = "nord".to_string();
+        saved.review_queue.enabled = true;
+        saved.review_queue.refresh_after_minutes = 15;
+        saved.review_queue.views = vec![QueueView {
+            name: "Mine".to_string(),
+            query: "author:@me".to_string(),
+        }];
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+        draft.diff.context_lines = 9;
+
+        tracker.reset_all(&mut draft, &mut providers);
+
+        assert_eq!(draft.review_queue, saved.review_queue);
+        assert_eq!(draft.ui.theme, AppConfig::default().ui.theme);
+        assert_eq!(
+            draft.diff.context_lines,
+            AppConfig::default().diff.context_lines
         );
     }
 

@@ -16,7 +16,9 @@ use glintdiff_core::comment_fold;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
 use glintdiff_core::comment_time::Clock;
-use glintdiff_core::config::{AppConfig, DEFAULT_SIDE_BY_SIDE_MIN_COLS};
+use glintdiff_core::config::{
+    AppConfig, DEFAULT_SIDE_BY_SIDE_MIN_COLS, blocks_settings_save, review_queue_startup_warnings,
+};
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::description::Description;
 use glintdiff_core::diff::{DiffLine, DiffOptions, SideBySideRow};
@@ -1245,7 +1247,8 @@ impl AppModel {
         let initial_status = resolution
             .fallback_warning
             .or_else(|| theme_registry.warnings.first().cloned())
-            .or_else(|| label_warnings.into_iter().next());
+            .or_else(|| label_warnings.into_iter().next())
+            .or_else(|| review_queue_startup_warnings(&config).into_iter().next());
 
         let mut model = Self {
             inspector_open: config.ui.inspector_open,
@@ -5003,7 +5006,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
                 Msg::SettingsSave => {
                     st.revalidate(model);
-                    if let Some(first_err) = st.validation_errors.first() {
+                    if let Some(first_err) = st
+                        .validation_errors
+                        .iter()
+                        .find(|issue| blocks_settings_save(issue))
+                    {
                         model.status_message = Some(format!(
                             "Cannot save ({}): {}",
                             first_err.field, first_err.message

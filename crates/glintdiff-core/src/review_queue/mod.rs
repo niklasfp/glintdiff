@@ -164,6 +164,42 @@ pub struct QueueRow {
     pub local: Known<LocalFacts>,
 }
 
+/// How the viewer is on a pull request, worked out once for the `why:` qualifiers and
+/// [`text::why_text`] so the filter and the words cannot disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewerInvolvement {
+    /// A `User(viewer)` request is present.
+    pub directly_requested: bool,
+    /// A review is requested of the viewer, but not directly: through a team.
+    pub team_requested: bool,
+    /// The viewer's own request is flagged `code_owner`: the `User(viewer)` request, or, when
+    /// the request came through a team, any team request.
+    pub code_owner: bool,
+}
+
+/// Works out [`ViewerInvolvement`] for `viewer`. Only the viewer's own requests count.
+pub fn viewer_involvement(item: &QueueItem, viewer: &str) -> ViewerInvolvement {
+    let is_viewer = |reviewer: &Reviewer| matches!(reviewer, Reviewer::User(login) if login.eq_ignore_ascii_case(viewer));
+    let directly_requested = item.requested.iter().any(|request| is_viewer(&request.who));
+    let team_requested = item.involvement.review_requested && !directly_requested;
+    let code_owner = if directly_requested {
+        item.requested
+            .iter()
+            .any(|request| is_viewer(&request.who) && request.code_owner)
+    } else if team_requested {
+        item.requested
+            .iter()
+            .any(|request| matches!(request.who, Reviewer::Team(_)) && request.code_owner)
+    } else {
+        false
+    };
+    ViewerInvolvement {
+        directly_requested,
+        team_requested,
+        code_owner,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
