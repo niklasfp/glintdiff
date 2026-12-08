@@ -85,12 +85,15 @@ fn create_fixture() -> Fixture {
 /// runtime with the scenes of a review.
 const START_PAGE_SCENES: [&str; 2] = [crate::START_PAGE_SCENE, crate::START_PAGE_RECENT_SCENE];
 
-/// Every scene that shows a review. The ones left out close the review for good, so they
-/// cannot share a runtime with the others; they have their own tests.
+/// Every scene that shows a review. The ones left out close the review for good or hide it
+/// behind the start page, so they cannot share a runtime with the others; they have their
+/// own tests.
 fn workspace_scenes() -> impl Iterator<Item = &'static crate::SceneDef> {
-    SCENES
-        .iter()
-        .filter(|(name, _)| !START_PAGE_SCENES.contains(name) && *name != crate::STARTING_SCENE)
+    SCENES.iter().filter(|(name, _)| {
+        !START_PAGE_SCENES.contains(name)
+            && *name != crate::STARTING_SCENE
+            && *name != crate::HOME_SCENE
+    })
 }
 
 fn runtime(state: AppState, dark: bool) -> Runtime<AppState> {
@@ -2517,6 +2520,7 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
     let [side_x, _, side_w, _] = rect_of_key(&rt, side);
     let toolbar = rect_of_key(&rt, "top-toolbar");
     for other in [
+        "btn-start-page",
         "brand-badge",
         "mode-branch",
         "btn-layout",
@@ -2790,6 +2794,7 @@ fn side_panel_icons_stay_at_the_ends_of_a_wrapped_or_narrow_toolbar() {
     let side = SidePanel::Inspector.toggle_key();
     let fx = create_fixture();
     let between = [
+        "btn-start-page",
         "brand-badge",
         "mode-branch",
         "btn-layout",
@@ -6423,6 +6428,10 @@ fn start_without_a_repository_says_how_to_open_one() {
     assert!(rt.find(START_OPEN_REPOSITORY_KEY).is_some());
     assert!(rt.find(START_OPEN_PULL_REQUEST_KEY).is_some());
     assert!(rt.find("startup-error").is_none());
+    assert!(
+        rt.find("btn-start-page").is_none(),
+        "there is no repository to close yet"
+    );
     assert!(rt.find("diff-pane").is_none());
     // The command line is still named, below what the window itself can do.
     assert_eq!(
@@ -6436,6 +6445,10 @@ fn start_without_a_repository_says_how_to_open_one() {
     assert!(!state.no_repository);
     let rt = runtime(state, true);
     assert!(rt.find("startup-error").is_some());
+    assert!(
+        rt.find("btn-start-page").is_none(),
+        "the start page itself has nothing to close"
+    );
     assert!(rt.find(START_OPEN_REPOSITORY_KEY).is_some());
 
     // Inside a repository nothing changes.
@@ -6454,6 +6467,32 @@ fn start_without_a_repository_says_how_to_open_one() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find(START_PAGE_KEY).is_some());
     assert!(rt.find("diff-pane").is_none());
+}
+
+#[test]
+fn the_home_scene_shows_the_start_page_over_the_review() {
+    use crate::start_ui::{START_BACK_KEY, START_PAGE_KEY};
+
+    let fx = create_fixture();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    let (_, scene) = SCENES
+        .iter()
+        .find(|(name, _)| *name == crate::HOME_SCENE)
+        .expect("the home scene");
+    rt.update(|s, _| scene(s));
+    rt.frame(1.0 / 60.0);
+
+    // The review stayed open behind the page, which offers the way back.
+    assert!(rt.state.workspace.is_some() && rt.state.start_page_open);
+    assert!(rt.find(START_PAGE_KEY).is_some());
+    assert!(rt.find(START_BACK_KEY).is_some());
+    assert!(rt.find("diff-pane").is_some());
+    assert!(rt.find("start-page-layer").is_some());
+
+    rt.update(|s, _| s.close_start_page());
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find(START_PAGE_KEY).is_none());
+    assert!(rt.find("diff-pane").is_some());
 }
 
 // ----- Issue 102: the start page, the File menu and switching repository ------------------
@@ -6960,6 +6999,325 @@ fn unsaved_text_is_not_given_up_without_asking() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn the_title_bar_toggles_the_start_page_over_the_review() {
+    use crate::panel_toggle::SidePanel;
+    use crate::repository_ui::{SWITCH_DIALOG_KEY, SWITCH_DISCARD_KEY};
+    use crate::start_ui::{START_BACK_KEY, START_PAGE_KEY, recent_row_key};
+
+    let home = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let app = scratch_repository(
+        repos.path(),
+        "example-app",
+        "feature/proj-128-csv-export",
+        APP_FILE,
+        None,
+    );
+    let platform = scratch_repository(
+        repos.path(),
+        "platform",
+        "feature/proj-97-retry-webhooks",
+        PLATFORM_FILE,
+        None,
+    );
+    let mut rt = polled_window(window_app(home.path(), &app));
+
+    // A named button in the title bar, left of the brand and the review's controls.
+    assert_eq!(
+        accessible(&rt, "btn-start-page"),
+        ("button".into(), "Home".into(), vec!["unchecked".into()])
+    );
+    assert_eq!(
+        help_of_key(&rt, "btn-start-page").as_deref(),
+        Some("Show the start page")
+    );
+    let [home_x, _, home_w, _] = rect_of_key(&rt, "btn-start-page");
+    let [brand_x, _, _, _] = rect_of_key(&rt, "brand-badge");
+    assert!(home_x + home_w <= brand_x);
+
+    // Close Repository in the palette is still reachable by the page's other names.
+    let palette_has_close = |rt: &mut Runtime<AppState>, query: &str| {
+        rt.state.palette_query = rune::TextEdit::new(query);
+        rt.state
+            .filtered_palette_entries()
+            .iter()
+            .any(|entry| matches!(entry.action, crate::PaletteAction::CloseRepository))
+    };
+    for query in ["start", "home", "close repository"] {
+        assert!(palette_has_close(&mut rt, query), "{query}");
+    }
+    let palette_has_show = |rt: &mut Runtime<AppState>, query: &str| {
+        rt.state.palette_query = rune::TextEdit::new(query);
+        rt.state
+            .filtered_palette_entries()
+            .iter()
+            .any(|entry| matches!(entry.action, crate::PaletteAction::ShowStartPage))
+    };
+    assert!(palette_has_show(&mut rt, "home"));
+    assert!(palette_has_show(&mut rt, "start"));
+    rt.state.palette_query = rune::TextEdit::default();
+
+    // The palette opens the page too, and the Home button closes it.
+    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowStartPage));
+    frames(&mut rt);
+    assert!(rt.state.start_page_open && rt.find(START_PAGE_KEY).is_some());
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    assert!(!rt.state.start_page_open);
+
+    // The page goes over the review without closing it: the worker, the drafts and the
+    // reading position are all still there.
+    let paths = entry_paths(&rt.state);
+    rt.update(|s, _| s.assistant_input = rune::TextEdit::new("Why is this?"));
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    assert!(rt.state.start_page_open);
+    assert!(rt.state.workspace.is_some());
+    assert!(rt.state.shows_start_page());
+    assert!(rt.find(START_PAGE_KEY).is_some());
+    // The review stays mounted under the opaque page, so its panes keep their scroll state.
+    assert!(
+        rt.find("diff-pane").is_some(),
+        "the review is still mounted"
+    );
+    let layer = rect_of_key(&rt, "start-page-layer");
+    let diff = rect_of_key(&rt, "diff-pane");
+    assert!(
+        layer[0] <= diff[0]
+            && layer[1] <= diff[1]
+            && layer[0] + layer[2] >= diff[0] + diff[2]
+            && layer[1] + layer[3] >= diff[1] + diff[3],
+        "the page covers the review: {layer:?} vs {diff:?}"
+    );
+
+    // Nothing under the page takes a click, a wheel step, a right click, Tab or `⌘A`.
+    let cursor = rt.state.active_diff_cursor;
+    let offset = rt.state.preview.text_scroll_offset();
+    click(&mut rt, "diff-scroll");
+    let (x, y) = rt.find("diff-scroll").expect("the diff scroll");
+    rt.wheel(x, y, -90.0);
+    rt.frame(1.0 / 60.0);
+    secondary_click_at(&mut rt, (x, y));
+    rt.frame(1.0 / 60.0);
+    window_key(&mut rt, Key::Tab, plain());
+    assert_eq!(rt.state.active_diff_cursor, cursor);
+    assert_eq!(rt.state.preview.text_scroll_offset(), offset);
+    assert!(
+        rt.popup_menu().is_none(),
+        "the code menu opened under the page"
+    );
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.focused && !e.exiting && e.path.contains(START_PAGE_KEY)),
+        "Tab left the start page"
+    );
+    window_key(&mut rt, Key::Command('a'), cmd());
+    assert_eq!(rt.selected_text(), None, "⌘A selected the covered diff");
+    assert_eq!(rt.state.assistant_input.text, "Why is this?");
+    assert_eq!(entry_paths(&rt.state), paths);
+    assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
+
+    // The button stays put and shows that the page is over the review; the panel toggles
+    // are disabled there, as on the page without a repository.
+    assert_eq!(
+        accessible(&rt, "btn-start-page"),
+        ("button".into(), "Home".into(), vec!["checked".into()])
+    );
+    assert_eq!(
+        help_of_key(&rt, "btn-start-page").as_deref(),
+        Some("Back to the review")
+    );
+    for panel in [SidePanel::Navigator, SidePanel::Inspector] {
+        assert_eq!(
+            accessible(&rt, panel.toggle_key()).2,
+            ["disabled", "unchecked"],
+            "{panel:?} is enabled over the start page"
+        );
+    }
+
+    // The page offers a way back, with the key that does the same.
+    assert_eq!(accessible(&rt, START_BACK_KEY).1, "Back to review");
+    assert_eq!(
+        help_of_key(&rt, START_BACK_KEY).as_deref(),
+        Some("Back to the review (Esc)")
+    );
+
+    // A second press on Home returns to the review as it was.
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    assert!(!rt.state.start_page_open && !rt.state.shows_start_page());
+    assert!(rt.find("diff-pane").is_some() && rt.find(START_PAGE_KEY).is_none());
+    assert_eq!(rt.state.assistant_input.text, "Why is this?");
+    assert_eq!(entry_paths(&rt.state), paths);
+    assert_eq!(
+        accessible(&rt, SidePanel::Navigator.toggle_key()).2,
+        ["checked"],
+        "the panels work again once the page is gone"
+    );
+
+    // So do the page's back button and Esc.
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    click(&mut rt, START_BACK_KEY);
+    frames(&mut rt);
+    assert!(!rt.state.start_page_open && rt.find("diff-pane").is_some());
+
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.start_page_open && rt.find("diff-pane").is_some());
+
+    // A palette command that works on the review takes the page away first.
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::SelectFile(APP_FILE.into())));
+    frames(&mut rt);
+    assert!(!rt.state.start_page_open && rt.find("diff-pane").is_some());
+
+    // The already-open repository in Recent is a way back too, not a reload.
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    click(&mut rt, &recent_row_key(0));
+    frames(&mut rt);
+    assert!(!rt.state.start_page_open);
+    assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
+    assert_eq!(entry_paths(&rt.state), paths);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("example-app is already open.")
+    );
+
+    // Choosing another repository from the page still asks about what would be lost.
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    rt.update(|s, _| s.open_recent(&platform));
+    frames(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    assert_eq!(
+        accessible(&rt, SWITCH_DIALOG_KEY).1,
+        "Open another repository?"
+    );
+    assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
+    assert!(rt.state.start_page_open);
+
+    // Discarding switches the review and leaves the page.
+    click(&mut rt, SWITCH_DISCARD_KEY);
+    frames(&mut rt);
+    assert_eq!(open_repository_path(&rt.state), Some(canonical(&platform)));
+    assert!(!rt.state.start_page_open && rt.find("diff-pane").is_some());
+    assert!(rt.state.assistant_input.text.is_empty());
+}
+
+#[test]
+fn a_home_round_trip_keeps_the_scroll_where_it_was() {
+    use crate::preview::DIFF_SCROLL_KEY;
+    use crate::start_ui::{START_BACK_KEY, START_PAGE_KEY};
+
+    let home = tempfile::tempdir().unwrap();
+    let fx = create_long_diff_fixture();
+    let mut rt = polled_window(window_app(home.path(), &fx.config.repo_path));
+
+    let (x, y) = rt.find(DIFF_SCROLL_KEY).expect("the diff pane");
+    for _ in 0..12 {
+        rt.wheel(x, y, -90.0);
+        rt.frame(1.0 / 60.0);
+    }
+    let offset = rt.state.preview.text_scroll_offset();
+    assert!(offset > 900.0, "the diff did not scroll: {offset}");
+
+    // The page goes over the mounted review, so no viewport can fall back to its start.
+    for way in 0..3 {
+        click(&mut rt, "btn-start-page");
+        frames(&mut rt);
+        assert!(rt.find(START_PAGE_KEY).is_some());
+        assert_eq!(rt.state.preview.text_scroll_offset(), offset, "way {way}");
+        match way {
+            0 => click(&mut rt, "btn-start-page"),
+            1 => click(&mut rt, START_BACK_KEY),
+            _ => {
+                window_key(&mut rt, Key::Escape, plain());
+            }
+        }
+        frames(&mut rt);
+        assert!(!rt.state.start_page_open, "way {way}");
+        assert_eq!(rt.state.preview.text_scroll_offset(), offset, "way {way}");
+    }
+}
+
+#[test]
+fn a_home_round_trip_keeps_the_keyboard_in_its_pane() {
+    use crate::focus_ui::NAV_PANE_KEY;
+    use glintdiff_core::focus::FocusPane;
+
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    frames(&mut rt);
+    let focused_key = |rt: &Runtime<AppState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+    };
+    assert_eq!(focused_key(&rt).as_deref(), Some(NAV_PANE_KEY));
+
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    assert!(rt.state.start_page_open);
+    window_key(&mut rt, Key::Escape, plain());
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(NAV_PANE_KEY),
+        "the keyboard stayed in the navigator"
+    );
+}
+
+#[test]
+fn the_review_progress_is_not_cut_with_a_pull_request_and_an_issue() {
+    use glintdiff_core::references::PrimaryIssue;
+
+    let repos = tempfile::tempdir().unwrap();
+    let repo = scratch_repository(
+        repos.path(),
+        "example-app",
+        "proj-142-totals",
+        APP_FILE,
+        None,
+    );
+    let mut state = AppState::from_config(repo_config(&repo), false);
+    let mut pull_request = sample_pull_request();
+    pull_request.number = 128;
+    pull_request.url = "https://github.com/acme/platform/pull/128".into();
+    state.external.pull_request = Some(pull_request);
+    state.external.primary_issue = Some(PrimaryIssue {
+        key: "PROJ-142".into(),
+        url: Some("https://example.test/browse/PROJ-142".into()),
+        pinned: false,
+        sources: Vec::new(),
+    });
+    // The counts and names the documentation screenshot shows at 1320 pt.
+    state.summary.total_files = 9;
+    state.summary.reviewed_files = 1;
+    state.summary.stale_files = 1;
+    state.summary.open_comments = 3;
+
+    let mut rt = runtime(state, true);
+    // The macOS traffic lights take their room at the left end, as in the screenshot.
+    rt.set_titlebar_inset(78.0);
+    rt.frame(1.0);
+    let progress = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress-text"))
+        .expect("the progress text");
+    let text = progress.text.expect("progress text");
+    assert_eq!(text, "1/9 reviewed · 1 stale · 3 notes");
+    assert!(!progress.text_cut, "the progress text was cut: {text}");
 }
 
 #[test]

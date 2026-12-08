@@ -165,12 +165,14 @@ the keyboard:
   the code of the cursor line while the main pane has the keyboard, and does nothing in the
   other panes. `⌘A` / `Ctrl+A` after a click in a text selects all of it: the code of the
   whole diff, a Markdown document, a description or a comment, never the whole window.
-- **On the start page** (when no repository is open): `j` / `k`, `↓` / `↑`, `Tab` / `Shift-Tab`,
+- **On the start page** (when no repository is open, or over an open review via the Home
+  button): `j` / `k`, `↓` / `↑`, `Tab` / `Shift-Tab`,
   `Home` / `End` and `PageUp` / `PageDown` move between **Open Repository…**, **Open Pull
   Request…**, and the recent repositories; `Enter` / `Space` opens the focused row; `x`, `Delete`
   or `Backspace` removes the focused recent repository from the list; `o` opens the folder
   picker; `#` opens the pull request prompt; `/` or `⌘K` / `Ctrl+K` opens the command palette;
-  `T` cycles the theme; `⌘,` / `Ctrl+,` opens Settings.
+  `T` cycles the theme; `⌘,` / `Ctrl+,` opens Settings. `Esc` returns to the review when the
+  page was toggled over one.
 
 A key that acts on the cursor line or its hunk does nothing, and the status bar says why, while
 the file in the pane is not the selected one or another version of it has just arrived. `x`,

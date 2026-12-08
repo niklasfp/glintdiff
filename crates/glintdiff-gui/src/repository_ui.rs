@@ -462,8 +462,13 @@ impl AppState {
             ProbeOutcome::AlreadyOpen { root, pull_request } => match pull_request {
                 Some(reference) => self.fetch_pull_request_here(reference),
                 None => {
-                    self.status_message =
-                        Some(format!("{} is already open.", repository_name(&root)));
+                    let already = format!("{} is already open.", repository_name(&root));
+                    if self.start_page_open {
+                        // The repository on the start page is the one open behind it: the
+                        // press is a way back to that review, not a switch.
+                        self.close_start_page();
+                    }
+                    self.status_message = Some(already);
                 }
             },
             ProbeOutcome::Ready { root, pull_request } => {

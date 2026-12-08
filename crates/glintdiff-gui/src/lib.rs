@@ -402,6 +402,8 @@ pub enum PaletteAction {
     OpenRecent(PathBuf),
     ClearRecent,
     CloseRepository,
+    /// Show the start page over the open review, the palette's way to Home.
+    ShowStartPage,
     /// Go to Definition (`gd`) from the cursor line.
     GoToDefinition,
     /// Peek Definition (`K`) from the cursor line.
@@ -471,6 +473,10 @@ pub struct AppState {
     /// what a start without `--repo` outside any repository shows (from Finder or an
     /// application menu), and what Close Repository goes back to.
     pub no_repository: bool,
+    /// The start page was toggled over a review that is still open: the workspace, its
+    /// drafts and its scroll position stay as they are until the reviewer goes back or
+    /// chooses another repository.
+    pub start_page_open: bool,
     /// The start page, the list of repositories opened before, and what switching to
     /// another repository is waiting for. Session-wide: it outlives the review on screen.
     pub start: start_ui::StartUi,
@@ -798,6 +804,7 @@ impl AppState {
             watcher: None,
             startup_error: None,
             no_repository: false,
+            start_page_open: false,
             start: start_ui::StartUi::default(),
             crash: crash_ui::CrashUi::default(),
             repository: repository_ui::RepositoryUi::default(),
@@ -1538,6 +1545,9 @@ impl AppState {
     }
 
     pub(crate) fn switch_target(&mut self, target: DiffTarget, then: AfterReload) {
+        // A review that starts showing another target is the review on screen, not the page
+        // that covered it: a pull request opened from there lands on its diff.
+        self.close_start_page();
         self.config.target = target;
         self.request_reload(then);
     }
@@ -2352,8 +2362,15 @@ impl AppState {
         if self.can_close_repository() {
             file.push((
                 "Close Repository".to_string(),
-                None,
+                Some("Home / Start Page".to_string()),
                 PaletteAction::CloseRepository,
+            ));
+        }
+        if self.workspace.is_some() {
+            file.push((
+                "Show Start Page".to_string(),
+                Some("Home".to_string()),
+                PaletteAction::ShowStartPage,
             ));
         }
         for (label, hint, action) in file {
@@ -2441,6 +2458,26 @@ impl AppState {
         self.palette_query = TextEdit::default();
         self.palette_index = 0;
 
+        // A command that acts on the review takes the start page away first; the ones that
+        // belong to the page, or open a dialog over it, leave it in place.
+        let stays_on_page = matches!(
+            &action,
+            PaletteAction::OpenRepository
+                | PaletteAction::OpenRecent(_)
+                | PaletteAction::ClearRecent
+                | PaletteAction::OpenPullRequest
+                | PaletteAction::OpenSettings
+                | PaletteAction::OpenAbout
+                | PaletteAction::CycleTheme
+                | PaletteAction::OpenThemePicker
+                | PaletteAction::SelectTheme(_)
+                | PaletteAction::CloseRepository
+                | PaletteAction::ShowStartPage
+        );
+        if self.start_page_open && !stays_on_page {
+            self.close_start_page();
+        }
+
         match action {
             PaletteAction::SelectFile(path) => self.open_repo_file(&path, false),
             PaletteAction::JumpToSymbol { path, line } => {
@@ -2474,6 +2511,11 @@ impl AppState {
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
+            PaletteAction::ShowStartPage => {
+                if !self.start_page_open {
+                    self.toggle_start_page();
+                }
+            }
             PaletteAction::GoToDefinition => {
                 if self.acts_on_drawn_rows() {
                     self.trigger_code_nav_at_cursor(false, None);
@@ -2943,10 +2985,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // `⌘A` / `Ctrl+A` while the file navigator has the keyboard: it has no text to select,
-    // and Rune would otherwise select the only text there is to select, the diff's.
+    // `⌘A` / `Ctrl+A` while the file navigator has the keyboard, or while the start page
+    // covers the review: there is no text of the review to select, and Rune would otherwise
+    // select the only text there is, the covered diff's.
     if chord_char == Some('a')
-        && s.focused_pane() == FocusPane::Files
+        && (s.focused_pane() == FocusPane::Files || s.shows_start_page())
         && tx.text_selection().is_none()
     {
         return true;
@@ -2954,7 +2997,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     // `⌘C` / `Ctrl+C`: a selection of code is copied as code, and with nothing selected the
     // cursor's line; any other selection is Rune's to copy.
-    if chord_char == Some('c') && !s.settings.open && !s.about_open && copy_ui::copy_key(s, e, tx) {
+    if chord_char == Some('c')
+        && !s.settings.open
+        && !s.about_open
+        && !s.shows_start_page()
+        && copy_ui::copy_key(s, e, tx)
+    {
         s.pending_g = false;
         return true;
     }
@@ -3546,6 +3594,10 @@ pub const START_PAGE_SCENE: &str = "start-page";
 /// The scene of the start page with repositories that were opened before. It cannot be left
 /// again either.
 pub const START_PAGE_RECENT_SCENE: &str = "start-page-recent";
+
+/// The scene of the start page toggled over a review that stays open, with the way back to
+/// it. Unlike the scenes of a start outside a repository it can be left again.
+pub const HOME_SCENE: &str = "home";
 
 /// The scene of a review with the notice about a crash of an earlier run.
 pub const CRASH_NOTICE_SCENE: &str = "crash-notice";
@@ -4348,6 +4400,7 @@ pub const SCENES: &[SceneDef] = &[
     (CRASH_REPORT_SCENE, |s| s.crash_scene(true)),
     (START_PAGE_SCENE, |s| s.start_page_scene(false)),
     (START_PAGE_RECENT_SCENE, |s| s.start_page_scene(true)),
+    (HOME_SCENE, |s| s.toggle_start_page()),
     ("tree", |s| {
         s.palette_open = false;
         s.composer_open = false;
