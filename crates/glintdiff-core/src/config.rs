@@ -1404,7 +1404,7 @@ impl AppConfig {
             issues.push(ValidationIssue::new(
                 "review_queue.refresh_after_minutes",
                 format!(
-                    "Refresh after minutes must be between {MIN_REVIEW_QUEUE_REFRESH_MINUTES} \
+                    "refresh_after_minutes must be between {MIN_REVIEW_QUEUE_REFRESH_MINUTES} \
                      and {MAX_REVIEW_QUEUE_REFRESH_MINUTES}."
                 ),
             ));
@@ -1414,9 +1414,9 @@ impl AppConfig {
             let name = view.name.trim();
             let shown = crate::review_queue::text::clipped_line(name, 60);
             let label = if name.is_empty() {
-                format!("view {}", index + 1)
+                format!("View {}", index + 1)
             } else {
-                format!("\"{shown}\"")
+                format!("The view \"{shown}\"")
             };
             if name.is_empty() {
                 issues.push(ValidationIssue::new(
@@ -1432,13 +1432,13 @@ impl AppConfig {
             match ViewQuery::parse(&view.query) {
                 Err(error) => issues.push(ValidationIssue::new(
                     format!("review_queue.views[{index}].query"),
-                    format!("The view {label} could not be read: {}", error.message),
+                    format!("{label} could not be read: {}", error.message),
                 )),
                 Ok(query) => {
                     if let Err(error) = query.source() {
                         issues.push(ValidationIssue::new(
                             format!("review_queue.views[{index}].query"),
-                            format!("The view {label} names nothing to list. {}", error.message),
+                            format!("{label} names nothing to list. {}", error.message),
                         ));
                     }
                 }
@@ -1618,6 +1618,8 @@ impl AppConfig {
 
     /// Validates and atomically persists this configuration to `path` using write-and-rename,
     /// creating parent directories if needed so partial writes never corrupt `config.toml`.
+    /// Problems in `[review_queue]` do not block the save: they are reported at start and
+    /// edited in `config.toml`.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let issues = self.validate(None);
         if let Some(first) = issues.iter().find(|issue| blocks_settings_save(issue)) {
@@ -2818,13 +2820,17 @@ line_height = 1.5
             [[review_queue.views]]
             name = "No source"
             query = "threads:resolved"
+
+            [[review_queue.views]]
+            name = ""
+            query = "milestone:done"
             "#,
         )
         .unwrap();
         let issues = cfg.validate(None);
         let messages: Vec<&str> = issues.iter().map(|issue| issue.message.as_str()).collect();
         assert!(
-            messages.contains(&"Refresh after minutes must be between 1 and 1440."),
+            messages.contains(&"refresh_after_minutes must be between 1 and 1440."),
             "{messages:?}"
         );
         assert!(messages.contains(&"A view needs a name."), "{messages:?}");
@@ -2844,7 +2850,12 @@ line_height = 1.5
             )),
             "{messages:?}"
         );
-        assert_eq!(issues.len(), 5, "{messages:?}");
+        assert!(
+            messages.iter().any(|message| message
+                == &"View 6 could not be read: \"milestone:\" is not a filter GlintDiff knows."),
+            "{messages:?}"
+        );
+        assert_eq!(issues.len(), 7, "{messages:?}");
 
         // None of them blocks a Settings save; the start names the section that holds them.
         assert!(issues.iter().all(|issue| !blocks_settings_save(issue)));

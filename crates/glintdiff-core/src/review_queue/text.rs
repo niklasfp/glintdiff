@@ -9,7 +9,7 @@ use crate::review_queue::{
 use crate::store::is_bidi_control;
 
 /// A single line of text from a host: whitespace runs become one space, and control and
-/// bidirectional characters are dropped. The text is never interpreted.
+/// bidirectional characters become whitespace separators. The text is never interpreted.
 pub fn one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
@@ -86,6 +86,10 @@ pub fn why_text(item: &QueueItem, viewer: &str) -> String {
                     parts.push(text);
                 }
             }
+        }
+        // A capped reviewer list can hide which team, but not that it was one.
+        if parts.is_empty() {
+            parts.push("team".to_string());
         }
     }
     if involvement.code_owner {
@@ -276,6 +280,7 @@ mod tests {
             who: Reviewer::User("alice".to_string()),
             code_owner: true,
         }];
+        item.involvement.review_requested = false;
         assert_eq!(why_text(&item, "niklas"), "");
 
         item.requested = vec![RequestedReviewer {
@@ -287,6 +292,11 @@ mod tests {
 
         item.requested[0].code_owner = true;
         assert_eq!(why_text(&item, "niklas"), "you · code owner");
+
+        // A capped reviewer list can hide which team, but not that it was one.
+        item.requested.clear();
+        item.involvement.review_requested = true;
+        assert_eq!(why_text(&item, "niklas"), "team");
     }
 
     #[test]

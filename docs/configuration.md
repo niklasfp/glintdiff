@@ -207,6 +207,7 @@ query = "review-requested:@me size:<200 ci:passing"
 - `refresh_after_minutes` is how old the queue may be when it is opened; opening it older than this refreshes it.
 - `[[review_queue.views]]` are the view tabs, in the order written. A configured view replaces the built-ins; with none configured, the built-ins are *Needs review* (`review-requested:@me`), *Re-review* (`re-review:yes`), *No open threads* (`review-requested:@me threads:resolved`), *Has local drafts* (`in:queue local:drafts`) and *Mine* (`author:@me`).
 - A view with no name, a name used twice, a query that cannot be read (including one that names nothing to fetch), and a `refresh_after_minutes` outside 1 to 1440 are reported at start, each saying to edit `[review_queue]` in `config.toml`. None of them stops a start, and they never block saving other settings.
+- **Reset to Defaults** leaves `[review_queue]` as it is, the way it leaves `[ui.animations]`: Settings does not count it as unsaved and does not wipe it.
 
 ### View queries
 

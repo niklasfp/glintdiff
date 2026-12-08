@@ -604,7 +604,10 @@ fn parse_filter(
         }
         "in" => {
             if !value.eq_ignore_ascii_case("queue") {
-                return Err(unknown_value("queue"));
+                return Err(error(format!(
+                    "\"{}\" is not a value for in:. The only value is queue.",
+                    echo(value)
+                )));
             }
             Filter::InQueue
         }
@@ -612,7 +615,10 @@ fn parse_filter(
         "assignee" => {
             let who = user_ref(qualifier, value, &span)?;
             if matches!(who, UserRef::App(_)) {
-                return Err(unknown_value("a login or @me"));
+                return Err(error(format!(
+                    "\"{}\" is not a value for assignee:. Use a login or @me.",
+                    echo(value)
+                )));
             }
             Filter::Assignee(who)
         }
@@ -1154,8 +1160,8 @@ mod tests {
 
     #[test]
     fn every_error_reports_its_span_and_sentence_after_multibyte_text() {
-        // The prefix is five bytes, so every span is neither at zero nor at a character
-        // boundary a caller could get by counting characters.
+        // The prefix is five characters (six bytes), so every span is neither at zero nor at
+        // a character boundary a caller could get by counting characters.
         let prefix = "café ";
         let cases = [
             ("-", "A filter cannot be empty."),
@@ -1192,11 +1198,15 @@ mod tests {
                 "ci:green",
                 "\"green\" is not a value for ci:. The values are passing, failing, pending and none.",
             ),
+            (
+                "in:reviewed",
+                "\"reviewed\" is not a value for in:. The only value is queue.",
+            ),
             ("size:<x", "\"size:\" needs a number, not \"x\"."),
             ("size:<+5", "\"size:\" needs a number, not \"+5\"."),
             (
                 "assignee:app/x",
-                "\"app/x\" is not a value for assignee:. The values are a login or @me.",
+                "\"app/x\" is not a value for assignee:. Use a login or @me.",
             ),
             (
                 "milestone:done",
@@ -1437,6 +1447,25 @@ mod tests {
                 .unwrap()
                 .matches(&row, VIEWER),
             Tri::No
+        );
+    }
+
+    #[test]
+    fn why_codeowner_is_yes_through_a_team_request() {
+        let mut row = base_row();
+        row.item.requested = vec![RequestedReviewer {
+            who: Reviewer::Team("acme/platform".to_string()),
+            code_owner: true,
+        }];
+        assert_eq!(
+            ViewQuery::parse("why:team").unwrap().matches(&row, VIEWER),
+            Tri::Yes
+        );
+        assert_eq!(
+            ViewQuery::parse("why:codeowner")
+                .unwrap()
+                .matches(&row, VIEWER),
+            Tri::Yes
         );
     }
 

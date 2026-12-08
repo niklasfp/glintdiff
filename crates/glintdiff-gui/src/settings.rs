@@ -1988,6 +1988,7 @@ fn render_footer(
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
         .child(
             text(left_text)
+                .key("settings-footer-text")
                 .truncate()
                 .grow(1.0)
                 .font(theme.small(kit))
