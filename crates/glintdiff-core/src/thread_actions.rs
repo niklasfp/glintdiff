@@ -117,6 +117,17 @@ impl ThreadAction {
         };
         format!("{what}: {error}")
     }
+
+    /// What the status line says when the answer never arrived, so whether GitHub took the
+    /// action is not known. A reply's text is kept, so it can be sent again once the pull
+    /// request shows whether it went through.
+    pub fn unknown_message(&self, error: &str) -> String {
+        let what = match self {
+            Self::Reply(_) => "The reply's outcome is unknown (it is kept)",
+            Self::Resolve | Self::Reopen => "The thread's state is unknown",
+        };
+        format!("{what}: {error}")
+    }
 }
 
 /// How a thread action the reviewer confirmed ended, as the worker answers it.
@@ -129,6 +140,8 @@ pub enum ThreadOutcome {
     DoneNotRead(String),
     /// GitHub did not take it.
     Failed(String),
+    /// The answer never arrived: it is not known whether GitHub took it, and a reply is kept.
+    FailedUnknown(String),
 }
 
 impl ThreadOutcome {
@@ -155,7 +168,7 @@ impl ThreadOutcome {
 
     /// Whether GitHub took the action.
     pub fn done(&self) -> bool {
-        !matches!(self, Self::Failed(_))
+        !matches!(self, Self::Failed(_) | Self::FailedUnknown(_))
     }
 
     /// What the status line says about `action` once it ended this way.
@@ -167,6 +180,7 @@ impl ThreadOutcome {
                 action.done_message()
             ),
             Self::Failed(error) => action.failed_message(error),
+            Self::FailedUnknown(error) => action.unknown_message(error),
         }
     }
 }
@@ -596,5 +610,35 @@ mod tests {
                 .message(&ThreadAction::Resolve)
                 .starts_with("Resolved on GitHub.")
         );
+    }
+
+    #[test]
+    fn a_lost_write_is_not_said_to_have_not_been_sent() {
+        let reply = ThreadAction::Reply("Done.".into());
+        let lost = ThreadOutcome::FailedUnknown(
+            "GitHub could not be reached: the request timed out for POST https://api.github.com. \
+             It is not known whether GitHub took the request: look at the pull request before \
+             sending it again."
+                .into(),
+        );
+        assert!(!lost.done());
+        let message = lost.message(&reply);
+        assert!(!message.contains("not sent"), "{message}");
+        assert!(message.contains("outcome is unknown"), "{message}");
+        assert!(message.contains("it is kept"), "{message}");
+
+        let resolve = lost.message(&ThreadAction::Resolve);
+        assert!(
+            resolve.starts_with("The thread's state is unknown"),
+            "{resolve}"
+        );
+        assert!(!resolve.contains("not resolved"), "{resolve}");
+
+        // Its reply is kept for the next time, as after a definite failure.
+        let open = thread("PRRT_1", false);
+        let mut actions = ThreadActions::default();
+        actions.start(actions.ask(&open, reply.clone()).unwrap());
+        actions.finish("PRRT_1", reply, ThreadOutcome::FailedUnknown("lost".into()));
+        assert_eq!(actions.kept_reply("PRRT_1"), Some("Done."));
     }
 }

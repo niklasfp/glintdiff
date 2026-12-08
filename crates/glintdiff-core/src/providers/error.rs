@@ -42,6 +42,15 @@ pub struct ProviderError {
     pub message: String,
 }
 
+impl ProviderError {
+    /// Whether this failure leaves it unknown whether the host applied a write: the request
+    /// may have arrived, and its answer never did. The request layer says so in the sentence,
+    /// because the kind alone cannot tell a refused connection from a lost answer.
+    pub fn write_outcome_unknown(&self) -> bool {
+        self.kind == ProviderErrorKind::Unreachable && self.message.contains("not known whether")
+    }
+}
+
 impl fmt::Display for ProviderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
@@ -65,6 +74,33 @@ mod tests {
             error.to_string(),
             "GitHub's request limit is used up until 14:32."
         );
+    }
+
+    #[test]
+    fn only_a_lost_write_is_an_unknown_outcome() {
+        let lost = ProviderError {
+            provider: "github".into(),
+            host: Some("github.com".into()),
+            kind: ProviderErrorKind::Unreachable,
+            retry_at: None,
+            message: "GitHub could not be reached: the request timed out for POST \
+                      https://api.github.com. It is not known whether GitHub took the request: \
+                      look at the pull request before sending it again."
+                .into(),
+        };
+        assert!(lost.write_outcome_unknown());
+        let refused = ProviderError {
+            message: "GitHub could not be reached: the connection failed for POST \
+                      https://api.github.com. Check your connection and try again."
+                .into(),
+            ..lost.clone()
+        };
+        assert!(!refused.write_outcome_unknown());
+        let failed = ProviderError {
+            kind: ProviderErrorKind::Forbidden,
+            ..lost
+        };
+        assert!(!failed.write_outcome_unknown());
     }
 
     #[test]

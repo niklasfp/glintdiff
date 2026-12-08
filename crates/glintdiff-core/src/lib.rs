@@ -1220,7 +1220,15 @@ impl ReviewWorkspace {
             }
         })();
         match sent {
-            Err(e) => ThreadOutcome::Failed(e.to_string()),
+            Err(e) => {
+                if e.provider_error()
+                    .is_some_and(|error| error.write_outcome_unknown())
+                {
+                    ThreadOutcome::FailedUnknown(e.to_string())
+                } else {
+                    ThreadOutcome::Failed(e.to_string())
+                }
+            }
             Ok(_) => ThreadOutcome::after_sync(
                 self.sync_external_context(config)
                     .map_err(|e| e.to_string()),
