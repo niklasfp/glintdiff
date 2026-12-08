@@ -117,16 +117,18 @@ impl SidePanel {
 /// The title bar button that shows and hides `panel`. It is the same size whether the panel is
 /// open or not, so it never moves under the pointer.
 pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
-    let open = panel.is_open(s);
+    // On the start page neither panel is shown and there is nothing to hide or show, so the
+    // toggle keeps its place but is drawn as the closed, unavailable control it is.
+    let disabled = s.shows_start_page();
+    let open = !disabled && panel.is_open(s);
     // As tall as a line of the toolbar's text, so the button matches the text buttons at
     // every interface font size.
     let side = theme.fonts.small.line_height;
-    row()
+    let button = row()
         .key(panel.toggle_key())
         .role("button")
         .label(panel.name())
         .checked(open)
-        .help(panel.tooltip(open))
         .px(6.0)
         .py(4.0)
         .radius(5.0)
@@ -140,14 +142,23 @@ pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
                 theme.border_subtle
             },
         )
-        .on_press(move |st: &mut AppState| panel.toggle(st))
+        .disabled(disabled)
         .child(
             icon(panel.icon(open), side)
-                .color(if open {
+                .color(if disabled {
+                    theme.muted.alpha(0.45)
+                } else if open {
                     theme.accent
                 } else {
                     theme.ink_secondary
                 })
                 .a11y_hidden(),
-        )
+        );
+    if disabled {
+        button
+    } else {
+        button
+            .help(panel.tooltip(open))
+            .on_press(move |st: &mut AppState| panel.toggle(st))
+    }
 }

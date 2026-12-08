@@ -2068,6 +2068,63 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
 }
 
 #[test]
+fn the_side_panel_toggles_are_disabled_on_the_start_page() {
+    use crate::panel_toggle::SidePanel;
+
+    let nav = SidePanel::Navigator.toggle_key();
+    let side = SidePanel::Inspector.toggle_key();
+
+    let fx = create_fixture();
+    let mut rt = window_runtime(app_with_default_config(&fx));
+    rt.update(|s, _| s.close_repository());
+    settle(&mut rt);
+    assert!(rt.state.shows_start_page());
+
+    // Both toggles keep their places at the ends of the bar, drawn closed and unavailable:
+    // no accent, no tooltip, and assistive technology is told they are disabled.
+    let (nav_at, side_at) = (rect_of_key(&rt, nav), rect_of_key(&rt, side));
+    for key in [nav, side] {
+        assert_eq!(
+            accessible(&rt, key).2,
+            ["disabled", "unchecked"],
+            "{key:?} is not a disabled, closed toggle on the start page"
+        );
+        assert_eq!(help_of_key(&rt, key), None, "{key:?} still has a tooltip");
+    }
+
+    // Clicking either one changes nothing and lights neither up.
+    let before = (rt.state.nav_open, rt.state.inspector_open);
+    for key in [nav, side] {
+        click(&mut rt, key);
+        rt.frame(1.0);
+    }
+    assert_eq!((rt.state.nav_open, rt.state.inspector_open), before);
+    for key in [nav, side] {
+        assert_eq!(
+            accessible(&rt, key).2,
+            ["disabled", "unchecked"],
+            "{key:?} was toggled on the start page"
+        );
+    }
+
+    // Once a repository is open they act again, from the same places.
+    rt.update(|s, _| s.open_repository(fx.config.repo_path.clone()));
+    settle(&mut rt);
+    assert!(!rt.state.shows_start_page());
+    assert_eq!(rect_of_key(&rt, nav), nav_at);
+    assert_eq!(rect_of_key(&rt, side), side_at);
+    assert_eq!(accessible(&rt, nav).2, ["checked"]);
+    assert_eq!(accessible(&rt, side).2, ["unchecked"]);
+    assert_eq!(
+        help_of_key(&rt, nav).as_deref(),
+        Some("Hide file navigator (b)")
+    );
+    click(&mut rt, side);
+    rt.frame(2.0);
+    assert!(rt.state.inspector_open);
+}
+
+#[test]
 fn the_side_panel_icon_starts_from_the_inspector_open_setting() {
     use crate::panel_toggle::SidePanel;
 
