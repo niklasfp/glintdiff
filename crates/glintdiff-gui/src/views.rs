@@ -215,7 +215,7 @@ static HOME_ICON: Icon = Icon {
     view: 15.0,
     body: concat!(
         r#"<path d="M1.5 7 7.5 2l6 5" stroke="currentColor" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
-        r#"<path d="M3 6.5V12.5H12V6.5" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"/>"#
+        r#"<path d="M3.5 6.5V12.5H11.5V6.5" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"/>"#
     ),
 };
 
@@ -347,21 +347,20 @@ fn render_toolbar(
         // side panel toggle.
         .clip_rounded(0.0);
 
-    // The way back to the start page, on every platform and beside the controls that act
-    // on the review. It goes through Close Repository, so unsaved drafts are still asked
-    // about.
-    if s.can_close_repository() {
+    // The way back to the start page, beside the file navigator toggle and before the
+    // review's controls. It goes through Close Repository, so unsaved drafts are still
+    // asked about.
+    if !s.shows_start_page() {
         let side = theme.fonts.small.line_height;
         bar = bar.child(
             row()
                 .key("btn-start-page")
                 .role("button")
-                .label("Start page")
+                .label("Home")
                 .help("Return to the start page")
-                .px(8.0)
+                .px(6.0)
                 .py(4.0)
-                .gap(6.0)
-                .center_y()
+                .center()
                 .radius(5.0)
                 .fill(theme.panel)
                 .border(1.0, theme.border_subtle)
@@ -370,11 +369,6 @@ fn render_toolbar(
                     icon(&HOME_ICON, side)
                         .color(theme.ink_secondary)
                         .a11y_hidden(),
-                )
-                .child(
-                    text("Home")
-                        .font(theme.small(kit))
-                        .color(theme.ink_secondary),
                 ),
         );
     }

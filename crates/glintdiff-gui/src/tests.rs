@@ -2517,6 +2517,7 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
     let [side_x, _, side_w, _] = rect_of_key(&rt, side);
     let toolbar = rect_of_key(&rt, "top-toolbar");
     for other in [
+        "btn-start-page",
         "brand-badge",
         "mode-branch",
         "btn-layout",
@@ -2790,6 +2791,7 @@ fn side_panel_icons_stay_at_the_ends_of_a_wrapped_or_narrow_toolbar() {
     let side = SidePanel::Inspector.toggle_key();
     let fx = create_fixture();
     let between = [
+        "btn-start-page",
         "brand-badge",
         "mode-branch",
         "btn-layout",
@@ -6441,8 +6443,8 @@ fn start_without_a_repository_says_how_to_open_one() {
     let rt = runtime(state, true);
     assert!(rt.find("startup-error").is_some());
     assert!(
-        rt.find("btn-start-page").is_some(),
-        "a start that failed can be dismissed"
+        rt.find("btn-start-page").is_none(),
+        "the start page itself has nothing to close"
     );
     assert!(rt.find(START_OPEN_REPOSITORY_KEY).is_some());
 
@@ -6989,7 +6991,7 @@ fn the_title_bar_returns_to_the_start_page() {
     // A named button in the title bar, left of the brand and the review's controls.
     assert_eq!(
         accessible(&rt, "btn-start-page"),
-        ("button".into(), "Start page".into(), vec![])
+        ("button".into(), "Home".into(), vec![])
     );
     assert_eq!(
         help_of_key(&rt, "btn-start-page").as_deref(),
@@ -7461,7 +7463,7 @@ fn the_file_menu_and_the_palette_offer_what_can_act() {
     let palette = labels(&rt.state);
     for wanted in [
         "Open Repository…",
-        "Close Repository (Home / Start Page)",
+        "Close Repository",
         "Clear Recent Repositories",
         "Open Recent: example-app",
     ] {
