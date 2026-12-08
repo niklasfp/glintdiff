@@ -2981,7 +2981,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     // `⌘C` / `Ctrl+C`: a selection of code is copied as code, and with nothing selected the
     // cursor's line; any other selection is Rune's to copy.
-    if chord_char == Some('c') && !s.settings.open && !s.about_open && copy_ui::copy_key(s, e, tx) {
+    if chord_char == Some('c')
+        && !s.settings.open
+        && !s.about_open
+        && !s.shows_start_page()
+        && copy_ui::copy_key(s, e, tx)
+    {
         s.pending_g = false;
         return true;
     }

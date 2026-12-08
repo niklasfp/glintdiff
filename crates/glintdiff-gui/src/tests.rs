@@ -6486,7 +6486,8 @@ fn the_home_scene_shows_the_start_page_over_the_review() {
     assert!(rt.state.workspace.is_some() && rt.state.start_page_open);
     assert!(rt.find(START_PAGE_KEY).is_some());
     assert!(rt.find(START_BACK_KEY).is_some());
-    assert!(rt.find("diff-pane").is_none());
+    assert!(rt.find("diff-pane").is_some());
+    assert!(rt.find("start-page-layer").is_some());
 
     rt.update(|s, _| s.close_start_page());
     rt.frame(2.0 / 60.0);
@@ -7060,7 +7061,20 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
     assert!(rt.state.workspace.is_some());
     assert!(rt.state.shows_start_page());
     assert!(rt.find(START_PAGE_KEY).is_some());
-    assert!(rt.find("diff-pane").is_none());
+    // The review stays mounted under the opaque page, so its panes keep their scroll state.
+    assert!(
+        rt.find("diff-pane").is_some(),
+        "the review is still mounted"
+    );
+    let layer = rect_of_key(&rt, "start-page-layer");
+    let diff = rect_of_key(&rt, "diff-pane");
+    assert!(
+        layer[0] <= diff[0]
+            && layer[1] <= diff[1]
+            && layer[0] + layer[2] >= diff[0] + diff[2]
+            && layer[1] + layer[3] >= diff[1] + diff[3],
+        "the page covers the review: {layer:?} vs {diff:?}"
+    );
     assert_eq!(rt.state.assistant_input.text, "Why is this?");
     assert_eq!(entry_paths(&rt.state), paths);
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
@@ -7154,6 +7168,101 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&platform)));
     assert!(!rt.state.start_page_open && rt.find("diff-pane").is_some());
     assert!(rt.state.assistant_input.text.is_empty());
+}
+
+#[test]
+fn a_home_round_trip_keeps_the_scroll_where_it_was() {
+    use crate::preview::DIFF_SCROLL_KEY;
+    use crate::start_ui::{START_BACK_KEY, START_PAGE_KEY};
+
+    let home = tempfile::tempdir().unwrap();
+    let fx = create_long_diff_fixture();
+    let mut rt = polled_window(window_app(home.path(), &fx.config.repo_path));
+
+    let (x, y) = rt.find(DIFF_SCROLL_KEY).expect("the diff pane");
+    for _ in 0..12 {
+        rt.wheel(x, y, -90.0);
+        rt.frame(1.0 / 60.0);
+    }
+    let offset = rt.state.preview.text_scroll_offset();
+    assert!(offset > 900.0, "the diff did not scroll: {offset}");
+
+    // The page goes over the mounted review, so no viewport can fall back to its start.
+    for way in 0..3 {
+        click(&mut rt, "btn-start-page");
+        frames(&mut rt);
+        assert!(rt.find(START_PAGE_KEY).is_some());
+        assert_eq!(rt.state.preview.text_scroll_offset(), offset, "way {way}");
+        match way {
+            0 => click(&mut rt, "btn-start-page"),
+            1 => click(&mut rt, START_BACK_KEY),
+            _ => {
+                window_key(&mut rt, Key::Escape, plain());
+            }
+        }
+        frames(&mut rt);
+        assert!(!rt.state.start_page_open, "way {way}");
+        assert_eq!(rt.state.preview.text_scroll_offset(), offset, "way {way}");
+    }
+}
+
+#[test]
+fn a_home_round_trip_keeps_the_keyboard_in_its_pane() {
+    use crate::focus_ui::NAV_PANE_KEY;
+    use glintdiff_core::focus::FocusPane;
+
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    frames(&mut rt);
+    let focused_key = |rt: &Runtime<AppState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+    };
+    assert_eq!(focused_key(&rt).as_deref(), Some(NAV_PANE_KEY));
+
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    assert!(rt.state.start_page_open);
+    window_key(&mut rt, Key::Escape, plain());
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(NAV_PANE_KEY),
+        "the keyboard stayed in the navigator"
+    );
+}
+
+#[test]
+fn the_review_progress_is_not_cut_with_a_pull_request_and_an_issue() {
+    use glintdiff_core::references::PrimaryIssue;
+
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.external.pull_request = Some(sample_pull_request());
+    state.external.primary_issue = Some(PrimaryIssue {
+        key: "PROJ-142".into(),
+        url: Some("https://example.test/browse/PROJ-142".into()),
+        pinned: false,
+        sources: Vec::new(),
+    });
+    // The counts the documentation screenshot shows, at the same 1320 pt window.
+    state.summary.total_files = 9;
+    state.summary.reviewed_files = 1;
+    state.summary.stale_files = 1;
+    state.summary.open_comments = 3;
+
+    let rt = runtime(state, true);
+    let progress = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress-text"))
+        .expect("the progress text");
+    let text = progress.text.expect("progress text");
+    assert_eq!(text, "1/9 reviewed · 1 stale · 3 notes");
+    assert!(!progress.text_cut, "the progress text was cut: {text}");
 }
 
 #[test]

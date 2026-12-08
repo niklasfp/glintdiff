@@ -78,15 +78,13 @@ pub fn render_app(
     if let Some(notice) = crate::crash_ui::render_crash_notice(s, theme, kit) {
         root = root.child(notice);
     }
-    if s.dirty_banner {
+    if s.dirty_banner && !s.start_page_open {
         root = root.child(render_dirty_banner(theme, kit));
     }
 
-    if s.shows_start_page() {
-        // No repository is open: the start page, which also says why one that was named
-        // could not be opened.
-        root = root.child(render_start_page(s, theme, kit));
-    } else {
+    if s.workspace.is_some() {
+        // The workspace stays mounted under the start page: unmounting it would drop the
+        // scroll position of every pane, and the page is only a look away from the review.
         let mut body = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
         if s.nav_open {
             body = body
@@ -99,7 +97,31 @@ pub fn render_app(
                 .child(render_inspector_splitter(theme))
                 .child(render_inspector(s, theme, kit));
         }
-        root = root.child(body);
+        let mut slot = col()
+            .key("workspace-content")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(body);
+        if s.start_page_open {
+            // An opaque layer over the whole body: the review cannot be clicked, scrolled or
+            // focused while the page covers it.
+            slot = slot.child(
+                col()
+                    .key("start-page-layer")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .fill(theme.bg)
+                    .on_press(|_: &mut AppState| {})
+                    .child(render_start_page(s, theme, kit)),
+            );
+        }
+        root = root.child(slot);
+    } else {
+        // No repository is open: the start page, which also says why one that was named
+        // could not be opened.
+        root = root.child(render_start_page(s, theme, kit));
     }
 
     s.main_view_ends();
@@ -219,6 +241,46 @@ static HOME_ICON: Icon = Icon {
     ),
 };
 
+/// The Home button beside the file navigator toggle: over a review it shows the start page
+/// without closing anything, and takes it away again on the next press.
+fn start_page_button(s: &AppState, theme: &GuiTheme) -> El {
+    let side = theme.fonts.small.line_height;
+    let open = s.start_page_open;
+    row()
+        .key("btn-start-page")
+        .role("button")
+        .label("Home")
+        .help(if open {
+            "Back to the review"
+        } else {
+            "Show the start page"
+        })
+        .checked(open)
+        .px(4.0)
+        .py(4.0)
+        .center()
+        .radius(5.0)
+        .fill(if open { theme.selected_bg } else { theme.panel })
+        .border(
+            1.0,
+            if open {
+                theme.accent
+            } else {
+                theme.border_subtle
+            },
+        )
+        .on_press(|st: &mut AppState| st.toggle_start_page())
+        .child(
+            icon(&HOME_ICON, side)
+                .color(if open {
+                    theme.accent
+                } else {
+                    theme.ink_secondary
+                })
+                .a11y_hidden(),
+        )
+}
+
 fn render_toolbar(
     s: &AppState,
     theme: &GuiTheme,
@@ -264,6 +326,7 @@ fn render_toolbar(
                 },
             )
             .on_press(move |st: &mut AppState| {
+                st.close_start_page();
                 st.set_target(t_clone.clone());
             })
             .child(text(label).font(theme.small(kit)).color(if active {
@@ -315,7 +378,7 @@ fn render_toolbar(
         .min_h(bar_min_h)
         .px(12.0)
         .py(6.0)
-        .gap(10.0)
+        .gap(8.0)
         .window_drag()
         .fill(theme.bar)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border);
@@ -334,61 +397,30 @@ fn render_toolbar(
         frame =
             frame.child(spacer(el().key("titlebar-leading-inset").w(leading_inset)).window_drag());
     }
-    frame = frame.child(toggle_button(SidePanel::Navigator, s, theme));
+    // The file navigator toggle and, while a review is open, the Home button beside it:
+    // one group at the left end, so the page costs the controls no extra outer gap.
+    let mut titlebar_panels = row()
+        .key("titlebar-panels")
+        .gap(2.0)
+        .center_y()
+        .window_drag()
+        .child(toggle_button(SidePanel::Navigator, s, theme));
+    if s.workspace.is_some() {
+        titlebar_panels = titlebar_panels.child(start_page_button(s, theme));
+    }
+    frame = frame.child(titlebar_panels);
 
     let mut bar = row()
         .key("toolbar-controls")
         .grow(1.0)
         .min_w(0.0)
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
         .window_drag()
         // Controls that do not fit a narrow window are cut off here, not drawn under the
         // side panel toggle.
         .clip_rounded(0.0);
 
-    // The way back to the start page, beside the file navigator toggle and before the
-    // review's controls. Over an open review it toggles the page without closing anything,
-    // so a second press (or Esc there) returns to the review.
-    if s.workspace.is_some() {
-        let side = theme.fonts.small.line_height;
-        let open = s.start_page_open;
-        bar = bar.child(
-            row()
-                .key("btn-start-page")
-                .role("button")
-                .label("Home")
-                .help(if open {
-                    "Back to the review"
-                } else {
-                    "Show the start page"
-                })
-                .checked(open)
-                .px(6.0)
-                .py(4.0)
-                .center()
-                .radius(5.0)
-                .fill(if open { theme.selected_bg } else { theme.panel })
-                .border(
-                    1.0,
-                    if open {
-                        theme.accent
-                    } else {
-                        theme.border_subtle
-                    },
-                )
-                .on_press(|st: &mut AppState| st.toggle_start_page())
-                .child(
-                    icon(&HOME_ICON, side)
-                        .color(if open {
-                            theme.accent
-                        } else {
-                            theme.ink_secondary
-                        })
-                        .a11y_hidden(),
-                ),
-        );
-    }
     bar = bar
         .child(
             row()
@@ -438,6 +470,7 @@ fn render_toolbar(
             .window_drag()
             .child(
                 text(progress)
+                    .key("toolbar-progress-text")
                     .truncate()
                     .font(theme.small(kit))
                     .color(theme.muted),
@@ -486,13 +519,19 @@ fn render_toolbar(
             "btn-layout",
             s.diff_layout.label().to_string(),
             false,
-            |st| st.diff_layout = st.diff_layout.toggle(),
+            |st| {
+                st.close_start_page();
+                st.diff_layout = st.diff_layout.toggle();
+            },
         ))
         .child(pill_btn(
             "btn-ws",
             "-w".to_string(),
             s.diff_opts.ignore_whitespace,
-            |st| st.toggle_whitespace(),
+            |st| {
+                st.close_start_page();
+                st.toggle_whitespace();
+            },
         ))
         .child(
             row()

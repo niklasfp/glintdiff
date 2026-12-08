@@ -27,7 +27,7 @@ use glintdiff_core::store::ReviewGlance;
 use rune::{El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
-use crate::focus_ui::{MAIN_PANE_KEY, Move};
+use crate::focus_ui::Move;
 use crate::repository_ui::{OPEN_REPOSITORY_KEY_LABEL, PALETTE_KEY_LABEL, SETTINGS_KEY_LABEL};
 use crate::theme::GuiTheme;
 use crate::{AppState, OPEN_PR_INPUT_KEY, PALETTE_INPUT_KEY};
@@ -311,6 +311,7 @@ impl AppState {
             self.close_start_page();
         } else {
             self.start_page_open = true;
+            self.status_message = None;
             self.pending_focus = Some(START_PAGE_KEY);
             self.show_start_page();
         }
@@ -325,7 +326,8 @@ impl AppState {
         self.start_page_open = false;
         self.start.run = None;
         if self.workspace.is_some() {
-            self.pending_focus = Some(MAIN_PANE_KEY);
+            let pane = self.focused_pane();
+            self.pending_focus = Some(self.pane_element_key(pane));
         }
     }
 

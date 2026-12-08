@@ -226,7 +226,7 @@ impl AppState {
     }
 
     /// The key of the element that is `pane` now.
-    fn pane_element_key(&self, pane: FocusPane) -> &'static str {
+    pub(crate) fn pane_element_key(&self, pane: FocusPane) -> &'static str {
         match pane {
             FocusPane::Files => NAV_PANE_KEY,
             FocusPane::Diff if self.main_pane_is_empty() => MAIN_PANE_EMPTY_KEY,
