@@ -6423,6 +6423,10 @@ fn start_without_a_repository_says_how_to_open_one() {
     assert!(rt.find(START_OPEN_REPOSITORY_KEY).is_some());
     assert!(rt.find(START_OPEN_PULL_REQUEST_KEY).is_some());
     assert!(rt.find("startup-error").is_none());
+    assert!(
+        rt.find("btn-start-page").is_none(),
+        "there is no repository to close yet"
+    );
     assert!(rt.find("diff-pane").is_none());
     // The command line is still named, below what the window itself can do.
     assert_eq!(
@@ -6436,6 +6440,10 @@ fn start_without_a_repository_says_how_to_open_one() {
     assert!(!state.no_repository);
     let rt = runtime(state, true);
     assert!(rt.find("startup-error").is_some());
+    assert!(
+        rt.find("btn-start-page").is_some(),
+        "a start that failed can be dismissed"
+    );
     assert!(rt.find(START_OPEN_REPOSITORY_KEY).is_some());
 
     // Inside a repository nothing changes.
@@ -6963,6 +6971,90 @@ fn unsaved_text_is_not_given_up_without_asking() {
 }
 
 #[test]
+fn the_title_bar_returns_to_the_start_page() {
+    use crate::repository_ui::{SWITCH_DIALOG_KEY, SWITCH_DISCARD_KEY};
+    use crate::start_ui::START_PAGE_KEY;
+
+    let home = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let app = scratch_repository(
+        repos.path(),
+        "example-app",
+        "feature/proj-128-csv-export",
+        APP_FILE,
+        None,
+    );
+    let mut rt = polled_window(window_app(home.path(), &app));
+
+    // A named button in the title bar, left of the brand and the review's controls.
+    assert_eq!(
+        accessible(&rt, "btn-start-page"),
+        ("button".into(), "Start page".into(), vec![])
+    );
+    assert_eq!(
+        help_of_key(&rt, "btn-start-page").as_deref(),
+        Some("Return to the start page")
+    );
+    let [home_x, _, home_w, _] = rect_of_key(&rt, "btn-start-page");
+    let [brand_x, _, _, _] = rect_of_key(&rt, "brand-badge");
+    assert!(home_x + home_w <= brand_x);
+
+    // The palette finds the same action by either name of the page.
+    let palette_has_close = |rt: &mut Runtime<AppState>, query: &str| {
+        rt.state.palette_query = rune::TextEdit::new(query);
+        rt.state
+            .filtered_palette_entries()
+            .iter()
+            .any(|entry| matches!(entry.action, crate::PaletteAction::CloseRepository))
+    };
+    for query in ["start", "home", "close repository"] {
+        assert!(palette_has_close(&mut rt, query), "{query}");
+    }
+    rt.state.palette_query = rune::TextEdit::default();
+
+    // Pressing it returns to the start page in the same window.
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    assert!(rt.state.workspace.is_none());
+    assert!(rt.find(START_PAGE_KEY).is_some());
+    assert!(
+        rt.find("btn-start-page").is_none(),
+        "nothing to close on the start page"
+    );
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("Closed example-app.")
+    );
+
+    // With text being written, it asks first, as Close Repository does.
+    rt.update(|s, _| s.open_recent(&app));
+    frames(&mut rt);
+    assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
+    rt.update(|s, _| s.assistant_input = rune::TextEdit::new("Why is this?"));
+    frames(&mut rt);
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    assert_eq!(
+        accessible(&rt, SWITCH_DIALOG_KEY).1,
+        "Close the repository?"
+    );
+    assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
+    assert!(rt.find(START_PAGE_KEY).is_none());
+
+    // Discarding leaves for the start page with the draft given up.
+    click(&mut rt, SWITCH_DISCARD_KEY);
+    frames(&mut rt);
+    assert!(rt.state.workspace.is_none());
+    assert!(rt.state.assistant_input.text.is_empty());
+    assert!(rt.find(START_PAGE_KEY).is_some());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("Closed example-app.")
+    );
+}
+
+#[test]
 fn no_repository_is_opened_while_a_review_is_being_published() {
     let repos = tempfile::tempdir().unwrap();
     let platform = scratch_repository(
@@ -7369,7 +7461,7 @@ fn the_file_menu_and_the_palette_offer_what_can_act() {
     let palette = labels(&rt.state);
     for wanted in [
         "Open Repository…",
-        "Close Repository",
+        "Close Repository (Home / Start Page)",
         "Clear Recent Repositories",
         "Open Recent: example-app",
     ] {

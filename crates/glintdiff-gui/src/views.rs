@@ -20,8 +20,8 @@ use glintdiff_core::pull_request::review_title;
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
-    Anim, ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, KeyEvent, Phase, PointerEvent,
-    ScrollSpec, Spring, Tx, col, el, row, text,
+    Anim, ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, Icon, KeyEvent, Phase, PointerEvent,
+    ScrollSpec, Spring, Tx, col, el, icon, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
@@ -209,6 +209,16 @@ fn render_inspector_splitter(theme: &GuiTheme) -> El {
         })
 }
 
+/// A house: the title bar's way back to the start page.
+static HOME_ICON: Icon = Icon {
+    name: "glintdiff-home",
+    view: 15.0,
+    body: concat!(
+        r#"<path d="M1.5 7 7.5 2l6 5" stroke="currentColor" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M3 6.5V12.5H12V6.5" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"/>"#
+    ),
+};
+
 fn render_toolbar(
     s: &AppState,
     theme: &GuiTheme,
@@ -337,6 +347,37 @@ fn render_toolbar(
         // side panel toggle.
         .clip_rounded(0.0);
 
+    // The way back to the start page, on every platform and beside the controls that act
+    // on the review. It goes through Close Repository, so unsaved drafts are still asked
+    // about.
+    if s.can_close_repository() {
+        let side = theme.fonts.small.line_height;
+        bar = bar.child(
+            row()
+                .key("btn-start-page")
+                .role("button")
+                .label("Start page")
+                .help("Return to the start page")
+                .px(8.0)
+                .py(4.0)
+                .gap(6.0)
+                .center_y()
+                .radius(5.0)
+                .fill(theme.panel)
+                .border(1.0, theme.border_subtle)
+                .on_press(|st: &mut AppState| st.close_repository())
+                .child(
+                    icon(&HOME_ICON, side)
+                        .color(theme.ink_secondary)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("Home")
+                        .font(theme.small(kit))
+                        .color(theme.ink_secondary),
+                ),
+        );
+    }
     bar = bar
         .child(
             row()

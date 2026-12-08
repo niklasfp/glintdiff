@@ -2351,7 +2351,7 @@ impl AppState {
         }
         if self.can_close_repository() {
             file.push((
-                "Close Repository".to_string(),
+                "Close Repository (Home / Start Page)".to_string(),
                 None,
                 PaletteAction::CloseRepository,
             ));
