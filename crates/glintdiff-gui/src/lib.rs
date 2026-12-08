@@ -402,6 +402,8 @@ pub enum PaletteAction {
     OpenRecent(PathBuf),
     ClearRecent,
     CloseRepository,
+    /// Show the start page over the open review, the palette's way to Home.
+    ShowStartPage,
     /// Go to Definition (`gd`) from the cursor line.
     GoToDefinition,
     /// Peek Definition (`K`) from the cursor line.
@@ -2364,6 +2366,13 @@ impl AppState {
                 PaletteAction::CloseRepository,
             ));
         }
+        if self.workspace.is_some() {
+            file.push((
+                "Show Start Page".to_string(),
+                Some("Home".to_string()),
+                PaletteAction::ShowStartPage,
+            ));
+        }
         for (label, hint, action) in file {
             let matches = |text: &str| text.to_ascii_lowercase().contains(&q);
             if q.is_empty() || matches(&label) || hint.as_deref().is_some_and(matches) {
@@ -2463,6 +2472,7 @@ impl AppState {
                 | PaletteAction::OpenThemePicker
                 | PaletteAction::SelectTheme(_)
                 | PaletteAction::CloseRepository
+                | PaletteAction::ShowStartPage
         );
         if self.start_page_open && !stays_on_page {
             self.close_start_page();
@@ -2501,6 +2511,11 @@ impl AppState {
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
+            PaletteAction::ShowStartPage => {
+                if !self.start_page_open {
+                    self.toggle_start_page();
+                }
+            }
             PaletteAction::GoToDefinition => {
                 if self.acts_on_drawn_rows() {
                     self.trigger_code_nav_at_cursor(false, None);
@@ -2970,10 +2985,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // `⌘A` / `Ctrl+A` while the file navigator has the keyboard: it has no text to select,
-    // and Rune would otherwise select the only text there is to select, the diff's.
+    // `⌘A` / `Ctrl+A` while the file navigator has the keyboard, or while the start page
+    // covers the review: there is no text of the review to select, and Rune would otherwise
+    // select the only text there is, the covered diff's.
     if chord_char == Some('a')
-        && s.focused_pane() == FocusPane::Files
+        && (s.focused_pane() == FocusPane::Files || s.shows_start_page())
         && tx.text_selection().is_none()
     {
         return true;

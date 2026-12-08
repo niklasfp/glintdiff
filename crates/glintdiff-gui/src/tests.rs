@@ -7049,7 +7049,24 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
     for query in ["start", "home", "close repository"] {
         assert!(palette_has_close(&mut rt, query), "{query}");
     }
+    let palette_has_show = |rt: &mut Runtime<AppState>, query: &str| {
+        rt.state.palette_query = rune::TextEdit::new(query);
+        rt.state
+            .filtered_palette_entries()
+            .iter()
+            .any(|entry| matches!(entry.action, crate::PaletteAction::ShowStartPage))
+    };
+    assert!(palette_has_show(&mut rt, "home"));
+    assert!(palette_has_show(&mut rt, "start"));
     rt.state.palette_query = rune::TextEdit::default();
+
+    // The palette opens the page too, and the Home button closes it.
+    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowStartPage));
+    frames(&mut rt);
+    assert!(rt.state.start_page_open && rt.find(START_PAGE_KEY).is_some());
+    click(&mut rt, "btn-start-page");
+    frames(&mut rt);
+    assert!(!rt.state.start_page_open);
 
     // The page goes over the review without closing it: the worker, the drafts and the
     // reading position are all still there.
@@ -7075,6 +7092,31 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
             && layer[1] + layer[3] >= diff[1] + diff[3],
         "the page covers the review: {layer:?} vs {diff:?}"
     );
+
+    // Nothing under the page takes a click, a wheel step, a right click, Tab or `⌘A`.
+    let cursor = rt.state.active_diff_cursor;
+    let offset = rt.state.preview.text_scroll_offset();
+    click(&mut rt, "diff-scroll");
+    let (x, y) = rt.find("diff-scroll").expect("the diff scroll");
+    rt.wheel(x, y, -90.0);
+    rt.frame(1.0 / 60.0);
+    secondary_click_at(&mut rt, (x, y));
+    rt.frame(1.0 / 60.0);
+    window_key(&mut rt, Key::Tab, plain());
+    assert_eq!(rt.state.active_diff_cursor, cursor);
+    assert_eq!(rt.state.preview.text_scroll_offset(), offset);
+    assert!(
+        rt.popup_menu().is_none(),
+        "the code menu opened under the page"
+    );
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.focused && !e.exiting && e.path.contains(START_PAGE_KEY)),
+        "Tab left the start page"
+    );
+    window_key(&mut rt, Key::Command('a'), cmd());
+    assert_eq!(rt.selected_text(), None, "⌘A selected the covered diff");
     assert_eq!(rt.state.assistant_input.text, "Why is this?");
     assert_eq!(entry_paths(&rt.state), paths);
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
@@ -7239,22 +7281,35 @@ fn a_home_round_trip_keeps_the_keyboard_in_its_pane() {
 fn the_review_progress_is_not_cut_with_a_pull_request_and_an_issue() {
     use glintdiff_core::references::PrimaryIssue;
 
-    let fx = create_fixture();
-    let mut state = AppState::from_config(fx.config.clone(), false);
-    state.external.pull_request = Some(sample_pull_request());
+    let repos = tempfile::tempdir().unwrap();
+    let repo = scratch_repository(
+        repos.path(),
+        "example-app",
+        "proj-142-totals",
+        APP_FILE,
+        None,
+    );
+    let mut state = AppState::from_config(repo_config(&repo), false);
+    let mut pull_request = sample_pull_request();
+    pull_request.number = 128;
+    pull_request.url = "https://github.com/acme/platform/pull/128".into();
+    state.external.pull_request = Some(pull_request);
     state.external.primary_issue = Some(PrimaryIssue {
         key: "PROJ-142".into(),
         url: Some("https://example.test/browse/PROJ-142".into()),
         pinned: false,
         sources: Vec::new(),
     });
-    // The counts the documentation screenshot shows, at the same 1320 pt window.
+    // The counts and names the documentation screenshot shows at 1320 pt.
     state.summary.total_files = 9;
     state.summary.reviewed_files = 1;
     state.summary.stale_files = 1;
     state.summary.open_comments = 3;
 
-    let rt = runtime(state, true);
+    let mut rt = runtime(state, true);
+    // The macOS traffic lights take their room at the left end, as in the screenshot.
+    rt.set_titlebar_inset(78.0);
+    rt.frame(1.0);
     let progress = rt
         .elements()
         .into_iter()
