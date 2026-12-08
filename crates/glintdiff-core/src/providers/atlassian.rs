@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::config::{AtlassianConfig, McpServerConfig, resolve_secret_spec};
 use crate::error::{CoreError, Result};
 use crate::mcp_client::{McpClient, McpToolInfo};
+use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::{IssueInfo, IssueTrackerProvider, LinkedDocument};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -327,11 +328,22 @@ impl JiraRestProvider {
             .text()
             .map_err(|e| CoreError::Http(format!("Jira read body {url}: {e}")))?;
         if !status.is_success() {
-            return Err(CoreError::Provider(format!(
+            let message = format!(
                 "Jira API GET {url} returned {}: {}",
                 status.as_u16(),
                 truncate_md(text.trim(), 200)
-            )));
+            );
+            // A refused login is the one failure this backend can name beyond its sentence.
+            if status.as_u16() == 401 {
+                return Err(CoreError::ProviderRequest(ProviderError {
+                    provider: "atlassian".to_string(),
+                    host: None,
+                    kind: ProviderErrorKind::Unauthenticated,
+                    retry_at: None,
+                    message,
+                }));
+            }
+            return Err(CoreError::Provider(message));
         }
         let parsed = serde_json::from_str(&text)
             .map_err(|e| CoreError::Provider(format!("invalid Jira JSON from {url}: {e}")))?;
