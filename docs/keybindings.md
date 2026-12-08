@@ -9,8 +9,8 @@ has them. `?` shows the key map inside the terminal UI.
 | `h` / `l` (`←` / `→`) | Collapse / expand a group or directory, move focus between panes |
 | `gg` / `G` (`Home` / `End`), `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp` | Jump to the top / bottom, move half a page, move a page, in the pane that has the keyboard |
 | `n` / `p` | Next / previous diff hunk, from any pane |
-| `gd` / `Ctrl-]` (in the GUI also `⌘+Click` on macOS, `Ctrl+Click` on Windows and Linux) | Go to definition of the identifier under the cursor |
-| `K` | Peek definition in a popup |
+| `gd` / `Ctrl-]` (in the GUI also `⌘+Click` on macOS, `Ctrl+Click` on Windows and Linux) | Go to definition of the identifier under the cursor. In `glintdiff-gui` also from **Go to Definition** in the code's context menu (macOS and Windows) and in the command palette |
+| `K` | Peek definition in a popup (in `glintdiff-gui` also from **Peek Definition** in the code's context menu on macOS and Windows, and in the command palette) |
 | `Ctrl-o` / `Ctrl-i` | Jump back / forward in navigation history |
 | `Tab` / `Shift-Tab` | Cycle focus (`Files` → `Diff` → side panel), skipping a pane that is hidden. In `glintdiff-gui` a click in a pane gives it the keyboard too, and the pane that has it is drawn with a ring |
 | `Enter` / `Space` | Activate the selected row: open a file, toggle a group or directory, jump to a symbol or comment; in the diff of `glintdiff`, show 20 more lines of the gap under the cursor (`E` in `glintdiff-gui`, where the cursor rests on lines only) |
@@ -145,6 +145,10 @@ the keyboard:
   repository) navigate code from the cursor line, which the keys above, a click or a jump set;
   `⌘+Click` on macOS (`Ctrl+Click` on Windows and Linux) on an identifier, in the diff or the
   Source view, goes to its definition directly; on macOS a Control-click is a secondary click.
+  The code's context menu (a right click, which is what a Control-click is on macOS; native
+  menus are macOS and Windows only) has **Go to Definition** and **Peek Definition** on a line
+  of a file the review changes, each naming its key, and both are in the command palette; a
+  click with `⌘` and `Control` together links nothing, because it would open that menu.
   Definitions are looked up from the files the review changes: in the Source view of another
   file the status bar says so.
 - `e` opens the file at the cursor line. From a deleted line, which the file on disk no longer

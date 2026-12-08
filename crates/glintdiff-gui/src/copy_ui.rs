@@ -1,4 +1,4 @@
-//! Selecting and copying the code of the main pane.
+//! Selecting and copying the code of the main pane, and the menu of a right click on it.
 //!
 //! The code of each line in the diff and in the Source view is selectable text, and the list of
 //! rows is one selection: a drag runs from line to line, also past the rows in view, and `⌘C`
@@ -11,6 +11,12 @@
 //! selection started on. What a copy holds is worked out from the selection when it is copied,
 //! never in a frame ([`code_copy`]), the same way for the window's key and for the Copy of the
 //! code's right-click menu ([`code_menu`]).
+//!
+//! A right click on a line of a file the review changes also offers Go to Definition and Peek
+//! Definition ([`code_menu`]) for the identifier under the pointer: Rune gives the click's byte
+//! offset in the code text of that line before the view is committed, and the worker resolves
+//! the name from it. The identifiers of the file are read when the menu opens, as they are
+//! while the navigation modifier is held.
 //!
 //! With nothing selected, `⌘C` in the main pane copies the line the cursor is on.
 
@@ -209,19 +215,150 @@ fn copy_selection(s: &mut AppState, tx: &mut Tx) -> bool {
     true
 }
 
+/// A line of code in the rows of the main pane, for the menu of a right click: where it is,
+/// and the rows it was drawn for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeLine {
+    pub side: DiffSide,
+    pub line: u32,
+    /// [`AppState::main_rows_stamp`] of the rows the line was drawn for.
+    pub rows_stamp: u64,
+}
+
 /// A right click on the code of the main pane: a menu whose Copy copies as `⌘C` does, in
-/// place of Rune's own, which would copy the selection as it is drawn.
-pub fn code_menu(_: &mut AppState, at: PointerPress, tx: &mut Tx) {
+/// place of Rune's own, which would copy the selection as it is drawn. A line of a file the
+/// review changes offers Go to Definition and Peek Definition too, with the keys that do the
+/// same, so a Control-click on macOS shows the `⌘+Click` shortcut it should have used.
+///
+/// The menu resolves the identifier under the pointer: Rune gives the byte offset of the
+/// click in the code text of the line, before the view is committed, and the menu opens with
+/// it.
+pub fn code_menu(s: &mut AppState, line: Option<CodeLine>, at: PointerPress, tx: &mut Tx) {
+    // Read before the offset is asked for: Rune answers that after this handler, when the
+    // press has already ended the selection it was made on.
     let selected = tx.text_selection().is_some_and(in_main_rows);
-    let menu = PopupMenu::new().item(PopupItem::new(COPY_ITEM, "Copy").enabled(selected));
-    tx.popup_menu(menu, at, |s: &mut AppState, picked, tx| {
-        if picked == Some(COPY_ITEM) {
-            copy_selection(s, tx);
-        }
+    let Some(line) = line else {
+        open_code_menu(s, None, None, selected, at, tx);
+        return;
+    };
+    let key = code_text_path(s, line);
+    tx.text_offset_at(key, at.x, at.y, move |s: &mut AppState, offset, tx| {
+        let col = offset.and_then(|offset| column_at_click(s, line, offset));
+        open_code_menu(s, Some(line), col, selected, at, tx);
     });
 }
 
+/// The key path of the code text of `line` in the rows the main pane shows: the row's key and
+/// the code's, so a right click reads the offset in that line and no other.
+fn code_text_path(s: &AppState, line: CodeLine) -> String {
+    let row = match s.main_view_mode {
+        MainViewMode::Source => crate::source_line_element_key(line.line),
+        MainViewMode::Diff => {
+            crate::diff_line_element_key(s.diff_rows().layout(), line.side, line.line)
+        }
+    };
+    format!("{row}/{}", code_key(line.side))
+}
+
+/// The byte column the click landed on within `line`. A click past what the line draws (the
+/// note of a cut line, or the space of a blank one) is put at the end of the drawn text, so
+/// the identifier that ends nearest it is taken, as `gd` does from a cursor without a column;
+/// otherwise the column resolves the identifier under the pointer through
+/// [`glintdiff_core::ast::extract_identifier_at`].
+fn column_at_click(s: &AppState, line: CodeLine, offset: usize) -> Option<usize> {
+    let whole = s.code_of_line(line.side, line.line)?;
+    let shown =
+        glintdiff_core::diff::cut_long_line(whole).map_or(whole.len(), |cut| cut.shown_bytes);
+    Some(offset.min(shown))
+}
+
+/// Opens the code's menu at `(x, y)` with the navigation items enabled when `line` can start
+/// code navigation and `col` is the byte column the click landed on.
+fn open_code_menu(
+    s: &mut AppState,
+    line: Option<CodeLine>,
+    col: Option<usize>,
+    selected: bool,
+    at: PointerPress,
+    tx: &mut Tx,
+) {
+    let navigable = line.is_some_and(|line| prepare_code_nav(s, line, false));
+    let menu = PopupMenu::new()
+        .item(PopupItem::new(GO_TO_DEFINITION_ITEM, go_to_definition_title()).enabled(navigable))
+        .item(PopupItem::new(PEEK_DEFINITION_ITEM, "Peek Definition (K)").enabled(navigable))
+        .separator()
+        .item(PopupItem::new(COPY_ITEM, "Copy").enabled(selected));
+    tx.popup_menu(menu, at, move |s: &mut AppState, picked, tx| match picked {
+        Some(COPY_ITEM) => {
+            copy_selection(s, tx);
+        }
+        Some(GO_TO_DEFINITION_ITEM) => navigate_from_menu(s, line, col, false, tx),
+        Some(PEEK_DEFINITION_ITEM) => navigate_from_menu(s, line, col, true, tx),
+        _ => {}
+    });
+}
+
+/// The Go to Definition item names both ways to it: the key that navigates from the cursor
+/// line, and the click on an identifier that does the same without moving the cursor first.
+fn go_to_definition_title() -> String {
+    format!("Go to Definition (gd, {})", crate::syntax::NAV_CLICK)
+}
+
+/// Reads the identifiers of the file in the pane when code navigation could use them, and
+/// says whether it can start from `line` now: the pane shows a file the review changes (a file
+/// outside the change set has no identifiers of its own; its Source view draws none), its row
+/// is still the one drawn, and there is an identifier on the line. `warn` says whether a row
+/// that has been replaced since it was drawn is reported in the status line (an action does,
+/// opening the menu does not).
+fn prepare_code_nav(s: &mut AppState, line: CodeLine, warn: bool) -> bool {
+    if s.focused.as_ref().map(|f| f.stat.path.as_str()) != s.selected_path.as_deref() {
+        return false;
+    }
+    let current = if warn {
+        s.main_rows_are(line.rows_stamp)
+    } else {
+        s.main_rows_stamp() == line.rows_stamp
+    };
+    if !current {
+        return false;
+    }
+    // The identifiers are read the first time they are needed, as holding the navigation
+    // modifier does; they are not kept for every frame the rows are drawn.
+    s.ensure_focused_identifiers();
+    let identifiers = match (s.main_view_mode, line.side) {
+        (MainViewMode::Diff, DiffSide::Old) => &s.old_identifiers,
+        _ => &s.new_identifiers,
+    };
+    identifiers
+        .get(line.line.saturating_sub(1) as usize)
+        .is_some_and(|on_line| !on_line.is_empty())
+}
+
+/// Runs Go to Definition or Peek Definition picked from the code's menu, from `line` and the
+/// clicked column, unless the rows or the file in the pane changed while the menu was open.
+fn navigate_from_menu(
+    s: &mut AppState,
+    line: Option<CodeLine>,
+    col: Option<usize>,
+    peek_only: bool,
+    tx: &mut Tx,
+) {
+    let Some(line) = line else {
+        return;
+    };
+    if !prepare_code_nav(s, line, true) {
+        return;
+    }
+    // The line becomes the reading position, as the click that opened the menu would have
+    // made it, and the keyboard follows the jump into the pane it starts from.
+    s.active_diff_cursor = Some((line.side, line.line, col));
+    s.focus_pane(glintdiff_core::focus::FocusPane::Diff, tx);
+    s.trigger_code_nav(line.line, col, line.side, peek_only, Some(tx));
+}
+
 const COPY_ITEM: &str = "copy";
+const GO_TO_DEFINITION_ITEM: &str = "go-to-definition";
+const PEEK_DEFINITION_ITEM: &str = "peek-definition";
 
 impl AppState {
     /// Clears a selection of the rows of the main pane after another file or view replaced

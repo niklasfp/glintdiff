@@ -402,6 +402,10 @@ pub enum PaletteAction {
     OpenRecent(PathBuf),
     ClearRecent,
     CloseRepository,
+    /// Go to Definition (`gd`) from the cursor line.
+    GoToDefinition,
+    /// Peek Definition (`K`) from the cursor line.
+    PeekDefinition,
 }
 
 /// Visual grouping for the theme picker popover.
@@ -1901,7 +1905,8 @@ impl AppState {
     }
 
     /// Lazily populates `old_identifiers` and `new_identifiers` for the focused file once on demand
-    /// (when `⌘`/`Ctrl` is held), avoiding extra `tree-sitter` parses during rapid `j`/`k` file navigation.
+    /// (when `⌘`/`Ctrl` is held, or when the code's menu opens), avoiding extra `tree-sitter` parses
+    /// during rapid `j`/`k` file navigation.
     pub fn ensure_focused_identifiers(&mut self) {
         if !self.old_identifiers.is_empty() || !self.new_identifiers.is_empty() {
             return;
@@ -2254,6 +2259,12 @@ impl AppState {
         if has_repo {
             commands.extend([
                 (
+                    "Go to Definition",
+                    Some("gd"),
+                    PaletteAction::GoToDefinition,
+                ),
+                ("Peek Definition", Some("K"), PaletteAction::PeekDefinition),
+                (
                     "Add Inline Review Comment",
                     Some("c"),
                     PaletteAction::OpenCommentComposer,
@@ -2463,6 +2474,16 @@ impl AppState {
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
+            PaletteAction::GoToDefinition => {
+                if self.acts_on_drawn_rows() {
+                    self.trigger_code_nav_at_cursor(false, None);
+                }
+            }
+            PaletteAction::PeekDefinition => {
+                if self.acts_on_drawn_rows() {
+                    self.trigger_code_nav_at_cursor(true, None);
+                }
+            }
         }
     }
 
@@ -3885,6 +3906,15 @@ pub const SCENES: &[SceneDef] = &[
         s.def_picker = None;
         s.open_palette();
     }),
+    ("palette-definition", |s| {
+        // The palette with the code navigation commands filtered to, the caret after the
+        // typed query and the first of the two commands picked.
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.open_palette();
+        s.palette_query = rune::TextEdit::new("definition");
+        s.palette_index = 0;
+    }),
     ("composer", |s| {
         s.peek_snippet = None;
         s.def_picker = None;
@@ -4815,9 +4845,12 @@ fn register_desktop_identity() {
 
 /// The window's `App::on_modifiers` hook: identifiers can be clicked to go to their
 /// definition while the platform's primary modifier is held, `⌘` on macOS and `Ctrl`
-/// elsewhere. On macOS a Control-click is a secondary click, so `Ctrl` alone does nothing there.
+/// elsewhere. On macOS a Control-click is a secondary click, so `Control` takes the links
+/// away, also while `⌘` is held: a click on one of them would open the context menu, not
+/// navigate.
 pub fn nav_modifiers(s: &mut AppState, mods: rune::Mods, _: &mut Tx) {
-    s.set_nav_modifier_held(mods.primary());
+    let held = mods.primary() && !(cfg!(target_os = "macos") && mods.ctrl);
+    s.set_nav_modifier_held(held);
 }
 
 /// Builds the `rune::AppSpec` for `glintdiff-gui` and registers the app's desktop identity, which

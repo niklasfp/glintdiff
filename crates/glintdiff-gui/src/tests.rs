@@ -724,6 +724,136 @@ fn click_source_identifier(rt: &mut Runtime<AppState>, line: u32, name: &str) {
     settle(rt);
 }
 
+/// Presses identifier `name` on line `line` of `side` in the diff while a navigation modifier
+/// is held.
+fn click_diff_identifier(rt: &mut Runtime<AppState>, side: DiffSide, line: u32, name: &str) {
+    let ids = match side {
+        DiffSide::Old => &rt.state.old_identifiers,
+        DiffSide::New => &rt.state.new_identifiers,
+    };
+    let id = ids
+        .get(line as usize - 1)
+        .and_then(|ids| ids.iter().find(|i| i.name == name))
+        .unwrap_or_else(|| panic!("`{name}` on line {line} ({side:?})"))
+        .clone();
+    let tag = match side {
+        DiffSide::Old => 'o',
+        DiffSide::New => 'n',
+    };
+    let (x, y) = rt
+        .find(&format!("{tag}:{line}:{}", id.start_byte))
+        .unwrap_or_else(|| panic!("a link on `{name}` (line {line}, {side:?})"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+/// A right click at `(x, y)`, and the frame that leaves its menu open for
+/// [`Runtime::popup_menu`]. On macOS this is what a Control-click becomes.
+fn secondary_click_at(rt: &mut Runtime<AppState>, (x, y): (f32, f32)) {
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+/// A right click on the code drawn in `rect`, at its first character.
+fn secondary_click(rt: &mut Runtime<AppState>, rect: [f32; 4]) {
+    secondary_click_at(rt, text_start(rect));
+}
+
+/// [`secondary_click`] on the code of a diff line.
+fn secondary_click_code(
+    rt: &mut Runtime<AppState>,
+    layout: DiffLayoutMode,
+    side: DiffSide,
+    line: u32,
+) {
+    let rect = code_rect(rt, layout, side, line);
+    secondary_click(rt, rect);
+}
+
+/// [`secondary_click`] on the code of a line of the Source view.
+fn secondary_click_source(rt: &mut Runtime<AppState>, line: u32) {
+    let rect = source_code_rect(rt, line);
+    secondary_click(rt, rect);
+}
+
+/// The point of identifier `name` on `line` of `side`, from the link drawn for it while the
+/// navigation modifier is held.
+fn identifier_point(rt: &Runtime<AppState>, side: DiffSide, line: u32, name: &str) -> (f32, f32) {
+    let ids = match side {
+        DiffSide::Old => &rt.state.old_identifiers,
+        DiffSide::New => &rt.state.new_identifiers,
+    };
+    let id = ids
+        .get(line as usize - 1)
+        .and_then(|ids| ids.iter().find(|i| i.name == name))
+        .unwrap_or_else(|| panic!("`{name}` on line {line} ({side:?})"))
+        .clone();
+    let tag = match side {
+        DiffSide::Old => 'o',
+        DiffSide::New => 'n',
+    };
+    rt.find(&format!("{tag}:{line}:{}", id.start_byte))
+        .unwrap_or_else(|| panic!("a link on `{name}` (line {line}, {side:?})"))
+}
+
+/// A right click on identifier `name` of a diff line: the links drawn while the navigation
+/// modifier is held say where it is, and the modifier is let go before the click, as a reader
+/// who tries a right click does.
+fn secondary_click_diff_identifier(
+    rt: &mut Runtime<AppState>,
+    side: DiffSide,
+    line: u32,
+    name: &str,
+) {
+    hold_modifiers(
+        rt,
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    let at = identifier_point(rt, side, line, name);
+    hold_modifiers(rt, Mods::default());
+    secondary_click_at(rt, at);
+}
+
+/// A right click on identifier `name` of a line of the Source view.
+fn secondary_click_source_identifier(rt: &mut Runtime<AppState>, line: u32, name: &str) {
+    hold_modifiers(
+        rt,
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    let at = identifier_point(rt, DiffSide::New, line, name);
+    hold_modifiers(rt, Mods::default());
+    secondary_click_at(rt, at);
+}
+
+/// What the code's menu offers for a line of a changed file: Go to Definition and Peek
+/// Definition, both naming the keys that do the same, and Copy as it was.
+fn assert_code_menu_offers_navigation(rt: &mut Runtime<AppState>) {
+    let menu = rt.popup_menu().expect("the code's menu");
+    let go = menu
+        .find("go-to-definition")
+        .expect("Go to Definition in the code's menu");
+    assert!(go.is_enabled());
+    assert!(go.title().contains("gd"), "{}", go.title());
+    #[cfg(target_os = "macos")]
+    assert!(go.title().contains("⌘+Click"), "{}", go.title());
+    #[cfg(not(target_os = "macos"))]
+    assert!(go.title().contains("Ctrl+Click"), "{}", go.title());
+    let peek = menu
+        .find("peek-definition")
+        .expect("Peek Definition in the code's menu");
+    assert!(peek.is_enabled());
+    assert!(peek.title().contains("(K)"), "{}", peek.title());
+    assert!(menu.find("copy").is_some(), "Copy stays in the menu");
+}
+
 #[test]
 fn cmd_click_in_the_source_view_jumps_to_a_changed_file_and_peeks_into_an_unchanged_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -781,6 +911,465 @@ fn cmd_click_in_the_source_view_jumps_to_a_changed_file_and_peeks_into_an_unchan
     hold_modifiers(&mut rt, Mods::default());
     assert!(!rt.state.nav_modifier_held);
     assert!(rt.find(&format!("n:7:{}", 4)).is_none());
+}
+
+#[test]
+fn the_code_menu_navigates_and_peeks_in_the_split_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    rt.update(|s, _| s.diff_layout = DiffLayoutMode::SideBySide);
+    settle(&mut rt);
+
+    // The keyboard starts in the file navigator; a jump from the menu moves it to the pane it
+    // starts from, so `j` / `k` after the jump move there.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
+
+    // Nothing is selected: Copy is offered and disabled, as it was; `add_tax` on the added
+    // line 5 can still be navigated to.
+    secondary_click_diff_identifier(&mut rt, DiffSide::New, 5, "add_tax");
+    assert_code_menu_offers_navigation(&mut rt);
+    assert!(
+        !rt.popup_menu()
+            .unwrap()
+            .find("copy")
+            .is_some_and(|item| item.is_enabled())
+    );
+    rt.resolve_popup(Some("go-to-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/calc.rs"));
+    assert_eq!(
+        rt.state
+            .highlighted_line
+            .as_ref()
+            .map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/calc.rs", 2))
+    );
+
+    // The same identifier, peeked at instead.
+    rt.update(|s, _| s.select_file("src/app.rs"));
+    settle(&mut rt);
+    secondary_click_diff_identifier(&mut rt, DiffSide::New, 5, "add_tax");
+    rt.resolve_popup(Some("peek-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/calc.rs")
+    );
+    assert!(rt.find("peek-definition-dialog").is_some());
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+
+    // The old side of the removed line 4: `format_total` is defined in the unchanged
+    // `src/utils.rs`, so navigating to it peeks.
+    secondary_click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
+    assert_code_menu_offers_navigation(&mut rt);
+    rt.resolve_popup(Some("go-to-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/utils.rs")
+    );
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+
+    // A selection still copies from the same menu, as before.
+    let rect = code_rect(&rt, DiffLayoutMode::SideBySide, DiffSide::New, 5);
+    drag_select(&mut rt, text_start(rect), text_end(rect));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    secondary_click_code(&mut rt, DiffLayoutMode::SideBySide, DiffSide::New, 5);
+    assert!(
+        rt.popup_menu()
+            .unwrap()
+            .find("copy")
+            .is_some_and(|item| item.is_enabled())
+    );
+    rt.resolve_popup(Some("copy")).unwrap();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        clipboard.text().map(|text| text.to_string()).as_deref(),
+        Some("    let v = add_tax(10);")
+    );
+    assert_eq!(rt.state.status_message.as_deref(), Some("Copied 1 line"));
+}
+
+#[test]
+fn the_code_menu_resolves_the_identifier_under_the_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    rt.update(|s, _| s.diff_layout = DiffLayoutMode::SideBySide);
+    settle(&mut rt);
+
+    // On `format_total(v)`, the right click on `v` goes to the binding on line 5 of the same
+    // file; `format_total` is defined in the unchanged `src/utils.rs` and would peek instead.
+    secondary_click_diff_identifier(&mut rt, DiffSide::New, 7, "v");
+    assert_code_menu_offers_navigation(&mut rt);
+    rt.resolve_popup(Some("go-to-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
+    assert_eq!(
+        rt.state
+            .highlighted_line
+            .as_ref()
+            .map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/app.rs", 5))
+    );
+    assert!(rt.state.peek_snippet.is_none());
+
+    // The call beside it still reaches its definition in the other file.
+    secondary_click_diff_identifier(&mut rt, DiffSide::New, 7, "format_total");
+    assert_code_menu_offers_navigation(&mut rt);
+    rt.resolve_popup(Some("peek-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/utils.rs")
+    );
+}
+
+#[test]
+fn the_code_menu_navigates_and_peeks_in_the_unified_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    rt.update(|s, _| s.diff_layout = DiffLayoutMode::Unified);
+    settle(&mut rt);
+
+    // The added line 5, on the new side: Go to Definition jumps to the changed `src/calc.rs`.
+    secondary_click_diff_identifier(&mut rt, DiffSide::New, 5, "add_tax");
+    assert_code_menu_offers_navigation(&mut rt);
+    rt.resolve_popup(Some("go-to-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/calc.rs"));
+    assert_eq!(
+        rt.state
+            .highlighted_line
+            .as_ref()
+            .map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/calc.rs", 2))
+    );
+
+    // The same identifier, peeked at instead.
+    rt.update(|s, _| s.select_file("src/app.rs"));
+    settle(&mut rt);
+    secondary_click_diff_identifier(&mut rt, DiffSide::New, 5, "add_tax");
+    rt.resolve_popup(Some("peek-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/calc.rs")
+    );
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+
+    // The removed line 4, on the old side: `format_total` is defined in the unchanged
+    // `src/utils.rs`, so navigating to it peeks.
+    secondary_click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
+    assert_code_menu_offers_navigation(&mut rt);
+    rt.resolve_popup(Some("go-to-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/utils.rs")
+    );
+    assert!(rt.state.peek_snippet.is_some());
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+
+    // The blank line 3 has no identifier: both items are there, and disabled.
+    secondary_click_code(&mut rt, DiffLayoutMode::Unified, DiffSide::New, 3);
+    let menu = rt.popup_menu().expect("the code's menu");
+    assert!(
+        menu.find("go-to-definition")
+            .is_some_and(|item| !item.is_enabled())
+    );
+    assert!(
+        menu.find("peek-definition")
+            .is_some_and(|item| !item.is_enabled())
+    );
+    rt.resolve_popup(None).unwrap();
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn the_code_menu_navigates_from_the_source_view_and_refuses_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::from_config(code_nav_repo(dir.path()), false);
+    let mut rt = window_runtime_with_modifiers(state);
+    open_source_with_o(&mut rt, "src/app.rs");
+
+    // A changed file's Source view navigates.
+    secondary_click_source_identifier(&mut rt, 5, "add_tax");
+    assert_code_menu_offers_navigation(&mut rt);
+    rt.resolve_popup(Some("go-to-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/calc.rs"));
+    assert_eq!(
+        rt.state
+            .highlighted_line
+            .as_ref()
+            .map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/calc.rs", 2))
+    );
+
+    // Peek Definition from the menu: line 7's `format_total` lives in the unchanged
+    // `src/utils.rs`.
+    open_source_with_o(&mut rt, "src/app.rs");
+    secondary_click_source_identifier(&mut rt, 7, "format_total");
+    assert_code_menu_offers_navigation(&mut rt);
+    rt.resolve_popup(Some("peek-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/utils.rs")
+    );
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+
+    // A file the review does not change has no definitions to look up: the two items are
+    // there, so the menu still says code navigation exists, and both are disabled.
+    rt.update(|s, _| s.open_repo_file("src/utils.rs", true));
+    settle(&mut rt);
+    assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
+    assert_eq!(
+        rt.state.source_view.as_ref().map(|sv| sv.path.as_str()),
+        Some("src/utils.rs")
+    );
+    secondary_click_source(&mut rt, 2);
+    let menu = rt.popup_menu().expect("the code's menu");
+    assert!(
+        menu.find("go-to-definition")
+            .is_some_and(|item| !item.is_enabled())
+    );
+    assert!(
+        menu.find("peek-definition")
+            .is_some_and(|item| !item.is_enabled())
+    );
+    assert!(menu.find("copy").is_some());
+    assert!(rt.resolve_popup(Some("go-to-definition")).is_err());
+    rt.resolve_popup(None).unwrap();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/utils.rs"));
+}
+
+#[test]
+fn a_right_click_past_the_last_glyph_takes_the_identifier_nearest_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    rt.update(|s, _| s.diff_layout = DiffLayoutMode::SideBySide);
+    settle(&mut rt);
+
+    // Line 7 is `    format_total(v)`: the right half of its last glyph lies past the text,
+    // and the identifier nearest that end is `v` (bound on line 5), not the call the line
+    // heuristic would have picked.
+    let rect = code_rect(&rt, DiffLayoutMode::SideBySide, DiffSide::New, 7);
+    secondary_click_at(&mut rt, text_end(rect));
+    assert_code_menu_offers_navigation(&mut rt);
+    rt.resolve_popup(Some("go-to-definition")).unwrap();
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
+    assert_eq!(
+        rt.state
+            .highlighted_line
+            .as_ref()
+            .map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/app.rs", 5))
+    );
+    assert!(rt.state.peek_snippet.is_none());
+}
+
+#[test]
+fn cmd_click_in_the_diff_navigates_on_both_sides_and_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    rt.update(|s, _| s.diff_layout = DiffLayoutMode::SideBySide);
+    settle(&mut rt);
+    let primary = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+
+    // Split, new side: `add_tax` on line 5 is defined in the changed `src/calc.rs`.
+    hold_modifiers(&mut rt, primary);
+    assert!(rt.state.nav_modifier_held);
+    click_diff_identifier(&mut rt, DiffSide::New, 5, "add_tax");
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/calc.rs"));
+    assert_eq!(
+        rt.state
+            .highlighted_line
+            .as_ref()
+            .map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/calc.rs", 2))
+    );
+
+    // Split, old side: `format_total` on the removed line 4 is defined in the unchanged
+    // `src/utils.rs`, so it opens the peek.
+    rt.update(|s, _| s.select_file("src/app.rs"));
+    settle(&mut rt);
+    hold_modifiers(&mut rt, primary);
+    click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/utils.rs")
+    );
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+
+    // Unified, new side.
+    rt.update(|s, _| s.diff_layout = DiffLayoutMode::Unified);
+    settle(&mut rt);
+    hold_modifiers(&mut rt, primary);
+    click_diff_identifier(&mut rt, DiffSide::New, 5, "add_tax");
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/calc.rs"));
+
+    // Unified, old side.
+    rt.update(|s, _| s.select_file("src/app.rs"));
+    settle(&mut rt);
+    hold_modifiers(&mut rt, primary);
+    click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/utils.rs")
+    );
+    assert!(rt.state.peek_snippet.is_some());
+}
+
+#[test]
+fn cmd_and_ctrl_together_do_not_link_on_macos() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::from_config(code_nav_repo(dir.path()), false);
+    let mut rt = window_runtime_with_modifiers(state);
+    open_source_with_o(&mut rt, "src/app.rs");
+
+    #[cfg(target_os = "macos")]
+    {
+        // A Control-click is a secondary click on macOS, so a click with ⌘ held too would
+        // open the code's menu: no links are drawn, and the menu names the real shortcut.
+        hold_modifiers(
+            &mut rt,
+            Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        assert!(!rt.state.nav_modifier_held);
+        assert!(rt.find("n:5:12").is_none());
+        secondary_click_source(&mut rt, 5);
+        assert_code_menu_offers_navigation(&mut rt);
+        assert!(
+            rt.popup_menu()
+                .unwrap()
+                .find("go-to-definition")
+                .unwrap()
+                .title()
+                .contains("⌘+Click")
+        );
+        rt.resolve_popup(None).unwrap();
+        rt.frame(1.0 / 60.0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Off macOS the primary modifier is Control, and `cmd` and `ctrl` are the same
+        // physical key there: holding both still links, since the guard is about macOS only.
+        hold_modifiers(
+            &mut rt,
+            Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        assert!(rt.state.nav_modifier_held);
+        assert!(rt.find("n:5:12").is_some());
+
+        // The menu names the click the platform uses.
+        hold_modifiers(&mut rt, Mods::default());
+        secondary_click_source(&mut rt, 5);
+        let menu = rt.popup_menu().expect("the code's menu");
+        assert!(
+            menu.find("go-to-definition")
+                .unwrap()
+                .title()
+                .contains("Ctrl+Click")
+        );
+        rt.resolve_popup(None).unwrap();
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn the_palette_runs_go_to_and_peek_definition() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    settle(&mut rt);
+
+    // Both commands are listed with the keys that do the same.
+    let entries = rt.state.filtered_palette_entries();
+    let go = entries
+        .iter()
+        .find(|e| e.label == "Go to Definition")
+        .expect("Go to Definition in the palette");
+    assert_eq!(go.hint.as_deref(), Some("gd"));
+    assert!(matches!(go.action, crate::PaletteAction::GoToDefinition));
+    let peek = entries
+        .iter()
+        .find(|e| e.label == "Peek Definition")
+        .expect("Peek Definition in the palette");
+    assert_eq!(peek.hint.as_deref(), Some("K"));
+    assert!(matches!(peek.action, crate::PaletteAction::PeekDefinition));
+
+    // Go to Definition: `⌘K`, its name, `Enter`, from the cursor line.
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 5, None)));
+    window_key(&mut rt, Key::Command('k'), cmd());
+    settle(&mut rt);
+    assert!(rt.state.palette_open);
+    window_key(&mut rt, Key::Text("go to definition".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.palette_query.text, "go to definition");
+    window_key(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/calc.rs"));
+    assert_eq!(
+        rt.state
+            .highlighted_line
+            .as_ref()
+            .map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/calc.rs", 2))
+    );
+
+    // Peek Definition from line 7, whose `format_total` is in the unchanged `src/utils.rs`.
+    rt.update(|s, _| s.select_file("src/app.rs"));
+    settle(&mut rt);
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 7, None)));
+    window_key(&mut rt, Key::Command('k'), cmd());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("peek definition".into()), plain());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
+        Some("src/utils.rs")
+    );
+    assert!(rt.find("peek-definition-dialog").is_some());
 }
 
 #[test]
@@ -15896,6 +16485,20 @@ fn code_rect(
         })
         .map(|e| e.rect)
         .unwrap_or_else(|| panic!("no code of line {line} ({side:?}, {layout:?})"))
+}
+
+/// The rectangle of the code of line `line` in the Source view.
+fn source_code_rect(rt: &Runtime<AppState>, line: u32) -> [f32; 4] {
+    let row = format!("/{}/", crate::source_line_element_key(line));
+    rt.elements()
+        .into_iter()
+        .find(|e| {
+            !e.exiting
+                && e.path.contains(&row)
+                && e.key.as_deref() == Some(crate::copy_ui::CODE_NEW_KEY)
+        })
+        .map(|e| e.rect)
+        .unwrap_or_else(|| panic!("no code of line {line} in the Source view"))
 }
 
 /// Presses `⌘C` as the window delivers it and returns what it put on the clipboard.
