@@ -1,0 +1,121 @@
+{
+  "data": {
+    "rateLimit": {
+      "remaining": 4945,
+      "resetAt": "2026-12-09T07:27:59Z"
+    },
+    "search": {
+      "pageInfo": {
+        "hasNextPage": true,
+        "endCursor": "Y3Vyc29yOjQ="
+      },
+      "nodes": [
+        {
+          "id": "PR_kwDOAcmeApp398",
+          "number": 398,
+          "title": "Enable auto-merge for fixer pull requests",
+          "url": "https://github.com/acme/app/pull/398",
+          "isDraft": false,
+          "createdAt": "2026-12-08T12:37:55Z",
+          "updatedAt": "2026-12-08T12:59:58Z",
+          "baseRefName": "main",
+          "headRefOid": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f",
+          "additions": 28,
+          "deletions": 0,
+          "changedFiles": 1,
+          "reviewDecision": "REVIEW_REQUIRED",
+          "repository": {
+            "nameWithOwner": "acme/app"
+          },
+          "author": {
+            "__typename": "User",
+            "login": "contributor"
+          },
+          "labels": {
+            "nodes": []
+          },
+          "assignees": {
+            "nodes": []
+          },
+          "reviewRequests": {
+            "nodes": [
+              {
+                "asCodeOwner": true,
+                "requestedReviewer": null
+              },
+              {
+                "asCodeOwner": false,
+                "requestedReviewer": {
+                  "__typename": "User",
+                  "login": "maintainer"
+                }
+              }
+            ]
+          },
+          "viewerLatestReview": {
+            "state": "COMMENTED",
+            "submittedAt": "2026-12-08T10:12:40Z",
+            "commit": {
+              "oid": "9f8e7d6c5b4a39281706f5e4d3c2b1a098f7e6d5"
+            }
+          }
+        },
+        {
+          "id": "PR_kwDOAcmeApp397",
+          "number": 397,
+          "title": "Fix truncated output when files are excluded",
+          "url": "https://github.com/acme/app/pull/397",
+          "isDraft": false,
+          "createdAt": "2026-12-08T02:46:37Z",
+          "updatedAt": "2026-12-08T12:21:12Z",
+          "baseRefName": "main",
+          "headRefOid": "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+          "additions": 92,
+          "deletions": 2,
+          "changedFiles": 2,
+          "reviewDecision": "REVIEW_REQUIRED",
+          "repository": {
+            "nameWithOwner": "acme/app"
+          },
+          "author": {
+            "__typename": "User",
+            "login": "contributor"
+          },
+          "labels": {
+            "nodes": [
+              {
+                "name": "needs review"
+              }
+            ]
+          },
+          "assignees": {
+            "nodes": [
+              {
+                "login": "contributor"
+              },
+              {
+                "login": "maintainer"
+              }
+            ]
+          },
+          "reviewRequests": {
+            "nodes": [
+              {
+                "asCodeOwner": true,
+                "requestedReviewer": null
+              },
+              {
+                "asCodeOwner": false,
+                "requestedReviewer": {
+                  "__typename": "User",
+                  "login": "maintainer"
+                }
+              }
+            ]
+          },
+          "viewerLatestReview": null
+        }
+      ]
+    }
+  }
+}

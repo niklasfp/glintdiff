@@ -8,6 +8,7 @@
 pub mod atlassian;
 pub mod error;
 pub mod github;
+pub mod github_queue;
 
 pub use error::{ProviderError, ProviderErrorKind};
 

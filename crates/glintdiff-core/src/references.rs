@@ -839,7 +839,7 @@ pub fn is_github_host(host: &str, configured: Option<&str>) -> bool {
     let host = host.to_ascii_lowercase();
     host == "github.com"
         || host.starts_with("github.")
-        || configured.is_some_and(|c| c.trim().eq_ignore_ascii_case(&host))
+        || configured.is_some_and(|c| c.trim().trim_end_matches('/').eq_ignore_ascii_case(&host))
 }
 
 /// The command that opens `url` in the system browser, or `None` for anything but a plain

@@ -1,0 +1,117 @@
+{
+  "data": {
+    "rateLimit": {
+      "remaining": 4946,
+      "resetAt": "2026-12-09T07:27:59Z"
+    },
+    "search": {
+      "pageInfo": {
+        "hasNextPage": true,
+        "endCursor": "Y3Vyc29yOjI="
+      },
+      "nodes": [
+        {
+          "id": "PR_kwDOAcmeApp412",
+          "number": 412,
+          "title": "chore(deps): Bump golang.org/x/crypto from 0.59.0 to 0.60.0",
+          "url": "https://github.com/acme/app/pull/412",
+          "isDraft": false,
+          "createdAt": "2026-12-08T14:02:04Z",
+          "updatedAt": "2026-12-08T14:21:56Z",
+          "baseRefName": "main",
+          "headRefOid": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+          "additions": 6,
+          "deletions": 6,
+          "changedFiles": 2,
+          "reviewDecision": "REVIEW_REQUIRED",
+          "repository": {
+            "nameWithOwner": "acme/app"
+          },
+          "author": {
+            "__typename": "Bot",
+            "login": "dependabot"
+          },
+          "labels": {
+            "nodes": [
+              {
+                "name": "dependencies"
+              },
+              {
+                "name": "go"
+              }
+            ]
+          },
+          "assignees": {
+            "nodes": []
+          },
+          "reviewRequests": {
+            "nodes": [
+              {
+                "asCodeOwner": true,
+                "requestedReviewer": null
+              },
+              {
+                "asCodeOwner": false,
+                "requestedReviewer": {
+                  "__typename": "User",
+                  "login": "contributor"
+                }
+              }
+            ]
+          },
+          "viewerLatestReview": null
+        },
+        {
+          "id": "PR_kwDOAcmeApp411",
+          "number": 411,
+          "title": "Record terminal outcomes of automated fixes",
+          "url": "https://github.com/acme/app/pull/411",
+          "isDraft": false,
+          "createdAt": "2026-12-08T13:26:26Z",
+          "updatedAt": "2026-12-08T13:32:14Z",
+          "baseRefName": "main",
+          "headRefOid": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+          "additions": 117,
+          "deletions": 0,
+          "changedFiles": 1,
+          "reviewDecision": "REVIEW_REQUIRED",
+          "repository": {
+            "nameWithOwner": "acme/app"
+          },
+          "author": {
+            "__typename": "User",
+            "login": "contributor"
+          },
+          "labels": {
+            "nodes": []
+          },
+          "assignees": {
+            "nodes": []
+          },
+          "reviewRequests": {
+            "nodes": [
+              {
+                "asCodeOwner": true,
+                "requestedReviewer": {
+                  "__typename": "Team",
+                  "slug": "platform",
+                  "organization": {
+                    "login": "acme"
+                  }
+                }
+              },
+              {
+                "asCodeOwner": false,
+                "requestedReviewer": {
+                  "__typename": "User",
+                  "login": "maintainer"
+                }
+              }
+            ]
+          },
+          "viewerLatestReview": null
+        }
+      ]
+    }
+  }
+}
