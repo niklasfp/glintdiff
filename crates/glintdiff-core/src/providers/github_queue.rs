@@ -7,15 +7,18 @@
 //! one GraphQL `search` per call with the cheap fields only, and
 //! [`ReviewQueueProvider::enrich`] asks for threads and CI by node id in small batches.
 //!
-//! Requests go through GlintDiff's own HTTP client ([`GitHubHttp`]) with the login of
-//! [`resolve_github_token`]; `gh` is only ever run to find a token or the hosts it is signed
-//! in to, never to make a request. A host that is not GitHub's is refused before a token is
-//! looked up for it.
+//! Requests go through GlintDiff's own HTTP client ([`GitHubHttp`]) with a login found for
+//! that host alone ([`queue_token`]); `gh` is only ever run to find a token or the hosts it is
+//! signed in to, never to make a request. A host that is not GitHub's is refused before a
+//! token is looked up for it.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -25,8 +28,8 @@ use crate::error::{CoreError, Result};
 use crate::providers::ReviewState;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::github::{
-    GITHUB_SIGN_IN, GitHubHttp, graphql_pages, graphql_url_for_host, resolve_github_token,
-    truncate_error,
+    GITHUB_SIGN_IN, GitHubHttp, gh_cli_auth_token, graphql_pages, graphql_url_for_host,
+    resolve_github_token, truncate_error,
 };
 use crate::references::is_github_host;
 use crate::review_queue::provider::{
@@ -42,6 +45,10 @@ use crate::review_queue::{
 pub const QUEUE_PAGE: usize = 25;
 /// Pull requests asked about per enrichment request.
 pub const ENRICH_BATCH: usize = 10;
+
+/// How long `gh auth status` may take before it is stopped: it asks every host it knows over
+/// the network, and one behind a VPN that is down can keep it waiting indefinitely.
+const GH_STATUS_LIMIT: Duration = Duration::from_secs(5);
 
 /// What every search of the queue starts with.
 const BASE_SEARCH: &str = "is:pr is:open archived:false";
@@ -104,15 +111,15 @@ pub struct GitHubQueueProvider {
 }
 
 impl GitHubQueueProvider {
-    /// The provider for `host` with the login [`resolve_github_token`] finds for it. Refused,
-    /// before any token is looked up, while `[github] backend` is an MCP server and for a host
-    /// that is neither a GitHub host nor one `gh` is signed in to. Blocking: it may run `gh`.
+    /// The provider for `host` with the login [`queue_token`] finds for it. Refused, before
+    /// any token is looked up, while `[github] backend` is an MCP server and for a host that
+    /// is neither a GitHub host nor one `gh` is signed in to. Blocking: it may run `gh`.
     pub fn from_config(host: &str, cfg: &GitHubConfig) -> Result<Self> {
         Self::from_config_with(
             host,
             cfg,
-            || gh_auth_hosts(OsStr::new("gh")),
-            resolve_github_token,
+            || gh_auth_hosts(OsStr::new("gh"), GH_STATUS_LIMIT),
+            queue_token,
         )
     }
 
@@ -167,9 +174,10 @@ impl GitHubQueueProvider {
     /// Runs one GraphQL query and returns its answer once the value at `expect` (a JSON
     /// pointer) is in it. Errors that come with that value (a repository the login may not
     /// see among the results) leave the rest of the answer usable; errors without it are the
-    /// failure of the request. Every answer's `rateLimit` is kept: a budget that is spent
-    /// stops the next request before it is sent, and gives a rate limit without a time of
-    /// its own the reset GitHub last named.
+    /// failure of the request. Every answer's `rateLimit` is kept, and a budget that is spent
+    /// stops the next request before it is sent, until the reset GitHub named. A refusal is
+    /// reported with the time it names itself, or none: the budget's reset says nothing about
+    /// a secondary limit, which lasts a minute.
     fn query(&self, query: &str, variables: &Value, expect: &str) -> Result<Value> {
         let now = Utc::now();
         if let Some(Budget {
@@ -181,20 +189,7 @@ impl GitHubQueueProvider {
         {
             return Err(self.http.rate_limit_error(Some(reset_at), now));
         }
-        let answer = match self.http.graphql_answer(query, variables) {
-            Ok(answer) => answer,
-            Err(CoreError::ProviderRequest(error))
-                if error.kind == ProviderErrorKind::RateLimited && error.retry_at.is_none() =>
-            {
-                let now = Utc::now();
-                let reset_at = self
-                    .budget()
-                    .and_then(|budget| budget.reset_at)
-                    .filter(|at| *at > now);
-                return Err(self.http.rate_limit_error(reset_at, now));
-            }
-            Err(error) => return Err(error),
-        };
+        let answer = self.http.graphql_answer(query, variables)?;
         if let Some(budget) = budget_of(&answer)
             && let Ok(mut kept) = self.budget.lock()
         {
@@ -226,7 +221,7 @@ impl GitHubQueueProvider {
             );
         };
         let kind = match errors[0].get("type").and_then(Value::as_str) {
-            Some("FORBIDDEN") => ProviderErrorKind::Forbidden,
+            Some("FORBIDDEN" | "INSUFFICIENT_SCOPES") => ProviderErrorKind::Forbidden,
             Some("NOT_FOUND") => ProviderErrorKind::NotFound,
             Some("UNAUTHENTICATED") => ProviderErrorKind::Unauthenticated,
             _ => ProviderErrorKind::Other,
@@ -276,20 +271,21 @@ impl ReviewQueueProvider for GitHubQueueProvider {
 
     fn list(&self, search: &QueueSearch, cap: usize) -> Result<QueueListing> {
         let involvement = involvement_of(search);
-        let (nodes, truncated) = graphql_pages(
+        let host = self.http.host();
+        let mut seen = HashSet::new();
+        // A row that is not a pull request, `null`, or one a search that shifted between pages
+        // brought twice is dropped before it counts against the cap.
+        let (items, truncated) = graphql_pages(
             |variables| self.query(LIST_QUERY, variables, "/data/search"),
             json!({ "q": search_string(search) }),
             "/data/search",
             cap,
             QUEUE_PAGE,
+            |node| {
+                queue_item(&node, host, involvement)
+                    .filter(|item| seen.insert(item.node_id.clone()))
+            },
         )?;
-        let mut seen = HashSet::new();
-        let items = nodes
-            .iter()
-            .filter_map(|node| queue_item(node, self.http.host(), involvement))
-            // A search that shifts between pages can bring a row twice.
-            .filter(|item| seen.insert(item.node_id.clone()))
-            .collect();
         Ok(QueueListing { items, truncated })
     }
 
@@ -297,17 +293,23 @@ impl ReviewQueueProvider for GitHubQueueProvider {
         let mut out = Vec::with_capacity(node_ids.len());
         for batch in node_ids.chunks(ENRICH_BATCH) {
             let answer = self.query(ENRICH_QUERY, &json!({ "ids": batch }), "/data/nodes")?;
+            let errors = answer
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let nodes = answer
                 .pointer("/data/nodes")
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            for node in nodes {
+            for (index, node) in nodes.iter().enumerate() {
                 let Some(id) = node.get("id").and_then(Value::as_str) else {
                     continue;
                 };
                 if batch.iter().any(|asked| asked == id) {
-                    out.push((id.to_string(), enrichment(node)));
+                    let refused = Refused::of(errors, index);
+                    out.push((id.to_string(), enrichment(node, refused)));
                 }
             }
         }
@@ -316,23 +318,34 @@ impl ReviewQueueProvider for GitHubQueueProvider {
 }
 
 /// The hosts the queue asks, in order and without duplicates: `github.com`, `[github].host`,
-/// then the hosts `gh auth status --json hosts` lists. A missing or failing `gh` adds none.
-/// Blocking: it runs `gh`.
+/// then the hosts `gh auth status --json hosts` lists. A missing, failing or slow `gh` adds
+/// none. Blocking: it runs `gh`.
 pub fn queue_hosts(cfg: &GitHubConfig) -> Vec<String> {
-    hosts_in_order(cfg, gh_auth_hosts(OsStr::new("gh")))
+    hosts_in_order(cfg, gh_auth_hosts(OsStr::new("gh"), GH_STATUS_LIMIT))
 }
 
-/// One provider per host of [`queue_hosts`], or why that host has none. Blocking (it runs
-/// `gh`): call it from a background thread only.
+/// One provider per host of [`queue_hosts`], or why that host has none. While GitHub is read
+/// through an MCP server, one refusal for the configured host and nothing else: `gh` is not
+/// run. Blocking (it runs `gh`): call it from a background thread only.
 pub fn queue_providers(config: &AppConfig) -> Vec<(String, Result<Box<dyn ReviewQueueProvider>>)> {
-    queue_providers_with(config, OsStr::new("gh"))
+    queue_providers_with(config, OsStr::new("gh"), GH_STATUS_LIMIT)
 }
 
 fn queue_providers_with(
     config: &AppConfig,
     gh: &OsStr,
+    limit: Duration,
 ) -> Vec<(String, Result<Box<dyn ReviewQueueProvider>>)> {
-    let listed = gh_auth_hosts(gh);
+    if config.github.backend == GitHubBackend::Mcp {
+        let host = home_host(&config.github);
+        let refused = refusal(
+            &host,
+            ProviderErrorKind::Unsupported,
+            MCP_BACKEND.to_string(),
+        );
+        return vec![(host, Err(refused))];
+    }
+    let listed = gh_auth_hosts(gh, limit);
     hosts_in_order(&config.github, listed.clone())
         .into_iter()
         .map(|host| {
@@ -340,12 +353,42 @@ fn queue_providers_with(
                 &host,
                 &config.github,
                 || listed.clone(),
-                resolve_github_token,
+                queue_token,
             )
             .map(|provider| Box::new(provider) as Box<dyn ReviewQueueProvider>);
             (host, provider)
         })
         .collect()
+}
+
+/// The host the configuration's own login belongs to: `[github] host`, or `github.com`.
+fn home_host(cfg: &GitHubConfig) -> String {
+    cfg.host
+        .as_deref()
+        .map(normalize_host)
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "github.com".to_string())
+}
+
+/// The login the queue sends to `host`, and to no other host. The configured host
+/// ([`home_host`]) gets what every GitHub request uses ([`resolve_github_token`]: `token_env`,
+/// then `gh`, then `GITHUB_TOKEN` / `GH_TOKEN`); any other host only the login `gh` keeps for
+/// it, so a token meant for one host is never sent to another.
+fn queue_token(host: &str, cfg: &GitHubConfig) -> Option<String> {
+    queue_token_with(host, cfg, resolve_github_token, gh_cli_auth_token)
+}
+
+fn queue_token_with(
+    host: &str,
+    cfg: &GitHubConfig,
+    configured: impl FnOnce(&str, &GitHubConfig) -> Option<String>,
+    gh_only: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    if normalize_host(host) == home_host(cfg) {
+        configured(host, cfg)
+    } else {
+        gh_only(host)
+    }
 }
 
 fn hosts_in_order(cfg: &GitHubConfig, listed: Vec<String>) -> Vec<String> {
@@ -366,20 +409,55 @@ fn hosts_in_order(cfg: &GitHubConfig, listed: Vec<String>) -> Vec<String> {
     hosts
 }
 
-/// The hosts `program auth status --json hosts` lists, or none when it cannot be run or says
-/// nothing that can be read. Its answer is read whatever its exit status: `gh` fails when one
-/// of several logins is stale and still lists every host.
-fn gh_auth_hosts(program: &OsStr) -> Vec<String> {
-    let Ok(output) = Command::new(program)
+/// The hosts `program auth status --json hosts` lists, or none when it cannot be run, takes
+/// longer than `limit` or says nothing that can be read. A login that no longer works is
+/// listed with `"state": "error"` and still names its host; its answer is read whatever the
+/// exit status.
+fn gh_auth_hosts(program: &OsStr, limit: Duration) -> Vec<String> {
+    let mut command = Command::new(program);
+    command
         .args(["auth", "status", "--json", "hosts"])
-        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_PROMPT_DISABLED", "1");
+    output_within(&mut command, limit)
+        .map(|stdout| parse_gh_auth_hosts(&String::from_utf8_lossy(&stdout)))
+        .unwrap_or_default()
+}
+
+/// What `command` writes to its standard output, when it ends within `limit`. One that takes
+/// longer is killed and reaped, and gives nothing.
+fn output_within(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    let mut child = command
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
+        .spawn()
+        .ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
     };
-    parse_gh_auth_hosts(&String::from_utf8_lossy(&output.stdout))
+    // Read on a thread of its own, so a full pipe never keeps the program from ending.
+    let (sender, received) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        let _ = sender.send(out);
+    });
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    // A program that ended has closed its end; anything it left running may not have.
+    received.recv_timeout(Duration::from_secs(1)).ok()
 }
 
 /// The host names of `gh auth status --json hosts` (`{"hosts": {"github.com": [...]}}`). A
@@ -660,11 +738,60 @@ fn requested_reviewer(request: &Value) -> Option<RequestedReviewer> {
     })
 }
 
-/// The thread count and CI of one pull request of an enrichment answer.
-fn enrichment(node: &Value) -> QueueEnrichment {
+/// Which facts of one pull request an enrichment answer's `errors` reach. GitHub answers a
+/// field it refused (a token without access to checks, for one) with `null` and an error whose
+/// `path` leads to it, and a `null` must then not read as "nothing there".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Refused {
+    threads: bool,
+    ci: bool,
+}
+
+impl Refused {
+    /// What `errors` reach of the node at `index` of `nodes`. An error without a path could be
+    /// about any field of any node, so it reaches all of them.
+    fn of(errors: &[Value], index: usize) -> Self {
+        let mut refused = Self::default();
+        for error in errors {
+            let Some(path) = error.get("path").and_then(Value::as_array) else {
+                return Self {
+                    threads: true,
+                    ci: true,
+                };
+            };
+            let on_node = path.first().and_then(Value::as_str) == Some("nodes")
+                && path.get(1).and_then(Value::as_u64) == Some(index as u64);
+            if !on_node {
+                continue;
+            }
+            match path.get(2).and_then(Value::as_str) {
+                Some("reviewThreads") => refused.threads = true,
+                Some("commits") => refused.ci = true,
+                Some(_) => {}
+                None => {
+                    refused.threads = true;
+                    refused.ci = true;
+                }
+            }
+        }
+        refused
+    }
+}
+
+/// The thread count and CI of one pull request of an enrichment answer; a fact GitHub refused
+/// stays unknown.
+fn enrichment(node: &Value, refused: Refused) -> QueueEnrichment {
     QueueEnrichment {
-        threads: thread_count(node),
-        ci: ci_rollup(node),
+        threads: if refused.threads {
+            Known::Unknown
+        } else {
+            thread_count(node)
+        },
+        ci: if refused.ci {
+            Known::Unknown
+        } else {
+            ci_rollup(node)
+        },
     }
 }
 
@@ -1067,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn a_graphql_rate_limit_without_a_time_takes_the_last_reset_github_named() {
+    fn a_rate_limit_without_a_time_of_its_own_names_no_time() {
         let reset = (Utc::now() + chrono::Duration::minutes(20))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let first = PAGE_1.replace("2026-12-09T07:27:59Z", &reset);
@@ -1083,7 +1210,9 @@ mod tests {
                 .unwrap_err(),
         );
         assert_eq!(error.kind, ProviderErrorKind::RateLimited);
-        assert_eq!(error.retry_at, Some(time(&reset).unwrap()));
+        // The budget the first page named still had requests left: its reset says nothing
+        // about when this refusal ends.
+        assert_eq!(error.retry_at, None);
         assert_eq!(requests(&seen).len(), 2);
     }
 
@@ -1367,7 +1496,7 @@ mod tests {
         let missing = OsStr::new("/nonexistent/glintdiff-test/gh");
         let plain = GitHubConfig::default();
         assert_eq!(
-            hosts_in_order(&plain, gh_auth_hosts(missing)),
+            hosts_in_order(&plain, gh_auth_hosts(missing, GH_STATUS_LIMIT)),
             vec!["github.com"]
         );
 
@@ -1376,7 +1505,7 @@ mod tests {
             ..GitHubConfig::default()
         };
         assert_eq!(
-            hosts_in_order(&same, gh_auth_hosts(missing)),
+            hosts_in_order(&same, gh_auth_hosts(missing, GH_STATUS_LIMIT)),
             vec!["github.com"]
         );
 
@@ -1404,7 +1533,7 @@ mod tests {
             },
             ..AppConfig::default()
         };
-        let providers = queue_providers_with(&config, missing);
+        let providers = queue_providers_with(&config, missing, GH_STATUS_LIMIT);
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].0, "github.com");
         assert!(providers[0].1.is_err());
@@ -1444,5 +1573,259 @@ mod tests {
             .unwrap();
             assert_eq!(provider.host(), host);
         }
+    }
+
+    #[test]
+    fn a_fact_github_refused_stays_unknown_and_a_null_node_is_skipped() {
+        let (url, _) = serve(|_| {
+            ok(json!({
+                "data": {
+                    "rateLimit": { "remaining": 4000, "resetAt": "2026-12-09T08:00:00Z" },
+                    "nodes": [
+                        {
+                            "id": "PR_refused_ci",
+                            "reviewThreads": { "totalCount": 1, "pageInfo": { "hasNextPage": false }, "nodes": [{ "isResolved": false }] },
+                            "commits": { "nodes": [{ "commit": { "statusCheckRollup": null } }] },
+                        },
+                        {
+                            "id": "PR_no_ci",
+                            "reviewThreads": { "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                            "commits": { "nodes": [{ "commit": { "statusCheckRollup": null } }] },
+                        },
+                        {
+                            "id": "PR_refused_threads",
+                            "reviewThreads": null,
+                            "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS" } } }] },
+                        },
+                        null,
+                    ],
+                },
+                "errors": [
+                    {
+                        "type": "FORBIDDEN",
+                        "path": ["nodes", 0, "commits", "nodes", 0, "commit", "statusCheckRollup"],
+                        "message": "Resource not accessible by personal access token",
+                    },
+                    {
+                        "type": "FORBIDDEN",
+                        "path": ["nodes", 2, "reviewThreads"],
+                        "message": "Resource not accessible by personal access token",
+                    },
+                    { "type": "NOT_FOUND", "path": ["nodes", 3], "message": "Could not resolve to a node" },
+                ],
+            })
+            .to_string())
+        });
+        let ids: Vec<String> = ["PR_refused_ci", "PR_no_ci", "PR_refused_threads", "PR_gone"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let enriched = provider(&url).enrich(&ids).unwrap();
+        // The `null` node of an id GitHub could not resolve is left out: it stays unknown.
+        assert_eq!(enriched.len(), 3);
+        let by_id = |id: &str| {
+            enriched
+                .iter()
+                .find(|(found, _)| found == id)
+                .map(|(_, enrichment)| enrichment.clone())
+                .unwrap()
+        };
+        let refused_ci = by_id("PR_refused_ci");
+        assert_eq!(refused_ci.ci, Known::Unknown);
+        assert_eq!(
+            refused_ci.threads,
+            Known::Known(ThreadCount {
+                unresolved: 1,
+                total: 1
+            })
+        );
+        assert_eq!(by_id("PR_no_ci").ci, Known::Known(CiRollup::None));
+        let refused_threads = by_id("PR_refused_threads");
+        assert_eq!(refused_threads.threads, Known::Unknown);
+        assert_eq!(refused_threads.ci, Known::Known(CiRollup::Passing));
+
+        // An error that names no path could be about anything.
+        let anywhere = [json!({ "type": "FORBIDDEN", "message": "Forbidden" })];
+        assert_eq!(
+            Refused::of(&anywhere, 0),
+            Refused {
+                threads: true,
+                ci: true
+            }
+        );
+    }
+
+    #[test]
+    fn rows_without_an_author_with_a_pending_review_or_seen_twice() {
+        let (url, seen) = serve(|body| {
+            if body["variables"].get("after").is_none() {
+                let mut page: Value = serde_json::from_str(PAGE_1).unwrap();
+                page["data"]["search"]["nodes"][0]["author"] = Value::Null;
+                page["data"]["search"]["nodes"][1]["viewerLatestReview"] = json!({
+                    "state": "PENDING",
+                    "submittedAt": null,
+                    "commit": { "oid": "9f8e7d6c5b4a39281706f5e4d3c2b1a098f7e6d5" },
+                });
+                ok(page.to_string())
+            } else {
+                // The search shifted: the first row again, a row that is gone, then a new one.
+                let first: Value = serde_json::from_str(PAGE_1).unwrap();
+                let mut page: Value = serde_json::from_str(PAGE_2).unwrap();
+                let fresh = page["data"]["search"]["nodes"][0].clone();
+                page["data"]["search"]["nodes"] =
+                    json!([first["data"]["search"]["nodes"][0], Value::Null, fresh]);
+                page["data"]["search"]["pageInfo"] =
+                    json!({ "hasNextPage": false, "endCursor": null });
+                ok(page.to_string())
+            }
+        });
+        let listing = provider(&url)
+            .list(&QueueSearch::ReviewRequested, 3)
+            .unwrap();
+        let numbers: Vec<u64> = listing.items.iter().map(|item| item.key.number).collect();
+        assert_eq!(numbers, vec![412, 411, 398]);
+        // The repeated and the `null` row did not count against the cap, so nothing was cut.
+        assert!(!listing.truncated);
+        assert_eq!(requests(&seen)[1].body["variables"]["first"], json!(1));
+
+        let ghost = &listing.items[0];
+        assert_eq!(ghost.author.login, "ghost");
+        assert!(!ghost.author.is_bot);
+        // A pending review is the viewer's draft, not a review.
+        assert_eq!(listing.items[1].my_review, None);
+    }
+
+    #[test]
+    fn missing_scopes_are_forbidden() {
+        let (url, _) = serve(|_| {
+            ok(
+                r#"{"data":null,"errors":[{"type":"INSUFFICIENT_SCOPES","message":"Your token has not been granted the required scopes to execute this query."}]}"#,
+            )
+        });
+        let error = provider_error(provider(&url).viewer().unwrap_err());
+        assert_eq!(error.kind, ProviderErrorKind::Forbidden);
+    }
+
+    #[test]
+    fn a_secondary_rate_limit_without_retry_after_names_no_time() {
+        let reset = (Utc::now() + chrono::Duration::minutes(55))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let first = PAGE_1.replace("2026-12-09T07:27:59Z", &reset);
+        let (url, _) = serve(move |body| match body["variables"].get("after") {
+            None => ok(first.clone()),
+            Some(_) => (
+                429,
+                Vec::new(),
+                r#"{"message":"You have exceeded a secondary rate limit."}"#.into(),
+            ),
+        });
+        let error = provider_error(
+            provider(&url)
+                .list(&QueueSearch::ReviewRequested, 50)
+                .unwrap_err(),
+        );
+        assert_eq!(error.kind, ProviderErrorKind::RateLimited);
+        // A minute from the classifier's own rule for a secondary limit, never the reset of
+        // the hour's budget.
+        let retry_at = error.retry_at.unwrap();
+        assert!(retry_at <= Utc::now() + chrono::Duration::seconds(61));
+    }
+
+    #[test]
+    fn a_login_goes_only_to_the_host_it_belongs_to() {
+        let configured = |host: &str, _: &GitHubConfig| Some(format!("configured:{host}"));
+        let gh_only = |host: &str| Some(format!("gh:{host}"));
+
+        let plain = GitHubConfig::default();
+        assert_eq!(
+            queue_token_with("github.com", &plain, configured, |_| panic!("not gh alone")),
+            Some("configured:github.com".into())
+        );
+        assert_eq!(
+            queue_token_with(
+                "github.acme.test",
+                &plain,
+                |_, _| panic!("not the configured login"),
+                gh_only
+            ),
+            Some("gh:github.acme.test".into())
+        );
+
+        let ghes = GitHubConfig {
+            host: Some("Git.Corp.Example/".into()),
+            token_env: Some("CORP_TOKEN".into()),
+            ..GitHubConfig::default()
+        };
+        assert_eq!(
+            queue_token_with("git.corp.example", &ghes, configured, |_| panic!(
+                "not gh alone"
+            )),
+            Some("configured:git.corp.example".into())
+        );
+        // github.com is not the configured host here: the corporate token never goes there.
+        assert_eq!(
+            queue_token_with(
+                "github.com",
+                &ghes,
+                |_, _| panic!("not the configured login"),
+                gh_only
+            ),
+            Some("gh:github.com".into())
+        );
+        // Without a `gh` login for it, another host has none, whatever the environment holds.
+        assert_eq!(
+            queue_token_with(
+                "github.acme.test",
+                &ghes,
+                |_, _| panic!("not the configured login"),
+                |_| None
+            ),
+            None
+        );
+        assert!(is_github_host(
+            "git.corp.example",
+            Some("git.corp.example/")
+        ));
+    }
+
+    #[test]
+    fn the_mcp_backend_is_one_refusal_for_the_configured_host() {
+        let config = AppConfig {
+            github: GitHubConfig {
+                backend: GitHubBackend::Mcp,
+                host: Some("git.corp.example".into()),
+                ..GitHubConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        let providers = queue_providers_with(
+            &config,
+            OsStr::new("/nonexistent/glintdiff-test/gh"),
+            GH_STATUS_LIMIT,
+        );
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].0, "git.corp.example");
+        let error = providers.into_iter().next().unwrap().1.err().unwrap();
+        let error = provider_error(error);
+        assert_eq!(error.kind, ProviderErrorKind::Unsupported);
+        assert_eq!(error.message, MCP_BACKEND);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_takes_too_long_is_stopped_and_gives_nothing() {
+        let started = Instant::now();
+        let mut slow = Command::new("/bin/sh");
+        slow.args(["-c", "exec sleep 30"]);
+        assert_eq!(output_within(&mut slow, Duration::from_millis(200)), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut quick = Command::new("/bin/sh");
+        quick.args(["-c", "printf '{\"hosts\":{\"github.com\":[]}}'"]);
+        let out = output_within(&mut quick, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            parse_gh_auth_hosts(&String::from_utf8_lossy(&out)),
+            vec!["github.com"]
+        );
     }
 }

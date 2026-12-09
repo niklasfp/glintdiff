@@ -716,16 +716,18 @@ impl GitHubHttp {
 }
 
 /// Reads the nodes of the connection at `connection` (a JSON pointer into an answer of `run`)
-/// page by page, `page` nodes at a time and at most `cap` of them. Returns them with whether
+/// page by page, `page` nodes at a time, and keeps what `take` makes of each, at most `cap` of
+/// them: a node `take` turns down does not count against the cap. Returns them with whether
 /// there were more. A page that says there are more but brings nothing new (no nodes, or the
 /// cursor of the page before) ends the reading as a cut rather than asking for it again.
-pub(crate) fn graphql_pages(
+pub(crate) fn graphql_pages<T>(
     mut run: impl FnMut(&Value) -> Result<Value>,
     mut variables: Value,
     connection: &str,
     cap: usize,
     page: usize,
-) -> Result<(Vec<Value>, bool)> {
+    mut take: impl FnMut(Value) -> Option<T>,
+) -> Result<(Vec<T>, bool)> {
     let mut nodes = Vec::new();
     let mut cursors: Vec<String> = Vec::new();
     loop {
@@ -740,7 +742,7 @@ pub(crate) fn graphql_pages(
             .cloned()
             .unwrap_or_default();
         let empty = batch.is_empty();
-        nodes.extend(batch);
+        nodes.extend(batch.into_iter().filter_map(&mut take));
         let more = conn
             .pointer("/pageInfo/hasNextPage")
             .and_then(Value::as_bool)
@@ -820,6 +822,7 @@ impl GitHubRestProvider {
             connection,
             cap,
             GRAPHQL_PAGE,
+            Some,
         )
     }
 
@@ -1698,7 +1701,7 @@ pub fn resolve_github_token(host: &str, cfg: &GitHubConfig) -> Option<String> {
     resolve_secret_spec("GITHUB_TOKEN").or_else(|| resolve_secret_spec("GH_TOKEN"))
 }
 
-fn gh_cli_auth_token(host: &str) -> Option<String> {
+pub(crate) fn gh_cli_auth_token(host: &str) -> Option<String> {
     let out = Command::new("gh")
         .args(["auth", "token", "--hostname", host])
         .output()
