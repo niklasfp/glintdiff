@@ -8,7 +8,13 @@
 //!
 //! The panel touches no network, file or provider. [`QueuePanel::handle`] answers a message with
 //! [`QueueEffect`]s, and the runtime (or the picker loop) starts runs, reads the recent
-//! repositories, looks a clone up and saves the snapshot.
+//! repositories, looks a clone up and saves the snapshot and the snoozes.
+//!
+//! Snoozing (`z`, then until it changes or until tomorrow) and bringing a row back (`u`) change
+//! the queue in memory and ask for [`QueueEffect::SaveSnoozes`]; neither asks a host. "Next in
+//! Review Queue" ([`QueuePanel::next_in_queue`], `N` in a review) opens the row after the one
+//! last opened from the queue, in the view it was opened from, through the same lookup as
+//! `Enter`.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -27,13 +33,14 @@ use glintdiff_core::config::ReviewQueueConfig;
 use glintdiff_core::review_queue::query::ViewQuery;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
 use glintdiff_core::review_queue::text::{
-    ci_badge, clipped_line, local_line, one_line, size_text, threads_text, why_text,
+    CHANGED_SINCE_OPENED, ci_badge, clipped_line, next_sentence, nothing_next_sentence, one_line,
+    second_line, size_text, snoozed_sentence, threads_text, unsnoozed_sentence, why_text,
 };
 use glintdiff_core::review_queue::view_settings::{
     QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, SavedViews, ViewForm,
 };
 use glintdiff_core::review_queue::{
-    AccountStatus, CiRollup, Known, QueueItemKey, QueueView, ReviewQueue, VisibleRow,
+    AccountStatus, CiRollup, Known, QueueItemKey, QueueView, ReviewQueue, SnoozeUntil, VisibleRow,
 };
 
 use crate::mouse::{Action, Hit, HitMap};
@@ -97,6 +104,18 @@ pub enum QueueMsg {
     SaveViewCancel,
     /// `E`: edit the views in Settings.
     EditViews,
+    /// `z`: ask how long to snooze the row under the cursor.
+    Snooze,
+    /// The snooze question: move between its two answers.
+    SnoozeToggle,
+    /// The snooze question: `Enter` snoozes as the selected answer says.
+    SnoozeAnswer,
+    /// The snooze question: `c` (until it changes) or `t` (until tomorrow).
+    SnoozeUntil(SnoozeUntil),
+    /// The snooze question: `Esc` snoozes nothing.
+    SnoozeCancel,
+    /// `u`: bring the snoozed row under the cursor back into its views.
+    Unsnooze,
     /// `Esc` or `q`: close the overlay, or leave the picker.
     Close,
 }
@@ -110,6 +129,8 @@ pub enum QueueEffect {
     StartLocal(LocalRequest),
     /// Keep the listings in the snapshot file.
     SaveSnapshot,
+    /// Keep the snoozes in their file.
+    SaveSnoozes,
     /// Look for the clone of the row's repository among the known repositories.
     FindRepository(QueueItemKey),
     /// Open the pull request in `clone`. `confirmed` when the reviewer already answered the
@@ -139,6 +160,24 @@ pub struct PendingOpen {
     pub drafts: Vec<&'static str>,
     /// The answer `Enter` presses. It starts on the one that loses nothing.
     pub discard_selected: bool,
+}
+
+/// The question asked before a row is snoozed: until it changes, or until tomorrow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSnooze {
+    pub key: QueueItemKey,
+    /// The answer `Enter` presses: until tomorrow when set, until it changes otherwise.
+    pub tomorrow_selected: bool,
+}
+
+/// The row last opened from the queue, and where: what "Next in Review Queue" goes on from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenedFrom {
+    /// The view it was opened from, an index into the views.
+    pub view: usize,
+    pub key: QueueItemKey,
+    /// The clone it was opened in.
+    pub clone: PathBuf,
 }
 
 /// The Review Queue as the terminal shows it.
@@ -175,6 +214,12 @@ pub struct QueuePanel {
     pub save_view: Option<ViewForm>,
     /// What the last save of a view did.
     pub saved_view: Option<String>,
+    /// The question how long to snooze, while it waits for an answer.
+    pub snooze: Option<PendingSnooze>,
+    /// What the last snooze, bring-back or "next" did, in a sentence.
+    pub said: Option<String>,
+    /// The row last opened from the queue.
+    pub opened: Option<OpenedFrom>,
     /// The listings changed since they were last saved.
     pub snapshot_dirty: bool,
     /// Where "updated 4m ago" and a row's age are read against.
@@ -207,6 +252,9 @@ impl QueuePanel {
             confirm: None,
             save_view: None,
             saved_view: None,
+            snooze: None,
+            said: None,
+            opened: None,
             snapshot_dirty: false,
             clock: Clock::default(),
         };
@@ -254,10 +302,11 @@ impl QueuePanel {
     /// asked while the queue is off.
     pub fn shown(&mut self, config: &ReviewQueueConfig) -> Vec<QueueEffect> {
         self.notice = None;
+        self.said = None;
         if !config.enabled {
             return Vec::new();
         }
-        let mut effects = Vec::new();
+        let mut effects = self.expire_snoozes();
         if let Some(request) = self.queue.local_request() {
             effects.push(QueueEffect::StartLocal(request));
         }
@@ -305,8 +354,112 @@ impl QueuePanel {
         self.cursor = 0;
     }
 
+    /// Ends the snoozes that are over now; when any did, the snoozes are saved.
+    fn expire_snoozes(&mut self) -> Vec<QueueEffect> {
+        if self.queue.expire_snoozes(self.clock.now()) {
+            self.clamp_cursor();
+            vec![QueueEffect::SaveSnoozes]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// "Next in Review Queue": the row after the one last opened from the queue, in the view
+    /// it was opened from (the selected view when none was), with rows known to have no clone
+    /// skipped. `Ok` puts the cursor on it and asks for its clone, as `Enter` does, with the
+    /// sentence for the status line; `Err` is the sentence that says why nothing opens. Never
+    /// asks a host.
+    pub fn next_in_queue(
+        &mut self,
+        config: &ReviewQueueConfig,
+    ) -> Result<(Vec<QueueEffect>, String), String> {
+        if !config.enabled {
+            return Err(
+                "The Review Queue is off: Q shows it, and Enter there turns it on.".to_string(),
+            );
+        }
+        if self.looking_up.is_some() {
+            return Err("A pull request of the Review Queue is being opened.".to_string());
+        }
+        let mut effects = self.expire_snoozes();
+        if let Some(opened) = &self.opened
+            && opened.view < self.views.len()
+            && opened.view != self.view
+        {
+            self.view = opened.view;
+            self.cursor = 0;
+        }
+        let Some((view, query)) = self.views.get(self.view) else {
+            return Err("The Review Queue has no view to go on in.".to_string());
+        };
+        let after = self.opened.as_ref().map(|opened| &opened.key);
+        let Some(next) = self
+            .queue
+            .next_after(query, self.filter_query.as_ref(), after)
+            .map(|row| row.item.key.clone())
+        else {
+            return Err(nothing_next_sentence(&view.name, after));
+        };
+        let sentence = next_sentence(&view.name, &next);
+        if let Some(at) = self.rows().iter().position(|row| row.row.item.key == next) {
+            self.cursor = at;
+        }
+        self.notice = None;
+        self.said = None;
+        self.looking_up = Some(next.clone());
+        effects.push(QueueEffect::FindRepository(next));
+        Ok((effects, sentence))
+    }
+
+    /// Remembers that `key` was opened from the selected view, in `clone`.
+    pub fn opened(&mut self, key: QueueItemKey, clone: PathBuf) {
+        self.opened = Some(OpenedFrom {
+            view: self.view,
+            key,
+            clone,
+        });
+    }
+
+    /// The name of the view the last row was opened from, while it is among the views.
+    pub fn opened_view_name(&self) -> Option<&str> {
+        let opened = self.opened.as_ref()?;
+        self.views
+            .get(opened.view)
+            .map(|(view, _)| view.name.as_str())
+    }
+
     /// Answers `msg`. `config` is the `[review_queue]` in use.
     pub fn handle(&mut self, msg: QueueMsg, config: &ReviewQueueConfig) -> Vec<QueueEffect> {
+        let mut effects = self.expire_snoozes();
+        effects.extend(self.answer(msg, config));
+        effects
+    }
+
+    fn answer(&mut self, msg: QueueMsg, config: &ReviewQueueConfig) -> Vec<QueueEffect> {
+        if let Some(pending) = &mut self.snooze {
+            return match msg {
+                QueueMsg::SnoozeToggle => {
+                    pending.tomorrow_selected = !pending.tomorrow_selected;
+                    Vec::new()
+                }
+                QueueMsg::SnoozeAnswer => {
+                    let until = if pending.tomorrow_selected {
+                        SnoozeUntil::Tomorrow
+                    } else {
+                        SnoozeUntil::Changed
+                    };
+                    self.snooze_selected(until)
+                }
+                QueueMsg::SnoozeUntil(until) => self.snooze_selected(until),
+                QueueMsg::SnoozeCancel | QueueMsg::Close => {
+                    self.snooze = None;
+                    Vec::new()
+                }
+                QueueMsg::Event { seq, event } => self.apply(seq, *event),
+                QueueMsg::Found { key, clone, recent } => self.found(key, clone, recent),
+                _ => Vec::new(),
+            };
+        }
         if let Some(pending) = &mut self.confirm {
             return match msg {
                 QueueMsg::ConfirmToggle => {
@@ -406,13 +559,44 @@ impl QueuePanel {
             }
             QueueMsg::Event { seq, event } => return self.apply(seq, *event),
             QueueMsg::Found { key, clone, recent } => return self.found(key, clone, recent),
-            QueueMsg::ConfirmToggle | QueueMsg::ConfirmAnswer | QueueMsg::ConfirmStay => {}
             QueueMsg::SaveViewStart => self.begin_save_view(),
             QueueMsg::SaveViewChar(_)
             | QueueMsg::SaveViewBackspace
             | QueueMsg::SaveViewConfirm
             | QueueMsg::SaveViewCancel => {}
             QueueMsg::EditViews => return vec![QueueEffect::EditViews],
+            QueueMsg::Snooze => {
+                if let Some(key) = self.selected_key() {
+                    self.notice = None;
+                    self.said = None;
+                    self.snooze = Some(PendingSnooze {
+                        key,
+                        tomorrow_selected: false,
+                    });
+                }
+            }
+            QueueMsg::Unsnooze => {
+                let Some(key) = self.selected_key() else {
+                    return Vec::new();
+                };
+                self.notice = None;
+                if self.queue.unsnooze(&key) {
+                    self.said = Some(unsnoozed_sentence(&key));
+                    self.clamp_cursor();
+                    return vec![QueueEffect::SaveSnoozes];
+                }
+                self.said = Some(format!(
+                    "{} is not snoozed: z snoozes it.",
+                    one_line(&key.label())
+                ));
+            }
+            QueueMsg::ConfirmToggle
+            | QueueMsg::ConfirmAnswer
+            | QueueMsg::ConfirmStay
+            | QueueMsg::SnoozeToggle
+            | QueueMsg::SnoozeAnswer
+            | QueueMsg::SnoozeUntil(_)
+            | QueueMsg::SnoozeCancel => {}
             QueueMsg::Close => {
                 self.looking_up = None;
                 return vec![QueueEffect::Close];
@@ -489,6 +673,19 @@ impl QueuePanel {
         }
     }
 
+    /// Snoozes the row the question is about, and keeps the snoozes.
+    fn snooze_selected(&mut self, until: SnoozeUntil) -> Vec<QueueEffect> {
+        let Some(pending) = self.snooze.take() else {
+            return Vec::new();
+        };
+        if !self.queue.snooze(&pending.key, until, &self.clock) {
+            return Vec::new();
+        }
+        self.said = Some(snoozed_sentence(&pending.key, until));
+        self.clamp_cursor();
+        vec![QueueEffect::SaveSnoozes]
+    }
+
     fn step(&mut self, delta: isize) {
         let len = self.rows().len();
         if len == 0 {
@@ -535,6 +732,8 @@ impl QueuePanel {
                 confirmed: false,
             }],
             None => {
+                // Its rows say so from now on, and "next" steps over them.
+                self.queue.note_no_clone(&key);
                 self.notice = Some(no_clone_sentence(&key, recent));
                 Vec::new()
             }
@@ -585,6 +784,18 @@ pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<Queue
         return match key.code {
             KeyCode::Enter if !ctrl => Some(QueueMsg::Activate),
             KeyCode::Esc | KeyCode::Char('q') if !ctrl => Some(QueueMsg::Close),
+            _ => None,
+        };
+    }
+    if panel.snooze.is_some() {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Some(QueueMsg::SnoozeCancel),
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                Some(QueueMsg::SnoozeToggle)
+            }
+            KeyCode::Enter => Some(QueueMsg::SnoozeAnswer),
+            KeyCode::Char('c') => Some(QueueMsg::SnoozeUntil(SnoozeUntil::Changed)),
+            KeyCode::Char('t') => Some(QueueMsg::SnoozeUntil(SnoozeUntil::Tomorrow)),
             _ => None,
         };
     }
@@ -641,6 +852,8 @@ pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<Queue
         KeyCode::Char('r') => Some(QueueMsg::Refresh),
         KeyCode::Char('S') => Some(QueueMsg::SaveViewStart),
         KeyCode::Char('E') => Some(QueueMsg::EditViews),
+        KeyCode::Char('z') => Some(QueueMsg::Snooze),
+        KeyCode::Char('u') => Some(QueueMsg::Unsnooze),
         KeyCode::Enter => Some(QueueMsg::Activate),
         _ => None,
     }
@@ -748,9 +961,7 @@ pub fn render(
             ]));
         }
     }
-    let notice = panel
-        .confirm
-        .is_none()
+    let notice = (panel.confirm.is_none() && panel.snooze.is_none())
         .then_some(panel.notice.as_deref())
         .flatten();
     let looking = panel.progress.clone().or_else(|| {
@@ -759,8 +970,10 @@ pub fn render(
             .as_ref()
             .map(|key| format!("Looking for a clone of {}…", one_line(&key.repo_path)))
     });
+    let said = panel.said.as_deref().filter(|_| panel.snooze.is_none());
     for (text, color, mark) in [
         (looking.as_deref(), t.info, " ! "),
+        (said, t.info, " ! "),
         (notice, t.warn, " ! "),
         (panel.saved_view.as_deref(), t.good, " ✓ "),
     ] {
@@ -795,7 +1008,8 @@ pub fn render(
     let rows = panel.rows();
     if rows.is_empty() {
         let count = view.and_then(|view| panel.queue.count(view, None));
-        let text = empty_text(count, panel.filter_query.is_some());
+        let snoozed = view.is_some_and(ViewQuery::shows_snoozed);
+        let text = empty_text(count, panel.filter_query.is_some(), snoozed);
         frame.render_widget(
             Paragraph::new(Line::styled(
                 format!("   {text}"),
@@ -806,13 +1020,32 @@ pub fn render(
     } else {
         render_rows(panel, &rows, &accounts, t, hits, frame, list, area);
     }
-    render_footer(t, hits, frame, inner, footer_y, &row_keys(panel, kind));
+    render_footer(
+        t,
+        hits,
+        frame,
+        inner,
+        footer_y,
+        &row_keys(panel, kind, usize::from(inner.width)),
+    );
     if let Some(pending) = &panel.confirm {
         render_confirm(pending, t, frame, area);
+    }
+    if let Some(pending) = &panel.snooze {
+        render_snooze(pending, t, frame, area);
     }
     if let Some(form) = &panel.save_view {
         render_save_view(form, config, t, frame, area);
     }
+}
+
+/// The second line of a row: what the clone knows and how long it is snoozed.
+fn row_second_line(panel: &QueuePanel, row: &VisibleRow<'_>) -> Option<String> {
+    second_line(
+        row.row,
+        panel.queue.snooze_of(&row.row.item.key),
+        &panel.clock,
+    )
 }
 
 /// The name prompt of Save as view: the name being typed, the query the view will have with
@@ -854,7 +1087,7 @@ fn render_save_view(
         let color = match check {
             QueryCheck::Problem(_) => t.crit,
             QueryCheck::CustomSearch => t.info,
-            QueryCheck::Involvement => t.muted,
+            QueryCheck::Involvement | QueryCheck::Snoozed => t.muted,
         };
         sentences.push((check.sentence().to_string(), color));
     }
@@ -915,29 +1148,57 @@ fn status_text(panel: &QueuePanel, view: &ViewQuery) -> String {
     }
 }
 
-/// What an empty view says.
-fn empty_text(count: Option<usize>, filtered: bool) -> &'static str {
+/// What an empty view says. The view of snoozed rows asks no host, so `r` is not offered
+/// there.
+fn empty_text(count: Option<usize>, filtered: bool, snoozed: bool) -> &'static str {
     match count {
+        None | Some(0) if snoozed => "No pull request is snoozed. z on a row snoozes it.",
         None => "Nothing listed yet. r fetches the queue.",
         Some(_) if filtered => "No pull request of this view matches the filter.",
         Some(_) => "No pull request waits in this view.",
     }
 }
 
+/// The view tabs. When they do not all fit, the line starts late enough for the selected tab
+/// to be seen, and `‹` says that tabs are left out before it.
 fn view_tabs(panel: &QueuePanel, t: &TuiTheme, hits: &HitMap, inner: Rect) -> Line<'static> {
-    let mut spans = vec![Span::raw(" ")];
-    let mut x = inner.x + 1;
-    for (i, (view, query)) in panel.views.iter().enumerate() {
-        if i > 0 {
+    let texts: Vec<String> = panel
+        .views
+        .iter()
+        .map(|(view, query)| {
+            let count = panel
+                .queue
+                .count(query, panel.filter_query.as_ref())
+                .map(|count| format!(" {count}"))
+                .unwrap_or_default();
+            format!("{}{count}", clipped_line(&view.name, 40))
+        })
+        .collect();
+    if texts.is_empty() {
+        return Line::raw(" ");
+    }
+    let widths: Vec<usize> = texts.iter().map(|text| text.width() + 2).collect();
+    let selected = panel.view.min(texts.len().saturating_sub(1));
+    // From tab `from` to the selected one, with the separators and the lead in front.
+    let reach = |from: usize| {
+        let lead = if from > 0 { 3 } else { 1 };
+        lead + widths[from..=selected].iter().sum::<usize>() + 3 * (selected - from)
+    };
+    let mut first = 0;
+    while first < selected && reach(first) > usize::from(inner.width) {
+        first += 1;
+    }
+    let mut spans = if first > 0 {
+        vec![Span::styled(" ‹ ", Style::default().fg(t.muted))]
+    } else {
+        vec![Span::raw(" ")]
+    };
+    let mut x = inner.x + if first > 0 { 3 } else { 1 };
+    for (i, text) in texts.into_iter().enumerate().skip(first) {
+        if i > first {
             spans.push(Span::styled(" │ ", Style::default().fg(t.border)));
             x = x.saturating_add(3);
         }
-        let count = panel
-            .queue
-            .count(query, panel.filter_query.as_ref())
-            .map(|count| format!(" {count}"))
-            .unwrap_or_default();
-        let text = format!("{}{count}", clipped_line(&view.name, 40));
         let style = if i == panel.view {
             Style::default()
                 .fg(t.on_accent)
@@ -946,16 +1207,18 @@ fn view_tabs(panel: &QueuePanel, t: &TuiTheme, hits: &HitMap, inner: Rect) -> Li
         } else {
             Style::default().fg(t.ink_secondary)
         };
-        let width = u16::try_from(text.width() + 2).unwrap_or(u16::MAX);
-        hits.add(
-            Rect {
-                x,
-                y: inner.y,
-                width: width.min(inner.right().saturating_sub(x)),
-                height: 1,
-            },
-            Hit::QueueView(i),
-        );
+        let width = u16::try_from(widths[i]).unwrap_or(u16::MAX);
+        if x < inner.right() {
+            hits.add(
+                Rect {
+                    x,
+                    y: inner.y,
+                    width: width.min(inner.right().saturating_sub(x)),
+                    height: 1,
+                },
+                Hit::QueueView(i),
+            );
+        }
         x = x.saturating_add(width);
         spans.push(Span::styled(format!(" {text} "), style));
     }
@@ -1020,7 +1283,7 @@ fn render_rows(
         return;
     }
     let cursor = panel.cursor.min(rows.len() - 1);
-    let row_height = |row: &VisibleRow<'_>| 1 + usize::from(local_line(row.row).is_some());
+    let row_height = |row: &VisibleRow<'_>| 1 + usize::from(row_second_line(panel, row).is_some());
     // The scroll moves only as far as it takes to keep the cursor's row whole in view.
     let mut scroll = panel.scroll.get().min(cursor);
     let mut used: usize = rows[scroll..=cursor].iter().map(row_height).sum();
@@ -1056,13 +1319,24 @@ fn render_rows(
         }
         lines.push(first);
         let mut tall = 1;
-        if let Some(local) = local_line(row.row)
+        if let Some(local) = row_second_line(panel, row)
             && lines.len() < height
         {
-            let mut second = Line::from(vec![
-                Span::raw("      "),
-                Span::styled(one_line(&local), Style::default().fg(t.muted)),
-            ]);
+            let local = one_line(&local);
+            // The badge of a pull request that moved on since it was opened here stands out.
+            let mut spans = vec![Span::raw("      ")];
+            let rest = match local.strip_prefix(CHANGED_SINCE_OPENED) {
+                Some(rest) => {
+                    spans.push(Span::styled(
+                        CHANGED_SINCE_OPENED,
+                        Style::default().fg(t.info).add_modifier(Modifier::BOLD),
+                    ));
+                    rest.to_string()
+                }
+                None => local,
+            };
+            spans.push(Span::styled(rest, Style::default().fg(t.muted)));
+            let mut second = Line::from(spans);
             if selected {
                 second = fill_row(second, t.cursor_style(), list.width);
             }
@@ -1166,7 +1440,9 @@ fn row_line(
 /// The keys of the footer, each text a click can press.
 type FooterKeys = Vec<(&'static str, Option<Action>)>;
 
-fn row_keys(panel: &QueuePanel, kind: QueueFrame) -> FooterKeys {
+/// The keys of the footer of the rows, in at most `width` columns where they can be: in a
+/// narrow panel the arrows go first, then "bring back" is said shorter.
+fn row_keys(panel: &QueuePanel, kind: QueueFrame, width: usize) -> FooterKeys {
     let close = match kind {
         QueueFrame::Overlay => "Esc: close",
         QueueFrame::Picker => "q: quit",
@@ -1182,15 +1458,38 @@ fn row_keys(panel: &QueuePanel, kind: QueueFrame) -> FooterKeys {
     if panel.save_view.is_some() {
         return vec![(" Enter: save the view · Esc: cancel ", None)];
     }
-    vec![
-        (" ↑↓ move · ", None),
-        ("Enter: open", Some(Action::Confirm)),
-        (" · [ ] view · f filter · S save · E views · ", None),
-        ("r: refresh", Some(Action::QueueRefresh)),
-        (" · ", None),
-        (close, Some(Action::Cancel)),
-        (" ", None),
+    let snoozed = panel.view_query().is_some_and(ViewQuery::shows_snoozed);
+    let keys = |moves: &'static str, snooze: &'static str| -> FooterKeys {
+        vec![
+            (moves, None),
+            ("Enter: open", Some(Action::Confirm)),
+            (" · [ ] view · f filter · S save · E views · ", None),
+            (snooze, None),
+            ("r: refresh", Some(Action::QueueRefresh)),
+            (" · ", None),
+            (close, Some(Action::Cancel)),
+            (" ", None),
+        ]
+    };
+    let fits = |keys: &FooterKeys| {
+        keys.iter()
+            .map(|(text, _)| text.chars().count())
+            .sum::<usize>()
+            <= width
+    };
+    let (snooze, short) = if snoozed {
+        ("u bring back · ", "u back · ")
+    } else {
+        ("z snooze · ", "z snooze · ")
+    };
+    [
+        keys(" ↑↓ move · ", snooze),
+        keys(" ", snooze),
+        keys(" ↑↓ move · ", short),
     ]
+    .into_iter()
+    .find(fits)
+    .unwrap_or_else(|| keys(" ", short))
 }
 
 fn off_keys(kind: QueueFrame) -> FooterKeys {
@@ -1357,6 +1656,67 @@ fn render_confirm(pending: &PendingOpen, t: &TuiTheme, frame: &mut Frame<'_>, ar
                 .title(" Open another repository? ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(t.warn)),
+        ),
+        popup,
+    );
+}
+
+/// The question how long to snooze a row.
+fn render_snooze(pending: &PendingSnooze, t: &TuiTheme, frame: &mut Frame<'_>, area: Rect) {
+    let width = area.width.saturating_sub(8).min(72);
+    let inner_width = usize::from(width.saturating_sub(4)).max(10);
+    let mut lines = vec![Line::raw("")];
+    for chunk in wrap_words(
+        &format!(
+            "Hide {} from the queue's views until it changes on the host, or until tomorrow. \
+             The Snoozed view lists it meanwhile. Nothing is sent to the host.",
+            one_line(&pending.key.label())
+        ),
+        inner_width,
+    ) {
+        lines.push(Line::styled(
+            format!(" {chunk}"),
+            Style::default().fg(t.ink),
+        ));
+    }
+    lines.push(Line::raw(""));
+    let button = |label: &'static str, selected: bool| {
+        let style = if selected {
+            Style::default()
+                .fg(t.ink)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default().fg(t.ink)
+        };
+        Span::styled(format!(" {label} "), style)
+    };
+    lines.push(Line::from(vec![
+        Span::raw("   "),
+        button("Until it changes (c)", !pending.tomorrow_selected),
+        Span::raw("   "),
+        button("Until tomorrow (t)", pending.tomorrow_selected),
+    ]));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " Tab: switch · Enter: choose · Esc: cancel",
+        Style::default().fg(t.muted),
+    ));
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).style(t.surface_style()).block(
+            Block::default()
+                .title(" Snooze ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.border_focus)),
         ),
         popup,
     );

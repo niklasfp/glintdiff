@@ -54,6 +54,8 @@ has them. `?` shows the key map inside the terminal UI.
 | `#` | Open a pull request by number or URL and review it without checking it out (`Enter` opens, `Esc` cancels or stops the fetch; also "Open Pull Request…" in the `glintdiff-gui` command palette) |
 | `Q` (`glintdiff`) | Open the Review Queue over the review: the open pull requests that wait for you across repositories (see [Features](features.md#the-review-queue-terminal-app)). `glintdiff queue` shows it on the whole screen, with the same keys |
 | `j` / `k` (`↓` / `↑`), `Ctrl-n` / `Ctrl-p`, `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp`, `g` / `G` in the Review Queue (`glintdiff`) | Move the cursor a row (`j` / `k`, `Ctrl-n` / `Ctrl-p`), a page of rows (`Ctrl-d` / `Ctrl-u` and `PageDown` / `PageUp` alike), or to the first or the last row (`g` / `G`) |
+| `z` / `u` in the Review Queue (`glintdiff`) | Snooze the pull request under the cursor (then `c` until it changes, `t` until tomorrow, or `Tab` / the arrows and `Enter`; `Esc` snoozes nothing) / bring a snoozed one back (in the *Snoozed* view) |
+| `N` | Open the next pull request of the Review Queue: the row after the one last opened from it, in the view it was opened from, skipping rows with no clone here. At the end of the view the status line says so |
 | `Enter` / `r` / `[` `]` (`Tab` `Shift-Tab`) / `f` or `/` / `Esc` or `q` in the Review Queue (`glintdiff`) | Open the pull request under the cursor in its clone / fetch the view now / previous or next view / filter the rows (`Enter` keeps the filter, `Esc` clears it) / close (in `glintdiff queue`: quit). While the queue is off only `Enter` (turn it on), `Esc` and `q` do anything. Before switching to another repository over unsent text the queue asks; `Tab` or the arrows pick **Stay** or **Discard and open**, `Enter` chooses, `Esc` stays |
 | `S` / `E` in the Review Queue (`glintdiff`) | Save the view with the filter as a view of its own, after asking for its name (`Enter` saves, `Esc` cancels) / open the views in Settings (in `glintdiff queue`, which has no Settings, it says where views are edited). **Save as view** and **Edit views** next to the filter in `glintdiff-gui` |
 | `j` / `k`, `Ctrl-d` / `Ctrl-u`, `gg` / `G` in the `PR & Jira` tab (`glintdiff`) | Go to the next / previous row the cursor rests on (the pull request, its threads, the issues) while it is in view, and scroll one row otherwise, which is how a long description is read; scroll half a page; jump to the top / bottom (in `glintdiff-gui`: scroll the panel) |
@@ -162,7 +164,7 @@ the keyboard:
 - `e` opens the file at the cursor line. From a deleted line, which the file on disk no longer
   has, the editor opens at the line that follows it there.
 - `v`, `s`, `w`, `o`, `M`, `t`, `a`, `b`, `i`, `]`, `1` / `2` / `3` / `4`, `gt` / `gT`, `A`, `T`,
-  `S`, `P`, `#`, `r` and `/` do what the table says.
+  `S`, `P`, `#`, `r`, `N` and `/` do what the table says.
 - `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
   `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘+` / `⌘-` / `⌘0`
   (code font size), and `+` (or `=`) / `-` / `0` / `1` while an image preview shows.
@@ -183,7 +185,10 @@ the keyboard:
   page was toggled over one. While the Review Queue is on, its rows are part of the same
   cursor, between **Open Pull Request…** and the recent repositories, and `Enter` opens the
   pull request of a row; `r` refreshes the queue, `[` / `]` choose the view before or after
-  (wrapping around), and `f` goes to its filter line (`Enter` or `Esc` leaves it).
+  (wrapping around), `f` goes to its filter line (`Enter` or `Esc` leaves it), `z` asks how
+  long to snooze the row under the cursor (`c` until it changes, `t` until tomorrow, `Tab` /
+  `←` / `→` and `Enter`, `Esc` cancels), `u` brings a snoozed row back, and `N` opens the next
+  row after the one last opened.
 - **In the Open Pull Request prompt**, while the Review Queue is on, the rows of its first view
   are offered under the field and narrowed by what is typed; `↓` / `↑` choose one and `Enter`
   opens it. While no repository is open and a bare number is typed, `↓` / `↑` choose the

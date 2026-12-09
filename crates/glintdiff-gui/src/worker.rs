@@ -1462,7 +1462,16 @@ impl AppState {
             }
             WorkerResp::ReviewPublished { message } => {
                 self.background.publishing = false;
-                self.status_message = Some(format!("Published PR review: {message}"));
+                let mut said = format!("Published PR review: {message}");
+                // A pull request opened from the queue: the key that goes on is named, and
+                // nothing opens until it is pressed.
+                if let Some(view) = self.next_in_queue_view() {
+                    said.push_str(" · ");
+                    said.push_str(&glintdiff_core::review_queue::text::published_next_hint(
+                        view,
+                    ));
+                }
+                self.status_message = Some(said);
                 // The comments that went out are locked now: read them again, so their cards
                 // say so and offer no Edit.
                 self.refresh_entries();

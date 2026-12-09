@@ -20,6 +20,13 @@
 //! - **The queue is the window's.** A headless render and a test never read or write the
 //!   snapshot of whoever runs them, and never ask a host: a state does either only after
 //!   [`AppState::with_review_queue`] or [`AppState::with_review_queue_providers`].
+//! - **Snoozes stay here.** `z` on a row asks how long to snooze it (until it changes or until
+//!   tomorrow) and `u` brings a snoozed row back; the snoozes are kept in a file of their own
+//!   ([`Snoozes`]), off the UI thread, and no host is told.
+//! - **Next in Review Queue** (`N` in a review, and the palette) opens the row after the one
+//!   last opened from the queue, in the view it was opened from, through the same flow as a
+//!   press on a row; once a review opened that way is published, the status line names the
+//!   key. Neither asks a host.
 //!
 //! [`ReviewQueueConfig::usable_views`]: glintdiff_core::config::ReviewQueueConfig::usable_views
 
@@ -30,17 +37,21 @@ use std::time::Duration;
 
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::providers::github_queue::queue_providers;
+use glintdiff_core::pull_request::{PullRequestKey, PullRequestRef};
 use glintdiff_core::review_queue::local::LocalScan;
 use glintdiff_core::review_queue::query::ViewQuery;
 use glintdiff_core::review_queue::run::{ProviderSlots, QueueEvent, QueueRequest, ReviewQueueRun};
 use glintdiff_core::review_queue::text::{
-    ci_badge, clipped_line, local_line, one_line, size_text, threads_text, why_text,
+    CHANGED_SINCE_OPENED, ci_badge, clipped_line, local_line, next_sentence, nothing_next_sentence,
+    one_line, second_line, size_text, snoozed_sentence, threads_text, unsnoozed_sentence, why_text,
 };
 
 use glintdiff_core::review_queue::view_settings::{
     EDIT_VIEWS, QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, ViewForm, save_views,
 };
-use glintdiff_core::review_queue::{AccountStatus, QueueItemKey, QueueRow, QueueView, ReviewQueue};
+use glintdiff_core::review_queue::{
+    AccountStatus, QueueItemKey, QueueRow, QueueView, ReviewQueue, SnoozeUntil, Snoozes,
+};
 use glintdiff_core::worker::WorkerNotify;
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
@@ -79,6 +90,14 @@ pub const QUEUE_SCROLL_KEY: &str = "start-queue-scroll";
 pub const QUEUE_ROWS_KEY: &str = "start-queue-rows";
 /// Rune key of what the section says in place of rows.
 pub const QUEUE_EMPTY_KEY: &str = "start-queue-empty";
+/// Rune key of the question how long to snooze a row.
+pub const QUEUE_SNOOZE_KEY: &str = "start-queue-snooze";
+/// Rune key of the question's "Until it changes".
+pub const QUEUE_SNOOZE_CHANGED_KEY: &str = "start-queue-snooze-changed";
+/// Rune key of the question's "Until tomorrow".
+pub const QUEUE_SNOOZE_TOMORROW_KEY: &str = "start-queue-snooze-tomorrow";
+/// Rune key of the question's Cancel.
+pub const QUEUE_SNOOZE_CANCEL_KEY: &str = "start-queue-snooze-cancel";
 
 /// How many rows the list shows before it scrolls.
 const VISIBLE_ROWS: usize = 6;
@@ -103,6 +122,11 @@ pub fn queue_row_key(key: &QueueItemKey) -> String {
     )
 }
 
+/// Rune key of the button of a row that snoozes it, or brings it back in the Snoozed view.
+pub fn queue_row_snooze_key(key: &QueueItemKey) -> String {
+    format!("{}-snooze", queue_row_key(key))
+}
+
 /// Rune key of the suggestion at `index` in the "Open pull request" prompt.
 pub fn queue_suggestion_key(index: usize) -> String {
     format!("open-pr-suggestion-{index}")
@@ -121,6 +145,25 @@ pub struct ShownRow {
     pub viewer: String,
 }
 
+/// The question asked before a row is snoozed: until it changes, or until tomorrow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSnooze {
+    pub key: QueueItemKey,
+    /// The answer `Enter` presses: until tomorrow when set, until it changes otherwise.
+    pub tomorrow_selected: bool,
+}
+
+/// The row last opened from the queue, and where: what "Next in Review Queue" goes on from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenedFrom {
+    /// The view it was opened from, as its place among the tabs.
+    pub view: usize,
+    pub key: QueueItemKey,
+    /// The review it was opened as, and the repository it was fetched in.
+    pub review: PullRequestKey,
+    pub clone: PathBuf,
+}
+
 /// The Review Queue of the window.
 #[derive(Default)]
 pub struct QueueUi {
@@ -129,6 +172,14 @@ pub struct QueueUi {
     providers: Option<QueueProviders>,
     /// Where the snapshot is kept: a window's only.
     snapshot_file: Option<PathBuf>,
+    /// Where the snoozes are kept: a window's only.
+    snooze_file: Option<PathBuf>,
+    /// The question how long to snooze a row, while it waits for an answer.
+    pub(crate) snooze: Option<PendingSnooze>,
+    /// The row being opened from the queue, and the view it is opened from.
+    pub(crate) opening: Option<(usize, QueueItemKey)>,
+    /// The row last opened from the queue.
+    pub(crate) opened: Option<OpenedFrom>,
     pub(crate) queue: ReviewQueue,
     /// The snapshot was read, or there is none to read.
     loaded: bool,
@@ -214,10 +265,17 @@ impl AppState {
     pub fn with_review_queue(mut self) -> Self {
         self.queue.providers = Some(Arc::new(queue_providers));
         self.queue.snapshot_file = self.config_paths.review_queue_file().map(PathBuf::from);
-        if !self.app_config.review_queue.enabled
-            && let Some(file) = &self.queue.snapshot_file
-        {
-            let _ = ReviewQueue::delete(file);
+        self.queue.snooze_file = self
+            .config_paths
+            .review_queue_snooze_file()
+            .map(PathBuf::from);
+        if !self.app_config.review_queue.enabled {
+            if let Some(file) = &self.queue.snapshot_file {
+                let _ = ReviewQueue::delete(file);
+            }
+            if let Some(file) = &self.queue.snooze_file {
+                let _ = Snoozes::delete(file);
+            }
         }
         if self.shows_start_page() {
             self.review_queue_home_shown();
@@ -235,11 +293,25 @@ impl AppState {
         self
     }
 
-    /// For tests: the queue keeps its snapshot in `file`, in a scratch directory.
+    /// For tests: the queue keeps its snapshot in `file`, in a scratch directory, and its
+    /// snoozes next to it in `review_queue_snoozed.json`.
     #[cfg(test)]
     pub(crate) fn with_review_queue_snapshot(mut self, file: PathBuf) -> Self {
+        self.queue.snooze_file = Some(file.with_file_name("review_queue_snoozed.json"));
         self.queue.snapshot_file = Some(file);
         self
+    }
+
+    /// For tests: the queue is on and holds `queue`, as if its snapshot had been read; the
+    /// providers and files already set stay.
+    #[cfg(test)]
+    pub(crate) fn fill_review_queue(&mut self, queue: ReviewQueue) {
+        self.app_config.review_queue.enabled = true;
+        self.sync_queue_views();
+        self.queue.loading = None;
+        self.queue.loaded = true;
+        self.queue.queue = queue;
+        self.queue_rows_changed();
     }
 
     /// Whether the queue's snapshot was read, or there was none to read.
@@ -317,12 +389,17 @@ impl AppState {
             self.queue_snapshot_loaded(ReviewQueue::default());
             return;
         };
+        let snooze_file = self.queue.snooze_file.clone();
         let (tx, rx) = mpsc::channel();
         let waker = self.repository.waker();
         let spawned = std::thread::Builder::new()
             .name("glintdiff-review-queue-snapshot".to_string())
             .spawn(move || {
-                let _ = tx.send(ReviewQueue::load(&file));
+                let mut queue = ReviewQueue::load(&file);
+                if let Some(snooze_file) = snooze_file {
+                    queue.set_snoozes(Snoozes::load(&snooze_file));
+                }
+                let _ = tx.send(queue);
                 if let Some(waker) = waker {
                     waker();
                 }
@@ -481,23 +558,56 @@ impl AppState {
         changed
     }
 
-    /// Keeps the listings for the next start, off the UI thread.
-    fn save_queue_snapshot(&self) {
-        let Some(file) = self.queue.snapshot_file.clone() else {
-            return;
-        };
+    /// Keeps the listings for the next start, off the UI thread. The snoozes are not written
+    /// with them: only when something about them changed here, a snoozed pull request a
+    /// refresh no longer lists, say.
+    fn save_queue_snapshot(&mut self) {
         if !self.review_queue_enabled() {
             return;
         }
-        let queue = self.queue.queue.clone();
+        if let Some(file) = self.queue.snapshot_file.clone() {
+            let queue = self.queue.queue.clone();
+            self.in_background("glintdiff-review-queue-save", move || {
+                let _ = queue.save(&file);
+            });
+        }
+        if self.queue.queue.has_snooze_changes() {
+            self.save_queue_snoozes();
+        }
+    }
+
+    /// Keeps what changed here about the snoozes, off the UI thread: the file is read again
+    /// and only those changes are applied to it, so the snoozes another running GlintDiff kept
+    /// stay. A state that waits for its answers takes those snoozes at once.
+    fn save_queue_snoozes(&mut self) {
+        if !self.review_queue_enabled() {
+            return;
+        }
+        let Some(file) = self.queue.snooze_file.clone() else {
+            return;
+        };
+        let now = self.clock.now();
         if self.background.waits() {
-            let _ = queue.save(&file);
+            let _ = self.queue.queue.save_snoozes(&file, now);
+            return;
+        }
+        let changes = self.queue.queue.take_snooze_changes();
+        if changes.is_empty() {
+            return;
+        }
+        self.in_background("glintdiff-review-queue-snoozes", move || {
+            let _ = changes.save(&file, now);
+        });
+    }
+
+    /// Runs `work` on a thread of its own, or at once in a state that waits for its answers.
+    fn in_background(&self, name: &str, work: impl FnOnce() + Send + 'static) {
+        if self.background.waits() {
+            work();
         } else {
             let _ = std::thread::Builder::new()
-                .name("glintdiff-review-queue-save".to_string())
-                .spawn(move || {
-                    let _ = queue.save(&file);
-                });
+                .name(name.to_string())
+                .spawn(work);
         }
     }
 
@@ -627,6 +737,9 @@ impl AppState {
     /// the same pull request wherever its row is now. A row that is gone leaves it on the
     /// row that took its place, or on "Open pull request" when the view has no rows left.
     pub(crate) fn queue_rows_changed(&mut self) {
+        if self.queue.queue.expire_snoozes(self.clock.now()) {
+            self.save_queue_snoozes();
+        }
         let anchor = self.start_anchor();
         self.queue.revision = self.queue.revision.wrapping_add(1);
         self.queue.suggest_text = None;
@@ -701,6 +814,17 @@ impl AppState {
         if self.open_pull_request_is_busy() {
             return;
         }
+        // A row of the chosen view goes on in that view; a suggestion is of the first.
+        let view = if self
+            .queue
+            .shown
+            .iter()
+            .any(|shown| shown.row.item.key == *key)
+        {
+            self.queue.view_index()
+        } else {
+            0
+        };
         let reference = key.reference();
         if !self.open_pr.open {
             self.open_pull_request_prompt();
@@ -712,7 +836,172 @@ impl AppState {
         self.open_pr.suggestion = None;
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
+        self.queue.opening = Some((view, key.clone()));
         self.find_repository_for(reference);
+    }
+
+    /// A pull request was fetched for review: when it is the row being opened from the queue,
+    /// it is what "Next in Review Queue" goes on from.
+    pub(crate) fn queue_pull_request_fetched(&mut self, review: &PullRequestKey) {
+        let Some((view, key)) = self.queue.opening.take() else {
+            return;
+        };
+        if key.number == review.number() {
+            self.queue.opened = Some(OpenedFrom {
+                view,
+                key,
+                review: review.clone(),
+                clone: self.config.repo_path.clone(),
+            });
+        }
+    }
+
+    /// Opening a pull request ended without a review: no row of the queue is being opened.
+    pub(crate) fn queue_opening_ended(&mut self) {
+        self.queue.opening = None;
+    }
+
+    /// No clone of `reference` was found here: when it is the row being opened from the
+    /// queue, the rows of its repository say so from now on, and "Next in Review Queue" steps
+    /// over them instead of looking for the same clone again.
+    pub(crate) fn queue_clone_not_found(&mut self, reference: &PullRequestRef) {
+        let Some((_, key)) = &self.queue.opening else {
+            return;
+        };
+        if key.reference() == *reference && self.queue.queue.note_no_clone(key) {
+            self.queue_rows_changed();
+        }
+    }
+
+    /// The name of the view "Next in Review Queue" goes on in, when the review on screen is
+    /// the pull request last opened from the queue and the queue is on: what the status line
+    /// names once that review is published.
+    pub(crate) fn next_in_queue_view(&self) -> Option<&str> {
+        let opened = self.queue.opened.as_ref()?;
+        let ws = self.workspace.as_ref()?;
+        let review = PullRequestKey::from_target(&ws.target)?;
+        let same_clone = std::path::absolute(&opened.clone).ok()
+            == std::path::absolute(&self.config.repo_path).ok();
+        (self.review_queue_enabled() && same_clone && review == opened.review)
+            .then(|| self.queue.views.get(opened.view))
+            .flatten()
+            .map(|(view, _)| view.name.as_str())
+    }
+
+    /// "Next in Review Queue" (`N` in a review, and the palette): opens the row after the one
+    /// last opened from the queue, in the view it was opened from (the chosen view when none
+    /// was), under the filter line, skipping rows known to have no clone. It goes through the
+    /// same flow as a press on a row, so text that would be lost is asked about first. The
+    /// status line says what it opens, or why nothing opens. No host is asked.
+    pub fn next_in_review_queue(&mut self) {
+        if !self.review_queue_enabled() {
+            self.status_message = Some(
+                "The Review Queue is off: Home shows it, and Turn on there turns it on."
+                    .to_string(),
+            );
+            return;
+        }
+        if self.open_pull_request_is_busy() {
+            self.status_message =
+                Some("A pull request is being opened: wait until it is.".to_string());
+            return;
+        }
+        self.sync_queue_views();
+        if !self.queue.loaded {
+            self.load_queue_snapshot();
+            if !self.queue.loaded {
+                self.status_message =
+                    Some("The Review Queue is being read: press N again in a moment.".to_string());
+                return;
+            }
+        }
+        if let Some(opened) = &self.queue.opened
+            && opened.view < self.queue.views.len()
+            && opened.view != self.queue.view_index()
+        {
+            // Choosing the view asks no host: it shows what the queue holds.
+            self.queue.view = opened.view;
+            self.queue_rows_changed();
+        } else if self.queue.queue.expire_snoozes(self.clock.now()) {
+            self.save_queue_snoozes();
+            self.queue_rows_changed();
+        }
+        let Some((view, query)) = self.queue.views.get(self.queue.view_index()) else {
+            self.status_message = Some("The Review Queue has no view to go on in.".to_string());
+            return;
+        };
+        let after = self.queue.opened.as_ref().map(|opened| &opened.key);
+        let next = self
+            .queue
+            .queue
+            .next_after(query, self.queue.filter_query.as_ref(), after)
+            .map(|row| row.item.key.clone());
+        let Some(next) = next else {
+            self.status_message = Some(nothing_next_sentence(&view.name, after));
+            return;
+        };
+        self.status_message = Some(next_sentence(&view.name, &next));
+        if let Some(at) = self.queue.shown.iter().position(|r| r.row.item.key == next)
+            && self.shows_start_page()
+        {
+            self.set_start_cursor(StartRow::Queue(at));
+        }
+        self.open_review_queue_row(&next);
+    }
+
+    // ----- Snoozing -----------------------------------------------------------------------
+
+    /// `z` on a row, or its Snooze button: asks how long to snooze it.
+    pub fn ask_snooze_review_queue_row(&mut self, key: &QueueItemKey) {
+        if !self
+            .queue
+            .shown
+            .iter()
+            .any(|shown| shown.row.item.key == *key)
+        {
+            return;
+        }
+        self.queue.snooze = Some(PendingSnooze {
+            key: key.clone(),
+            tomorrow_selected: false,
+        });
+    }
+
+    /// The question's answer: the row is snoozed `until`, and the snoozes are kept.
+    pub fn snooze_review_queue_row(&mut self, until: SnoozeUntil) {
+        let Some(pending) = self.queue.snooze.take() else {
+            return;
+        };
+        if !self.queue.queue.snooze(&pending.key, until, &self.clock) {
+            return;
+        }
+        self.status_message = Some(snoozed_sentence(&pending.key, until));
+        self.queue_rows_changed();
+        self.save_queue_snoozes();
+    }
+
+    /// The question's Cancel, or `Esc`: nothing is snoozed.
+    pub fn cancel_review_queue_snooze(&mut self) {
+        self.queue.snooze = None;
+    }
+
+    /// `u` on a row, or its Bring back button: the snoozed row is back in its views.
+    pub fn unsnooze_review_queue_row(&mut self, key: &QueueItemKey) {
+        if self.queue.queue.unsnooze(key) {
+            self.status_message = Some(unsnoozed_sentence(key));
+            self.queue_rows_changed();
+            self.save_queue_snoozes();
+        } else {
+            self.status_message = Some(format!(
+                "{} is not snoozed: z snoozes it.",
+                one_line(&key.label())
+            ));
+        }
+    }
+
+    /// Whether the chosen view lists snoozed rows: its rows offer Bring back, not Snooze.
+    pub(crate) fn queue_view_shows_snoozed(&self) -> bool {
+        self.queue.chosen().is_some_and(ViewQuery::shows_snoozed)
     }
 
     /// The row the start page's cursor is on, when it is on one of the queue.
@@ -905,12 +1194,20 @@ impl AppState {
             self.queue.loading = None;
             self.queue.loaded = false;
             self.queue.queue = ReviewQueue::default();
+            self.queue.snooze = None;
             self.queue_rows_changed();
             if let Some(file) = &self.queue.snapshot_file
                 && let Err(e) = ReviewQueue::delete(file)
             {
                 self.status_message = Some(format!(
                     "The Review Queue's saved list could not be deleted: {e}"
+                ));
+            }
+            if let Some(file) = &self.queue.snooze_file
+                && let Err(e) = Snoozes::delete(file)
+            {
+                self.status_message = Some(format!(
+                    "The Review Queue's snoozes could not be deleted: {e}"
                 ));
             }
         } else if enabled && self.shows_start_page() {
@@ -1221,6 +1518,10 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
             None if accounts.iter().any(|account| account.error.is_some()) => {
                 "Nothing is listed yet."
             }
+            // The view of snoozed rows asks no host: r would refresh nothing.
+            None | Some(0) if view.is_some_and(ViewQuery::shows_snoozed) => {
+                "No pull request is snoozed. z on a row snoozes it."
+            }
             None => "Nothing is listed yet. Press r to refresh.",
             Some(0) => "No pull request waits in this view.",
             Some(_) => "No pull request in this view matches the filter.",
@@ -1356,7 +1657,70 @@ fn queue_row(s: &AppState, index: usize, on: bool, height: f32, theme: &GuiTheme
             .color(theme.muted),
     );
 
-    let second = local_line(&shown.row).unwrap_or_default();
+    // What the clone knows and how long the row is snoozed; a pull request that moved on
+    // since it was opened here says so first, in the accent colour.
+    let second = second_line(&shown.row, s.queue.queue.snooze_of(&key), &s.clock)
+        .map(|line| one_line(&line))
+        .unwrap_or_default();
+    let (badge, rest) = match second.strip_prefix(CHANGED_SINCE_OPENED) {
+        Some(rest) => (Some(CHANGED_SINCE_OPENED), rest.to_string()),
+        None => (None, second),
+    };
+    let mut second_row = row()
+        .w_full()
+        .min_h(theme.fonts.small.line_height)
+        .center_y();
+    if let Some(badge) = badge {
+        second_row = second_row.child(text(badge).font(small).color(theme.accent));
+    }
+    second_row = second_row.child(
+        text(rest)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0)
+            .font(small)
+            .color(theme.ink_secondary),
+    );
+    // Snooze, or Bring back in a view of snoozed rows: a button of its own on the row.
+    let bring_back = s.queue_view_shows_snoozed();
+    let action_key = key.clone();
+    second_row = second_row.child(
+        row()
+            .key(queue_row_snooze_key(&key))
+            .role("button")
+            .label(if bring_back {
+                format!("Bring back {}", item.key.label())
+            } else {
+                format!("Snooze {}", item.key.label())
+            })
+            .help(if bring_back {
+                "Back into its views (u)"
+            } else {
+                "Hide it until it changes or until tomorrow (z)"
+            })
+            .px(6.0)
+            .radius(4.0)
+            .on_press(move |st: &mut AppState| {
+                if let Some(at) = st
+                    .queue
+                    .shown
+                    .iter()
+                    .position(|r| r.row.item.key == action_key)
+                {
+                    st.set_start_cursor(StartRow::Queue(at));
+                }
+                if bring_back {
+                    st.unsnooze_review_queue_row(&action_key);
+                } else {
+                    st.ask_snooze_review_queue_row(&action_key);
+                }
+            })
+            .child(
+                text(if bring_back { "Bring back" } else { "Snooze" })
+                    .font(small)
+                    .color(theme.muted),
+            ),
+    );
     col()
         .key(queue_row_key(&key))
         .role("button")
@@ -1381,13 +1745,119 @@ fn queue_row(s: &AppState, index: usize, on: bool, height: f32, theme: &GuiTheme
             st.open_review_queue_row(&key);
         })
         .child(first)
-        .child(
-            row().w_full().min_h(theme.fonts.small.line_height).child(
-                text(second)
-                    .truncate()
+        .child(second_row)
+}
+
+/// Mounts the question how long to snooze a row, while it is asked: a dialog over Home, so
+/// nothing in the list moves while it shows. Its keys are the start page's (`start_key`).
+pub fn mount_snooze_question(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
+    let Some(pending) = &s.queue.snooze else {
+        return;
+    };
+    if !s.shows_start_page() {
+        return;
+    }
+    let scrim = el()
+        .key("start-queue-snooze-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(theme.scrim)
+        .on_press(|st: &mut AppState| st.cancel_review_queue_snooze());
+    let layer = col()
+        .key("start-queue-snooze-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pt(88.0)
+        .items_center()
+        .child(snooze_question(pending, theme, kit));
+    overlays.push(scrim);
+    overlays.push(layer);
+}
+
+/// The question how long to snooze a row: until it changes, or until tomorrow.
+fn snooze_question(pending: &PendingSnooze, theme: &GuiTheme, kit: &Kit) -> El {
+    let small = theme.small(kit);
+    let answer = |key: &'static str, label: &'static str, until: SnoozeUntil, on: bool| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .checked(on)
+            .px(10.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(if on { theme.accent } else { theme.panel })
+            .border(
+                1.0,
+                if on {
+                    theme.accent
+                } else {
+                    theme.border_subtle
+                },
+            )
+            .on_press(move |st: &mut AppState| st.snooze_review_queue_row(until))
+            .child(
+                text(label)
                     .font(small)
-                    .color(theme.ink_secondary),
-            ),
+                    .color(if on { theme.on_accent } else { theme.ink }),
+            )
+    };
+    col()
+        .key(QUEUE_SNOOZE_KEY)
+        .role("dialog")
+        .label("Snooze")
+        .w(520.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(9.0)
+        .fill(theme.bg)
+        .border(1.0, theme.border)
+        .on_press(|_: &mut AppState| {})
+        .child(
+            text(format!("Snooze {}", one_line(&pending.key.label())))
+                .font(theme.ui_semibold(kit))
+                .color(theme.ink),
+        )
+        .child(
+            text(
+                "It leaves every view but Snoozed until it changes on the host, or until \
+                 midnight here. Nothing is sent to the host.",
+            )
+            .wrap()
+            .font(small)
+            .color(theme.ink_secondary),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(answer(
+                    QUEUE_SNOOZE_CHANGED_KEY,
+                    "Until it changes (c)",
+                    SnoozeUntil::Changed,
+                    !pending.tomorrow_selected,
+                ))
+                .child(answer(
+                    QUEUE_SNOOZE_TOMORROW_KEY,
+                    "Until tomorrow (t)",
+                    SnoozeUntil::Tomorrow,
+                    pending.tomorrow_selected,
+                ))
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key(QUEUE_SNOOZE_CANCEL_KEY)
+                        .role("button")
+                        .label("Cancel")
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .on_press(|st: &mut AppState| st.cancel_review_queue_snooze())
+                        .child(text("Cancel (Esc)").font(small).color(theme.muted)),
+                ),
         )
 }
 
@@ -1468,6 +1938,9 @@ pub enum QueueScene {
     RateLimited,
     /// No login was found: no rows, and what to do.
     SignedOut,
+    /// What only this machine knows: core's sample, with a pull request that changed since
+    /// it was opened here and two snoozed ones.
+    LocalFirst,
 }
 
 /// Fills `queue` for `scene`, as runs that finished at `now` would have.
@@ -1501,6 +1974,13 @@ pub(crate) fn fill_scene_queue(
     let hosts = || QueueEvent::Hosts {
         hosts: vec![host.clone()],
     };
+
+    if scene == QueueScene::LocalFirst {
+        *queue = glintdiff_core::review_queue::sample::sample_queue(
+            glintdiff_core::review_queue::sample::SampleQueue::LocalFirst,
+        );
+        return;
+    }
 
     if scene == QueueScene::SignedOut {
         run(
@@ -1849,7 +2329,7 @@ fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, kit: &Kit) ->
         let color = match check {
             QueryCheck::Problem(_) => theme.crit,
             QueryCheck::CustomSearch => theme.info,
-            QueryCheck::Involvement => theme.muted,
+            QueryCheck::Involvement | QueryCheck::Snoozed => theme.muted,
         };
         card = card.child(
             text(check.sentence().to_string())

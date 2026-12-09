@@ -205,7 +205,7 @@ query = "review-requested:@me size:<200 ci:passing"
 
 - `enabled` turns the queue on. Turning it off in Settings deletes the saved list (`review_queue.json`, see below); a desktop app that starts with the queue off deletes it too.
 - `refresh_after_minutes` is how old the queue may be when it is opened; opening it older than this refreshes it. A host that could not be asked (its request limit is used up, the login is refused, it cannot be reached) is not asked again on its own before this time has passed, or before the time it said its limit lifts; a refresh by hand always asks. A host that is no longer configured leaves the queue at the next refresh.
-- `[[review_queue.views]]` are the view tabs, in the order written. A configured view replaces the built-ins; with none configured, the built-ins are *Needs review* (`review-requested:@me`), *Re-review* (`re-review:yes`), *No open threads* (`review-requested:@me threads:resolved`), *Has local drafts* (`in:queue local:drafts`) and *Mine* (`author:@me`).
+- `[[review_queue.views]]` are the view tabs, in the order written. A configured view replaces the built-ins; with none configured, the built-ins are *Needs review* (`review-requested:@me`), *Re-review* (`re-review:yes`), *No open threads* (`review-requested:@me threads:resolved`), *Has local drafts* (`in:queue local:drafts`), *Mine* (`author:@me`) and *Snoozed* (`is:snoozed`).
 - A view with no name, a name used twice, a query that cannot be read (including one that names nothing to fetch), and a `refresh_after_minutes` outside 1 to 1440 are reported at start, each saying to edit `[review_queue]` in `config.toml`. None of them stops a start, and they never block saving other settings: Settings lists such a view with what is wrong with it, and it stays as written until it is corrected there or in the file.
 - In both apps, **Reset Section** on Appearance and **Reset to Defaults** turn the queue off and put the refresh interval back to 5 minutes. **Reset to Defaults** and **Reset Section** on Review Queue Views also remove the configured views, so the built-in ones are shown again. In the terminal app `←` / `→` step the interval a minute at a time from 1 to 1440. In the desktop app the interval is chosen from 1, 2, 5, 10, 15, 30, 60, 120, 240, 480 and 1440 minutes; any other value in `config.toml` is kept until the slider is moved.
 
@@ -234,13 +234,14 @@ A query is a list of terms separated by spaces and combined with AND. A leading 
 | `label:NAME` | a label, ignoring case |
 | `base:BRANCH` | the base branch |
 | `is:draft`, `is:ready`, `is:bot` | draft state, or a bot author |
+| `is:snoozed` | you snoozed it on this machine. Every view hides snoozed rows unless its query has `is:snoozed`; `is:snoozed` alone lists the snoozed rows of everything the queue holds and asks the host for nothing |
 | `threads:resolved`, `threads:unresolved` | unresolved review threads |
 | `re-review:yes`, `re-review:no` | your review is on an older commit than the head, and you are not the author |
 | `ci:passing`, `ci:failing`, `ci:pending`, `ci:none` | the CI rollup |
 | `size:<N`, `size:>N`, `size:N..M` | additions plus deletions |
 | `files:<N`, `files:>N`, `files:N..M` | changed files |
 | `why:me`, `why:team`, `why:codeowner` | requested directly, requested through a team, or as a code owner |
-| `local:cloned`, `local:started`, `local:drafts` | a local clone exists, review has started, or unpublished drafts exist |
+| `local:cloned`, `local:started`, `local:drafts`, `local:changed` | a local clone exists, review has started, unpublished drafts exist, or the head moved since you last opened its review here (unknown when you never opened it here) |
 | `sort:updated`, `sort:created`, `sort:size`, `sort:repo` with `-asc` or `-desc` | ordering only; without a direction the order is descending, and the default is `updated-desc` |
 
 `-sort:` is an error: a sort term orders the list and is not a filter. A term over a fact that has not been fetched — threads, CI, local state, a missing size, or a review with no commit — is *unknown*, not false. A row that is unknown stays visible with a `?` instead of being hidden, and negating it stays unknown. A query with no term that can select what to fetch (`threads:resolved` alone, for example) is an error that asks for `author:`, `repo:`, `org:` or `review-requested:@me`: qualifiers about what is requested of or reviewed by you are answered from the queue, and every other query is a custom search sent to the host.
@@ -259,6 +260,16 @@ The queue keeps its last listings on disk so it can show them before anything is
 - It is written atomically with owner-only permissions on Unix. A file that is missing, damaged or written by another version reads as an empty queue, and the next refresh writes it again.
 - The listing of a custom-search view that is no longer configured is dropped from it.
 - Turning the queue off in Settings deletes it, in either app. In the terminal app so does any save of its settings while the queue is off, and in the desktop app a start with the queue off. Deleting it by hand is always safe.
+
+### Snoozed pull requests
+
+The rows you snooze (`z` in the queue) are kept in a file of their own next to the snapshot, `review_queue_snoozed.json` (`$XDG_STATE_HOME/glintdiff/` or `~/.local/state/glintdiff/` on macOS and Linux, `%LOCALAPPDATA%\glintdiff\` on Windows). Nothing about a snooze is sent to a host.
+
+- It holds, for each snoozed pull request, its host, repository and number, and when the snooze ends: when the pull request's last update on the host is no longer the one it had when you snoozed it, or at a time (the midnight after you snoozed it, where you are).
+- A snooze ends on its own; `u` in the *Snoozed* view ends it by hand. A pull request that a refresh stops listing, and that no other listing holds, loses its snooze.
+- It is written only when a snooze is made, ended or taken back, and then only that change is applied to the file as it is: two copies of GlintDiff running at once keep each other's snoozes.
+- It is versioned and written atomically with owner-only permissions on Unix. A file that is missing, damaged or written by another version reads as nothing snoozed.
+- Turning the queue off deletes it with the snapshot, in the same cases. Deleting it by hand brings every snoozed row back.
 
 ## Recent repositories state
 
@@ -350,7 +361,7 @@ settings name the environment variable or Keychain entry that holds each one.
 | --- | --- |
 | `GLINTDIFF_CONFIG` | Use a settings file at another path, on every platform. The themes folder does not move with it |
 | `XDG_CONFIG_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for configuration, when it is an absolute path (default `~/.config`) |
-| `XDG_STATE_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for state (`recent.json`, `review_queue.json`, `crashes/`), when it is an absolute path (default `~/.local/state`) |
+| `XDG_STATE_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for state (`recent.json`, `review_queue.json`, `review_queue_snoozed.json`, `crashes/`), when it is an absolute path (default `~/.local/state`) |
 | `GLINTDIFF_IMAGE_PROTOCOL` | Choose the terminal graphics protocol for image previews, or `none`: see [Images in the terminal](features.md#images-in-the-terminal) |
 | `GLINTDIFF_LOGIN_ENV` | `0` stops the desktop app from asking the login shell for its environment: see [Shell environment](install.md#shell-environment) |
 | `VISUAL`, `EDITOR` | The editor `e` opens the focused file in when `[editor] command` is not set: `$VISUAL`, then `$EDITOR`, then `vi` |

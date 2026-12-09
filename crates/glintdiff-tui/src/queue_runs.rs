@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::ConfigPaths;
@@ -19,10 +19,10 @@ use glintdiff_core::providers::github_queue::queue_providers;
 use glintdiff_core::pull_request::RepositorySearch;
 use glintdiff_core::recent::RecentRepositories;
 use glintdiff_core::review_queue::QueueItemKey;
-use glintdiff_core::review_queue::ReviewQueue;
 use glintdiff_core::review_queue::local::LocalScan;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest, ReviewQueueRun};
 use glintdiff_core::review_queue::view_settings::{self, SavedViews, ViewForm};
+use glintdiff_core::review_queue::{ReviewQueue, Snoozes};
 use glintdiff_core::worker::WorkerNotify;
 
 use crate::queue_view::QueueMsg;
@@ -156,22 +156,64 @@ pub(crate) fn known_repositories(
     known
 }
 
-/// The queue as the last run left it, when it is on: the snapshot file, read once when a
-/// session starts and before the terminal is taken.
+/// The queue as the last run left it, when it is on: the snapshot file and the snoozes, read
+/// once when a session starts and before the terminal is taken.
 pub(crate) fn load_snapshot(config: &AppConfig, paths: &ConfigPaths) -> ReviewQueue {
-    match paths.review_queue_file() {
-        Some(file) if config.review_queue.enabled => ReviewQueue::load(file),
-        _ => ReviewQueue::default(),
+    if !config.review_queue.enabled {
+        return ReviewQueue::default();
     }
+    let mut queue = paths
+        .review_queue_file()
+        .map(ReviewQueue::load)
+        .unwrap_or_default();
+    if let Some(file) = paths.review_queue_snooze_file() {
+        queue.set_snoozes(Snoozes::load(file));
+    }
+    queue
 }
 
-/// Keeps the listings of `queue` for the next start.
-pub(crate) fn save_snapshot(queue: &ReviewQueue, paths: &ConfigPaths) -> Option<String> {
+/// Keeps the listings of `queue` for the next start. The snoozes are not written with them:
+/// only when something about them changed here, a snoozed pull request that a refresh no
+/// longer lists, say.
+pub(crate) fn save_snapshot(
+    queue: &mut ReviewQueue,
+    now: DateTime<Utc>,
+    paths: &ConfigPaths,
+) -> Option<String> {
     let file = paths.review_queue_file()?;
+    if let Err(e) = queue.save(file) {
+        return Some(format!(
+            "Could not keep the Review Queue for the next start: {e}"
+        ));
+    }
+    if queue.has_snooze_changes() {
+        return save_snoozes(queue, now, paths);
+    }
+    None
+}
+
+/// Keeps what changed here about the snoozes of `queue`, applied to the file as it is, so the
+/// snoozes another running GlintDiff kept stay; those whose time has come at `now` go. Local only: nothing is sent to a host.
+pub(crate) fn save_snoozes(
+    queue: &mut ReviewQueue,
+    now: DateTime<Utc>,
+    paths: &ConfigPaths,
+) -> Option<String> {
+    let file = paths.review_queue_snooze_file()?;
     queue
-        .save(file)
+        .save_snoozes(file, now)
         .err()
-        .map(|e| format!("Could not keep the Review Queue for the next start: {e}"))
+        .map(|e| format!("Could not keep the snoozed pull requests for the next start: {e}"))
+}
+
+/// Removes what the queue keeps between starts: for turning it off.
+pub(crate) fn delete_queue_files(paths: &ConfigPaths) {
+    if let Some(file) = paths.review_queue_file() {
+        let _ = ReviewQueue::delete(file);
+    }
+    if let Some(file) = paths.review_queue_snooze_file() {
+        let _ = Snoozes::delete(file);
+    }
 }
 
 /// Turns the queue on in the settings file: the file is read again and only

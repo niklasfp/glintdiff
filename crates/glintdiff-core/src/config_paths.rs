@@ -40,7 +40,9 @@
 //! and written by [`crate::recent`]), and `crashes/`, the reports of the crash guard
 //! ([`ConfigPaths::crash_dir`], written and read by [`crate::crash`]), and
 //! `review_queue.json`, the Review Queue's last listings ([`ConfigPaths::review_queue_file`],
-//! read and written by [`crate::review_queue::ReviewQueue`]). `GLINTDIFF_CONFIG` does not move
+//! read and written by [`crate::review_queue::ReviewQueue`]), and `review_queue_snoozed.json`,
+//! the pull requests snoozed in it ([`ConfigPaths::review_queue_snooze_file`], read and
+//! written by [`crate::review_queue::Snoozes`]). `GLINTDIFF_CONFIG` does not move
 //! it.
 //!
 //! [`ConfigPaths::resolve`] reads the process environment and does not touch the file system;
@@ -71,6 +73,9 @@ const CRASH_DIR: &str = "crashes";
 
 /// The file in the state directory that keeps the Review Queue's last listings.
 const REVIEW_QUEUE_FILE: &str = "review_queue.json";
+
+/// The file in the state directory that keeps the pull requests the Review Queue snoozed.
+const REVIEW_QUEUE_SNOOZE_FILE: &str = "review_queue_snoozed.json";
 
 /// The environment variable of the XDG Base Directory specification that names the per-user
 /// configuration directory. Only an absolute path counts; anything else is ignored.
@@ -160,6 +165,7 @@ pub struct ConfigPaths {
     recent_file: Option<PathBuf>,
     crash_dir: Option<PathBuf>,
     review_queue_file: Option<PathBuf>,
+    review_queue_snooze_file: Option<PathBuf>,
 }
 
 impl ConfigPaths {
@@ -210,6 +216,8 @@ impl ConfigPaths {
             crash_dir: state_base_dir(env).map(|base| base.join(APP_DIR).join(CRASH_DIR)),
             review_queue_file: state_base_dir(env)
                 .map(|base| base.join(APP_DIR).join(REVIEW_QUEUE_FILE)),
+            review_queue_snooze_file: state_base_dir(env)
+                .map(|base| base.join(APP_DIR).join(REVIEW_QUEUE_SNOOZE_FILE)),
         }
     }
 
@@ -254,6 +262,14 @@ impl ConfigPaths {
     /// `None` exactly when [`Self::recent_file`] is: then no listing is kept.
     pub fn review_queue_file(&self) -> Option<&Path> {
         self.review_queue_file.as_deref()
+    }
+
+    /// The file the Review Queue keeps its snoozed pull requests in, in the state directory
+    /// next to [`Self::review_queue_file`] ([`crate::review_queue::Snoozes`]). Local only:
+    /// nothing in it is sent to a host. `None` exactly when [`Self::recent_file`] is: then
+    /// nothing is kept snoozed between runs.
+    pub fn review_queue_snooze_file(&self) -> Option<&Path> {
+        self.review_queue_snooze_file.as_deref()
     }
 
     /// The old macOS `config.toml`, when it is the file being read: the configuration directory
@@ -1072,6 +1088,12 @@ mod tests {
                     "/home/ada/.local/state/glintdiff/review_queue.json"
                 ))
             );
+            assert_eq!(
+                paths.review_queue_snooze_file(),
+                Some(Path::new(
+                    "/home/ada/.local/state/glintdiff/review_queue_snoozed.json"
+                ))
+            );
             // `XDG_STATE_HOME` moves it when it is an absolute path, and only then.
             let paths = ConfigPaths::from_env(&PathEnv {
                 xdg_state_home: Some("/var/state/ada".into()),
@@ -1137,8 +1159,10 @@ mod tests {
         assert_eq!(homeless.recent_file(), None);
         assert_eq!(homeless.crash_dir(), None);
         assert_eq!(homeless.review_queue_file(), None);
+        assert_eq!(homeless.review_queue_snooze_file(), None);
         assert_eq!(ConfigPaths::default().crash_dir(), None);
         assert_eq!(ConfigPaths::default().review_queue_file(), None);
+        assert_eq!(ConfigPaths::default().review_queue_snooze_file(), None);
         assert_eq!(
             ConfigPaths::for_file("custom.toml").review_queue_file(),
             None

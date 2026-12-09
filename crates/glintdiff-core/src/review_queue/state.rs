@@ -17,6 +17,10 @@
 //!   once a run that finished asked for it, whether the host answered or not, so a host that
 //!   fails is not asked again on every view switch. A run that finished drops the accounts of
 //!   hosts it no longer asks: a host that left the configuration takes its rows with it.
+//! - **A snoozed row is left out of every view** whose query and filter do not say
+//!   `is:snoozed`, while its snooze holds ([`super::Snooze::holds`]). A snooze until tomorrow
+//!   ends when [`ReviewQueue::expire_snoozes`] is told the time is past it; a snooze until the
+//!   pull request changes ends as soon as a listing shows it updated. Snoozing asks no host.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -30,6 +34,7 @@ use crate::error::Result;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::review_queue::query::{HostSearch, SortKey, Source, Tri, ViewQuery};
 use crate::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
+use crate::review_queue::snooze::{Snooze, SnoozeChanges, SnoozeUntil, Snoozes, same_pull_request};
 use crate::review_queue::{Involvement, Known, LocalFacts, QueueItem, QueueItemKey, QueueRow};
 
 /// What a header says about one account of a view.
@@ -109,7 +114,7 @@ pub(super) struct Attempts {
 impl Attempts {
     fn of(&self, source: &SourceKey<'_>) -> Option<DateTime<Utc>> {
         match source {
-            SourceKey::Involvement => self.involvement,
+            SourceKey::Involvement | SourceKey::Held => self.involvement,
             SourceKey::Search(text, _) => self.searches.get(*text).copied(),
         }
     }
@@ -156,9 +161,11 @@ impl Account {
         }
     }
 
+    /// The listing `source` reads. For [`SourceKey::Held`], which reads every listing, the
+    /// involvement listing is the one whose age and state the header tells.
     fn listing(&self, source: &SourceKey<'_>) -> Option<&Listing> {
         match source {
-            SourceKey::Involvement => self.involvement.as_ref(),
+            SourceKey::Involvement | SourceKey::Held => self.involvement.as_ref(),
             SourceKey::Search(text, _) => self.searches.get(*text),
         }
     }
@@ -214,6 +221,8 @@ struct InFlight {
 enum SourceKey<'q> {
     Involvement,
     Search(&'q str, HostSearch),
+    /// Every listing, each row once: no host is asked for it.
+    Held,
 }
 
 impl<'q> SourceKey<'q> {
@@ -221,6 +230,7 @@ impl<'q> SourceKey<'q> {
         Some(match view.source().ok()? {
             Source::Involvement => Self::Involvement,
             Source::Search(search) => Self::Search(search_key(view), search),
+            Source::Held => Self::Held,
         })
     }
 }
@@ -242,6 +252,14 @@ pub struct ReviewQueue {
     local_seq: Option<u64>,
     /// The attempts of runs that found no account at all: no host configured, or none built.
     attempts: Attempts,
+    /// The pull requests snoozed here. Kept in a file of their own
+    /// ([`Self::save_snoozes`]), never in the snapshot.
+    snoozes: Snoozes,
+    /// What this process changed about the snoozes since they were last kept.
+    snooze_changes: SnoozeChanges,
+    /// Snoozed pull requests a listing fetched here stopped listing: their snoozes are dropped
+    /// when the snoozes are next kept, if no listing holds them by then.
+    unlisted: Vec<QueueItemKey>,
 }
 
 impl ReviewQueue {
@@ -283,9 +301,14 @@ impl ReviewQueue {
         force: bool,
     ) -> Option<QueueRequest> {
         let source = SourceKey::of(view)?;
+        // The rows the queue holds are not fetched: no host is asked for them.
+        if matches!(source, SourceKey::Held) {
+            return None;
+        }
         if !force {
             let fetching = self.inflight.as_ref().is_some_and(|run| match &source {
                 SourceKey::Involvement => run.involvement,
+                SourceKey::Held => false,
                 SourceKey::Search(text, _) => run.searches.iter().any(|(t, _)| t == text),
             });
             if fetching || self.is_fresh(&source, now, refresh_after) {
@@ -299,6 +322,7 @@ impl ReviewQueue {
             .unwrap_or_default();
         match source {
             SourceKey::Involvement => involvement = true,
+            SourceKey::Held => {}
             SourceKey::Search(text, search) => {
                 if !searches.iter().any(|(t, _)| t == text) {
                     searches.push((text.to_string(), search));
@@ -474,15 +498,16 @@ impl ReviewQueue {
                 let account = self.account(&host, Some(&login));
                 let mut listing = Listing::new(items, now, truncated);
                 carry_over(account, &mut listing);
-                match search {
-                    None => account.involvement = Some(listing),
-                    Some(text) => {
-                        account.searches.insert(text, listing);
-                    }
-                }
+                let before = match search {
+                    None => account.involvement.replace(listing),
+                    Some(text) => account.searches.insert(text, listing),
+                };
                 account.sync_involvement();
                 if account.error.as_ref().is_some_and(|(at, _)| *at < seq) {
                     account.error = None;
+                }
+                if let Some(before) = before {
+                    self.note_unlisted(&host, &before);
                 }
                 true
             }
@@ -528,6 +553,28 @@ impl ReviewQueue {
         }
     }
 
+    /// Notes the snoozed pull requests of `before`, a listing of `host` that one fetched here
+    /// took the place of, that no listing of the account holds any more. Only a listing
+    /// fetched here says a pull request left: one read from the snapshot says nothing about
+    /// what another instance, with other views, still lists.
+    fn note_unlisted(&mut self, host: &str, before: &Listing) {
+        let Some(account) = self.accounts.iter().find(|a| a.is_on(host)) else {
+            return;
+        };
+        for row in &before.rows {
+            let key = &row.item.key;
+            let left = self.snoozes.get(key).is_some()
+                && !account
+                    .listings()
+                    .flat_map(|listing| &listing.rows)
+                    .any(|row| same_pull_request(&row.item.key, key))
+                && !self.unlisted.iter().any(|k| same_pull_request(k, key));
+            if left {
+                self.unlisted.push(key.clone());
+            }
+        }
+    }
+
     /// Gives the rows of `updates` their local facts, in every listing that has them.
     fn learn_local(&mut self, updates: Vec<(QueueItemKey, LocalFacts)>) -> bool {
         let mut changed = false;
@@ -541,6 +588,45 @@ impl ReviewQueue {
                         && row.local != Known::Known(facts.clone())
                     {
                         row.local = Known::Known(facts.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Records that no clone of the repository of `key` was found here, the answer of a
+    /// lookup made to open one of its rows: until a local join says otherwise the rows of that
+    /// repository say so, and [`Self::next_after`] steps over them. Returns whether a row
+    /// changed.
+    pub fn note_no_clone(&mut self, key: &QueueItemKey) -> bool {
+        let Some(account) = self.accounts.iter_mut().find(|a| a.is_on(&key.host)) else {
+            return false;
+        };
+        let mut changed = false;
+        for listing in account.listings_mut() {
+            for row in &mut listing.rows {
+                if row.item.key.repo_path != key.repo_path {
+                    continue;
+                }
+                match &mut row.local {
+                    Known::Known(local) if local.clone.is_none() => {}
+                    Known::Known(local) => {
+                        local.clone = None;
+                        local.remote = None;
+                        changed = true;
+                    }
+                    Known::Unknown => {
+                        row.local = Known::Known(LocalFacts {
+                            clone: None,
+                            remote: None,
+                            reviewed_files: 0,
+                            flagged_files: 0,
+                            open_comments: 0,
+                            unpublished_comments: 0,
+                            last_opened_head: None,
+                        });
                         changed = true;
                     }
                 }
@@ -593,25 +679,48 @@ impl ReviewQueue {
     }
 
     /// The rows of `view` and `filter`, unsorted; `None` while no account has the listing.
+    /// A snoozed row is left out unless the view or the filter asks for snoozed rows.
     fn visible(&self, view: &ViewQuery, filter: Option<&ViewQuery>) -> Option<Vec<VisibleRow<'_>>> {
         let source = SourceKey::of(view)?;
+        let shows_snoozed = view.shows_snoozed() || filter.is_some_and(ViewQuery::shows_snoozed);
         let mut rows = Vec::new();
         let mut any = false;
         for account in &self.accounts {
-            let Some(listing) = account.listing(&source) else {
-                continue;
+            let listed: Vec<&QueueRow> = match &source {
+                SourceKey::Held => {
+                    let mut seen = HashSet::new();
+                    let rows: Vec<&QueueRow> = account
+                        .listings()
+                        .flat_map(|listing| &listing.rows)
+                        .filter(|row| seen.insert(&row.item.key))
+                        .collect();
+                    if account.listings().next().is_none() {
+                        continue;
+                    }
+                    rows
+                }
+                _ => match account.listing(&source) {
+                    Some(listing) => listing.rows.iter().collect(),
+                    None => continue,
+                },
             };
             any = true;
             let viewer = account.login.as_deref().unwrap_or_default();
-            for row in &listing.rows {
-                let answer = match (view.matches(row, viewer), filter) {
+            for row in listed {
+                let snoozed = self.is_snoozed(&row.item);
+                if snoozed && !shows_snoozed {
+                    continue;
+                }
+                let answer = match (view.matches_with(row, viewer, snoozed), filter) {
                     (Tri::No, _) => Tri::No,
                     (answer, None) => answer,
-                    (answer, Some(filter)) => match (answer, filter.matches(row, viewer)) {
-                        (_, Tri::No) => Tri::No,
-                        (Tri::Yes, Tri::Yes) => Tri::Yes,
-                        _ => Tri::Unknown,
-                    },
+                    (answer, Some(filter)) => {
+                        match (answer, filter.matches_with(row, viewer, snoozed)) {
+                            (_, Tri::No) => Tri::No,
+                            (Tri::Yes, Tri::Yes) => Tri::Yes,
+                            _ => Tri::Unknown,
+                        }
+                    }
                 };
                 match answer {
                     Tri::No => {}
@@ -627,6 +736,154 @@ impl ReviewQueue {
             }
         }
         any.then_some(rows)
+    }
+
+    /// The row after `current` in `view` under `filter`, in the order [`Self::rows`] gives,
+    /// that "Next in Review Queue" opens: rows whose repository is known to have no clone here
+    /// are skipped, and so is `current` itself. When `current` is not among the rows (it was
+    /// snoozed, or the view moved on), the first row that can be opened is next. `None` when
+    /// nothing comes after it. Nothing is asked of a host, and the queue does not wrap around.
+    pub fn next_after(
+        &self,
+        view: &ViewQuery,
+        filter: Option<&ViewQuery>,
+        current: Option<&QueueItemKey>,
+    ) -> Option<&QueueRow> {
+        let rows = self.rows(view, filter);
+        let is_current =
+            |row: &QueueRow| current.is_some_and(|key| same_pull_request(&row.item.key, key));
+        let start = rows
+            .iter()
+            .position(|visible| is_current(visible.row))
+            .map_or(0, |at| at + 1);
+        rows[start..].iter().map(|visible| visible.row).find(|row| {
+            !is_current(row) && !matches!(&row.local, Known::Known(local) if local.clone.is_none())
+        })
+    }
+
+    // ----- Snoozing ------------------------------------------------------------------------
+
+    /// The snoozes the queue holds.
+    pub fn snoozes(&self) -> &Snoozes {
+        &self.snoozes
+    }
+
+    /// Takes the snoozes read from their file ([`Snoozes::load`]) in place of those held.
+    pub fn set_snoozes(&mut self, snoozes: Snoozes) {
+        self.snoozes = snoozes;
+    }
+
+    /// Snoozes the pull request `key` until `until`, worked out from `clock`: it leaves every
+    /// view but those that ask for snoozed rows. A snooze until it changes takes the newest
+    /// `updated_at` any listing has for it. Returns `false` when no listing holds it. Nothing
+    /// is written to its host; the caller keeps the snoozes with [`Self::save_snoozes`].
+    pub fn snooze(&mut self, key: &QueueItemKey, until: SnoozeUntil, clock: &Clock) -> bool {
+        let Some(item) = self.held_item(key).cloned() else {
+            return false;
+        };
+        self.snoozes.snooze(&item, until, clock);
+        self.snooze_changes
+            .record(&item.key, self.snoozes.get(&item.key).cloned());
+        true
+    }
+
+    /// Brings the pull request `key` back into its views. Returns whether it was snoozed.
+    pub fn unsnooze(&mut self, key: &QueueItemKey) -> bool {
+        if !self.snoozes.remove(key) {
+            return false;
+        }
+        self.snooze_changes.record(key, None);
+        true
+    }
+
+    /// The snooze of `key` while it holds, for the words a row shows about it.
+    pub fn snooze_of(&self, key: &QueueItemKey) -> Option<&Snooze> {
+        let snooze = self.snoozes.get(key)?;
+        let item = self.held_item(key)?;
+        holds_listed(snooze, item).then_some(snooze)
+    }
+
+    /// Whether `item` is snoozed, judged by the newest `updated_at` any listing has for it, so
+    /// a listing fetched before the change does not hide a row another one shows updated. A
+    /// snooze until tomorrow holds until [`Self::expire_snoozes`] ends it.
+    fn is_snoozed(&self, item: &QueueItem) -> bool {
+        let Some(snooze) = self.snoozes.get(&item.key) else {
+            return false;
+        };
+        holds_listed(snooze, self.held_item(&item.key).unwrap_or(item))
+    }
+
+    /// Ends the snoozes that are over at `now`: those until a time that has come, and those
+    /// until a change whose pull request a listing shows updated. Returns whether any ended,
+    /// so the caller saves the snoozes and works the rows out again.
+    pub fn expire_snoozes(&mut self, now: DateTime<Utc>) -> bool {
+        let ended: Vec<QueueItemKey> = self
+            .snoozes
+            .iter()
+            .filter(|snooze| match self.held_item(&snooze.key) {
+                Some(item) => !snooze.holds(item, now),
+                // A pull request no listing holds is not decided here; only its time can end.
+                None => matches!(snooze.end, super::SnoozeEnd::At { at } if at <= now),
+            })
+            .map(|snooze| snooze.key.clone())
+            .collect();
+        for key in &ended {
+            self.snoozes.remove(key);
+            self.snooze_changes.record(key, None);
+        }
+        !ended.is_empty()
+    }
+
+    /// Whether the snoozes changed here since they were last kept: one was made, ended or
+    /// taken back, or a listing fetched here stopped listing a snoozed pull request.
+    pub fn has_snooze_changes(&self) -> bool {
+        !self.snooze_changes.is_empty() || !self.unlisted.is_empty()
+    }
+
+    /// Hands over what changed about the snoozes since they were last kept, for a caller that
+    /// keeps them off its own thread with [`SnoozeChanges::save`]. The snoozes of pull
+    /// requests a listing fetched here stopped listing, and no listing holds, end with it.
+    pub fn take_snooze_changes(&mut self) -> SnoozeChanges {
+        for key in std::mem::take(&mut self.unlisted) {
+            if self.held_item(&key).is_none() && self.snoozes.remove(&key) {
+                self.snooze_changes.record(&key, None);
+            }
+        }
+        std::mem::take(&mut self.snooze_changes)
+    }
+
+    /// Keeps the snoozes in `file` ([`crate::config_paths::ConfigPaths::review_queue_snooze_file`]):
+    /// the file is read again and only what changed here is applied to it, so the snoozes
+    /// another instance kept meanwhile stay, and the queue takes them. Those whose time has
+    /// come at `now` are left out. Nothing is written when nothing changed here.
+    pub fn save_snoozes(&mut self, file: &Path, now: DateTime<Utc>) -> Result<()> {
+        let changes = self.take_snooze_changes();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        match changes.save(file, now) {
+            Ok(snoozes) => {
+                self.snoozes = snoozes;
+                Ok(())
+            }
+            Err(e) => {
+                // Kept for the next try.
+                self.snooze_changes.after(changes);
+                Err(e)
+            }
+        }
+    }
+
+    /// The item of `key` in the listings of its host: where more than one lists it, the one
+    /// with the newest `updated_at`, which is what a snooze until it changes is judged by.
+    fn held_item(&self, key: &QueueItemKey) -> Option<&QueueItem> {
+        let account = self.accounts.iter().find(|a| a.is_on(&key.host))?;
+        account
+            .listings()
+            .flat_map(|listing| &listing.rows)
+            .map(|row| &row.item)
+            .filter(|item| same_pull_request(&item.key, key))
+            .max_by_key(|item| item.updated_at)
     }
 
     /// What each account's header says for `view`.
@@ -687,9 +944,14 @@ fn learn<T: Clone + PartialEq>(fact: &mut Known<T>, update: &Known<T>) -> bool {
     true
 }
 
-/// Whether two keys name the same pull request: a host name is the same in any case.
-fn same_pull_request(a: &QueueItemKey, b: &QueueItemKey) -> bool {
-    a.number == b.number && a.repo_path == b.repo_path && a.host.eq_ignore_ascii_case(&b.host)
+/// Whether `snooze` still hides a listed `item`. A snooze until tomorrow holds until
+/// [`ReviewQueue::expire_snoozes`] ends it: the rows of a view do not depend on the time they
+/// are worked out at.
+fn holds_listed(snooze: &Snooze, item: &QueueItem) -> bool {
+    match snooze.end {
+        super::SnoozeEnd::Changed { updated_at } => item.updated_at <= updated_at,
+        super::SnoozeEnd::At { .. } => true,
+    }
 }
 
 /// Gives the rows of `listing` the enrichment and local facts the same rows had in any listing
@@ -816,7 +1078,7 @@ mod tests {
     use crate::review_queue::provider::QueueEnrichment;
     use crate::review_queue::run::tests::{enrichment, item};
     use crate::review_queue::run::{QueuePart, ReviewQueueRun};
-    use crate::review_queue::{CiRollup, DiffSize, LocalFacts, ThreadCount};
+    use crate::review_queue::{CiRollup, DiffSize, LocalFacts, Snoozes, ThreadCount};
 
     const FRESH: Duration = Duration::from_secs(30 * 60);
 
@@ -1859,5 +2121,449 @@ mod tests {
             at(2)
         ));
         assert!(second.seq > first.seq);
+    }
+
+    fn local_of(clone: Option<&str>) -> LocalFacts {
+        LocalFacts {
+            clone: clone.map(std::path::PathBuf::from),
+            remote: clone.map(|_| "origin".to_string()),
+            reviewed_files: 0,
+            flagged_files: 0,
+            open_comments: 0,
+            unpublished_comments: 0,
+            last_opened_head: None,
+        }
+    }
+
+    /// A queue of `count` rows requested of the viewer, all cloned but `not_cloned`; the
+    /// newest, the highest number, first.
+    fn queue_with_clones(count: u64, not_cloned: &[u64]) -> ReviewQueue {
+        let items: Vec<QueueItem> = (1..=count)
+            .map(|n| requested("github.com", "acme/app", n))
+            .collect();
+        let mut queue = filled(items.clone());
+        let local = queue.local_request().unwrap();
+        let updates = items
+            .iter()
+            .map(|item| {
+                let clone = (!not_cloned.contains(&item.key.number)).then_some("/repos/app");
+                (item.key.clone(), local_of(clone))
+            })
+            .collect();
+        queue.apply(local.seq, QueueEvent::Local { updates }, at(0));
+        queue.apply(local.seq, QueueEvent::Finished, at(0));
+        queue
+    }
+
+    fn key(number: u64) -> QueueItemKey {
+        item("github.com", "acme/app", number).key
+    }
+
+    fn next(
+        queue: &ReviewQueue,
+        view: &ViewQuery,
+        filter: Option<&ViewQuery>,
+        after: Option<u64>,
+    ) -> Option<u64> {
+        queue
+            .next_after(view, filter, after.map(key).as_ref())
+            .map(|row| row.item.key.number)
+    }
+
+    #[test]
+    fn next_after_follows_the_view_and_ends_with_it() {
+        let involvement = view("review-requested:@me");
+        let queue = queue_with_clones(4, &[]);
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [4, 3, 2, 1]);
+        assert_eq!(next(&queue, &involvement, None, Some(4)), Some(3));
+        assert_eq!(next(&queue, &involvement, None, Some(2)), Some(1));
+        // The end of the view: nothing, and no wrapping around.
+        assert_eq!(next(&queue, &involvement, None, Some(1)), None);
+        // With nothing opened yet, or a row no longer in the view, the first row is next.
+        assert_eq!(next(&queue, &involvement, None, None), Some(4));
+        assert_eq!(next(&queue, &involvement, None, Some(99)), Some(4));
+        // A host name is the same in any case.
+        let upper = QueueItemKey {
+            host: "GitHub.com".to_string(),
+            ..key(3)
+        };
+        assert_eq!(
+            queue
+                .next_after(&involvement, None, Some(&upper))
+                .map(|row| row.item.key.number),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn next_after_goes_by_the_filtered_view_and_skips_rows_without_a_clone() {
+        let involvement = view("review-requested:@me");
+        let queue = queue_with_clones(5, &[3, 1]);
+        // 3 has no clone: 4 is followed by 2, and 2 by nothing, since 1 has none either.
+        assert_eq!(next(&queue, &involvement, None, Some(4)), Some(2));
+        assert_eq!(next(&queue, &involvement, None, Some(2)), None);
+
+        // A view that filters: only its rows count.
+        let odd = view("review-requested:@me -#2 -#4");
+        assert_eq!(numbers(&queue.rows(&odd, None)), [5, 3, 1]);
+        assert_eq!(next(&queue, &odd, None, Some(5)), None);
+        // The same under an ad hoc filter over the view.
+        let filter = view("-#4");
+        assert_eq!(next(&queue, &involvement, Some(&filter), Some(5)), Some(2));
+        // A row whose clone was not looked up yet is not skipped: opening it looks.
+        let mut unknown = filled(
+            (1..=2)
+                .map(|n| requested("github.com", "acme/app", n))
+                .collect(),
+        );
+        assert_eq!(next(&unknown, &involvement, None, Some(2)), Some(1));
+        // A snoozed row is not next.
+        unknown.snooze(&key(1), SnoozeUntil::Changed, &Clock::fixed(at(0)));
+        assert_eq!(next(&unknown, &involvement, None, Some(2)), None);
+    }
+
+    #[test]
+    fn a_snoozed_row_leaves_every_view_but_snoozed_until_its_snooze_ends() {
+        let involvement = view("review-requested:@me");
+        let snoozed = view("is:snoozed");
+        let clock = Clock::fixed(at(0));
+        let mut queue = filled(
+            (1..=3)
+                .map(|n| requested("github.com", "acme/app", n))
+                .collect(),
+        );
+        // Asks no host: the view of snoozed rows has no request to make.
+        assert_eq!(queue.refresh_request(&snoozed, at(0), FRESH, true), None);
+        assert_eq!(queue.count(&snoozed, None), Some(0));
+
+        assert!(queue.snooze(&key(2), SnoozeUntil::Changed, &clock));
+        assert!(queue.snooze(&key(3), SnoozeUntil::Tomorrow, &clock));
+        assert!(!queue.snooze(&key(99), SnoozeUntil::Changed, &clock));
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [1]);
+        assert_eq!(queue.count(&involvement, None), Some(1));
+        assert_eq!(numbers(&queue.rows(&snoozed, None)), [3, 2]);
+        // A filter that asks for snoozed rows shows those of the view it narrows.
+        assert_eq!(
+            numbers(&queue.rows(&involvement, Some(&view("is:snoozed")))),
+            [3, 2]
+        );
+        assert_eq!(
+            numbers(&queue.rows(&involvement, Some(&view("-is:snoozed")))),
+            [1]
+        );
+        assert!(queue.snooze_of(&key(2)).is_some());
+        assert!(queue.snooze_of(&key(1)).is_none());
+
+        // Before midnight nothing ends; at midnight the snooze until tomorrow does.
+        let midnight = clock.next_midnight();
+        assert!(!queue.expire_snoozes(midnight - TimeDelta::seconds(1)));
+        assert!(queue.expire_snoozes(midnight));
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [3, 1]);
+
+        // The snooze until it changes ends when a listing shows the pull request updated.
+        let mut updated = requested("github.com", "acme/app", 2);
+        updated.updated_at += TimeDelta::minutes(5);
+        let request = queue
+            .refresh_request(&involvement, at(40), FRESH, true)
+            .unwrap();
+        queue.apply(
+            request.seq,
+            listed(
+                "github.com",
+                None,
+                vec![
+                    requested("github.com", "acme/app", 1),
+                    updated,
+                    requested("github.com", "acme/app", 3),
+                ],
+            ),
+            at(40),
+        );
+        queue.apply(request.seq, QueueEvent::Finished, at(40));
+        // Shown again at once, first as the newest; the entry goes at the next expiry.
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [2, 3, 1]);
+        assert_eq!(queue.snooze_of(&key(2)), None);
+        assert_eq!(queue.snoozes().len(), 1);
+        assert!(queue.expire_snoozes(at(40)));
+        assert!(queue.snoozes().is_empty());
+
+        // Brought back by hand.
+        queue.snooze(&key(1), SnoozeUntil::Changed, &clock);
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [2, 3]);
+        assert!(queue.unsnooze(&key(1)));
+        assert!(!queue.unsnooze(&key(1)));
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [2, 3, 1]);
+    }
+
+    #[test]
+    fn the_snoozed_view_lists_snoozed_rows_of_every_listing_once() {
+        let mine = view("author:@me");
+        let snoozed = view("is:snoozed");
+        let clock = Clock::fixed(at(0));
+        let mut queue = filled(vec![requested("github.com", "acme/app", 1)]);
+        let request = queue.refresh_request(&mine, at(0), FRESH, false).unwrap();
+        let mut own = item("github.com", "acme/lib", 7);
+        own.author.login = "niklas".to_string();
+        queue.apply(
+            request.seq,
+            listed(
+                "github.com",
+                Some("author:@me"),
+                vec![own.clone(), requested("github.com", "acme/app", 1)],
+            ),
+            at(0),
+        );
+        queue.apply(request.seq, QueueEvent::Finished, at(0));
+
+        assert!(queue.snooze(&own.key, SnoozeUntil::Changed, &clock));
+        assert!(queue.snooze(&key(1), SnoozeUntil::Changed, &clock));
+        let rows = queue.rows(&snoozed, None);
+        let labels: Vec<String> = rows.iter().map(|r| r.row.item.key.label()).collect();
+        assert_eq!(labels, ["acme/lib #7", "acme/app #1"]);
+        assert_eq!(queue.count(&mine, None), Some(0));
+        // Its header tells the age of the shared listing.
+        assert_eq!(queue.accounts(&snoozed)[0].fetched_at, Some(at(0)));
+        assert_eq!(
+            queue.status_line(&snoozed, &Clock::fixed(at(4))),
+            "updated 4m ago"
+        );
+    }
+
+    #[test]
+    fn saving_the_snoozes_drops_pull_requests_no_listing_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("review_queue_snoozed.json");
+        let involvement = view("review-requested:@me");
+        let clock = Clock::fixed(at(0));
+        let mut queue = filled(
+            (1..=2)
+                .map(|n| requested("github.com", "acme/app", n))
+                .collect(),
+        );
+        queue.snooze(&key(1), SnoozeUntil::Changed, &clock);
+        queue.snooze(&key(2), SnoozeUntil::Tomorrow, &clock);
+        queue.save_snoozes(&file, at(0)).unwrap();
+        assert_eq!(Snoozes::load(&file).len(), 2);
+        assert!(!queue.has_snooze_changes());
+
+        // A refresh no longer lists 2: its snooze is not kept.
+        let request = queue
+            .refresh_request(&involvement, at(40), FRESH, true)
+            .unwrap();
+        queue.apply(
+            request.seq,
+            listed(
+                "github.com",
+                None,
+                vec![requested("github.com", "acme/app", 1)],
+            ),
+            at(40),
+        );
+        queue.apply(request.seq, QueueEvent::Finished, at(40));
+        assert!(queue.has_snooze_changes());
+        queue.save_snoozes(&file, at(40)).unwrap();
+        let kept = Snoozes::load(&file);
+        assert_eq!(kept.len(), 1);
+        assert!(kept.get(&key(1)).is_some());
+
+        // A queue read back takes them and hides the row again.
+        let mut again = filled(vec![requested("github.com", "acme/app", 1)]);
+        assert_eq!(numbers(&again.rows(&involvement, None)), [1]);
+        again.set_snoozes(Snoozes::load(&file));
+        assert_eq!(numbers(&again.rows(&involvement, None)), Vec::<u64>::new());
+    }
+
+    /// Another instance's queue, read from the files the first one kept.
+    fn read_back(snapshot: &Path, snoozes: &Path) -> ReviewQueue {
+        let mut queue = ReviewQueue::load(snapshot);
+        queue.set_snoozes(Snoozes::load(snoozes));
+        queue
+    }
+
+    #[test]
+    fn two_instances_keep_each_others_snoozes() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("review_queue.json");
+        let file = dir.path().join("review_queue_snoozed.json");
+        let involvement = view("review-requested:@me");
+        let clock = Clock::fixed(at(0));
+        let mut first = filled(
+            (1..=3)
+                .map(|n| requested("github.com", "acme/app", n))
+                .collect(),
+        );
+        first.save(&snapshot).unwrap();
+        // The second starts before the first snoozes anything.
+        let mut second = read_back(&snapshot, &file);
+
+        assert!(first.snooze(&key(1), SnoozeUntil::Changed, &clock));
+        first.save_snoozes(&file, at(0)).unwrap();
+
+        // The second refreshes and keeps its listings: the first one's snooze stays, since
+        // nothing changed about the second's snoozes.
+        let request = second
+            .refresh_request(&involvement, at(5), FRESH, true)
+            .unwrap();
+        second.apply(
+            request.seq,
+            listed(
+                "github.com",
+                None,
+                (1..=3)
+                    .map(|n| requested("github.com", "acme/app", n))
+                    .collect(),
+            ),
+            at(5),
+        );
+        second.apply(request.seq, QueueEvent::Finished, at(5));
+        second.save(&snapshot).unwrap();
+        assert!(!second.has_snooze_changes());
+        second.save_snoozes(&file, at(5)).unwrap();
+        assert!(Snoozes::load(&file).get(&key(1)).is_some());
+
+        // A snooze of the second is added to the file as it is: both are kept, and the second
+        // takes the first one's.
+        assert!(second.snooze(&key(2), SnoozeUntil::Changed, &clock));
+        second.save_snoozes(&file, at(6)).unwrap();
+        let kept = Snoozes::load(&file);
+        assert!(kept.get(&key(1)).is_some() && kept.get(&key(2)).is_some());
+        assert_eq!(numbers(&second.rows(&involvement, None)), [3]);
+
+        // Taking one back takes back that one only, even in an instance that had not seen it.
+        assert!(first.unsnooze(&key(1)));
+        first.save_snoozes(&file, at(7)).unwrap();
+        let kept = Snoozes::load(&file);
+        assert!(kept.get(&key(1)).is_none() && kept.get(&key(2)).is_some());
+    }
+
+    #[test]
+    fn a_snooze_of_a_view_not_fetched_here_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("review_queue.json");
+        let file = dir.path().join("review_queue_snoozed.json");
+        let involvement = view("review-requested:@me");
+        let mine = view("author:@me");
+        let clock = Clock::fixed(at(0));
+
+        // The first instance has a view of its own pull requests and snoozes one of them.
+        let mut first = filled(vec![requested("github.com", "acme/app", 1)]);
+        let request = first.refresh_request(&mine, at(0), FRESH, false).unwrap();
+        first.apply(
+            request.seq,
+            listed(
+                "github.com",
+                Some("author:@me"),
+                vec![item("github.com", "acme/lib", 7)],
+            ),
+            at(0),
+        );
+        first.apply(request.seq, QueueEvent::Finished, at(0));
+        let own = item("github.com", "acme/lib", 7).key;
+        assert!(first.snooze(&own, SnoozeUntil::Changed, &clock));
+        first.save_snoozes(&file, at(0)).unwrap();
+
+        // The second fetches Needs review only, which never listed it, and keeps everything.
+        let mut second = read_back(&snapshot, &file);
+        let request = second
+            .refresh_request(&involvement, at(5), FRESH, true)
+            .unwrap();
+        second.apply(
+            request.seq,
+            listed(
+                "github.com",
+                None,
+                vec![requested("github.com", "acme/app", 2)],
+            ),
+            at(5),
+        );
+        second.apply(request.seq, QueueEvent::Finished, at(5));
+        second.save(&snapshot).unwrap();
+        second.save_snoozes(&file, at(5)).unwrap();
+        assert!(second.snooze(&key(2), SnoozeUntil::Tomorrow, &clock));
+        second.save_snoozes(&file, at(6)).unwrap();
+        let kept = Snoozes::load(&file);
+        assert!(kept.get(&own).is_some(), "{kept:?}");
+        assert!(kept.get(&key(2)).is_some());
+
+        // A listing read from the snapshot that no longer holds it says nothing either.
+        let mut third = read_back(&snapshot, &file);
+        third.save_snoozes(&file, at(7)).unwrap();
+        assert!(Snoozes::load(&file).get(&own).is_some());
+        // Brought back in a third instance, the one snoozed there goes and the other stays.
+        assert!(third.unsnooze(&key(2)));
+        third.save_snoozes(&file, at(8)).unwrap();
+        let kept = Snoozes::load(&file);
+        assert!(kept.get(&own).is_some() && kept.get(&key(2)).is_none());
+    }
+
+    #[test]
+    fn a_snooze_until_it_changes_goes_by_the_newest_listing() {
+        let involvement = view("review-requested:@me");
+        let mine = view("author:@me");
+        let clock = Clock::fixed(at(0));
+        let older = requested("github.com", "acme/app", 1);
+        let mut newer = older.clone();
+        newer.updated_at += TimeDelta::minutes(5);
+        newer.author.login = "niklas".to_string();
+
+        // Snoozed while the involvement listing has the older time and the search the newer:
+        // the snooze takes the newer, so neither view shows it.
+        let mut queue = filled(vec![older.clone()]);
+        let request = queue.refresh_request(&mine, at(0), FRESH, false).unwrap();
+        queue.apply(
+            request.seq,
+            listed("github.com", Some("author:@me"), vec![newer.clone()]),
+            at(0),
+        );
+        queue.apply(request.seq, QueueEvent::Finished, at(0));
+        assert!(queue.snooze(&key(1), SnoozeUntil::Changed, &clock));
+        assert_eq!(
+            queue.snooze_of(&key(1)).unwrap().end,
+            super::super::SnoozeEnd::Changed {
+                updated_at: newer.updated_at
+            }
+        );
+        assert_eq!(queue.count(&involvement, None), Some(0));
+        assert_eq!(queue.count(&mine, None), Some(0));
+        assert!(!queue.expire_snoozes(at(1)));
+
+        // Snoozed when only the older time was listed, a later listing of the newer one shows
+        // the row again in every view, also in the listing that still has the older time.
+        let mut queue = filled(vec![older.clone()]);
+        assert!(queue.snooze(&key(1), SnoozeUntil::Changed, &clock));
+        assert_eq!(queue.count(&involvement, None), Some(0));
+        let request = queue.refresh_request(&mine, at(1), FRESH, false).unwrap();
+        queue.apply(
+            request.seq,
+            listed("github.com", Some("author:@me"), vec![newer]),
+            at(1),
+        );
+        queue.apply(request.seq, QueueEvent::Finished, at(1));
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [1]);
+        assert_eq!(numbers(&queue.rows(&mine, None)), [1]);
+        assert_eq!(queue.snooze_of(&key(1)), None);
+        assert!(queue.expire_snoozes(at(1)));
+        assert!(queue.snoozes().is_empty());
+    }
+
+    #[test]
+    fn a_repository_found_without_a_clone_is_stepped_over() {
+        let involvement = view("review-requested:@me");
+        let mut items: Vec<QueueItem> = (1..=3)
+            .map(|n| requested("github.com", "acme/app", n))
+            .collect();
+        items.push(requested("github.com", "acme/lib", 4));
+        let mut queue = filled(items);
+        // Newest first: 4, 3, 2, 1. No local join has run.
+        assert_eq!(next(&queue, &involvement, None, None), Some(4));
+        let lib = item("github.com", "acme/lib", 4).key;
+        assert!(queue.note_no_clone(&lib));
+        assert!(!queue.note_no_clone(&lib));
+        assert_eq!(next(&queue, &involvement, None, None), Some(3));
+        assert_eq!(next(&queue, &involvement, None, Some(4)), Some(3));
+        // Every row of that repository, and only those.
+        assert!(queue.note_no_clone(&key(3)));
+        assert_eq!(next(&queue, &involvement, None, None), None);
+        assert!(!queue.note_no_clone(&item("github.com", "other/app", 1).key));
     }
 }

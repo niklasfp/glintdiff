@@ -3,8 +3,10 @@
 //! Every string here is plain text. A title or login a host wrote is text, never Markdown or
 //! markup: [`one_line`] cuts it to a single line before it is shown.
 
+use crate::comment_time::Clock;
 use crate::review_queue::{
-    CiRollup, DiffSize, Known, QueueItem, QueueRow, Reviewer, ThreadCount, viewer_involvement,
+    CiRollup, DiffSize, Known, QueueItem, QueueItemKey, QueueRow, Reviewer, Snooze, SnoozeEnd,
+    SnoozeUntil, ThreadCount, changed_since_opened, viewer_involvement,
 };
 use crate::store::is_bidi_control;
 
@@ -98,8 +100,13 @@ pub fn why_text(item: &QueueItem, viewer: &str) -> String {
     parts.join(" · ")
 }
 
+/// What a row says when its pull request moved on since its review was last opened here
+/// ([`changed_since_opened`]).
+pub const CHANGED_SINCE_OPENED: &str = "changed since you opened it";
+
 /// What the local checkout and review store add: `not cloned`,
-/// `3 of 31 files reviewed · 2 local drafts`, or nothing when there is nothing to say.
+/// `changed since you opened it · 3 of 31 files reviewed · 2 local drafts`, or nothing when
+/// there is nothing to say.
 pub fn local_line(row: &QueueRow) -> Option<String> {
     let Known::Known(local) = &row.local else {
         return None;
@@ -109,6 +116,9 @@ pub fn local_line(row: &QueueRow) -> Option<String> {
     }
 
     let mut parts = Vec::new();
+    if changed_since_opened(row) == Some(true) {
+        parts.push(CHANGED_SINCE_OPENED.to_string());
+    }
     let reviewed = local.reviewed_files;
     if reviewed > 0 {
         let total = row.item.size.map(|size| u64::from(size.changed_files));
@@ -146,6 +156,74 @@ pub fn local_line(row: &QueueRow) -> Option<String> {
     } else {
         Some(parts.join(" · "))
     }
+}
+
+/// How long a row stays snoozed: `snoozed until it changes`, `snoozed until tomorrow`, or
+/// with the time it ends when that is not the coming midnight.
+pub fn snooze_text(snooze: &Snooze, clock: &Clock) -> String {
+    match snooze.end {
+        SnoozeEnd::Changed { .. } => "snoozed until it changes".to_string(),
+        SnoozeEnd::At { at } if at == clock.next_midnight() => "snoozed until tomorrow".to_string(),
+        SnoozeEnd::At { at } => format!("snoozed until {}", clock.time_of_day(at)),
+    }
+}
+
+/// The second line of a row as both apps show it: [`local_line`], then how long the row is
+/// snoozed when it is. `None` when there is nothing to say.
+pub fn second_line(row: &QueueRow, snooze: Option<&Snooze>, clock: &Clock) -> Option<String> {
+    let parts: Vec<String> = local_line(row)
+        .into_iter()
+        .chain(snooze.map(|snooze| snooze_text(snooze, clock)))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// What the status line says once a pull request is snoozed.
+pub fn snoozed_sentence(key: &QueueItemKey, until: SnoozeUntil) -> String {
+    let until = match until {
+        SnoozeUntil::Changed => "until it changes",
+        SnoozeUntil::Tomorrow => "until tomorrow",
+    };
+    format!(
+        "Snoozed {} {until}. It is in the Snoozed view meanwhile; nothing was sent to the host.",
+        one_line(&key.label())
+    )
+}
+
+/// What the status line says once a snoozed pull request is brought back.
+pub fn unsnoozed_sentence(key: &QueueItemKey) -> String {
+    format!("{} is back in its views.", one_line(&key.label()))
+}
+
+/// What the status line says when "Next in Review Queue" finds nothing after `after` in the
+/// view `view_name`: the view is done.
+pub fn nothing_next_sentence(view_name: &str, after: Option<&QueueItemKey>) -> String {
+    let view = clipped_line(view_name, 40);
+    match after {
+        Some(key) => format!(
+            "{view} is done: no pull request with a clone here comes after {}.",
+            one_line(&key.label())
+        ),
+        None => format!("{view} is done: no pull request with a clone here waits in it."),
+    }
+}
+
+/// What the status line says while "Next in Review Queue" opens `key` from `view_name`.
+pub fn next_sentence(view_name: &str, key: &QueueItemKey) -> String {
+    format!(
+        "Next in {}: opening {}…",
+        clipped_line(view_name, 40),
+        one_line(&key.label())
+    )
+}
+
+/// What both apps add to the status line once a review opened from the queue was published:
+/// the key that opens the next pull request of `view_name` (`N`). Nothing opens on its own.
+pub fn published_next_hint(view_name: &str) -> String {
+    format!(
+        "N opens the next pull request in {}.",
+        clipped_line(view_name, 40)
+    )
 }
 
 fn files_word(count: u64) -> &'static str {
@@ -360,5 +438,97 @@ mod tests {
         assert_eq!(one_line("safe\u{202E}txet"), "safe txet");
         assert_eq!(clipped_line("abcdef", 4), "abcd…");
         assert_eq!(clipped_line("abcd", 4), "abcd");
+    }
+
+    #[test]
+    fn the_local_line_leads_with_a_change_since_the_review_was_opened_here() {
+        let mut local = facts();
+        local.last_opened_head = Some("0000000".to_string());
+        assert_eq!(
+            local_line(&row(Known::Known(local.clone()))).as_deref(),
+            Some("changed since you opened it · 3 of 31 files reviewed · 2 local drafts")
+        );
+        local.reviewed_files = 0;
+        local.unpublished_comments = 0;
+        assert_eq!(
+            local_line(&row(Known::Known(local.clone()))).as_deref(),
+            Some("changed since you opened it")
+        );
+        // Opened at the head the host lists, or never opened here: nothing to say.
+        local.last_opened_head = Some("abc123".to_string());
+        assert_eq!(local_line(&row(Known::Known(local.clone()))), None);
+        local.last_opened_head = None;
+        assert_eq!(local_line(&row(Known::Known(local))), None);
+    }
+
+    #[test]
+    fn a_snoozed_row_says_until_when() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 9, 15, 0, 0).unwrap();
+        let clock = Clock::fixed(now);
+        let key = item(None).key;
+        let until_changed = Snooze {
+            key: key.clone(),
+            end: SnoozeEnd::Changed { updated_at: now },
+        };
+        let tomorrow = Snooze {
+            key: key.clone(),
+            end: SnoozeEnd::At {
+                at: clock.next_midnight(),
+            },
+        };
+        assert_eq!(
+            snooze_text(&until_changed, &clock),
+            "snoozed until it changes"
+        );
+        assert_eq!(snooze_text(&tomorrow, &clock), "snoozed until tomorrow");
+        // Read a day later, the same snooze names its time.
+        let later = Clock::fixed(now - chrono::Duration::days(1));
+        assert_eq!(
+            snooze_text(&tomorrow, &later),
+            "snoozed until Thu 10 Dec 00:00"
+        );
+
+        let mut local = facts();
+        local.unpublished_comments = 0;
+        assert_eq!(
+            second_line(&row(Known::Known(local)), Some(&tomorrow), &clock).as_deref(),
+            Some("3 of 31 files reviewed · snoozed until tomorrow")
+        );
+        assert_eq!(
+            second_line(&row(Known::Unknown), Some(&until_changed), &clock).as_deref(),
+            Some("snoozed until it changes")
+        );
+        assert_eq!(second_line(&row(Known::Unknown), None, &clock), None);
+
+        assert_eq!(
+            snoozed_sentence(&key, SnoozeUntil::Tomorrow),
+            "Snoozed acme/app #412 until tomorrow. It is in the Snoozed view meanwhile; nothing \
+             was sent to the host."
+        );
+        assert_eq!(
+            unsnoozed_sentence(&key),
+            "acme/app #412 is back in its views."
+        );
+    }
+
+    #[test]
+    fn next_in_queue_says_where_it_goes_and_when_a_view_is_done() {
+        let key = item(None).key;
+        assert_eq!(
+            next_sentence("Needs review", &key),
+            "Next in Needs review: opening acme/app #412…"
+        );
+        assert_eq!(
+            nothing_next_sentence("Needs review", Some(&key)),
+            "Needs review is done: no pull request with a clone here comes after acme/app #412."
+        );
+        assert_eq!(
+            nothing_next_sentence("Needs review", None),
+            "Needs review is done: no pull request with a clone here waits in it."
+        );
+        assert_eq!(
+            published_next_hint("Needs review"),
+            "N opens the next pull request in Needs review."
+        );
     }
 }

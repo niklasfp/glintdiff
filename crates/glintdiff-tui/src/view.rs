@@ -2216,6 +2216,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               S Save the view with the filter as a view   E Edit the views in Settings",
                 ),
                 Line::raw(
+                    "               z Snooze (until it changes or tomorrow)   u Bring back   N Next in the queue (in a review)",
+                ),
+                Line::raw(
                     " AST Symbols:  Enter Jump to symbol   / Filter the list (fn: struct: by kind)   Esc Clear filter",
                 ),
                 Line::raw(

@@ -317,6 +317,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::StartQueueRun(_)
             | Effect::StartQueueLocal(_)
             | Effect::SaveQueueSnapshot
+            | Effect::SaveQueueSnoozes
             | Effect::FindQueueRepository(_)
             | Effect::StopQueueRuns
             | Effect::TurnQueueOn
@@ -13327,7 +13328,7 @@ mod review_queue {
         SAMPLE_HOST, SAMPLE_LOGIN, SampleQueue, sample_clock, sample_items, sample_queue,
         sample_queue_of,
     };
-    use glintdiff_core::review_queue::{QueueItemKey, QueueView, ReviewQueue};
+    use glintdiff_core::review_queue::{QueueItemKey, QueueView, ReviewQueue, SnoozeUntil};
     use glintdiff_tui::mouse::Hit;
     use glintdiff_tui::queue_picker::{PickerEffect, PickerMsg, QueuePicker};
     use glintdiff_tui::queue_view::{QueueMsg, QueuePanel, no_clone_sentence};
@@ -13468,6 +13469,325 @@ mod review_queue {
             .find(|line| line.contains("acme/web #1203"))
             .unwrap();
         assert!(web.contains('?'), "{web}");
+    }
+
+    /// Whether `effects` would ask a host for anything: a network run of the queue.
+    fn asks_a_host(effects: &[Effect]) -> bool {
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::StartQueueRun(_)))
+    }
+
+    #[test]
+    fn a_row_that_changed_since_it_was_opened_here_says_so() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::LocalFirst));
+        let effects = open(&mut model);
+        assert!(!asks_a_host(&effects), "{effects:?}");
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(
+            screen.contains("changed since you opened it · 3 of 6 files reviewed · 2 local drafts"),
+            "{screen}"
+        );
+        // The two snoozed rows are not in Needs review.
+        assert!(!screen.contains("acme/web #1203"), "{screen}");
+        assert!(!screen.contains("acme/infra #77"), "{screen}");
+        // `local:changed` filters by it, in memory.
+        for ch in "local:changed".chars() {
+            assert!(!asks_a_host(&queue(&mut model, QueueMsg::FilterChar(ch))));
+        }
+        let rows: Vec<String> = model
+            .queue
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.label())
+            .collect();
+        // #398 was never opened here: it stays, marked as not known.
+        assert_eq!(rows, ["acme/app #412", "acme/app #398"]);
+        assert!(model.queue.rows()[1].uncertain);
+    }
+
+    #[test]
+    fn z_snoozes_the_selected_row_and_u_brings_it_back_from_the_snoozed_view() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        assert_eq!(model.queue.selected_key(), Some(row_key("acme/app", 412)));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('z')), &model, 10),
+            Some(Msg::Queue(QueueMsg::Snooze))
+        ));
+        assert!(queue(&mut model, QueueMsg::Snooze).is_empty());
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("Until it changes (c)"), "{screen}");
+        assert!(screen.contains("Until tomorrow (t)"), "{screen}");
+        // While the question is asked its keys are the question's.
+        assert!(matches!(
+            map_key(key(KeyCode::Char('t')), &model, 10),
+            Some(Msg::Queue(QueueMsg::SnoozeUntil(SnoozeUntil::Tomorrow)))
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Esc), &model, 10),
+            Some(Msg::Queue(QueueMsg::SnoozeCancel))
+        ));
+        // Enter takes the answer selected first: until it changes. Kept, never sent.
+        let effects = queue(&mut model, QueueMsg::SnoozeAnswer);
+        assert_eq!(effects, [Effect::SaveQueueSnoozes]);
+        assert!(model.queue.snooze.is_none());
+        let rows: Vec<String> = model
+            .queue
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.label())
+            .collect();
+        assert!(!rows.contains(&"acme/app #412".to_string()), "{rows:?}");
+        assert_eq!(
+            model.queue.said.as_deref(),
+            Some(
+                "Snoozed acme/app #412 until it changes. It is in the Snoozed view meanwhile; \
+                 nothing was sent to the host."
+            )
+        );
+
+        // Esc leaves the question without snoozing.
+        queue(&mut model, QueueMsg::Snooze);
+        assert!(queue(&mut model, QueueMsg::SnoozeCancel).is_empty());
+        assert_eq!(model.queue.rows().len(), 3);
+
+        // The Snoozed view lists it, says until when, and `u` brings it back.
+        let last = model.queue.views.len() - 1;
+        assert_eq!(model.queue.views[last].0.name, "Snoozed");
+        let effects = queue(&mut model, QueueMsg::SelectView(last));
+        assert!(!asks_a_host(&effects), "{effects:?}");
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("Snoozed 1"), "{screen}");
+        assert!(screen.contains("snoozed until it changes"), "{screen}");
+        assert!(screen.contains("u bring back"), "{screen}");
+        assert_eq!(
+            queue(&mut model, QueueMsg::Unsnooze),
+            [Effect::SaveQueueSnoozes]
+        );
+        assert!(model.queue.rows().is_empty());
+        assert_eq!(
+            model.queue.said.as_deref(),
+            Some("acme/app #412 is back in its views.")
+        );
+        queue(&mut model, QueueMsg::SelectView(0));
+        assert_eq!(model.queue.rows().len(), 4);
+    }
+
+    #[test]
+    fn snoozing_until_tomorrow_ends_at_local_midnight() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        queue(&mut model, QueueMsg::Snooze);
+        queue(&mut model, QueueMsg::SnoozeUntil(SnoozeUntil::Tomorrow));
+        assert_eq!(model.queue.rows().len(), 3);
+        // A key press after midnight ends the snooze and keeps the snoozes.
+        model.queue.clock =
+            glintdiff_core::comment_time::Clock::fixed(sample_clock().next_midnight());
+        assert_eq!(
+            queue(&mut model, QueueMsg::MoveDown),
+            [Effect::SaveQueueSnoozes]
+        );
+        assert_eq!(model.queue.rows().len(), 4);
+    }
+
+    #[test]
+    fn after_publishing_n_opens_the_next_row_of_the_view_it_was_opened_from() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        // Enter on acme/app #412: found in this repository, opened here.
+        let workdir = model.context.workdir.clone();
+        let effects = open_row(&mut model, &row_key("acme/app", 412), Some(workdir.clone()));
+        assert!(!asks_a_host(&effects), "{effects:?}");
+        assert_eq!(
+            model.queue.opened.as_ref().map(|opened| opened.key.clone()),
+            Some(row_key("acme/app", 412))
+        );
+        // The review of that pull request is on screen and its review is published.
+        model.target = glintdiff_core::pull_request::PullRequestKey::new("origin", 412)
+            .unwrap()
+            .target();
+        model.overlay = Overlay::None;
+        let effects = update(
+            &mut model,
+            Msg::WorkerReviewPublished {
+                message: "1 comment".to_string(),
+            },
+        );
+        assert!(!asks_a_host(&effects), "{effects:?}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some("Published PR review: 1 comment · N opens the next pull request in Needs review.")
+        );
+        // Nothing opened on its own.
+        assert_eq!(model.overlay, Overlay::None);
+
+        assert!(matches!(
+            map_key(
+                KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+                &model,
+                10
+            ),
+            Some(Msg::NextInReviewQueue)
+        ));
+        // The next row is #1203, the draft whose clone was not looked up: it is looked for.
+        let effects = update(&mut model, Msg::NextInReviewQueue);
+        assert_eq!(
+            effects,
+            [Effect::FindQueueRepository(row_key("acme/web", 1203))]
+        );
+        assert_eq!(model.overlay, Overlay::ReviewQueue);
+        assert_eq!(model.queue.selected_key(), Some(row_key("acme/web", 1203)));
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some("Next in Needs review: opening acme/web #1203…")
+        );
+        // It opens through the same path as Enter, here in another repository.
+        let effects = queue(
+            &mut model,
+            QueueMsg::Found {
+                key: row_key("acme/web", 1203),
+                clone: Some(PathBuf::from("/work/acme-web")),
+                recent: true,
+            },
+        );
+        assert!(!asks_a_host(&effects), "{effects:?}");
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::OpenPullRequest { .. })),
+            "{effects:?}"
+        );
+        assert_eq!(
+            model.queue.opened.as_ref().map(|opened| opened.key.clone()),
+            Some(row_key("acme/web", 1203))
+        );
+    }
+
+    #[test]
+    fn the_empty_snoozed_view_does_not_offer_a_refresh() {
+        let (_dir, mut model) = model_with(queue_on(), ReviewQueue::default());
+        let _ = open(&mut model);
+        let snoozed = model
+            .queue
+            .views
+            .iter()
+            .position(|(_, query)| query.shows_snoozed())
+            .expect("the Snoozed view");
+        let effects = queue(&mut model, QueueMsg::SelectView(snoozed));
+        assert!(!asks_a_host(&effects), "{effects:?}");
+        let screen = render_to_string(&mut model, 140, 36);
+        assert!(
+            screen.contains("No pull request is snoozed. z on a row snoozes it."),
+            "{screen}"
+        );
+        assert!(!screen.contains("r fetches"), "{screen}");
+    }
+
+    #[test]
+    fn n_moves_past_a_row_whose_clone_was_not_found_before_any_local_join() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        model
+            .queue
+            .opened(row_key("acme/app", 412), model.context.workdir.clone());
+        // #1203 comes next; no local join has said whether it has a clone.
+        let effects = update(&mut model, Msg::NextInReviewQueue);
+        assert_eq!(
+            effects,
+            [Effect::FindQueueRepository(row_key("acme/web", 1203))]
+        );
+        let effects = queue(
+            &mut model,
+            QueueMsg::Found {
+                key: row_key("acme/web", 1203),
+                clone: None,
+                recent: true,
+            },
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(
+            model
+                .queue
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("acme/web")),
+            "{:?}",
+            model.queue.notice
+        );
+        // Closed and pressed again, N goes past it instead of looking for the same clone
+        // again.
+        update(&mut model, Msg::OverlayCancel);
+        assert_eq!(model.overlay, Overlay::None);
+        let effects = update(&mut model, Msg::NextInReviewQueue);
+        assert_eq!(
+            effects,
+            [Effect::FindQueueRepository(row_key("acme/app", 398))]
+        );
+        assert_eq!(model.queue.selected_key(), Some(row_key("acme/app", 398)));
+    }
+
+    #[test]
+    fn next_skips_rows_without_a_clone_and_says_when_the_view_is_done() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        // The last row with a clone: after #398 only #77 comes, which has none.
+        model
+            .queue
+            .opened(row_key("acme/app", 398), model.context.workdir.clone());
+        let effects = update(&mut model, Msg::NextInReviewQueue);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(model.overlay, Overlay::None);
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(
+                "Needs review is done: no pull request with a clone here comes after \
+                 acme/app #398."
+            )
+        );
+
+        // With the queue off, N says how to turn it on and asks nothing.
+        let (_dir, mut off) = model_with(AppConfig::default(), sample_queue(SampleQueue::Rows));
+        assert!(update(&mut off, Msg::NextInReviewQueue).is_empty());
+        assert_eq!(
+            off.status_message.as_deref(),
+            Some("The Review Queue is off: Q shows it, and Enter there turns it on.")
+        );
+    }
+
+    #[test]
+    fn the_snoozes_are_kept_apart_from_the_snapshot_and_go_with_the_queue() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = glintdiff_core::config_paths::ConfigPaths::from_env(
+            &glintdiff_core::config_paths::PathEnv {
+                platform: glintdiff_core::config_paths::Platform::Unix,
+                xdg_config_home: Some(home.path().join("config").into()),
+                xdg_state_home: Some(home.path().join("state").into()),
+                ..Default::default()
+            },
+        );
+        let mut queue = sample_queue(SampleQueue::Rows);
+        queue.snooze(
+            &row_key("acme/app", 412),
+            SnoozeUntil::Changed,
+            &sample_clock(),
+        );
+        queue.save(paths.review_queue_file().unwrap()).unwrap();
+        queue
+            .save_snoozes(
+                paths.review_queue_snooze_file().unwrap(),
+                sample_clock().now(),
+            )
+            .unwrap();
+        let snapshot = std::fs::read_to_string(paths.review_queue_file().unwrap()).unwrap();
+        assert!(!snapshot.contains("snooze"), "{snapshot}");
+
+        // Turning the queue off in Settings deletes both.
+        let dir = setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut model = AppModel::from_workspace(&ws, queue_on(), None).unwrap();
+        model.config_paths = paths.clone();
+        model.save_config(&AppConfig::default());
+        assert!(!paths.review_queue_file().unwrap().exists());
+        assert!(!paths.review_queue_snooze_file().unwrap().exists());
     }
 
     #[test]
@@ -14108,6 +14428,10 @@ query = "in:queue local:drafts"
 [[review_queue.views]]
 name = "Security"
 query = "org:acme label:security"
+
+[[review_queue.views]]
+name = "Snoozed"
+query = "is:snoozed"
 "#;
 
     fn open_views_settings(model: &mut AppModel) {
@@ -14147,7 +14471,7 @@ query = "org:acme label:security"
 
         // Add: the name, then a query that cannot be read keeps the prompt open with the
         // parser's sentence, and the term it is about is marked.
-        for _ in 0..5 {
+        for _ in 0..6 {
             let _ = update(&mut model, Msg::MoveDown);
         }
         let _ = update(&mut model, Msg::OverlayConfirm);
@@ -14181,11 +14505,12 @@ query = "org:acme label:security"
         let _ = update(&mut model, Msg::OverlayConfirm);
         let st = settings_state(&model);
         assert!(st.editing.is_none());
-        assert_eq!(st.draft.review_queue.views.len(), 6);
-        assert_eq!(st.field_index, 5);
+        assert_eq!(st.draft.review_queue.views.len(), 7);
+        assert_eq!(st.field_index, 6);
         assert!(st.dirty);
 
-        // K moves it above Mine; d on Mine removes it.
+        // K twice moves it above Snoozed and Mine; d on Mine removes it.
+        let _ = update(&mut model, Msg::SettingsMoveItemUp);
         let _ = update(&mut model, Msg::SettingsMoveItemUp);
         assert_eq!(settings_state(&model).field_index, 4);
         let _ = update(&mut model, Msg::MoveDown);
@@ -14226,7 +14551,8 @@ query = "org:acme label:security"
                 "Re-review",
                 "No open threads",
                 "Has local drafts",
-                "Security"
+                "Security",
+                "Snoozed"
             ]
         );
     }
@@ -14276,7 +14602,7 @@ query = "org:acme label:security"
         // `d` removes only a view: the footer offers it on a view's row, not on Add.
         let screen = render_to_string(&mut model, 160, 48);
         assert!(screen.contains("[d: Remove view]"), "{screen}");
-        for _ in 0..5 {
+        for _ in 0..6 {
             let _ = update(&mut model, Msg::MoveDown);
         }
         let screen = render_to_string(&mut model, 160, 48);
@@ -14289,8 +14615,26 @@ query = "org:acme label:security"
         let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
         let _ = open(&mut model);
         let screen = render_to_string(&mut model, 100, 30);
-        assert!(screen.contains("S save · E views"), "{screen}");
+        assert!(screen.contains("S save · E views · z snooze"), "{screen}");
         assert!(screen.contains("r: refresh · Esc: close"), "{screen}");
+        // The Snoozed view offers u in its place, and still fits.
+        let snoozed = model
+            .queue
+            .views
+            .iter()
+            .position(|(_, query)| query.shows_snoozed())
+            .expect("the Snoozed view");
+        let _ = queue(&mut model, QueueMsg::SelectView(snoozed));
+        let screen = render_to_string(&mut model, 100, 30);
+        assert!(screen.contains("E views · u back"), "{screen}");
+        // The tabs do not all fit: the line starts late enough to show the chosen one.
+        assert!(screen.contains("‹"), "{screen}");
+        assert!(screen.contains("Snoozed 0"), "{screen}");
+        assert!(screen.contains("r: refresh · Esc: close"), "{screen}");
+        // Wide enough, every key is said in full.
+        let screen = render_to_string(&mut model, 140, 30);
+        assert!(screen.contains("↑↓ move"), "{screen}");
+        assert!(screen.contains("u bring back"), "{screen}");
     }
 
     #[test]
@@ -14367,7 +14711,7 @@ query = "org:acme label:security"
             let _ = update(&mut model, Msg::MoveDown);
         }
         let _ = update(&mut model, Msg::SettingsResetField);
-        assert_eq!(settings_state(&model).draft.review_queue.views.len(), 4);
+        assert_eq!(settings_state(&model).draft.review_queue.views.len(), 5);
         let effects = update(&mut model, Msg::SettingsSave);
         assert!(effects.contains(&Effect::SaveQueueSnapshot), "{effects:?}");
 
@@ -14455,7 +14799,7 @@ query = "org:acme label:security"
             .map(|row| row.row.item.key.clone())
             .collect();
         assert_eq!(rows, shown);
-        assert_eq!(model.config.review_queue.views.len(), 6);
+        assert_eq!(model.config.review_queue.views.len(), 7);
         let saved = paths.load().unwrap();
         assert_eq!(saved.review_queue.views, model.config.review_queue.views);
         let screen = render_to_string(&mut model, 160, 40);

@@ -411,6 +411,8 @@ pub enum PaletteAction {
     ShowReviewQueue,
     /// Ask the hosts for the Review Queue again.
     RefreshReviewQueue,
+    /// Open the next pull request of the Review Queue (`N`).
+    NextInReviewQueue,
     /// Go to Definition (`gd`) from the cursor line.
     GoToDefinition,
     /// Peek Definition (`K`) from the cursor line.
@@ -2400,6 +2402,11 @@ impl AppState {
                 Some("r on Home".to_string()),
                 PaletteAction::RefreshReviewQueue,
             ));
+            file.push((
+                "Next in Review Queue".to_string(),
+                Some("N".to_string()),
+                PaletteAction::NextInReviewQueue,
+            ));
         }
         for (label, hint, action) in file {
             let matches = |text: &str| text.to_ascii_lowercase().contains(&q);
@@ -2548,6 +2555,7 @@ impl AppState {
             }
             PaletteAction::ShowReviewQueue => self.show_review_queue(),
             PaletteAction::RefreshReviewQueue => self.refresh_review_queue_on_home(),
+            PaletteAction::NextInReviewQueue => self.next_in_review_queue(),
             PaletteAction::GoToDefinition => {
                 if self.acts_on_drawn_rows() {
                     self.trigger_code_nav_at_cursor(false, None);
@@ -3403,6 +3411,14 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.move_to_hunk(true, tx);
                 true
             }
+            "N" => {
+                s.next_in_review_queue();
+                if s.open_pr.open {
+                    tx.focus_when_shown(OPEN_PR_INPUT_KEY, false);
+                    s.pending_focus = None;
+                }
+                true
+            }
             "p" => {
                 s.move_to_hunk(false, tx);
                 true
@@ -3663,11 +3679,30 @@ pub const HOME_QUEUE_SIGNED_OUT_SCENE: &str = "home-review-queue-signed-out";
 /// The scene of the Review Queue asking for the name of the view Save as view keeps: the
 /// chosen view with the filter line.
 pub const HOME_QUEUE_SAVE_VIEW_SCENE: &str = "home-review-queue-save-view";
+/// The scene of the Review Queue with what only this machine knows: a pull request that
+/// changed since its review was opened here, and two snoozed ones out of the view.
+pub const HOME_QUEUE_LOCAL_FIRST_SCENE: &str = "home-review-queue-local-first";
+
+/// The scene of the question how long to snooze a row.
+pub const HOME_QUEUE_SNOOZE_SCENE: &str = "home-review-queue-snooze";
+
+/// The scene of the Snoozed view, whose rows offer Bring back.
+pub const HOME_QUEUE_SNOOZED_SCENE: &str = "home-review-queue-snoozed";
+
+/// The scene of a review opened from the Review Queue just after it was published: the status
+/// line names the key that opens the next pull request.
+pub const REVIEW_QUEUE_NEXT_SCENE: &str = "review-queue-next";
 
 /// The start page with the made-up repositories of its scenes and the Review Queue of `scene`,
 /// or the card that turns it on for `None`. Read against the scenes' fixed clock.
 fn review_queue_scene(s: &mut AppState, scene: Option<review_queue_ui::QueueScene>) {
-    s.clock = glintdiff_core::comment_time::sample_clock();
+    // Core's sample of what only this machine knows is read against its own clock: its
+    // snoozes end at that clock's midnight.
+    s.clock = if scene == Some(review_queue_ui::QueueScene::LocalFirst) {
+        glintdiff_core::review_queue::sample::sample_clock()
+    } else {
+        glintdiff_core::comment_time::sample_clock()
+    };
     s.start_page_scene(true);
     let Some(scene) = scene else {
         return;
@@ -4489,6 +4524,21 @@ pub const SCENES: &[SceneDef] = &[
         }
         s.settings.sync_draft_from_text_edits();
     }),
+    (REVIEW_QUEUE_NEXT_SCENE, |s| {
+        // The status line a publish leaves while the review on screen is the pull request
+        // last opened from the queue (`AppState::next_in_queue_view`): the scenes review a
+        // branch, not a fetched pull request, so the line is written as that answer writes it.
+        s.clock = glintdiff_core::review_queue::sample::sample_clock();
+        s.review_queue_scene(true, |queue| {
+            *queue = glintdiff_core::review_queue::sample::sample_queue(
+                glintdiff_core::review_queue::sample::SampleQueue::LocalFirst,
+            );
+        });
+        s.status_message = Some(format!(
+            "Published PR review: 2 comments · {}",
+            glintdiff_core::review_queue::text::published_next_hint("Needs review")
+        ));
+    }),
     // What a start from Finder or an application menu shows. These close the review, so no
     // other scene can follow one in the same run.
     (CRASH_NOTICE_SCENE, |s| s.crash_scene(false)),
@@ -4504,6 +4554,27 @@ pub const SCENES: &[SceneDef] = &[
     }),
     (HOME_QUEUE_RATE_LIMITED_SCENE, |s| {
         review_queue_scene(s, Some(review_queue_ui::QueueScene::RateLimited));
+    }),
+    (HOME_QUEUE_LOCAL_FIRST_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
+    }),
+    (HOME_QUEUE_SNOOZE_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
+        if let Some(key) = s.queue.rows().first().map(|r| r.row.item.key.clone()) {
+            s.ask_snooze_review_queue_row(&key);
+        }
+    }),
+    (HOME_QUEUE_SNOOZED_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
+        if let Some(at) = s
+            .queue
+            .views()
+            .iter()
+            .position(|(_, query)| query.shows_snoozed())
+        {
+            s.select_review_queue_view(at);
+        }
+        s.set_start_cursor(start_ui::StartRow::Queue(0));
     }),
     (HOME_QUEUE_SIGNED_OUT_SCENE, |s| {
         review_queue_scene(s, Some(review_queue_ui::QueueScene::SignedOut));

@@ -167,6 +167,28 @@ impl Clock {
             Self::Fixed { now, offset } => time_of_day(at, *now, offset),
         }
     }
+
+    /// [`next_midnight`] for this clock: the start of tomorrow where the clock is.
+    pub fn next_midnight(&self) -> DateTime<Utc> {
+        match self {
+            Self::System => next_midnight(Utc::now(), &Local),
+            Self::Fixed { now, offset } => next_midnight(*now, offset),
+        }
+    }
+}
+
+/// The first instant of the day after `now`'s in `tz`. Where that day does not start at 00:00
+/// (a change of clocks at midnight), the first time it has is taken; a day that cannot be
+/// placed at all ends 24 hours after `now`.
+pub fn next_midnight<Tz: TimeZone>(now: DateTime<Utc>, tz: &Tz) -> DateTime<Utc> {
+    let fallback = now + chrono::Duration::days(1);
+    let Some(tomorrow) = now.with_timezone(tz).date_naive().succ_opt() else {
+        return fallback;
+    };
+    (0..=3)
+        .filter_map(|hour| tomorrow.and_hms_opt(hour, 0, 0))
+        .find_map(|start| tz.from_local_datetime(&start).earliest())
+        .map_or(fallback, |start| start.with_timezone(&Utc))
 }
 
 /// `at` as a time to wait for, in `tz`: "14:32" on the day of `now` in `tz`, and with its day
@@ -293,6 +315,27 @@ mod tests {
         assert_eq!(
             card_tooltip(created, Some(utc("2026-12-05T11:55:00Z")), &Utc),
             "Written Thu, Dec 3, 2026 at 09:00\nEdited Sat, Dec 5, 2026 at 11:55"
+        );
+    }
+
+    #[test]
+    fn the_next_midnight_is_the_start_of_tomorrow_where_the_clock_is() {
+        let now = utc("2026-12-09T22:30:00Z");
+        assert_eq!(next_midnight(now, &Utc), utc("2026-12-10T00:00:00Z"));
+        // Two hours east it is already the 10th: tomorrow is the 11th there.
+        let east = FixedOffset::east_opt(2 * 3600).unwrap();
+        assert_eq!(next_midnight(now, &east), utc("2026-12-10T22:00:00Z"));
+        let west = FixedOffset::west_opt(5 * 3600).unwrap();
+        assert_eq!(next_midnight(now, &west), utc("2026-12-10T05:00:00Z"));
+        assert_eq!(
+            Clock::Fixed { now, offset: east }.next_midnight(),
+            utc("2026-12-10T22:00:00Z")
+        );
+        // Exactly at midnight, tomorrow is a whole day away.
+        let midnight = utc("2026-12-10T00:00:00Z");
+        assert_eq!(
+            Clock::fixed(midnight).next_midnight(),
+            utc("2026-12-11T00:00:00Z")
         );
     }
 }
