@@ -314,6 +314,12 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::AssistantSend { .. }
             | Effect::AssistantCancel
             | Effect::AssistantClear
+            | Effect::StartQueueRun(_)
+            | Effect::StartQueueLocal(_)
+            | Effect::SaveQueueSnapshot
+            | Effect::FindQueueRepository(_)
+            | Effect::StopQueueRuns
+            | Effect::TurnQueueOn
             | Effect::Quit => {}
         }
     }
@@ -2171,8 +2177,9 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     model.diff_scroll = 2;
 
     let _ = update(&mut model, Msg::OpenSettings);
-    // Move past the 4 Theme & Window rows to the first row of the Fonts subsection.
-    for _ in 0..4 {
+    // Move past the 6 Theme & Window rows (the window, then the Review Queue) to the first row
+    // of the Fonts subsection.
+    for _ in 0..6 {
         let _ = update(&mut model, Msg::MoveDown);
     }
     let screen = render_to_string(&mut model, 150, 38);
@@ -2736,7 +2743,7 @@ fn settings_can_turn_off_the_desktop_apps_recent_repositories() {
     let before = render_to_string(&mut model, 150, 36);
     assert!(
         before.contains("Remember recent repositories")
-            && before.contains("desktop app: start page and Open Recent"),
+            && before.contains("start page, Open Recent, Review Queue clones"),
         "{before}"
     );
     let _ = update(&mut model, Msg::OverlayConfirm);
@@ -2896,6 +2903,39 @@ fn settings_overlay_validates_raw_secret_and_emits_save_config_effect() {
     assert_eq!(saved.github.token_env.as_deref(), Some("GITHUB_TOKEN"));
 }
 
+#[test]
+fn the_review_queue_rows_are_in_appearance_as_in_the_desktop_app() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    // Rows 4 and 5 of Appearance, after the window's four.
+    for _ in 0..4 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let screen = render_to_string(&mut model, 150, 38);
+    let body = settings_body_lines(&screen);
+    let heading = body
+        .iter()
+        .position(|line| line.starts_with("   Review Queue  Open pull requests"))
+        .unwrap_or_else(|| panic!("a Review Queue heading in Appearance:\n{screen}"));
+    assert!(body[heading + 1].starts_with(" ▸ Review Queue"), "{screen}");
+    assert!(body[heading + 2].contains("Refresh after"), "{screen}");
+
+    // Enter toggles the switch; → on the next row steps the interval. Both count in Appearance.
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveRight);
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("Settings stays open");
+    };
+    assert!(st.draft.review_queue.enabled);
+    assert_eq!(st.draft.review_queue.refresh_after_minutes, 6);
+    let screen = render_to_string(&mut model, 150, 38);
+    assert!(screen.contains(" Appearance ✱2 "), "{screen}");
+    assert!(screen.contains("Providers   Patterns"), "{screen}");
+}
+
 fn review_queue_problem_config() -> AppConfig {
     let mut config = AppConfig::default();
     config.review_queue.refresh_after_minutes = 0;
@@ -2915,10 +2955,11 @@ fn a_review_queue_problem_does_not_block_settings_save() {
     model.config_paths = ConfigPaths::for_file(&cfg_path);
     let _ = update(&mut model, Msg::OpenSettings);
 
-    // The footer offers Save and names no blocking validation error.
+    // The footer offers Save and names no blocking validation error. The refresh age differs
+    // from its default, which Settings counts as a modified row.
     let screen = render_to_string(&mut model, 150, 36);
     assert!(!screen.contains("✗ Validation"), "{screen}");
-    assert!(screen.contains("0 modified · 0 unsaved"), "{screen}");
+    assert!(screen.contains("1 modified · 0 unsaved"), "{screen}");
     assert!(screen.contains("Nothing to save"), "{screen}");
 
     let effects = update(&mut model, Msg::SettingsSave);
@@ -3371,8 +3412,8 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     cfg.github.host = Some("ghe.example.com".to_string());
     let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
-    // Move past the 4 Theme & Window rows to Code font.
-    for _ in 0..4 {
+    // Move past the 6 Theme & Window rows (the window, then the Review Queue) to Code font.
+    for _ in 0..6 {
         let _ = update(&mut model, Msg::MoveDown);
     }
     let screen = render_to_string(&mut model, 150, 38);
@@ -6481,7 +6522,13 @@ fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
     }
     let effects = update(&mut model, Msg::OverlayConfirm);
     let reference: PullRequestRef = "acme/app#7".parse().unwrap();
-    assert_eq!(effects, [Effect::OpenPullRequest { reference }]);
+    assert_eq!(
+        effects,
+        [Effect::OpenPullRequest {
+            reference,
+            repository: None,
+        }]
+    );
     let screen = render_to_string(&mut model, 130, 30);
     assert!(screen.contains("Open pull request (Esc: stop)"), "{screen}");
     assert!(
@@ -6580,6 +6627,7 @@ fn an_opened_pull_request_switches_the_review() {
         [Effect::SwitchReview {
             target: key.target(),
             notice: Some("Reviewing PR #7 from a fork: feat: saturating add [open]".into()),
+            repository: None,
         }]
     );
     assert_eq!(model.overlay, Overlay::None);
@@ -6665,6 +6713,7 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
         [Effect::SwitchReview {
             target: DiffTarget::BranchAndWorkingTree,
             notice: None,
+            repository: None,
         }]
     );
     assert_eq!(
@@ -6710,6 +6759,18 @@ fn the_help_overlay_lists_the_open_pull_request_key() {
     let help = render_to_string(&mut model, 150, 40);
     assert!(
         help.contains("# Open a pull request by number or URL (reviewed without checking it out)"),
+        "{help}"
+    );
+    // The queue's own keys are listed with the key that opens it.
+    assert!(
+        help.contains(
+            "Review Queue: Q Open   j/k Move   Ctrl-d/u Page   [ ] View   f Filter   r Refresh"
+        ),
+        "{help}"
+    );
+    // The last group of keys still fits.
+    assert!(
+        help.contains("Comment labels: Enter Rename / add"),
         "{help}"
     );
 }
@@ -11501,7 +11562,7 @@ fn a_click_on_a_settings_row_selects_it_and_a_second_toggles_it() {
 
     let code_font = cell_of(&screen, "Code font ", None);
     let _ = click(&mut model, code_font);
-    assert_eq!(settings(&model).0, 4);
+    assert_eq!(settings(&model).0, 6);
     let _ = click(&mut model, code_font);
     let Overlay::Settings(st) = &model.overlay else {
         panic!("Settings stays open");
@@ -13246,4 +13307,772 @@ fn a_preview_hides_the_published_cards_from_the_keys_of_the_diff() {
         model.overlay,
         Overlay::ThreadActionConfirm { .. }
     ));
+}
+
+// -------------------------------------------------------------------------------------------
+// The Review Queue
+// -------------------------------------------------------------------------------------------
+
+mod review_queue {
+    use std::path::PathBuf;
+
+    use glintdiff_core::config::ReviewQueueConfig;
+    use glintdiff_core::review_queue::run::QueueEvent;
+    use glintdiff_core::review_queue::sample::{
+        SAMPLE_HOST, SAMPLE_LOGIN, SampleQueue, sample_clock, sample_items, sample_queue,
+        sample_queue_of,
+    };
+    use glintdiff_core::review_queue::{QueueItemKey, QueueView, ReviewQueue};
+    use glintdiff_tui::mouse::Hit;
+    use glintdiff_tui::queue_picker::{PickerEffect, PickerMsg, QueuePicker};
+    use glintdiff_tui::queue_view::{QueueMsg, QueuePanel, no_clone_sentence};
+    use glintdiff_tui::runtime::map_key;
+
+    use super::*;
+
+    fn queue_on() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.review_queue.enabled = true;
+        config
+    }
+
+    /// A review of the test repository whose queue holds `queue`, drawn against the sample
+    /// clock.
+    fn model_with(config: AppConfig, queue: ReviewQueue) -> (tempfile::TempDir, AppModel) {
+        let dir = setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+        model.queue = QueuePanel::new(queue, &model.config.review_queue);
+        model.queue.clock = sample_clock();
+        (dir, model)
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn row_key(repo: &str, number: u64) -> QueueItemKey {
+        QueueItemKey {
+            host: SAMPLE_HOST.to_string(),
+            repo_path: repo.to_string(),
+            number,
+        }
+    }
+
+    /// Opens the overlay and returns what opening it asked for.
+    fn open(model: &mut AppModel) -> Vec<Effect> {
+        update(model, Msg::OpenReviewQueue)
+    }
+
+    fn queue(model: &mut AppModel, msg: QueueMsg) -> Vec<Effect> {
+        update(model, Msg::Queue(msg))
+    }
+
+    /// Enter on the row of `key` and the clone search's answer `clone`.
+    fn open_row(model: &mut AppModel, key: &QueueItemKey, clone: Option<PathBuf>) -> Vec<Effect> {
+        let at = model
+            .queue
+            .rows()
+            .iter()
+            .position(|row| &row.row.item.key == key)
+            .expect("the row is shown");
+        model.queue.cursor = at;
+        assert_eq!(
+            queue(model, QueueMsg::Activate),
+            [Effect::FindQueueRepository(key.clone())]
+        );
+        queue(
+            model,
+            QueueMsg::Found {
+                key: key.clone(),
+                clone,
+                recent: true,
+            },
+        )
+    }
+
+    #[test]
+    fn shift_q_opens_the_review_queue_and_its_keys_go_to_the_panel() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let msg = map_key(
+            KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT),
+            &model,
+            10,
+        );
+        assert!(matches!(msg, Some(Msg::OpenReviewQueue)), "{msg:?}");
+        let _ = open(&mut model);
+        assert_eq!(model.overlay, Overlay::ReviewQueue);
+        assert!(matches!(
+            map_key(key(KeyCode::Char(']')), &model, 10),
+            Some(Msg::Queue(QueueMsg::NextView))
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('r')), &model, 10),
+            Some(Msg::Queue(QueueMsg::Refresh))
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('/')), &model, 10),
+            Some(Msg::Queue(QueueMsg::FilterFocus))
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Esc), &model, 10),
+            Some(Msg::Queue(QueueMsg::Close))
+        ));
+        assert!(matches!(
+            map_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &model,
+                10
+            ),
+            Some(Msg::Quit)
+        ));
+    }
+
+    #[test]
+    fn the_overlay_draws_rows_with_known_unknown_and_local_facts() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let effects = open(&mut model);
+        // The listing is 4 minutes old and refreshes after 5: only the local join runs.
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::StartQueueLocal(_))),
+            "{effects:?}"
+        );
+        let screen = render_to_string(&mut model, 160, 40);
+        for text in [
+            "Review Queue",
+            "@niklas",
+            "Needs review",
+            "acme/app #412",
+            "Fix token refresh race",
+            "@maria",
+            "3 of 6 files reviewed · 2 local drafts",
+            "acme/web #1203",
+            "New onboarding flow",
+            "acme/infra #77",
+            "not cloned",
+        ] {
+            assert!(screen.contains(text), "{text:?} missing:\n{screen}");
+        }
+        // The draft row is uncertain in this view and stays visible, marked.
+        let web = screen
+            .lines()
+            .find(|line| line.contains("acme/web #1203"))
+            .unwrap();
+        assert!(web.contains('?'), "{web}");
+    }
+
+    #[test]
+    fn with_the_queue_off_opening_asks_nothing_and_enter_turns_it_on() {
+        let (_dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        assert!(open(&mut model).is_empty());
+        let screen = render_to_string(&mut model, 140, 36);
+        assert!(screen.contains("The Review Queue is off."), "{screen}");
+        assert!(
+            screen.contains("Nothing is asked before you turn it on."),
+            "{screen}"
+        );
+
+        // Enter asks the settings file first; the queue is on once that has answered.
+        let effects = queue(&mut model, QueueMsg::Activate);
+        assert_eq!(effects, [Effect::TurnQueueOn]);
+        assert!(!model.config.review_queue.enabled);
+        let effects = update(
+            &mut model,
+            Msg::QueueTurnedOn(Ok("Settings saved.".to_string())),
+        );
+        assert!(model.config.review_queue.enabled);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::StartQueueRun(_))),
+            "{effects:?}"
+        );
+    }
+
+    /// The cell where `text` starts on the screen `screen`.
+    fn cell_of(screen: &str, text: &str) -> (u16, u16) {
+        screen
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let at = line.find(text)?;
+                Some((line[..at].chars().count() as u16, row as u16))
+            })
+            .unwrap_or_else(|| panic!("{text:?} is not drawn:\n{screen}"))
+    }
+
+    #[test]
+    fn only_enter_or_its_footer_action_turns_the_queue_on_not_a_click_on_the_card() {
+        let (_dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        let _ = open(&mut model);
+        let screen = render_to_string(&mut model, 140, 36);
+        for text in [
+            "The Review Queue is off.",
+            "Nothing is asked before",
+            "Enter turns it on.",
+        ] {
+            let (column, row) = cell_of(&screen, text);
+            let effects = update(&mut model, Msg::Click { column, row });
+            assert!(effects.is_empty(), "a click on {text:?}: {effects:?}");
+            assert!(!model.config.review_queue.enabled);
+            assert_eq!(model.overlay, Overlay::ReviewQueue);
+        }
+        let (column, row) = cell_of(&screen, "Enter: turn the queue on");
+        let effects = update(&mut model, Msg::Click { column, row });
+        assert_eq!(effects, [Effect::TurnQueueOn]);
+    }
+
+    #[test]
+    fn while_the_queue_is_off_only_enter_esc_and_q_mean_anything() {
+        let (_dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        let _ = open(&mut model);
+        for code in [
+            KeyCode::Char('f'),
+            KeyCode::Char('/'),
+            KeyCode::Char('r'),
+            KeyCode::Char('j'),
+            KeyCode::Char(']'),
+            KeyCode::Tab,
+            KeyCode::PageDown,
+        ] {
+            assert!(map_key(key(code), &model, 10).is_none(), "{code:?}");
+        }
+        // `f` opened no filter field.
+        assert!(!model.queue.filter_editing);
+        assert!(matches!(
+            map_key(key(KeyCode::Enter), &model, 10),
+            Some(Msg::Queue(QueueMsg::Activate))
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Esc), &model, 10),
+            Some(Msg::Queue(QueueMsg::Close))
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('q')), &model, 10),
+            Some(Msg::Queue(QueueMsg::Close))
+        ));
+        let effects = queue(&mut model, QueueMsg::Activate);
+        assert_eq!(effects, [Effect::TurnQueueOn]);
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_keeps_the_queue_off_and_says_why() {
+        let (_dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        let _ = open(&mut model);
+        let _ = queue(&mut model, QueueMsg::Activate);
+        let sentence = "The Review Queue stays off: ~/.config/glintdiff/config.toml cannot be \
+                        read, and turning the queue on would overwrite it. Correct the file, \
+                        then turn the queue on again. (expected `=`)";
+        let effects = update(&mut model, Msg::QueueTurnedOn(Err(sentence.to_string())));
+        assert!(effects.is_empty(), "no run starts: {effects:?}");
+        assert!(!model.config.review_queue.enabled);
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("The Review Queue is off."), "{screen}");
+        assert!(screen.contains("The Review Queue stays off:"), "{screen}");
+        assert!(screen.contains("config.toml cannot be"), "{screen}");
+    }
+
+    #[test]
+    fn with_the_queue_on_opening_starts_one_run() {
+        let (_dir, mut model) = model_with(queue_on(), ReviewQueue::default());
+        let effects = open(&mut model);
+        let runs: Vec<_> = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::StartQueueRun(_)))
+            .collect();
+        assert_eq!(runs.len(), 1, "{effects:?}");
+        // Opening it again while the run is on its way asks for nothing more.
+        let _ = queue(&mut model, QueueMsg::Close);
+        let effects = open(&mut model);
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::StartQueueRun(_)))
+                .count(),
+            1,
+            "a run dropped before its end does not count as an attempt: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn selecting_a_view_requests_only_what_the_view_needs() {
+        let mut config = queue_on();
+        config.review_queue = ReviewQueueConfig {
+            views: vec![
+                QueueView {
+                    name: "Needs review".into(),
+                    query: "review-requested:@me".into(),
+                },
+                QueueView {
+                    name: "Bugs".into(),
+                    query: "repo:acme/app label:bug".into(),
+                },
+            ],
+            ..config.review_queue
+        };
+        let (_dir, mut model) = model_with(config, ReviewQueue::default());
+        let effects = open(&mut model);
+        let Some(Effect::StartQueueRun(first)) = effects
+            .into_iter()
+            .find(|effect| matches!(effect, Effect::StartQueueRun(_)))
+        else {
+            panic!("opening asks for the first view");
+        };
+        assert!(first.involvement);
+        assert!(first.searches.is_empty());
+        let _ = queue(
+            &mut model,
+            QueueMsg::Event {
+                seq: first.seq,
+                event: Box::new(QueueEvent::Finished),
+            },
+        );
+
+        let effects = queue(&mut model, QueueMsg::NextView);
+        let [Effect::StartQueueRun(second)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        assert!(!second.involvement, "the involvement listing is fresh");
+        assert_eq!(second.searches.len(), 1);
+        assert_eq!(second.searches[0].0, "repo:acme/app label:bug");
+        // Back to a view whose listing is fresh: nothing is asked.
+        let _ = queue(
+            &mut model,
+            QueueMsg::Event {
+                seq: second.seq,
+                event: Box::new(QueueEvent::Finished),
+            },
+        );
+        assert!(queue(&mut model, QueueMsg::PrevView).is_empty());
+        // `r` asks again however fresh it is.
+        assert!(matches!(
+            queue(&mut model, QueueMsg::Refresh).as_slice(),
+            [Effect::StartQueueRun(_)]
+        ));
+    }
+
+    #[test]
+    fn events_of_a_dropped_run_change_nothing() {
+        let (_dir, mut model) = model_with(queue_on(), ReviewQueue::default());
+        let Some(Effect::StartQueueRun(request)) = open(&mut model)
+            .into_iter()
+            .find(|effect| matches!(effect, Effect::StartQueueRun(_)))
+        else {
+            panic!("opening starts a run");
+        };
+        let effects = queue(&mut model, QueueMsg::Close);
+        assert!(effects.contains(&Effect::StopQueueRuns), "{effects:?}");
+        assert_eq!(model.overlay, Overlay::None);
+
+        // What the dropped run had sent before it stopped arrives late.
+        let changed = queue(
+            &mut model,
+            QueueMsg::Event {
+                seq: request.seq,
+                event: Box::new(QueueEvent::Listed {
+                    host: SAMPLE_HOST.into(),
+                    login: SAMPLE_LOGIN.into(),
+                    search: None,
+                    items: sample_items(),
+                    truncated: false,
+                }),
+            },
+        );
+        assert!(changed.is_empty());
+        assert!(model.queue.rows().is_empty());
+        let _ = open(&mut model);
+        assert!(model.queue.rows().is_empty());
+    }
+
+    #[test]
+    fn a_row_of_the_open_repository_takes_the_open_pull_request_path() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        let here = model.context.workdir.clone();
+        let key = row_key("acme/app", 412);
+        let effects = open_row(&mut model, &key, Some(here));
+        assert_eq!(
+            effects,
+            [
+                Effect::StopQueueRuns,
+                Effect::OpenPullRequest {
+                    reference: key.reference(),
+                    repository: None,
+                },
+            ]
+        );
+        assert!(matches!(
+            model.overlay,
+            Overlay::OpenPullRequest {
+                fetching: Some(_),
+                repository: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_row_of_another_repository_is_fetched_there_and_switches_to_it() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        let elsewhere = PathBuf::from("/work/acme-app");
+        let key = row_key("acme/app", 412);
+        let effects = open_row(&mut model, &key, Some(elsewhere.clone()));
+        assert_eq!(
+            effects,
+            [
+                Effect::StopQueueRuns,
+                Effect::OpenPullRequest {
+                    reference: key.reference(),
+                    repository: Some(elsewhere.clone()),
+                },
+            ]
+        );
+
+        let pr_key = PullRequestKey::new("origin", 412).unwrap();
+        let opened = OpenedPullRequest {
+            key: pr_key.clone(),
+            target: pr_key.target(),
+            pull_request: pull_request_info(),
+            head_oid: "0".repeat(40),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        let effects = update(&mut model, Msg::PullRequestOpened(Box::new(Ok(opened))));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::SwitchReview { repository: Some(path), .. }] if *path == elsewhere
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn unsaved_text_is_asked_about_and_staying_changes_nothing() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        model.assistant.busy = true;
+        let elsewhere = PathBuf::from("/work/acme-app");
+        let key = row_key("acme/app", 412);
+        assert!(open_row(&mut model, &key, Some(elsewhere.clone())).is_empty());
+        let screen = render_to_string(&mut model, 140, 36);
+        assert!(screen.contains("Open another repository?"), "{screen}");
+        assert!(
+            screen.contains("The answer the assistant is still writing"),
+            "{screen}"
+        );
+
+        // Enter presses "Stay", the answer it starts on.
+        assert!(queue(&mut model, QueueMsg::ConfirmAnswer).is_empty());
+        assert_eq!(model.overlay, Overlay::ReviewQueue);
+        assert!(model.queue.confirm.is_none());
+        assert!(model.assistant.busy);
+        assert_eq!(model.target, DiffTarget::BranchAndWorkingTree);
+
+        // Asked again, "Discard and open" opens it.
+        assert!(open_row(&mut model, &key, Some(elsewhere.clone())).is_empty());
+        assert!(queue(&mut model, QueueMsg::ConfirmToggle).is_empty());
+        let effects = queue(&mut model, QueueMsg::ConfirmAnswer);
+        assert!(
+            effects.contains(&Effect::OpenPullRequest {
+                reference: key.reference(),
+                repository: Some(elsewhere),
+            }),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_clone_says_so_and_opens_nothing() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        let key = row_key("acme/infra", 77);
+        assert!(open_row(&mut model, &key, None).is_empty());
+        assert_eq!(model.overlay, Overlay::ReviewQueue);
+        let screen = render_to_string(&mut model, 160, 40);
+        let sentence = no_clone_sentence(&key, true);
+        assert!(
+            screen.contains("acme/infra has no clone among the repositories GlintDiff has"),
+            "{screen}"
+        );
+        assert!(
+            sentence.contains("open acme/infra #77 from the queue"),
+            "{sentence}"
+        );
+        // The row stays.
+        assert!(screen.contains("Bump base image"), "{screen}");
+    }
+
+    #[test]
+    fn without_remembered_repositories_a_missing_clone_names_the_setting() {
+        let mut config = queue_on();
+        config.ui.remember_recent_repositories = false;
+        let (_dir, mut model) = model_with(config, sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        let key = row_key("acme/infra", 77);
+        let at = model
+            .queue
+            .rows()
+            .iter()
+            .position(|row| row.row.item.key == key)
+            .unwrap();
+        model.queue.cursor = at;
+        let _ = queue(&mut model, QueueMsg::Activate);
+        let effects = queue(
+            &mut model,
+            QueueMsg::Found {
+                key: key.clone(),
+                clone: None,
+                recent: false,
+            },
+        );
+        assert!(effects.is_empty());
+        let sentence = no_clone_sentence(&key, false);
+        assert_eq!(model.queue.notice.as_deref(), Some(sentence.as_str()));
+        assert!(
+            sentence.contains("remember_recent_repositories"),
+            "{sentence}"
+        );
+        assert_ne!(sentence, no_clone_sentence(&key, true));
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("remember_recent_repositories"), "{screen}");
+    }
+
+    #[test]
+    fn a_rate_limited_account_says_so_above_its_cached_rows() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::RateLimited));
+        let _ = open(&mut model);
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains('✗'), "{screen}");
+        assert!(screen.contains("request limit is used up"), "{screen}");
+        assert!(screen.contains("Fix token refresh race"), "{screen}");
+    }
+
+    #[test]
+    fn a_signed_out_account_says_how_to_sign_in() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::SignedOut));
+        let _ = open(&mut model);
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains('✗'), "{screen}");
+        assert!(screen.contains("gh auth login"), "{screen}");
+    }
+
+    #[test]
+    fn an_empty_view_says_so() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Empty));
+        let _ = open(&mut model);
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(
+            screen.contains("No pull request waits in this view."),
+            "{screen}"
+        );
+        assert!(!screen.contains("Fix token refresh race"), "{screen}");
+    }
+
+    #[test]
+    fn five_hundred_rows_build_only_the_rows_in_view() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue_of(500));
+        let _ = open(&mut model);
+        assert_eq!(model.queue.rows().len(), 500);
+        let (width, height) = (160, 40);
+        let _ = render_to_string(&mut model, width, height);
+        let mut drawn = std::collections::BTreeSet::new();
+        for row in 0..height {
+            for column in 0..width {
+                for hit in model.hits.at(column, row) {
+                    if let Hit::DialogItem(index) = hit {
+                        drawn.insert(index);
+                    }
+                }
+            }
+        }
+        assert!(!drawn.is_empty());
+        assert!(drawn.len() < usize::from(height), "{drawn:?}");
+        // The cursor at the end scrolls the rows: the last one is drawn, the first is not.
+        let _ = queue(&mut model, QueueMsg::Bottom);
+        let _ = render_to_string(&mut model, width, height);
+        let last: Vec<_> = (0..height)
+            .flat_map(|row| (0..width).map(move |column| (column, row)))
+            .flat_map(|(column, row)| model.hits.at(column, row))
+            .filter_map(|hit| match hit {
+                Hit::DialogItem(index) => Some(index),
+                _ => None,
+            })
+            .collect();
+        assert!(last.contains(&499), "{last:?}");
+        assert!(!last.contains(&0), "{last:?}");
+    }
+
+    #[test]
+    fn turning_the_queue_off_in_settings_stops_its_runs_and_forgets_its_rows() {
+        let (dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        model.config_paths = ConfigPaths::for_file(dir.path().join("config.toml"));
+        let _ = update(&mut model, Msg::OpenSettings);
+        let Overlay::Settings(st) = &mut model.overlay else {
+            panic!("Settings is open");
+        };
+        st.draft.review_queue.enabled = false;
+        let effects = update(&mut model, Msg::SettingsSave);
+        assert!(effects.contains(&Effect::StopQueueRuns), "{effects:?}");
+        assert!(model.queue.rows().is_empty());
+        assert!(!model.config.review_queue.enabled);
+    }
+
+    fn picker(state: SampleQueue) -> QueuePicker {
+        let config = queue_on();
+        let mut panel = QueuePanel::new(sample_queue(state), &config.review_queue);
+        panel.clock = sample_clock();
+        let theme = glintdiff_tui::theme::TuiTheme::from_core(
+            &glintdiff_core::theme::Theme::dark(),
+            ColorSupport::TrueColor,
+        );
+        QueuePicker::new(panel, config, theme)
+    }
+
+    fn render_picker(picker: &QueuePicker, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| glintdiff_tui::queue_picker::render(picker, frame))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn glintdiff_queue_draws_the_queue_on_the_whole_screen() {
+        let picker = picker(SampleQueue::Rows);
+        let screen = render_picker(&picker, 140, 30);
+        assert!(screen.contains("GlintDiff — Review Queue"), "{screen}");
+        assert!(screen.contains("Fix token refresh race"), "{screen}");
+        assert!(screen.contains("@niklas"), "{screen}");
+    }
+
+    #[test]
+    fn the_picker_fetches_the_row_it_opens_and_hands_it_to_the_review() {
+        let mut picker = picker(SampleQueue::Rows);
+        let _ = picker.shown();
+        let key = row_key("acme/app", 412);
+        let effects = picker.update(PickerMsg::Queue(QueueMsg::Activate));
+        assert!(matches!(
+            effects.as_slice(),
+            [PickerEffect::FindRepository(found)] if *found == key
+        ));
+        let clone = PathBuf::from("/work/acme-app");
+        let effects = picker.update(PickerMsg::Queue(QueueMsg::Found {
+            key: key.clone(),
+            clone: Some(clone.clone()),
+            recent: true,
+        }));
+        assert!(matches!(
+            effects.as_slice(),
+            [PickerEffect::Open { key: k, clone: c }] if *k == key && *c == clone
+        ));
+        assert!(render_picker(&picker, 140, 30).contains("Fetching acme/app #412"));
+        // A failed fetch stays in the picker and says why.
+        let effects = picker.update(PickerMsg::Opened(Box::new(Err("No network.".into()))));
+        assert!(effects.is_empty());
+        assert!(render_picker(&picker, 140, 30).contains("No network."));
+
+        // Esc while fetching stops the fetch and stays.
+        let _ = picker.update(PickerMsg::Queue(QueueMsg::Activate));
+        let _ = picker.update(PickerMsg::Queue(QueueMsg::Found {
+            key: key.clone(),
+            clone: Some(clone.clone()),
+            recent: true,
+        }));
+        let effects = picker.update(PickerMsg::Queue(QueueMsg::Close));
+        assert!(matches!(effects.as_slice(), [PickerEffect::CancelOpen]));
+
+        // Fetched: the review takes over.
+        let _ = picker.update(PickerMsg::Queue(QueueMsg::Activate));
+        let _ = picker.update(PickerMsg::Queue(QueueMsg::Found {
+            key: key.clone(),
+            clone: Some(clone.clone()),
+            recent: true,
+        }));
+        let pr_key = PullRequestKey::new("origin", 412).unwrap();
+        let opened = OpenedPullRequest {
+            key: pr_key.clone(),
+            target: pr_key.target(),
+            pull_request: pull_request_info(),
+            head_oid: "0".repeat(40),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        let effects = picker.update(PickerMsg::Opened(Box::new(Ok(opened))));
+        assert!(
+            matches!(effects.last(), Some(PickerEffect::Review { clone: c, .. }) if *c == clone),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn the_picker_keeps_saying_why_the_review_could_not_be_opened() {
+        let mut picker = picker(SampleQueue::Rows);
+        let _ = picker.shown();
+        // `glintdiff queue` comes back to the picker after `ReviewUi::open` failed.
+        picker.panel.notice = Some("Could not open the review: no such ref".to_string());
+        let effects = picker.shown();
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, PickerEffect::Quit)),
+            "{effects:?}"
+        );
+        assert!(render_picker(&picker, 140, 30).contains("Could not open the review"));
+    }
+
+    #[test]
+    fn the_picker_turns_the_queue_on_only_when_the_settings_file_allows_it() {
+        let config = AppConfig::default();
+        let mut panel = QueuePanel::new(ReviewQueue::default(), &config.review_queue);
+        panel.clock = sample_clock();
+        let theme = glintdiff_tui::theme::TuiTheme::from_core(
+            &glintdiff_core::theme::Theme::dark(),
+            ColorSupport::TrueColor,
+        );
+        let mut picker = QueuePicker::new(panel, config, theme);
+        assert!(picker.shown().is_empty());
+        // `f` means nothing while the queue is off; Enter asks the settings file.
+        assert!(glintdiff_tui::queue_picker::map_key(key(KeyCode::Char('f')), &picker).is_none());
+        let effects = picker.update(PickerMsg::Queue(QueueMsg::Activate));
+        assert!(
+            matches!(effects.as_slice(), [PickerEffect::TurnOn]),
+            "{effects:?}"
+        );
+
+        let refused = "The Review Queue stays off: config.toml cannot be read.";
+        let effects = picker.update(PickerMsg::TurnedOn(Err(refused.to_string())));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(!picker.config.review_queue.enabled);
+        assert!(render_picker(&picker, 140, 30).contains("The Review Queue stays off"));
+
+        let effects = picker.update(PickerMsg::TurnedOn(Ok("Settings saved.".to_string())));
+        assert!(picker.config.review_queue.enabled);
+        assert!(picker.panel.notice.is_none());
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, PickerEffect::StartRun(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn q_leaves_the_picker() {
+        let mut picker = picker(SampleQueue::Rows);
+        let effects = picker.update(PickerMsg::Queue(QueueMsg::Close));
+        assert!(
+            matches!(effects.last(), Some(PickerEffect::Quit)),
+            "{effects:?}"
+        );
+    }
 }

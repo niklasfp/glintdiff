@@ -23,7 +23,7 @@ use glintdiff_core::assistant::{
     AssistantEvent, PromptContext, QuickAction, mcp_server_command, run_configured_turn,
 };
 use glintdiff_core::autolinks::{self, Autolink, Upsert};
-use glintdiff_core::cli_args::{self, ReviewArgs, ReviewSelection};
+use glintdiff_core::cli_args::{self, QueueSelection, ReviewArgs, ReviewSelection};
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::crash;
@@ -111,6 +111,10 @@ enum Commands {
     },
     /// Run the stdio MCP server for coding-agent review handoff.
     Mcp,
+    /// Pick a pull request from the Review Queue and review it: the open pull requests that
+    /// wait for you across repositories, full-screen. Needs no repository; Enter opens the
+    /// pull request in its clone among the repositories GlintDiff has opened.
+    Queue,
 }
 
 #[derive(Subcommand, Debug)]
@@ -479,9 +483,48 @@ fn run_assistant(
     }
 }
 
+/// What the command line asks for: the Review Queue's picker, or a review (the TUI or a
+/// subcommand) of what the shared switches select.
+enum Launch {
+    Queue(QueueSelection),
+    Review(Box<Cli>, ReviewSelection),
+}
+
+/// Parses the command line. `queue` reads the shared switches its own way: it picks the
+/// repository and the pull request, so the switches that choose them are refused.
+fn parse_launch<I, T>(argv: I) -> Result<Launch, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = Cli::try_parse_from(argv)?;
+    if matches!(cli.command, Some(Commands::Queue)) {
+        return cli_args::queue_selection_for::<Cli>(&cli.review).map(Launch::Queue);
+    }
+    let selection = cli_args::selection_for::<Cli>(&cli.review)?;
+    Ok(Launch::Review(Box::new(cli), selection))
+}
+
+/// `glintdiff queue`: the picker, then the review of the pull request picked.
+fn run_queue(selection: QueueSelection) -> Result<()> {
+    let paths = ConfigPaths::resolve();
+    crash::install(
+        glintdiff_tui::CRASH_APP,
+        paths.crash_dir().map(Path::to_path_buf),
+        Some(glintdiff_tui::restore_terminal_after_panic),
+    );
+    glintdiff_tui::run_queue(selection.theme)?;
+    // It ended normally: a panic it had was caught, and is no crash.
+    crash::discard_reports_of_this_run();
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    let (cli, selection) = cli_args::parse_from(std::env::args_os(), |cli: &Cli| &cli.review)
-        .unwrap_or_else(|err| err.exit());
+    let (cli, selection) = match parse_launch(std::env::args_os()).unwrap_or_else(|err| err.exit())
+    {
+        Launch::Queue(selection) => return run_queue(selection),
+        Launch::Review(cli, selection) => (*cli, selection),
+    };
     // Only the terminal UI keeps crash reports: a subcommand's panic is said on stderr, where a
     // script or an agent reads it, and one that only met a closed pipe (`summary | head`) is no
     // crash to offer the next time. The TUI gives the terminal back before anything is printed.
@@ -704,6 +747,8 @@ fn main() -> Result<()> {
                 command.unwrap_or(IssueCommands::Show { json: false }),
             )?;
         }
+        // Answered before a repository is looked at.
+        Some(Commands::Queue) => unreachable!("`queue` is launched on its own"),
         Some(Commands::Mcp) => {
             let stdin = io::stdin();
             let stdout = io::stdout();
@@ -731,7 +776,21 @@ mod tests {
 
     fn select(args: &[&str]) -> Result<ReviewSelection, clap::Error> {
         let argv = std::iter::once("glintdiff").chain(args.iter().copied());
-        cli_args::parse_from(argv, |cli: &Cli| &cli.review).map(|(_, selection)| selection)
+        match parse_launch(argv)? {
+            Launch::Review(_, selection) => Ok(selection),
+            Launch::Queue(_) => panic!("{args:?} selected the queue"),
+        }
+    }
+
+    #[test]
+    fn the_queue_subcommand_conforms_to_the_shared_definition() {
+        conformance::check_queue(|args| {
+            let argv = std::iter::once("glintdiff").chain(args.iter().copied());
+            match parse_launch(argv)? {
+                Launch::Queue(selection) => Ok(selection),
+                Launch::Review(..) => panic!("{args:?} did not select the queue"),
+            }
+        });
     }
 
     #[test]

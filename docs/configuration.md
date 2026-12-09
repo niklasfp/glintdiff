@@ -93,7 +93,7 @@ markdown = "source"  # a changed Markdown file always opens as its text diff
 # or a custom theme: themes/<name>.toml in the configuration folder
 theme = "dark"
 inspector_open = false              # whether the side panel (`i`) is open at start
-remember_recent_repositories = true # desktop app: remember opened repositories on the start page and Open Recent
+remember_recent_repositories = true # remember opened repositories: start page, Open Recent, the Review Queue's clones
 terminal_mouse = true               # terminal UI: clicks and the wheel; false leaves the mouse to the terminal
 
 # Optional inline overrides applied on top of the active theme:
@@ -191,7 +191,7 @@ Every built-in theme's `comment_border` and `github_border` have at least 3:1 co
 
 ## Review Queue
 
-The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). The desktop app shows it on its start page ([Features](features.md#start-page-recent-repositories-and-file-menu-desktop-app)); **Turn on** there saves `enabled = true`. In the desktop app's Settings, **Appearance → Review Queue** has the on/off switch and the refresh interval; the views are edited in `config.toml` for now.
+The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). The desktop app shows it on its start page ([Features](features.md#start-page-recent-repositories-and-file-menu-desktop-app)); **Turn on** there saves `enabled = true`. The terminal app shows it over a review with `Q` and on the whole screen with `glintdiff queue` ([Features](features.md#the-review-queue-terminal-app)); `Enter` on its off card turns it on. Turning it on reads `config.toml` again and changes only `enabled`; a file that cannot be read is left as it is, and the queue stays off. In both apps' Settings, **Appearance → Review Queue** has the on/off switch and the refresh interval; the views are edited in `config.toml` for now.
 
 ```toml
 [review_queue]
@@ -207,7 +207,7 @@ query = "review-requested:@me size:<200 ci:passing"
 - `refresh_after_minutes` is how old the queue may be when it is opened; opening it older than this refreshes it. A host that could not be asked (its request limit is used up, the login is refused, it cannot be reached) is not asked again on its own before this time has passed, or before the time it said its limit lifts; a refresh by hand always asks. A host that is no longer configured leaves the queue at the next refresh.
 - `[[review_queue.views]]` are the view tabs, in the order written. A configured view replaces the built-ins; with none configured, the built-ins are *Needs review* (`review-requested:@me`), *Re-review* (`re-review:yes`), *No open threads* (`review-requested:@me threads:resolved`), *Has local drafts* (`in:queue local:drafts`) and *Mine* (`author:@me`).
 - A view with no name, a name used twice, a query that cannot be read (including one that names nothing to fetch), and a `refresh_after_minutes` outside 1 to 1440 are reported at start, each saying to edit `[review_queue]` in `config.toml`. None of them stops a start, and they never block saving other settings.
-- In the desktop app, **Reset Section** on Appearance and **Reset to Defaults** turn the queue off and put the refresh interval back to 5 minutes; both leave the views as they are, because Settings does not show them yet. The TUI's Settings has no Review Queue rows yet, and its resets leave all of `[review_queue]` as it is. In the desktop app the interval is chosen from 1, 2, 5, 10, 15, 30, 60, 120, 240, 480 and 1440 minutes; any other value in `config.toml` is kept until the slider is moved.
+- In both apps, **Reset Section** on Appearance and **Reset to Defaults** turn the queue off and put the refresh interval back to 5 minutes; both leave the views as they are, because Settings does not show them yet. In the terminal app `←` / `→` step the interval a minute at a time from 1 to 1440. In the desktop app the interval is chosen from 1, 2, 5, 10, 15, 30, 60, 120, 240, 480 and 1440 minutes; any other value in `config.toml` is kept until the slider is moved.
 
 ### View queries
 
@@ -250,11 +250,11 @@ The queue keeps its last listings on disk so it can show them before anything is
 - It never holds a token, an error, or anything about your clones: local review progress and drafts are read again from each clone's review database, read-only.
 - It is written atomically with owner-only permissions on Unix. A file that is missing, damaged or written by another version reads as an empty queue, and the next refresh writes it again.
 - The listing of a custom-search view that is no longer configured is dropped from it.
-- Turning the queue off (`enabled = false`) deletes it. Deleting it by hand is always safe.
+- Turning the queue off in Settings deletes it, in either app. In the terminal app so does any save of its settings while the queue is off, and in the desktop app a start with the queue off. Deleting it by hand is always safe.
 
 ## Recent repositories state
 
-The desktop app remembers up to 12 recently opened repositories for its start page, **File → Open Recent**, and command palette. Because this is per-user state rather than configuration, it is kept outside `config.toml` and never inside any repository:
+Up to 12 recently opened repositories are remembered: for the desktop app's start page, **File → Open Recent** and command palette, and in both apps for finding the clone of a [Review Queue](features.md#the-review-queue-terminal-app) row. Both apps record the repository they open while `remember_recent_repositories` is on. Because this is per-user state rather than configuration, it is kept outside `config.toml` and never inside any repository:
 
 | Platform | State file |
 | --- | --- |

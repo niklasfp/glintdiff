@@ -2087,10 +2087,24 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         return;
     }
 
+    if model.overlay == Overlay::ReviewQueue {
+        crate::queue_view::render(
+            &model.queue,
+            &model.config.review_queue,
+            &model.tui_theme,
+            &model.hits,
+            frame,
+            centered_rect(92, 86, area),
+            crate::queue_view::QueueFrame::Overlay,
+        );
+        return;
+    }
+
     if let Overlay::OpenPullRequest {
         input,
         error,
         fetching,
+        ..
     } = &model.overlay
     {
         render_open_pull_request(
@@ -2112,7 +2126,10 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
     }
 
     match &model.overlay {
-        Overlay::None | Overlay::Settings(_) | Overlay::OpenPullRequest { .. } => {}
+        Overlay::None
+        | Overlay::Settings(_)
+        | Overlay::OpenPullRequest { .. }
+        | Overlay::ReviewQueue => {}
         Overlay::CrashReport { scroll } => {
             crate::crash_view::render(model, frame, centered_rect(84, 80, area), *scroll);
         }
@@ -2193,6 +2210,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               # Open a pull request by number or URL (reviewed without checking it out)",
                 ),
                 Line::raw(
+                    " Review Queue: Q Open   j/k Move   Ctrl-d/u Page   [ ] View   f Filter   r Refresh   Enter Open review   Esc Close",
+                ),
+                Line::raw(
                     " AST Symbols:  Enter Jump to symbol   / Filter the list (fn: struct: by kind)   Esc Clear filter",
                 ),
                 Line::raw(
@@ -2211,12 +2231,15 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               Comment labels: Enter Rename / add   ←/→ Icon   b Blocking   J/K Move   d Remove",
                 ),
             ];
+            // The key list is longer than the other dialogs: it takes more of the screen.
+            let help = centered_rect(80, 90, area);
+            frame.render_widget(Clear, help);
             frame.render_widget(
                 Paragraph::new(lines)
                     .style(t.surface_style())
                     .block(block)
                     .wrap(Wrap { trim: false }),
-                popup,
+                help,
             );
         }
         Overlay::ModeSwitcher { selected, options } => {
@@ -3129,7 +3152,7 @@ pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([

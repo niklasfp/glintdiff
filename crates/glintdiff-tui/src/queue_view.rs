@@ -1,0 +1,1245 @@
+//! The Review Queue in the terminal: the overlay over a review (`Q`) and the full-screen picker
+//! of `glintdiff queue`, which draw the same [`QueuePanel`] with the same keys.
+//!
+//! Every row, count, order and sentence about a row comes from `glintdiff_core::review_queue`:
+//! [`ReviewQueue::rows`] filters and sorts, [`ReviewQueue::count`] counts, and
+//! [`glintdiff_core::review_queue::text`] words the facts. The panel keeps only what a frontend
+//! keeps: the selected view, the filter typed, the cursor, and what is being looked up.
+//!
+//! The panel touches no network, file or provider. [`QueuePanel::handle`] answers a message with
+//! [`QueueEffect`]s, and the runtime (or the picker loop) starts runs, reads the recent
+//! repositories, looks a clone up and saves the snapshot.
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+use glintdiff_core::comment_time::Clock;
+use glintdiff_core::config::ReviewQueueConfig;
+use glintdiff_core::review_queue::query::ViewQuery;
+use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
+use glintdiff_core::review_queue::text::{
+    ci_badge, clipped_line, local_line, one_line, size_text, threads_text, why_text,
+};
+use glintdiff_core::review_queue::{
+    AccountStatus, CiRollup, Known, QueueItemKey, QueueView, ReviewQueue, VisibleRow,
+};
+
+use crate::mouse::{Action, Hit, HitMap};
+use crate::theme::TuiTheme;
+use crate::view::{border_track, fill_row, render_scrollbar, wrap_words};
+
+/// What the queue overlay or picker was asked to do.
+#[derive(Clone, Debug)]
+pub enum QueueMsg {
+    MoveDown,
+    MoveUp,
+    PageDown,
+    PageUp,
+    Top,
+    Bottom,
+    /// The view after (`]`) or before (`[`) the selected one.
+    NextView,
+    PrevView,
+    /// A click on a view's tab.
+    SelectView(usize),
+    /// A click on a row: the cursor goes there; a click on the row under the cursor opens it.
+    ClickRow(usize),
+    /// `f` or `/`: the filter field takes the keyboard.
+    FilterFocus,
+    FilterChar(char),
+    FilterBackspace,
+    /// `Enter` in the filter field: the filter stays and the field lets go of the keyboard.
+    FilterDone,
+    /// `Esc` in the filter field: the filter is cleared.
+    FilterClear,
+    /// `r`: fetch the selected view now, however fresh it is.
+    Refresh,
+    /// `Enter`: open the row under the cursor, or turn the queue on while it is off.
+    Activate,
+    /// An event of a run.
+    Event {
+        seq: u64,
+        event: Box<QueueEvent>,
+    },
+    /// The clone of a row's repository among the known ones, or none. `recent` says whether
+    /// the recently opened repositories were among them (`remember_recent_repositories`).
+    Found {
+        key: QueueItemKey,
+        clone: Option<PathBuf>,
+        recent: bool,
+    },
+    /// The question about unsaved text: move between its two answers.
+    ConfirmToggle,
+    /// The question about unsaved text: `Enter` presses the selected answer.
+    ConfirmAnswer,
+    /// The question about unsaved text: `Esc` stays.
+    ConfirmStay,
+    /// `Esc` or `q`: close the overlay, or leave the picker.
+    Close,
+}
+
+/// What the panel asks its host to do. The panel itself reads and writes nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum QueueEffect {
+    /// Start a network run for `request`, dropping one on its way.
+    StartRun(QueueRequest),
+    /// Start the local join of the rows the queue holds.
+    StartLocal(LocalRequest),
+    /// Keep the listings in the snapshot file.
+    SaveSnapshot,
+    /// Look for the clone of the row's repository among the known repositories.
+    FindRepository(QueueItemKey),
+    /// Open the pull request in `clone`. `confirmed` when the reviewer already answered the
+    /// question about unsaved text.
+    Open {
+        key: QueueItemKey,
+        clone: PathBuf,
+        confirmed: bool,
+    },
+    /// Save `[review_queue] enabled = true`.
+    TurnOn,
+    /// Leave the overlay or the picker; the runs are dropped.
+    Close,
+}
+
+/// The question asked before a row of another repository is opened over unsaved text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingOpen {
+    pub key: QueueItemKey,
+    pub clone: PathBuf,
+    /// What would be lost, one line each.
+    pub drafts: Vec<&'static str>,
+    /// The answer `Enter` presses. It starts on the one that loses nothing.
+    pub discard_selected: bool,
+}
+
+/// The Review Queue as the terminal shows it.
+pub struct QueuePanel {
+    pub queue: ReviewQueue,
+    /// The usable views of `[review_queue]`, each with its parsed query.
+    pub views: Vec<(QueueView, ViewQuery)>,
+    /// The selected view, an index into `views`.
+    pub view: usize,
+    /// The ad hoc filter as typed.
+    pub filter: String,
+    /// The filter as parsed, when it parses and is not empty.
+    filter_query: Option<ViewQuery>,
+    /// Why the filter does not parse.
+    pub filter_error: Option<String>,
+    /// The filter field has the keyboard.
+    pub filter_editing: bool,
+    /// The row under the cursor, an index into the rows of the view.
+    pub cursor: usize,
+    /// The first row drawn. Set while drawing, so the cursor is always in view.
+    scroll: Cell<usize>,
+    /// Rows the last frame had room for, for paging.
+    page: Cell<usize>,
+    /// A sentence about the last row opened: no clone was found, or opening failed.
+    pub notice: Option<String>,
+    /// The row whose clone is being looked for.
+    pub looking_up: Option<QueueItemKey>,
+    /// What the picker of `glintdiff queue` is doing with the row it opens (fetching it).
+    pub progress: Option<String>,
+    /// The question about unsaved text, while it waits for an answer.
+    pub confirm: Option<PendingOpen>,
+    /// The listings changed since they were last saved.
+    pub snapshot_dirty: bool,
+    /// Where "updated 4m ago" and a row's age are read against.
+    pub clock: Clock,
+}
+
+impl Default for QueuePanel {
+    fn default() -> Self {
+        Self::new(ReviewQueue::default(), &ReviewQueueConfig::default())
+    }
+}
+
+impl QueuePanel {
+    /// A panel over `queue` (a snapshot, or nothing) with the views of `config`.
+    pub fn new(queue: ReviewQueue, config: &ReviewQueueConfig) -> Self {
+        let mut panel = Self {
+            queue,
+            views: Vec::new(),
+            view: 0,
+            filter: String::new(),
+            filter_query: None,
+            filter_error: None,
+            filter_editing: false,
+            cursor: 0,
+            scroll: Cell::new(0),
+            page: Cell::new(10),
+            notice: None,
+            looking_up: None,
+            progress: None,
+            confirm: None,
+            snapshot_dirty: false,
+            clock: Clock::default(),
+        };
+        panel.configure(config);
+        panel
+    }
+
+    /// Takes the views of `config`, after it changed: a custom-search listing of a view that
+    /// is gone is dropped.
+    pub fn configure(&mut self, config: &ReviewQueueConfig) {
+        self.views = config.usable_views();
+        let queries: Vec<&ViewQuery> = self.views.iter().map(|(_, query)| query).collect();
+        self.queue.retain_views(&queries);
+        self.view = self.view.min(self.views.len().saturating_sub(1));
+        self.clamp_cursor();
+    }
+
+    /// The query of the selected view.
+    pub fn view_query(&self) -> Option<&ViewQuery> {
+        self.views.get(self.view).map(|(_, query)| query)
+    }
+
+    /// The rows of the selected view under the filter, in the order core gives them.
+    pub fn rows(&self) -> Vec<VisibleRow<'_>> {
+        self.view_query()
+            .map(|view| self.queue.rows(view, self.filter_query.as_ref()))
+            .unwrap_or_default()
+    }
+
+    /// The row under the cursor.
+    pub fn selected_key(&self) -> Option<QueueItemKey> {
+        self.rows()
+            .get(self.cursor)
+            .map(|row| row.row.item.key.clone())
+    }
+
+    fn clamp_cursor(&mut self) {
+        let len = self.rows().len();
+        self.cursor = self.cursor.min(len.saturating_sub(1));
+    }
+
+    /// The panel is shown: the rows it holds get their local facts again (a review may have
+    /// been opened meanwhile), and the selected view is fetched when it is stale. Nothing is
+    /// asked while the queue is off.
+    pub fn shown(&mut self, config: &ReviewQueueConfig) -> Vec<QueueEffect> {
+        self.notice = None;
+        if !config.enabled {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        if let Some(request) = self.queue.local_request() {
+            effects.push(QueueEffect::StartLocal(request));
+        }
+        effects.extend(self.refresh(config, false));
+        effects
+    }
+
+    fn refresh(&mut self, config: &ReviewQueueConfig, force: bool) -> Option<QueueEffect> {
+        if !config.enabled {
+            return None;
+        }
+        let refresh_after = Duration::from_secs(u64::from(config.refresh_after_minutes) * 60);
+        let now = self.clock.now();
+        let view = self.views.get(self.view).map(|(_, query)| query)?;
+        self.queue
+            .refresh_request(view, now, refresh_after, force)
+            .map(QueueEffect::StartRun)
+    }
+
+    fn select_view(&mut self, view: usize, config: &ReviewQueueConfig) -> Vec<QueueEffect> {
+        if view >= self.views.len() || view == self.view {
+            return Vec::new();
+        }
+        self.view = view;
+        self.cursor = 0;
+        self.refresh(config, false).into_iter().collect()
+    }
+
+    fn set_filter(&mut self, text: String) {
+        self.filter = text;
+        let trimmed = self.filter.trim();
+        if trimmed.is_empty() {
+            self.filter_query = None;
+            self.filter_error = None;
+        } else {
+            match ViewQuery::parse(trimmed) {
+                Ok(query) => {
+                    self.filter_query = Some(query);
+                    self.filter_error = None;
+                }
+                // The last filter that parsed keeps the rows narrowed while one is typed.
+                Err(error) => self.filter_error = Some(error.message),
+            }
+        }
+        self.cursor = 0;
+    }
+
+    /// Answers `msg`. `config` is the `[review_queue]` in use.
+    pub fn handle(&mut self, msg: QueueMsg, config: &ReviewQueueConfig) -> Vec<QueueEffect> {
+        if let Some(pending) = &mut self.confirm {
+            return match msg {
+                QueueMsg::ConfirmToggle => {
+                    pending.discard_selected = !pending.discard_selected;
+                    Vec::new()
+                }
+                QueueMsg::ConfirmAnswer => {
+                    let pending = self.confirm.take().expect("a question is asked");
+                    if pending.discard_selected {
+                        vec![QueueEffect::Open {
+                            key: pending.key,
+                            clone: pending.clone,
+                            confirmed: true,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                QueueMsg::ConfirmStay | QueueMsg::Close => {
+                    self.confirm = None;
+                    Vec::new()
+                }
+                // Runs go on under the question; nothing else reaches the rows.
+                QueueMsg::Event { seq, event } => self.apply(seq, *event),
+                QueueMsg::Found { key, clone, recent } => self.found(key, clone, recent),
+                _ => Vec::new(),
+            };
+        }
+        match msg {
+            QueueMsg::MoveDown => self.step(1),
+            QueueMsg::MoveUp => self.step(-1),
+            QueueMsg::PageDown => self.step(self.page.get().max(1) as isize),
+            QueueMsg::PageUp => self.step(-(self.page.get().max(1) as isize)),
+            QueueMsg::Top => self.cursor = 0,
+            QueueMsg::Bottom => self.cursor = self.rows().len().saturating_sub(1),
+            QueueMsg::NextView if !self.views.is_empty() => {
+                return self.select_view((self.view + 1) % self.views.len(), config);
+            }
+            QueueMsg::PrevView if !self.views.is_empty() => {
+                let view = (self.view + self.views.len() - 1) % self.views.len();
+                return self.select_view(view, config);
+            }
+            QueueMsg::NextView | QueueMsg::PrevView => {}
+            QueueMsg::SelectView(view) => return self.select_view(view, config),
+            QueueMsg::ClickRow(row) => {
+                if row == self.cursor && !self.filter_editing {
+                    return self.handle(QueueMsg::Activate, config);
+                }
+                self.cursor = row.min(self.rows().len().saturating_sub(1));
+            }
+            QueueMsg::FilterFocus => self.filter_editing = true,
+            QueueMsg::FilterChar(ch) => {
+                let mut text = std::mem::take(&mut self.filter);
+                text.push(ch);
+                self.set_filter(text);
+            }
+            QueueMsg::FilterBackspace => {
+                let mut text = std::mem::take(&mut self.filter);
+                text.pop();
+                self.set_filter(text);
+            }
+            QueueMsg::FilterDone => self.filter_editing = false,
+            QueueMsg::FilterClear => {
+                self.filter_editing = false;
+                self.set_filter(String::new());
+            }
+            QueueMsg::Refresh => return self.refresh(config, true).into_iter().collect(),
+            QueueMsg::Activate if !config.enabled => return vec![QueueEffect::TurnOn],
+            QueueMsg::Activate => {
+                if self.looking_up.is_some() {
+                    return Vec::new();
+                }
+                let Some(key) = self.selected_key() else {
+                    return Vec::new();
+                };
+                self.notice = None;
+                self.looking_up = Some(key.clone());
+                return vec![QueueEffect::FindRepository(key)];
+            }
+            QueueMsg::Event { seq, event } => return self.apply(seq, *event),
+            QueueMsg::Found { key, clone, recent } => return self.found(key, clone, recent),
+            QueueMsg::ConfirmToggle | QueueMsg::ConfirmAnswer | QueueMsg::ConfirmStay => {}
+            QueueMsg::Close => {
+                self.looking_up = None;
+                return vec![QueueEffect::Close];
+            }
+        }
+        Vec::new()
+    }
+
+    fn step(&mut self, delta: isize) {
+        let len = self.rows().len();
+        if len == 0 {
+            self.cursor = 0;
+            return;
+        }
+        self.cursor = self.cursor.saturating_add_signed(delta).min(len - 1);
+    }
+
+    fn apply(&mut self, seq: u64, event: QueueEvent) -> Vec<QueueEffect> {
+        let finished = event == QueueEvent::Finished;
+        let key = self.selected_key();
+        let changed = self.queue.apply(seq, event, self.clock.now());
+        // The cursor stays on its row when rows arrive above it.
+        if let Some(key) = key
+            && let Some(at) = self.rows().iter().position(|row| row.row.item.key == key)
+        {
+            self.cursor = at;
+        }
+        self.clamp_cursor();
+        self.snapshot_dirty |= changed;
+        // Only a network run's end changes what the snapshot keeps.
+        if finished && changed {
+            self.snapshot_dirty = false;
+            return vec![QueueEffect::SaveSnapshot];
+        }
+        Vec::new()
+    }
+
+    fn found(
+        &mut self,
+        key: QueueItemKey,
+        clone: Option<PathBuf>,
+        recent: bool,
+    ) -> Vec<QueueEffect> {
+        if self.looking_up.as_ref() != Some(&key) {
+            return Vec::new();
+        }
+        self.looking_up = None;
+        match clone {
+            Some(clone) => vec![QueueEffect::Open {
+                key,
+                clone,
+                confirmed: false,
+            }],
+            None => {
+                self.notice = Some(no_clone_sentence(&key, recent));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Asks before opening `key` in `clone`, which would lose `drafts`.
+    pub fn ask_before_open(
+        &mut self,
+        key: QueueItemKey,
+        clone: PathBuf,
+        drafts: Vec<&'static str>,
+    ) {
+        self.confirm = Some(PendingOpen {
+            key,
+            clone,
+            drafts,
+            discard_selected: false,
+        });
+    }
+}
+
+/// What the queue says when a row's repository has no clone among the known ones. `recent`
+/// says whether the recently opened repositories were looked in: while they are not
+/// remembered, the sentence names the setting that remembers them.
+pub fn no_clone_sentence(key: &QueueItemKey, recent: bool) -> String {
+    let repo = one_line(&key.repo_path);
+    let label = one_line(&key.label());
+    if recent {
+        format!(
+            "{repo} has no clone among the repositories GlintDiff has opened: open GlintDiff in \
+             its folder, then open {label} from the queue."
+        )
+    } else {
+        format!(
+            "{repo} has no clone GlintDiff knows of: it remembers the repositories it opens only \
+             while remember_recent_repositories is on. Turn it on in Settings, or open GlintDiff \
+             in the clone's folder, then open {label} from the queue."
+        )
+    }
+}
+
+/// The panel's keys. `None` for a key that means nothing here. While the queue is off
+/// (`enabled` false) only `Enter` (turn it on), `Esc` and `q` mean anything.
+pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<QueueMsg> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if !enabled {
+        return match key.code {
+            KeyCode::Enter if !ctrl => Some(QueueMsg::Activate),
+            KeyCode::Esc | KeyCode::Char('q') if !ctrl => Some(QueueMsg::Close),
+            _ => None,
+        };
+    }
+    if panel.confirm.is_some() {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('n') => Some(QueueMsg::ConfirmStay),
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                Some(QueueMsg::ConfirmToggle)
+            }
+            KeyCode::Enter => Some(QueueMsg::ConfirmAnswer),
+            _ => None,
+        };
+    }
+    if ctrl {
+        return match key.code {
+            KeyCode::Char('d') => Some(QueueMsg::PageDown),
+            KeyCode::Char('u') => Some(QueueMsg::PageUp),
+            KeyCode::Char('n') => Some(QueueMsg::MoveDown),
+            KeyCode::Char('p') => Some(QueueMsg::MoveUp),
+            _ => None,
+        };
+    }
+    if panel.filter_editing {
+        return match key.code {
+            KeyCode::Esc => Some(QueueMsg::FilterClear),
+            KeyCode::Enter => Some(QueueMsg::FilterDone),
+            KeyCode::Backspace => Some(QueueMsg::FilterBackspace),
+            KeyCode::Down => Some(QueueMsg::MoveDown),
+            KeyCode::Up => Some(QueueMsg::MoveUp),
+            KeyCode::Char(ch) => Some(QueueMsg::FilterChar(ch)),
+            _ => None,
+        };
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => Some(QueueMsg::Close),
+        KeyCode::Down | KeyCode::Char('j') => Some(QueueMsg::MoveDown),
+        KeyCode::Up | KeyCode::Char('k') => Some(QueueMsg::MoveUp),
+        KeyCode::PageDown => Some(QueueMsg::PageDown),
+        KeyCode::PageUp => Some(QueueMsg::PageUp),
+        KeyCode::Home | KeyCode::Char('g') => Some(QueueMsg::Top),
+        KeyCode::End | KeyCode::Char('G') => Some(QueueMsg::Bottom),
+        KeyCode::Char(']') | KeyCode::Tab => Some(QueueMsg::NextView),
+        KeyCode::Char('[') | KeyCode::BackTab => Some(QueueMsg::PrevView),
+        KeyCode::Char('f') | KeyCode::Char('/') => Some(QueueMsg::FilterFocus),
+        KeyCode::Char('r') => Some(QueueMsg::Refresh),
+        KeyCode::Enter => Some(QueueMsg::Activate),
+        _ => None,
+    }
+}
+
+/// What a click on the cells `hits` does in the panel.
+pub fn click(hits: &[Hit]) -> Option<QueueMsg> {
+    match hits.iter().rev().find(|hit| !matches!(hit, Hit::Dialog))? {
+        Hit::DialogItem(row) => Some(QueueMsg::ClickRow(*row)),
+        Hit::QueueView(view) => Some(QueueMsg::SelectView(*view)),
+        Hit::QueueFilter => Some(QueueMsg::FilterFocus),
+        Hit::Action(Action::Cancel) => Some(QueueMsg::Close),
+        Hit::Action(Action::Confirm) => Some(QueueMsg::Activate),
+        Hit::Action(Action::QueueRefresh) => Some(QueueMsg::Refresh),
+        _ => None,
+    }
+}
+
+/// How the panel is drawn: as an overlay over a review, or as the whole screen of the picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueFrame {
+    Overlay,
+    Picker,
+}
+
+/// Draws `panel` in `area`: the view tabs with their counts, the filter, the account's error
+/// above the rows, the rows in view, and the status line with the account's login. Only the
+/// rows that fit are built.
+pub fn render(
+    panel: &QueuePanel,
+    config: &ReviewQueueConfig,
+    t: &TuiTheme,
+    hits: &HitMap,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    kind: QueueFrame,
+) {
+    frame.render_widget(Clear, area);
+    hits.add(area, Hit::Dialog);
+    let border = Style::default().fg(t.border_focus);
+    let title = match kind {
+        QueueFrame::Overlay => " Review Queue ",
+        QueueFrame::Picker => " GlintDiff — Review Queue ",
+    };
+    let mut block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .style(t.surface_style())
+        .border_style(border);
+    let view = panel.view_query();
+    if config.enabled
+        && let Some(view) = view
+    {
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(" {} ", status_text(panel, view)),
+                Style::default().fg(t.muted),
+            ))
+            .right_aligned(),
+        );
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 4 || inner.height < 3 {
+        return;
+    }
+
+    let footer_y = inner.bottom() - 1;
+    let body = Rect {
+        height: inner.height - 1,
+        ..inner
+    };
+    if !config.enabled {
+        render_off(t, panel.notice.as_deref(), frame, body, kind);
+        render_footer(t, hits, frame, inner, footer_y, &off_keys(kind));
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(view_tabs(panel, t, hits, inner));
+    lines.push(filter_line(panel, t, hits, inner));
+    lines.push(Line::styled(
+        "─".repeat(usize::from(inner.width)),
+        Style::default().fg(t.border),
+    ));
+    let accounts = view
+        .map(|view| panel.queue.accounts(view))
+        .unwrap_or_default();
+    for account in accounts.iter().filter(|a| a.error.is_some()) {
+        let error = account.error.as_ref().expect("filtered on an error");
+        for (i, chunk) in wrap_words(
+            &error.to_string(),
+            usize::from(inner.width).saturating_sub(4),
+        )
+        .into_iter()
+        .enumerate()
+        {
+            let prefix = if i == 0 { " ✗ " } else { "   " };
+            lines.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(t.crit)),
+                Span::styled(chunk, Style::default().fg(t.warn)),
+            ]));
+        }
+    }
+    let notice = panel
+        .confirm
+        .is_none()
+        .then_some(panel.notice.as_deref())
+        .flatten();
+    let looking = panel.progress.clone().or_else(|| {
+        panel
+            .looking_up
+            .as_ref()
+            .map(|key| format!("Looking for a clone of {}…", one_line(&key.repo_path)))
+    });
+    for (text, color) in [(looking.as_deref(), t.info), (notice, t.warn)] {
+        let Some(text) = text else { continue };
+        for (i, chunk) in wrap_words(text, usize::from(inner.width).saturating_sub(4))
+            .into_iter()
+            .enumerate()
+        {
+            let prefix = if i == 0 { " ! " } else { "   " };
+            lines.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(color)),
+                Span::styled(chunk, Style::default().fg(color)),
+            ]));
+        }
+    }
+
+    let header = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .min(body.height);
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            height: header,
+            ..body
+        },
+    );
+    let list = Rect {
+        y: body.y + header,
+        height: body.height - header,
+        ..body
+    };
+    let rows = panel.rows();
+    if rows.is_empty() {
+        let count = view.and_then(|view| panel.queue.count(view, None));
+        let text = empty_text(count, panel.filter_query.is_some());
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                format!("   {text}"),
+                Style::default().fg(t.muted),
+            )),
+            list,
+        );
+    } else {
+        render_rows(panel, &rows, &accounts, t, hits, frame, list, area);
+    }
+    render_footer(t, hits, frame, inner, footer_y, &row_keys(panel, kind));
+    if let Some(pending) = &panel.confirm {
+        render_confirm(pending, t, frame, area);
+    }
+}
+
+/// The status line: the account's login, then how fresh the view is.
+fn status_text(panel: &QueuePanel, view: &ViewQuery) -> String {
+    let logins: Vec<String> = panel
+        .queue
+        .accounts(view)
+        .iter()
+        .filter_map(|account| account.login.as_ref())
+        .map(|login| format!("@{}", one_line(login)))
+        .collect();
+    let status = panel.queue.status_line(view, &panel.clock);
+    if logins.is_empty() {
+        status
+    } else {
+        format!("{} · {status}", logins.join(", "))
+    }
+}
+
+/// What an empty view says.
+fn empty_text(count: Option<usize>, filtered: bool) -> &'static str {
+    match count {
+        None => "Nothing listed yet. r fetches the queue.",
+        Some(_) if filtered => "No pull request of this view matches the filter.",
+        Some(_) => "No pull request waits in this view.",
+    }
+}
+
+fn view_tabs(panel: &QueuePanel, t: &TuiTheme, hits: &HitMap, inner: Rect) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    let mut x = inner.x + 1;
+    for (i, (view, query)) in panel.views.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" │ ", Style::default().fg(t.border)));
+            x = x.saturating_add(3);
+        }
+        let count = panel
+            .queue
+            .count(query, panel.filter_query.as_ref())
+            .map(|count| format!(" {count}"))
+            .unwrap_or_default();
+        let text = format!("{}{count}", clipped_line(&view.name, 40));
+        let style = if i == panel.view {
+            Style::default()
+                .fg(t.on_accent)
+                .bg(t.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.ink_secondary)
+        };
+        let width = u16::try_from(text.width() + 2).unwrap_or(u16::MAX);
+        hits.add(
+            Rect {
+                x,
+                y: inner.y,
+                width: width.min(inner.right().saturating_sub(x)),
+                height: 1,
+            },
+            Hit::QueueView(i),
+        );
+        x = x.saturating_add(width);
+        spans.push(Span::styled(format!(" {text} "), style));
+    }
+    Line::from(spans)
+}
+
+fn filter_line(panel: &QueuePanel, t: &TuiTheme, hits: &HitMap, inner: Rect) -> Line<'static> {
+    hits.add(
+        Rect {
+            y: inner.y + 1,
+            height: 1,
+            ..inner
+        },
+        Hit::QueueFilter,
+    );
+    let mut spans = vec![Span::styled(
+        " Filter: ",
+        Style::default().fg(if panel.filter_editing {
+            t.accent
+        } else {
+            t.muted
+        }),
+    )];
+    if panel.filter.is_empty() && !panel.filter_editing {
+        spans.push(Span::styled(
+            "f or / filters by text and qualifiers, such as ci:failing or repo:acme/app",
+            Style::default().fg(t.muted),
+        ));
+    } else {
+        spans.push(Span::styled(
+            one_line(&panel.filter),
+            Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+        ));
+        if panel.filter_editing {
+            spans.push(Span::styled("▏", Style::default().fg(t.accent)));
+        }
+    }
+    if let Some(error) = &panel.filter_error {
+        spans.push(Span::styled(
+            format!("  ✗ {}", one_line(error)),
+            Style::default().fg(t.crit),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// The rows of `list`'s height from the scroll position that keeps the cursor in view, each
+/// its line of facts and the local line beneath it when there is one.
+#[allow(clippy::too_many_arguments)]
+fn render_rows(
+    panel: &QueuePanel,
+    rows: &[VisibleRow<'_>],
+    accounts: &[AccountStatus],
+    t: &TuiTheme,
+    hits: &HitMap,
+    frame: &mut Frame<'_>,
+    list: Rect,
+    block_area: Rect,
+) {
+    let height = usize::from(list.height);
+    if height == 0 {
+        return;
+    }
+    let cursor = panel.cursor.min(rows.len() - 1);
+    let row_height = |row: &VisibleRow<'_>| 1 + usize::from(local_line(row.row).is_some());
+    // The scroll moves only as far as it takes to keep the cursor's row whole in view.
+    let mut scroll = panel.scroll.get().min(cursor);
+    let mut used: usize = rows[scroll..=cursor].iter().map(row_height).sum();
+    while used > height && scroll < cursor {
+        used -= row_height(&rows[scroll]);
+        scroll += 1;
+    }
+    panel.scroll.set(scroll);
+
+    let mut lines = Vec::with_capacity(height);
+    let mut shown = 0;
+    let mut y = list.y;
+    for (i, row) in rows.iter().enumerate().skip(scroll) {
+        if lines.len() >= height {
+            break;
+        }
+        let viewer = accounts
+            .iter()
+            .find(|a| a.host.eq_ignore_ascii_case(&row.row.item.key.host))
+            .and_then(|a| a.login.as_deref())
+            .unwrap_or_default();
+        let selected = i == cursor;
+        let mut first = row_line(
+            row,
+            viewer,
+            selected,
+            &panel.clock,
+            t,
+            usize::from(list.width),
+        );
+        if selected {
+            first = fill_row(first, t.cursor_style(), list.width);
+        }
+        lines.push(first);
+        let mut tall = 1;
+        if let Some(local) = local_line(row.row)
+            && lines.len() < height
+        {
+            let mut second = Line::from(vec![
+                Span::raw("      "),
+                Span::styled(one_line(&local), Style::default().fg(t.muted)),
+            ]);
+            if selected {
+                second = fill_row(second, t.cursor_style(), list.width);
+            }
+            lines.push(second);
+            tall = 2;
+        }
+        hits.add_row(list, y, tall, Hit::DialogItem(i));
+        y = y.saturating_add(tall);
+        shown += 1;
+    }
+    panel.page.set(shown.max(1));
+    frame.render_widget(Paragraph::new(lines).style(t.surface_style()), list);
+    render_scrollbar(
+        frame,
+        t,
+        border_track(block_area, list),
+        Style::default().fg(t.border_focus),
+        rows.len(),
+        shown,
+        scroll,
+    );
+}
+
+/// One row's line of facts: repository and number, title, author, draft marker, size, CI,
+/// threads, why the viewer is on it and how long ago it changed. `?` in front marks a row the
+/// view could not tell belongs.
+fn row_line(
+    row: &VisibleRow<'_>,
+    viewer: &str,
+    selected: bool,
+    clock: &Clock,
+    t: &TuiTheme,
+    width: usize,
+) -> Line<'static> {
+    let item = &row.row.item;
+    let muted = Style::default().fg(t.muted);
+    let mut right: Vec<Span<'static>> = Vec::new();
+    let mut push = |text: String, style: Style| {
+        if !text.is_empty() {
+            right.push(Span::raw("  "));
+            right.push(Span::styled(text, style));
+        }
+    };
+    if item.is_draft {
+        push("draft".to_string(), Style::default().fg(t.status_question));
+    }
+    let bot = if item.author.is_bot { " (bot)" } else { "" };
+    push(
+        format!("@{}{bot}", clipped_line(&item.author.login, 24)),
+        Style::default().fg(t.ink_secondary),
+    );
+    push(size_text(item.size.as_ref()), muted);
+    let ci_color = match item.ci {
+        Known::Known(CiRollup::Passing) => t.good,
+        Known::Known(CiRollup::Failing) => t.crit,
+        Known::Known(CiRollup::Pending) => t.warn,
+        _ => t.muted,
+    };
+    push(
+        ci_badge(&item.ci).to_string(),
+        Style::default().fg(ci_color),
+    );
+    let threads_color = match &item.threads {
+        Known::Known(threads) if threads.unresolved > 0 => t.warn,
+        _ => t.muted,
+    };
+    push(
+        threads_text(&item.threads),
+        Style::default().fg(threads_color),
+    );
+    push(why_text(item, viewer), Style::default().fg(t.info));
+    push(clock.short(item.updated_at), muted);
+
+    let lead = if selected { " ▸ " } else { "   " };
+    let mark = if row.uncertain { "? " } else { "  " };
+    let label = clipped_line(&item.key.label(), 32);
+    let right_width: usize = right.iter().map(|span| span.content.width()).sum();
+    let fixed = lead.width() + mark.width() + label.width() + 2;
+    let room = width.saturating_sub(fixed + right_width).max(12);
+    let title = clipped_line(&item.title, room.saturating_sub(1));
+    let pad = room.saturating_sub(title.width());
+
+    let mut spans = vec![
+        Span::raw(lead),
+        Span::styled(
+            mark,
+            Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            label,
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(title, Style::default().fg(t.ink)),
+        Span::raw(" ".repeat(pad)),
+    ];
+    spans.extend(right);
+    Line::from(spans)
+}
+
+/// The keys of the footer, each text a click can press.
+type FooterKeys = Vec<(&'static str, Option<Action>)>;
+
+fn row_keys(panel: &QueuePanel, kind: QueueFrame) -> FooterKeys {
+    let close = match kind {
+        QueueFrame::Overlay => "Esc: close",
+        QueueFrame::Picker => "q: quit",
+    };
+    if panel.filter_editing {
+        return vec![
+            (" Enter: keep the filter", None),
+            (" · ", None),
+            ("Esc: clear it", None),
+            (" ", None),
+        ];
+    }
+    vec![
+        (" ↑↓ move · ", None),
+        ("Enter: open", Some(Action::Confirm)),
+        (" · [ ] view · f filter · ", None),
+        ("r: refresh", Some(Action::QueueRefresh)),
+        (" · ", None),
+        (close, Some(Action::Cancel)),
+        (" ", None),
+    ]
+}
+
+fn off_keys(kind: QueueFrame) -> FooterKeys {
+    let close = match kind {
+        QueueFrame::Overlay => "Esc: close",
+        QueueFrame::Picker => "q: quit",
+    };
+    vec![
+        (" ", None),
+        ("Enter: turn the queue on", Some(Action::Confirm)),
+        (" · ", None),
+        (close, Some(Action::Cancel)),
+        (" ", None),
+    ]
+}
+
+fn render_footer(
+    t: &TuiTheme,
+    hits: &HitMap,
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    y: u16,
+    keys: &FooterKeys,
+) {
+    let spans: Vec<Span<'static>> = keys
+        .iter()
+        .map(|(text, action)| {
+            let style = if action.is_some() {
+                Style::default().fg(t.accent)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            Span::styled(*text, style)
+        })
+        .collect();
+    let area = Rect {
+        y,
+        height: 1,
+        ..inner
+    };
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    hits.add_segments(area.x, y, area.right(), keys);
+}
+
+/// What the queue does, shown while it is off. Nothing is asked of any host until it is on.
+fn render_off(
+    t: &TuiTheme,
+    notice: Option<&str>,
+    frame: &mut Frame<'_>,
+    body: Rect,
+    kind: QueueFrame,
+) {
+    let width = usize::from(body.width).saturating_sub(6).max(20);
+    let mut lines = vec![
+        Line::raw(""),
+        Line::styled(
+            "   The Review Queue is off.",
+            Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(""),
+    ];
+    let paragraphs = [
+        "It lists the open pull requests that wait for your review, across repositories: \
+         review requests for you and your teams, pull requests you reviewed that moved on, and \
+         your own. Views and a filter slice the list, also by what is known locally: unresolved \
+         threads, local drafts, review progress.",
+        "Turning it on saves [review_queue] enabled = true. The queue then asks GitHub with your \
+         gh login (or the token you configured) when it opens and its listing is older than \
+         refresh_after_minutes, and keeps the listing in review_queue.json in your state \
+         directory. Nothing is asked before you turn it on.",
+    ];
+    for paragraph in paragraphs {
+        for chunk in wrap_words(paragraph, width) {
+            lines.push(Line::styled(
+                format!("   {chunk}"),
+                Style::default().fg(t.ink_secondary),
+            ));
+        }
+        lines.push(Line::raw(""));
+    }
+    let hint = match kind {
+        QueueFrame::Overlay => {
+            "   Enter turns it on. The switch is also in Settings (,), under Appearance."
+        }
+        QueueFrame::Picker => "   Enter turns it on.",
+    };
+    lines.push(Line::styled(hint, Style::default().fg(t.accent)));
+    // Why the last attempt to turn it on did not (the settings file could not be read).
+    if let Some(notice) = notice {
+        lines.push(Line::raw(""));
+        for (i, chunk) in wrap_words(notice, width).into_iter().enumerate() {
+            let prefix = if i == 0 { " ! " } else { "   " };
+            lines.push(Line::styled(
+                format!("{prefix}{chunk}"),
+                Style::default().fg(t.warn),
+            ));
+        }
+    }
+    // Only Enter or the footer's "Enter: turn the queue on" turns it on: a click on the text
+    // that explains what turning it on does is not consent to it.
+    frame.render_widget(Paragraph::new(lines), body);
+}
+
+/// The question before a row of another repository is opened over unsaved text.
+fn render_confirm(pending: &PendingOpen, t: &TuiTheme, frame: &mut Frame<'_>, area: Rect) {
+    let width = area.width.saturating_sub(8).min(72);
+    let inner_width = usize::from(width.saturating_sub(4)).max(10);
+    let mut lines = vec![Line::raw("")];
+    for chunk in wrap_words(
+        &format!(
+            "Opening {} switches to {}. This review has text that is not saved:",
+            one_line(&pending.key.label()),
+            pending.clone.display()
+        ),
+        inner_width,
+    ) {
+        lines.push(Line::styled(
+            format!(" {chunk}"),
+            Style::default().fg(t.ink),
+        ));
+    }
+    for draft in &pending.drafts {
+        lines.push(Line::styled(
+            format!("   • {draft}"),
+            Style::default().fg(t.ink_secondary),
+        ));
+    }
+    lines.push(Line::raw(""));
+    let button = |label: &'static str, selected: bool, danger: bool| {
+        let color = if danger { t.crit } else { t.ink };
+        let style = if selected {
+            Style::default()
+                .fg(color)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default().fg(color)
+        };
+        Span::styled(format!(" {label} "), style)
+    };
+    lines.push(Line::from(vec![
+        Span::raw("   "),
+        button("Stay", !pending.discard_selected, false),
+        Span::raw("   "),
+        button("Discard and open", pending.discard_selected, true),
+    ]));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " Tab: switch · Enter: choose · Esc: stay",
+        Style::default().fg(t.muted),
+    ));
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).style(t.surface_style()).block(
+            Block::default()
+                .title(" Open another repository? ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.warn)),
+        ),
+        popup,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glintdiff_core::review_queue::sample::{SampleQueue, sample_clock, sample_queue};
+
+    fn enabled() -> ReviewQueueConfig {
+        ReviewQueueConfig {
+            enabled: true,
+            ..ReviewQueueConfig::default()
+        }
+    }
+
+    fn panel(state: SampleQueue) -> QueuePanel {
+        let mut panel = QueuePanel::new(sample_queue(state), &enabled());
+        panel.clock = sample_clock();
+        panel
+    }
+
+    #[test]
+    fn a_filter_narrows_the_rows_in_memory_and_keeps_the_last_good_one_while_typed() {
+        let mut panel = panel(SampleQueue::Rows);
+        assert_eq!(panel.rows().len(), 4);
+        for ch in "repo:acme/app".chars() {
+            assert!(
+                panel
+                    .handle(QueueMsg::FilterChar(ch), &enabled())
+                    .is_empty()
+            );
+        }
+        assert_eq!(panel.rows().len(), 2);
+        for ch in " ci".chars() {
+            panel.handle(QueueMsg::FilterChar(ch), &enabled());
+        }
+        assert!(panel.filter_error.is_none());
+        let before: Vec<_> = panel
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.clone())
+            .collect();
+        // `ci:` does not parse yet: the rows stay those of the last filter that did.
+        panel.handle(QueueMsg::FilterChar(':'), &enabled());
+        assert!(panel.filter_error.is_some());
+        let after: Vec<_> = panel
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.clone())
+            .collect();
+        assert_eq!(after, before);
+        panel.handle(QueueMsg::FilterClear, &enabled());
+        assert_eq!(panel.rows().len(), 4);
+        assert!(panel.filter_error.is_none());
+    }
+
+    #[test]
+    fn a_row_without_a_clone_says_so_and_opens_nothing() {
+        let mut panel = panel(SampleQueue::Rows);
+        panel.cursor = 3;
+        let key = panel.selected_key().unwrap();
+        assert_eq!(key.label(), "acme/infra #77");
+        assert_eq!(
+            panel.handle(QueueMsg::Activate, &enabled()),
+            vec![QueueEffect::FindRepository(key.clone())]
+        );
+        // A second Enter while it is looked up asks nothing more.
+        assert!(panel.handle(QueueMsg::Activate, &enabled()).is_empty());
+        let effects = panel.handle(
+            QueueMsg::Found {
+                key: key.clone(),
+                clone: None,
+                recent: true,
+            },
+            &enabled(),
+        );
+        assert!(effects.is_empty());
+        assert_eq!(
+            panel.notice.as_deref(),
+            Some(
+                "acme/infra has no clone among the repositories GlintDiff has opened: open \
+                 GlintDiff in its folder, then open acme/infra #77 from the queue."
+            )
+        );
+        assert_eq!(panel.rows().len(), 4, "the row stays");
+    }
+
+    #[test]
+    fn the_question_about_unsaved_text_starts_on_stay() {
+        let mut panel = panel(SampleQueue::Rows);
+        let key = panel.selected_key().unwrap();
+        panel.ask_before_open(key.clone(), PathBuf::from("/repos/app"), vec!["text"]);
+        assert!(panel.handle(QueueMsg::ConfirmAnswer, &enabled()).is_empty());
+        assert!(panel.confirm.is_none());
+
+        panel.ask_before_open(key.clone(), PathBuf::from("/repos/app"), vec!["text"]);
+        panel.handle(QueueMsg::ConfirmToggle, &enabled());
+        assert_eq!(
+            panel.handle(QueueMsg::ConfirmAnswer, &enabled()),
+            vec![QueueEffect::Open {
+                key,
+                clone: PathBuf::from("/repos/app"),
+                confirmed: true
+            }]
+        );
+    }
+}

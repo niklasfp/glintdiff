@@ -28,7 +28,10 @@ use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::pull_request::PullRequestKey;
+use glintdiff_core::review_queue::sample::{SampleQueue, sample_clock, sample_queue};
 use glintdiff_core::theme::Theme;
+use glintdiff_tui::queue_picker::QueuePicker;
+use glintdiff_tui::queue_view::{QueueMsg, QueuePanel};
 use glintdiff_tui::symbols_view::SymbolFilterMsg;
 use glintdiff_tui::{AppModel, ColorSupport, DiffLayoutPref, InspectorTab, Msg, render, update};
 
@@ -96,6 +99,13 @@ const SCENES: &[&str] = &[
     "submodule",
     "starting",
     "stats-pending",
+    "queue",
+    "queue-off",
+    "queue-empty",
+    "queue-rate-limited",
+    "queue-signed-out",
+    "queue-confirm",
+    "queue-picker",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -218,6 +228,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Times of comments read against a fixed clock, so a picture does not depend on when or
     // where it is drawn.
     model.clock = glintdiff_core::comment_time::sample_clock();
+    // The `glintdiff queue` picker, drawn in place of the review.
+    let mut picker: Option<QueuePicker> = None;
 
     match scene.as_str() {
         "split" => {
@@ -931,6 +943,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        "queue" | "queue-off" | "queue-empty" | "queue-rate-limited" | "queue-signed-out"
+        | "queue-confirm" | "queue-picker" => {
+            // The sample queue both apps draw: the rows a run would have listed, never a
+            // request. Opening the overlay asks for runs that a headless frame does not start.
+            let state = match scene.as_str() {
+                "queue-empty" => SampleQueue::Empty,
+                "queue-rate-limited" => SampleQueue::RateLimited,
+                "queue-signed-out" => SampleQueue::SignedOut,
+                _ => SampleQueue::Rows,
+            };
+            model.config.review_queue.enabled = scene != "queue-off";
+            let mut panel = QueuePanel::new(sample_queue(state), &model.config.review_queue);
+            panel.clock = sample_clock();
+            if scene == "queue-picker" {
+                picker = Some(QueuePicker::new(
+                    panel,
+                    model.config.clone(),
+                    model.tui_theme.clone(),
+                ));
+            } else {
+                model.queue = panel;
+                let _ = update(&mut model, Msg::OpenReviewQueue);
+            }
+            if scene == "queue-confirm" {
+                // A row of another repository, opened while the assistant still writes.
+                model.assistant.busy = true;
+                let _ = update(&mut model, Msg::Queue(QueueMsg::Activate));
+                if let Some(key) = model.queue.looking_up.clone() {
+                    let clone = Some(PathBuf::from("/work/acme-app"));
+                    let _ = update(
+                        &mut model,
+                        Msg::Queue(QueueMsg::Found {
+                            key,
+                            clone,
+                            recent: true,
+                        }),
+                    );
+                }
+            }
+        }
         other => {
             return Err(format!("unknown scene '{other}' (use --list-scenes)").into());
         }
@@ -938,7 +990,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let backend = TestBackend::new(cols, rows);
     let mut terminal = Terminal::new(backend)?;
-    terminal.draw(|frame| render(&mut model, frame))?;
+    match &picker {
+        Some(picker) => {
+            terminal.draw(|frame| glintdiff_tui::queue_picker::render(picker, frame))?;
+        }
+        None => {
+            terminal.draw(|frame| render(&mut model, frame))?;
+        }
+    }
     if scene.starts_with("compare-") {
         // The worker's answers for the pictures that frame asked for: what comparing them
         // found is part of the next frame.

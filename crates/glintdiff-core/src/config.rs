@@ -691,9 +691,9 @@ pub struct UiConfig {
     /// Whether the right side panel (`Comments`, `AST Symbols`, `PR & Jira`, `AI`) is open at
     /// start. The key keeps the panel's earlier name.
     pub inspector_open: bool,
-    /// Whether the desktop app remembers the repositories it opened, for its start page and
-    /// its File menu. The list is kept in the state directory, not in this file. Off:
-    /// nothing is recorded, read or shown.
+    /// Whether the apps remember the repositories they opened, for the desktop app's start
+    /// page and File menu and for finding the clone of a Review Queue row. The list is kept in
+    /// the state directory, not in this file. Off: nothing is recorded, read or shown.
     pub remember_recent_repositories: bool,
     /// Whether the terminal app takes the mouse: clicks focus panes, pick tabs, files and
     /// lines, and the wheel scrolls the pane under the pointer. Off: the terminal keeps the

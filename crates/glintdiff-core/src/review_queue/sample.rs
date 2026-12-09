@@ -1,0 +1,361 @@
+//! The queue both apps draw in their headless scenes and tests: one state, built through the
+//! public API ([`ReviewQueue::refresh_request`] and [`ReviewQueue::apply`]), so the scenes of
+//! the terminal app and of the desktop app show the same rows, in the same order, in the same
+//! words.
+//!
+//! Nothing here touches the network or the file system.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+
+use crate::comment_time::Clock;
+use crate::providers::error::{ProviderError, ProviderErrorKind};
+use crate::review_queue::provider::QueueEnrichment;
+use crate::review_queue::query::ViewQuery;
+use crate::review_queue::run::{QueueEvent, QueuePart};
+use crate::review_queue::{
+    CiRollup, DiffSize, Involvement, Known, LocalFacts, QueueAuthor, QueueItem, QueueItemKey,
+    RequestedReviewer, ReviewQueue, Reviewer, ThreadCount,
+};
+
+/// The host of every sample row.
+pub const SAMPLE_HOST: &str = "github.com";
+
+/// The login the sample account belongs to.
+pub const SAMPLE_LOGIN: &str = "niklas";
+
+/// Which state of the queue a scene shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleQueue {
+    /// Rows with known, unknown and local facts.
+    Rows,
+    /// The involvement listing was fetched and is empty.
+    Empty,
+    /// The rows of an earlier refresh, and a refresh that hit the request limit.
+    RateLimited,
+    /// No login: the host refused before anything was listed.
+    SignedOut,
+}
+
+/// When the sample listing was fetched: 4 minutes before [`sample_clock`].
+pub fn sample_fetched_at() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-12-08T10:00:00Z")
+        .expect("a valid time")
+        .with_timezone(&Utc)
+}
+
+/// The clock sample queues are drawn against, so "updated 4m ago" reads the same anywhere.
+pub fn sample_clock() -> Clock {
+    Clock::fixed(sample_fetched_at() + TimeDelta::minutes(4))
+}
+
+/// The queue `state` shows, filled as a run would fill it.
+pub fn sample_queue(state: SampleQueue) -> ReviewQueue {
+    let mut queue = ReviewQueue::default();
+    let at = sample_fetched_at();
+    match state {
+        SampleQueue::Rows => fill(&mut queue, sample_items(), true, at),
+        SampleQueue::Empty => fill(&mut queue, Vec::new(), false, at),
+        SampleQueue::RateLimited => {
+            fill(&mut queue, sample_items(), true, at - TimeDelta::hours(1));
+            fail(
+                &mut queue,
+                ProviderError {
+                    provider: "github".to_string(),
+                    host: Some(SAMPLE_HOST.to_string()),
+                    kind: ProviderErrorKind::RateLimited,
+                    retry_at: Some(at + TimeDelta::minutes(30)),
+                    message: "GitHub's request limit is used up until 10:30. Try again then."
+                        .to_string(),
+                },
+                at,
+            );
+        }
+        SampleQueue::SignedOut => fail(
+            &mut queue,
+            ProviderError {
+                provider: "github".to_string(),
+                host: Some(SAMPLE_HOST.to_string()),
+                kind: ProviderErrorKind::Unauthenticated,
+                retry_at: None,
+                message: "Not signed in to github.com. Run `gh auth login`, or set GITHUB_TOKEN."
+                    .to_string(),
+            },
+            at,
+        ),
+    }
+    queue
+}
+
+/// A queue with `count` plain rows requested of the viewer, for tests of long lists.
+pub fn sample_queue_of(count: usize) -> ReviewQueue {
+    let mut queue = ReviewQueue::default();
+    let items = (1..=count)
+        .map(|number| {
+            let mut item = item(
+                "acme/app",
+                number as u64,
+                &format!("Change {number}"),
+                "maria",
+            );
+            item.requested = vec![you()];
+            item
+        })
+        .collect();
+    fill(&mut queue, items, false, sample_fetched_at());
+    queue
+}
+
+fn involvement_view() -> ViewQuery {
+    ViewQuery::parse("review-requested:@me").expect("a valid query")
+}
+
+/// One finished run that lists `items`, with their enrichment and local facts when `facts`.
+fn fill(queue: &mut ReviewQueue, items: Vec<QueueItem>, facts: bool, at: DateTime<Utc>) {
+    let request = queue
+        .refresh_request(&involvement_view(), at, Duration::ZERO, true)
+        .expect("a forced request");
+    let mut events = vec![QueueEvent::Listed {
+        host: SAMPLE_HOST.to_string(),
+        login: SAMPLE_LOGIN.to_string(),
+        search: None,
+        items,
+        truncated: false,
+    }];
+    if facts {
+        events.push(QueueEvent::Enriched {
+            host: SAMPLE_HOST.to_string(),
+            updates: sample_enrichment(),
+        });
+        events.push(QueueEvent::Local {
+            updates: sample_local_facts(),
+        });
+    }
+    events.push(QueueEvent::Finished);
+    for event in events {
+        queue.apply(request.seq, event, at);
+    }
+}
+
+/// One finished run whose host refused with `error`.
+fn fail(queue: &mut ReviewQueue, error: ProviderError, at: DateTime<Utc>) {
+    let request = queue
+        .refresh_request(&involvement_view(), at, Duration::ZERO, true)
+        .expect("a forced request");
+    for event in [
+        QueueEvent::Failed {
+            host: SAMPLE_HOST.to_string(),
+            part: QueuePart::List,
+            error,
+        },
+        QueueEvent::Finished,
+    ] {
+        queue.apply(request.seq, event, at);
+    }
+}
+
+fn you() -> RequestedReviewer {
+    RequestedReviewer {
+        who: Reviewer::User(SAMPLE_LOGIN.to_string()),
+        code_owner: false,
+    }
+}
+
+fn team(slug: &str, code_owner: bool) -> RequestedReviewer {
+    RequestedReviewer {
+        who: Reviewer::Team(format!("acme/{slug}")),
+        code_owner,
+    }
+}
+
+fn item(repo_path: &str, number: u64, title: &str, author: &str) -> QueueItem {
+    let at = sample_fetched_at() - TimeDelta::minutes(i64::try_from(number % 600).unwrap_or(0));
+    QueueItem {
+        key: QueueItemKey {
+            host: SAMPLE_HOST.to_string(),
+            repo_path: repo_path.to_string(),
+            number,
+        },
+        node_id: format!("PR_{repo_path}_{number}"),
+        url: format!("https://{SAMPLE_HOST}/{repo_path}/pull/{number}"),
+        title: title.to_string(),
+        author: QueueAuthor {
+            login: author.to_string(),
+            is_bot: false,
+        },
+        is_draft: false,
+        created_at: at,
+        updated_at: at,
+        base_ref: "main".to_string(),
+        head_oid: format!("head{number}"),
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        size: None,
+        review_decision: None,
+        requested: Vec::new(),
+        involvement: Involvement {
+            review_requested: true,
+            reviewed: false,
+        },
+        my_review: None,
+        threads: Known::Unknown,
+        ci: Known::Unknown,
+    }
+}
+
+fn size(additions: u32, deletions: u32, changed_files: u32) -> Option<DiffSize> {
+    Some(DiffSize {
+        additions,
+        deletions,
+        changed_files,
+    })
+}
+
+/// The rows of [`SampleQueue::Rows`], as the host lists them: no thread counts or CI yet.
+pub fn sample_items() -> Vec<QueueItem> {
+    let mut token = item("acme/app", 412, "Fix token refresh race", "maria");
+    token.size = size(182, 40, 6);
+    token.requested = vec![you()];
+    token.updated_at = sample_fetched_at() - TimeDelta::minutes(12);
+
+    let mut billing = item("acme/app", 398, "Split billing worker", "jon");
+    billing.size = size(940, 310, 31);
+    billing.requested = vec![team("platform", false)];
+    billing.updated_at = sample_fetched_at() - TimeDelta::hours(3);
+
+    let mut image = item("acme/infra", 77, "Bump base image", "dependabot");
+    image.author.is_bot = true;
+    image.size = size(4, 4, 1);
+    image.requested = vec![you()];
+    image.updated_at = sample_fetched_at() - TimeDelta::days(2);
+
+    let mut onboarding = item("acme/web", 1203, "New onboarding flow", "lee");
+    onboarding.is_draft = true;
+    onboarding.requested = vec![team("design", true)];
+    onboarding.updated_at = sample_fetched_at() - TimeDelta::minutes(40);
+
+    vec![token, billing, image, onboarding]
+}
+
+/// Thread counts and CI of the sample rows that have them; `acme/web #1203` and the threads
+/// of `acme/infra #77` stay unknown.
+fn sample_enrichment() -> Vec<(String, QueueEnrichment)> {
+    let known = |unresolved, ci| QueueEnrichment {
+        threads: Known::Known(ThreadCount {
+            unresolved,
+            total: unresolved + 1,
+        }),
+        ci: Known::Known(ci),
+    };
+    vec![
+        ("PR_acme/app_412".to_string(), known(2, CiRollup::Passing)),
+        ("PR_acme/app_398".to_string(), known(0, CiRollup::Failing)),
+        (
+            "PR_acme/infra_77".to_string(),
+            QueueEnrichment {
+                threads: Known::Unknown,
+                ci: Known::Known(CiRollup::Pending),
+            },
+        ),
+    ]
+}
+
+/// What the local clones know: `acme/app` is cloned with a review under way, `acme/infra` is
+/// not cloned, and `acme/web` was not looked up.
+fn sample_local_facts() -> Vec<(QueueItemKey, LocalFacts)> {
+    let key = |repo_path: &str, number| QueueItemKey {
+        host: SAMPLE_HOST.to_string(),
+        repo_path: repo_path.to_string(),
+        number,
+    };
+    let cloned = |reviewed_files, unpublished_comments| LocalFacts {
+        clone: Some(PathBuf::from("/repos/app")),
+        remote: Some("origin".to_string()),
+        reviewed_files,
+        flagged_files: 0,
+        open_comments: unpublished_comments,
+        unpublished_comments,
+        last_opened_head: None,
+    };
+    vec![
+        (key("acme/app", 412), cloned(3, 2)),
+        (key("acme/app", 398), cloned(0, 0)),
+        (
+            key("acme/infra", 77),
+            LocalFacts {
+                clone: None,
+                remote: None,
+                reviewed_files: 0,
+                flagged_files: 0,
+                open_comments: 0,
+                unpublished_comments: 0,
+                last_opened_head: None,
+            },
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review_queue::text::{ci_badge, local_line, threads_text, why_text};
+
+    #[test]
+    fn the_sample_rows_show_known_unknown_and_local_facts() {
+        let queue = sample_queue(SampleQueue::Rows);
+        let view = involvement_view();
+        let rows = queue.rows(&view, None);
+        let labels: Vec<String> = rows.iter().map(|row| row.row.item.key.label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "acme/app #412",
+                "acme/web #1203",
+                "acme/app #398",
+                "acme/infra #77"
+            ]
+        );
+        let token = rows[0].row;
+        assert_eq!(ci_badge(&token.item.ci), "✓");
+        assert_eq!(threads_text(&token.item.threads), "2 unresolved");
+        assert_eq!(why_text(&token.item, SAMPLE_LOGIN), "you");
+        assert_eq!(
+            local_line(token).as_deref(),
+            Some("3 of 6 files reviewed · 2 local drafts")
+        );
+        let draft = rows[1].row;
+        assert_eq!(threads_text(&draft.item.threads), "?");
+        assert_eq!(
+            why_text(&draft.item, SAMPLE_LOGIN),
+            "team: design · code owner"
+        );
+        assert_eq!(local_line(draft), None);
+        assert_eq!(local_line(rows[3].row).as_deref(), Some("not cloned"));
+        assert_eq!(queue.status_line(&view, &sample_clock()), "updated 4m ago");
+    }
+
+    #[test]
+    fn the_failing_samples_keep_their_rows_and_say_why() {
+        let view = involvement_view();
+        let limited = sample_queue(SampleQueue::RateLimited);
+        assert_eq!(limited.count(&view, None), Some(4));
+        let accounts = limited.accounts(&view);
+        assert_eq!(
+            accounts[0].error.as_ref().map(|e| e.kind),
+            Some(ProviderErrorKind::RateLimited)
+        );
+
+        let signed_out = sample_queue(SampleQueue::SignedOut);
+        assert_eq!(signed_out.count(&view, None), None);
+        assert_eq!(
+            signed_out.accounts(&view)[0].error.as_ref().map(|e| e.kind),
+            Some(ProviderErrorKind::Unauthenticated)
+        );
+
+        let empty = sample_queue(SampleQueue::Empty);
+        assert_eq!(empty.count(&view, None), Some(0));
+        assert_eq!(sample_queue_of(500).count(&view, None), Some(500));
+    }
+}

@@ -2,7 +2,7 @@
 //! messages, debounced filesystem watcher notifications, and clean `$EDITOR` handoff.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -30,7 +30,9 @@ use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::crash::CrashNotice;
 use glintdiff_core::git::DiffTarget;
+use glintdiff_core::pull_request::{OpenedPullRequest, PullRequestOpening};
 use glintdiff_core::store::EditOutcome;
+use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_core::watch::DirtyWatcher;
 
 use crate::graphics::{
@@ -41,9 +43,14 @@ use crate::preview::{
     DrawnImage, ImageKey, MAX_IMAGE_JOBS, Picture, PictureSide, image_source, lookup_prepared_key,
     rgb_of, sides_have_same_size,
 };
+use crate::queue_picker::{PickerEffect, PickerMsg, QueuePicker};
+use crate::queue_runs::{
+    QueueRuns, known_repositories, load_snapshot, record_recent, save_snapshot, turn_queue_on,
+};
+use crate::queue_view::QueuePanel;
 use crate::state::{AppModel, Effect, InspectorTab, Msg, Overlay, update};
 use crate::symbols_view::SymbolFilterMsg;
-use crate::theme::{ColorSupport, detect_terminal_dark};
+use crate::theme::{ColorSupport, TuiTheme, detect_terminal_dark};
 use crate::view::render;
 use crate::worker::{ImageJob, ImagePrepared, ImageWorker, WorkerHandle, WorkerReq, WorkerResp};
 
@@ -56,6 +63,9 @@ enum Flow {
     Switch {
         target: DiffTarget,
         notice: Option<String>,
+        /// The repository to open it in, when it is not the one open: a pull request of the
+        /// Review Queue.
+        repository: Option<PathBuf>,
     },
 }
 
@@ -78,6 +88,8 @@ struct ReviewUi {
     worker_ready: Arc<AtomicBool>,
     watcher: Option<DirtyWatcher>,
     assistant: AssistantRunner,
+    /// The Review Queue's runs and clone search, which wake the loop through `worker_ready`.
+    queue_runs: QueueRuns,
 }
 
 impl ReviewUi {
@@ -107,6 +119,9 @@ impl ReviewUi {
             notify_flag.store(true, Ordering::Release);
         }));
         let images = ImageWorker::spawn(Arc::clone(&worker_ready));
+        let queue_runs = QueueRuns::new(Arc::clone(&worker_ready));
+        // The Review Queue finds a pull request's clone among the repositories opened before.
+        record_recent(&workspace.context.workdir, &config, paths);
         let mut model = AppModel::starting(
             &workspace,
             config,
@@ -156,6 +171,7 @@ impl ReviewUi {
             worker_ready,
             watcher,
             assistant,
+            queue_runs,
         })
     }
 }
@@ -281,34 +297,53 @@ pub fn run_tui(
         .crash_dir()
         .and_then(|dir| CrashNotice::new(glintdiff_core::crash::unread_reports(dir, CRASH_APP)));
 
-    let _ = TUI_THREAD.set(std::thread::current().id());
-    enable_raw_mode()?;
-    TERMINAL_HELD.store(true, Ordering::SeqCst);
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    // The listings the queue kept from the last start, when it is on.
+    ui.model.queue = QueuePanel::new(
+        load_snapshot(&ui.model.config, &paths),
+        &ui.model.config.review_queue,
+    );
 
-    let run_result = loop {
-        let flow = event_loop(
-            &mut terminal,
-            &mut ui.model,
-            &mut ui.workspace,
-            &ui.worker,
-            &ui.images,
-            &ui.worker_ready,
-            ui.watcher.as_ref(),
-            &mut ui.assistant,
-        );
+    let mut terminal = take_terminal()?;
+    let run_result = session_loop(&mut terminal, &mut ui, &paths, path, cli_base);
+    restore_terminal(&mut terminal, &ui.model);
+    run_result
+}
+
+/// Runs the reviews of one start on `terminal`, beginning with `ui`, until the reviewer quits:
+/// a switch of review opens the next one in its place, in another repository when the switch
+/// names one.
+fn session_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ui: &mut ReviewUi,
+    paths: &ConfigPaths,
+    path: &Path,
+    cli_base: Option<String>,
+) -> Result<()> {
+    // Where the review on screen is, and the `--base` it was opened with: a switch to another
+    // repository leaves the base of this one behind.
+    let mut path = path.to_path_buf();
+    let mut cli_base = cli_base;
+    loop {
+        let flow = event_loop(terminal, ui);
         match flow {
-            Ok(Flow::Switch { target, notice }) => {
+            Ok(Flow::Switch {
+                target,
+                notice,
+                repository,
+            }) => {
+                let (next_path, next_base) = match repository {
+                    Some(repository) if repository != ui.workspace.context.workdir => {
+                        (repository, None)
+                    }
+                    _ => (path.clone(), cli_base.clone()),
+                };
                 // The theme in use and the settings stay; the review and all its state change.
                 let next = ReviewUi::open(
-                    path,
-                    cli_base.clone(),
+                    &next_path,
+                    next_base.clone(),
                     target,
                     ui.model.config.clone(),
-                    &paths,
+                    paths,
                     Some(ui.model.theme_spec.clone()),
                     OpeningNotes {
                         opened: notice,
@@ -319,30 +354,234 @@ pub fn run_tui(
                     Ok(mut next) => {
                         // The notice is about the app, not the review: it stays.
                         next.model.crash = ui.model.crash.take();
+                        // So is the Review Queue, with what it listed.
+                        next.model.queue = std::mem::take(&mut ui.model.queue);
                         if let Some(protocol) = ui.model.preview.graphics {
                             let _ = io::Write::write_all(
                                 terminal.backend_mut(),
                                 protocol.clear_sequence(),
                             );
                         }
-                        ui = next;
-                        if let Err(e) = terminal.clear() {
-                            break Err(e.into());
-                        }
+                        *ui = next;
+                        path = next_path;
+                        cli_base = next_base;
+                        terminal.clear()?;
                     }
                     Err(e) => {
                         ui.model.status_message = Some(format!("Could not open the review: {e}"));
                     }
                 }
             }
-            Ok(_) => break Ok(()),
-            Err(e) => break Err(e),
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e),
         }
-    };
+    }
+}
 
-    // Always restore terminal state cleanly, even on error.
+/// `glintdiff queue`: the Review Queue on the whole screen, without a repository. Enter on a
+/// row looks for its clone among the repositories opened before, fetches the pull request
+/// there and opens the review of it in this terminal, as `--pr` would; from then on it is the
+/// normal session. `q` or `Esc` leaves, and the app ends with status 0.
+pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
+    let paths = ConfigPaths::resolve();
+    let config = paths.load().unwrap_or_default();
+    let moved_notice = paths.moved_notice();
+    let theme_spec = cli_theme
+        .filter(|spec| !spec.trim().is_empty())
+        .unwrap_or_else(|| config.ui.theme.clone());
+    let registry = ThemeRegistry::load_from_dirs(&config, &paths.theme_dirs());
+    let resolution = registry.resolve(
+        &theme_spec,
+        detect_terminal_dark(),
+        config.ui.theme_overrides.as_ref(),
+    );
+    let theme = TuiTheme::from_core(&resolution.theme, ColorSupport::detect());
+    let panel = QueuePanel::new(load_snapshot(&config, &paths), &config.review_queue);
+    let mut picker = QueuePicker::new(panel, config, theme);
+    let crash = paths
+        .crash_dir()
+        .and_then(|dir| CrashNotice::new(glintdiff_core::crash::unread_reports(dir, CRASH_APP)));
+
+    let mut terminal = take_terminal()?;
+    let mut moved_notice = moved_notice;
+    let mut crash = crash;
+    loop {
+        let chosen = match picker_loop(&mut terminal, &mut picker, &paths) {
+            Ok(chosen) => chosen,
+            Err(e) => {
+                release_picker(&mut terminal);
+                return Err(e);
+            }
+        };
+        let Some((clone, opened)) = chosen else {
+            release_picker(&mut terminal);
+            return Ok(());
+        };
+        let next = ReviewUi::open(
+            &clone,
+            None,
+            opened.target.clone(),
+            picker.config.clone(),
+            &paths,
+            Some(resolution.requested.clone()),
+            OpeningNotes {
+                opened: Some(opened.summary()),
+                moved_notice: moved_notice.take(),
+            },
+        );
+        match next {
+            Ok(mut ui) => {
+                ui.model.crash = crash.take();
+                ui.model.queue = std::mem::take(&mut picker.panel);
+                if let Err(e) = terminal.clear() {
+                    restore_terminal(&mut terminal, &ui.model);
+                    return Err(e.into());
+                }
+                let result = session_loop(&mut terminal, &mut ui, &paths, &clone, None);
+                restore_terminal(&mut terminal, &ui.model);
+                return result;
+            }
+            Err(e) => {
+                picker.panel.notice = Some(format!("Could not open the review: {e}"));
+            }
+        }
+    }
+}
+
+/// Gives the terminal back after the picker, which draws no images.
+fn release_picker(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
     if TERMINAL_HELD.swap(false, Ordering::SeqCst) {
-        if let Some(protocol) = ui.model.preview.graphics {
+        release_mouse(terminal.backend_mut());
+        let _ = disable_raw_mode();
+        let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = terminal.show_cursor();
+    }
+}
+
+/// Runs the picker until a row's pull request is fetched (its clone and what was fetched) or
+/// the reviewer leaves (`None`).
+fn picker_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    picker: &mut QueuePicker,
+    paths: &ConfigPaths,
+) -> Result<Option<(PathBuf, OpenedPullRequest)>> {
+    let wake = Arc::new(AtomicBool::new(false));
+    let mut runs = QueueRuns::new(Arc::clone(&wake));
+    let mut opening: Option<PullRequestOpening> = None;
+    let mut effects = picker.shown();
+    loop {
+        wake.store(false, Ordering::Release);
+        // Effects can answer with messages that have effects of their own.
+        while !effects.is_empty() {
+            for effect in std::mem::take(&mut effects) {
+                match effect {
+                    PickerEffect::StartRun(request) => {
+                        runs.start(
+                            request,
+                            &picker.config,
+                            known_repositories(None, &picker.config, paths),
+                        );
+                    }
+                    PickerEffect::StartLocal(request) => {
+                        runs.start_local(
+                            request,
+                            &picker.config,
+                            known_repositories(None, &picker.config, paths),
+                        );
+                    }
+                    PickerEffect::FindRepository(key) => {
+                        runs.find(
+                            key,
+                            &picker.config,
+                            known_repositories(None, &picker.config, paths),
+                        );
+                    }
+                    PickerEffect::SaveSnapshot => {
+                        if let Some(error) = save_snapshot(&picker.panel.queue, paths) {
+                            picker.panel.notice = Some(error);
+                        }
+                    }
+                    PickerEffect::TurnOn => {
+                        let outcome = turn_queue_on(paths);
+                        effects.extend(picker.update(PickerMsg::TurnedOn(outcome)));
+                    }
+                    PickerEffect::Open { key, clone } => {
+                        opening = Some(PullRequestOpening::start(
+                            &clone,
+                            key.reference(),
+                            &picker.config,
+                        ));
+                    }
+                    PickerEffect::CancelOpen => opening = None,
+                    PickerEffect::Review { clone, opened } => {
+                        runs.stop();
+                        return Ok(Some((clone, *opened)));
+                    }
+                    PickerEffect::Quit => {
+                        runs.stop();
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        for msg in runs.poll() {
+            effects.extend(picker.update(PickerMsg::Queue(msg)));
+        }
+        if let Some(outcome) = opening.as_ref().and_then(PullRequestOpening::poll) {
+            opening = None;
+            let outcome = outcome.map_err(|e| e.to_string());
+            effects.extend(picker.update(PickerMsg::Opened(Box::new(outcome))));
+        }
+        if !effects.is_empty() {
+            continue;
+        }
+
+        sync_mouse_capture(terminal.backend_mut(), picker.config.ui.terminal_mouse)?;
+        terminal.draw(|frame| crate::queue_picker::render(picker, frame))?;
+
+        // A fetch has no waker: while one runs, the loop looks at it every few milliseconds.
+        let slice = if opening.is_some() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(50)
+        };
+        if wake.load(Ordering::Acquire) || !event::poll(slice)? {
+            continue;
+        }
+        let msg = match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                crate::queue_picker::map_key(key, picker)
+            }
+            Event::Mouse(mouse) => match crate::mouse::map_mouse_event(mouse) {
+                Some(Msg::Click { column, row }) => Some(PickerMsg::Click { column, row }),
+                Some(Msg::Wheel { down, .. }) => Some(PickerMsg::Wheel { down }),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(msg) = msg {
+            effects.extend(picker.update(msg));
+        }
+    }
+}
+
+/// Takes the terminal over: raw mode, the alternate screen, the event loop's thread noted for
+/// [`restore_terminal_after_panic`].
+fn take_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
+    let _ = TUI_THREAD.set(std::thread::current().id());
+    enable_raw_mode()?;
+    TERMINAL_HELD.store(true, Ordering::SeqCst);
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    Ok(Terminal::new(backend)?)
+}
+
+/// Gives the terminal back, also after an error.
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, model: &AppModel) {
+    if TERMINAL_HELD.swap(false, Ordering::SeqCst) {
+        if let Some(protocol) = model.preview.graphics {
             let _ = io::Write::write_all(terminal.backend_mut(), protocol.clear_sequence());
         }
         release_mouse(terminal.backend_mut());
@@ -350,21 +589,24 @@ pub fn run_tui(
         let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
         let _ = terminal.show_cursor();
     }
-
-    run_result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    model: &mut AppModel,
-    workspace: &mut ReviewWorkspace,
-    worker: &WorkerHandle,
-    images: &ImageWorker,
-    worker_ready: &AtomicBool,
-    watcher: Option<&DirtyWatcher>,
-    assistant: &mut AssistantRunner,
+    ui: &mut ReviewUi,
 ) -> Result<Flow> {
+    let ReviewUi {
+        workspace,
+        model,
+        worker,
+        images,
+        worker_ready,
+        watcher,
+        assistant,
+        queue_runs,
+    } = ui;
+    let (worker, images, worker_ready) = (&*worker, &*images, &**worker_ready);
+    let watcher = watcher.as_ref();
     let mut last_resize_at: Option<Instant> = None;
     let mut synced_image_generation = model.preview.generation;
     loop {
@@ -382,7 +624,7 @@ fn event_loop(
             }
             let effects = update(model, msg);
             match execute_effects(
-                effects, model, workspace, worker, watcher, assistant, terminal,
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
             )? {
                 Flow::Continue => {}
                 flow => return Ok(flow),
@@ -468,7 +710,7 @@ fn event_loop(
             };
             let effects = update(model, msg);
             match execute_effects(
-                effects, model, workspace, worker, watcher, assistant, terminal,
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
             )? {
                 Flow::Continue => {}
                 flow => return Ok(flow),
@@ -479,7 +721,7 @@ fn event_loop(
         while let Some(ImagePrepared { key, result }) = images.try_recv() {
             let effects = update(model, Msg::WorkerImagePrepared { key, result });
             match execute_effects(
-                effects, model, workspace, worker, watcher, assistant, terminal,
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
             )? {
                 Flow::Continue => {}
                 flow => return Ok(flow),
@@ -497,7 +739,18 @@ fn event_loop(
             let outcome = outcome.map_err(|e| e.to_string());
             let effects = update(model, Msg::PullRequestOpened(Box::new(outcome)));
             match execute_effects(
-                effects, model, workspace, worker, watcher, assistant, terminal,
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
+        // 1c. The Review Queue's runs and the search for a row's clone.
+        for queue_msg in queue_runs.poll() {
+            let effects = update(model, Msg::Queue(queue_msg));
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
             )? {
                 Flow::Continue => {}
                 flow => return Ok(flow),
@@ -541,7 +794,7 @@ fn event_loop(
         )? {
             let effects = update(model, msg);
             match execute_effects(
-                effects, model, workspace, worker, watcher, assistant, terminal,
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
             )? {
                 Flow::Continue => {}
                 flow => return Ok(flow),
@@ -849,6 +1102,15 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
     if model.symbol_filter_has_keyboard() {
         return crate::symbols_view::map_filter_key(key);
     }
+    // The Review Queue has keys of its own. `Ctrl-C` closes it, as it closes every dialog
+    // (`Msg::Quit` over an overlay), and does not quit the app.
+    if model.overlay == Overlay::ReviewQueue {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Some(Msg::Quit);
+        }
+        let enabled = model.config.review_queue.enabled;
+        return crate::queue_view::map_key(key, &model.queue, enabled).map(Msg::Queue);
+    }
     if key.code == KeyCode::Esc && model.symbol_list_focused() && model.symbols.is_filtered() {
         return Some(Msg::SymbolFilter(SymbolFilterMsg::Clear));
     }
@@ -924,6 +1186,8 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
             };
         }
         Overlay::CrashReport { .. } => return crate::crash_view::map_key(key, half_page),
+        // Its keys depend on the panel's state: `map_key` routes them.
+        Overlay::ReviewQueue => return None,
         Overlay::DefinitionPicker { .. } | Overlay::DefinitionPeek { .. } => {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
@@ -1025,6 +1289,7 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         KeyCode::Char('S') => Some(Msg::SyncExternal),
         KeyCode::Char('P') => Some(Msg::OpenPublishReview),
         KeyCode::Char('#') => Some(Msg::OpenPullRequestPrompt),
+        KeyCode::Char('Q') => Some(Msg::OpenReviewQueue),
         KeyCode::Char('A') => Some(Msg::OpenAssistantPrompt),
         KeyCode::Char('C') => Some(Msg::AssistantClear),
         KeyCode::Esc => Some(Msg::AssistantCancel),
@@ -1071,6 +1336,7 @@ fn request_reload(model: &mut AppModel, worker: &WorkerHandle) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_effects(
     effects: Vec<Effect>,
     model: &mut AppModel,
@@ -1078,17 +1344,70 @@ fn execute_effects(
     worker: &WorkerHandle,
     watcher: Option<&DirtyWatcher>,
     assistant: &mut AssistantRunner,
+    queue_runs: &mut QueueRuns,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> Result<Flow> {
     for effect in effects {
         match effect {
             Effect::Quit => return Ok(Flow::Quit),
-            Effect::OpenPullRequest { reference } => {
-                worker.open_pull_request(&workspace.context.workdir, reference, &model.config);
+            Effect::OpenPullRequest {
+                reference,
+                repository,
+            } => {
+                let repository = repository.unwrap_or_else(|| workspace.context.workdir.clone());
+                worker.open_pull_request(&repository, reference, &model.config);
             }
             Effect::CancelOpenPullRequest => worker.cancel_pull_request(),
-            Effect::SwitchReview { target, notice } => {
-                return Ok(Flow::Switch { target, notice });
+            Effect::SwitchReview {
+                target,
+                notice,
+                repository,
+            } => {
+                return Ok(Flow::Switch {
+                    target,
+                    notice,
+                    repository,
+                });
+            }
+            Effect::StartQueueRun(request) => {
+                let known = known_repositories(
+                    Some(&workspace.context.workdir),
+                    &model.config,
+                    &model.config_paths,
+                );
+                queue_runs.start(request, &model.config, known);
+            }
+            Effect::StartQueueLocal(request) => {
+                let known = known_repositories(
+                    Some(&workspace.context.workdir),
+                    &model.config,
+                    &model.config_paths,
+                );
+                queue_runs.start_local(request, &model.config, known);
+            }
+            Effect::FindQueueRepository(key) => {
+                let known = known_repositories(
+                    Some(&workspace.context.workdir),
+                    &model.config,
+                    &model.config_paths,
+                );
+                queue_runs.find(key, &model.config, known);
+            }
+            Effect::StopQueueRuns => queue_runs.stop(),
+            Effect::TurnQueueOn => {
+                let outcome = turn_queue_on(&model.config_paths);
+                let more = update(model, Msg::QueueTurnedOn(outcome));
+                let flow = execute_effects(
+                    more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+                )?;
+                if !matches!(flow, Flow::Continue) {
+                    return Ok(flow);
+                }
+            }
+            Effect::SaveQueueSnapshot => {
+                if let Some(error) = save_snapshot(&model.queue.queue, &model.config_paths) {
+                    model.status_message = Some(error);
+                }
             }
             Effect::RequestReload => {
                 if let Some(w) = watcher {

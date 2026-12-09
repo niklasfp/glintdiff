@@ -51,6 +51,9 @@ has them. `?` shows the key map inside the terminal UI.
 | `/` (`⌘K` / `Ctrl-K` in GUI) | Fuzzy jump across files, changed AST symbols, and commands. Type to filter; `↓` / `↑`, `Tab` / `Shift+Tab` or `Ctrl+N` / `Ctrl+P` move the selection while the search field keeps the keyboard, `Enter` runs the selected row, `Esc` closes |
 | `S` / `P` | Sync GitHub PR & Jira context / open the Publish PR Review confirmation |
 | `#` | Open a pull request by number or URL and review it without checking it out (`Enter` opens, `Esc` cancels or stops the fetch; also "Open Pull Request…" in the `glintdiff-gui` command palette) |
+| `Q` (`glintdiff`) | Open the Review Queue over the review: the open pull requests that wait for you across repositories (see [Features](features.md#the-review-queue-terminal-app)). `glintdiff queue` shows it on the whole screen, with the same keys |
+| `j` / `k` (`↓` / `↑`), `Ctrl-n` / `Ctrl-p`, `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp`, `g` / `G` in the Review Queue (`glintdiff`) | Move the cursor a row (`j` / `k`, `Ctrl-n` / `Ctrl-p`), a page of rows (`Ctrl-d` / `Ctrl-u` and `PageDown` / `PageUp` alike), or to the first or the last row (`g` / `G`) |
+| `Enter` / `r` / `[` `]` (`Tab` `Shift-Tab`) / `f` or `/` / `Esc` or `q` in the Review Queue (`glintdiff`) | Open the pull request under the cursor in its clone / fetch the view now / previous or next view / filter the rows (`Enter` keeps the filter, `Esc` clears it) / close (in `glintdiff queue`: quit). While the queue is off only `Enter` (turn it on), `Esc` and `q` do anything. Before switching to another repository over unsent text the queue asks; `Tab` or the arrows pick **Stay** or **Discard and open**, `Enter` chooses, `Esc` stays |
 | `j` / `k`, `Ctrl-d` / `Ctrl-u`, `gg` / `G` in the `PR & Jira` tab (`glintdiff`) | Go to the next / previous row the cursor rests on (the pull request, its threads, the issues) while it is in view, and scroll one row otherwise, which is how a long description is read; scroll half a page; jump to the top / bottom (in `glintdiff-gui`: scroll the panel) |
 | `j` / `k` in the `Comments` tab | Go to the next / previous comment. In `glintdiff`, scroll one row first while the comment under the cursor goes on below / above the panel, which is how a comment taller than the panel is read; in `glintdiff-gui` the panel scrolls the comment into view |
 | `H` in the `Comments` tab | Which comments the tab lists, in turn: all of them, yours (`Mine`), or the threads from GitHub (`GitHub`). Only while the tab is shown and the review has threads from GitHub; without any, the tab lists every comment and `H` does nothing. The choice lasts until the app shows another review. The filter row above the list shows the choice, and a click on one of its labels picks it, in both apps |
@@ -88,6 +91,9 @@ Every click does what a key does, and the keys work as before:
   keyboard is `Enter` on it. A click on the filter row of `AST Symbols` is `/`, and a click on
   a label of the filter row of `Comments` (`All`, `Mine`, `GitHub`) lists those comments, as `H`
   does.
+- In the Review Queue a click on a row selects it and a click on the selected row opens it, a
+  click on a view's tab shows that view and a click on the filter line starts typing a filter. While
+  the queue is off, only a click on the footer's **Enter: turn the queue on** turns it on.
 - In a dialog with a list (diff modes, themes, the fuzzy jump, definitions) a click selects an
   item and a click on the selected one chooses it, as `Enter` does. In Settings a click on a
   section opens it, a click on a row selects it and a click on the selected row is `Enter` on it

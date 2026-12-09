@@ -162,25 +162,20 @@ impl SettingId {
                 | Self::LandingHighlight
         )
     }
-
-    /// Whether this setting belongs to `[review_queue]`, which the terminal UI does not show yet.
-    pub fn is_review_queue(self) -> bool {
-        matches!(self, Self::ReviewQueueEnabled | Self::ReviewQueueRefresh)
-    }
 }
 
 /// Which settings a Settings dialog shows and can change.
 ///
 /// The desktop app shows every setting ([`Scope::All`]). The terminal UI has no animations and
-/// shows no `[ui.animations]` rows, nor yet the `[review_queue]` rows
-/// ([`Scope::WithoutAnimations`]), so settings it does not show are neither counted as changes
-/// nor wiped by section or full resets.
+/// shows no `[ui.animations]` rows ([`Scope::WithoutAnimations`]), so unseen animation settings
+/// are neither counted as changes nor wiped by section or full resets. Both show the Review
+/// Queue's switch and refresh interval; neither shows its views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Scope {
     /// Every setting in `config.toml` (desktop app).
     #[default]
     All,
-    /// Every setting except `[ui.animations]` and `[review_queue]` (terminal UI).
+    /// Every setting except `[ui.animations]` (terminal UI).
     WithoutAnimations,
 }
 
@@ -189,7 +184,7 @@ impl Scope {
     pub fn includes(self, id: SettingId) -> bool {
         match self {
             Self::All => true,
-            Self::WithoutAnimations => !id.is_animation() && !id.is_review_queue(),
+            Self::WithoutAnimations => !id.is_animation(),
         }
     }
 }
@@ -781,22 +776,17 @@ impl ChangeTracker {
     }
 
     /// Resets every setting in this tracker's [`Scope`] to its built-in default. Settings
-    /// outside the scope (`[ui.animations]` and `[review_queue]` under
-    /// [`Scope::WithoutAnimations`]) keep what `draft` holds, and so do the views of
-    /// `[review_queue]`, which Settings does not show yet.
+    /// outside the scope (`[ui.animations]` under [`Scope::WithoutAnimations`]) keep what
+    /// `draft` holds, and so do the views of `[review_queue]`, which neither Settings dialog
+    /// shows: only the queue's switch and refresh interval are reset.
     pub fn reset_all(&self, draft: &mut AppConfig, providers: &mut ProviderSetups) {
-        let unseen = (self.scope == Scope::WithoutAnimations).then(|| {
-            (
-                std::mem::take(&mut draft.ui.animations),
-                std::mem::take(&mut draft.review_queue),
-            )
-        });
+        let animations = (!self.scope.includes(SettingId::AnimationMode))
+            .then(|| std::mem::take(&mut draft.ui.animations));
         let views = std::mem::take(&mut draft.review_queue.views);
         *draft = self.default.clone();
         draft.review_queue.views = views;
-        if let Some((animations, review_queue)) = unseen {
+        if let Some(animations) = animations {
             draft.ui.animations = animations;
-            draft.review_queue = review_queue;
         }
         *providers = ProviderSetups::from_config(draft);
     }
@@ -1731,34 +1721,48 @@ mod tests {
     }
 
     #[test]
-    fn without_animations_scope_ignores_and_preserves_the_review_queue() {
+    fn both_scopes_count_and_reset_the_queue_settings_and_keep_its_views() {
         let mut saved = AppConfig::default();
         saved.review_queue.enabled = true;
-        saved.review_queue.refresh_after_minutes = 0;
-        saved.ui.theme = "nord".to_string();
+        saved.review_queue.refresh_after_minutes = 30;
+        saved.review_queue.views = vec![QueueView {
+            name: "Mine".to_string(),
+            query: "author:@me".to_string(),
+        }];
+        for scope in [Scope::All, Scope::WithoutAnimations] {
+            assert!(scope.includes(SettingId::ReviewQueueEnabled), "{scope:?}");
+            assert!(scope.includes(SettingId::ReviewQueueRefresh), "{scope:?}");
+            let tracker = ChangeTracker::with_scope(&saved, &saved, scope);
+            let mut draft = saved.clone();
+            let mut providers = ProviderSetups::from_config(&draft);
 
-        let tracker = ChangeTracker::with_scope(&saved, &saved, Scope::WithoutAnimations);
-        let mut draft = saved.clone();
-        let mut providers = ProviderSetups::from_config(&draft);
+            let changes = tracker.changes(&draft, &providers);
+            assert_eq!(
+                changes.counts(Section::Appearance),
+                Counts {
+                    modified: 2,
+                    unsaved: 0
+                },
+                "{scope:?}"
+            );
+            assert_eq!(
+                changes.state(SettingId::ReviewQueueEnabled),
+                SettingState::Modified
+            );
 
-        let changes = tracker.changes(&draft, &providers);
-        assert_eq!(
-            changes.counts(Section::Appearance),
-            Counts {
-                modified: 1,
-                unsaved: 0
-            }
-        );
-        assert_eq!(
-            changes.state(SettingId::ReviewQueueEnabled),
-            SettingState::Default
-        );
+            tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
+            assert!(!draft.review_queue.enabled, "{scope:?}");
+            assert_eq!(
+                draft.review_queue.refresh_after_minutes,
+                AppConfig::default().review_queue.refresh_after_minutes
+            );
+            assert_eq!(draft.review_queue.views, saved.review_queue.views);
 
-        tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
-        assert_eq!(draft.review_queue, saved.review_queue);
-        tracker.reset_all(&mut draft, &mut providers);
-        assert_eq!(draft.review_queue, saved.review_queue);
-        assert_eq!(draft.ui.theme, "dark");
+            let mut draft = saved.clone();
+            tracker.reset_all(&mut draft, &mut providers);
+            assert!(!draft.review_queue.enabled, "{scope:?}");
+            assert_eq!(draft.review_queue.views, saved.review_queue.views);
+        }
     }
 
     #[test]

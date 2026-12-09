@@ -50,6 +50,10 @@ pub enum Hit {
     SettingsLine(usize),
     /// Text that names a key, such as a dialog's `Enter: publish`: a click is that key.
     Action(Action),
+    /// A view's tab in the Review Queue: its index.
+    QueueView(usize),
+    /// The filter line of the Review Queue.
+    QueueFilter,
 }
 
 /// What a click on text that names a key does: what that key does.
@@ -75,6 +79,8 @@ pub enum Action {
     ToggleFiles,
     /// `i`, from the header.
     ToggleSidePanel,
+    /// `r` in the Review Queue.
+    QueueRefresh,
 }
 
 impl Action {
@@ -90,6 +96,7 @@ impl Action {
             Self::Reload => Msg::RequestReload,
             Self::ToggleFiles => Msg::ToggleNavPane,
             Self::ToggleSidePanel => Msg::ToggleInspector,
+            Self::QueueRefresh => Msg::Queue(crate::queue_view::QueueMsg::Refresh),
         }
     }
 }
@@ -300,7 +307,9 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
         | Hit::DialogItem(_)
         | Hit::SettingsSection(_)
         | Hit::SettingsLine(_)
-        | Hit::Action(_) => {}
+        | Hit::Action(_)
+        | Hit::QueueView(_)
+        | Hit::QueueFilter => {}
     }
     effects
 }
@@ -309,6 +318,12 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
 /// does nothing, so a dialog is never closed or acted under by a stray click.
 fn click_dialog(model: &mut AppModel, hits: &[Hit]) -> Vec<Effect> {
     let mut effects = Vec::new();
+    if model.overlay == Overlay::ReviewQueue {
+        return match crate::queue_view::click(hits) {
+            Some(msg) => crate::state::update(model, Msg::Queue(msg)),
+            None => effects,
+        };
+    }
     match hits.iter().rev().find(|hit| !matches!(hit, Hit::Dialog)) {
         Some(Hit::DialogItem(index)) => {
             let Some(selected) = dialog_selected(&model.overlay) else {
@@ -457,6 +472,7 @@ fn scrolls_with_keys(overlay: &Overlay) -> bool {
             | Overlay::DefinitionPeek { .. }
             | Overlay::CrashReport { .. }
             | Overlay::Settings(_)
+            | Overlay::ReviewQueue
     )
 }
 
