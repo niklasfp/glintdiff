@@ -2632,6 +2632,11 @@ pub struct ReviewGlance {
     /// Files marked `Flagged` or `Question`.
     pub flagged_files: u64,
     pub open_comments: u64,
+    /// Open comments that were never published to the host: local drafts. Always at most
+    /// [`Self::open_comments`].
+    pub unpublished_comments: u64,
+    /// The head commit the review was last opened at (`review_sessions.last_head_oid`).
+    pub last_opened_head: Option<String>,
     /// The number and the title of the pull request cached for the branch. The title is
     /// text a host wrote: [`ReviewGlance::line`] cuts it to one short line.
     pub pull_request: Option<(u64, String)>,
@@ -2645,9 +2650,13 @@ const GLANCE_WAIT: Duration = Duration::from_millis(50);
 const GLANCE_TITLE_CHARS: usize = 60;
 
 impl ReviewGlance {
-    /// Whether the database holds anything about the branch that is worth a line.
+    /// Whether the database holds anything about the branch that is worth a line. The head
+    /// the review was last opened at is not: every opened review has one.
     pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+        Self {
+            last_opened_head: None,
+            ..self.clone()
+        } == Self::default()
     }
 
     /// The glance as one line, such as `3 files marked reviewed · 2 open comments · PR #12
@@ -2710,11 +2719,11 @@ impl ReviewStore {
     /// worth an error.
     pub fn glance(db_path: &Path, branch_name: &str) -> Option<ReviewGlance> {
         let conn = open_for_glance(db_path)?;
-        let session: i64 = conn
+        let (session, last_opened_head): (i64, Option<String>) = conn
             .query_row(
-                "SELECT id FROM review_sessions WHERE branch_name = ?1",
+                "SELECT id, last_head_oid FROM review_sessions WHERE branch_name = ?1",
                 params![branch_name],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .ok()?;
         let marked = |statuses: &[ReviewStatus]| -> Option<u64> {
@@ -2741,6 +2750,15 @@ impl ReviewStore {
             )
             .ok()?
             .max(0) as u64;
+        let unpublished_comments = conn
+            .query_row(
+                "SELECT COUNT(*) FROM review_comments
+                 WHERE session_id = ?1 AND state = ?2 AND github_comment_id IS NULL",
+                params![session, CommentState::Open.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()?
+            .max(0) as u64;
         let pull_request = conn
             .query_row(
                 "SELECT pr_number, title FROM pr_cache WHERE session_id = ?1",
@@ -2758,6 +2776,8 @@ impl ReviewStore {
             reviewed_files,
             flagged_files,
             open_comments,
+            unpublished_comments,
+            last_opened_head,
             pull_request,
         })
     }
@@ -4106,6 +4126,10 @@ mod tests {
         }
         let comments = store.list_comments(session.id, None).unwrap();
         store.resolve_comment_by_human(comments[0].id).unwrap();
+        // One of the two open comments went out to the host; the other is a local draft.
+        store
+            .mark_comments_published(&[PublishedComment::from(&comments[1])], "review #1")
+            .unwrap();
         store
             .upsert_pr_cache(
                 session.id,
@@ -4147,6 +4171,8 @@ mod tests {
                 reviewed_files: 2,
                 flagged_files: 2,
                 open_comments: 2,
+                unpublished_comments: 1,
+                last_opened_head: Some("def".to_string()),
                 pull_request: Some((12, "Export   reports\nas CSV".to_string())),
             }
         );
@@ -4225,6 +4251,13 @@ mod tests {
     fn a_glance_line_has_only_what_there_is_to_say() {
         assert_eq!(ReviewGlance::default().line(), None);
         assert!(ReviewGlance::default().is_empty());
+        // The head a review was opened at is no reason for a line.
+        let opened = ReviewGlance {
+            last_opened_head: Some("abc".into()),
+            ..ReviewGlance::default()
+        };
+        assert!(opened.is_empty());
+        assert_eq!(opened.line(), None);
         let glance = ReviewGlance {
             open_comments: 1,
             pull_request: Some((7, "x".repeat(200))),

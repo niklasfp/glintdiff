@@ -38,8 +38,10 @@
 //!
 //! It holds `recent.json`, the repositories opened before ([`ConfigPaths::recent_file`], read
 //! and written by [`crate::recent`]), and `crashes/`, the reports of the crash guard
-//! ([`ConfigPaths::crash_dir`], written and read by [`crate::crash`]). `GLINTDIFF_CONFIG` does
-//! not move it.
+//! ([`ConfigPaths::crash_dir`], written and read by [`crate::crash`]), and
+//! `review_queue.json`, the Review Queue's last listings ([`ConfigPaths::review_queue_file`],
+//! read and written by [`crate::review_queue::ReviewQueue`]). `GLINTDIFF_CONFIG` does not move
+//! it.
 //!
 //! [`ConfigPaths::resolve`] reads the process environment and does not touch the file system;
 //! what depends on which files exist is asked when it is needed, because a save, or another
@@ -66,6 +68,9 @@ const RECENT_FILE: &str = "recent.json";
 
 /// The directory in the state directory that holds the crash reports.
 const CRASH_DIR: &str = "crashes";
+
+/// The file in the state directory that keeps the Review Queue's last listings.
+const REVIEW_QUEUE_FILE: &str = "review_queue.json";
 
 /// The environment variable of the XDG Base Directory specification that names the per-user
 /// configuration directory. Only an absolute path counts; anything else is ignored.
@@ -154,6 +159,7 @@ pub struct ConfigPaths {
     old_themes_dir: Option<PathBuf>,
     recent_file: Option<PathBuf>,
     crash_dir: Option<PathBuf>,
+    review_queue_file: Option<PathBuf>,
 }
 
 impl ConfigPaths {
@@ -202,6 +208,8 @@ impl ConfigPaths {
             old_themes_dir: old_dir.as_ref().map(|old| old.join(THEMES_DIR)),
             recent_file: state_base_dir(env).map(|base| base.join(APP_DIR).join(RECENT_FILE)),
             crash_dir: state_base_dir(env).map(|base| base.join(APP_DIR).join(CRASH_DIR)),
+            review_queue_file: state_base_dir(env)
+                .map(|base| base.join(APP_DIR).join(REVIEW_QUEUE_FILE)),
         }
     }
 
@@ -239,6 +247,13 @@ impl ConfigPaths {
     /// [`Self::recent_file`] is: then no report is written or looked for.
     pub fn crash_dir(&self) -> Option<&Path> {
         self.crash_dir.as_deref()
+    }
+
+    /// The file the Review Queue keeps its last listings in, in the state directory, so a
+    /// start page can show them before anything is fetched ([`crate::review_queue::ReviewQueue`]).
+    /// `None` exactly when [`Self::recent_file`] is: then no listing is kept.
+    pub fn review_queue_file(&self) -> Option<&Path> {
+        self.review_queue_file.as_deref()
     }
 
     /// The old macOS `config.toml`, when it is the file being read: the configuration directory
@@ -1051,6 +1066,12 @@ mod tests {
                 paths.crash_dir(),
                 Some(Path::new("/home/ada/.local/state/glintdiff/crashes"))
             );
+            assert_eq!(
+                paths.review_queue_file(),
+                Some(Path::new(
+                    "/home/ada/.local/state/glintdiff/review_queue.json"
+                ))
+            );
             // `XDG_STATE_HOME` moves it when it is an absolute path, and only then.
             let paths = ConfigPaths::from_env(&PathEnv {
                 xdg_state_home: Some("/var/state/ada".into()),
@@ -1115,6 +1136,12 @@ mod tests {
         });
         assert_eq!(homeless.recent_file(), None);
         assert_eq!(homeless.crash_dir(), None);
+        assert_eq!(homeless.review_queue_file(), None);
         assert_eq!(ConfigPaths::default().crash_dir(), None);
+        assert_eq!(ConfigPaths::default().review_queue_file(), None);
+        assert_eq!(
+            ConfigPaths::for_file("custom.toml").review_queue_file(),
+            None
+        );
     }
 }

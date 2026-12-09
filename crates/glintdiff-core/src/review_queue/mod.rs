@@ -1,13 +1,22 @@
 //! The Review Queue's network-free core: the row model, the query language with its
 //! three-valued evaluator and planner, the built-in views, and the words both apps show.
 //!
-//! Nothing here touches the network, the file system or a frontend. A host fills a
-//! [`QueueItem`] in, local review state fills a [`LocalFacts`], and the two make a
-//! [`QueueRow`]. A fact that has not been fetched is [`Known::Unknown`], and a query over it
-//! is [`query::Tri::Unknown`] rather than a silent hide.
+//! The model, the query language and the words touch neither the network, the file system nor
+//! a frontend. A host fills a [`QueueItem`] in, local review state fills a [`LocalFacts`], and
+//! the two make a [`QueueRow`]. A fact that has not been fetched is [`Known::Unknown`], and a
+//! query over it is [`query::Tri::Unknown`] rather than a silent hide.
+//!
+//! Between the provider and the apps: [`run::ReviewQueueRun`] fetches on a thread of its own
+//! and streams [`run::QueueEvent`]s, [`local`] joins listed rows with the local clones'
+//! review databases (read-only), [`ReviewQueue`] is the state both apps draw from, and
+//! `snapshot.rs` keeps its listings in the state directory between runs.
 
+pub mod local;
 pub mod provider;
 pub mod query;
+pub mod run;
+mod snapshot;
+mod state;
 pub mod text;
 mod views;
 
@@ -16,6 +25,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use state::{AccountStatus, ReviewQueue, VisibleRow};
 pub use views::{QueueView, builtin_views};
 
 use crate::providers::ReviewState;

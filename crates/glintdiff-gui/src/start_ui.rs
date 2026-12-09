@@ -432,6 +432,7 @@ impl AppState {
                         flagged_files: 1,
                         open_comments: 2,
                         pull_request: Some((128, "Export reports as CSV".to_string())),
+                        ..ReviewGlance::default()
                     }),
                 ),
             ),
@@ -445,6 +446,7 @@ impl AppState {
                         flagged_files: 0,
                         open_comments: 0,
                         pull_request: None,
+                        ..ReviewGlance::default()
                     }),
                 ),
             ),

@@ -204,7 +204,7 @@ query = "review-requested:@me size:<200 ci:passing"
 ```
 
 - `enabled` turns the queue on.
-- `refresh_after_minutes` is how old the queue may be when it is opened; opening it older than this refreshes it.
+- `refresh_after_minutes` is how old the queue may be when it is opened; opening it older than this refreshes it. A host that could not be asked (its request limit is used up, the login is refused, it cannot be reached) is not asked again on its own before this time has passed, or before the time it said its limit lifts; a refresh by hand always asks. A host that is no longer configured leaves the queue at the next refresh.
 - `[[review_queue.views]]` are the view tabs, in the order written. A configured view replaces the built-ins; with none configured, the built-ins are *Needs review* (`review-requested:@me`), *Re-review* (`re-review:yes`), *No open threads* (`review-requested:@me threads:resolved`), *Has local drafts* (`in:queue local:drafts`) and *Mine* (`author:@me`).
 - A view with no name, a name used twice, a query that cannot be read (including one that names nothing to fetch), and a `refresh_after_minutes` outside 1 to 1440 are reported at start, each saying to edit `[review_queue]` in `config.toml`. None of them stops a start, and they never block saving other settings.
 - **Reset to Defaults** leaves `[review_queue]` as it is, the way it leaves `[ui.animations]`: Settings does not count it as unsaved and does not wipe it.
@@ -236,6 +236,21 @@ A query is a list of terms separated by spaces and combined with AND. A leading 
 | `sort:updated`, `sort:created`, `sort:size`, `sort:repo` with `-asc` or `-desc` | ordering only; without a direction the order is descending, and the default is `updated-desc` |
 
 `-sort:` is an error: a sort term orders the list and is not a filter. A term over a fact that has not been fetched — threads, CI, local state, a missing size, or a review with no commit — is *unknown*, not false. A row that is unknown stays visible with a `?` instead of being hidden, and negating it stays unknown. A query with no term that can select what to fetch (`threads:resolved` alone, for example) is an error that asks for `author:`, `repo:`, `org:` or `review-requested:@me`: qualifiers about what is requested of or reviewed by you are answered from the queue, and every other query is a custom search sent to the host.
+
+### The queue's snapshot
+
+The queue keeps its last listings on disk so it can show them before anything is fetched. Like the recent repositories, this is per-user state, not configuration: it is kept outside `config.toml`, never inside a repository, and `GLINTDIFF_CONFIG` does not move it.
+
+| Platform | Snapshot file |
+| --- | --- |
+| macOS, Linux | `$XDG_STATE_HOME/glintdiff/review_queue.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/review_queue.json` |
+| Windows | `%LOCALAPPDATA%\glintdiff\review_queue.json` |
+
+- It holds, for each host and login, the listings the queue fetched (the involvement listing and one per custom-search view), when each was fetched, whether the host had more rows than were listed, and the pull requests' fields: titles, authors, labels, sizes, unresolved-thread counts and CI. Titles of private repositories are among them.
+- It never holds a token, an error, or anything about your clones: local review progress and drafts are read again from each clone's review database, read-only.
+- It is written atomically with owner-only permissions on Unix. A file that is missing, damaged or written by another version reads as an empty queue, and the next refresh writes it again.
+- The listing of a custom-search view that is no longer configured is dropped from it.
+- Turning the queue off (`enabled = false`) deletes it. Deleting it by hand is always safe.
 
 ## Recent repositories state
 
@@ -327,7 +342,7 @@ settings name the environment variable or Keychain entry that holds each one.
 | --- | --- |
 | `GLINTDIFF_CONFIG` | Use a settings file at another path, on every platform. The themes folder does not move with it |
 | `XDG_CONFIG_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for configuration, when it is an absolute path (default `~/.config`) |
-| `XDG_STATE_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for state (`recent.json`, `crashes/`), when it is an absolute path (default `~/.local/state`) |
+| `XDG_STATE_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for state (`recent.json`, `review_queue.json`, `crashes/`), when it is an absolute path (default `~/.local/state`) |
 | `GLINTDIFF_IMAGE_PROTOCOL` | Choose the terminal graphics protocol for image previews, or `none`: see [Images in the terminal](features.md#images-in-the-terminal) |
 | `GLINTDIFF_LOGIN_ENV` | `0` stops the desktop app from asking the login shell for its environment: see [Shell environment](install.md#shell-environment) |
 | `VISUAL`, `EDITOR` | The editor `e` opens the focused file in when `[editor] command` is not set: `$VISUAL`, then `$EDITOR`, then `vi` |
