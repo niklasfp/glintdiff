@@ -4349,6 +4349,99 @@ fn settings_list_how_each_previewable_kind_opens() {
     assert!(rt.state.preview.active, "Markdown now opens rendered");
 }
 
+fn review_queue_problem_config() -> glintdiff_core::config::AppConfig {
+    let mut config = glintdiff_core::config::AppConfig::default();
+    config.review_queue.refresh_after_minutes = 0;
+    config.review_queue.views = vec![glintdiff_core::review_queue::QueueView {
+        name: "Broken".to_string(),
+        query: "milestone:done".to_string(),
+    }];
+    config
+}
+
+#[test]
+fn a_review_queue_problem_does_not_block_settings_save() {
+    let fx = create_fixture();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    let mut state = app_without_cli_theme(&fx, review_queue_problem_config());
+    let status = state.status_message.clone().unwrap_or_default();
+    assert!(
+        status.ends_with("Edit [review_queue] in config.toml."),
+        "{status}"
+    );
+    state.settings.config_path_override = Some(cfg_path.clone());
+    state.open_settings();
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+
+    // The footer offers Save and names no blocking validation error.
+    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
+    assert_eq!(
+        text_of_key(&rt, "settings-footer-text"),
+        cfg_path.display().to_string()
+    );
+    assert!(rt.find("settings-save-btn").is_some());
+
+    rt.update(|s, _| assert!(s.save_settings(true)));
+    assert!(cfg_path.exists(), "the settings file was not written");
+    let status = rt.state.status_message.clone().unwrap_or_default();
+    assert!(!status.starts_with("Cannot save"), "{status}");
+    assert!(status.contains("Saved settings"), "{status}");
+}
+
+#[test]
+fn a_non_queue_problem_still_blocks_settings_save() {
+    let fx = create_fixture();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    let mut config = review_queue_problem_config();
+    config.diff.context_lines = 99;
+    let mut state = app_without_cli_theme(&fx, config);
+    state.settings.config_path_override = Some(cfg_path.clone());
+    state.open_settings();
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        text_of_key(&rt, "settings-footer-text").starts_with("✗ diff.context_lines:"),
+        "{}",
+        text_of_key(&rt, "settings-footer-text")
+    );
+    rt.update(|s, _| assert!(!s.save_settings(true)));
+    assert!(!cfg_path.exists());
+    let status = rt.state.status_message.clone().unwrap_or_default();
+    assert!(
+        status.starts_with("Cannot save settings (diff.context_lines)"),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_review_queue_problem_is_reported_at_start() {
+    let fx = create_fixture();
+    let state = app_without_cli_theme(&fx, review_queue_problem_config());
+    let status = state.status_message.clone().unwrap_or_default();
+    assert!(
+        status.ends_with("Edit [review_queue] in config.toml."),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_theme_warning_wins_the_start_line_over_a_review_queue_problem() {
+    let fx = create_fixture();
+    let mut config = review_queue_problem_config();
+    config.ui.theme = "no-such-theme".to_string();
+    let state = app_without_cli_theme(&fx, config);
+    let status = state.status_message.clone().unwrap_or_default();
+    assert!(status.contains("Unknown theme 'no-such-theme'"), "{status}");
+    assert!(
+        !status.ends_with("Edit [review_queue] in config.toml."),
+        "{status}"
+    );
+}
+
 #[test]
 fn settings_panel_live_preview_save_cancel_and_reduced_motion() {
     use glintdiff_core::config::{AnimationMode, AppConfig};

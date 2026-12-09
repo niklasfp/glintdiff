@@ -2802,7 +2802,7 @@ fn open_for_glance(db_path: &Path) -> Option<Connection> {
 
 /// Unicode bidirectional override, embedding and isolate characters that could reorder
 /// untrusted text in a single-line summary.
-fn is_bidi_control(c: char) -> bool {
+pub(crate) fn is_bidi_control(c: char) -> bool {
     matches!(
         c,
         '\u{061C}'

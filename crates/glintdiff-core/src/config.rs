@@ -4,7 +4,7 @@
 //! Secrets (tokens, API keys) are referenced by environment variable name or OS keychain key
 //! and are never persisted inside `.git/glintdiff.db`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +15,8 @@ use crate::comment_labels::LabelSet;
 use crate::config_paths::ConfigPaths;
 use crate::error::{CoreError, Result};
 use crate::preview::PreviewDefaults;
+use crate::review_queue::query::ViewQuery;
+use crate::review_queue::{QueueView, builtin_views};
 use crate::theme::ThemeOverride;
 
 /// Default threshold in terminal columns above which side-by-side diff is enabled.
@@ -114,6 +116,15 @@ pub const DEFAULT_ASSISTANT_TOOL_ROUNDS: u32 = 16;
 /// Maximum allowed number of tool-call rounds per question.
 pub const MAX_ASSISTANT_TOOL_ROUNDS: u32 = 64;
 
+/// Default minutes between refreshes of the Review Queue.
+pub const DEFAULT_REVIEW_QUEUE_REFRESH_MINUTES: u32 = 5;
+
+/// Minimum allowed minutes between Review Queue refreshes.
+pub const MIN_REVIEW_QUEUE_REFRESH_MINUTES: u32 = 1;
+
+/// Maximum allowed minutes between Review Queue refreshes.
+pub const MAX_REVIEW_QUEUE_REFRESH_MINUTES: u32 = 1440;
+
 /// Counter for unique sibling temp files during atomic `config.toml` writes.
 static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -131,6 +142,9 @@ pub struct AppConfig {
     /// Review comments (`[comments]`): the custom labels.
     #[serde(skip_serializing_if = "CommentsConfig::is_empty")]
     pub comments: CommentsConfig,
+    /// Review Queue (`[review_queue]`): saved views, opt-in, and the refresh interval.
+    #[serde(skip_serializing_if = "ReviewQueueConfig::is_default")]
+    pub review_queue: ReviewQueueConfig,
     /// Inline named custom themes (`[themes.<name>]`) extending built-in presets.
     pub themes: BTreeMap<String, ThemeOverride>,
 }
@@ -162,6 +176,92 @@ impl CommentsConfig {
     pub fn labels(&self) -> LabelSet {
         self.label_set().0
     }
+}
+
+/// `[review_queue]`: whether the queue is on, when it refreshes, and the saved views.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewQueueConfig {
+    /// The queue is off until the user turns it on.
+    pub enabled: bool,
+    /// Minutes between refreshes while the queue is on.
+    pub refresh_after_minutes: u32,
+    /// `[[review_queue.views]]` entries, in the order the tabs show them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<QueueView>,
+}
+
+impl Default for ReviewQueueConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            refresh_after_minutes: DEFAULT_REVIEW_QUEUE_REFRESH_MINUTES,
+            views: Vec::new(),
+        }
+    }
+}
+
+impl ReviewQueueConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The views the tabs show: the configured ones, or the built-ins when none are
+    /// configured. A view whose query is flagged by validation is returned too;
+    /// [`Self::usable_views`] is the one that skips it.
+    pub fn effective_views(&self) -> Vec<QueueView> {
+        if self.views.is_empty() {
+            builtin_views()
+        } else {
+            self.views.clone()
+        }
+    }
+
+    /// The effective views that parse and have a source, each with its parsed query. When none
+    /// of them is usable, the built-ins are returned instead.
+    pub fn usable_views(&self) -> Vec<(QueueView, ViewQuery)> {
+        let views = parse_usable_views(self.effective_views());
+        if views.is_empty() {
+            parse_usable_views(builtin_views())
+        } else {
+            views
+        }
+    }
+}
+
+fn parse_usable_views(views: Vec<QueueView>) -> Vec<(QueueView, ViewQuery)> {
+    views
+        .into_iter()
+        .filter_map(|view| {
+            let query = ViewQuery::parse(&view.query).ok()?;
+            query.source().ok()?;
+            Some((view, query))
+        })
+        .collect()
+}
+
+/// Whether a validation problem in `field` belongs to `[review_queue]`, the section Settings
+/// does not show until it can edit it.
+fn is_review_queue_field(field: &str) -> bool {
+    field == "review_queue" || field.starts_with("review_queue.")
+}
+
+/// Whether a validation problem stops a Settings save. A problem in `[review_queue]` is
+/// reported at start and edited in `config.toml`, so it never blocks saving the other
+/// settings.
+pub fn blocks_settings_save(issue: &ValidationIssue) -> bool {
+    !is_review_queue_field(&issue.field)
+}
+
+/// The problems in `[review_queue]` as a start reports them, one sentence each: the section is
+/// edited in `config.toml` until Settings shows it.
+pub fn review_queue_startup_warnings(config: &AppConfig) -> Vec<String> {
+    config
+        .validate(None)
+        .into_iter()
+        .filter(|issue| is_review_queue_field(&issue.field))
+        .map(|issue| format!("{} Edit [review_queue] in config.toml.", issue.message))
+        .collect()
 }
 
 /// External editor / IDE launch preferences (`e` key).
@@ -1296,6 +1396,55 @@ impl AppConfig {
         // Fonts
         self.ui.fonts.validate_into(&mut issues);
 
+        // Review Queue
+        let queue = &self.review_queue;
+        if !(MIN_REVIEW_QUEUE_REFRESH_MINUTES..=MAX_REVIEW_QUEUE_REFRESH_MINUTES)
+            .contains(&queue.refresh_after_minutes)
+        {
+            issues.push(ValidationIssue::new(
+                "review_queue.refresh_after_minutes",
+                format!(
+                    "refresh_after_minutes must be between {MIN_REVIEW_QUEUE_REFRESH_MINUTES} \
+                     and {MAX_REVIEW_QUEUE_REFRESH_MINUTES}."
+                ),
+            ));
+        }
+        let mut names = HashSet::new();
+        for (index, view) in queue.views.iter().enumerate() {
+            let name = view.name.trim();
+            let shown = crate::review_queue::text::clipped_line(name, 60);
+            let label = if name.is_empty() {
+                format!("View {}", index + 1)
+            } else {
+                format!("The view \"{shown}\"")
+            };
+            if name.is_empty() {
+                issues.push(ValidationIssue::new(
+                    format!("review_queue.views[{index}].name"),
+                    "A view needs a name.",
+                ));
+            } else if !names.insert(name.to_string()) {
+                issues.push(ValidationIssue::new(
+                    format!("review_queue.views[{index}].name"),
+                    format!("The view name \"{shown}\" is used more than once."),
+                ));
+            }
+            match ViewQuery::parse(&view.query) {
+                Err(error) => issues.push(ValidationIssue::new(
+                    format!("review_queue.views[{index}].query"),
+                    format!("{label} could not be read: {}", error.message),
+                )),
+                Ok(query) => {
+                    if let Err(error) = query.source() {
+                        issues.push(ValidationIssue::new(
+                            format!("review_queue.views[{index}].query"),
+                            format!("{label} names nothing to list. {}", error.message),
+                        ));
+                    }
+                }
+            }
+        }
+
         // GitHub provider
         if let Some(spec) = self.github.token_env.as_deref()
             && let Err(msg) = validate_secret_spec(spec)
@@ -1469,9 +1618,11 @@ impl AppConfig {
 
     /// Validates and atomically persists this configuration to `path` using write-and-rename,
     /// creating parent directories if needed so partial writes never corrupt `config.toml`.
+    /// Problems in `[review_queue]` do not block the save: they are reported at start and
+    /// edited in `config.toml`.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let issues = self.validate(None);
-        if let Some(first) = issues.first() {
+        if let Some(first) = issues.iter().find(|issue| blocks_settings_save(issue)) {
             return Err(CoreError::Config(format!(
                 "invalid configuration ({}): {}",
                 first.field, first.message
@@ -2596,5 +2747,231 @@ line_height = 1.5
         let saved = toml::to_string(&cfg).unwrap();
         let back: AppConfig = toml::from_str(&saved).unwrap();
         assert_eq!(back.comments, cfg.comments);
+    }
+
+    #[test]
+    fn review_queue_defaults_load_and_save_without_the_section() {
+        let missing: AppConfig = toml::from_str("[ui]\ntheme = \"dark\"\n").unwrap();
+        assert!(!missing.review_queue.enabled);
+        assert_eq!(
+            missing.review_queue.refresh_after_minutes,
+            DEFAULT_REVIEW_QUEUE_REFRESH_MINUTES
+        );
+        assert!(missing.review_queue.views.is_empty());
+        assert_eq!(missing.review_queue.effective_views(), builtin_views());
+        let saved = toml::to_string(&missing).unwrap();
+        assert!(!saved.contains("[review_queue]"), "{saved}");
+    }
+
+    #[test]
+    fn review_queue_config_round_trips() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+            [review_queue]
+            enabled = true
+            refresh_after_minutes = 15
+
+            [[review_queue.views]]
+            name = "Small and green"
+            query = "review-requested:@me size:<200 ci:passing"
+
+            [[review_queue.views]]
+            name = "Mine"
+            query = "author:@me"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.review_queue.enabled);
+        assert_eq!(cfg.review_queue.refresh_after_minutes, 15);
+        let views = cfg.review_queue.effective_views();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].name, "Small and green");
+        assert_eq!(views[1].query, "author:@me");
+
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(saved.contains("[review_queue]"), "{saved}");
+        let back: AppConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(back.review_queue, cfg.review_queue);
+    }
+
+    #[test]
+    fn review_queue_validation_reports_every_problem_without_failing() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+            [review_queue]
+            refresh_after_minutes = 0
+
+            [[review_queue.views]]
+            name = ""
+            query = "author:@me"
+
+            [[review_queue.views]]
+            name = "Duplicated"
+            query = "author:@me"
+
+            [[review_queue.views]]
+            name = "Duplicated"
+            query = "author:@me"
+
+            [[review_queue.views]]
+            name = "Broken"
+            query = "milestone:done"
+
+            [[review_queue.views]]
+            name = "No source"
+            query = "threads:resolved"
+
+            [[review_queue.views]]
+            name = ""
+            query = "milestone:done"
+            "#,
+        )
+        .unwrap();
+        let issues = cfg.validate(None);
+        let messages: Vec<&str> = issues.iter().map(|issue| issue.message.as_str()).collect();
+        assert!(
+            messages.contains(&"refresh_after_minutes must be between 1 and 1440."),
+            "{messages:?}"
+        );
+        assert!(messages.contains(&"A view needs a name."), "{messages:?}");
+        assert!(
+            messages.contains(&"The view name \"Duplicated\" is used more than once."),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| message
+                == &"The view \"Broken\" could not be read: \"milestone:\" is not a filter \
+                    GlintDiff knows."),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| message.contains(
+                "The view \"No source\" names nothing to list. Say which pull requests to list"
+            )),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| message
+                == &"View 6 could not be read: \"milestone:\" is not a filter GlintDiff knows."),
+            "{messages:?}"
+        );
+        assert_eq!(issues.len(), 7, "{messages:?}");
+
+        // None of them blocks a Settings save; the start names the section that holds them.
+        assert!(issues.iter().all(|issue| !blocks_settings_save(issue)));
+        let warnings = review_queue_startup_warnings(&cfg);
+        assert_eq!(warnings.len(), issues.len());
+        for warning in &warnings {
+            assert!(
+                warning.ends_with("Edit [review_queue] in config.toml."),
+                "{warning}"
+            );
+        }
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("The view \"Broken\" could not be read")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn only_non_review_queue_issues_block_a_save() {
+        assert!(!blocks_settings_save(&ValidationIssue::new(
+            "review_queue.views[0].query",
+            "The view \"Broken\" could not be read: \"milestone:\" is not a filter GlintDiff knows."
+        )));
+        assert!(!blocks_settings_save(&ValidationIssue::new(
+            "review_queue.refresh_after_minutes",
+            "Refresh after minutes must be between 1 and 1440."
+        )));
+        assert!(blocks_settings_save(&ValidationIssue::new(
+            "diff.context_lines",
+            "must be between 0 and 50"
+        )));
+    }
+
+    #[test]
+    fn an_invalid_review_queue_does_not_block_saving_other_settings() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+            [diff]
+            context_lines = 5
+
+            [review_queue]
+            refresh_after_minutes = 0
+
+            [[review_queue.views]]
+            name = "Broken"
+            query = "milestone:done"
+            "#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        cfg.save_to(&path)
+            .expect("the queue does not block the save");
+        let reloaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded, cfg);
+    }
+
+    #[test]
+    fn usable_views_skip_flagged_views_and_fall_back_to_the_builtins() {
+        use crate::review_queue::QueueView;
+
+        let config = |views: Vec<QueueView>| ReviewQueueConfig {
+            enabled: true,
+            refresh_after_minutes: DEFAULT_REVIEW_QUEUE_REFRESH_MINUTES,
+            views,
+        };
+        let view = |name: &str, query: &str| QueueView {
+            name: name.to_string(),
+            query: query.to_string(),
+        };
+
+        // All valid: each comes back with its parsed query.
+        let valid = config(vec![
+            view("Needs review", "review-requested:@me"),
+            view("Mine", "author:@me"),
+        ]);
+        let usable = valid.usable_views();
+        assert_eq!(usable.len(), 2);
+        assert_eq!(usable[0].0.name, "Needs review");
+        assert_eq!(
+            usable[1].1.source().unwrap(),
+            crate::review_queue::query::Source::Search(crate::review_queue::query::HostSearch {
+                terms: vec![crate::review_queue::query::HostTerm {
+                    negated: false,
+                    kind: crate::review_queue::query::HostTermKind::Author(
+                        crate::review_queue::query::UserRef::Me
+                    ),
+                }],
+            })
+        );
+
+        // Mixed: only the usable views are listed.
+        let mixed = config(vec![
+            view("Good", "author:@me"),
+            view("Broken", "milestone:done"),
+            view("No source", "threads:resolved"),
+        ]);
+        let usable = mixed.usable_views();
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].0.name, "Good");
+
+        // None usable: the built-ins are listed instead.
+        let broken = config(vec![view("Broken", "milestone:done")]);
+        let usable = broken.usable_views();
+        assert_eq!(usable.len(), builtin_views().len());
+        assert_eq!(
+            usable
+                .iter()
+                .map(|(view, _)| view.name.as_str())
+                .collect::<Vec<_>>(),
+            builtin_views()
+                .iter()
+                .map(|view| view.name.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -2896,6 +2896,104 @@ fn settings_overlay_validates_raw_secret_and_emits_save_config_effect() {
     assert_eq!(saved.github.token_env.as_deref(), Some("GITHUB_TOKEN"));
 }
 
+fn review_queue_problem_config() -> AppConfig {
+    let mut config = AppConfig::default();
+    config.review_queue.refresh_after_minutes = 0;
+    config.review_queue.views = vec![glintdiff_core::review_queue::QueueView {
+        name: "Broken".to_string(),
+        query: "milestone:done".to_string(),
+    }];
+    config
+}
+
+#[test]
+fn a_review_queue_problem_does_not_block_settings_save() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, review_queue_problem_config(), None).unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    model.config_paths = ConfigPaths::for_file(&cfg_path);
+    let _ = update(&mut model, Msg::OpenSettings);
+
+    // The footer offers Save and names no blocking validation error.
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(!screen.contains("✗ Validation"), "{screen}");
+    assert!(screen.contains("0 modified · 0 unsaved"), "{screen}");
+    assert!(screen.contains("Nothing to save"), "{screen}");
+
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert_eq!(model.overlay, Overlay::None);
+    let saved = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::SaveConfig(config) => Some(*config),
+            _ => None,
+        })
+        .expect("the queue problem must not block SaveConfig");
+    model.save_config(&saved);
+    assert!(cfg_path.exists(), "the settings file was not written");
+    let status = model.status_message.clone().unwrap_or_default();
+    assert!(!status.starts_with("Cannot save"), "{status}");
+    assert!(status.contains("Saved settings"), "{status}");
+}
+
+#[test]
+fn a_non_queue_problem_still_blocks_settings_save() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut config = review_queue_problem_config();
+    config.diff.context_lines = 99;
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    model.config_paths = ConfigPaths::for_file(&cfg_path);
+    let _ = update(&mut model, Msg::OpenSettings);
+
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert!(
+        effects.is_empty(),
+        "a context-lines problem must block Save"
+    );
+    assert!(matches!(model.overlay, Overlay::Settings(_)));
+    assert!(!cfg_path.exists());
+    let status = model.status_message.clone().unwrap_or_default();
+    assert!(
+        status.starts_with("Cannot save (diff.context_lines)"),
+        "{status}"
+    );
+    let screen = render_to_string(&mut model, 150, 36);
+    assert!(
+        screen.contains("Validation (diff.context_lines)"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_review_queue_problem_is_reported_at_start() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let model = AppModel::from_workspace(&ws, review_queue_problem_config(), None).unwrap();
+    let status = model.status_message.clone().unwrap_or_default();
+    assert!(
+        status.ends_with("Edit [review_queue] in config.toml."),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_theme_warning_wins_the_start_line_over_a_review_queue_problem() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut config = review_queue_problem_config();
+    config.ui.theme = "no-such-theme".to_string();
+    let model = AppModel::from_workspace(&ws, config, None).unwrap();
+    let status = model.status_message.clone().unwrap_or_default();
+    assert!(status.contains("Unknown theme 'no-such-theme'"), "{status}");
+    assert!(
+        !status.ends_with("Edit [review_queue] in config.toml."),
+        "{status}"
+    );
+}
+
 #[test]
 fn settings_providers_show_only_fields_for_the_chosen_connection() {
     use glintdiff_core::config::{AtlassianBackend, McpServerConfig};

@@ -48,7 +48,9 @@ use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::comment_time::Clock;
-use glintdiff_core::config::{AnimationConfig, AppConfig};
+use glintdiff_core::config::{
+    AnimationConfig, AppConfig, blocks_settings_save, review_queue_startup_warnings,
+};
 use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::description::Description;
 use glintdiff_core::diff::DiffOptions;
@@ -786,7 +788,12 @@ impl AppState {
         let initial_status = initial_res
             .fallback_warning
             .or_else(|| theme_registry.warnings.first().cloned())
-            .or_else(|| label_warnings.into_iter().next());
+            .or_else(|| label_warnings.into_iter().next())
+            .or_else(|| {
+                review_queue_startup_warnings(&app_config)
+                    .into_iter()
+                    .next()
+            });
 
         Self {
             inspector_open: app_config.ui.inspector_open,
@@ -2772,7 +2779,12 @@ impl AppState {
     pub fn save_settings(&mut self, system_dark: bool) -> bool {
         self.settings.sync_draft_from_text_edits();
         self.revalidate_settings();
-        if let Some(first) = self.settings.validation_errors.first() {
+        if let Some(first) = self
+            .settings
+            .validation_errors
+            .iter()
+            .find(|issue| blocks_settings_save(issue))
+        {
             self.status_message = Some(format!(
                 "Cannot save settings ({}): {}",
                 first.field, first.message

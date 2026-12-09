@@ -14,7 +14,7 @@ use glintdiff_core::autolink_settings::{self, PatternChange, PatternField, Patte
 use glintdiff_core::comment_label_settings::{self, LabelForm};
 use glintdiff_core::config::{
     AppConfig, MAX_CONTEXT_LINES, MAX_SIDE_BY_SIDE_MIN_COLS, MIN_CONTEXT_LINES,
-    MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus, ValidationIssue,
+    MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus, ValidationIssue, blocks_settings_save,
 };
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::preview::PreviewClass;
@@ -915,7 +915,11 @@ pub fn render_settings_overlay(
         ];
         frame.render_widget(Paragraph::new(lines).style(t.surface_style()), v_chunks[2]);
     } else {
-        let status_line = if let Some(first_err) = settings.validation_errors.first() {
+        let status_line = if let Some(first_err) = settings
+            .validation_errors
+            .iter()
+            .find(|issue| blocks_settings_save(issue))
+        {
             Line::from(vec![
                 Span::styled(
                     format!(" ✗ Validation ({}): ", first_err.field),

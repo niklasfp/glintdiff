@@ -39,6 +39,7 @@ pub mod providers;
 pub mod pull_request;
 pub mod recent;
 pub mod references;
+pub mod review_queue;
 pub mod review_threads;
 pub mod settings_changes;
 pub mod stats_fill;

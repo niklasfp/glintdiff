@@ -22,6 +22,7 @@ Every key is optional, and both apps edit the same file under **Settings** (`,` 
 - [Comment labels](#comment-labels)
 - [Comment labels in Settings](#comment-labels-in-settings)
 - [Label colours in themes](#label-colours-in-themes)
+- [Review Queue](#review-queue)
 - [Recent repositories state](#recent-repositories-state)
 - [Issue tracker patterns in Settings](#issue-tracker-patterns-in-settings)
 - [Environment variables](#environment-variables)
@@ -187,6 +188,54 @@ github_border = "#4a7bd0"   # the outline of a review thread from GitHub
 ```
 
 Every built-in theme's `comment_border` and `github_border` have at least 3:1 contrast against the pane's background, so a card stands out in light and dark themes alike. A theme that `extends` another inherits both outlines; a theme of its own that sets no `comment_border` outlines cards in its `[chrome] border` colour, and one that sets no `github_border` outlines GitHub's threads in its `[chrome] accent` colour.
+
+## Review Queue
+
+The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). For now the `[review_queue]` section is edited in `config.toml`; Settings does not show it yet.
+
+```toml
+[review_queue]
+enabled = false             # the queue is off until you turn it on
+refresh_after_minutes = 5   # 1 to 1440; how long a refresh stays fresh
+
+[[review_queue.views]]
+name = "Small and green"
+query = "review-requested:@me size:<200 ci:passing"
+```
+
+- `enabled` turns the queue on.
+- `refresh_after_minutes` is how old the queue may be when it is opened; opening it older than this refreshes it.
+- `[[review_queue.views]]` are the view tabs, in the order written. A configured view replaces the built-ins; with none configured, the built-ins are *Needs review* (`review-requested:@me`), *Re-review* (`re-review:yes`), *No open threads* (`review-requested:@me threads:resolved`), *Has local drafts* (`in:queue local:drafts`) and *Mine* (`author:@me`).
+- A view with no name, a name used twice, a query that cannot be read (including one that names nothing to fetch), and a `refresh_after_minutes` outside 1 to 1440 are reported at start, each saying to edit `[review_queue]` in `config.toml`. None of them stops a start, and they never block saving other settings.
+- **Reset to Defaults** leaves `[review_queue]` as it is, the way it leaves `[ui.animations]`: Settings does not count it as unsaved and does not wipe it.
+
+### View queries
+
+A query is a list of terms separated by spaces and combined with AND. A leading `-` negates a term, and a value with spaces is quoted: `label:"needs review"`. A bare word (without a qualifier) matches a case-insensitive substring of the title, the repository path, the author login or `#number`.
+
+| Qualifier | Matches when |
+| --- | --- |
+| `review-requested:@me` | a review is requested of you |
+| `user-review-requested:@me` | you are a directly requested reviewer |
+| `team-review-requested:org/team` | that team is a requested reviewer |
+| `reviewed-by:@me` | you have reviewed it |
+| `in:queue` | everything requested of you or reviewed by you |
+| `author:LOGIN`, `author:@me`, `author:app/NAME` | the author; `app/` also requires a bot |
+| `assignee:LOGIN`, `assignee:@me` | an assignee |
+| `repo:owner/name`, `org:owner` | the repository, or any repository of an owner |
+| `label:NAME` | a label, ignoring case |
+| `base:BRANCH` | the base branch |
+| `is:draft`, `is:ready`, `is:bot` | draft state, or a bot author |
+| `threads:resolved`, `threads:unresolved` | unresolved review threads |
+| `re-review:yes`, `re-review:no` | your review is on an older commit than the head, and you are not the author |
+| `ci:passing`, `ci:failing`, `ci:pending`, `ci:none` | the CI rollup |
+| `size:<N`, `size:>N`, `size:N..M` | additions plus deletions |
+| `files:<N`, `files:>N`, `files:N..M` | changed files |
+| `why:me`, `why:team`, `why:codeowner` | requested directly, requested through a team, or as a code owner |
+| `local:cloned`, `local:started`, `local:drafts` | a local clone exists, review has started, or unpublished drafts exist |
+| `sort:updated`, `sort:created`, `sort:size`, `sort:repo` with `-asc` or `-desc` | ordering only; without a direction the order is descending, and the default is `updated-desc` |
+
+`-sort:` is an error: a sort term orders the list and is not a filter. A term over a fact that has not been fetched — threads, CI, local state, a missing size, or a review with no commit — is *unknown*, not false. A row that is unknown stays visible with a `?` instead of being hidden, and negating it stays unknown. A query with no term that can select what to fetch (`threads:resolved` alone, for example) is an error that asks for `author:`, `repo:`, `org:` or `review-requested:@me`: qualifiers about what is requested of or reviewed by you are answered from the queue, and every other query is a custom search sent to the host.
 
 ## Recent repositories state
 
