@@ -21087,6 +21087,13 @@ mod review_queue {
             state.queue.queue.has_snooze_changes(),
             "failed async snooze save must restore pending changes for retry"
         );
+        assert!(
+            state.status_message.as_deref().is_some_and(|msg| {
+                msg.starts_with("Could not keep the snoozed pull requests for the next start:")
+            }),
+            "failed async snooze save must surface an error in status_message: {:?}",
+            state.status_message
+        );
 
         // Restore a writable path and unsnooze #7: both the restored #6 snooze and the newer
         // #7 unsnooze are written in chronological order.

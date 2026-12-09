@@ -765,7 +765,11 @@ impl AppState {
         let now = self.clock.now();
         if self.background.waits() && self.queue.io.is_none() {
             let before = self.queue.queue.snoozes().clone();
-            let _ = self.queue.queue.save_snoozes(&file, now);
+            if let Err(err) = self.queue.queue.save_snoozes(&file, now) {
+                self.status_message = Some(format!(
+                    "Could not keep the snoozed pull requests for the next start: {err}"
+                ));
+            }
             return *self.queue.queue.snoozes() != before;
         }
         if self.queue.snooze_save_in_flight {
@@ -800,7 +804,9 @@ impl AppState {
     }
 
     /// Removes the snapshot and snooze files through the ordered background file writer so
-    /// an earlier in-flight save can never recreate them after turning the queue off.
+    /// an earlier in-flight save can never recreate them after turning the queue off. Falls
+    /// back to deleting them synchronously if the writer cannot be started or reached, so
+    /// turning the queue off never leaves titles on disk.
     fn delete_queue_files(&mut self) {
         let snapshot_file = self.queue.snapshot_file.clone();
         let snooze_file = self.queue.snooze_file.clone();
@@ -808,27 +814,53 @@ impl AppState {
             return;
         }
         if self.background.waits() && self.queue.io.is_none() {
-            if let Some(file) = snapshot_file
-                && let Err(e) = ReviewQueue::delete(&file)
-            {
-                self.status_message = Some(format!(
-                    "The Review Queue's saved list could not be deleted: {e}"
-                ));
-            }
-            if let Some(file) = snooze_file
-                && let Err(e) = Snoozes::delete(&file)
-            {
-                self.status_message = Some(format!(
-                    "The Review Queue's snoozes could not be deleted: {e}"
-                ));
-            }
+            self.delete_queue_files_sync(snapshot_file, snooze_file);
             return;
         }
-        if let Some(io) = self.queue_io_mut() {
-            let _ = io.send(QueueFileOp::DeleteAll {
-                snapshot_file,
-                snooze_file,
-            });
+        let op = QueueFileOp::DeleteAll {
+            snapshot_file,
+            snooze_file,
+        };
+        match self.queue_io_mut() {
+            Some(io) => {
+                if let Err(QueueFileOp::DeleteAll {
+                    snapshot_file,
+                    snooze_file,
+                }) = io.send(op)
+                {
+                    self.delete_queue_files_sync(snapshot_file, snooze_file);
+                }
+            }
+            None => {
+                if let QueueFileOp::DeleteAll {
+                    snapshot_file,
+                    snooze_file,
+                } = op
+                {
+                    self.delete_queue_files_sync(snapshot_file, snooze_file);
+                }
+            }
+        }
+    }
+
+    fn delete_queue_files_sync(
+        &mut self,
+        snapshot_file: Option<PathBuf>,
+        snooze_file: Option<PathBuf>,
+    ) {
+        if let Some(file) = snapshot_file
+            && let Err(e) = ReviewQueue::delete(&file)
+        {
+            self.status_message = Some(format!(
+                "The Review Queue's saved list could not be deleted: {e}"
+            ));
+        }
+        if let Some(file) = snooze_file
+            && let Err(e) = Snoozes::delete(&file)
+        {
+            self.status_message = Some(format!(
+                "The Review Queue's snoozes could not be deleted: {e}"
+            ));
         }
     }
 
@@ -903,8 +935,12 @@ impl AppState {
                                 let _ = self.save_queue_snoozes();
                             }
                         }
-                        Err(_) => {
+                        Err(err) => {
                             self.queue.queue.restore_snooze_changes(changes);
+                            self.status_message = Some(format!(
+                                "Could not keep the snoozed pull requests for the next start: {err}"
+                            ));
+                            changed = true;
                         }
                     }
                 }

@@ -2822,16 +2822,12 @@ mod tests {
         );
         queue.apply(req.seq, QueueEvent::Finished, at(0));
 
-        // Add an unenriched custom-search listing containing the same PR (different repo case).
-        let mut upper = pr.clone();
-        upper.key.repo_path = "Acme/App".to_string();
+        // Add an unenriched custom-search listing containing the exact same PR key (same case,
+        // so an exact-key HashMap::collect would overwrite the enriched involvement row).
         let req2 = queue.refresh_request(&mine, at(1), FRESH, true).unwrap();
-        // Manually insert an unenriched custom search by refreshing with a fresh listing that
-        // carries over from involvement first, then verify a subsequent involvement refresh keeps
-        // every known field even if one listing had only partial facts.
         queue.apply(
             req2.seq,
-            listed("github.com", Some("author:@me"), vec![upper.clone()]),
+            listed("github.com", Some("author:@me"), vec![pr.clone()]),
             at(1),
         );
         queue.apply(req2.seq, QueueEvent::Finished, at(1));
@@ -2851,7 +2847,11 @@ mod tests {
         let req3 = queue
             .refresh_request(&involvement, at(5), FRESH, true)
             .unwrap();
-        queue.apply(req3.seq, listed("github.com", None, vec![pr]), at(5));
+        queue.apply(
+            req3.seq,
+            listed("github.com", None, vec![pr.clone()]),
+            at(5),
+        );
         queue.apply(req3.seq, QueueEvent::Finished, at(5));
 
         let rows = queue.rows(&involvement, None);
@@ -2863,6 +2863,18 @@ mod tests {
                 total: 3
             })
         );
+        assert_eq!(rows[0].row.item.ci, Known::Known(CiRollup::Passing));
+        assert!(matches!(rows[0].row.local, Known::Known(_)));
+
+        // Carry-over also matches repo_path case-insensitively across listings.
+        let mut upper = pr;
+        upper.key.repo_path = "Acme/App".to_string();
+        let req4 = queue
+            .refresh_request(&involvement, at(10), FRESH, true)
+            .unwrap();
+        queue.apply(req4.seq, listed("github.com", None, vec![upper]), at(10));
+        queue.apply(req4.seq, QueueEvent::Finished, at(10));
+        let rows = queue.rows(&involvement, None);
         assert_eq!(rows[0].row.item.ci, Known::Known(CiRollup::Passing));
         assert!(matches!(rows[0].row.local, Known::Known(_)));
     }
