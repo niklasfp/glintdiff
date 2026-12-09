@@ -303,7 +303,7 @@ impl IssueCapabilities {
         milestone: true,
         comments: true,
         task_lists: true,
-        acceptance_criteria: true,
+        acceptance_criteria: false,
         parent: true,
         sub_issues: true,
         linked_prs: true,

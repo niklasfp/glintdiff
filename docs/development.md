@@ -139,7 +139,8 @@ into it: a row is attributed from its address and provider (a GitHub row without
 the host the repository is known to use, else `github.com`), its state is uncategorized until it
 is fetched again, and a row that cannot be attributed is kept under its display key.
 `issue_cache` stays and is still written, because an older version may use the same database at
-the same time; a row it writes there later is copied on the next open. `session_issue_pins`
+the same time; a row it writes there later is read at once when it is the fresher one, and copied
+on the next open. `session_issue_pins`
 gained nullable `tracker`, `host` and `scope`, noted when the pinned issue is cached, and
 `noted_key`, the key they were noted for: they hold only while it equals `issue_key`, since an
 older version that pins again changes the key alone. A pin is still resolved by its key.
