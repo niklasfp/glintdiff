@@ -1270,6 +1270,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_proposal_on_a_file_the_review_does_not_change_is_refused() {
+        let (_dir, ws) = fixture();
+        let tools = ReviewTools::new(&ws, "assistant");
+        // `src/util.rs` is in the repository but not among the changes.
+        let err = tools
+            .call(
+                "propose_review_comment",
+                &json!({"path": "src/util.rs", "line": 1, "body": "Rename this."}),
+            )
+            .unwrap_err();
+        assert!(err.contains("not a changed file"), "{err}");
+        assert!(
+            ws.store
+                .list_comment_proposals(ws.session.id, false)
+                .unwrap()
+                .is_empty()
+        );
+        tools
+            .call(
+                "propose_review_comment",
+                &json!({"path": "src/lib.rs", "line": 6, "body": "Why 3?"}),
+            )
+            .unwrap();
+    }
+
     /// A branch that bumps one submodule pointer and replaces a file by another. Pointers
     /// are index entries of mode 160000; no submodule is cloned and the ids exist nowhere.
     fn submodule_fixture() -> (tempfile::TempDir, ReviewWorkspace) {

@@ -4204,6 +4204,14 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 });
                 return effects;
             }
+            // Only a file the review changes takes a new comment; browsing the rest of the
+            // repository (All files) stays read-only.
+            if let Some(refusal) = comment_location::new_comment_refusal(path.as_deref(), |p| {
+                model.entries.iter().any(|e| e.stat.path == p)
+            }) {
+                model.status_message = Some(refusal);
+                return effects;
+            }
             let (side, start_line, hunk_idx) = model.comment_anchor();
             let hunk_hash = hunk_idx.and_then(|idx| {
                 model
