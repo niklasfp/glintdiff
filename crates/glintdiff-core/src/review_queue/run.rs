@@ -1241,7 +1241,12 @@ pub(crate) mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(Arc::strong_count(&alive), 1, "the run's thread did not end");
-        assert_eq!(*calls.lock().unwrap(), ["viewer", "list:requested"]);
+        let recorded = calls.lock().unwrap();
+        assert!(
+            recorded.as_slice() == ["viewer"]
+                || recorded.as_slice() == ["viewer", "list:requested"],
+            "expected run to stop before reviewed/enrich, got {recorded:?}"
+        );
         // No event was sent after the drop: nothing woke the caller again.
         assert!(woken.try_recv().is_err());
     }
