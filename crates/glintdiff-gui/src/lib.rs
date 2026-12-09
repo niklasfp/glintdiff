@@ -2840,6 +2840,7 @@ impl AppState {
                 }
                 let remembers = self.app_config.ui.remember_recent_repositories;
                 let remembers_changed = remembers != to_save.ui.remember_recent_repositories;
+                let github_changed = self.app_config.github != to_save.github;
                 let queue_was = self.app_config.review_queue.clone();
                 let queue_changed = queue_was != to_save.review_queue;
                 self.app_config = to_save;
@@ -2852,8 +2853,13 @@ impl AppState {
                     self.recent_setting_saved();
                 }
                 if queue_changed {
+                    if github_changed && self.review_queue_enabled() {
+                        self.queue.queue.reset_freshness();
+                    }
                     // Turned off, the queue's saved list is deleted too.
                     self.review_queue_setting_saved(queue_was.enabled);
+                } else if github_changed {
+                    self.review_queue_github_setting_saved();
                 }
                 true
             }
@@ -3696,20 +3702,13 @@ pub const REVIEW_QUEUE_NEXT_SCENE: &str = "review-queue-next";
 /// The start page with the made-up repositories of its scenes and the Review Queue of `scene`,
 /// or the card that turns it on for `None`. Read against the scenes' fixed clock.
 fn review_queue_scene(s: &mut AppState, scene: Option<review_queue_ui::QueueScene>) {
-    // Core's sample of what only this machine knows is read against its own clock: its
-    // snoozes end at that clock's midnight.
-    s.clock = if scene == Some(review_queue_ui::QueueScene::LocalFirst) {
-        glintdiff_core::review_queue::sample::sample_clock()
-    } else {
-        glintdiff_core::comment_time::sample_clock()
-    };
+    s.clock = glintdiff_core::review_queue::sample::sample_clock();
     s.start_page_scene(true);
     let Some(scene) = scene else {
         return;
     };
-    let now = s.clock.now();
     s.review_queue_scene(true, |queue| {
-        review_queue_ui::fill_scene_queue(queue, scene, now);
+        review_queue_ui::fill_scene_queue(queue, scene);
     });
     s.set_start_cursor(start_ui::StartRow::Queue(0));
 }

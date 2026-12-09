@@ -1030,8 +1030,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .rows()
                         .first()
                         .map(|row| row.row.item.key.clone());
-                    if let Some(key) = first {
-                        model.queue.opened(key, model.context.workdir.clone());
+                    if let Some(key) = first
+                        && let Some(review) = PullRequestKey::from_target(&model.target)
+                    {
+                        model
+                            .queue
+                            .opened(key, review, model.context.workdir.clone());
                     }
                     let _ = update(&mut model, Msg::NextInReviewQueue);
                 }

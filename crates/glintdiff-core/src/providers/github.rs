@@ -1719,12 +1719,25 @@ pub fn resolve_github_token(host: &str, cfg: &GitHubConfig) -> Option<String> {
 }
 
 pub(crate) fn gh_cli_auth_token(host: &str) -> Option<String> {
-    let out = Command::new("gh")
+    gh_cli_auth_token_with(
+        std::ffi::OsStr::new("gh"),
+        host,
+        crate::providers::github_queue::GH_STATUS_LIMIT,
+    )
+}
+
+fn gh_cli_auth_token_with(
+    program: &std::ffi::OsStr,
+    host: &str,
+    limit: std::time::Duration,
+) -> Option<String> {
+    let mut command = Command::new(program);
+    command
         .args(["auth", "token", "--hostname", host])
-        .output()
-        .ok()?;
-    if out.status.success() {
-        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        .env("GH_PROMPT_DISABLED", "1");
+    let (status, stdout) = crate::providers::github_queue::output_within(&mut command, limit)?;
+    if status.success() {
+        let tok = String::from_utf8_lossy(&stdout).trim().to_string();
         if !tok.is_empty() {
             return Some(tok);
         }
@@ -4520,5 +4533,27 @@ mod tests {
         assert!(THREADS_QUERY.contains("firstComment: comments(first: 1) { nodes { diffHunk } }"));
         assert_eq!(THREADS_QUERY.matches("diffHunk").count(), 1);
         assert!(!THREAD_COMMENTS_QUERY.contains("diffHunk"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_cli_auth_token_times_out_when_gh_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-gh");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(
+            gh_cli_auth_token_with(
+                script.as_os_str(),
+                "github.com",
+                std::time::Duration::from_millis(150),
+            ),
+            None
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

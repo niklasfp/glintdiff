@@ -98,7 +98,7 @@ pub(super) fn load(file: &Path) -> ReviewQueue {
     for stored in stored.accounts {
         if stored.host.is_empty()
             || stored.login.is_empty()
-            || queue.accounts.iter().any(|a| a.host == stored.host)
+            || queue.accounts.iter().any(|a| a.is_on(&stored.host))
         {
             continue;
         }
@@ -346,5 +346,22 @@ mod tests {
         ReviewQueue::delete(&file).unwrap();
         assert!(!file.exists());
         ReviewQueue::delete(&file).unwrap();
+    }
+
+    #[test]
+    fn load_deduplicates_hosts_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("review_queue.json");
+        let text = r#"{
+            "version": 1,
+            "accounts": [
+                {"host": "github.com", "login": "niklas", "involvement": null, "searches": []},
+                {"host": "GitHub.com", "login": "niklas", "involvement": null, "searches": []}
+            ]
+        }"#;
+        std::fs::write(&file, text).unwrap();
+        let loaded = ReviewQueue::load(&file);
+        let view = ViewQuery::parse("review-requested:@me").unwrap();
+        assert_eq!(loaded.accounts(&view).len(), 1);
     }
 }

@@ -333,6 +333,8 @@ impl AppState {
         self.start_page_open = false;
         self.start.run = None;
         self.queue.snooze = None;
+        self.cancel_save_queue_view();
+        self.queue.save_view_notice = None;
         self.stop_review_queue();
         if self.workspace.is_some() {
             let pane = self.focused_pane();
@@ -569,12 +571,8 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.mods.alt || e.mods.cmd || e.mods.ctrl {
         return false;
     }
-    // Save as view's card is the innermost thing open: Esc cancels it first.
-    if e.key == Key::Escape && s.queue.save_view.is_some() {
-        s.cancel_save_queue_view();
-        return true;
-    }
-    // The question how long to snooze a row takes the keys while it is asked.
+    // The question how long to snooze a row is a modal over Home: it takes keys before
+    // anything underneath, including the inline Save as view card.
     if let Some(pending) = &mut s.queue.snooze {
         match &e.key {
             Key::Escape => s.cancel_review_queue_snooze(),
@@ -594,6 +592,11 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Text(t) if t == "q" => s.cancel_review_queue_snooze(),
             _ => {}
         }
+        return true;
+    }
+    // Save as view's card is open on Home: Esc cancels it before closing Home.
+    if e.key == Key::Escape && s.queue.save_view.is_some() {
+        s.cancel_save_queue_view();
         return true;
     }
     // The page was toggled over a review that is still open: Esc is the way back.
@@ -898,9 +901,15 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     }
     page = page.child(list);
 
+    let selected_snoozed = match cursor {
+        StartRow::Queue(index) => s
+            .queue_row_at(index)
+            .is_some_and(|shown| s.queue.queue.snooze_of(&shown.row.item.key).is_some()),
+        _ => s.queue_view_shows_snoozed(),
+    };
     let queue_keys = if !s.review_queue_enabled() {
         ""
-    } else if s.queue_view_shows_snoozed() {
+    } else if selected_snoozed {
         "r refresh · [ ] views · f filter · u bring back · "
     } else {
         "r refresh · [ ] views · f filter · z snooze · "

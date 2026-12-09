@@ -32,25 +32,28 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::providers::github_queue::queue_providers;
 use glintdiff_core::pull_request::{PullRequestKey, PullRequestRef};
 use glintdiff_core::review_queue::local::LocalScan;
-use glintdiff_core::review_queue::query::ViewQuery;
+use glintdiff_core::review_queue::query::{Source, ViewQuery};
 use glintdiff_core::review_queue::run::{ProviderSlots, QueueEvent, QueueRequest, ReviewQueueRun};
 use glintdiff_core::review_queue::text::{
-    CHANGED_SINCE_OPENED, ci_badge, clipped_line, local_line, next_sentence, nothing_next_sentence,
-    one_line, second_line, size_text, snoozed_sentence, threads_text, unsnoozed_sentence, why_text,
+    CHANGED_SINCE_OPENED, HELD_VIEW_REFRESH_NOTE, ci_badge, clipped_line, local_line,
+    next_sentence, nothing_next_sentence, one_line, second_line, size_text, snoozed_sentence,
+    threads_text, unsnoozed_sentence, why_text,
 };
 
 use glintdiff_core::review_queue::view_settings::{
     EDIT_VIEWS, QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, ViewForm, save_views,
 };
 use glintdiff_core::review_queue::{
-    AccountStatus, QueueItemKey, QueueRow, QueueView, ReviewQueue, SnoozeUntil, Snoozes,
+    AccountStatus, QueueItemKey, QueueRow, QueueView, ReviewQueue, SnoozeChanges, SnoozeUntil,
+    Snoozes,
 };
 use glintdiff_core::worker::WorkerNotify;
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
@@ -156,12 +159,153 @@ pub struct PendingSnooze {
 /// The row last opened from the queue, and where: what "Next in Review Queue" goes on from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenedFrom {
-    /// The view it was opened from, as its place among the tabs.
-    pub view: usize,
+    /// The view it was opened from, by its name.
+    pub view: String,
     pub key: QueueItemKey,
     /// The review it was opened as, and the repository it was fetched in.
     pub review: PullRequestKey,
     pub clone: PathBuf,
+}
+
+/// Ordered file operations executed by the single background queue persistence thread so
+/// snapshot saves, snooze merges, snapshot loads, and turn-off deletes never race.
+enum QueueFileOp {
+    LoadSnapshot {
+        generation: u64,
+        snapshot_file: PathBuf,
+        snooze_file: Option<PathBuf>,
+    },
+    SaveSnapshot {
+        file: PathBuf,
+        queue: Box<ReviewQueue>,
+    },
+    SaveSnoozes {
+        generation: u64,
+        file: PathBuf,
+        changes: SnoozeChanges,
+        now: DateTime<Utc>,
+    },
+    DeleteAll {
+        snapshot_file: Option<PathBuf>,
+        snooze_file: Option<PathBuf>,
+    },
+}
+
+/// Answers sent back from the background queue persistence thread to `poll_review_queue`.
+enum QueueFileOutcome {
+    Loaded {
+        generation: u64,
+        queue: ReviewQueue,
+    },
+    SnapshotSaved,
+    SnoozesSaved {
+        generation: u64,
+        changes: SnoozeChanges,
+        result: std::result::Result<Snoozes, String>,
+    },
+    Deleted {
+        error: Option<String>,
+    },
+}
+
+/// Single FIFO background thread owning all Review Queue file I/O for a window.
+struct QueueFileWriter {
+    tx: mpsc::Sender<QueueFileOp>,
+    rx: mpsc::Receiver<QueueFileOutcome>,
+    waker: Arc<Mutex<Option<WorkerNotify>>>,
+    pending: usize,
+}
+
+impl QueueFileWriter {
+    fn start(initial_waker: Option<WorkerNotify>) -> std::io::Result<Self> {
+        let (op_tx, op_rx) = mpsc::channel::<QueueFileOp>();
+        let (out_tx, out_rx) = mpsc::channel::<QueueFileOutcome>();
+        let waker = Arc::new(Mutex::new(initial_waker));
+        let thread_waker = Arc::clone(&waker);
+        std::thread::Builder::new()
+            .name("glintdiff-review-queue-io".to_string())
+            .spawn(move || {
+                while let Ok(op) = op_rx.recv() {
+                    let outcome = match op {
+                        QueueFileOp::LoadSnapshot {
+                            generation,
+                            snapshot_file,
+                            snooze_file,
+                        } => {
+                            let mut queue = ReviewQueue::load(&snapshot_file);
+                            if let Some(snooze_file) = snooze_file {
+                                queue.set_snoozes(Snoozes::load(&snooze_file));
+                            }
+                            QueueFileOutcome::Loaded { generation, queue }
+                        }
+                        QueueFileOp::SaveSnapshot { file, queue } => {
+                            let _ = queue.save(&file);
+                            QueueFileOutcome::SnapshotSaved
+                        }
+                        QueueFileOp::SaveSnoozes {
+                            generation,
+                            file,
+                            changes,
+                            now,
+                        } => {
+                            let result = changes.save(&file, now).map_err(|e| e.to_string());
+                            QueueFileOutcome::SnoozesSaved {
+                                generation,
+                                changes,
+                                result,
+                            }
+                        }
+                        QueueFileOp::DeleteAll {
+                            snapshot_file,
+                            snooze_file,
+                        } => {
+                            let mut error = None;
+                            if let Some(file) = snapshot_file
+                                && let Err(e) = ReviewQueue::delete(&file)
+                            {
+                                error = Some(format!(
+                                    "The Review Queue's saved list could not be deleted: {e}"
+                                ));
+                            }
+                            if let Some(file) = snooze_file
+                                && let Err(e) = Snoozes::delete(&file)
+                            {
+                                error = Some(format!(
+                                    "The Review Queue's snoozes could not be deleted: {e}"
+                                ));
+                            }
+                            QueueFileOutcome::Deleted { error }
+                        }
+                    };
+                    if out_tx.send(outcome).is_err() {
+                        break;
+                    }
+                    if let Ok(guard) = thread_waker.lock()
+                        && let Some(notify) = guard.as_ref()
+                    {
+                        notify();
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx: op_tx,
+            rx: out_rx,
+            waker,
+            pending: 0,
+        })
+    }
+
+    fn set_waker(&self, waker: WorkerNotify) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(waker);
+        }
+    }
+
+    fn send(&mut self, op: QueueFileOp) -> std::result::Result<(), QueueFileOp> {
+        self.tx.send(op).map_err(|e| e.0)?;
+        self.pending += 1;
+        Ok(())
+    }
 }
 
 /// The Review Queue of the window.
@@ -176,15 +320,22 @@ pub struct QueueUi {
     snooze_file: Option<PathBuf>,
     /// The question how long to snooze a row, while it waits for an answer.
     pub(crate) snooze: Option<PendingSnooze>,
-    /// The row being opened from the queue, and the view it is opened from.
-    pub(crate) opening: Option<(usize, QueueItemKey)>,
+    /// The row being opened from the queue, and the name of the view it is opened from.
+    pub(crate) opening: Option<(String, QueueItemKey)>,
     /// The row last opened from the queue.
     pub(crate) opened: Option<OpenedFrom>,
     pub(crate) queue: ReviewQueue,
+    /// Bumped whenever the queue is turned off/cleared so stale async load/snooze outcomes are
+    /// ignored.
+    generation: u64,
     /// The snapshot was read, or there is none to read.
     loaded: bool,
-    /// The snapshot being read on a thread of its own.
-    loading: Option<mpsc::Receiver<ReviewQueue>>,
+    /// A snapshot read is queued on the background file writer.
+    loading: bool,
+    /// A snooze save is currently on its way to the background file writer.
+    snooze_save_in_flight: bool,
+    /// Ordered background writer for snapshot, snooze, and delete operations.
+    io: Option<QueueFileWriter>,
     /// The run that asks the hosts, while it has not finished.
     run: Option<ReviewQueueRun>,
     /// The local join of the rows the queue holds, while it has not finished.
@@ -219,6 +370,9 @@ pub struct QueueUi {
     pub(crate) runs_started: usize,
     /// Save as view: the view being named, while its card is open.
     pub(crate) save_view: Option<ViewForm>,
+    /// The view's query captured when Save as view opened, so copying its listing never reads
+    /// another tab.
+    save_view_from: Option<ViewQuery>,
     /// The name input of that card.
     pub save_view_name: rune::TextEdit,
     /// Why Save as view could not start: the filter line is empty or cannot be read.
@@ -270,12 +424,7 @@ impl AppState {
             .review_queue_snooze_file()
             .map(PathBuf::from);
         if !self.app_config.review_queue.enabled {
-            if let Some(file) = &self.queue.snapshot_file {
-                let _ = ReviewQueue::delete(file);
-            }
-            if let Some(file) = &self.queue.snooze_file {
-                let _ = Snoozes::delete(file);
-            }
+            self.delete_queue_files();
         }
         if self.shows_start_page() {
             self.review_queue_home_shown();
@@ -308,10 +457,16 @@ impl AppState {
     pub(crate) fn fill_review_queue(&mut self, queue: ReviewQueue) {
         self.app_config.review_queue.enabled = true;
         self.sync_queue_views();
-        self.queue.loading = None;
+        self.queue.loading = false;
         self.queue.loaded = true;
         self.queue.queue = queue;
         self.queue_rows_changed();
+    }
+
+    /// For tests: whether any background queue file operation is still pending.
+    #[cfg(test)]
+    pub(crate) fn queue_io_pending(&self) -> bool {
+        self.queue.io.as_ref().is_some_and(|io| io.pending > 0)
     }
 
     /// Whether the queue's snapshot was read, or there was none to read.
@@ -327,9 +482,15 @@ impl AppState {
 
     /// Reads the views from the settings again: they may have changed.
     pub(crate) fn sync_queue_views(&mut self) {
+        if self.sync_queue_views_returning_dropped() {
+            self.save_queue_snapshot();
+        }
+    }
+
+    fn sync_queue_views_returning_dropped(&mut self) -> bool {
         let views = self.app_config.review_queue.usable_views();
         if views == self.queue.views {
-            return;
+            return false;
         }
         let keep: Vec<&ViewQuery> = views.iter().map(|(_, query)| query).collect();
         // A listing that was dropped must leave the snapshot too.
@@ -337,13 +498,14 @@ impl AppState {
         self.queue.views = views;
         self.queue.view = self.queue.view_index();
         self.queue_rows_changed();
-        if dropped {
-            self.save_queue_snapshot();
-        }
+        dropped
     }
 
-    /// Attaches the window waker to runs that started before `setup`.
+    /// Attaches the window waker to runs and the file writer that started before `setup`.
     pub(crate) fn set_queue_waker(&self, waker: WorkerNotify) {
+        if let Some(io) = &self.queue.io {
+            io.set_waker(waker.clone());
+        }
         for run in [&self.queue.run, &self.queue.local_run]
             .into_iter()
             .flatten()
@@ -379,45 +541,50 @@ impl AppState {
         }
     }
 
-    /// Reads the snapshot on a thread of its own. The refresh waits for it, because whether
-    /// a view is stale depends on what it holds.
+    /// Ensures the single ordered background file writer exists and returns it.
+    fn queue_io_mut(&mut self) -> Option<&mut QueueFileWriter> {
+        if self.queue.io.is_none() {
+            self.queue.io = QueueFileWriter::start(self.repository.waker()).ok();
+        }
+        self.queue.io.as_mut()
+    }
+
+    /// Reads the snapshot on the ordered background file writer. The refresh waits for it,
+    /// because whether a view is stale depends on what it holds.
     fn load_queue_snapshot(&mut self) {
-        if self.queue.loading.is_some() {
+        if self.queue.loading {
             return;
         }
-        let Some(file) = self.queue.snapshot_file.clone() else {
+        let Some(snapshot_file) = self.queue.snapshot_file.clone() else {
             self.queue_snapshot_loaded(ReviewQueue::default());
             return;
         };
         let snooze_file = self.queue.snooze_file.clone();
-        let (tx, rx) = mpsc::channel();
-        let waker = self.repository.waker();
-        let spawned = std::thread::Builder::new()
-            .name("glintdiff-review-queue-snapshot".to_string())
-            .spawn(move || {
-                let mut queue = ReviewQueue::load(&file);
-                if let Some(snooze_file) = snooze_file {
-                    queue.set_snoozes(Snoozes::load(&snooze_file));
-                }
-                let _ = tx.send(queue);
-                if let Some(waker) = waker {
-                    waker();
-                }
-            });
-        if spawned.is_err() {
-            self.queue_snapshot_loaded(ReviewQueue::default());
+        if self.background.waits() && self.queue.io.is_none() {
+            let mut queue = ReviewQueue::load(&snapshot_file);
+            if let Some(snooze_file) = snooze_file {
+                queue.set_snoozes(Snoozes::load(&snooze_file));
+            }
+            self.queue_snapshot_loaded(queue);
             return;
         }
-        if self.background.waits() {
-            let queue = rx.recv().unwrap_or_default();
-            self.queue_snapshot_loaded(queue);
+        let generation = self.queue.generation;
+        let op = QueueFileOp::LoadSnapshot {
+            generation,
+            snapshot_file,
+            snooze_file,
+        };
+        if let Some(io) = self.queue_io_mut()
+            && io.send(op).is_ok()
+        {
+            self.queue.loading = true;
         } else {
-            self.queue.loading = Some(rx);
+            self.queue_snapshot_loaded(ReviewQueue::default());
         }
     }
 
     fn queue_snapshot_loaded(&mut self, queue: ReviewQueue) {
-        self.queue.loading = None;
+        self.queue.loading = false;
         self.queue.loaded = true;
         self.queue.queue = queue;
         let views: Vec<&ViewQuery> = self.queue.views.iter().map(|(_, query)| query).collect();
@@ -472,6 +639,10 @@ impl AppState {
         let Some(view) = self.queue.chosen().cloned() else {
             return;
         };
+        if force && matches!(view.source(), Ok(Source::Held)) {
+            self.status_message = Some(HELD_VIEW_REFRESH_NOTE.to_string());
+            return;
+        }
         let minutes = u64::from(self.app_config.review_queue.refresh_after_minutes);
         let refresh_after = Duration::from_secs(minutes.saturating_mul(60));
         let now = self.clock.now();
@@ -558,56 +729,106 @@ impl AppState {
         changed
     }
 
-    /// Keeps the listings for the next start, off the UI thread. The snoozes are not written
-    /// with them: only when something about them changed here, a snoozed pull request a
-    /// refresh no longer lists, say.
+    /// Keeps the listings for the next start, through the ordered background file writer. The
+    /// snoozes are not written with them: only when something about them changed here, a
+    /// snoozed pull request a refresh no longer lists, say.
     fn save_queue_snapshot(&mut self) {
         if !self.review_queue_enabled() {
             return;
         }
         if let Some(file) = self.queue.snapshot_file.clone() {
-            let queue = self.queue.queue.clone();
-            self.in_background("glintdiff-review-queue-save", move || {
-                let _ = queue.save(&file);
-            });
+            if self.background.waits() && self.queue.io.is_none() {
+                let _ = self.queue.queue.save(&file);
+            } else {
+                let queue = Box::new(self.queue.queue.clone());
+                if let Some(io) = self.queue_io_mut() {
+                    let _ = io.send(QueueFileOp::SaveSnapshot { file, queue });
+                }
+            }
         }
-        if self.queue.queue.has_snooze_changes() {
-            self.save_queue_snoozes();
+        if self.queue.queue.has_snooze_changes() && self.save_queue_snoozes() {
+            self.queue_rows_changed();
         }
     }
 
-    /// Keeps what changed here about the snoozes, off the UI thread: the file is read again
-    /// and only those changes are applied to it, so the snoozes another running GlintDiff kept
-    /// stay. A state that waits for its answers takes those snoozes at once.
-    fn save_queue_snoozes(&mut self) {
+    /// Keeps what changed here about the snoozes, through the ordered background file writer:
+    /// the file is read again and only those changes are applied to it, so the snoozes another
+    /// running GlintDiff kept stay. Returns whether the held snoozes changed synchronously (in
+    /// async mode outcomes arrive in [`Self::poll_review_queue`]).
+    fn save_queue_snoozes(&mut self) -> bool {
         if !self.review_queue_enabled() {
-            return;
+            return false;
         }
         let Some(file) = self.queue.snooze_file.clone() else {
-            return;
+            return false;
         };
         let now = self.clock.now();
-        if self.background.waits() {
+        if self.background.waits() && self.queue.io.is_none() {
+            let before = self.queue.queue.snoozes().clone();
             let _ = self.queue.queue.save_snoozes(&file, now);
-            return;
+            return *self.queue.queue.snoozes() != before;
+        }
+        if self.queue.snooze_save_in_flight {
+            return false;
         }
         let changes = self.queue.queue.take_snooze_changes();
         if changes.is_empty() {
-            return;
+            return false;
         }
-        self.in_background("glintdiff-review-queue-snoozes", move || {
-            let _ = changes.save(&file, now);
-        });
+        let generation = self.queue.generation;
+        let op = QueueFileOp::SaveSnoozes {
+            generation,
+            file,
+            changes,
+            now,
+        };
+        match self.queue_io_mut() {
+            Some(io) => match io.send(op) {
+                Ok(()) => self.queue.snooze_save_in_flight = true,
+                Err(QueueFileOp::SaveSnoozes { changes, .. }) => {
+                    self.queue.queue.restore_snooze_changes(changes);
+                }
+                Err(_) => {}
+            },
+            None => {
+                if let QueueFileOp::SaveSnoozes { changes, .. } = op {
+                    self.queue.queue.restore_snooze_changes(changes);
+                }
+            }
+        }
+        false
     }
 
-    /// Runs `work` on a thread of its own, or at once in a state that waits for its answers.
-    fn in_background(&self, name: &str, work: impl FnOnce() + Send + 'static) {
-        if self.background.waits() {
-            work();
-        } else {
-            let _ = std::thread::Builder::new()
-                .name(name.to_string())
-                .spawn(work);
+    /// Removes the snapshot and snooze files through the ordered background file writer so
+    /// an earlier in-flight save can never recreate them after turning the queue off.
+    fn delete_queue_files(&mut self) {
+        let snapshot_file = self.queue.snapshot_file.clone();
+        let snooze_file = self.queue.snooze_file.clone();
+        if snapshot_file.is_none() && snooze_file.is_none() {
+            return;
+        }
+        if self.background.waits() && self.queue.io.is_none() {
+            if let Some(file) = snapshot_file
+                && let Err(e) = ReviewQueue::delete(&file)
+            {
+                self.status_message = Some(format!(
+                    "The Review Queue's saved list could not be deleted: {e}"
+                ));
+            }
+            if let Some(file) = snooze_file
+                && let Err(e) = Snoozes::delete(&file)
+            {
+                self.status_message = Some(format!(
+                    "The Review Queue's snoozes could not be deleted: {e}"
+                ));
+            }
+            return;
+        }
+        if let Some(io) = self.queue_io_mut() {
+            let _ = io.send(QueueFileOp::DeleteAll {
+                snapshot_file,
+                snooze_file,
+            });
         }
     }
 
@@ -621,20 +842,77 @@ impl AppState {
         self.queue.local_run = None;
     }
 
-    /// Takes what the snapshot reader and the runs have sent. Returns whether anything shown
+    /// Takes what the file writer and the runs have sent. Returns whether anything shown
     /// changed.
     pub(crate) fn poll_review_queue(&mut self) -> bool {
         let mut changed = false;
-        if let Some(rx) = &self.queue.loading {
-            match rx.try_recv() {
-                Ok(queue) => {
-                    self.queue_snapshot_loaded(queue);
-                    changed = true;
+        let mut outcomes = Vec::new();
+        let mut disconnected = false;
+        if let Some(io) = &mut self.queue.io {
+            loop {
+                match io.rx.try_recv() {
+                    Ok(outcome) => {
+                        io.pending = io.pending.saturating_sub(1);
+                        outcomes.push(outcome);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        io.pending = 0;
+                        disconnected = true;
+                        break;
+                    }
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.queue_snapshot_loaded(ReviewQueue::default());
-                    changed = true;
+            }
+        }
+        if disconnected {
+            self.queue.io = None;
+            self.queue.snooze_save_in_flight = false;
+            if self.queue.loading {
+                self.queue_snapshot_loaded(ReviewQueue::default());
+                changed = true;
+            }
+        }
+        for outcome in outcomes {
+            match outcome {
+                QueueFileOutcome::Loaded { generation, queue } => {
+                    if generation == self.queue.generation && self.queue.loading {
+                        self.queue_snapshot_loaded(queue);
+                        changed = true;
+                    }
+                }
+                QueueFileOutcome::SnapshotSaved => {}
+                QueueFileOutcome::SnoozesSaved {
+                    generation,
+                    changes,
+                    result,
+                } => {
+                    if generation != self.queue.generation {
+                        continue;
+                    }
+                    self.queue.snooze_save_in_flight = false;
+                    if !self.review_queue_enabled() {
+                        continue;
+                    }
+                    match result {
+                        Ok(merged) => {
+                            if self.queue.queue.adopt_saved_snoozes(merged) {
+                                self.queue_rows_changed();
+                                changed = true;
+                            }
+                            if self.queue.queue.has_snooze_changes() {
+                                let _ = self.save_queue_snoozes();
+                            }
+                        }
+                        Err(_) => {
+                            self.queue.queue.restore_snooze_changes(changes);
+                        }
+                    }
+                }
+                QueueFileOutcome::Deleted { error } => {
+                    if let Some(error) = error {
+                        self.status_message = Some(error);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -678,6 +956,8 @@ impl AppState {
         if index >= self.queue.views.len() || index == self.queue.view_index() {
             return;
         }
+        self.cancel_save_queue_view();
+        self.queue.save_view_notice = None;
         self.queue.view = index;
         self.queue_rows_changed();
         self.refresh_review_queue_view(false);
@@ -706,6 +986,7 @@ impl AppState {
             return;
         }
         self.queue.filter_text = text.clone();
+        self.queue.save_view_notice = None;
         if text.trim().is_empty() {
             self.queue.filter_query = None;
             self.queue.filter_error = None;
@@ -738,7 +1019,7 @@ impl AppState {
     /// row that took its place, or on "Open pull request" when the view has no rows left.
     pub(crate) fn queue_rows_changed(&mut self) {
         if self.queue.queue.expire_snoozes(self.clock.now()) {
-            self.save_queue_snoozes();
+            let _ = self.save_queue_snoozes();
         }
         let anchor = self.start_anchor();
         self.queue.revision = self.queue.revision.wrapping_add(1);
@@ -821,10 +1102,12 @@ impl AppState {
             .iter()
             .any(|shown| shown.row.item.key == *key)
         {
-            self.queue.view_index()
+            self.queue.views.get(self.queue.view_index())
         } else {
-            0
-        };
+            self.queue.views.first()
+        }
+        .map(|(view, _)| view.name.clone())
+        .unwrap_or_default();
         let reference = key.reference();
         if !self.open_pr.open {
             self.open_pull_request_prompt();
@@ -873,6 +1156,16 @@ impl AppState {
         }
     }
 
+    /// Resolves the current tab index of the view the last row was opened from, if it is still
+    /// configured.
+    fn resolve_opened_view(&self) -> Option<usize> {
+        let opened = self.queue.opened.as_ref()?;
+        self.queue
+            .views
+            .iter()
+            .position(|(view, _)| view.name.trim() == opened.view.trim())
+    }
+
     /// The name of the view "Next in Review Queue" goes on in, when the review on screen is
     /// the pull request last opened from the queue and the queue is on: what the status line
     /// names once that review is published.
@@ -883,8 +1176,9 @@ impl AppState {
         let same_clone = std::path::absolute(&opened.clone).ok()
             == std::path::absolute(&self.config.repo_path).ok();
         (self.review_queue_enabled() && same_clone && review == opened.review)
-            .then(|| self.queue.views.get(opened.view))
+            .then(|| self.resolve_opened_view())
             .flatten()
+            .and_then(|index| self.queue.views.get(index))
             .map(|(view, _)| view.name.as_str())
     }
 
@@ -915,15 +1209,24 @@ impl AppState {
                 return;
             }
         }
-        if let Some(opened) = &self.queue.opened
-            && opened.view < self.queue.views.len()
-            && opened.view != self.queue.view_index()
-        {
-            // Choosing the view asks no host: it shows what the queue holds.
-            self.queue.view = opened.view;
-            self.queue_rows_changed();
+        if let Some(opened) = &self.queue.opened {
+            let Some(index) = self.resolve_opened_view() else {
+                self.status_message = Some(format!(
+                    "The view {} is no longer in the Review Queue.",
+                    one_line(&opened.view)
+                ));
+                return;
+            };
+            if index != self.queue.view_index() {
+                // Choosing the view asks no host: it shows what the queue holds.
+                self.queue.view = index;
+                self.queue_rows_changed();
+            } else if self.queue.queue.expire_snoozes(self.clock.now()) {
+                let _ = self.save_queue_snoozes();
+                self.queue_rows_changed();
+            }
         } else if self.queue.queue.expire_snoozes(self.clock.now()) {
-            self.save_queue_snoozes();
+            let _ = self.save_queue_snoozes();
             self.queue_rows_changed();
         }
         let Some((view, query)) = self.queue.views.get(self.queue.view_index()) else {
@@ -976,8 +1279,8 @@ impl AppState {
             return;
         }
         self.status_message = Some(snoozed_sentence(&pending.key, until));
+        let _ = self.save_queue_snoozes();
         self.queue_rows_changed();
-        self.save_queue_snoozes();
     }
 
     /// The question's Cancel, or `Esc`: nothing is snoozed.
@@ -989,8 +1292,8 @@ impl AppState {
     pub fn unsnooze_review_queue_row(&mut self, key: &QueueItemKey) {
         if self.queue.queue.unsnooze(key) {
             self.status_message = Some(unsnoozed_sentence(key));
+            let _ = self.save_queue_snoozes();
             self.queue_rows_changed();
-            self.save_queue_snoozes();
         } else {
             self.status_message = Some(format!(
                 "{} is not snoozed: z snoozes it.",
@@ -999,9 +1302,14 @@ impl AppState {
         }
     }
 
-    /// Whether the chosen view lists snoozed rows: its rows offer Bring back, not Snooze.
+    /// Whether the chosen view or the active ad-hoc filter lists snoozed rows.
     pub(crate) fn queue_view_shows_snoozed(&self) -> bool {
         self.queue.chosen().is_some_and(ViewQuery::shows_snoozed)
+            || self
+                .queue
+                .filter_query
+                .as_ref()
+                .is_some_and(ViewQuery::shows_snoozed)
     }
 
     /// The row the start page's cursor is on, when it is on one of the queue.
@@ -1063,17 +1371,20 @@ impl AppState {
     /// Save as view: opens the card that asks for a name for the chosen view with the filter
     /// line, or says why it cannot while the filter is empty or cannot be read.
     pub fn begin_save_queue_view(&mut self) {
+        let index = self.queue.view_index();
         let ui = &mut self.queue;
-        let Some((view, _)) = ui.views.get(ui.view) else {
+        let Some((view, query)) = ui.views.get(index) else {
             return;
         };
         if ui.filter.text.trim().is_empty() || ui.filter_error.is_some() {
             ui.save_view_notice = Some(SAVE_FILTER_FIRST);
             ui.save_view = None;
+            ui.save_view_from = None;
             return;
         }
         let mut form = ViewForm::default();
         form.begin_save_filter(&view.query, &ui.filter.text);
+        ui.save_view_from = Some(query.clone());
         ui.save_view = Some(form);
         ui.save_view_name = rune::TextEdit::default();
         ui.save_view_notice = None;
@@ -1092,6 +1403,7 @@ impl AppState {
     /// Cancel on the Save as view card: nothing is saved.
     pub fn cancel_save_queue_view(&mut self) {
         self.queue.save_view = None;
+        self.queue.save_view_from = None;
         self.queue.save_view_name = rune::TextEdit::default();
     }
 
@@ -1104,8 +1416,7 @@ impl AppState {
         let Some(mut form) = self.queue.save_view.take() else {
             return;
         };
-        // The card is open on the view it was asked from.
-        let from = self.queue.chosen().cloned();
+        let from = self.queue.save_view_from.take();
         let paths = match &self.settings.config_path_override {
             Some(path) => glintdiff_core::config_paths::ConfigPaths::for_file(path),
             None => self.config_paths.clone(),
@@ -1116,21 +1427,22 @@ impl AppState {
                 self.queue.save_view_name = rune::TextEdit::default();
                 self.queue.filter = rune::TextEdit::default();
                 self.queue_filter_edited();
-                self.sync_queue_views();
+                let next_views = self.app_config.review_queue.usable_views();
                 // Save as view adds the view at the end of the list.
                 let name = saved.views.last().map(|view| view.name.trim().to_string());
                 let at = name.and_then(|name| {
-                    self.queue
-                        .views
+                    next_views
                         .iter()
                         .rposition(|(view, _)| view.name.trim() == name)
                 });
-                // A custom search saved with its filter starts from the listing it was made
-                // from, so it shows the rows that were on screen without asking the host.
-                if let (Some(from), Some((_, to))) =
-                    (&from, at.and_then(|at| self.queue.views.get(at)))
-                    && self.queue.queue.copy_search_listing(from, to)
-                {
+                // Copy before `sync_queue_views` (`retain_views`), so an externally removed
+                // `from` view is not dropped before its listing is copied.
+                let copied = match (&from, at.and_then(|at| next_views.get(at))) {
+                    (Some(from), Some((_, to))) => self.queue.queue.copy_search_listing(from, to),
+                    _ => false,
+                };
+                let dropped = self.sync_queue_views_returning_dropped();
+                if copied || dropped {
                     self.save_queue_snapshot();
                 }
                 if let Some(at) = at {
@@ -1138,10 +1450,14 @@ impl AppState {
                 }
                 self.status_message = Some(saved.message);
             }
-            Ok(None) => self.queue.save_view = Some(form),
+            Ok(None) => {
+                self.queue.save_view = Some(form);
+                self.queue.save_view_from = from;
+            }
             Err(sentence) => {
                 form.fail(sentence);
                 self.queue.save_view = Some(form);
+                self.queue.save_view_from = from;
             }
         }
     }
@@ -1191,27 +1507,31 @@ impl AppState {
         let enabled = self.review_queue_enabled();
         if was_enabled && !enabled {
             self.stop_review_queue();
-            self.queue.loading = None;
+            self.queue.generation = self.queue.generation.wrapping_add(1);
+            self.queue.loading = false;
             self.queue.loaded = false;
+            self.queue.snooze_save_in_flight = false;
             self.queue.queue = ReviewQueue::default();
             self.queue.snooze = None;
+            self.cancel_save_queue_view();
+            self.queue.save_view_notice = None;
             self.queue_rows_changed();
-            if let Some(file) = &self.queue.snapshot_file
-                && let Err(e) = ReviewQueue::delete(file)
-            {
-                self.status_message = Some(format!(
-                    "The Review Queue's saved list could not be deleted: {e}"
-                ));
-            }
-            if let Some(file) = &self.queue.snooze_file
-                && let Err(e) = Snoozes::delete(file)
-            {
-                self.status_message = Some(format!(
-                    "The Review Queue's snoozes could not be deleted: {e}"
-                ));
-            }
+            self.delete_queue_files();
         } else if enabled && self.shows_start_page() {
             self.review_queue_home_shown();
+        }
+    }
+
+    /// `[github]` settings changed (host, backend, or token): clear previous attempt
+    /// freshness so the next view check asks the hosts again, immediately if Home is shown.
+    pub(crate) fn review_queue_github_setting_saved(&mut self) {
+        if !self.review_queue_enabled() {
+            return;
+        }
+        self.queue.queue.reset_freshness();
+        self.queue_rows_changed();
+        if self.shows_start_page() {
+            self.refresh_review_queue_view(false);
         }
     }
 
@@ -1518,8 +1838,8 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
             None if accounts.iter().any(|account| account.error.is_some()) => {
                 "Nothing is listed yet."
             }
-            // The view of snoozed rows asks no host: r would refresh nothing.
-            None | Some(0) if view.is_some_and(ViewQuery::shows_snoozed) => {
+            // A view or filter showing snoozed rows asks no host: r would refresh nothing.
+            None | Some(0) if s.queue_view_shows_snoozed() => {
                 "No pull request is snoozed. z on a row snoozes it."
             }
             None => "Nothing is listed yet. Press r to refresh.",
@@ -1681,8 +2001,8 @@ fn queue_row(s: &AppState, index: usize, on: bool, height: f32, theme: &GuiTheme
             .font(small)
             .color(theme.ink_secondary),
     );
-    // Snooze, or Bring back in a view of snoozed rows: a button of its own on the row.
-    let bring_back = s.queue_view_shows_snoozed();
+    // Snooze, or Bring back when this row is snoozed: a button of its own on the row.
+    let bring_back = s.queue.queue.snooze_of(&key).is_some();
     let action_key = key.clone();
     second_row = second_row.child(
         row()
@@ -1927,331 +2247,15 @@ pub fn render_suggestions(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<E
 
 // ----- Scenes --------------------------------------------------------------------------------
 
-/// What the scenes of the queue show, made up for the picture: no host is asked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueueScene {
-    /// Rows with facts known, unknown, and from the local clones.
-    Rows,
-    /// The hosts answered with nothing.
-    Empty,
-    /// The rows of an earlier refresh, and the request limit the last one ran into.
-    RateLimited,
-    /// No login was found: no rows, and what to do.
-    SignedOut,
-    /// What only this machine knows: core's sample, with a pull request that changed since
-    /// it was opened here and two snoozed ones.
-    LocalFirst,
-}
+/// What the scenes of the queue show, built from core's shared sample queue: no host is asked.
+pub use glintdiff_core::review_queue::sample::SampleQueue as QueueScene;
 
-/// Fills `queue` for `scene`, as runs that finished at `now` would have.
-pub(crate) fn fill_scene_queue(
-    queue: &mut ReviewQueue,
-    scene: QueueScene,
-    now: chrono::DateTime<chrono::Utc>,
-) {
-    use chrono::Duration as Minutes;
-    use glintdiff_core::providers::error::{ProviderError, ProviderErrorKind};
-    use glintdiff_core::review_queue::provider::QueueEnrichment;
-    use glintdiff_core::review_queue::run::QueuePart;
-
-    let host = "github.com".to_string();
-    let login = "niklas".to_string();
-    let needs_review = ViewQuery::parse("review-requested:@me").expect("a built-in view");
-    let mine = ViewQuery::parse("author:@me").expect("a built-in view");
-    let refresh_after = Duration::from_secs(60);
-    let run = |queue: &mut ReviewQueue,
-               view: &ViewQuery,
-               at: chrono::DateTime<chrono::Utc>,
-               events: Vec<QueueEvent>| {
-        let Some(request) = queue.refresh_request(view, at, refresh_after, true) else {
-            return;
-        };
-        for event in events {
-            queue.apply(request.seq, event, at);
-        }
-        queue.apply(request.seq, QueueEvent::Finished, at);
-    };
-    let hosts = || QueueEvent::Hosts {
-        hosts: vec![host.clone()],
-    };
-
-    if scene == QueueScene::LocalFirst {
-        *queue = glintdiff_core::review_queue::sample::sample_queue(
-            glintdiff_core::review_queue::sample::SampleQueue::LocalFirst,
-        );
-        return;
+/// Fills `queue` for `scene` from core's shared sample fixtures.
+pub(crate) fn fill_scene_queue(queue: &mut ReviewQueue, scene: QueueScene) {
+    *queue = glintdiff_core::review_queue::sample::sample_queue(scene);
+    if scene == QueueScene::Rows {
+        glintdiff_core::review_queue::sample::list_mine(queue);
     }
-
-    if scene == QueueScene::SignedOut {
-        run(
-            queue,
-            &needs_review,
-            now,
-            vec![
-                hosts(),
-                QueueEvent::Failed {
-                    host: host.clone(),
-                    part: QueuePart::Providers,
-                    error: ProviderError {
-                        provider: "github".to_string(),
-                        host: Some(host.clone()),
-                        kind: ProviderErrorKind::Unauthenticated,
-                        retry_at: None,
-                        message: "GitHub authentication required: run `gh auth login` or set \
-                                  GITHUB_TOKEN."
-                            .to_string(),
-                    },
-                },
-            ],
-        );
-        return;
-    }
-
-    let items = if scene == QueueScene::Empty {
-        Vec::new()
-    } else {
-        scene_items(now)
-    };
-    let keys: Vec<QueueItemKey> = items.iter().map(|item| item.key.clone()).collect();
-    let listed_at = if scene == QueueScene::RateLimited {
-        now - Minutes::minutes(12)
-    } else {
-        now - Minutes::minutes(4)
-    };
-    let known = |unresolved: u32, ci: glintdiff_core::review_queue::CiRollup| QueueEnrichment {
-        threads: glintdiff_core::review_queue::Known::Known(
-            glintdiff_core::review_queue::ThreadCount {
-                unresolved,
-                total: unresolved + 1,
-            },
-        ),
-        ci: glintdiff_core::review_queue::Known::Known(ci),
-    };
-    let enriched: Vec<(String, QueueEnrichment)> = items
-        .iter()
-        .filter_map(|item| match item.key.number {
-            412 => Some((
-                item.node_id.clone(),
-                known(2, glintdiff_core::review_queue::CiRollup::Passing),
-            )),
-            398 => Some((
-                item.node_id.clone(),
-                known(0, glintdiff_core::review_queue::CiRollup::Failing),
-            )),
-            77 => Some((
-                item.node_id.clone(),
-                QueueEnrichment {
-                    threads: glintdiff_core::review_queue::Known::Unknown,
-                    ci: glintdiff_core::review_queue::Known::Known(
-                        glintdiff_core::review_queue::CiRollup::Pending,
-                    ),
-                },
-            )),
-            _ => None,
-        })
-        .collect();
-    let local: Vec<(QueueItemKey, glintdiff_core::review_queue::LocalFacts)> = keys
-        .iter()
-        .filter_map(|key| {
-            let facts =
-                |clone: Option<&str>, reviewed, drafts| glintdiff_core::review_queue::LocalFacts {
-                    clone: clone.map(PathBuf::from),
-                    remote: clone.map(|_| "origin".to_string()),
-                    reviewed_files: reviewed,
-                    flagged_files: 0,
-                    open_comments: drafts,
-                    unpublished_comments: drafts,
-                    last_opened_head: None,
-                };
-            let facts = match key.number {
-                412 => facts(Some("/home/dev/src/app"), 3, 2),
-                398 => facts(Some("/home/dev/src/app"), 3, 0),
-                77 => facts(None, 0, 0),
-                _ => return None,
-            };
-            Some((key.clone(), facts))
-        })
-        .collect();
-    run(
-        queue,
-        &needs_review,
-        listed_at,
-        vec![
-            hosts(),
-            QueueEvent::Viewer {
-                host: host.clone(),
-                login: login.clone(),
-            },
-            QueueEvent::Listed {
-                host: host.clone(),
-                login: login.clone(),
-                search: None,
-                items: items.clone(),
-                truncated: false,
-            },
-            QueueEvent::Enriched {
-                host: host.clone(),
-                updates: enriched,
-            },
-            QueueEvent::Local { updates: local },
-        ],
-    );
-    let mine_items = if scene == QueueScene::Empty {
-        Vec::new()
-    } else {
-        scene_mine(now)
-    };
-    run(
-        queue,
-        &mine,
-        listed_at,
-        vec![
-            hosts(),
-            QueueEvent::Listed {
-                host: host.clone(),
-                login: login.clone(),
-                search: Some(mine.text().trim().to_string()),
-                items: mine_items,
-                truncated: false,
-            },
-        ],
-    );
-
-    if scene == QueueScene::RateLimited {
-        let until = now + Minutes::minutes(40);
-        let clock = glintdiff_core::comment_time::Clock::fixed(now);
-        run(
-            queue,
-            &needs_review,
-            now,
-            vec![
-                hosts(),
-                QueueEvent::Failed {
-                    host: host.clone(),
-                    part: QueuePart::List,
-                    error: ProviderError {
-                        provider: "github".to_string(),
-                        host: Some(host.clone()),
-                        kind: ProviderErrorKind::RateLimited,
-                        retry_at: Some(until),
-                        message: format!(
-                            "GitHub's request limit is used up until {}. Try again then.",
-                            clock.time_of_day(until)
-                        ),
-                    },
-                },
-            ],
-        );
-    }
-}
-
-/// The pull requests of the scenes that wait for the reviewer.
-fn scene_items(now: chrono::DateTime<chrono::Utc>) -> Vec<glintdiff_core::review_queue::QueueItem> {
-    use glintdiff_core::review_queue::{
-        DiffSize, Involvement, QueueAuthor, QueueItem, RequestedReviewer, Reviewer,
-    };
-    let item = |repo: &str,
-                number: u64,
-                title: &str,
-                author: &str,
-                minutes_ago: i64,
-                size: Option<(u32, u32, u32)>,
-                requested: Reviewer| {
-        let at = now - chrono::Duration::minutes(minutes_ago);
-        QueueItem {
-            key: QueueItemKey {
-                host: "github.com".to_string(),
-                repo_path: repo.to_string(),
-                number,
-            },
-            node_id: format!("PR_{repo}_{number}"),
-            url: format!("https://github.com/{repo}/pull/{number}"),
-            title: title.to_string(),
-            author: QueueAuthor {
-                login: author.to_string(),
-                is_bot: author.ends_with("[bot]") || author == "dependabot",
-            },
-            is_draft: false,
-            created_at: at - chrono::Duration::days(1),
-            updated_at: at,
-            base_ref: "main".to_string(),
-            head_oid: format!("{number:040x}"),
-            labels: Vec::new(),
-            assignees: Vec::new(),
-            size: size.map(|(additions, deletions, changed_files)| DiffSize {
-                additions,
-                deletions,
-                changed_files,
-            }),
-            review_decision: None,
-            requested: vec![RequestedReviewer {
-                who: requested,
-                code_owner: false,
-            }],
-            involvement: Involvement {
-                review_requested: true,
-                reviewed: false,
-            },
-            my_review: None,
-            threads: glintdiff_core::review_queue::Known::Unknown,
-            ci: glintdiff_core::review_queue::Known::Unknown,
-        }
-    };
-    let you = || Reviewer::User("niklas".to_string());
-    let mut draft = item(
-        "acme/web",
-        1203,
-        "New onboarding flow for teams",
-        "lena",
-        300,
-        None,
-        you(),
-    );
-    draft.is_draft = true;
-    vec![
-        item(
-            "acme/app",
-            412,
-            "Fix token refresh race",
-            "maria",
-            35,
-            Some((182, 40, 6)),
-            you(),
-        ),
-        item(
-            "acme/app",
-            398,
-            "Split billing worker",
-            "jon",
-            90,
-            Some((940, 310, 31)),
-            Reviewer::Team("acme/platform".to_string()),
-        ),
-        item(
-            "acme/infra",
-            77,
-            "Bump base image",
-            "dependabot",
-            180,
-            Some((4, 4, 1)),
-            you(),
-        ),
-        draft,
-    ]
-}
-
-/// The reviewer's own pull requests in the scenes, for the count of the Mine tab.
-fn scene_mine(now: chrono::DateTime<chrono::Utc>) -> Vec<glintdiff_core::review_queue::QueueItem> {
-    let mut items = scene_items(now);
-    items.truncate(2);
-    for item in &mut items {
-        item.key.number += 1000;
-        item.node_id = format!("{}_mine", item.node_id);
-        item.author.login = "niklas".to_string();
-        item.requested.clear();
-        item.involvement.review_requested = false;
-    }
-    items
 }
 
 /// A small button of the section.

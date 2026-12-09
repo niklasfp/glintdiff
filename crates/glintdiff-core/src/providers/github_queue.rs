@@ -46,9 +46,9 @@ pub const QUEUE_PAGE: usize = 25;
 /// Pull requests asked about per enrichment request.
 pub const ENRICH_BATCH: usize = 10;
 
-/// How long `gh auth status` may take before it is stopped: it asks every host it knows over
-/// the network, and one behind a VPN that is down can keep it waiting indefinitely.
-const GH_STATUS_LIMIT: Duration = Duration::from_secs(5);
+/// How long `gh auth status` or `gh auth token` may take before it is stopped: it may ask a
+/// host over the network, and one behind a VPN that is down can keep it waiting indefinitely.
+pub(crate) const GH_STATUS_LIMIT: Duration = Duration::from_secs(5);
 
 /// What every search of the queue starts with.
 const BASE_SEARCH: &str = "is:pr is:open archived:false";
@@ -332,7 +332,8 @@ impl ReviewQueueProvider for GitHubQueueProvider {
     }
 }
 
-/// The hosts the queue asks, in order and without duplicates: `github.com`, `[github].host`,
+/// The hosts the queue asks, in order and without duplicates: `github.com` (unless
+/// `[github].host` names another host and `gh` does not list `github.com`), `[github].host`,
 /// then the hosts `gh auth status --json hosts` lists. A missing, failing or slow `gh` adds
 /// none. Blocking: it runs `gh`.
 pub fn queue_hosts(cfg: &GitHubConfig) -> Vec<String> {
@@ -445,10 +446,20 @@ fn hosts_in_order(cfg: &GitHubConfig, listed: Vec<String>) -> Vec<String> {
         .as_deref()
         .map(normalize_host)
         .filter(|host| !host.is_empty());
+    let listed: Vec<String> = listed
+        .into_iter()
+        .map(|host| normalize_host(&host))
+        .filter(|host| !host.is_empty())
+        .collect();
+    // Skip `github.com` when another host is configured and `gh` does not list `github.com`,
+    // so a GHES-only setup does not show a permanent sign-in error banner above GHES rows.
+    let include_github_com = configured.is_none() || listed.iter().any(|host| host == "github.com");
     let mut hosts: Vec<String> = Vec::new();
-    for host in std::iter::once("github.com".to_string())
+    for host in include_github_com
+        .then(|| "github.com".to_string())
+        .into_iter()
         .chain(configured)
-        .chain(listed.iter().map(|host| normalize_host(host)))
+        .chain(listed)
     {
         if !host.is_empty() && !hosts.contains(&host) {
             hosts.push(host);
@@ -473,7 +484,10 @@ fn gh_auth_hosts(program: &OsStr, limit: Duration) -> Vec<String> {
 
 /// How `command` ended and what it wrote to its standard output, when it ends within `limit`.
 /// One that takes longer is killed and reaped, and gives nothing.
-fn output_within(command: &mut Command, limit: Duration) -> Option<(ExitStatus, Vec<u8>)> {
+pub(crate) fn output_within(
+    command: &mut Command,
+    limit: Duration,
+) -> Option<(ExitStatus, Vec<u8>)> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1570,6 +1584,16 @@ mod tests {
             host: Some("git.corp.example".into()),
             ..GitHubConfig::default()
         };
+        // GHES-only config with no github.com in `gh` skips github.com instead of surfacing
+        // a permanent sign-in error banner above GHES rows.
+        assert_eq!(
+            hosts_in_order(&ghes, vec!["git.corp.example".into()]),
+            vec!["git.corp.example"]
+        );
+        assert_eq!(
+            hosts_in_order(&ghes, gh_auth_hosts(missing, GH_STATUS_LIMIT)),
+            vec!["git.corp.example"]
+        );
         assert_eq!(
             hosts_in_order(
                 &ghes,
