@@ -37,6 +37,9 @@ use glintdiff_core::review_queue::text::{
     ci_badge, clipped_line, local_line, one_line, size_text, threads_text, why_text,
 };
 
+use glintdiff_core::review_queue::view_settings::{
+    EDIT_VIEWS, QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, ViewForm, save_views,
+};
 use glintdiff_core::review_queue::{AccountStatus, QueueItemKey, QueueRow, QueueView, ReviewQueue};
 use glintdiff_core::worker::WorkerNotify;
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
@@ -54,6 +57,16 @@ pub const QUEUE_OFF_KEY: &str = "start-queue-off";
 pub const QUEUE_TURN_ON_KEY: &str = "start-queue-turn-on";
 /// Rune key of the filter line's text field.
 pub const QUEUE_FILTER_KEY: &str = "start-queue-filter";
+/// Rune key of the button that saves the chosen view and the filter as a view.
+pub const QUEUE_SAVE_VIEW_KEY: &str = "start-queue-save-view";
+/// Rune key of the button that shows the views in Settings.
+pub const QUEUE_EDIT_VIEWS_KEY: &str = "start-queue-edit-views";
+/// Rune key of the card that asks for the name of the view Save as view keeps.
+pub const QUEUE_SAVE_VIEW_CARD_KEY: &str = "start-queue-save-view-card";
+/// Rune key of the name input of that card.
+pub const QUEUE_SAVE_VIEW_NAME_KEY: &str = "start-queue-save-view-name";
+/// Rune key of what Save as view says about the filter line when it cannot start.
+pub const QUEUE_SAVE_VIEW_NOTICE_KEY: &str = "start-queue-save-view-notice";
 /// Rune key of what the filter line says when what was typed does not parse.
 pub const QUEUE_FILTER_ERROR_KEY: &str = "start-queue-filter-error";
 /// Rune key of the refresh button.
@@ -153,6 +166,12 @@ pub struct QueueUi {
     revision: u64,
     /// How many runs that ask the hosts were started.
     pub(crate) runs_started: usize,
+    /// Save as view: the view being named, while its card is open.
+    pub(crate) save_view: Option<ViewForm>,
+    /// The name input of that card.
+    pub save_view_name: rune::TextEdit,
+    /// Why Save as view could not start: the filter line is empty or cannot be read.
+    pub(crate) save_view_notice: Option<&'static str>,
 }
 
 impl QueueUi {
@@ -241,10 +260,14 @@ impl AppState {
             return;
         }
         let keep: Vec<&ViewQuery> = views.iter().map(|(_, query)| query).collect();
-        self.queue.queue.retain_views(&keep);
+        // A listing that was dropped must leave the snapshot too.
+        let dropped = self.queue.queue.retain_views(&keep);
         self.queue.views = views;
         self.queue.view = self.queue.view_index();
         self.queue_rows_changed();
+        if dropped {
+            self.save_queue_snapshot();
+        }
     }
 
     /// Attaches the window waker to runs that started before `setup`.
@@ -321,7 +344,9 @@ impl AppState {
         self.queue.loaded = true;
         self.queue.queue = queue;
         let views: Vec<&ViewQuery> = self.queue.views.iter().map(|(_, query)| query).collect();
-        self.queue.queue.retain_views(&views);
+        if self.queue.queue.retain_views(&views) {
+            self.save_queue_snapshot();
+        }
         self.queue_rows_changed();
         let force = std::mem::take(&mut self.queue.pending_force);
         if self.shows_start_page() && self.review_queue_enabled() {
@@ -744,6 +769,100 @@ impl AppState {
             .map(|shown| shown.row.item.key.clone())
     }
 
+    // ----- Views ---------------------------------------------------------------------------
+
+    /// Save as view: opens the card that asks for a name for the chosen view with the filter
+    /// line, or says why it cannot while the filter is empty or cannot be read.
+    pub fn begin_save_queue_view(&mut self) {
+        let ui = &mut self.queue;
+        let Some((view, _)) = ui.views.get(ui.view) else {
+            return;
+        };
+        if ui.filter.text.trim().is_empty() || ui.filter_error.is_some() {
+            ui.save_view_notice = Some(SAVE_FILTER_FIRST);
+            ui.save_view = None;
+            return;
+        }
+        let mut form = ViewForm::default();
+        form.begin_save_filter(&view.query, &ui.filter.text);
+        ui.save_view = Some(form);
+        ui.save_view_name = rune::TextEdit::default();
+        ui.save_view_notice = None;
+        // The name is typed at once: the start page's keys do not get the letters.
+        self.pending_focus = Some(QUEUE_SAVE_VIEW_NAME_KEY);
+    }
+
+    /// The name input of the Save as view card changed.
+    pub(crate) fn save_view_name_changed(&mut self) {
+        let ui = &mut self.queue;
+        if let Some(form) = &mut ui.save_view {
+            form.draft.name = ui.save_view_name.text.clone();
+        }
+    }
+
+    /// Cancel on the Save as view card: nothing is saved.
+    pub fn cancel_save_queue_view(&mut self) {
+        self.queue.save_view = None;
+        self.queue.save_view_name = rune::TextEdit::default();
+    }
+
+    /// Save on the Save as view card: the view is added to the views of `config.toml` as it is
+    /// saved, with nothing else changed. Saved, the new view is chosen and the filter, which
+    /// it now holds, is cleared, so the rows are the ones that were on screen; refused, the
+    /// card stays with the reason.
+    pub fn save_queue_view(&mut self) {
+        self.save_view_name_changed();
+        let Some(mut form) = self.queue.save_view.take() else {
+            return;
+        };
+        // The card is open on the view it was asked from.
+        let from = self.queue.chosen().cloned();
+        let paths = match &self.settings.config_path_override {
+            Some(path) => glintdiff_core::config_paths::ConfigPaths::for_file(path),
+            None => self.config_paths.clone(),
+        };
+        match save_views(&paths, &mut form, |form, views| form.submit(views)) {
+            Ok(Some(saved)) => {
+                self.app_config.review_queue.views = saved.views.clone();
+                self.queue.save_view_name = rune::TextEdit::default();
+                self.queue.filter = rune::TextEdit::default();
+                self.queue_filter_edited();
+                self.sync_queue_views();
+                // Save as view adds the view at the end of the list.
+                let name = saved.views.last().map(|view| view.name.trim().to_string());
+                let at = name.and_then(|name| {
+                    self.queue
+                        .views
+                        .iter()
+                        .rposition(|(view, _)| view.name.trim() == name)
+                });
+                // A custom search saved with its filter starts from the listing it was made
+                // from, so it shows the rows that were on screen without asking the host.
+                if let (Some(from), Some((_, to))) =
+                    (&from, at.and_then(|at| self.queue.views.get(at)))
+                    && self.queue.queue.copy_search_listing(from, to)
+                {
+                    self.save_queue_snapshot();
+                }
+                if let Some(at) = at {
+                    self.select_review_queue_view(at);
+                }
+                self.status_message = Some(saved.message);
+            }
+            Ok(None) => self.queue.save_view = Some(form),
+            Err(sentence) => {
+                form.fail(sentence);
+                self.queue.save_view = Some(form);
+            }
+        }
+    }
+
+    /// Edit views: Settings, at the Review Queue's views.
+    pub fn edit_queue_views(&mut self) {
+        self.open_settings();
+        self.settings.section = crate::settings::SettingsSection::QueueViews;
+    }
+
     // ----- Settings -----------------------------------------------------------------------
 
     /// The card's Turn on: `enabled = true` is saved, and the queue is asked for.
@@ -1030,7 +1149,47 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
         .gap(8.0)
         .child(heading)
         .child(tabs)
-        .child(col().key(QUEUE_FILTER_KEY).w_full().child(filter));
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
+                        .key(QUEUE_FILTER_KEY)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(filter),
+                )
+                .child(queue_button(
+                    QUEUE_SAVE_VIEW_KEY,
+                    SAVE_AS_VIEW,
+                    "Keep the view with the filter as a view of its own",
+                    theme,
+                    kit,
+                    |st| st.begin_save_queue_view(),
+                ))
+                .child(queue_button(
+                    QUEUE_EDIT_VIEWS_KEY,
+                    EDIT_VIEWS,
+                    "Add, rename, reorder and remove views in Settings",
+                    theme,
+                    kit,
+                    |st| st.edit_queue_views(),
+                )),
+        );
+    if let Some(notice) = ui.save_view_notice {
+        section = section.child(
+            text(notice)
+                .key(QUEUE_SAVE_VIEW_NOTICE_KEY)
+                .wrap()
+                .font(theme.small(kit))
+                .color(theme.warn),
+        );
+    }
+    if let Some(form) = &ui.save_view {
+        section = section.child(save_view_card(s, form, theme, kit));
+    }
     if let Some(error) = &ui.filter_error {
         section = section.child(
             text(error.clone())
@@ -1613,4 +1772,126 @@ fn scene_mine(now: chrono::DateTime<chrono::Utc>) -> Vec<glintdiff_core::review_
         item.involvement.review_requested = false;
     }
     items
+}
+
+/// A small button of the section.
+fn queue_button(
+    key: &'static str,
+    label: &'static str,
+    help: &'static str,
+    theme: &GuiTheme,
+    kit: &Kit,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(help)
+        .px(8.0)
+        .py(3.0)
+        .radius(5.0)
+        .fill(theme.panel)
+        .border(1.0, theme.border_subtle)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(theme.small(kit))
+                .color(theme.ink_secondary),
+        )
+}
+
+/// The card of Save as view: the name to give the view, the query it keeps, what that query
+/// does, and Save and Cancel.
+fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, kit: &Kit) -> El {
+    let views = &s.app_config.review_queue.views;
+    let name = TextInput::new(&s.queue.save_view_name)
+        .label("Name of the new view")
+        .placeholder("Name of the view")
+        .width(Some(260.0))
+        .on_edit(|st: &mut AppState| &mut st.queue.save_view_name)
+        .on_change(|st: &mut AppState, _| st.save_view_name_changed())
+        .on_submit(|st: &mut AppState, _| st.save_queue_view())
+        .build(kit)
+        .key(QUEUE_SAVE_VIEW_NAME_KEY);
+    let mut card = col()
+        .key(QUEUE_SAVE_VIEW_CARD_KEY)
+        .w_full()
+        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(8.0)
+        .fill(theme.panel)
+        .border(1.0, theme.accent)
+        // One `Esc` closes the card from its field, which would otherwise only lose the focus.
+        .on_key_preview(|st: &mut AppState, e: &rune::KeyEvent, tx: &mut Tx| {
+            if e.key != rune::Key::Escape {
+                return false;
+            }
+            st.cancel_save_queue_view();
+            tx.focus_when_shown(START_PAGE_KEY, false);
+            true
+        })
+        .child(
+            text(SAVE_AS_VIEW)
+                .font(theme.ui_semibold(kit))
+                .color(theme.ink),
+        )
+        .child(name)
+        .child(
+            text(form.draft.query.clone())
+                .key("start-queue-save-view-query")
+                .wrap()
+                .font(theme.mono_small(kit))
+                .color(theme.ink_secondary),
+        );
+    if let Some(check) = form.draft_query_check() {
+        let color = match check {
+            QueryCheck::Problem(_) => theme.crit,
+            QueryCheck::CustomSearch => theme.info,
+            QueryCheck::Involvement => theme.muted,
+        };
+        card = card.child(
+            text(check.sentence().to_string())
+                .key("start-queue-save-view-check")
+                .wrap()
+                .font(theme.small(kit))
+                .color(color),
+        );
+    }
+    let problem = form.draft_name_problem(views).or_else(|| {
+        form.notice
+            .as_ref()
+            .filter(|notice| notice.is_error)
+            .map(|notice| notice.text.clone())
+    });
+    if let Some(problem) = problem {
+        card = card.child(
+            text(problem)
+                .key("start-queue-save-view-problem")
+                .wrap()
+                .font(theme.small(kit))
+                .color(theme.crit),
+        );
+    }
+    card.child(
+        row()
+            .gap(8.0)
+            .child(queue_button(
+                "start-queue-save-view-save",
+                "Save",
+                "Save the view to the settings file",
+                theme,
+                kit,
+                |st| st.save_queue_view(),
+            ))
+            .child(queue_button(
+                "start-queue-save-view-cancel",
+                "Cancel",
+                "Close without saving a view",
+                theme,
+                kit,
+                |st| st.cancel_save_queue_view(),
+            )),
+    )
 }

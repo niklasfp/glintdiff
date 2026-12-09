@@ -29,6 +29,9 @@ pub enum Section {
     Comments,
     Editor,
     Providers,
+    /// The Review Queue's views (`[[review_queue.views]]`), edited through
+    /// [`crate::review_queue::view_settings`].
+    QueueViews,
     /// The repository's issue tracker patterns ([`crate::autolink_settings`]). The one section
     /// that is not part of `config.toml`: see [`Section::tracks_changes`].
     Patterns,
@@ -36,12 +39,13 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Diff,
         Self::Comments,
         Self::Editor,
         Self::Providers,
+        Self::QueueViews,
         Self::Patterns,
         Self::Assistant,
     ];
@@ -90,6 +94,9 @@ pub enum SettingId {
     /// The custom comment labels, as one list: added, removed, changed or moved, it is one
     /// change.
     CommentLabels,
+    /// The Review Queue's views, as one list: added, removed, changed or moved, it is one
+    /// change. Empty is the default: the built-in views.
+    ReviewQueueViews,
     /// A row of a provider connection form. Only rows the form currently shows have a state.
     Provider(ProviderKind, SetupField),
     /// A row of the assistant setup form. Only rows the chosen backend shows have a state.
@@ -98,7 +105,7 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 21] = [
+const PLAIN_SETTINGS: [SettingId; 22] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
@@ -120,6 +127,7 @@ const PLAIN_SETTINGS: [SettingId; 21] = [
     SettingId::Preview(PreviewClass::Markdown),
     SettingId::CommentLabels,
     SettingId::EditorCommand,
+    SettingId::ReviewQueueViews,
 ];
 
 impl SettingId {
@@ -145,6 +153,7 @@ impl SettingId {
             | Self::Preview(_) => Section::Diff,
             Self::CommentLabels => Section::Comments,
             Self::EditorCommand => Section::Editor,
+            Self::ReviewQueueViews => Section::QueueViews,
             Self::Provider(..) => Section::Providers,
             Self::Assistant(..) => Section::Assistant,
         }
@@ -169,7 +178,7 @@ impl SettingId {
 /// The desktop app shows every setting ([`Scope::All`]). The terminal UI has no animations and
 /// shows no `[ui.animations]` rows ([`Scope::WithoutAnimations`]), so unseen animation settings
 /// are neither counted as changes nor wiped by section or full resets. Both show the Review
-/// Queue's switch and refresh interval; neither shows its views.
+/// Queue's switch, refresh interval and views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Scope {
     /// Every setting in `config.toml` (desktop app).
@@ -219,6 +228,7 @@ impl fmt::Display for SettingId {
             Self::Preview(class) => return write!(f, "diff.preview.{}", class.key()),
             Self::EditorCommand => "editor.command",
             Self::CommentLabels => "comments.labels",
+            Self::ReviewQueueViews => "review_queue.views",
             Self::Provider(kind, field) => {
                 return write!(f, "{}.{}", kind.key(), field.key().replace('-', "_"));
             }
@@ -763,6 +773,9 @@ impl ChangeTracker {
             Section::Diff => draft.diff = self.default.diff.clone(),
             Section::Comments => draft.comments = self.default.comments.clone(),
             Section::Editor => draft.editor = self.default.editor.clone(),
+            Section::QueueViews => {
+                draft.review_queue.views = self.default.review_queue.views.clone();
+            }
             Section::Providers => {
                 draft.github = self.default.github.clone();
                 draft.atlassian = self.default.atlassian.clone();
@@ -777,14 +790,12 @@ impl ChangeTracker {
 
     /// Resets every setting in this tracker's [`Scope`] to its built-in default. Settings
     /// outside the scope (`[ui.animations]` under [`Scope::WithoutAnimations`]) keep what
-    /// `draft` holds, and so do the views of `[review_queue]`, which neither Settings dialog
-    /// shows: only the queue's switch and refresh interval are reset.
+    /// `draft` holds. The Review Queue's views are shown by both Settings dialogs and go back
+    /// to the built-in views.
     pub fn reset_all(&self, draft: &mut AppConfig, providers: &mut ProviderSetups) {
         let animations = (!self.scope.includes(SettingId::AnimationMode))
             .then(|| std::mem::take(&mut draft.ui.animations));
-        let views = std::mem::take(&mut draft.review_queue.views);
         *draft = self.default.clone();
-        draft.review_queue.views = views;
         if let Some(animations) = animations {
             draft.ui.animations = animations;
         }
@@ -867,6 +878,7 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
             same_text(a.editor.command.as_deref(), b.editor.command.as_deref())
         }
         SettingId::CommentLabels => a.comments.labels == b.comments.labels,
+        SettingId::ReviewQueueViews => a.review_queue.views == b.review_queue.views,
         // Provider rows are compared through their forms.
         SettingId::Provider(..) => true,
         SettingId::Assistant(field) => same_assistant_field(&a.assistant, &b.assistant, field),
@@ -995,6 +1007,9 @@ fn copy_setting(
         }
         SettingId::EditorCommand => draft.editor.command = from.editor.command.clone(),
         SettingId::CommentLabels => draft.comments.labels = from.comments.labels.clone(),
+        SettingId::ReviewQueueViews => {
+            draft.review_queue.views = from.review_queue.views.clone();
+        }
         SettingId::Provider(kind, field) => {
             let source = from_providers.get(kind);
             let form = providers.get_mut(kind);
@@ -1073,6 +1088,11 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
             0 => "no custom labels".to_string(),
             1 => "1 custom label".to_string(),
             n => format!("{n} custom labels"),
+        },
+        SettingId::ReviewQueueViews => match config.review_queue.views.len() {
+            0 => "the built-in views".to_string(),
+            1 => "1 view".to_string(),
+            n => format!("{n} views"),
         },
         SettingId::Provider(kind, field) => {
             let value = providers.get(kind).value(field).trim();
@@ -1225,6 +1245,12 @@ mod tests {
         assert_lifecycle(SettingId::TerminalMouse, |d, _| d.ui.terminal_mouse = false);
         assert_lifecycle(SettingId::ReviewQueueEnabled, |d, _| {
             d.review_queue.enabled = true
+        });
+        assert_lifecycle(SettingId::ReviewQueueViews, |d, _| {
+            d.review_queue.views = vec![QueueView {
+                name: "Mine".to_string(),
+                query: "author:@me".to_string(),
+            }]
         });
         assert_lifecycle(SettingId::ReviewQueueRefresh, |d, _| {
             d.review_queue.refresh_after_minutes = 30
@@ -1673,7 +1699,8 @@ mod tests {
         saved.diff.context_lines = 9;
         let (tracker, mut draft, mut providers) = opened_on(&saved);
 
-        assert_eq!(Section::ALL.len(), 7);
+        assert_eq!(Section::ALL.len(), 8);
+        assert_eq!(SettingId::ReviewQueueViews.section(), Section::QueueViews);
         assert_eq!(CODE_SIZE.section(), Section::Appearance);
         assert_eq!(SettingId::AnimationMode.section(), Section::Appearance);
         assert_eq!(
@@ -1721,7 +1748,7 @@ mod tests {
     }
 
     #[test]
-    fn both_scopes_count_and_reset_the_queue_settings_and_keep_its_views() {
+    fn both_scopes_count_and_reset_the_queue_settings_and_its_views() {
         let mut saved = AppConfig::default();
         saved.review_queue.enabled = true;
         saved.review_queue.refresh_after_minutes = 30;
@@ -1732,6 +1759,7 @@ mod tests {
         for scope in [Scope::All, Scope::WithoutAnimations] {
             assert!(scope.includes(SettingId::ReviewQueueEnabled), "{scope:?}");
             assert!(scope.includes(SettingId::ReviewQueueRefresh), "{scope:?}");
+            assert!(scope.includes(SettingId::ReviewQueueViews), "{scope:?}");
             let tracker = ChangeTracker::with_scope(&saved, &saved, scope);
             let mut draft = saved.clone();
             let mut providers = ProviderSetups::from_config(&draft);
@@ -1749,6 +1777,14 @@ mod tests {
                 changes.state(SettingId::ReviewQueueEnabled),
                 SettingState::Modified
             );
+            assert_eq!(
+                changes.counts(Section::QueueViews),
+                Counts {
+                    modified: 1,
+                    unsaved: 0
+                },
+                "{scope:?}"
+            );
 
             tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
             assert!(!draft.review_queue.enabled, "{scope:?}");
@@ -1757,11 +1793,13 @@ mod tests {
                 AppConfig::default().review_queue.refresh_after_minutes
             );
             assert_eq!(draft.review_queue.views, saved.review_queue.views);
+            tracker.reset_section(&mut draft, &mut providers, Section::QueueViews);
+            assert!(draft.review_queue.views.is_empty(), "{scope:?}");
 
             let mut draft = saved.clone();
             tracker.reset_all(&mut draft, &mut providers);
             assert!(!draft.review_queue.enabled, "{scope:?}");
-            assert_eq!(draft.review_queue.views, saved.review_queue.views);
+            assert!(draft.review_queue.views.is_empty(), "{scope:?}");
         }
     }
 
@@ -1851,7 +1889,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_all_resets_the_review_queue_switches_and_keeps_its_views() {
+    fn reset_all_resets_the_review_queue_switches_and_its_views() {
         let mut saved = AppConfig::default();
         saved.ui.theme = "nord".to_string();
         saved.review_queue.enabled = true;
@@ -1865,13 +1903,18 @@ mod tests {
 
         tracker.reset_all(&mut draft, &mut providers);
 
-        // Settings shows the switch and the interval, not the views yet.
+        // Both Settings dialogs show the switch, the interval and the views: the views go back
+        // to the built-in ones.
         assert!(!draft.review_queue.enabled);
         assert_eq!(
             draft.review_queue.refresh_after_minutes,
             AppConfig::default().review_queue.refresh_after_minutes
         );
-        assert_eq!(draft.review_queue.views, saved.review_queue.views);
+        assert!(draft.review_queue.views.is_empty());
+        assert_eq!(
+            tracker.state(&draft, &providers, SettingId::ReviewQueueViews),
+            SettingState::Unsaved(Unsaved::PendingReset)
+        );
         assert_eq!(draft.ui.theme, AppConfig::default().ui.theme);
         assert_eq!(
             draft.diff.context_lines,

@@ -21,6 +21,7 @@ pub mod sample;
 mod snapshot;
 mod state;
 pub mod text;
+pub mod view_settings;
 mod views;
 
 use std::path::PathBuf;

@@ -320,6 +320,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::FindQueueRepository(_)
             | Effect::StopQueueRuns
             | Effect::TurnQueueOn
+            | Effect::SaveQueueView(_)
             | Effect::Quit => {}
         }
     }
@@ -2184,8 +2185,10 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     }
     let screen = render_to_string(&mut model, 150, 38);
     assert!(
-        screen.contains(" Appearance   Diff   Labels   Editor   Providers   Patterns   Assistant "),
-        "7 top-level tabs without a separate Fonts tab:\n{screen}"
+        screen.contains(
+            " Appearance   Diff   Labels   Editor   Providers   Views   Patterns   Assistant "
+        ),
+        "8 top-level tabs without a separate Fonts tab:\n{screen}"
     );
     let body = settings_body_lines(&screen);
     let fonts_start = body
@@ -2855,7 +2858,7 @@ fn settings_overlay_validates_raw_secret_and_emits_save_config_effect() {
     let _ = update(&mut model, Msg::OpenSettings);
     // Jump directly to Providers via Shift-Tab (BackTab): past the Assistant and the issue
     // tracker patterns sections.
-    for _ in 0..3 {
+    for _ in 0..4 {
         let _ = update(&mut model, Msg::OverlayBackTab);
     }
     // Move to field 2: GitHub token env/keychain
@@ -2933,7 +2936,7 @@ fn the_review_queue_rows_are_in_appearance_as_in_the_desktop_app() {
     assert_eq!(st.draft.review_queue.refresh_after_minutes, 6);
     let screen = render_to_string(&mut model, 150, 38);
     assert!(screen.contains(" Appearance ✱2 "), "{screen}");
-    assert!(screen.contains("Providers   Patterns"), "{screen}");
+    assert!(screen.contains("Providers   Views   Patterns"), "{screen}");
 }
 
 fn review_queue_problem_config() -> AppConfig {
@@ -2955,11 +2958,11 @@ fn a_review_queue_problem_does_not_block_settings_save() {
     model.config_paths = ConfigPaths::for_file(&cfg_path);
     let _ = update(&mut model, Msg::OpenSettings);
 
-    // The footer offers Save and names no blocking validation error. The refresh age differs
-    // from its default, which Settings counts as a modified row.
+    // The footer offers Save and names no blocking validation error. The refresh age and the
+    // views differ from their defaults, which Settings counts as two modified rows.
     let screen = render_to_string(&mut model, 150, 36);
     assert!(!screen.contains("✗ Validation"), "{screen}");
-    assert!(screen.contains("1 modified · 0 unsaved"), "{screen}");
+    assert!(screen.contains("2 modified · 0 unsaved"), "{screen}");
     assert!(screen.contains("Nothing to save"), "{screen}");
 
     let effects = update(&mut model, Msg::SettingsSave);
@@ -3045,7 +3048,7 @@ fn settings_providers_show_only_fields_for_the_chosen_connection() {
 
     let _ = update(&mut model, Msg::OpenSettings);
     // Shift-Tab three times: past the Assistant and the issue tracker patterns sections.
-    for _ in 0..3 {
+    for _ in 0..4 {
         let _ = update(&mut model, Msg::OverlayBackTab);
     }
 
@@ -3339,9 +3342,9 @@ fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
     let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
 
-    // 7 top-level sections, no Motion or Fonts section of its own, and the desktop app's
+    // 8 top-level sections, no Motion or Fonts section of its own, and the desktop app's
     // `[ui.animations]` values are never counted as changes on Appearance or total.
-    assert_eq!(glintdiff_tui::SettingsSection::ALL.len(), 7);
+    assert_eq!(glintdiff_tui::SettingsSection::ALL.len(), 8);
     for section in glintdiff_tui::SettingsSection::ALL {
         assert!(!section.label().contains("Motion"), "{section:?}");
         assert!(!section.label().contains("Fonts"), "{section:?}");
@@ -3352,7 +3355,9 @@ fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
     );
     let screen = render_to_string(&mut model, 150, 36);
     assert!(
-        screen.contains(" Appearance   Diff   Labels   Editor   Providers   Patterns   Assistant "),
+        screen.contains(
+            " Appearance   Diff   Labels   Editor   Providers   Views   Patterns   Assistant "
+        ),
         "{screen}"
     );
     assert!(
@@ -3398,9 +3403,9 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
         "no unsaved tag:\n{fresh}"
     );
     assert!(fresh.contains("0 modified · 0 unsaved") && fresh.contains("Nothing to save"));
-    assert!(
-        fresh.contains(" Appearance   Diff   Labels   Editor   Providers   Patterns   Assistant ")
-    );
+    assert!(fresh.contains(
+        " Appearance   Diff   Labels   Editor   Providers   Views   Patterns   Assistant "
+    ));
     assert!(!fresh.contains('●') && !fresh.contains('✱'), "{fresh}");
     let _ = update(&mut model, Msg::OverlayCancel);
 
@@ -6843,7 +6848,7 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     // The section: where patterns live, the stored pattern, the two actions, no change marks.
     let screen = render_to_string(&mut model, 170, 44);
     assert!(
-        screen.contains(" Providers   Patterns   Assistant "),
+        screen.contains(" Providers   Views   Patterns   Assistant "),
         "{screen}"
     );
     let body = settings_body_lines(&screen);
@@ -7389,7 +7394,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         "{screen}"
     );
     assert!(
-        screen.contains(" Providers   Patterns   Assistant "),
+        screen.contains(" Providers   Views   Patterns   Assistant "),
         "{screen}"
     );
     assert!(screen.contains("1 modified · 1 unsaved") && screen.contains("[s: Save (1)]"));
@@ -14074,5 +14079,442 @@ mod review_queue {
             matches!(effects.last(), Some(PickerEffect::Quit)),
             "{effects:?}"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Views: Settings and Save as view
+    // ---------------------------------------------------------------------------------------
+
+    use glintdiff_core::review_queue::view_settings::{self, BUILTIN_NOTE, CUSTOM_SEARCH_NOTE};
+
+    /// The `[review_queue]` both apps save after the same edit of the built-in views: add
+    /// Security, move it above Mine, remove Mine. The desktop app's test checks the same text.
+    const EDITED_VIEWS_TOML: &str = r#"[[review_queue.views]]
+name = "Needs review"
+query = "review-requested:@me"
+
+[[review_queue.views]]
+name = "Re-review"
+query = "re-review:yes"
+
+[[review_queue.views]]
+name = "No open threads"
+query = "review-requested:@me threads:resolved"
+
+[[review_queue.views]]
+name = "Has local drafts"
+query = "in:queue local:drafts"
+
+[[review_queue.views]]
+name = "Security"
+query = "org:acme label:security"
+"#;
+
+    fn open_views_settings(model: &mut AppModel) {
+        let _ = update(model, Msg::OpenSettings);
+        while settings_state(model).section != glintdiff_tui::SettingsSection::QueueViews {
+            let _ = update(model, Msg::OverlayTab);
+        }
+    }
+
+    fn paths_in(dir: &std::path::Path) -> ConfigPaths {
+        ConfigPaths::from_env(&PathEnv {
+            platform: Platform::Unix,
+            xdg_config_home: Some(dir.join("config").into()),
+            xdg_state_home: Some(dir.join("state").into()),
+            ..PathEnv::default()
+        })
+    }
+
+    fn type_text(model: &mut AppModel, text: &str) {
+        for ch in text.chars() {
+            let _ = update(model, Msg::OverlayChar(ch));
+        }
+    }
+
+    #[test]
+    fn settings_views_start_from_the_builtins_and_a_save_writes_the_edited_list() {
+        let (dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        open_views_settings(&mut model);
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains(" Views "), "{screen}");
+        assert!(screen.contains(BUILTIN_NOTE), "{screen}");
+        assert!(screen.contains("Needs review"), "{screen}");
+        assert!(
+            screen.contains("Mine                           custom search"),
+            "{screen}"
+        );
+
+        // Add: the name, then a query that cannot be read keeps the prompt open with the
+        // parser's sentence, and the term it is about is marked.
+        for _ in 0..5 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        type_text(&mut model, "Mine");
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        assert_eq!(
+            settings_prompt(&model).2,
+            "There is a view called Mine already."
+        );
+        let _ = retype_and_confirm(&mut model, "Security");
+        assert!(settings_prompt(&model).0.ends_with("· Query"));
+        type_text(&mut model, "org:acme milestone:q4");
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(
+            screen.contains("\"milestone:\" is not a filter GlintDiff knows."),
+            "{screen}"
+        );
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let (_, buffer, hint) = settings_prompt(&model);
+        assert_eq!(buffer, "org:acme milestone:q4");
+        assert!(hint.starts_with("The query cannot be used:"), "{hint}");
+        assert!(settings_state(&model).draft.review_queue.views.is_empty());
+
+        // A custom search says so as it is typed, and Enter adds it after the built-ins.
+        for _ in 0.."milestone:q4".len() {
+            let _ = update(&mut model, Msg::OverlayBackspace);
+        }
+        type_text(&mut model, "label:security");
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains(CUSTOM_SEARCH_NOTE), "{screen}");
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let st = settings_state(&model);
+        assert!(st.editing.is_none());
+        assert_eq!(st.draft.review_queue.views.len(), 6);
+        assert_eq!(st.field_index, 5);
+        assert!(st.dirty);
+
+        // K moves it above Mine; d on Mine removes it.
+        let _ = update(&mut model, Msg::SettingsMoveItemUp);
+        assert_eq!(settings_state(&model).field_index, 4);
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::SettingsResetField);
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains(" Views ✱1 "), "{screen}");
+        assert!(
+            screen.contains("Unsaved · was the built-in views"),
+            "{screen}"
+        );
+
+        // Save writes the list, and the queue's tabs follow at once.
+        let effects = update(&mut model, Msg::SettingsSave);
+        let saved = effects
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::SaveConfig(cfg) => Some(*cfg),
+                _ => None,
+            })
+            .expect("expected Effect::SaveConfig");
+        let path = dir.path().join("saved-config.toml");
+        saved.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let block = format!(
+            "[review_queue]\nenabled = false\nrefresh_after_minutes = 5\n\n{EDITED_VIEWS_TOML}"
+        );
+        assert!(text.contains(&block), "{text}");
+        let tabs: Vec<&str> = model
+            .queue
+            .views
+            .iter()
+            .map(|(view, _)| view.name.as_str())
+            .collect();
+        assert_eq!(
+            tabs,
+            [
+                "Needs review",
+                "Re-review",
+                "No open threads",
+                "Has local drafts",
+                "Security"
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_views_restore_the_builtins_and_reset_and_revert_the_list() {
+        let mut config = AppConfig::default();
+        config.review_queue.views = vec![QueueView {
+            name: "Mine".to_string(),
+            query: "author:@me".to_string(),
+        }];
+        let (_dir, mut model) = model_with(config, ReviewQueue::default());
+        open_views_settings(&mut model);
+        // The one view, Add, then Restore.
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let st = settings_state(&model);
+        assert!(st.draft.review_queue.views.is_empty());
+        assert_eq!(
+            st.views.notice.as_ref().unwrap().text,
+            "Restored the built-in views."
+        );
+        let _ = update(&mut model, Msg::SettingsRevertField);
+        assert_eq!(settings_state(&model).draft.review_queue.views.len(), 1);
+        let _ = update(&mut model, Msg::SettingsResetDefaults);
+        assert!(settings_state(&model).draft.review_queue.views.is_empty());
+    }
+
+    #[test]
+    fn e_in_the_queue_opens_the_views_in_settings() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        let msg = map_key(key(KeyCode::Char('E')), &model, 10);
+        assert!(
+            matches!(msg, Some(Msg::Queue(QueueMsg::EditViews))),
+            "{msg:?}"
+        );
+        let effects = update(&mut model, msg.unwrap());
+        assert!(effects.contains(&Effect::StopQueueRuns), "{effects:?}");
+        // As `,` does, Settings reads the repository's patterns when it opens.
+        assert!(effects.contains(&Effect::LoadPatterns), "{effects:?}");
+        assert_eq!(
+            settings_state(&model).section,
+            glintdiff_tui::SettingsSection::QueueViews
+        );
+        // `d` removes only a view: the footer offers it on a view's row, not on Add.
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains("[d: Remove view]"), "{screen}");
+        for _ in 0..5 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(!screen.contains("[d: Remove view]"), "{screen}");
+        assert!(screen.contains("[u: Revert views]"), "{screen}");
+    }
+
+    #[test]
+    fn the_queue_footer_fits_in_a_hundred_columns() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        let screen = render_to_string(&mut model, 100, 30);
+        assert!(screen.contains("S save · E views"), "{screen}");
+        assert!(screen.contains("r: refresh · Esc: close"), "{screen}");
+    }
+
+    #[test]
+    fn a_custom_search_saved_with_its_filter_keeps_its_rows_without_asking_the_host() {
+        let mut listed = sample_queue(SampleQueue::Rows);
+        glintdiff_core::review_queue::sample::list_mine(&mut listed);
+        let (dir, mut model) = model_with(queue_on(), listed);
+        let _ = open(&mut model);
+        // Mine, the built-in custom search, is fresh: choosing it asks nothing.
+        let effects = queue(&mut model, QueueMsg::SelectView(4));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::StartQueueRun(_))),
+            "{effects:?}"
+        );
+        for ch in "-is:draft".chars() {
+            let _ = queue(&mut model, QueueMsg::FilterChar(ch));
+        }
+        let _ = queue(&mut model, QueueMsg::FilterDone);
+        let shown: Vec<QueueItemKey> = model
+            .queue
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.clone())
+            .collect();
+        assert!(!shown.is_empty());
+
+        let _ = queue(&mut model, QueueMsg::SaveViewStart);
+        for ch in "Mine, ready".chars() {
+            let _ = queue(&mut model, QueueMsg::SaveViewChar(ch));
+        }
+        let effects = queue(&mut model, QueueMsg::SaveViewConfirm);
+        let [Effect::SaveQueueView(form)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        let paths = paths_in(dir.path());
+        let mut form = form.clone();
+        let outcome =
+            view_settings::save_views(&paths, &mut form, |form, views| form.submit(views));
+        let effects = update(&mut model, Msg::QueueViewSaved(form, outcome));
+
+        // The new view holds the rows that were on screen, and no host is asked for them.
+        let (view, _) = &model.queue.views[model.queue.view];
+        assert_eq!(view.name, "Mine, ready");
+        let rows: Vec<QueueItemKey> = model
+            .queue
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.clone())
+            .collect();
+        assert_eq!(rows, shown);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::StartQueueRun(_))),
+            "{effects:?}"
+        );
+        // Its listing is kept for the next start.
+        assert!(effects.contains(&Effect::SaveQueueSnapshot), "{effects:?}");
+    }
+
+    #[test]
+    fn removing_a_custom_search_view_in_settings_drops_its_listing_from_the_snapshot() {
+        let mut listed = sample_queue(SampleQueue::Rows);
+        glintdiff_core::review_queue::sample::list_mine(&mut listed);
+        let (dir, mut model) = model_with(queue_on(), listed);
+        let mine = glintdiff_core::review_queue::query::ViewQuery::parse("author:@me").unwrap();
+        assert!(model.queue.queue.count(&mine, None).is_some());
+
+        open_views_settings(&mut model);
+        // Mine is the fifth built-in view.
+        for _ in 0..4 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
+        let _ = update(&mut model, Msg::SettingsResetField);
+        assert_eq!(settings_state(&model).draft.review_queue.views.len(), 4);
+        let effects = update(&mut model, Msg::SettingsSave);
+        assert!(effects.contains(&Effect::SaveQueueSnapshot), "{effects:?}");
+
+        // What the runtime writes for that effect no longer holds Mine's listing.
+        let file = paths_in(dir.path())
+            .review_queue_file()
+            .unwrap()
+            .to_path_buf();
+        model.queue.queue.save(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("author:@me"), "{text}");
+        assert_eq!(model.queue.queue.count(&mine, None), None);
+    }
+
+    #[test]
+    fn s_saves_the_filter_as_a_view_whose_rows_are_the_ones_on_screen() {
+        let (dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+
+        // Nothing to save without a filter.
+        let msg = map_key(key(KeyCode::Char('S')), &model, 10);
+        assert!(
+            matches!(msg, Some(Msg::Queue(QueueMsg::SaveViewStart))),
+            "{msg:?}"
+        );
+        let _ = update(&mut model, msg.unwrap());
+        assert!(model.queue.save_view.is_none());
+        assert!(
+            model
+                .queue
+                .notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Type a filter")
+        );
+
+        for ch in "ci:passing".chars() {
+            let _ = queue(&mut model, QueueMsg::FilterChar(ch));
+        }
+        let _ = queue(&mut model, QueueMsg::FilterDone);
+        let shown: Vec<QueueItemKey> = model
+            .queue
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.clone())
+            .collect();
+        assert!(!shown.is_empty());
+
+        let _ = queue(&mut model, QueueMsg::SaveViewStart);
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains(" Save as view "), "{screen}");
+        assert!(
+            screen.contains("review-requested:@me ci:passing"),
+            "{screen}"
+        );
+        // While the prompt is open its keys type the name.
+        let msg = map_key(key(KeyCode::Char('q')), &model, 10);
+        assert!(
+            matches!(msg, Some(Msg::Queue(QueueMsg::SaveViewChar('q')))),
+            "{msg:?}"
+        );
+        for ch in "Passing CI".chars() {
+            let _ = queue(&mut model, QueueMsg::SaveViewChar(ch));
+        }
+        let effects = queue(&mut model, QueueMsg::SaveViewConfirm);
+        let [Effect::SaveQueueView(form)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+
+        // The runtime's part: the file read again, the view added, the file written.
+        let paths = paths_in(dir.path());
+        let mut form = form.clone();
+        let outcome =
+            view_settings::save_views(&paths, &mut form, |form, views| form.submit(views));
+        let _ = update(&mut model, Msg::QueueViewSaved(form, outcome));
+
+        assert!(model.queue.save_view.is_none());
+        assert!(model.queue.filter.is_empty());
+        let (view, _) = &model.queue.views[model.queue.view];
+        assert_eq!(view.name, "Passing CI");
+        let rows: Vec<QueueItemKey> = model
+            .queue
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.clone())
+            .collect();
+        assert_eq!(rows, shown);
+        assert_eq!(model.config.review_queue.views.len(), 6);
+        let saved = paths.load().unwrap();
+        assert_eq!(saved.review_queue.views, model.config.review_queue.views);
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("✓ Added view Passing CI."), "{screen}");
+    }
+
+    #[test]
+    fn a_name_that_is_taken_keeps_the_save_as_view_prompt_open() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        for ch in "acme".chars() {
+            let _ = queue(&mut model, QueueMsg::FilterChar(ch));
+        }
+        let _ = queue(&mut model, QueueMsg::SaveViewStart);
+        for ch in "Mine".chars() {
+            let _ = queue(&mut model, QueueMsg::SaveViewChar(ch));
+        }
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(
+            screen.contains("There is a view called Mine already."),
+            "{screen}"
+        );
+        let mut form = model.queue.save_view.clone().unwrap();
+        let _ = form.submit(&mut model.config.review_queue.views.clone());
+        let _ = update(&mut model, Msg::QueueViewSaved(Box::new(form), Ok(None)));
+        assert!(model.queue.save_view.is_some());
+        assert_eq!(model.queue.filter, "acme");
+    }
+
+    #[test]
+    fn the_picker_saves_a_view_and_says_where_views_are_edited() {
+        let mut picker = picker(SampleQueue::Rows);
+        let effects = picker.update(PickerMsg::Queue(QueueMsg::EditViews));
+        assert!(effects.is_empty());
+        assert_eq!(
+            picker.panel.notice.as_deref(),
+            Some(glintdiff_tui::queue_picker::EDIT_VIEWS_ELSEWHERE)
+        );
+        for ch in "acme".chars() {
+            let _ = picker.update(PickerMsg::Queue(QueueMsg::FilterChar(ch)));
+        }
+        let _ = picker.update(PickerMsg::Queue(QueueMsg::SaveViewStart));
+        for ch in "Acme".chars() {
+            let _ = picker.update(PickerMsg::Queue(QueueMsg::SaveViewChar(ch)));
+        }
+        let effects = picker.update(PickerMsg::Queue(QueueMsg::SaveViewConfirm));
+        let [PickerEffect::SaveView(form)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let mut form = form.clone();
+        let outcome =
+            view_settings::save_views(&paths, &mut form, |form, views| form.submit(views));
+        let _ = picker.update(PickerMsg::ViewSaved(form, outcome));
+        assert_eq!(
+            picker.config.review_queue.views.last().unwrap().name,
+            "Acme"
+        );
+        assert_eq!(picker.panel.views[picker.panel.view].0.name, "Acme");
     }
 }

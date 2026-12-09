@@ -20,6 +20,7 @@ use glintdiff_core::config::{
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::preview::PreviewClass;
 use glintdiff_core::provider_setup::{ProviderKind, ProviderSetups, SetupField};
+use glintdiff_core::review_queue::view_settings::{self as view_settings, ViewForm};
 use glintdiff_core::settings_changes::{
     ChangeTracker, Scope, Section, SettingId, SettingState, SettingsChanges,
 };
@@ -31,9 +32,11 @@ use crate::view::{border_track, render_scrollbar};
 mod fonts;
 mod labels;
 mod patterns;
+mod views;
 
 pub use labels::LabelCursor;
 pub use patterns::{PatternCursor, PatternRequest};
+pub use views::ViewCursor;
 
 /// Top-level sections in the interactive Settings modal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,18 +48,21 @@ pub enum SettingsSection {
     Comments,
     Editor,
     Providers,
+    /// The Review Queue's views: the built-in ones until the first change, then the draft's.
+    QueueViews,
     /// The repository's issue tracker patterns: stored at once, outside the config draft.
     Patterns,
     Assistant,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Diff,
         Self::Comments,
         Self::Editor,
         Self::Providers,
+        Self::QueueViews,
         Self::Patterns,
         Self::Assistant,
     ];
@@ -68,6 +74,7 @@ impl SettingsSection {
             Self::Comments => comment_label_settings::SECTION_LABEL,
             Self::Editor => "Editor Handoff",
             Self::Providers => "Providers",
+            Self::QueueViews => view_settings::SECTION_LABEL,
             Self::Patterns => autolink_settings::SECTION_LABEL,
             Self::Assistant => "Review Assistant",
         }
@@ -80,6 +87,7 @@ impl SettingsSection {
             Self::Comments => comment_label_settings::SECTION_SHORT_LABEL,
             Self::Editor => "Editor",
             Self::Providers => "Providers",
+            Self::QueueViews => view_settings::SECTION_SHORT_LABEL,
             Self::Patterns => autolink_settings::SECTION_SHORT_LABEL,
             Self::Assistant => "Assistant",
         }
@@ -90,6 +98,7 @@ impl SettingsSection {
         match self {
             Self::Patterns => autolink_settings::SEARCH_TERMS,
             Self::Comments => comment_label_settings::SEARCH_TERMS,
+            Self::QueueViews => view_settings::SEARCH_TERMS,
             _ => "",
         }
     }
@@ -102,6 +111,7 @@ impl SettingsSection {
             Self::Comments => Section::Comments,
             Self::Editor => Section::Editor,
             Self::Providers => Section::Providers,
+            Self::QueueViews => Section::QueueViews,
             Self::Patterns => Section::Patterns,
             Self::Assistant => Section::Assistant,
         }
@@ -113,7 +123,8 @@ impl SettingsSection {
             Self::Diff => Self::Comments,
             Self::Comments => Self::Editor,
             Self::Editor => Self::Providers,
-            Self::Providers => Self::Patterns,
+            Self::Providers => Self::QueueViews,
+            Self::QueueViews => Self::Patterns,
             Self::Patterns => Self::Assistant,
             Self::Assistant => Self::Appearance,
         }
@@ -123,7 +134,8 @@ impl SettingsSection {
         match self {
             Self::Appearance => Self::Assistant,
             Self::Assistant => Self::Patterns,
-            Self::Patterns => Self::Providers,
+            Self::Patterns => Self::QueueViews,
+            Self::QueueViews => Self::Providers,
             Self::Diff => Self::Appearance,
             Self::Comments => Self::Diff,
             Self::Editor => Self::Comments,
@@ -154,6 +166,10 @@ pub enum SettingsEditTarget {
     Pattern(PatternField),
     /// The name of the comment label being added or renamed.
     CommentLabel,
+    /// The name of the Review Queue view being added or edited; its query is asked next.
+    QueueViewName,
+    /// The query of the Review Queue view being added or edited.
+    QueueViewQuery,
 }
 
 /// Active inline text editor prompt inside the Settings modal.
@@ -190,6 +206,9 @@ pub struct SettingsOverlayState {
     /// The comment label being added or renamed, and what the last action did. The labels
     /// themselves are `draft.comments.labels`.
     pub labels: LabelForm,
+    /// The Review Queue view being added or edited, and what the last action did. The views
+    /// themselves are `draft.review_queue.views`.
+    pub views: ViewForm,
     pub validation_errors: Vec<ValidationIssue>,
     /// Whether saving would write anything, as counted by `tracker`.
     pub dirty: bool,
@@ -232,6 +251,7 @@ impl SettingsOverlayState {
             patterns: PatternForm::default(),
             confirm_remove: None,
             labels: LabelForm::default(),
+            views: ViewForm::default(),
             validation_errors: Vec::new(),
             dirty: false,
         };
@@ -250,6 +270,7 @@ impl SettingsOverlayState {
             SettingsSection::Comments => labels::row_count(&self.draft.comments),
             SettingsSection::Editor => 1,
             SettingsSection::Providers => self.providers.rows().len(),
+            SettingsSection::QueueViews => views::row_count(&self.draft.review_queue),
             SettingsSection::Patterns => patterns::row_count(&self.patterns),
             SettingsSection::Assistant => {
                 assistant_setup::visible_fields(&self.draft.assistant).len()
@@ -330,6 +351,10 @@ impl SettingsOverlayState {
             SettingsSection::Comments => (index + 1 == labels::row_count(&self.draft.comments))
                 .then_some(SettingId::CommentLabels),
             SettingsSection::Editor => (index == 0).then_some(SettingId::EditorCommand),
+            // The list is one setting: its change marker is on the Add row, after the views.
+            SettingsSection::QueueViews => (index + 2
+                == views::row_count(&self.draft.review_queue))
+            .then_some(SettingId::ReviewQueueViews),
             SettingsSection::Providers => self
                 .providers
                 .rows()
@@ -353,6 +378,7 @@ impl SettingsOverlayState {
         // Every row of the comment labels is part of one setting, the list.
         let id = match self.section {
             SettingsSection::Comments => SettingId::CommentLabels,
+            SettingsSection::QueueViews => SettingId::ReviewQueueViews,
             _ => self.selected_setting()?,
         };
         let before = (self.draft.clone(), self.providers.clone());
@@ -533,6 +559,11 @@ impl SettingsOverlayState {
                 None => {}
             },
             SettingsSection::Comments => self.activate_label(),
+            SettingsSection::QueueViews => {
+                if self.activate_view() {
+                    self.revalidate(model);
+                }
+            }
             // Its rows write to the repository, which the reducer turns into effects.
             SettingsSection::Patterns => {}
         }
@@ -567,6 +598,8 @@ impl SettingsOverlayState {
                 return self.commit_pattern_edit(field, edit, trimmed);
             }
             SettingsEditTarget::CommentLabel => self.commit_label_edit(edit, trimmed),
+            SettingsEditTarget::QueueViewName => self.commit_view_name(edit, trimmed),
+            SettingsEditTarget::QueueViewQuery => self.commit_view_query(edit, trimmed),
             SettingsEditTarget::Provider { kind, field } => {
                 let setup = self.providers.get_mut(kind);
                 setup.set_value(field, &trimmed);
@@ -583,6 +616,9 @@ impl SettingsOverlayState {
         match self.editing.take().map(|edit| edit.target) {
             Some(SettingsEditTarget::Pattern(_)) => self.patterns.clear_draft(),
             Some(SettingsEditTarget::CommentLabel) => self.labels.clear_draft(),
+            Some(SettingsEditTarget::QueueViewName | SettingsEditTarget::QueueViewQuery) => {
+                self.views.clear_draft();
+            }
             _ => {}
         }
     }
@@ -912,24 +948,31 @@ pub fn render_settings_overlay(
             v_chunks[2],
         );
     } else if let Some(ref edit) = settings.editing {
+        let mut typed = vec![Span::styled(
+            format!(" {}: ", edit.label),
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        )];
+        // A view's query says as it is typed what it does, or what is wrong with it.
+        let (hint, problem) = if edit.target == SettingsEditTarget::QueueViewQuery {
+            typed.extend(views::query_prompt_spans(&edit.buffer, t));
+            typed.push(Span::styled("▏", Style::default().fg(t.ink)));
+            views::query_prompt_hint(&edit.buffer)
+        } else {
+            typed.push(Span::styled(
+                format!("{}▏", edit.buffer),
+                Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+            ));
+            (edit.hint.clone(), false)
+        };
         let lines = vec![
             Line::styled(
                 "─".repeat(v_chunks[2].width as usize),
                 Style::default().fg(t.border),
             ),
-            Line::from(vec![
-                Span::styled(
-                    format!(" {}: ", edit.label),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{}▏", edit.buffer),
-                    Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
-                ),
-            ]),
+            Line::from(typed),
             Line::styled(
-                format!(" {}  [Enter: apply · Esc: cancel]", edit.hint),
-                Style::default().fg(t.muted),
+                format!(" {hint}  [Enter: apply · Esc: cancel]"),
+                Style::default().fg(if problem { t.crit } else { t.muted }),
             ),
         ];
         frame.render_widget(Paragraph::new(lines).style(t.surface_style()), v_chunks[2]);
@@ -967,6 +1010,15 @@ pub fn render_settings_overlay(
                             SettingsSection::Patterns => "[d: Remove pattern]",
                             SettingsSection::Comments => {
                                 "[d: Remove label]  [u: Revert labels]  [D: Reset section]  [R: Reset all]"
+                            }
+                            // `d` removes only a view: on the Add and Restore rows it does nothing.
+                            SettingsSection::QueueViews
+                                if matches!(settings.view_cursor(), Some(ViewCursor::Row(_))) =>
+                            {
+                                "[d: Remove view]  [u: Revert views]  [D: Reset section]  [R: Reset all]"
+                            }
+                            SettingsSection::QueueViews => {
+                                "[u: Revert views]  [D: Reset section]  [R: Reset all]"
                             }
                             _ => "[d: Reset]  [u: Revert]  [D: Reset section]  [R: Reset all]",
                         }
@@ -1360,6 +1412,14 @@ fn build_section_lines<'a>(
             &mut lines,
             &draft.comments,
             &settings.labels,
+            settings.field_index,
+            t,
+            &field_row,
+        ),
+        SettingsSection::QueueViews => views::push_lines(
+            &mut lines,
+            &draft.review_queue,
+            &settings.views,
             settings.field_index,
             t,
             &field_row,

@@ -64,6 +64,7 @@ use crate::queue_view::{QueueEffect, QueueMsg, QueuePanel};
 use crate::settings::{LabelCursor, PatternRequest, SettingsOverlayState, SettingsSection};
 use crate::symbols_view::SymbolFilterMsg;
 use crate::theme::{ColorSupport, TuiTheme};
+use glintdiff_core::review_queue::view_settings::{SavedViews, ViewForm};
 
 /// Which primary pane currently owns keyboard focus (shared with the desktop app).
 pub use glintdiff_core::focus::FocusPane;
@@ -639,6 +640,9 @@ pub enum Effect {
     /// Turn the Review Queue on in the settings file, read again first; the outcome comes
     /// back as [`Msg::QueueTurnedOn`].
     TurnQueueOn,
+    /// Add the draft of the Review Queue's Save as view to the views of the settings file,
+    /// read again first; the outcome comes back as [`Msg::QueueViewSaved`].
+    SaveQueueView(Box<ViewForm>),
     Quit,
 }
 
@@ -2807,6 +2811,9 @@ pub enum Msg {
     /// The settings file was asked to turn the Review Queue on: the sentence the save
     /// reports, or why the queue stays off (the file could not be read or written).
     QueueTurnedOn(Result<String, String>),
+    /// The settings file was asked to add the view of Save as view: the form after the
+    /// change, and what was saved or why nothing was.
+    QueueViewSaved(Box<ViewForm>, Result<Option<SavedViews>, String>),
     /// The background lookup and fetch of a pull request finished.
     PullRequestOpened(Box<Result<OpenedPullRequest, String>>),
     AssistantCancel,
@@ -2985,6 +2992,21 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         // A settings file that could not be read is not overwritten, and the queue stays off.
         Msg::QueueTurnedOn(Err(sentence)) => {
             model.queue.notice = Some(sentence);
+            return effects;
+        }
+        Msg::QueueViewSaved(form, outcome) => {
+            if let Ok(Some(saved)) = &outcome {
+                // Only the views changed in the file: what this session changed without
+                // saving stays as it is.
+                model.config.review_queue.views = saved.views.clone();
+                model.status_message = Some(saved.message.clone());
+            }
+            let queue_effects = model
+                .queue
+                .view_saved(*form, outcome, &model.config.review_queue);
+            for effect in queue_effects {
+                apply_queue_effect(model, effect, &mut effects);
+            }
             return effects;
         }
         Msg::QueueTurnedOn(Ok(saved)) => {
@@ -4512,6 +4534,15 @@ fn apply_queue_effect(model: &mut AppModel, effect: QueueEffect, effects: &mut V
         QueueEffect::FindRepository(key) => effects.push(Effect::FindQueueRepository(key)),
         // On only once the settings file says so: see `Msg::QueueTurnedOn`.
         QueueEffect::TurnOn => effects.push(Effect::TurnQueueOn),
+        QueueEffect::SaveView(form) => effects.push(Effect::SaveQueueView(Box::new(form))),
+        // The views are a setting: Settings opens on them, and the queue is left.
+        QueueEffect::EditViews => {
+            leave_queue(model, effects);
+            let mut st = SettingsOverlayState::from_model(model);
+            st.section = SettingsSection::QueueViews;
+            model.overlay = Overlay::Settings(Box::new(st));
+            effects.push(Effect::LoadPatterns);
+        }
         QueueEffect::Close => {
             model.overlay = Overlay::None;
             leave_queue(model, effects);
@@ -5131,7 +5162,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     } else {
                         1
                     };
-                    if st.move_label(delta) {
+                    if st.move_label(delta) || st.move_view(delta) {
                         st.revalidate(model);
                     }
                 }
@@ -5140,6 +5171,17 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         && st.label_cursor() != Some(LabelCursor::Add) =>
                 {
                     if st.remove_label() == Some(true) {
+                        st.revalidate(model);
+                    }
+                }
+                Msg::SettingsResetField
+                    if st.section == SettingsSection::QueueViews
+                        && matches!(
+                            st.view_cursor(),
+                            Some(crate::settings::ViewCursor::Row(_))
+                        ) =>
+                {
+                    if st.remove_view() == Some(true) {
                         st.revalidate(model);
                     }
                 }
@@ -5221,6 +5263,10 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             model.queue.clock = clock;
                         } else {
                             model.queue.configure(&model.config.review_queue);
+                            // A view that went took its listing along: the snapshot follows.
+                            if std::mem::take(&mut model.queue.snapshot_dirty) {
+                                effects.push(Effect::SaveQueueSnapshot);
+                            }
                         }
                         model.apply_settings_preview(&saved, &mut effects);
                         model.status_message = Some("Saving settings...".to_string());
