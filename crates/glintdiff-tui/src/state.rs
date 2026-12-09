@@ -3907,7 +3907,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 InspectorTab::Assistant => {
                     let cursor = model.inspector_cursor;
                     if let Some(proposal) = model.assistant.proposals.get(cursor) {
-                        effects.push(Effect::AcceptProposal { id: proposal.id });
+                        // A draft whose file the review no longer changes becomes no comment.
+                        match comment_location::new_comment_refusal(proposal.path.as_deref(), |p| {
+                            model.entries.iter().any(|e| e.stat.path == p)
+                        }) {
+                            Some(refusal) => model.status_message = Some(refusal),
+                            None => effects.push(Effect::AcceptProposal { id: proposal.id }),
+                        }
                     } else if let Some(citation) = model
                         .assistant_citations()
                         .into_iter()
@@ -4821,6 +4827,18 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     // The composer stays open until the edit is stored, so a refused edit
                     // (the comment was published meanwhile) keeps its text.
                     effects.push(Effect::PersistCommentEdit { comment_id, edit });
+                } else if let Some(refusal) = editing
+                    .is_none()
+                    .then(|| {
+                        comment_location::new_comment_refusal(path.as_deref(), |p| {
+                            model.entries.iter().any(|e| e.stat.path == p)
+                        })
+                    })
+                    .flatten()
+                {
+                    // The change list dropped the file while the composer was open: the
+                    // draft stays in the composer.
+                    model.status_message = Some(refusal);
                 } else if !trimmed.is_empty() {
                     let new_comment = NewComment {
                         session_id: model.session_id,

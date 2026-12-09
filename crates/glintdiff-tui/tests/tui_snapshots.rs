@@ -1897,6 +1897,40 @@ fn a_new_comment_is_refused_on_a_file_the_review_does_not_change() {
         "the Source view stays and the status line says why:\n{screen}"
     );
 
+    // A draft on that file (written while it was changed, say) is not accepted either.
+    let draft = glintdiff_core::store::NewComment {
+        session_id: ws.session.id,
+        path: Some("Cargo.lock".into()),
+        anchor_kind: glintdiff_core::store::AnchorKind::File,
+        side: glintdiff_core::store::DiffSide::New,
+        start_line: None,
+        end_line: None,
+        hunk_hash: None,
+        label: "comment".into(),
+        blocking: false,
+        body: "Pin this.".into(),
+        snippet: None,
+    };
+    ws.store.add_comment_proposal(&draft, "assistant").unwrap();
+    model.set_assistant_proposals(
+        ws.store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap(),
+    );
+    model.inspector_open = true;
+    model.inspector_tab = glintdiff_tui::state::InspectorTab::Assistant;
+    model.focus = FocusPane::Inspector;
+    model.inspector_cursor = 0;
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Cargo.lock is not changed in this review."))
+    );
+    model.focus = FocusPane::Diff;
+
     model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
     let _ = update(&mut model, Msg::OpenCommentComposer);
     assert!(matches!(

@@ -674,6 +674,8 @@ impl<'a> ReviewTools<'a> {
 
     fn propose_review_comment(&self, args: &Value) -> Result<String, String> {
         let path = required_path(args)?;
+        // Only a file the review changes takes a comment, a draft included.
+        self.changed_stat(&path)?;
         let body = required_text(args, "body")?;
         let side = match args.get("side").and_then(Value::as_str).unwrap_or("new") {
             "new" => DiffSide::New,
@@ -1279,6 +1281,14 @@ mod tests {
             .call(
                 "propose_review_comment",
                 &json!({"path": "src/util.rs", "line": 1, "body": "Rename this."}),
+            )
+            .unwrap_err();
+        assert!(err.contains("not a changed file"), "{err}");
+        // A draft on the file as a whole, which needs no diff, is refused the same way.
+        let err = tools
+            .call(
+                "propose_review_comment",
+                &json!({"path": "src/util.rs", "body": "Split this file."}),
             )
             .unwrap_err();
         assert!(err.contains("not a changed file"), "{err}");

@@ -1183,6 +1183,20 @@ impl AppState {
         if !self.acts_on_drawn_repository() {
             return;
         }
+        // A draft whose file the review no longer changes becomes no comment.
+        let path = self
+            .assistant
+            .proposals
+            .iter()
+            .find(|p| p.id == proposal_id)
+            .and_then(|p| p.path.clone());
+        let entries = &self.entries;
+        if let Some(refusal) = comment_location::new_comment_refusal(path.as_deref(), |p| {
+            entries.iter().any(|e| e.stat.path == p)
+        }) {
+            self.status_message = Some(refusal);
+            return;
+        }
         let Some(ws) = &self.workspace else {
             return;
         };
@@ -1846,6 +1860,11 @@ impl AppState {
         // Nothing changes the selection while the composer is open; if it did, the draft
         // stays in the composer and is not stored against another file.
         if self.selected_path.is_some() && !self.acts_on_shown_file() {
+            return;
+        }
+        // The change list can have dropped the file while the composer was open; the draft
+        // stays in the composer.
+        if self.refuses_new_comment() {
             return;
         }
         let Some(ws) = &self.workspace else {

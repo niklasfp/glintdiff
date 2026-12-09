@@ -14198,9 +14198,34 @@ fn a_file_the_review_does_not_change_takes_no_new_comment() {
     // The palette's "Comment" goes the same way.
     rt.update(|s, _| {
         s.status_message = None;
-        s.open_composer(None, None);
+        s.execute_palette_action(crate::PaletteAction::OpenCommentComposer);
     });
     assert!(!rt.state.composer_open);
+    assert_eq!(rt.state.status_message.as_deref(), Some(refusal.as_str()));
+    // A draft on that file (written while it was changed, say) is not accepted either.
+    rt.update(|s, _| {
+        let ws = s.workspace.as_ref().unwrap();
+        let draft = glintdiff_core::store::NewComment {
+            session_id: ws.session.id,
+            path: Some(PRICING.into()),
+            anchor_kind: AnchorKind::File,
+            side: DiffSide::New,
+            start_line: None,
+            end_line: None,
+            hunk_hash: None,
+            label: "comment".into(),
+            blocking: false,
+            body: "Pin this.".into(),
+            snippet: None,
+        };
+        let proposal = ws.store.add_comment_proposal(&draft, "assistant").unwrap();
+        s.assistant.proposals = ws
+            .store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap();
+        s.status_message = None;
+        s.accept_proposal(proposal.id);
+    });
     assert_eq!(rt.state.status_message.as_deref(), Some(refusal.as_str()));
     let ws = rt.state.workspace.as_ref().unwrap();
     assert!(
@@ -14208,6 +14233,14 @@ fn a_file_the_review_does_not_change_takes_no_new_comment() {
             .list_comments(ws.session.id, None)
             .unwrap()
             .is_empty()
+    );
+    assert_eq!(
+        ws.store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap()
+            .len(),
+        1,
+        "the draft stays for the reviewer to dismiss"
     );
 
     // The changed file takes one in its Source view and in its diff.
@@ -14223,6 +14256,26 @@ fn a_file_the_review_does_not_change_takes_no_new_comment() {
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
     rt.update(|s, _| s.open_composer(None, None));
     assert!(rt.state.composer_open);
+
+    // A review with no changes: every file is refused.
+    let clean = create_fixture();
+    let mut config = clean.config.clone();
+    config.target = DiffTarget::UncommittedOnly;
+    let mut state = AppState::from_config(config, false);
+    assert!(state.entries.is_empty());
+    state.open_repo_file(PRICING, true);
+    state.open_composer(None, None);
+    assert!(!state.composer_open);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(
+            format!(
+                "{PRICING} is not changed in this review. Comments can only be added to \
+                 changed files."
+            )
+            .as_str()
+        )
+    );
 }
 
 #[test]
