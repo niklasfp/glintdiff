@@ -101,8 +101,8 @@ impl SettingsOverlayState {
         moved
     }
 
-    /// `d` on a view: removes it from the draft. `None` when the cursor is not on a view, where
-    /// `d` resets the whole list as it resets any other setting.
+    /// `d` on a view: removes it from the draft. `None` when the cursor is on Add or Restore,
+    /// where `d` does nothing (`D` resets the section and Restore brings the built-in views back).
     pub fn remove_view(&mut self) -> Option<bool> {
         let index = self.view_under_cursor()?;
         let removed = self.views.remove(&mut self.draft.review_queue.views, index);

@@ -35,7 +35,9 @@ use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::review_queue::query::{HostSearch, SortKey, Source, Tri, ViewQuery};
 use crate::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
 use crate::review_queue::snooze::{Snooze, SnoozeChanges, SnoozeUntil, Snoozes, same_pull_request};
-use crate::review_queue::{Involvement, Known, LocalFacts, QueueItem, QueueItemKey, QueueRow};
+use crate::review_queue::{
+    CiRollup, Involvement, Known, LocalFacts, QueueItem, QueueItemKey, QueueRow, ThreadCount,
+};
 
 /// What a header says about one account of a view.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +74,9 @@ pub(super) struct Listing {
     pub(super) own_involvement: Vec<Involvement>,
     pub(super) fetched_at: DateTime<Utc>,
     pub(super) truncated: bool,
+    /// Set when `[github]` settings changed so the next view check asks the hosts again while
+    /// keeping `fetched_at` accurate for the rows still shown.
+    pub(super) stale: bool,
 }
 
 impl Listing {
@@ -88,6 +93,7 @@ impl Listing {
             own_involvement,
             fetched_at,
             truncated,
+            stale: false,
         }
     }
 
@@ -180,27 +186,39 @@ impl Account {
             .chain(self.searches.values_mut())
     }
 
-    fn is_on(&self, host: &str) -> bool {
+    pub(super) fn is_on(&self, host: &str) -> bool {
         self.host.eq_ignore_ascii_case(host)
     }
 
     /// Gives the rows of every custom-search listing the involvement flags of the involvement
     /// listing where it has them, and their own where it does not.
     pub(super) fn sync_involvement(&mut self) {
-        let shared: HashMap<QueueItemKey, Involvement> = self
+        let shared: HashMap<(String, u64), Involvement> = self
             .involvement
             .as_ref()
             .map(|listing| {
                 listing
                     .rows
                     .iter()
-                    .map(|row| (row.item.key.clone(), row.item.involvement))
+                    .map(|row| {
+                        (
+                            (
+                                row.item.key.repo_path.to_ascii_lowercase(),
+                                row.item.key.number,
+                            ),
+                            row.item.involvement,
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
         for listing in self.searches.values_mut() {
             for (row, own) in listing.rows.iter_mut().zip(&listing.own_involvement) {
-                row.item.involvement = shared.get(&row.item.key).copied().unwrap_or(*own);
+                let key = (
+                    row.item.key.repo_path.to_ascii_lowercase(),
+                    row.item.key.number,
+                );
+                row.item.involvement = shared.get(&key).copied().unwrap_or(*own);
             }
         }
     }
@@ -361,7 +379,13 @@ impl ReviewQueue {
             .iter()
             .flat_map(Account::listings)
             .flat_map(|listing| &listing.rows)
-            .filter(|row| seen.insert(&row.item.key))
+            .filter(|row| {
+                seen.insert((
+                    row.item.key.host.to_ascii_lowercase(),
+                    row.item.key.repo_path.to_ascii_lowercase(),
+                    row.item.key.number,
+                ))
+            })
             .map(|row| row.item.key.clone())
             .collect();
         if keys.is_empty() {
@@ -397,9 +421,23 @@ impl ReviewQueue {
             rate_limited
                 || account
                     .listing(source)
-                    .is_some_and(|listing| recent(listing.fetched_at))
+                    .is_some_and(|listing| !listing.stale && recent(listing.fetched_at))
                 || account.attempts.of(source).is_some_and(recent)
         })
+    }
+
+    /// Marks every source as stale and clears previous attempt times and errors, so the next
+    /// refresh check asks the hosts again: for when `[github]` settings changed (host, backend
+    /// or token). Existing rows stay on screen until the new run answers.
+    pub fn reset_freshness(&mut self) {
+        self.attempts = Attempts::default();
+        for account in &mut self.accounts {
+            account.attempts = Attempts::default();
+            account.error = None;
+            for listing in account.listings_mut() {
+                listing.stale = true;
+            }
+        }
     }
 
     /// For a caller that drops a network run before its [`QueueEvent::Finished`]: the queue
@@ -506,7 +544,10 @@ impl ReviewQueue {
                 if account.error.as_ref().is_some_and(|(at, _)| *at < seq) {
                     account.error = None;
                 }
-                if let Some(before) = before {
+                if !truncated
+                    && let Some(before) = before
+                    && !before.truncated
+                {
                     self.note_unlisted(&host, &before);
                 }
                 true
@@ -558,6 +599,9 @@ impl ReviewQueue {
     /// fetched here says a pull request left: one read from the snapshot says nothing about
     /// what another instance, with other views, still lists.
     fn note_unlisted(&mut self, host: &str, before: &Listing) {
+        if before.truncated {
+            return;
+        }
         let Some(account) = self.accounts.iter().find(|a| a.is_on(host)) else {
             return;
         };
@@ -607,7 +651,7 @@ impl ReviewQueue {
         let mut changed = false;
         for listing in account.listings_mut() {
             for row in &mut listing.rows {
-                if row.item.key.repo_path != key.repo_path {
+                if !row.item.key.repo_path.eq_ignore_ascii_case(&key.repo_path) {
                     continue;
                 }
                 match &mut row.local {
@@ -692,7 +736,12 @@ impl ReviewQueue {
                     let rows: Vec<&QueueRow> = account
                         .listings()
                         .flat_map(|listing| &listing.rows)
-                        .filter(|row| seen.insert(&row.item.key))
+                        .filter(|row| {
+                            seen.insert((
+                                row.item.key.repo_path.to_ascii_lowercase(),
+                                row.item.key.number,
+                            ))
+                        })
                         .collect();
                     if account.listings().next().is_none() {
                         continue;
@@ -705,9 +754,63 @@ impl ReviewQueue {
                 },
             };
             any = true;
+            // Index this account's snoozes and newest `updated_at` once per view instead of
+            // scanning snoozes and listings for every row.
+            let account_snoozes: HashMap<(String, u64), &Snooze> = if self.snoozes.is_empty() {
+                HashMap::new()
+            } else {
+                self.snoozes
+                    .iter()
+                    .filter(|snooze| account.is_on(&snooze.key.host))
+                    .map(|snooze| {
+                        (
+                            (snooze.key.repo_path.to_ascii_lowercase(), snooze.key.number),
+                            snooze,
+                        )
+                    })
+                    .collect()
+            };
+            let newest_updated: HashMap<(String, u64), DateTime<Utc>> =
+                if account_snoozes.is_empty() {
+                    HashMap::new()
+                } else {
+                    let mut newest: HashMap<(String, u64), DateTime<Utc>> =
+                        HashMap::with_capacity(account_snoozes.len());
+                    for row in account.listings().flat_map(|listing| &listing.rows) {
+                        let key = (
+                            row.item.key.repo_path.to_ascii_lowercase(),
+                            row.item.key.number,
+                        );
+                        if account_snoozes.contains_key(&key) {
+                            newest
+                                .entry(key)
+                                .and_modify(|at| {
+                                    if row.item.updated_at > *at {
+                                        *at = row.item.updated_at;
+                                    }
+                                })
+                                .or_insert(row.item.updated_at);
+                        }
+                    }
+                    newest
+                };
             let viewer = account.login.as_deref().unwrap_or_default();
             for row in listed {
-                let snoozed = self.is_snoozed(&row.item);
+                let snoozed = if account_snoozes.is_empty() {
+                    false
+                } else {
+                    let key = (
+                        row.item.key.repo_path.to_ascii_lowercase(),
+                        row.item.key.number,
+                    );
+                    account_snoozes.get(&key).is_some_and(|snooze| {
+                        let updated_at = newest_updated
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(row.item.updated_at);
+                        holds_updated(snooze, updated_at)
+                    })
+                };
                 if snoozed && !shows_snoozed {
                     continue;
                 }
@@ -803,14 +906,22 @@ impl ReviewQueue {
         holds_listed(snooze, item).then_some(snooze)
     }
 
-    /// Whether `item` is snoozed, judged by the newest `updated_at` any listing has for it, so
-    /// a listing fetched before the change does not hide a row another one shows updated. A
-    /// snooze until tomorrow holds until [`Self::expire_snoozes`] ends it.
-    fn is_snoozed(&self, item: &QueueItem) -> bool {
-        let Some(snooze) = self.snoozes.get(&item.key) else {
+    /// Adopts `snoozes` returned by an off-thread [`SnoozeChanges::save`], reapplying any
+    /// changes made here while the save was in flight so neither another instance's snoozes
+    /// nor newer local changes are lost. Returns whether the held snoozes changed.
+    pub fn adopt_saved_snoozes(&mut self, mut snoozes: Snoozes) -> bool {
+        snoozes.apply(&self.snooze_changes);
+        if self.snoozes == snoozes {
             return false;
-        };
-        holds_listed(snooze, self.held_item(&item.key).unwrap_or(item))
+        }
+        self.snoozes = snoozes;
+        true
+    }
+
+    /// Puts `earlier` changes back ahead of any changes made since they were taken, for a
+    /// caller whose off-thread [`SnoozeChanges::save`] failed.
+    pub fn restore_snooze_changes(&mut self, earlier: SnoozeChanges) {
+        self.snooze_changes.after(earlier);
     }
 
     /// Ends the snoozes that are over at `now`: those until a time that has come, and those
@@ -948,32 +1059,68 @@ fn learn<T: Clone + PartialEq>(fact: &mut Known<T>, update: &Known<T>) -> bool {
 /// [`ReviewQueue::expire_snoozes`] ends it: the rows of a view do not depend on the time they
 /// are worked out at.
 fn holds_listed(snooze: &Snooze, item: &QueueItem) -> bool {
+    holds_updated(snooze, item.updated_at)
+}
+
+fn holds_updated(snooze: &Snooze, updated_at: DateTime<Utc>) -> bool {
     match snooze.end {
-        super::SnoozeEnd::Changed { updated_at } => item.updated_at <= updated_at,
+        super::SnoozeEnd::Changed { updated_at: at } => updated_at <= at,
         super::SnoozeEnd::At { .. } => true,
     }
 }
 
 /// Gives the rows of `listing` the enrichment and local facts the same rows had in any listing
-/// of `account`, where the host did not send new ones.
+/// of `account`, where the host did not send new ones. Facts are merged per field across
+/// listings so an unenriched row in one listing does not overwrite a known fact from another.
 fn carry_over(account: &Account, listing: &mut Listing) {
-    let known: HashMap<&QueueItemKey, &QueueRow> = account
-        .listings()
-        .flat_map(|listing| &listing.rows)
-        .map(|row| (&row.item.key, row))
-        .collect();
+    struct Carried<'a> {
+        threads: Option<&'a Known<ThreadCount>>,
+        ci: Option<&'a Known<CiRollup>>,
+        local: Option<&'a Known<LocalFacts>>,
+    }
+    let mut known: HashMap<(String, u64), Carried<'_>> = HashMap::new();
+    for existing in account.listings().flat_map(|listing| &listing.rows) {
+        let key = (
+            existing.item.key.repo_path.to_ascii_lowercase(),
+            existing.item.key.number,
+        );
+        let entry = known.entry(key).or_insert(Carried {
+            threads: None,
+            ci: None,
+            local: None,
+        });
+        if entry.threads.is_none() && existing.item.threads != Known::Unknown {
+            entry.threads = Some(&existing.item.threads);
+        }
+        if entry.ci.is_none() && existing.item.ci != Known::Unknown {
+            entry.ci = Some(&existing.item.ci);
+        }
+        if entry.local.is_none() && existing.local != Known::Unknown {
+            entry.local = Some(&existing.local);
+        }
+    }
     for row in &mut listing.rows {
-        let Some(before) = known.get(&row.item.key) else {
+        let key = (
+            row.item.key.repo_path.to_ascii_lowercase(),
+            row.item.key.number,
+        );
+        let Some(before) = known.get(&key) else {
             continue;
         };
-        if row.item.threads == Known::Unknown {
-            row.item.threads = before.item.threads.clone();
+        if row.item.threads == Known::Unknown
+            && let Some(threads) = before.threads
+        {
+            row.item.threads = threads.clone();
         }
-        if row.item.ci == Known::Unknown {
-            row.item.ci = before.item.ci.clone();
+        if row.item.ci == Known::Unknown
+            && let Some(ci) = before.ci
+        {
+            row.item.ci = ci.clone();
         }
-        if row.local == Known::Unknown {
-            row.local = before.local.clone();
+        if row.local == Known::Unknown
+            && let Some(local) = before.local
+        {
+            row.local = local.clone();
         }
     }
 }
@@ -2565,5 +2712,242 @@ mod tests {
         assert!(queue.note_no_clone(&key(3)));
         assert_eq!(next(&queue, &involvement, None, None), None);
         assert!(!queue.note_no_clone(&item("github.com", "other/app", 1).key));
+    }
+
+    #[test]
+    fn truncated_listings_do_not_prune_existing_snoozes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("review_queue_snoozed.json");
+        let involvement = view("review-requested:@me");
+        let clock = Clock::fixed(at(0));
+        let mut queue = filled(
+            (1..=2)
+                .map(|n| requested("github.com", "acme/app", n))
+                .collect(),
+        );
+        queue.snooze(&key(1), SnoozeUntil::Changed, &clock);
+        queue.snooze(&key(2), SnoozeUntil::Tomorrow, &clock);
+        queue.save_snoozes(&file, at(0)).unwrap();
+        assert_eq!(Snoozes::load(&file).len(), 2);
+
+        // Incoming listing is truncated and drops #2 (pushed past LIST_CAP): #2's snooze stays.
+        let request = queue
+            .refresh_request(&involvement, at(40), FRESH, true)
+            .unwrap();
+        queue.apply(
+            request.seq,
+            QueueEvent::Listed {
+                host: "github.com".to_string(),
+                login: "niklas".to_string(),
+                search: None,
+                items: vec![requested("github.com", "acme/app", 1)],
+                truncated: true,
+            },
+            at(40),
+        );
+        queue.apply(request.seq, QueueEvent::Finished, at(40));
+        assert!(!queue.has_snooze_changes());
+        queue.save_snoozes(&file, at(40)).unwrap();
+        assert!(Snoozes::load(&file).get(&key(2)).is_some());
+
+        // Next listing is non-truncated while `before` was truncated: #1 now dropped still does
+        // not prune because `before` was truncated.
+        let request = queue
+            .refresh_request(&involvement, at(80), FRESH, true)
+            .unwrap();
+        queue.apply(
+            request.seq,
+            QueueEvent::Listed {
+                host: "github.com".to_string(),
+                login: "niklas".to_string(),
+                search: None,
+                items: Vec::new(),
+                truncated: false,
+            },
+            at(80),
+        );
+        queue.apply(request.seq, QueueEvent::Finished, at(80));
+        assert!(!queue.has_snooze_changes());
+        assert!(queue.snoozes().get(&key(1)).is_some());
+        assert!(queue.snoozes().get(&key(2)).is_some());
+    }
+
+    #[test]
+    fn carry_over_merges_known_facts_across_listings_per_field() {
+        let involvement = view("review-requested:@me");
+        let mine = view("author:@me");
+        let mut pr = requested("github.com", "acme/app", 1);
+        pr.author.login = "niklas".to_string();
+        let mut queue = filled(vec![pr.clone()]);
+
+        // Enrich involvement with threads + ci + local facts.
+        let req = queue
+            .refresh_request(&involvement, at(0), FRESH, true)
+            .unwrap();
+        queue.apply(req.seq, listed("github.com", None, vec![pr.clone()]), at(0));
+        queue.apply(
+            req.seq,
+            QueueEvent::Enriched {
+                host: "github.com".to_string(),
+                updates: vec![(
+                    pr.node_id.clone(),
+                    crate::review_queue::provider::QueueEnrichment {
+                        threads: Known::Known(ThreadCount {
+                            unresolved: 2,
+                            total: 3,
+                        }),
+                        ci: Known::Known(CiRollup::Passing),
+                    },
+                )],
+            },
+            at(0),
+        );
+        queue.apply(
+            req.seq,
+            QueueEvent::Local {
+                updates: vec![(
+                    pr.key.clone(),
+                    LocalFacts {
+                        clone: Some(std::path::PathBuf::from("/repos/app")),
+                        remote: Some("origin".to_string()),
+                        reviewed_files: 1,
+                        flagged_files: 0,
+                        open_comments: 0,
+                        unpublished_comments: 0,
+                        last_opened_head: None,
+                    },
+                )],
+            },
+            at(0),
+        );
+        queue.apply(req.seq, QueueEvent::Finished, at(0));
+
+        // Add an unenriched custom-search listing containing the exact same PR key (same case,
+        // so an exact-key HashMap::collect would overwrite the enriched involvement row).
+        let req2 = queue.refresh_request(&mine, at(1), FRESH, true).unwrap();
+        queue.apply(
+            req2.seq,
+            listed("github.com", Some("author:@me"), vec![pr.clone()]),
+            at(1),
+        );
+        queue.apply(req2.seq, QueueEvent::Finished, at(1));
+
+        // Clear threads & ci on the custom search directly to simulate an unenriched search row
+        // sitting later in `account.listings()` than the enriched involvement row.
+        for listing in queue.accounts[0].searches.values_mut() {
+            for row in &mut listing.rows {
+                row.item.threads = Known::Unknown;
+                row.item.ci = Known::Unknown;
+                row.local = Known::Unknown;
+            }
+        }
+
+        // Refreshing involvement must carry over the enriched facts from involvement rather than
+        // letting the later unenriched search row overwrite them with Unknown.
+        let req3 = queue
+            .refresh_request(&involvement, at(5), FRESH, true)
+            .unwrap();
+        queue.apply(
+            req3.seq,
+            listed("github.com", None, vec![pr.clone()]),
+            at(5),
+        );
+        queue.apply(req3.seq, QueueEvent::Finished, at(5));
+
+        let rows = queue.rows(&involvement, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].row.item.threads,
+            Known::Known(ThreadCount {
+                unresolved: 2,
+                total: 3
+            })
+        );
+        assert_eq!(rows[0].row.item.ci, Known::Known(CiRollup::Passing));
+        assert!(matches!(rows[0].row.local, Known::Known(_)));
+
+        // Carry-over also matches repo_path case-insensitively across listings.
+        let mut upper = pr;
+        upper.key.repo_path = "Acme/App".to_string();
+        let req4 = queue
+            .refresh_request(&involvement, at(10), FRESH, true)
+            .unwrap();
+        queue.apply(req4.seq, listed("github.com", None, vec![upper]), at(10));
+        queue.apply(req4.seq, QueueEvent::Finished, at(10));
+        let rows = queue.rows(&involvement, None);
+        assert_eq!(rows[0].row.item.ci, Known::Known(CiRollup::Passing));
+        assert!(matches!(rows[0].row.local, Known::Known(_)));
+    }
+
+    #[test]
+    fn case_insensitive_repo_path_and_reset_freshness() {
+        let involvement = view("review-requested:@me");
+        let clock = Clock::fixed(at(0));
+        let mut queue = filled(vec![requested("github.com", "Acme/App", 1)]);
+        // Fresh right after listing.
+        assert!(
+            queue
+                .refresh_request(&involvement, at(1), FRESH, false)
+                .is_none()
+        );
+        // Resetting freshness forces the next check to ask again while keeping rows.
+        queue.reset_freshness();
+        assert_eq!(queue.count(&involvement, None), Some(1));
+        assert!(
+            queue
+                .refresh_request(&involvement, at(1), FRESH, false)
+                .is_some()
+        );
+        queue.cancel_refresh();
+
+        // Case-insensitive note_no_clone & snooze matching.
+        let lower = item("github.com", "acme/app", 1).key;
+        assert!(queue.note_no_clone(&lower));
+        assert!(queue.snooze(&lower, SnoozeUntil::Changed, &clock));
+        assert_eq!(queue.count(&involvement, None), Some(0));
+        assert!(queue.snooze_of(&lower).is_some());
+    }
+
+    #[test]
+    fn adopt_saved_snoozes_preserves_pending_local_changes_and_restore_preserves_order() {
+        let clock = Clock::fixed(at(0));
+        let mut queue = filled(
+            (1..=3)
+                .map(|n| requested("github.com", "acme/app", n))
+                .collect(),
+        );
+        // Local snooze #1 is taken to save.
+        assert!(queue.snooze(&key(1), SnoozeUntil::Changed, &clock));
+        let taken = queue.take_snooze_changes();
+        // While #1 is saving, user snoozes #2 locally.
+        assert!(queue.snooze(&key(2), SnoozeUntil::Tomorrow, &clock));
+
+        // Meanwhile another instance snoozed #3 on disk, so the merged save of #1 has #1 and #3.
+        let mut from_disk = Snoozes::default();
+        from_disk.snooze(
+            &requested("github.com", "acme/app", 1),
+            SnoozeUntil::Changed,
+            &clock,
+        );
+        from_disk.snooze(
+            &requested("github.com", "acme/app", 3),
+            SnoozeUntil::Changed,
+            &clock,
+        );
+        assert!(queue.adopt_saved_snoozes(from_disk));
+        // All three are now snoozed in memory: #3 adopted, #1 kept, #2 not lost!
+        assert!(queue.snooze_of(&key(1)).is_some());
+        assert!(queue.snooze_of(&key(2)).is_some());
+        assert!(queue.snooze_of(&key(3)).is_some());
+
+        // Restoring an earlier failed change does not overwrite a newer change to the same key.
+        assert!(queue.unsnooze(&key(1)));
+        queue.restore_snooze_changes(taken);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("review_queue_snoozed.json");
+        queue.save_snoozes(&file, at(0)).unwrap();
+        let saved = Snoozes::load(&file);
+        assert!(saved.get(&key(1)).is_none(), "newer unsnooze must win");
+        assert!(saved.get(&key(2)).is_some());
     }
 }

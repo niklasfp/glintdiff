@@ -2926,13 +2926,13 @@ fn pattern_effect(request: PatternRequest) -> Effect {
 }
 
 /// The view "Next in Review Queue" goes on in, when the review on screen is the pull request
-/// last opened from the queue: in its clone, with its number.
+/// last opened from the queue: in its clone, with its pull request key.
 fn next_in_queue_view(model: &AppModel) -> Option<&str> {
     let opened = model.queue.opened.as_ref()?;
-    let key = PullRequestKey::from_target(&model.target)?;
+    let review = PullRequestKey::from_target(&model.target)?;
     let same_clone =
         std::path::absolute(&opened.clone).ok() == std::path::absolute(&model.context.workdir).ok();
-    (model.config.review_queue.enabled && same_clone && key.number() == opened.key.number)
+    (model.config.review_queue.enabled && same_clone && review == opened.review)
         .then(|| model.queue.opened_view_name())
         .flatten()
 }
@@ -3050,6 +3050,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         return effects;
                     };
                     let repository = repository.clone();
+                    model.queue.finish_open(&opened.key);
                     model.overlay = Overlay::None;
                     effects.push(Effect::SwitchReview {
                         notice: Some(opened.summary()),
@@ -3057,16 +3058,19 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         repository,
                     });
                 }
-                Err(message) => match &mut model.overlay {
-                    // The prompt stays open with what went wrong, ready for another try.
-                    Overlay::OpenPullRequest {
-                        error, fetching, ..
-                    } => {
-                        *error = Some(message);
-                        *fetching = None;
+                Err(message) => {
+                    model.queue.cancel_open();
+                    match &mut model.overlay {
+                        // The prompt stays open with what went wrong, ready for another try.
+                        Overlay::OpenPullRequest {
+                            error, fetching, ..
+                        } => {
+                            *error = Some(message);
+                            *fetching = None;
+                        }
+                        _ => model.status_message = Some(message),
                     }
-                    _ => model.status_message = Some(message),
-                },
+                }
             }
             return effects;
         }
@@ -4308,6 +4312,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 reopen_reference(model.external.pull_request.as_ref()).unwrap_or_default()
             };
+            model.queue.cancel_open();
             model.overlay = Overlay::OpenPullRequest {
                 input,
                 error: None,
@@ -4625,7 +4630,7 @@ fn open_queue_row(
     }
     leave_queue(model, effects);
     let reference = key.reference();
-    model.queue.opened(key, clone.clone());
+    model.queue.begin_open(key, clone.clone());
     let repository = elsewhere.then_some(clone);
     model.overlay = Overlay::OpenPullRequest {
         input: reference.to_string(),
@@ -5214,13 +5219,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         st.revalidate(model);
                     }
                 }
-                Msg::SettingsResetField
-                    if st.section == SettingsSection::QueueViews
-                        && matches!(
-                            st.view_cursor(),
-                            Some(crate::settings::ViewCursor::Row(_))
-                        ) =>
-                {
+                Msg::SettingsResetField if st.section == SettingsSection::QueueViews => {
                     if st.remove_view() == Some(true) {
                         st.revalidate(model);
                     }
@@ -5291,6 +5290,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             model.preview.modes = saved.diff.preview;
                         }
                         let queue_was_on = model.config.review_queue.enabled;
+                        let github_changed = model.config.github != saved.github;
                         model.config = saved.clone();
                         model.comment_labels = model.config.comments.labels();
                         if queue_was_on && !model.config.review_queue.enabled {
@@ -5302,6 +5302,9 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                                 QueuePanel::new(Default::default(), &model.config.review_queue);
                             model.queue.clock = clock;
                         } else {
+                            if github_changed {
+                                model.queue.queue.reset_freshness();
+                            }
                             model.queue.configure(&model.config.review_queue);
                             // A view that went took its listing along: the snapshot follows.
                             if std::mem::take(&mut model.queue.snapshot_dirty) {
@@ -5327,6 +5330,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             if fetching.is_some() {
                 // Nothing to type while it is being fetched; Esc stops it.
                 if matches!(msg, Msg::OverlayCancel | Msg::Quit) {
+                    model.queue.cancel_open();
                     model.overlay = Overlay::None;
                     model.status_message = Some("Stopped fetching the pull request.".to_string());
                     effects.push(Effect::CancelOpenPullRequest);
@@ -5334,18 +5338,23 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 return effects;
             }
             match msg {
-                Msg::OverlayCancel => model.overlay = Overlay::None,
+                Msg::OverlayCancel => {
+                    model.queue.cancel_open();
+                    model.overlay = Overlay::None;
+                }
                 // What is typed is a pull request of the repository open, not the one the
                 // queue had found.
                 Msg::OverlayChar(ch) => {
                     input.push(ch);
                     *error = None;
                     *repository = None;
+                    model.queue.cancel_open();
                 }
                 Msg::OverlayBackspace => {
                     input.pop();
                     *error = None;
                     *repository = None;
+                    model.queue.cancel_open();
                 }
                 Msg::OverlayConfirm => match input.parse::<PullRequestRef>() {
                     Ok(reference) => {

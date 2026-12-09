@@ -46,9 +46,9 @@ pub const QUEUE_PAGE: usize = 25;
 /// Pull requests asked about per enrichment request.
 pub const ENRICH_BATCH: usize = 10;
 
-/// How long `gh auth status` may take before it is stopped: it asks every host it knows over
-/// the network, and one behind a VPN that is down can keep it waiting indefinitely.
-const GH_STATUS_LIMIT: Duration = Duration::from_secs(5);
+/// How long `gh auth status` or `gh auth token` may take before it is stopped: it may ask a
+/// host over the network, and one behind a VPN that is down can keep it waiting indefinitely.
+pub(crate) const GH_STATUS_LIMIT: Duration = Duration::from_secs(5);
 
 /// What every search of the queue starts with.
 const BASE_SEARCH: &str = "is:pr is:open archived:false";
@@ -118,7 +118,7 @@ impl GitHubQueueProvider {
         Self::from_config_with(
             host,
             cfg,
-            || gh_auth_hosts(OsStr::new("gh"), GH_STATUS_LIMIT),
+            || gh_auth_hosts(OsStr::new("gh"), GH_STATUS_LIMIT).unwrap_or_default(),
             queue_token,
         )
     }
@@ -332,9 +332,11 @@ impl ReviewQueueProvider for GitHubQueueProvider {
     }
 }
 
-/// The hosts the queue asks, in order and without duplicates: `github.com`, `[github].host`,
-/// then the hosts `gh auth status --json hosts` lists. A missing, failing or slow `gh` adds
-/// none. Blocking: it runs `gh`.
+/// The hosts the queue asks, in order and without duplicates: `github.com` (unless
+/// `[github].host` names another host and `gh auth status --json hosts` answered cleanly
+/// without listing `github.com`), `[github].host`, then the hosts `gh auth status --json hosts`
+/// lists. A missing, failing or slow `gh` adds none and keeps `github.com`. Blocking: it runs
+/// `gh`.
 pub fn queue_hosts(cfg: &GitHubConfig) -> Vec<String> {
     hosts_in_order(cfg, gh_auth_hosts(OsStr::new("gh"), GH_STATUS_LIMIT))
 }
@@ -361,13 +363,14 @@ fn queue_providers_with(
         return vec![(host, Err(refused))];
     }
     let listed = gh_auth_hosts(gh, limit);
-    hosts_in_order(&config.github, listed.clone())
+    let gh_hosts = listed.clone().unwrap_or_default();
+    hosts_in_order(&config.github, listed)
         .into_iter()
         .map(|host| {
             let provider = GitHubQueueProvider::from_config_with(
                 &host,
                 &config.github,
-                || listed.clone(),
+                || gh_hosts.clone(),
                 queue_token,
             )
             .map(|provider| Box::new(provider) as Box<dyn ReviewQueueProvider>);
@@ -439,16 +442,33 @@ fn queue_token_with(
     }
 }
 
-fn hosts_in_order(cfg: &GitHubConfig, listed: Vec<String>) -> Vec<String> {
+fn hosts_in_order(cfg: &GitHubConfig, listed: Option<Vec<String>>) -> Vec<String> {
     let configured = cfg
         .host
         .as_deref()
         .map(normalize_host)
         .filter(|host| !host.is_empty());
+    let listed = listed.map(|hosts| {
+        hosts
+            .into_iter()
+            .map(|host| normalize_host(&host))
+            .filter(|host| !host.is_empty())
+            .collect::<Vec<_>>()
+    });
+    // Skip `github.com` only when another host is configured AND `gh` answered cleanly without
+    // listing `github.com`. When `gh` cannot be run, times out, or fails to parse (`None`),
+    // keep `github.com` so a slow `gh auth status` never drops `github.com` from
+    // `QueueEvent::Hosts` and wipes its rows.
+    let include_github_com = match (&configured, &listed) {
+        (Some(_), Some(hosts)) => hosts.iter().any(|host| host == "github.com"),
+        _ => true,
+    };
     let mut hosts: Vec<String> = Vec::new();
-    for host in std::iter::once("github.com".to_string())
+    for host in include_github_com
+        .then(|| "github.com".to_string())
+        .into_iter()
         .chain(configured)
-        .chain(listed.iter().map(|host| normalize_host(host)))
+        .chain(listed.into_iter().flatten())
     {
         if !host.is_empty() && !hosts.contains(&host) {
             hosts.push(host);
@@ -457,23 +477,25 @@ fn hosts_in_order(cfg: &GitHubConfig, listed: Vec<String>) -> Vec<String> {
     hosts
 }
 
-/// The hosts `program auth status --json hosts` lists, or none when it cannot be run, takes
-/// longer than `limit` or says nothing that can be read. A login that no longer works is
-/// listed with `"state": "error"` and still names its host; its answer is read whatever the
-/// exit status.
-fn gh_auth_hosts(program: &OsStr, limit: Duration) -> Vec<String> {
+/// The hosts `program auth status --json hosts` lists, or `None` when it cannot be run, takes
+/// longer than `limit`, or outputs something that cannot be parsed as `{"hosts": {...}}`. A
+/// login that no longer works is listed with `"state": "error"` and still names its host; its
+/// answer is read whatever the exit status.
+fn gh_auth_hosts(program: &OsStr, limit: Duration) -> Option<Vec<String>> {
     let mut command = Command::new(program);
     command
         .args(["auth", "status", "--json", "hosts"])
         .env("GH_PROMPT_DISABLED", "1");
     output_within(&mut command, limit)
-        .map(|(_, stdout)| parse_gh_auth_hosts(&String::from_utf8_lossy(&stdout)))
-        .unwrap_or_default()
+        .and_then(|(_, stdout)| parse_gh_auth_hosts(&String::from_utf8_lossy(&stdout)))
 }
 
 /// How `command` ended and what it wrote to its standard output, when it ends within `limit`.
 /// One that takes longer is killed and reaped, and gives nothing.
-fn output_within(command: &mut Command, limit: Duration) -> Option<(ExitStatus, Vec<u8>)> {
+pub(crate) fn output_within(
+    command: &mut Command,
+    limit: Duration,
+) -> Option<(ExitStatus, Vec<u8>)> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -509,25 +531,24 @@ fn output_within(command: &mut Command, limit: Duration) -> Option<(ExitStatus, 
     Some((status, stdout))
 }
 
-/// The host names of `gh auth status --json hosts` (`{"hosts": {"github.com": [...]}}`). A
-/// name that could not be a host is left out, because it becomes part of a URL.
-fn parse_gh_auth_hosts(text: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    let Some(hosts) = value.get("hosts").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    hosts
-        .keys()
-        .map(|host| normalize_host(host))
-        .filter(|host| {
-            !host.is_empty()
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
-        })
-        .collect()
+/// The host names of `gh auth status --json hosts` (`{"hosts": {"github.com": [...]}}`), or
+/// `None` when the output is not JSON with a `"hosts"` object. A name that could not be a host
+/// is left out, because it becomes part of a URL.
+fn parse_gh_auth_hosts(text: &str) -> Option<Vec<String>> {
+    let value = serde_json::from_str::<Value>(text).ok()?;
+    let hosts = value.get("hosts")?.as_object()?;
+    Some(
+        hosts
+            .keys()
+            .map(|host| normalize_host(host))
+            .filter(|host| {
+                !host.is_empty()
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+            })
+            .collect(),
+    )
 }
 
 fn normalize_host(host: &str) -> String {
@@ -1570,15 +1591,35 @@ mod tests {
             host: Some("git.corp.example".into()),
             ..GitHubConfig::default()
         };
+        // GHES-only config when `gh` answers cleanly without github.com skips github.com
+        // instead of surfacing a permanent sign-in error banner above GHES rows.
+        assert_eq!(
+            hosts_in_order(&ghes, Some(vec!["git.corp.example".into()])),
+            vec!["git.corp.example"]
+        );
+        assert_eq!(
+            hosts_in_order(&ghes, Some(Vec::new())),
+            vec!["git.corp.example"]
+        );
+        // When `gh` is missing, times out, or fails to parse (`None`), github.com is kept so
+        // a slow `gh auth status` never drops github.com rows from `QueueEvent::Hosts`.
+        assert_eq!(
+            hosts_in_order(&ghes, gh_auth_hosts(missing, GH_STATUS_LIMIT)),
+            vec!["github.com", "git.corp.example"]
+        );
+        assert_eq!(
+            hosts_in_order(&ghes, None),
+            vec!["github.com", "git.corp.example"]
+        );
         assert_eq!(
             hosts_in_order(
                 &ghes,
-                vec![
+                Some(vec![
                     "github.com".into(),
                     "GIT.corp.example".into(),
                     "github.acme.test".into(),
                     "github.acme.test".into(),
-                ]
+                ])
             ),
             vec!["github.com", "git.corp.example", "github.acme.test"]
         );
@@ -1603,12 +1644,13 @@ mod tests {
             "GitHub.Acme.Test":[{"state":"error","active":true,"host":"github.acme.test","login":"contributor","tokenSource":"keyring"}],
             "bad host/../x":[]
         }}"#;
-        let mut hosts = parse_gh_auth_hosts(listed);
+        let mut hosts = parse_gh_auth_hosts(listed).unwrap();
         hosts.sort();
         assert_eq!(hosts, vec!["github.acme.test", "github.com"]);
-        assert!(parse_gh_auth_hosts("").is_empty());
-        assert!(parse_gh_auth_hosts("not json").is_empty());
-        assert!(parse_gh_auth_hosts(r#"{"hosts":[]}"#).is_empty());
+        assert_eq!(parse_gh_auth_hosts(r#"{"hosts":{}}"#), Some(Vec::new()));
+        assert_eq!(parse_gh_auth_hosts(""), None);
+        assert_eq!(parse_gh_auth_hosts("not json"), None);
+        assert_eq!(parse_gh_auth_hosts(r#"{"hosts":[]}"#), None);
     }
 
     #[test]
@@ -1921,7 +1963,7 @@ mod tests {
         assert!(status.success());
         assert_eq!(
             parse_gh_auth_hosts(&String::from_utf8_lossy(&out)),
-            vec!["github.com"]
+            Some(vec!["github.com".to_string()])
         );
     }
 }

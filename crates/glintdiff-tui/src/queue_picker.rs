@@ -142,7 +142,7 @@ impl QueuePicker {
                 match *outcome {
                     Ok(opened) => {
                         // "Next in Review Queue" goes on from here in the review.
-                        self.panel.opened(key, clone.clone());
+                        self.panel.opened(key, opened.key.clone(), clone.clone());
                         self.leave(PickerEffect::Review {
                             clone,
                             opened: Box::new(opened),

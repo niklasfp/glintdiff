@@ -104,6 +104,11 @@ pub fn why_text(item: &QueueItem, viewer: &str) -> String {
 /// ([`changed_since_opened`]).
 pub const CHANGED_SINCE_OPENED: &str = "changed since you opened it";
 
+/// What an explicit refresh says on a view that only reads snoozed pull requests
+/// (`Source::Held`): it asks no host.
+pub const HELD_VIEW_REFRESH_NOTE: &str =
+    "This view lists snoozed pull requests from the other views and asks no host.";
+
 /// What the local checkout and review store add: `not cloned`,
 /// `changed since you opened it · 3 of 31 files reviewed · 2 local drafts`, or nothing when
 /// there is nothing to say.

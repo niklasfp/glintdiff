@@ -13599,14 +13599,24 @@ mod review_queue {
         let workdir = model.context.workdir.clone();
         let effects = open_row(&mut model, &row_key("acme/app", 412), Some(workdir.clone()));
         assert!(!asks_a_host(&effects), "{effects:?}");
+        // Not recorded yet while the fetch is still on its way.
+        assert_eq!(model.queue.opened, None);
+        let pr_key = PullRequestKey::new("origin", 412).unwrap();
+        let opened = OpenedPullRequest {
+            key: pr_key.clone(),
+            target: pr_key.target(),
+            pull_request: pull_request_info(),
+            head_oid: "0".repeat(40),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        let _ = update(&mut model, Msg::PullRequestOpened(Box::new(Ok(opened))));
         assert_eq!(
             model.queue.opened.as_ref().map(|opened| opened.key.clone()),
             Some(row_key("acme/app", 412))
         );
         // The review of that pull request is on screen and its review is published.
-        model.target = glintdiff_core::pull_request::PullRequestKey::new("origin", 412)
-            .unwrap()
-            .target();
+        model.target = pr_key.target();
         model.overlay = Overlay::None;
         let effects = update(
             &mut model,
@@ -13658,6 +13668,24 @@ mod review_queue {
                 .any(|effect| matches!(effect, Effect::OpenPullRequest { .. })),
             "{effects:?}"
         );
+        // Still on #412 while #1203 is fetching; advances only once the fetch succeeds.
+        assert_eq!(
+            model.queue.opened.as_ref().map(|opened| opened.key.clone()),
+            Some(row_key("acme/app", 412))
+        );
+        let next_key = PullRequestKey::new("origin", 1203).unwrap();
+        let next_opened = OpenedPullRequest {
+            key: next_key.clone(),
+            target: next_key.target(),
+            pull_request: pull_request_info(),
+            head_oid: "1".repeat(40),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        let _ = update(
+            &mut model,
+            Msg::PullRequestOpened(Box::new(Ok(next_opened))),
+        );
         assert_eq!(
             model.queue.opened.as_ref().map(|opened| opened.key.clone()),
             Some(row_key("acme/web", 1203))
@@ -13687,9 +13715,11 @@ mod review_queue {
     #[test]
     fn n_moves_past_a_row_whose_clone_was_not_found_before_any_local_join() {
         let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
-        model
-            .queue
-            .opened(row_key("acme/app", 412), model.context.workdir.clone());
+        model.queue.opened(
+            row_key("acme/app", 412),
+            PullRequestKey::new("origin", 412).unwrap(),
+            model.context.workdir.clone(),
+        );
         // #1203 comes next; no local join has said whether it has a clone.
         let effects = update(&mut model, Msg::NextInReviewQueue);
         assert_eq!(
@@ -13730,9 +13760,11 @@ mod review_queue {
     fn next_skips_rows_without_a_clone_and_says_when_the_view_is_done() {
         let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
         // The last row with a clone: after #398 only #77 comes, which has none.
-        model
-            .queue
-            .opened(row_key("acme/app", 398), model.context.workdir.clone());
+        model.queue.opened(
+            row_key("acme/app", 398),
+            PullRequestKey::new("origin", 398).unwrap(),
+            model.context.workdir.clone(),
+        );
         let effects = update(&mut model, Msg::NextInReviewQueue);
         assert!(effects.is_empty(), "{effects:?}");
         assert_eq!(model.overlay, Overlay::None);
@@ -14860,5 +14892,264 @@ query = "is:snoozed"
             "Acme"
         );
         assert_eq!(picker.panel.views[picker.panel.view].0.name, "Acme");
+    }
+
+    #[test]
+    fn failed_or_cancelled_pr_fetch_preserves_previous_opened_from() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let workdir = model.context.workdir.clone();
+        let pr412 = PullRequestKey::new("origin", 412).unwrap();
+        model
+            .queue
+            .opened(row_key("acme/app", 412), pr412.clone(), workdir.clone());
+
+        // Start opening #1203, then fail the fetch: `opened` must stay on #412.
+        let _ = open(&mut model);
+        let _ = open_row(
+            &mut model,
+            &row_key("acme/web", 1203),
+            Some(workdir.clone()),
+        );
+        assert_eq!(
+            model.queue.opened.as_ref().map(|o| o.key.clone()),
+            Some(row_key("acme/app", 412))
+        );
+        let _ = update(
+            &mut model,
+            Msg::PullRequestOpened(Box::new(Err("network failed".to_string()))),
+        );
+        assert!(model.queue.opening.is_none());
+        assert_eq!(
+            model.queue.opened.as_ref().map(|o| o.key.clone()),
+            Some(row_key("acme/app", 412))
+        );
+
+        // Close the failed prompt, start opening #1203 again, then cancel with Esc: `opened`
+        // still stays on #412, so retrying `N` offers #1203 instead of skipping past it.
+        let _ = update(&mut model, Msg::OverlayCancel);
+        let _ = open(&mut model);
+        let _ = open_row(
+            &mut model,
+            &row_key("acme/web", 1203),
+            Some(workdir.clone()),
+        );
+        let _ = update(&mut model, Msg::OverlayCancel);
+        assert!(model.queue.opening.is_none());
+        assert_eq!(
+            model.queue.opened.as_ref().map(|o| o.key.clone()),
+            Some(row_key("acme/app", 412))
+        );
+        let effects = update(&mut model, Msg::NextInReviewQueue);
+        assert_eq!(
+            effects,
+            [Effect::FindQueueRepository(row_key("acme/web", 1203))]
+        );
+
+        // Publishing on #412 still shows the next hint because `opened` never advanced,
+        // and only for the matching PullRequestKey (not another remote with the same number).
+        model.overlay = Overlay::None;
+        model.target = PullRequestKey::new("upstream", 412).unwrap().target();
+        let _ = update(
+            &mut model,
+            Msg::WorkerReviewPublished {
+                message: "1 comment".to_string(),
+            },
+        );
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some("Published PR review: 1 comment")
+        );
+        model.target = pr412.target();
+        let _ = update(
+            &mut model,
+            Msg::WorkerReviewPublished {
+                message: "1 comment".to_string(),
+            },
+        );
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some("Published PR review: 1 comment · N opens the next pull request in Needs review.")
+        );
+    }
+
+    #[test]
+    fn opened_from_survives_view_reorder_and_delete_in_settings() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let workdir = model.context.workdir.clone();
+        let pr412 = PullRequestKey::new("origin", 412).unwrap();
+        // Open #412 from "Needs review" (index 0).
+        model.queue.view = 0;
+        model
+            .queue
+            .opened(row_key("acme/app", 412), pr412.clone(), workdir.clone());
+        model.target = pr412.target();
+
+        // Reorder views in Settings: move "Needs review" down to index 1.
+        let mut views = glintdiff_core::review_queue::builtin_views();
+        views.swap(0, 1);
+        model.config.review_queue.views = views.clone();
+        model.queue.configure(&model.config.review_queue);
+        assert_eq!(model.queue.views[1].0.name, "Needs review");
+        assert_eq!(model.queue.opened_view_name(), Some("Needs review"));
+
+        // `N` still resolves "Needs review" at its new index 1.
+        model.queue.view = 0;
+        let effects = update(&mut model, Msg::NextInReviewQueue);
+        assert_eq!(model.queue.view, 1);
+        assert_eq!(
+            effects,
+            [Effect::FindQueueRepository(row_key("acme/web", 1203))]
+        );
+        model.overlay = Overlay::None;
+        model.queue.looking_up = None;
+
+        // Delete the view before "Needs review": "Needs review" shifts back to index 0 and still resolves.
+        views.remove(0);
+        model.config.review_queue.views = views.clone();
+        model.queue.configure(&model.config.review_queue);
+        assert_eq!(model.queue.views[0].0.name, "Needs review");
+        assert_eq!(model.queue.opened_view_name(), Some("Needs review"));
+
+        // Delete "Needs review" itself: never redirects to whichever unrelated view now occupies index 0.
+        views.remove(0);
+        model.config.review_queue.views = views;
+        model.queue.configure(&model.config.review_queue);
+        assert_eq!(model.queue.opened_view_name(), None);
+        let effects = update(&mut model, Msg::NextInReviewQueue);
+        assert!(effects.is_empty());
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some("The view Needs review is no longer in the Review Queue.")
+        );
+    }
+
+    #[test]
+    fn ad_hoc_is_snoozed_filter_shows_bring_back_and_tab_counts_stay_unfiltered() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::LocalFirst));
+        let _ = open(&mut model);
+        // Needs review has 2 unsnoozed rows; Snoozed has 2 snoozed rows.
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("Needs review 2"), "{screen}");
+        assert!(screen.contains("Snoozed 2"), "{screen}");
+        assert!(screen.contains("z snooze"), "{screen}");
+
+        // Filter Needs review with `is:snoozed`: tab counts stay unfiltered (matching GUI &
+        // empty_text), while the footer offers `u bring back` for the snoozed rows shown.
+        for ch in "is:snoozed".chars() {
+            let _ = queue(&mut model, QueueMsg::FilterChar(ch));
+        }
+        let _ = queue(&mut model, QueueMsg::FilterDone);
+        assert_eq!(model.queue.rows().len(), 2);
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("Needs review 2"), "{screen}");
+        assert!(screen.contains("Snoozed 2"), "{screen}");
+        assert!(
+            screen.contains("u bring back"),
+            "ad-hoc is:snoozed filter should offer u bring back:\n{screen}"
+        );
+
+        // Filter to something with 0 matches: tab count stays `Needs review 2` (matching
+        // "No pull request of this view matches the filter.").
+        let _ = queue(&mut model, QueueMsg::FilterClear);
+        for ch in "nonexistent-match".chars() {
+            let _ = queue(&mut model, QueueMsg::FilterChar(ch));
+        }
+        let _ = queue(&mut model, QueueMsg::FilterDone);
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("Needs review 2"), "{screen}");
+        assert!(
+            screen.contains("No pull request of this view matches the filter."),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn settings_queue_views_d_on_add_or_restore_does_nothing() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let mut custom = glintdiff_core::review_queue::builtin_views();
+        custom.push(glintdiff_core::review_queue::QueueView {
+            name: "Custom".into(),
+            query: "review-requested:@me ci:passing".into(),
+        });
+        model.config.review_queue.views = custom.clone();
+        let _ = open(&mut model);
+        let _ = queue(&mut model, QueueMsg::EditViews);
+        assert_eq!(
+            settings_state(&model).section,
+            glintdiff_tui::SettingsSection::QueueViews
+        );
+        // Move cursor to Add view and Restore built-in views rows; `d` must not reset the list.
+        let total = settings_state(&model).field_count();
+        for row_idx in [total - 2, total - 1] {
+            if let Overlay::Settings(st) = &mut model.overlay {
+                st.field_index = row_idx;
+            }
+            let _ = update(&mut model, Msg::SettingsResetField);
+            assert_eq!(
+                settings_state(&model).draft.review_queue.views,
+                custom,
+                "d on Add/Restore (index {row_idx}) must not reset configured views"
+            );
+        }
+    }
+
+    #[test]
+    fn save_as_view_copies_listing_even_when_source_view_was_removed_externally() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut listed = sample_queue(SampleQueue::Rows);
+        glintdiff_core::review_queue::sample::list_mine(&mut listed);
+        let (_repo_dir, mut model) = model_with(queue_on(), listed);
+        let _ = open(&mut model);
+        // Select Mine (index 4), filter it, and start Save as view.
+        let _ = queue(&mut model, QueueMsg::SelectView(4));
+        assert_eq!(model.queue.views[4].0.name, "Mine");
+        for ch in "-is:draft".chars() {
+            let _ = queue(&mut model, QueueMsg::FilterChar(ch));
+        }
+        let _ = queue(&mut model, QueueMsg::FilterDone);
+        let _ = queue(&mut model, QueueMsg::SaveViewStart);
+        for ch in "Mine ready".chars() {
+            let _ = queue(&mut model, QueueMsg::SaveViewChar(ch));
+        }
+        let effects = queue(&mut model, QueueMsg::SaveViewConfirm);
+        let [Effect::SaveQueueView(form)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+
+        // Simulate an external edit to config.toml that removed Mine before Save as view ran.
+        let paths = paths_in(dir.path());
+        let mut ext = queue_on();
+        ext.review_queue.views = glintdiff_core::review_queue::builtin_views()
+            .into_iter()
+            .filter(|v| v.name != "Mine")
+            .collect();
+        paths.save(&ext).unwrap();
+
+        let mut form = form.clone();
+        let outcome =
+            view_settings::save_views(&paths, &mut form, |form, views| form.submit(views));
+        let effects = update(&mut model, Msg::QueueViewSaved(form, outcome));
+        // The listing was copied before retain_views dropped Mine, so no network run is needed!
+        assert!(!asks_a_host(&effects), "{effects:?}");
+        assert!(!model.queue.rows().is_empty());
+    }
+
+    #[test]
+    fn refresh_on_held_snoozed_view_shows_status_note_without_asking_a_host() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::LocalFirst));
+        let _ = open(&mut model);
+        let snoozed_idx = model
+            .queue
+            .views
+            .iter()
+            .position(|(_, q)| q.shows_snoozed())
+            .unwrap();
+        let _ = queue(&mut model, QueueMsg::SelectView(snoozed_idx));
+        let effects = queue(&mut model, QueueMsg::Refresh);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            model.queue.said.as_deref(),
+            Some(glintdiff_core::review_queue::text::HELD_VIEW_REFRESH_NOTE)
+        );
     }
 }

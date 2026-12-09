@@ -19824,14 +19824,17 @@ fn a_published_comment_is_replied_to_and_resolved_on_github_in_its_thread() {
 mod review_queue {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     use chrono::{DateTime, Utc};
     use glintdiff_core::error::Result;
+    use glintdiff_core::pull_request::OpenedPullRequest;
     use glintdiff_core::review_queue::provider::{
         QueueEnrichment, QueueListing, QueueSearch, ReviewQueueProvider,
     };
     use glintdiff_core::review_queue::query::ViewQuery;
     use glintdiff_core::review_queue::run::QueueEvent;
+    use glintdiff_core::review_queue::sample::sample_clock;
     use glintdiff_core::review_queue::{
         Involvement, Known, QueueAuthor, QueueItem, QueueItemKey, ReviewQueue, SnoozeUntil,
     };
@@ -20646,7 +20649,7 @@ mod review_queue {
             notices: Vec::new(),
         };
         rt.update(|s, _| {
-            s.queue.opening = Some((0, seven.clone()));
+            s.queue.opening = Some(("Needs review".to_string(), seven.clone()));
             s.finish_open_pull_request(Ok(opened));
         });
         settle_frames(&mut rt);
@@ -20745,7 +20748,7 @@ mod review_queue {
             notices: Vec::new(),
         };
         rt.update(|s, _| {
-            s.queue.opening = Some((0, seven.clone()));
+            s.queue.opening = Some(("Needs review".to_string(), seven.clone()));
             s.finish_open_pull_request(Ok(opened));
         });
         settle_frames(&mut rt);
@@ -21018,6 +21021,278 @@ mod review_queue {
         assert_eq!(rt.state.queue.runs_started, 0);
         assert_eq!(runs.load(Ordering::SeqCst), 0);
         assert!(take_calls(&calls).is_empty());
+    }
+
+    fn drain_queue_io(state: &mut AppState) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            state.poll_review_queue();
+            if !state.queue_io_pending() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for background queue I/O"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn serialized_async_snooze_adopts_cross_instance_merge_and_retries_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot_file = dir.path().join("review_queue.json");
+        let snooze_file = dir.path().join("review_queue_snoozed.json");
+        let now = sample_clock().now();
+        let mut queue = ReviewQueue::default();
+        fill(&mut queue, items(&[5, 6, 7]), now);
+
+        let mut state = AppState::from_config(create_fixture().config, false)
+            .with_review_queue_snapshot(snapshot_file)
+            .load_in_background();
+        state.clock = sample_clock();
+        state.fill_review_queue(queue);
+
+        let five = item("acme/app", 5, "").key;
+        let six = item("acme/app", 6, "").key;
+        let seven = item("acme/app", 7, "").key;
+
+        // Another running instance snoozed #5 on disk.
+        let mut other = glintdiff_core::review_queue::ReviewQueue::default();
+        fill(&mut other, items(&[5, 6, 7]), now);
+        assert!(other.snooze(&five, SnoozeUntil::Tomorrow, &sample_clock()));
+        other.save_snoozes(&snooze_file, now).unwrap();
+
+        // This async window snoozes #7; polling adopts #5 from the other instance into memory.
+        state.ask_snooze_review_queue_row(&seven);
+        state.snooze_review_queue_row(SnoozeUntil::Changed);
+        drain_queue_io(&mut state);
+        assert!(
+            state.queue.queue.snooze_of(&five).is_some(),
+            "cross-instance snooze for #5 must be adopted in memory"
+        );
+        assert!(state.queue.queue.snooze_of(&seven).is_some());
+        assert_eq!(numbers(&state), vec![6]);
+        let on_disk = glintdiff_core::review_queue::Snoozes::load(&snooze_file);
+        assert!(on_disk.get(&five).is_some());
+        assert!(on_disk.get(&seven).is_some());
+
+        // Make snooze_file fail to write by replacing it with a directory.
+        std::fs::remove_file(&snooze_file).unwrap();
+        std::fs::create_dir(&snooze_file).unwrap();
+        state.ask_snooze_review_queue_row(&six);
+        state.snooze_review_queue_row(SnoozeUntil::Changed);
+        drain_queue_io(&mut state);
+        assert!(
+            state.queue.queue.has_snooze_changes(),
+            "failed async snooze save must restore pending changes for retry"
+        );
+        assert!(
+            state.status_message.as_deref().is_some_and(|msg| {
+                msg.starts_with("Could not keep the snoozed pull requests for the next start:")
+            }),
+            "failed async snooze save must surface an error in status_message: {:?}",
+            state.status_message
+        );
+
+        // Restore a writable path and unsnooze #7: both the restored #6 snooze and the newer
+        // #7 unsnooze are written in chronological order.
+        std::fs::remove_dir(&snooze_file).unwrap();
+        state.unsnooze_review_queue_row(&seven);
+        drain_queue_io(&mut state);
+        assert!(!state.queue.queue.has_snooze_changes());
+        let on_disk = glintdiff_core::review_queue::Snoozes::load(&snooze_file);
+        assert!(
+            on_disk.get(&six).is_some(),
+            "retried snooze #6 must persist"
+        );
+        assert!(
+            on_disk.get(&seven).is_none(),
+            "newer unsnooze #7 must persist"
+        );
+    }
+
+    #[test]
+    fn serialized_async_turn_off_deletes_files_after_inflight_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot_file = dir.path().join("review_queue.json");
+        let snooze_file = dir.path().join("review_queue_snoozed.json");
+        let now = sample_clock().now();
+        let mut queue = ReviewQueue::default();
+        fill(&mut queue, items(&[5, 7]), now);
+        queue.save(&snapshot_file).unwrap();
+
+        let mut state = AppState::from_config(create_fixture().config, false)
+            .with_review_queue_snapshot(snapshot_file.clone())
+            .load_in_background();
+        state.clock = sample_clock();
+        state.fill_review_queue(queue);
+
+        let seven = item("acme/app", 7, "").key;
+        // Enqueue an async snooze save, then immediately disable the queue.
+        state.ask_snooze_review_queue_row(&seven);
+        state.snooze_review_queue_row(SnoozeUntil::Changed);
+        state.app_config.review_queue.enabled = false;
+        state.review_queue_setting_saved(true);
+        drain_queue_io(&mut state);
+
+        assert!(
+            !snapshot_file.exists(),
+            "snapshot must stay deleted after in-flight saves drain"
+        );
+        assert!(
+            !snooze_file.exists(),
+            "snooze file must stay deleted after in-flight saves drain"
+        );
+        assert!(state.queue.queue.snoozes().is_empty());
+    }
+
+    #[test]
+    fn opened_from_survives_view_reorder_and_delete_in_settings() {
+        let fx = create_fixture();
+        let key = fetch_pull_request_locally(&fx);
+        let state = AppState::from_config(fx.config.clone(), false)
+            .with_review_queue_providers(Arc::new(|_| panic!("Next in Review Queue asks no host")));
+        let now = sample_clock().now();
+        let mut queue = ReviewQueue::default();
+        fill(&mut queue, items(&[7, 5]), now);
+        let mut rt = polled_window(state);
+        rt.update(|s, _| s.fill_review_queue(queue));
+        let seven = item("acme/app", 7, "").key;
+        let opened = OpenedPullRequest {
+            key: key.clone(),
+            target: key.target(),
+            pull_request: rt_pull_request(&fx, &key),
+            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        rt.update(|s, _| {
+            s.queue.opening = Some(("Needs review".to_string(), seven.clone()));
+            s.finish_open_pull_request(Ok(opened));
+        });
+        settle_frames(&mut rt);
+        assert_eq!(rt.state.next_in_queue_view(), Some("Needs review"));
+
+        // Reorder "Needs review" from index 0 to index 1.
+        let mut views = glintdiff_core::review_queue::builtin_views();
+        views.swap(0, 1);
+        rt.update(|s, _| {
+            s.app_config.review_queue.views = views.clone();
+            s.sync_queue_views();
+            s.select_review_queue_view(0);
+        });
+        settle_frames(&mut rt);
+        assert_eq!(rt.state.queue.views()[1].0.name, "Needs review");
+        assert_eq!(rt.state.next_in_queue_view(), Some("Needs review"));
+
+        // Delete the view before "Needs review": it shifts back to index 0 and still resolves.
+        views.remove(0);
+        rt.update(|s, _| {
+            s.app_config.review_queue.views = views.clone();
+            s.sync_queue_views();
+        });
+        assert_eq!(rt.state.queue.views()[0].0.name, "Needs review");
+        assert_eq!(rt.state.next_in_queue_view(), Some("Needs review"));
+
+        // Delete "Needs review" itself: never redirects to whichever unrelated view is now index 0.
+        views.remove(0);
+        rt.update(|s, _| {
+            s.app_config.review_queue.views = views;
+            s.sync_queue_views();
+        });
+        assert_eq!(rt.state.next_in_queue_view(), None);
+        rt.update(|s, _| s.next_in_review_queue());
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some("The view Needs review is no longer in the Review Queue.")
+        );
+    }
+
+    #[test]
+    fn ad_hoc_is_snoozed_filter_shows_bring_back_button_and_footer_hint() {
+        use glintdiff_core::review_queue::sample::{SampleQueue, sample_queue};
+
+        let mut state = AppState::from_config(create_fixture().config, false);
+        state.clock = sample_clock();
+        state.start_page_scene(true);
+        state.fill_review_queue(sample_queue(SampleQueue::LocalFirst));
+        let mut rt = window_runtime(state);
+        settle(&mut rt);
+
+        // Ordinary "Needs review" view filtered with ad-hoc `is:snoozed`.
+        assert_eq!(
+            rt.state.queue.views()[rt.state.queue.view_index()].0.name,
+            "Needs review"
+        );
+        rt.update(|s, _| s.set_review_queue_filter("is:snoozed"));
+        settle(&mut rt);
+        assert_eq!(rt.state.queue.rows().len(), 2);
+        let first_key = rt.state.queue.rows()[0].row.item.key.clone();
+        let drawn = drawn_text(&rt);
+        assert!(drawn.contains("Bring back"), "{drawn}");
+        assert!(drawn.contains("u bring back"), "{drawn}");
+        // Pressing the row's button brings it back instead of opening the Snooze dialog.
+        click(&mut rt, &queue_row_snooze_key(&first_key));
+        settle(&mut rt);
+        assert!(rt.find(QUEUE_SNOOZE_KEY).is_none());
+        assert!(rt.state.queue.queue.snooze_of(&first_key).is_none());
+        assert_eq!(rt.state.queue.rows().len(), 1);
+    }
+
+    #[test]
+    fn held_view_refresh_shows_status_note_and_github_settings_reset_freshness() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut state = start_page_app(dir.path());
+        state.settings.config_path_override = Some(cfg_path);
+        state.app_config.review_queue.enabled = true;
+        let state = state.with_review_queue_providers(fake_providers(
+            items(&[7]),
+            Vec::new(),
+            Arc::clone(&calls),
+            None,
+            Arc::clone(&runs),
+        ));
+        let mut rt = polled_window(state);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Selecting Snoozed and pressing `r` shows the status note and starts no run.
+        let snoozed_idx = rt
+            .state
+            .queue
+            .views()
+            .iter()
+            .position(|(_, q)| q.shows_snoozed())
+            .unwrap();
+        rt.update(|s, _| {
+            s.select_review_queue_view(snoozed_idx);
+            s.refresh_review_queue();
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some(glintdiff_core::review_queue::text::HELD_VIEW_REFRESH_NOTE)
+        );
+
+        // Switch back to Needs review (which is fresh) and change `[github] token_env` in
+        // Settings: attempt freshness resets and a new run starts immediately.
+        rt.update(|s, _| {
+            use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+            s.select_review_queue_view(0);
+            s.open_settings();
+            s.settings.provider_edits.insert(
+                (ProviderKind::GitHub, SetupField::Token),
+                rune::TextEdit::new("GH_CUSTOM_TOKEN"),
+            );
+            assert!(s.save_settings(true));
+        });
+        settle_frames(&mut rt);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 }
 
@@ -21464,5 +21739,110 @@ query = "is:snoozed"
         assert!(rt.state.settings.open);
         assert_eq!(rt.state.settings.section, SettingsSection::QueueViews);
         assert!(rt.find("settings-views-list-rows").is_some());
+    }
+
+    #[test]
+    fn save_as_view_closes_on_tab_switch_and_respects_snooze_modal_esc_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
+        let (mut rt, _) = home_window_counting(&cfg_path);
+
+        // Clicking Save as view with empty filter shows a notice; editing filter clears it.
+        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
+        settle(&mut rt);
+        assert!(rt.state.queue.save_view_notice.is_some());
+        rt.update(|s, _| s.set_review_queue_filter("ci:passing"));
+        settle(&mut rt);
+        assert!(rt.state.queue.save_view_notice.is_none());
+
+        // Open Save as view on Needs review, then switch tab: card closes cleanly so another
+        // tab's listing can never be copied under the original tab's query.
+        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
+        settle(&mut rt);
+        assert!(rt.state.queue.save_view.is_some());
+        rt.update(|s, _| s.select_review_queue_view(4));
+        settle(&mut rt);
+        assert!(rt.state.queue.save_view.is_none());
+
+        // With both Save as view card AND topmost snooze modal open, Esc dismisses the snooze
+        // modal first while keeping Save as view open.
+        rt.update(|s, _| s.select_review_queue_view(0));
+        settle(&mut rt);
+        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
+        settle(&mut rt);
+        let first_key = rt.state.queue.rows()[0].row.item.key.clone();
+        rt.update(|s, _| s.ask_snooze_review_queue_row(&first_key));
+        rt.update(|_, tx| tx.focus_when_shown(crate::start_ui::START_PAGE_KEY, false));
+        settle(&mut rt);
+        assert!(rt.state.queue.snooze.is_some());
+        assert!(rt.state.queue.save_view.is_some());
+
+        window_key(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        assert!(
+            rt.state.queue.snooze.is_none(),
+            "Esc must close topmost snooze modal first"
+        );
+        assert!(
+            rt.state.queue.save_view.is_some(),
+            "save_view stays open behind it"
+        );
+
+        window_key(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        assert!(rt.state.queue.save_view.is_none());
+
+        // Closing the Home overlay clears any open save_view card and notice.
+        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
+        settle(&mut rt);
+        assert!(rt.state.queue.save_view.is_some());
+        rt.update(|s, _| {
+            s.start_page_open = true;
+            s.close_start_page();
+        });
+        assert!(rt.state.queue.save_view.is_none());
+        assert!(rt.state.queue.save_view_notice.is_none());
+    }
+
+    #[test]
+    fn save_as_view_copies_listing_before_retain_views_when_source_view_removed_externally() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
+        let (mut rt, asked) = home_window_counting(&cfg_path);
+        let runs = rt.state.queue.runs_started;
+
+        // Open Save as view on Mine (custom search) with a filter.
+        rt.update(|s, _| s.select_review_queue_view(4));
+        assert_eq!(rt.state.queue.views()[4].0.name, "Mine");
+        rt.update(|s, _| s.set_review_queue_filter("-is:draft"));
+        settle(&mut rt);
+        let shown = shown_keys(&rt);
+        assert!(!shown.is_empty());
+
+        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
+        settle(&mut rt);
+        // Externally remove Mine from config.toml before submitting Save as view.
+        let mut ext = glintdiff_core::config::AppConfig::default();
+        ext.review_queue.enabled = true;
+        ext.review_queue.views = glintdiff_core::review_queue::builtin_views()
+            .into_iter()
+            .filter(|v| v.name != "Mine")
+            .collect();
+        glintdiff_core::config_paths::ConfigPaths::for_file(&cfg_path)
+            .save(&ext)
+            .unwrap();
+
+        rt.update(|s, _| {
+            s.queue.save_view_name = rune::TextEdit::new("Mine, ready");
+            s.save_view_name_changed();
+        });
+        click(&mut rt, "start-queue-save-view-save");
+        settle(&mut rt);
+
+        assert_eq!(shown_keys(&rt), shown);
+        assert_eq!(rt.state.queue.runs_started, runs);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
     }
 }

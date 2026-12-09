@@ -198,6 +198,18 @@ impl Snoozes {
         self.entries.len() != before
     }
 
+    /// Applies `changes` to these snoozes in place.
+    pub(super) fn apply(&mut self, changes: &SnoozeChanges) {
+        for (key, snooze) in &changes.changes {
+            match snooze {
+                Some(snooze) => self.insert(snooze.clone()),
+                None => {
+                    self.remove(key);
+                }
+            }
+        }
+    }
+
     /// Keeps the entries `keep` says yes to. Returns whether any went.
     pub(super) fn retain(&mut self, keep: impl FnMut(&Snooze) -> bool) -> bool {
         let before = self.entries.len();
@@ -241,23 +253,19 @@ impl SnoozeChanges {
     /// of this process together with those another one kept meanwhile.
     pub fn save(&self, file: &Path, now: DateTime<Utc>) -> Result<Snoozes> {
         let mut snoozes = Snoozes::load(file);
-        for (key, snooze) in &self.changes {
-            match snooze {
-                Some(snooze) => snoozes.insert(snooze.clone()),
-                None => {
-                    snoozes.remove(key);
-                }
-            }
-        }
+        snoozes.apply(self);
         snoozes.retain(|snooze| !matches!(snooze.end, SnoozeEnd::At { at } if at <= now));
         snoozes.save(file)?;
         Ok(snoozes)
     }
 }
 
-/// Whether two keys name the same pull request: a host name is the same in any case.
+/// Whether two keys name the same pull request: host and repository names are the same in
+/// any case.
 pub(super) fn same_pull_request(a: &QueueItemKey, b: &QueueItemKey) -> bool {
-    a.number == b.number && a.repo_path == b.repo_path && a.host.eq_ignore_ascii_case(&b.host)
+    a.number == b.number
+        && a.repo_path.eq_ignore_ascii_case(&b.repo_path)
+        && a.host.eq_ignore_ascii_case(&b.host)
 }
 
 #[cfg(test)]
@@ -437,5 +445,15 @@ mod tests {
         let large = "x".repeat(usize::try_from(MAX_FILE_BYTES).unwrap() + 1);
         std::fs::write(&file, large).unwrap();
         assert_eq!(Snoozes::load(&file), Snoozes::default());
+    }
+
+    #[test]
+    fn snoozes_match_host_and_repo_path_case_insensitively() {
+        let snoozes = snoozed();
+        let mixed = item("GitHub.COM", "Acme/App", 1).key;
+        assert!(snoozes.get(&mixed).is_some());
+        let mut copy = snoozes.clone();
+        assert!(copy.remove(&mixed));
+        assert!(copy.get(&item("github.com", "acme/app", 1).key).is_none());
     }
 }

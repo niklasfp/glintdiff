@@ -30,11 +30,13 @@ use unicode_width::UnicodeWidthStr;
 
 use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::ReviewQueueConfig;
-use glintdiff_core::review_queue::query::ViewQuery;
+use glintdiff_core::pull_request::PullRequestKey;
+use glintdiff_core::review_queue::query::{Source, ViewQuery};
 use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
 use glintdiff_core::review_queue::text::{
-    CHANGED_SINCE_OPENED, ci_badge, clipped_line, next_sentence, nothing_next_sentence, one_line,
-    second_line, size_text, snoozed_sentence, threads_text, unsnoozed_sentence, why_text,
+    CHANGED_SINCE_OPENED, HELD_VIEW_REFRESH_NOTE, ci_badge, clipped_line, next_sentence,
+    nothing_next_sentence, one_line, second_line, size_text, snoozed_sentence, threads_text,
+    unsnoozed_sentence, why_text,
 };
 use glintdiff_core::review_queue::view_settings::{
     QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, SavedViews, ViewForm,
@@ -173,10 +175,11 @@ pub struct PendingSnooze {
 /// The row last opened from the queue, and where: what "Next in Review Queue" goes on from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenedFrom {
-    /// The view it was opened from, an index into the views.
-    pub view: usize,
+    /// The view it was opened from, by its name.
+    pub view: String,
     pub key: QueueItemKey,
-    /// The clone it was opened in.
+    /// The review it was opened as, and the repository it was fetched in.
+    pub review: PullRequestKey,
     pub clone: PathBuf,
 }
 
@@ -218,6 +221,9 @@ pub struct QueuePanel {
     pub snooze: Option<PendingSnooze>,
     /// What the last snooze, bring-back or "next" did, in a sentence.
     pub said: Option<String>,
+    /// The row whose pull request is being fetched from the queue, before the fetch succeeds:
+    /// the view name, pull request key, and clone.
+    pub opening: Option<(String, QueueItemKey, PathBuf)>,
     /// The row last opened from the queue.
     pub opened: Option<OpenedFrom>,
     /// The listings changed since they were last saved.
@@ -254,6 +260,7 @@ impl QueuePanel {
             saved_view: None,
             snooze: None,
             said: None,
+            opening: None,
             opened: None,
             snapshot_dirty: false,
             clock: Clock::default(),
@@ -382,12 +389,17 @@ impl QueuePanel {
             return Err("A pull request of the Review Queue is being opened.".to_string());
         }
         let mut effects = self.expire_snoozes();
-        if let Some(opened) = &self.opened
-            && opened.view < self.views.len()
-            && opened.view != self.view
-        {
-            self.view = opened.view;
-            self.cursor = 0;
+        if let Some(opened) = &self.opened {
+            let Some(index) = self.resolve_opened_view() else {
+                return Err(format!(
+                    "The view {} is no longer in the Review Queue.",
+                    one_line(&opened.view)
+                ));
+            };
+            if index != self.view {
+                self.view = index;
+                self.cursor = 0;
+            }
         }
         let Some((view, query)) = self.views.get(self.view) else {
             return Err("The Review Queue has no view to go on in.".to_string());
@@ -411,21 +423,73 @@ impl QueuePanel {
         Ok((effects, sentence))
     }
 
-    /// Remembers that `key` was opened from the selected view, in `clone`.
-    pub fn opened(&mut self, key: QueueItemKey, clone: PathBuf) {
+    /// Notes that `key` is being fetched from the selected view in `clone`; [`Self::finish_open`]
+    /// commits it to [`Self::opened`] once the fetch succeeds.
+    pub fn begin_open(&mut self, key: QueueItemKey, clone: PathBuf) {
+        let view = self
+            .views
+            .get(self.view)
+            .map(|(view, _)| view.name.clone())
+            .unwrap_or_default();
+        self.opening = Some((view, key, clone));
+    }
+
+    /// Commits a pending open once the pull request fetch succeeds.
+    pub fn finish_open(&mut self, review: &PullRequestKey) {
+        let Some((view, key, clone)) = self.opening.take() else {
+            return;
+        };
+        if key.number == review.number() {
+            self.opened = Some(OpenedFrom {
+                view,
+                key,
+                review: review.clone(),
+                clone,
+            });
+        }
+    }
+
+    /// Clears a pending open that was cancelled, failed, or edited into another pull request.
+    pub fn cancel_open(&mut self) {
+        self.opening = None;
+    }
+
+    /// Remembers that `key` was opened from the selected view as `review`, in `clone`.
+    pub fn opened(&mut self, key: QueueItemKey, review: PullRequestKey, clone: PathBuf) {
+        let view = self
+            .views
+            .get(self.view)
+            .map(|(view, _)| view.name.clone())
+            .unwrap_or_default();
         self.opened = Some(OpenedFrom {
-            view: self.view,
+            view,
             key,
+            review,
             clone,
         });
     }
 
-    /// The name of the view the last row was opened from, while it is among the views.
-    pub fn opened_view_name(&self) -> Option<&str> {
+    /// The current tab index of the view the last row was opened from, if it is still configured.
+    fn resolve_opened_view(&self) -> Option<usize> {
         let opened = self.opened.as_ref()?;
         self.views
-            .get(opened.view)
-            .map(|(view, _)| view.name.as_str())
+            .iter()
+            .position(|(view, _)| view.name.trim() == opened.view.trim())
+    }
+
+    /// The name of the view the last row was opened from, while it is among the views.
+    pub fn opened_view_name(&self) -> Option<&str> {
+        let index = self.resolve_opened_view()?;
+        self.views.get(index).map(|(view, _)| view.name.as_str())
+    }
+
+    /// Whether the selected view or the active ad-hoc filter asks for snoozed rows.
+    fn shows_snoozed(&self) -> bool {
+        self.view_query().is_some_and(ViewQuery::shows_snoozed)
+            || self
+                .filter_query
+                .as_ref()
+                .is_some_and(ViewQuery::shows_snoozed)
     }
 
     /// Answers `msg`. `config` is the `[review_queue]` in use.
@@ -544,7 +608,16 @@ impl QueuePanel {
                 self.filter_editing = false;
                 self.set_filter(String::new());
             }
-            QueueMsg::Refresh => return self.refresh(config, true).into_iter().collect(),
+            QueueMsg::Refresh => {
+                if self
+                    .view_query()
+                    .is_some_and(|view| matches!(view.source(), Ok(Source::Held)))
+                {
+                    self.said = Some(HELD_VIEW_REFRESH_NOTE.to_string());
+                    return Vec::new();
+                }
+                return self.refresh(config, true).into_iter().collect();
+            }
             QueueMsg::Activate if !config.enabled => return vec![QueueEffect::TurnOn],
             QueueMsg::Activate => {
                 if self.looking_up.is_some() {
@@ -636,22 +709,23 @@ impl QueuePanel {
                 self.save_view = None;
                 // The prompt holds the keyboard, so the view it was opened on is still chosen.
                 let from = self.view_query().cloned();
+                let next_views = config.usable_views();
+                // Save as view adds the view at the end of the list.
+                let name = saved.views.last().map(|view| view.name.trim().to_string());
+                let at = name.and_then(|name| {
+                    next_views
+                        .iter()
+                        .rposition(|(view, _)| view.name.trim() == name)
+                });
+                // Copy before `configure` (`retain_views`), so an externally removed `from`
+                // view is not dropped before its listing is copied.
+                if let (Some(from), Some((_, to))) = (&from, at.and_then(|at| next_views.get(at))) {
+                    self.snapshot_dirty |= self.queue.copy_search_listing(from, to);
+                }
                 self.configure(config);
                 self.set_filter(String::new());
                 self.filter_editing = false;
                 self.saved_view = Some(saved.message.clone());
-                // Save as view adds the view at the end of the list.
-                let name = saved.views.last().map(|view| view.name.trim().to_string());
-                let at = name.and_then(|name| {
-                    self.views
-                        .iter()
-                        .rposition(|(view, _)| view.name.trim() == name)
-                });
-                // A custom search saved with its filter starts from the listing it was made
-                // from, so it shows the rows that were on screen without asking the host.
-                if let (Some(from), Some((_, to))) = (&from, at.and_then(|at| self.views.get(at))) {
-                    self.snapshot_dirty |= self.queue.copy_search_listing(from, to);
-                }
                 let mut effects = match at {
                     Some(at) if at != self.view => self.select_view(at, config),
                     _ => Vec::new(),
@@ -1008,7 +1082,7 @@ pub fn render(
     let rows = panel.rows();
     if rows.is_empty() {
         let count = view.and_then(|view| panel.queue.count(view, None));
-        let snoozed = view.is_some_and(ViewQuery::shows_snoozed);
+        let snoozed = panel.shows_snoozed();
         let text = empty_text(count, panel.filter_query.is_some(), snoozed);
         frame.render_widget(
             Paragraph::new(Line::styled(
@@ -1020,13 +1094,14 @@ pub fn render(
     } else {
         render_rows(panel, &rows, &accounts, t, hits, frame, list, area);
     }
+    let selected = rows.get(panel.cursor).map(|row| &row.row.item.key);
     render_footer(
         t,
         hits,
         frame,
         inner,
         footer_y,
-        &row_keys(panel, kind, usize::from(inner.width)),
+        &row_keys(panel, selected, kind, usize::from(inner.width)),
     );
     if let Some(pending) = &panel.confirm {
         render_confirm(pending, t, frame, area);
@@ -1168,7 +1243,7 @@ fn view_tabs(panel: &QueuePanel, t: &TuiTheme, hits: &HitMap, inner: Rect) -> Li
         .map(|(view, query)| {
             let count = panel
                 .queue
-                .count(query, panel.filter_query.as_ref())
+                .count(query, None)
                 .map(|count| format!(" {count}"))
                 .unwrap_or_default();
             format!("{}{count}", clipped_line(&view.name, 40))
@@ -1442,7 +1517,12 @@ type FooterKeys = Vec<(&'static str, Option<Action>)>;
 
 /// The keys of the footer of the rows, in at most `width` columns where they can be: in a
 /// narrow panel the arrows go first, then "bring back" is said shorter.
-fn row_keys(panel: &QueuePanel, kind: QueueFrame, width: usize) -> FooterKeys {
+fn row_keys(
+    panel: &QueuePanel,
+    selected: Option<&QueueItemKey>,
+    kind: QueueFrame,
+    width: usize,
+) -> FooterKeys {
     let close = match kind {
         QueueFrame::Overlay => "Esc: close",
         QueueFrame::Picker => "q: quit",
@@ -1458,7 +1538,10 @@ fn row_keys(panel: &QueuePanel, kind: QueueFrame, width: usize) -> FooterKeys {
     if panel.save_view.is_some() {
         return vec![(" Enter: save the view · Esc: cancel ", None)];
     }
-    let snoozed = panel.view_query().is_some_and(ViewQuery::shows_snoozed);
+    let snoozed = match selected {
+        Some(key) => panel.queue.snooze_of(key).is_some(),
+        None => panel.shows_snoozed(),
+    };
     let keys = |moves: &'static str, snooze: &'static str| -> FooterKeys {
         vec![
             (moves, None),

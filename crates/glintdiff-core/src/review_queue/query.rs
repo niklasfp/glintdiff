@@ -228,7 +228,7 @@ impl Filter {
             Self::TeamReviewRequested(team) => Tri::of(item.requested.iter().any(|request| {
                 matches!(&request.who, Reviewer::Team(name) if name.eq_ignore_ascii_case(team))
             })),
-            Self::ReviewedByMe => Tri::of(item.my_review.is_some()),
+            Self::ReviewedByMe => Tri::of(item.involvement.reviewed || item.my_review.is_some()),
             Self::InQueue => Tri::Yes,
             Self::Author(who) => Tri::of(match who {
                 UserRef::Me => item.author.login.eq_ignore_ascii_case(viewer),
@@ -1841,5 +1841,19 @@ mod tests {
             Source::Search(_)
         ));
         assert!(ViewQuery::parse("-is:snoozed").unwrap().source().is_err());
+    }
+
+    #[test]
+    fn reviewed_by_me_matches_involvement_reviewed_even_when_my_review_is_none() {
+        let query = ViewQuery::parse("reviewed-by:@me").unwrap();
+        let mut row = base_row();
+        row.item.my_review = None;
+        row.item.involvement.reviewed = false;
+        assert_eq!(query.matches(&row, VIEWER), Tri::No);
+
+        // Pending draft review on GitHub maps `viewerLatestReview` to `None`, while the
+        // `reviewed-by:@me` search still sets `involvement.reviewed = true`.
+        row.item.involvement.reviewed = true;
+        assert_eq!(query.matches(&row, VIEWER), Tri::Yes);
     }
 }
