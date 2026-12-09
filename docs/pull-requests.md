@@ -4,6 +4,7 @@
 
 - [Reviewing a pull request](#reviewing-a-pull-request)
 - [The description in the `PR & Jira` tab](#the-description-in-the-pr--jira-tab)
+- [What the Review Queue asks GitHub for](#what-the-review-queue-asks-github-for)
 
 | Terminal: unified diff with the `PR & Jira` tab | Desktop: the same tab, light theme |
 | --- | --- |
@@ -67,3 +68,13 @@ A review thread from GitHub can be replied to, resolved or reopened from either 
 ## The description in the `PR & Jira` tab
 
 The `PR & Jira` tab shows the description of the review's pull request as the Markdown it is written in: headings, lists, task lists (read-only), tables, quotes, alerts such as `> [!NOTE]` as callouts, rules and highlighted code blocks, in both apps and by the same rules as a previewed file ([what Markdown is rendered](features.md#what-markdown-is-rendered)), for a checked-out pull request branch and for one opened with `--pr`. Issue and pull request references in it are links like everywhere else, next to its own Markdown links and written-out URLs. The description is text from the host and is treated as such: HTML is never interpreted (template comments are hidden, `<details>` and `<summary>` leave their text, a `<kbd>` key is shown as inline code, other tags are dropped), an image is never fetched and shows as `[image: alt text]` linking to its address, and only `http(s)` links stay links, so a relative path, `file:` or `javascript:` link is plain text and nothing in a description can name a file on your machine. A description over 256 KiB is shown as plain text with a note. A table too wide for the panel wraps its cells, and long code lines wrap.
+
+## What the Review Queue asks GitHub for
+
+The Review Queue ([Review Queue settings](configuration.md#review-queue)) lists open pull requests across repositories. It only reads from GitHub; it never writes there.
+
+- **Which hosts.** `github.com`, the `[github] host` you configured, and every host `gh auth status` lists a login for, each once and in that order. Without `gh`, that is `github.com` and the configured host. A host that is not GitHub's (by its name, the configured host, or `gh`) is refused before a login is looked up for it, so a GitHub login is never sent anywhere else.
+- **Which login.** The same login every GitHub request uses: `token_env`, then `gh auth token` for that host, then `GITHUB_TOKEN` / `GH_TOKEN`. The queue is for the account that login belongs to, which GitHub names in answer to `viewer { login }`; with several `gh` accounts on a host, that is the active one. Without a login the host says to run `gh auth login` or set `GITHUB_TOKEN`, and while `[github] backend = "mcp"` it says that the queue needs the gh CLI / REST connection: the GitHub MCP server is not used for the queue. `gh` is only run to find the login and the hosts; the requests go through GlintDiff's own HTTP client to GitHub's GraphQL API.
+- **Listing.** One GraphQL `search` per request for a list, 25 pull requests a page, up to a cap, and the listing says when there were more. The pull requests that involve you are two searches, `is:pr is:open archived:false review-requested:@me` and `is:pr is:open archived:false reviewed-by:@me -author:@me`; a view with a search of its own adds its `repo:`, `org:`, `author:`, `assignee:`, `label:`, `base:`, `draft:` and review qualifiers to `is:pr is:open archived:false`, each value in quotes when it has a space or a quote, so a value cannot add a qualifier of its own. Each pull request comes with its title, author, draft state, dates, base branch, head commit, size, labels, assignees, review decision, requested reviewers and teams (a team GitHub does not show the login is left out), and your own latest review with its commit.
+- **Threads and CI.** Asked afterwards, ten pull requests a request: the unresolved review threads (unknown when a pull request has more than 100) and the state of the head commit's checks (passing, failing, pending or none).
+- **Request limits.** Every request also asks how much of the hour's GraphQL budget is left. A spent budget stops the queue before its next request, and a rate limit is reported as described in [When GitHub refuses or cannot answer](#when-github-refuses-or-cannot-answer), with the time GitHub named last when the refusal itself names none.

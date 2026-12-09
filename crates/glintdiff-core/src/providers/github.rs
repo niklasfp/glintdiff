@@ -111,7 +111,7 @@ const RATE_LIMIT_RESET: &str = "X-RateLimit-Reset";
 const RETRY_AFTER: &str = "Retry-After";
 
 /// What the app says when GitHub refuses a request for want of a login.
-const GITHUB_SIGN_IN: &str =
+pub(crate) const GITHUB_SIGN_IN: &str =
     "GitHub authentication required: run `gh auth login` or set GITHUB_TOKEN";
 
 /// What a GitHub response means as a failure, independent of the request it answered: `None`
@@ -370,11 +370,7 @@ impl GitHubRepoRef {
 
     /// Returns the GraphQL endpoint URL for this GitHub host (GitHub.com or GHES).
     pub fn graphql_url(&self) -> String {
-        if self.host.eq_ignore_ascii_case("github.com") {
-            "https://api.github.com/graphql".to_string()
-        } else {
-            format!("https://{}/api/graphql", self.host)
-        }
+        graphql_url_for_host(&self.host)
     }
 }
 
@@ -428,36 +424,29 @@ pub fn parse_github_remote(url: &str) -> Option<GitHubRepoRef> {
     })
 }
 
-/// Default GitHub provider backed by `gh auth token` / `GITHUB_TOKEN` + GitHub REST/GraphQL API.
-pub struct GitHubRestProvider {
+/// The GraphQL endpoint of a GitHub host: GitHub.com's own, or the one of a GitHub Enterprise
+/// Server at `host`.
+pub(crate) fn graphql_url_for_host(host: &str) -> String {
+    if host.eq_ignore_ascii_case("github.com") {
+        "https://api.github.com/graphql".to_string()
+    } else {
+        format!("https://{host}/api/graphql")
+    }
+}
+
+/// What every client of GitHub's API shares, tied to a host but to no repository: the HTTP
+/// client, the headers, the login, the error classifier and the sentences of a failure. The
+/// per-repository [`GitHubRestProvider`] and the host-scoped Review Queue provider each hold
+/// one.
+pub(crate) struct GitHubHttp {
     client: Client,
-    repo: GitHubRepoRef,
-    api_base_url: String,
+    host: String,
     graphql_url: String,
     token: Option<String>,
 }
 
-impl GitHubRestProvider {
-    /// Creates a provider from the discovered remote repo and user [`GitHubConfig`].
-    pub fn from_config(mut repo: GitHubRepoRef, cfg: &GitHubConfig) -> Result<Self> {
-        if let Some(ref host_override) = cfg.host
-            && !host_override.trim().is_empty()
-        {
-            repo.host = host_override.trim().to_ascii_lowercase();
-        }
-        let token = resolve_github_token(&repo.host, cfg);
-        let api_base_url = repo.rest_api_base();
-        let graphql_url = repo.graphql_url();
-        Self::with_endpoints(repo, api_base_url, graphql_url, token)
-    }
-
-    /// Creates a provider targeting explicit REST and GraphQL endpoints (useful for tests/GHES).
-    pub fn with_endpoints(
-        repo: GitHubRepoRef,
-        api_base_url: String,
-        graphql_url: String,
-        token: Option<String>,
-    ) -> Result<Self> {
+impl GitHubHttp {
+    pub(crate) fn new(host: String, graphql_url: String, token: Option<String>) -> Result<Self> {
         let client = Client::builder()
             .timeout(DEFAULT_TIMEOUT)
             .user_agent(format!("glintdiff/{}", crate::APP_VERSION))
@@ -465,11 +454,20 @@ impl GitHubRestProvider {
             .map_err(|e| CoreError::Http(format!("build GitHub HTTP client: {e}")))?;
         Ok(Self {
             client,
-            repo,
-            api_base_url: api_base_url.trim_end_matches('/').to_string(),
+            host,
             graphql_url,
             token,
         })
+    }
+
+    /// The host failures are reported for.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Whether requests carry a login.
+    pub(crate) fn has_token(&self) -> bool {
+        self.token.is_some()
     }
 
     fn headers(&self) -> Result<HeaderMap> {
@@ -491,7 +489,7 @@ impl GitHubRestProvider {
     }
 
     /// A typed provider failure, with the sentence the user sees.
-    fn failure(
+    pub(crate) fn failure(
         &self,
         kind: ProviderErrorKind,
         retry_at: Option<DateTime<Utc>>,
@@ -499,14 +497,14 @@ impl GitHubRestProvider {
     ) -> CoreError {
         CoreError::ProviderRequest(ProviderError {
             provider: "github".to_string(),
-            host: Some(self.repo.host.clone()),
+            host: Some(self.host.clone()),
             kind,
             retry_at,
             message,
         })
     }
 
-    fn unauthenticated(&self) -> CoreError {
+    pub(crate) fn unauthenticated(&self) -> CoreError {
         self.failure(
             ProviderErrorKind::Unauthenticated,
             None,
@@ -514,7 +512,11 @@ impl GitHubRestProvider {
         )
     }
 
-    fn rate_limit_error(&self, retry_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> CoreError {
+    pub(crate) fn rate_limit_error(
+        &self,
+        retry_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> CoreError {
         let message = rate_limit_message(retry_at, now, &Local);
         self.failure(ProviderErrorKind::RateLimited, retry_at, message)
     }
@@ -543,7 +545,7 @@ impl GitHubRestProvider {
 
     /// The kind of a response that is known not to have succeeded: every status outside 2xx
     /// has one.
-    fn refusal(
+    pub(crate) fn refusal(
         &self,
         status: u16,
         headers: &HeaderMap,
@@ -555,7 +557,7 @@ impl GitHubRestProvider {
     }
 
     /// The failure a response that did not succeed is, with the sentence for its kind.
-    fn refusal_failure(
+    pub(crate) fn refusal_failure(
         &self,
         method: &str,
         url: &str,
@@ -620,7 +622,7 @@ impl GitHubRestProvider {
         self.failure(ProviderErrorKind::Unreachable, None, message)
     }
 
-    fn not_its_api(&self, method: &str, url: &str) -> CoreError {
+    pub(crate) fn not_its_api(&self, method: &str, url: &str) -> CoreError {
         self.failure(
             ProviderErrorKind::Unreachable,
             None,
@@ -628,7 +630,7 @@ impl GitHubRestProvider {
         )
     }
 
-    fn get_json(&self, url: &str) -> Result<Value> {
+    pub(crate) fn get_json(&self, url: &str) -> Result<Value> {
         let (status, headers, text) = self.get_text(url)?;
         if !(200..300).contains(&status) {
             return Err(self.refusal_failure("GET", url, status, &headers, &text));
@@ -641,7 +643,7 @@ impl GitHubRestProvider {
         Ok(parsed)
     }
 
-    fn post_json(&self, url: &str, body: &Value, is_write: bool) -> Result<Value> {
+    pub(crate) fn post_json(&self, url: &str, body: &Value, is_write: bool) -> Result<Value> {
         if self.token.is_none() {
             return Err(self.unauthenticated());
         }
@@ -672,7 +674,7 @@ impl GitHubRestProvider {
     }
 
     /// GETs `url` and returns the status, the headers and the body, whatever the status is.
-    fn get_text(&self, url: &str) -> Result<(u16, HeaderMap, String)> {
+    pub(crate) fn get_text(&self, url: &str) -> Result<(u16, HeaderMap, String)> {
         let resp = self
             .client
             .get(url)
@@ -687,22 +689,156 @@ impl GitHubRestProvider {
         Ok((status, headers, text))
     }
 
+    /// Sends a GraphQL query and returns GitHub's whole answer, `errors` included: a refused
+    /// request and a rate limit are failures, an answer that carries other errors is not.
+    pub(crate) fn graphql_answer(&self, query: &str, variables: &Value) -> Result<Value> {
+        // A mutation's answer may never arrive even though GitHub took it; a read's cannot
+        // change anything, so the two are worded differently when the request fails.
+        let is_write = query.trim_start().starts_with("mutation");
+        self.post_json(
+            &self.graphql_url,
+            &json!({ "query": query, "variables": variables }),
+            is_write,
+        )
+    }
+
+    /// Runs a GraphQL query, failing on an answer that carries errors.
+    pub(crate) fn graphql(&self, query: &str, variables: &Value) -> Result<Value> {
+        let resp = self.graphql_answer(query, variables)?;
+        if let Some(errors) = resp.get("errors") {
+            return Err(CoreError::Provider(format!(
+                "GitHub GraphQL query returned errors: {}",
+                truncate_error(&errors.to_string())
+            )));
+        }
+        Ok(resp)
+    }
+}
+
+/// Reads the nodes of the connection at `connection` (a JSON pointer into an answer of `run`)
+/// page by page, `page` nodes at a time and at most `cap` of them. Returns them with whether
+/// there were more. A page that says there are more but brings nothing new (no nodes, or the
+/// cursor of the page before) ends the reading as a cut rather than asking for it again.
+pub(crate) fn graphql_pages(
+    mut run: impl FnMut(&Value) -> Result<Value>,
+    mut variables: Value,
+    connection: &str,
+    cap: usize,
+    page: usize,
+) -> Result<(Vec<Value>, bool)> {
+    let mut nodes = Vec::new();
+    let mut cursors: Vec<String> = Vec::new();
+    loop {
+        variables["first"] = json!(cap.saturating_sub(nodes.len()).clamp(1, page));
+        let resp = run(&variables)?;
+        let conn = resp.pointer(connection).ok_or_else(|| {
+            CoreError::Provider(format!("missing {connection} in GraphQL response"))
+        })?;
+        let batch = conn
+            .get("nodes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let empty = batch.is_empty();
+        nodes.extend(batch);
+        let more = conn
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if nodes.len() >= cap {
+            let cut = more || nodes.len() > cap;
+            nodes.truncate(cap);
+            return Ok((nodes, cut));
+        }
+        if !more {
+            return Ok((nodes, false));
+        }
+        let cursor = conn.pointer("/pageInfo/endCursor").and_then(Value::as_str);
+        match cursor {
+            Some(cursor) if !empty && !cursors.iter().any(|c| c == cursor) => {
+                cursors.push(cursor.to_string());
+                variables["after"] = json!(cursor);
+            }
+            // More, but nothing to go on: what was read is all there is to have.
+            _ => return Ok((nodes, true)),
+        }
+    }
+}
+
+/// Default GitHub provider backed by `gh auth token` / `GITHUB_TOKEN` + GitHub REST/GraphQL API.
+pub struct GitHubRestProvider {
+    http: GitHubHttp,
+    repo: GitHubRepoRef,
+    api_base_url: String,
+}
+
+impl GitHubRestProvider {
+    /// Creates a provider from the discovered remote repo and user [`GitHubConfig`].
+    pub fn from_config(mut repo: GitHubRepoRef, cfg: &GitHubConfig) -> Result<Self> {
+        if let Some(ref host_override) = cfg.host
+            && !host_override.trim().is_empty()
+        {
+            repo.host = host_override.trim().to_ascii_lowercase();
+        }
+        let token = resolve_github_token(&repo.host, cfg);
+        let api_base_url = repo.rest_api_base();
+        let graphql_url = repo.graphql_url();
+        Self::with_endpoints(repo, api_base_url, graphql_url, token)
+    }
+
+    /// Creates a provider targeting explicit REST and GraphQL endpoints (useful for tests/GHES).
+    pub fn with_endpoints(
+        repo: GitHubRepoRef,
+        api_base_url: String,
+        graphql_url: String,
+        token: Option<String>,
+    ) -> Result<Self> {
+        let http = GitHubHttp::new(repo.host.clone(), graphql_url, token)?;
+        Ok(Self {
+            http,
+            repo,
+            api_base_url: api_base_url.trim_end_matches('/').to_string(),
+        })
+    }
+
+    /// Runs a GraphQL query, failing on an answer that carries errors.
+    fn graphql(&self, query: &str, variables: &Value) -> Result<Value> {
+        self.http.graphql(query, variables)
+    }
+
+    /// [`graphql_pages`] at GitHub's largest page.
+    fn graphql_pages(
+        &self,
+        query: &str,
+        variables: Value,
+        connection: &str,
+        cap: usize,
+    ) -> Result<(Vec<Value>, bool)> {
+        graphql_pages(
+            |variables| self.graphql(query, variables),
+            variables,
+            connection,
+            cap,
+            GRAPHQL_PAGE,
+        )
+    }
+
     /// Reads the repository's autolink references (its "Autolink references" setting). GitHub
     /// only shows them to someone with admin access to the repository.
     pub fn fetch_autolinks(&self) -> Result<Vec<Autolink>> {
         let slug = format!("{}/{}", self.repo.owner, self.repo.repo);
         let url = format!("{}/repos/{slug}/autolinks?per_page=100", self.api_base_url);
-        let (status, headers, text) = self.get_text(&url)?;
+        let (status, headers, text) = self.http.get_text(&url)?;
         if (200..300).contains(&status) {
             return autolinks::parse_github_json(&text);
         }
         if status == 401 {
-            return Err(self.unauthenticated());
+            return Err(self.http.unauthenticated());
         }
         let now = Utc::now();
-        let (kind, retry_at) = self.refusal(status, &headers, &text, now);
+        let (kind, retry_at) = self.http.refusal(status, &headers, &text, now);
         if kind == ProviderErrorKind::RateLimited {
-            return Err(self.rate_limit_error(retry_at, now));
+            return Err(self.http.rate_limit_error(retry_at, now));
         }
         if matches!(status, 403 | 404) {
             return Err(CoreError::AutolinkImport {
@@ -715,7 +851,7 @@ impl GitHubRestProvider {
             });
         }
         let message = failure_message(kind, "GET", &url, status, &text);
-        Err(self.failure(kind, retry_at, message))
+        Err(self.http.failure(kind, retry_at, message))
     }
 
     /// Reads issue or pull request `number` of the repository. GitHub answers for both under
@@ -725,16 +861,18 @@ impl GitHubRestProvider {
             "{}/repos/{}/{}/issues/{number}",
             self.api_base_url, self.repo.owner, self.repo.repo
         );
-        let (status, headers, text) = self.get_text(&url)?;
+        let (status, headers, text) = self.http.get_text(&url)?;
         if (200..300).contains(&status) {
             let val: Value =
-                serde_json::from_str(&text).map_err(|_| self.not_its_api("GET", &url))?;
+                serde_json::from_str(&text).map_err(|_| self.http.not_its_api("GET", &url))?;
             return Ok(Some(normalize_github_issue(&val, number)));
         }
         if matches!(status, 404 | 410) {
             return Ok(None);
         }
-        Err(self.refusal_failure("GET", &url, status, &headers, &text))
+        Err(self
+            .http
+            .refusal_failure("GET", &url, status, &headers, &text))
     }
 
     fn fetch_checks(&self, head_sha: &str) -> Vec<CiCheck> {
@@ -744,7 +882,7 @@ impl GitHubRestProvider {
             "{}/repos/{}/{}/commits/{head_sha}/check-runs?per_page=100",
             self.api_base_url, self.repo.owner, self.repo.repo
         );
-        if let Ok(val) = self.get_json(&check_runs_url) {
+        if let Ok(val) = self.http.get_json(&check_runs_url) {
             checks.extend(parse_check_runs(&val));
         }
 
@@ -752,7 +890,7 @@ impl GitHubRestProvider {
             "{}/repos/{}/{}/commits/{head_sha}/status",
             self.api_base_url, self.repo.owner, self.repo.repo
         );
-        if let Ok(val) = self.get_json(&status_url) {
+        if let Ok(val) = self.http.get_json(&status_url) {
             checks.extend(parse_commit_statuses(&val));
         }
 
@@ -767,7 +905,7 @@ impl GitHubRestProvider {
     /// pull request keeps what an earlier fetch read of it. The discussion never keeps a pull
     /// request from opening.
     fn fetch_discussion(&self, pr_number: u64) -> (Vec<PrReviewThread>, PrDiscussion) {
-        let graphql = self.token.is_some();
+        let graphql = self.http.has_token();
         let mut discussion = PrDiscussion::default();
 
         let threads = graphql
@@ -816,75 +954,6 @@ impl GitHubRestProvider {
         cut.anonymous =
             !graphql && (cut.threads || cut.review_comments || cut.reviews || cut.conversation);
         (threads, discussion)
-    }
-
-    /// Runs a GraphQL query, failing on an answer that carries errors.
-    fn graphql(&self, query: &str, variables: &Value) -> Result<Value> {
-        // A mutation's answer may never arrive even though GitHub took it; a read's cannot
-        // change anything, so the two are worded differently when the request fails.
-        let is_write = query.trim_start().starts_with("mutation");
-        let resp = self.post_json(
-            &self.graphql_url,
-            &json!({ "query": query, "variables": variables }),
-            is_write,
-        )?;
-        if let Some(errors) = resp.get("errors") {
-            return Err(CoreError::Provider(format!(
-                "GitHub GraphQL query returned errors: {}",
-                truncate_error(&errors.to_string())
-            )));
-        }
-        Ok(resp)
-    }
-
-    /// Reads the nodes of the connection at `connection` (a JSON pointer into the answer) page
-    /// by page, at most `cap` of them. Returns them with whether there were more. A page that
-    /// says there are more but brings nothing new (no nodes, or the cursor of the page before)
-    /// ends the reading as a cut rather than asking for it again.
-    fn graphql_pages(
-        &self,
-        query: &str,
-        mut variables: Value,
-        connection: &str,
-        cap: usize,
-    ) -> Result<(Vec<Value>, bool)> {
-        let mut nodes = Vec::new();
-        let mut cursors: Vec<String> = Vec::new();
-        loop {
-            variables["first"] = json!(cap.saturating_sub(nodes.len()).clamp(1, GRAPHQL_PAGE));
-            let resp = self.graphql(query, &variables)?;
-            let conn = resp.pointer(connection).ok_or_else(|| {
-                CoreError::Provider(format!("missing {connection} in GraphQL response"))
-            })?;
-            let page = conn
-                .get("nodes")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let empty = page.is_empty();
-            nodes.extend(page);
-            let more = conn
-                .pointer("/pageInfo/hasNextPage")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if nodes.len() >= cap {
-                let cut = more || nodes.len() > cap;
-                nodes.truncate(cap);
-                return Ok((nodes, cut));
-            }
-            if !more {
-                return Ok((nodes, false));
-            }
-            let cursor = conn.pointer("/pageInfo/endCursor").and_then(Value::as_str);
-            match cursor {
-                Some(cursor) if !empty && !cursors.iter().any(|c| c == cursor) => {
-                    cursors.push(cursor.to_string());
-                    variables["after"] = json!(cursor);
-                }
-                // More, but nothing to go on: what was read is all there is to have.
-                _ => return Ok((nodes, true)),
-            }
-        }
     }
 
     fn graphql_vars(&self, pr_number: u64) -> Value {
@@ -993,7 +1062,7 @@ impl GitHubRestProvider {
     /// The most pages of one list read over REST: without a token, few, because GitHub allows
     /// an anonymous client only a small number of requests an hour.
     fn rest_page_budget(&self) -> usize {
-        if self.token.is_some() {
+        if self.http.has_token() {
             usize::MAX
         } else {
             ANONYMOUS_REST_PAGES
@@ -1006,7 +1075,9 @@ impl GitHubRestProvider {
     fn rest_pages(&self, url: &str, cap: usize) -> Result<(Vec<Value>, bool)> {
         let mut items = Vec::new();
         for page in 1..=self.rest_page_budget() {
-            let batch = self.get_json(&format!("{url}?per_page={REST_PAGE}&page={page}"))?;
+            let batch = self
+                .http
+                .get_json(&format!("{url}?per_page={REST_PAGE}&page={page}"))?;
             let batch = batch.as_array().cloned().ok_or_else(|| {
                 CoreError::Provider(format!("GitHub did not answer {url} with a list"))
             })?;
@@ -1100,7 +1171,7 @@ impl PullRequestProvider for GitHubRestProvider {
             self.repo.repo,
             url_encode_component(&head_filter)
         );
-        let mut list = self.get_json(&open_url)?;
+        let mut list = self.http.get_json(&open_url)?;
         let pr_val = match list.as_array().and_then(|a| a.first()).cloned() {
             Some(v) => v,
             None => {
@@ -1111,7 +1182,7 @@ impl PullRequestProvider for GitHubRestProvider {
                     self.repo.repo,
                     url_encode_component(&head_filter)
                 );
-                list = self.get_json(&all_url)?;
+                list = self.http.get_json(&all_url)?;
                 match list.as_array().and_then(|a| a.first()).cloned() {
                     Some(v) => v,
                     None => return Ok(None),
@@ -1132,19 +1203,19 @@ impl PullRequestProvider for GitHubRestProvider {
             "{}/repos/{}/{}/pulls/{number}",
             self.api_base_url, self.repo.owner, self.repo.repo
         );
-        let (status, headers, text) = self.get_text(&url)?;
+        let (status, headers, text) = self.http.get_text(&url)?;
         if !(200..300).contains(&status) {
             // GitHub also answers 404 for a private repository the token cannot read.
             if status == 404 {
                 return Ok(None);
             }
             let now = Utc::now();
-            let (kind, retry_at) = self.refusal(status, &headers, &text, now);
+            let (kind, retry_at) = self.http.refusal(status, &headers, &text, now);
             if kind == ProviderErrorKind::RateLimited {
-                return Err(self.rate_limit_error(retry_at, now));
+                return Err(self.http.rate_limit_error(retry_at, now));
             }
             if matches!(status, 401 | 403) {
-                let signed_in = if self.token.is_some() {
+                let signed_in = if self.http.has_token() {
                     "The GitHub token in use is not allowed to read it"
                 } else {
                     "No GitHub login was found"
@@ -1157,13 +1228,13 @@ impl PullRequestProvider for GitHubRestProvider {
                     self.repo.repo,
                     github_error_message(&text)
                 );
-                return Err(self.failure(kind, None, message));
+                return Err(self.http.failure(kind, None, message));
             }
             let message = failure_message(kind, "GET", &url, status, &text);
-            return Err(self.failure(kind, retry_at, message));
+            return Err(self.http.failure(kind, retry_at, message));
         }
         let pr_val: Value =
-            serde_json::from_str(&text).map_err(|_| self.not_its_api("GET", &url))?;
+            serde_json::from_str(&text).map_err(|_| self.http.not_its_api("GET", &url))?;
         let mut lookup = lookup_from_payload(&pr_val, self.provider_name())?;
         if let Some(sha) = lookup.head_sha.as_deref() {
             lookup.info.checks = self.fetch_checks(sha);
@@ -1208,7 +1279,7 @@ impl PullRequestProvider for GitHubRestProvider {
             "{}/repos/{}/{}/pulls/{}/reviews",
             self.api_base_url, self.repo.owner, self.repo.repo, request.pr_number
         );
-        let resp = self.post_json(&url, &payload, true)?;
+        let resp = self.http.post_json(&url, &payload, true)?;
         let out = resp
             .get("html_url")
             .and_then(Value::as_str)
@@ -1228,7 +1299,7 @@ impl PullRequestProvider for GitHubRestProvider {
                 "{}/repos/{}/{}/pulls/{pr_number}/comments/{thread_id}/replies",
                 self.api_base_url, self.repo.owner, self.repo.repo
             );
-            let resp = self.post_json(&url, &json!({ "body": body }), true)?;
+            let resp = self.http.post_json(&url, &json!({ "body": body }), true)?;
             return Ok(resp
                 .get("html_url")
                 .and_then(Value::as_str)
@@ -2093,7 +2164,7 @@ fn url_encode_component(input: &str) -> String {
     out
 }
 
-fn truncate_error(s: &str) -> String {
+pub(crate) fn truncate_error(s: &str) -> String {
     let trimmed = s.trim();
     let mut out: String = trimmed.chars().take(200).collect();
     if trimmed.chars().count() > 200 {
