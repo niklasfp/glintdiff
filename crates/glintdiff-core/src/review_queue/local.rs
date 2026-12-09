@@ -1,73 +1,113 @@
 //! What the local clones know about listed pull requests, with no network and no writes.
 //!
-//! For each row: the first of the known repositories that has the row's repository as a Git
-//! remote ([`repository_for`]), that remote's name ([`hosted_remotes`] + [`match_remote`]),
-//! and a read-only look at that clone's review database for the review the pull request is
-//! opened as ([`PullRequestKey::review_name`]), through [`ReviewStore::glance`], which never
-//! creates a database or a file next to one. A row whose repository has no clone among them
+//! The known repositories are scanned once per join: each that is the working tree of a
+//! repository itself (the rule [`crate::pull_request::repository_for`] applies) with its hosted
+//! remotes and where its review database is. Then, for each row, the first of them that has the
+//! row's repository as a Git remote by the rule of [`match_remote`] is its clone, the matched
+//! remote's name is what the pull request is reviewed under, and [`ReviewStore::glance`] reads
+//! the review of [`PullRequestKey::review_name`] from that clone's database: read-only, never
+//! creating a database or a file next to one. A row whose repository has no clone among them
 //! gets [`LocalFacts`] with `clone: None`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::git::GitRepository;
-use crate::pull_request::{PullRequestKey, hosted_remotes, match_remote, repository_for};
+use crate::pull_request::{
+    HostedRemote, PullRequestKey, hosted_remotes, match_remote, open_working_tree,
+};
 use crate::review_queue::{LocalFacts, QueueItemKey};
 use crate::store::ReviewStore;
 
-/// A clone of a listed pull request's repository.
-#[derive(Debug)]
-struct FoundClone {
+/// Where a join looks for clones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalScan {
+    /// The known working trees, the most recently opened first, which decides between several
+    /// clones of one repository.
+    pub repositories: Vec<PathBuf>,
+    /// The `[github] host` setting, which stands in for a remote's host when a clone's remote
+    /// URL uses an SSH alias, as [`match_remote`] takes it.
+    pub host_override: Option<String>,
+}
+
+/// A known repository, as one scan found it.
+struct KnownClone {
     path: PathBuf,
-    remote: String,
+    remotes: Vec<HostedRemote>,
     db: PathBuf,
 }
 
-/// The local facts of each of `keys`, in their order. `repositories` are the known working
-/// trees, the most recently opened first, which decides between several clones of one
-/// repository. `host_override` is the `[github] host` setting, as [`match_remote`] takes it.
-///
-/// Each repository is looked for once, however many of its pull requests are listed.
-pub fn join(
-    keys: &[QueueItemKey],
-    repositories: &[PathBuf],
-    host_override: Option<&str>,
-) -> Vec<(QueueItemKey, LocalFacts)> {
-    let mut clones: HashMap<(String, String), Option<FoundClone>> = HashMap::new();
-    keys.iter()
-        .map(|key| {
-            let repository = (key.host.to_lowercase(), key.repo_path.to_lowercase());
-            let clone = clones
-                .entry(repository)
-                .or_insert_with(|| find_clone(key, repositories, host_override));
-            (key.clone(), facts(key, clone.as_ref()))
+/// The known repositories, scanned once, for any number of joins.
+pub(crate) struct KnownClones {
+    known: Vec<KnownClone>,
+    host_override: Option<String>,
+}
+
+/// The local facts of each of `keys`, in their order.
+pub fn join(keys: &[QueueItemKey], scan: &LocalScan) -> Vec<(QueueItemKey, LocalFacts)> {
+    KnownClones::scan_until(scan, &|| false)
+        .and_then(|clones| clones.join_until(keys, &|| false))
+        .unwrap_or_default()
+}
+
+impl KnownClones {
+    /// Scans the repositories of `scan`, given up between two of them once `stopped` says so:
+    /// `None` then.
+    pub(crate) fn scan_until(scan: &LocalScan, stopped: &dyn Fn() -> bool) -> Option<Self> {
+        let mut known = Vec::new();
+        for path in &scan.repositories {
+            if stopped() {
+                return None;
+            }
+            let Some(git) = open_working_tree(path) else {
+                continue;
+            };
+            known.push(KnownClone {
+                path: path.clone(),
+                remotes: hosted_remotes(&git),
+                db: ReviewStore::default_db_path(git.git_common_dir()),
+            });
+        }
+        Some(Self {
+            known,
+            host_override: scan.host_override.clone(),
         })
-        .collect()
+    }
+
+    /// The local facts of each of `keys`, in their order, given up between two of them once
+    /// `stopped` says so: `None` then. Each listed repository is matched once.
+    pub(crate) fn join_until(
+        &self,
+        keys: &[QueueItemKey],
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<Vec<(QueueItemKey, LocalFacts)>> {
+        let host_override = self.host_override.as_deref();
+        // The clone of each listed repository and the remote it has it under.
+        let mut clones: HashMap<(String, String), Option<(usize, String)>> = HashMap::new();
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if stopped() {
+                return None;
+            }
+            let repository = (key.host.to_lowercase(), key.repo_path.to_lowercase());
+            let clone = clones.entry(repository).or_insert_with(|| {
+                let reference = key.reference();
+                self.known.iter().enumerate().find_map(|(at, clone)| {
+                    match_remote(&reference, &clone.remotes, host_override)
+                        .ok()
+                        .map(|remote| (at, remote.name.clone()))
+                })
+            });
+            let clone = clone
+                .as_ref()
+                .map(|(at, remote)| (&self.known[*at], remote.as_str()));
+            out.push((key.clone(), facts(key, clone)));
+        }
+        Some(out)
+    }
 }
 
-/// The clone of `key`'s repository among `repositories`, with the remote it is known by there.
-fn find_clone(
-    key: &QueueItemKey,
-    repositories: &[PathBuf],
-    host_override: Option<&str>,
-) -> Option<FoundClone> {
-    let reference = key.reference();
-    let path = repository_for(&reference, repositories, host_override)?;
-    let git = GitRepository::discover(&path).ok()?;
-    let remotes = hosted_remotes(&git);
-    let remote = match_remote(&reference, &remotes, host_override)
-        .ok()?
-        .name
-        .clone();
-    Some(FoundClone {
-        db: ReviewStore::default_db_path(git.git_common_dir()),
-        path,
-        remote,
-    })
-}
-
-fn facts(key: &QueueItemKey, clone: Option<&FoundClone>) -> LocalFacts {
-    let Some(clone) = clone else {
+fn facts(key: &QueueItemKey, clone: Option<(&KnownClone, &str)>) -> LocalFacts {
+    let Some((clone, remote)) = clone else {
         return LocalFacts {
             clone: None,
             remote: None,
@@ -78,13 +118,13 @@ fn facts(key: &QueueItemKey, clone: Option<&FoundClone>) -> LocalFacts {
             last_opened_head: None,
         };
     };
-    let glance = PullRequestKey::new(&clone.remote, key.number)
+    let glance = PullRequestKey::new(remote, key.number)
         .ok()
         .and_then(|pr| ReviewStore::glance(&clone.db, &pr.review_name()))
         .unwrap_or_default();
     LocalFacts {
         clone: Some(clone.path.clone()),
-        remote: Some(clone.remote.clone()),
+        remote: Some(remote.to_string()),
         reviewed_files: glance.reviewed_files,
         flagged_files: glance.flagged_files,
         open_comments: glance.open_comments,
@@ -142,6 +182,13 @@ mod tests {
             host: "github.com".to_string(),
             repo_path: repo_path.to_string(),
             number,
+        }
+    }
+
+    fn scan(repositories: Vec<PathBuf>, host_override: Option<&str>) -> LocalScan {
+        LocalScan {
+            repositories,
+            host_override: host_override.map(str::to_string),
         }
     }
 
@@ -225,7 +272,7 @@ mod tests {
             key("ACME/App", 7),
             key("acme/missing", 1),
         ];
-        let facts = join(&keys, &[other.clone(), app.clone()], None);
+        let facts = join(&keys, &scan(vec![other.clone(), app.clone()], None));
         assert_eq!(facts.len(), 3);
         assert_eq!(facts[0].0, keys[0]);
         assert_eq!(
@@ -267,8 +314,7 @@ mod tests {
 
         let facts = join(
             &[key("acme/app", 3)],
-            &[gone, plain.clone(), elsewhere],
-            None,
+            &scan(vec![gone, plain.clone(), elsewhere], None),
         );
         assert_eq!(facts[0].1.clone, None);
         assert_eq!(facts[0].1.unpublished_comments, 0);
@@ -291,16 +337,28 @@ mod tests {
         };
         let facts = join(
             std::slice::from_ref(&enterprise),
-            std::slice::from_ref(&app),
-            None,
+            &scan(vec![app.clone()], None),
         );
         assert_eq!(facts[0].1.clone, None);
         let facts = join(
             &[enterprise],
-            std::slice::from_ref(&app),
-            Some("github.example.com"),
+            &scan(vec![app.clone()], Some("github.example.com")),
         );
         assert_eq!(facts[0].1.clone, Some(app));
         assert_eq!(facts[0].1.remote.as_deref(), Some("origin"));
+    }
+
+    #[test]
+    fn a_join_gives_up_once_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let app = repository(
+            root.path(),
+            "app",
+            &[("origin", "https://github.com/acme/app")],
+        );
+        let scan = scan(vec![app], None);
+        assert!(KnownClones::scan_until(&scan, &|| true).is_none());
+        let clones = KnownClones::scan_until(&scan, &|| false).unwrap();
+        assert_eq!(clones.join_until(&[key("acme/app", 1)], &|| true), None);
     }
 }

@@ -3,18 +3,23 @@
 //!
 //! - A view with [`Source::Involvement`] reads each account's involvement listing; a view with
 //!   [`Source::Search`] reads the listing kept under its query text. Rows of all accounts show
-//!   together, each evaluated with its own account's login as the viewer.
+//!   together, each evaluated with its own account's login as the viewer. An ad hoc filter
+//!   narrows a view's rows in memory and never asks a host for anything.
 //! - **A failed refresh never removes rows.** [`QueueEvent::Listed`] replaces a listing;
 //!   [`QueueEvent::Failed`] keeps the old one and records the error on the account. The
 //!   enrichment and local facts of rows that are listed again are carried over until new ones
-//!   arrive.
+//!   arrive, and an enrichment that does not know a fact leaves the one known before.
 //! - A custom search cannot say whether a row is requested of the viewer through a team. A row
 //!   of a custom-search listing that is also in the same account's involvement listing takes
 //!   its involvement flags from there, so `why:` and `review-requested:@me` answer the same in
 //!   every view.
+//! - Freshness is per account and per source: a source counts as fresh for `refresh_after`
+//!   once a run that finished asked for it, whether the host answered or not, so a host that
+//!   fails is not asked again on every view switch. A run that finished drops the accounts of
+//!   hosts it no longer asks: a host that left the configuration takes its rows with it.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,7 +29,7 @@ use crate::comment_time::Clock;
 use crate::error::Result;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::review_queue::query::{HostSearch, SortKey, Source, Tri, ViewQuery};
-use crate::review_queue::run::{LIST_CAP, QueueEvent, QueueRequest};
+use crate::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
 use crate::review_queue::{Involvement, Known, QueueItem, QueueItemKey, QueueRow};
 
 /// What a header says about one account of a view.
@@ -37,6 +42,8 @@ pub struct AccountStatus {
     pub fetched_at: Option<DateTime<Utc>>,
     /// A run is fetching for this account.
     pub refreshing: bool,
+    /// How many rows the view's listing of this account holds, before the view filters them.
+    pub listed: usize,
     /// The host had more rows than the queue lists.
     pub truncated: bool,
     /// What the last refresh of this account failed with. The rows from before stay.
@@ -92,6 +99,35 @@ impl Listing {
     }
 }
 
+/// When a run that finished last asked for each source. Kept in memory only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Attempts {
+    involvement: Option<DateTime<Utc>>,
+    searches: BTreeMap<String, DateTime<Utc>>,
+}
+
+impl Attempts {
+    fn of(&self, source: &SourceKey<'_>) -> Option<DateTime<Utc>> {
+        match source {
+            SourceKey::Involvement => self.involvement,
+            SourceKey::Search(text, _) => self.searches.get(*text).copied(),
+        }
+    }
+
+    fn record(&mut self, run: &InFlight, at: DateTime<Utc>) {
+        if run.involvement {
+            self.involvement = Some(at);
+        }
+        for (text, _) in &run.searches {
+            self.searches.insert(text.clone(), at);
+        }
+    }
+
+    fn retain(&mut self, keep: &BTreeSet<&str>) {
+        self.searches.retain(|text, _| keep.contains(text.as_str()));
+    }
+}
+
 /// The queue of one (host, login).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Account {
@@ -104,6 +140,7 @@ pub(super) struct Account {
     /// The error and the `seq` of the run that reported it: a listing of that same run does
     /// not clear it, a later run's does.
     pub(super) error: Option<(u64, ProviderError)>,
+    pub(super) attempts: Attempts,
 }
 
 impl Account {
@@ -115,6 +152,7 @@ impl Account {
             searches: BTreeMap::new(),
             refreshing: false,
             error: None,
+            attempts: Attempts::default(),
         }
     }
 
@@ -125,10 +163,18 @@ impl Account {
         }
     }
 
+    fn listings(&self) -> impl Iterator<Item = &Listing> {
+        self.involvement.iter().chain(self.searches.values())
+    }
+
     fn listings_mut(&mut self) -> impl Iterator<Item = &mut Listing> {
         self.involvement
             .iter_mut()
             .chain(self.searches.values_mut())
+    }
+
+    fn is_on(&self, host: &str) -> bool {
+        self.host.eq_ignore_ascii_case(host)
     }
 
     /// Gives the rows of every custom-search listing the involvement flags of the involvement
@@ -157,8 +203,27 @@ impl Account {
 #[derive(Clone, Debug, PartialEq)]
 struct InFlight {
     seq: u64,
+    kind: RunKind,
     involvement: bool,
     searches: Vec<(String, HostSearch)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RunKind {
+    /// A run that asks the hosts, asked for at `requested_at`. `hosts` are the hosts it said it
+    /// asks, once it said.
+    Network {
+        requested_at: DateTime<Utc>,
+        hosts: Option<Vec<String>>,
+    },
+    /// A local join of the rows the queue holds, without a host.
+    Local,
+}
+
+impl InFlight {
+    fn is_network(&self) -> bool {
+        matches!(self.kind, RunKind::Network { .. })
+    }
 }
 
 /// Which listing a view reads.
@@ -188,6 +253,8 @@ pub struct ReviewQueue {
     /// The `seq` of the last request handed out.
     seq: u64,
     inflight: Option<InFlight>,
+    /// The attempts of runs that found no account at all: no host configured, or none built.
+    attempts: Attempts,
 }
 
 impl ReviewQueue {
@@ -209,15 +276,17 @@ impl ReviewQueue {
     }
 
     /// What to fetch so `view` is fresh, or `None` when it is fresh enough and `force` is off.
-    /// Marks the accounts as refreshing and returns a request with a new `seq`.
+    /// Marks the accounts as refreshing and returns a request with a new `seq`; the caller
+    /// starts it with [`super::run::ReviewQueueRun::start`].
     ///
-    /// A view is fresh when every account has its listing, fetched within `refresh_after`, or
-    /// when a run already fetching it has not finished. An account whose host said its request
-    /// limit is used up until a later time counts as fresh until then. A request asks for the
-    /// source the view needs, together with whatever a run that has not finished was asked
-    /// for: that run's events are dropped from now on, and the new one fetches its part again.
-    /// `None` for a view whose query names no source. The request's `host_override` is left
-    /// `None`: the caller sets it from its configuration before starting the run.
+    /// A view is fresh when every account has its listing fetched, or its source asked for by
+    /// a run that finished, within `refresh_after`, or when a run already fetching it has not
+    /// finished. An account whose host said its request limit is used up until a later time
+    /// counts as fresh until then. A request asks for the source the view needs, together with
+    /// whatever a run that has not finished was asked for and is not fresh yet: that run's
+    /// events are dropped from now on, and the new one fetches its part again. A local run on
+    /// its way is dropped too, because a network run joins its rows itself. `None` for a view
+    /// whose query names no source.
     pub fn refresh_request(
         &mut self,
         view: &ViewQuery,
@@ -227,19 +296,32 @@ impl ReviewQueue {
     ) -> Option<QueueRequest> {
         let source = SourceKey::of(view)?;
         if !force {
-            let fetching = self.inflight.as_ref().is_some_and(|run| match &source {
-                SourceKey::Involvement => run.involvement,
-                SourceKey::Search(text, _) => run.searches.iter().any(|(t, _)| t == text),
+            let fetching = self.inflight.as_ref().is_some_and(|run| {
+                run.is_network()
+                    && match &source {
+                        SourceKey::Involvement => run.involvement,
+                        SourceKey::Search(text, _) => run.searches.iter().any(|(t, _)| t == text),
+                    }
             });
             if fetching || self.is_fresh(&source, now, refresh_after) {
                 return None;
             }
         }
-        let (mut involvement, mut searches) = self
-            .inflight
-            .take()
-            .map(|run| (run.involvement, run.searches))
-            .unwrap_or_default();
+        let (mut involvement, mut searches) = match self.inflight.take() {
+            Some(run) if run.is_network() => {
+                let involvement =
+                    run.involvement && !self.is_fresh(&SourceKey::Involvement, now, refresh_after);
+                let searches: Vec<(String, HostSearch)> = run
+                    .searches
+                    .into_iter()
+                    .filter(|(text, search)| {
+                        !self.is_fresh(&SourceKey::Search(text, search.clone()), now, refresh_after)
+                    })
+                    .collect();
+                (involvement, searches)
+            }
+            _ => (false, Vec::new()),
+        };
         match source {
             SourceKey::Involvement => involvement = true,
             SourceKey::Search(text, search) => {
@@ -251,6 +333,10 @@ impl ReviewQueue {
         self.seq += 1;
         self.inflight = Some(InFlight {
             seq: self.seq,
+            kind: RunKind::Network {
+                requested_at: now,
+                hosts: None,
+            },
             involvement,
             searches: searches.clone(),
         });
@@ -261,7 +347,41 @@ impl ReviewQueue {
             seq: self.seq,
             involvement,
             searches,
-            host_override: None,
+        })
+    }
+
+    /// A local join of every row the queue holds, for the caller to start with
+    /// [`super::run::ReviewQueueRun::start_local`]: no provider is built and no host is asked,
+    /// so a queue loaded from its snapshot shows its local facts before any refresh. `None`
+    /// while a network run is on its way (it joins its rows itself) or when there are no rows.
+    /// A local run that has not finished is dropped for the new one. It marks nothing as
+    /// refreshing and does not count as an attempt.
+    pub fn local_request(&mut self) -> Option<LocalRequest> {
+        if self.inflight.as_ref().is_some_and(InFlight::is_network) {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let keys: Vec<QueueItemKey> = self
+            .accounts
+            .iter()
+            .flat_map(Account::listings)
+            .flat_map(|listing| &listing.rows)
+            .filter(|row| seen.insert(&row.item.key))
+            .map(|row| row.item.key.clone())
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        self.seq += 1;
+        self.inflight = Some(InFlight {
+            seq: self.seq,
+            kind: RunKind::Local,
+            involvement: false,
+            searches: Vec::new(),
+        });
+        Some(LocalRequest {
+            seq: self.seq,
+            keys,
         })
     }
 
@@ -272,24 +392,29 @@ impl ReviewQueue {
         refresh_after: Duration,
     ) -> bool {
         let refresh_after = TimeDelta::from_std(refresh_after).unwrap_or(TimeDelta::MAX);
-        !self.accounts.is_empty()
-            && self.accounts.iter().all(|account| {
-                let rate_limited = account.error.as_ref().is_some_and(|(_, error)| {
-                    error.kind == ProviderErrorKind::RateLimited
-                        && error.retry_at.is_some_and(|at| at > now)
-                });
-                let recent = account.listing(source).is_some_and(|listing| {
-                    listing
-                        .fetched_at
-                        .checked_add_signed(refresh_after)
-                        .is_none_or(|stale_at| now < stale_at)
-                });
-                rate_limited || recent
-            })
+        let recent = |at: DateTime<Utc>| {
+            at.checked_add_signed(refresh_after)
+                .is_none_or(|stale_at| now < stale_at)
+        };
+        if self.accounts.is_empty() {
+            return self.attempts.of(source).is_some_and(recent);
+        }
+        self.accounts.iter().all(|account| {
+            let rate_limited = account.error.as_ref().is_some_and(|(_, error)| {
+                error.kind == ProviderErrorKind::RateLimited
+                    && error.retry_at.is_some_and(|at| at > now)
+            });
+            rate_limited
+                || account
+                    .listing(source)
+                    .is_some_and(|listing| recent(listing.fetched_at))
+                || account.attempts.of(source).is_some_and(recent)
+        })
     }
 
     /// For a caller that drops a run before its [`QueueEvent::Finished`]: the queue stops
-    /// saying it refreshes, and the events of that run are dropped from now on.
+    /// saying it refreshes, and the events of that run are dropped from now on. Nothing counts
+    /// as attempted and no account is dropped.
     pub fn cancel_refresh(&mut self) {
         self.inflight = None;
         for account in &mut self.accounts {
@@ -297,13 +422,36 @@ impl ReviewQueue {
         }
     }
 
+    /// Keeps the custom-search listings of `views` only: for after the configured views
+    /// changed, so a view that was removed does not leave its listing in the snapshot.
+    pub fn retain_views(&mut self, views: &[&ViewQuery]) {
+        let keep: BTreeSet<&str> = views
+            .iter()
+            .filter(|view| matches!(view.source(), Ok(Source::Search(_))))
+            .map(|view| search_key(view))
+            .collect();
+        for account in &mut self.accounts {
+            account
+                .searches
+                .retain(|text, _| keep.contains(text.as_str()));
+            account.attempts.retain(&keep);
+        }
+        self.attempts.retain(&keep);
+    }
+
     /// Applies an event of the run with `seq`. Events of an older run are dropped. Returns
     /// whether anything a frontend draws changed.
     pub fn apply(&mut self, seq: u64, event: QueueEvent, now: DateTime<Utc>) -> bool {
-        if self.inflight.as_ref().is_none_or(|run| run.seq != seq) {
+        let Some(run) = self.inflight.as_mut().filter(|run| run.seq == seq) else {
             return false;
-        }
+        };
         match event {
+            QueueEvent::Hosts { hosts } => {
+                if let RunKind::Network { hosts: asked, .. } = &mut run.kind {
+                    *asked = Some(hosts);
+                }
+                false
+            }
             QueueEvent::Viewer { host, login } => {
                 self.account(&host, Some(&login));
                 true
@@ -331,20 +479,18 @@ impl ReviewQueue {
                 true
             }
             QueueEvent::Enriched { host, updates } => {
-                let Some(account) = self.accounts.iter_mut().find(|a| a.host == host) else {
+                let Some(account) = self.accounts.iter_mut().find(|a| a.is_on(&host)) else {
                     return false;
                 };
                 let updates: HashMap<String, _> = updates.into_iter().collect();
                 let mut changed = false;
                 for listing in account.listings_mut() {
                     for row in &mut listing.rows {
-                        if let Some(update) = updates.get(&row.item.node_id)
-                            && (row.item.threads != update.threads || row.item.ci != update.ci)
-                        {
-                            row.item.threads = update.threads.clone();
-                            row.item.ci = update.ci.clone();
-                            changed = true;
-                        }
+                        let Some(update) = updates.get(&row.item.node_id) else {
+                            continue;
+                        };
+                        changed |= learn(&mut row.item.threads, &update.threads);
+                        changed |= learn(&mut row.item.ci, &update.ci);
                     }
                 }
                 changed
@@ -352,13 +498,15 @@ impl ReviewQueue {
             QueueEvent::Local { updates } => {
                 let mut changed = false;
                 for (key, facts) in updates {
-                    let Some(account) = self.accounts.iter_mut().find(|a| a.host == key.host)
+                    let Some(account) = self.accounts.iter_mut().find(|a| a.is_on(&key.host))
                     else {
                         continue;
                     };
                     for listing in account.listings_mut() {
                         for row in &mut listing.rows {
-                            if row.item.key == key && row.local != Known::Known(facts.clone()) {
+                            if same_pull_request(&row.item.key, &key)
+                                && row.local != Known::Known(facts.clone())
+                            {
                                 row.local = Known::Known(facts.clone());
                                 changed = true;
                             }
@@ -373,7 +521,26 @@ impl ReviewQueue {
                 true
             }
             QueueEvent::Finished => {
-                self.inflight = None;
+                let run = self.inflight.take();
+                if let Some(InFlight {
+                    kind:
+                        RunKind::Network {
+                            requested_at,
+                            hosts,
+                        },
+                    ..
+                }) = &run
+                {
+                    if let Some(hosts) = hosts {
+                        self.accounts
+                            .retain(|account| hosts.iter().any(|host| account.is_on(host)));
+                    }
+                    let run = run.as_ref().expect("matched above");
+                    for account in &mut self.accounts {
+                        account.attempts.record(run, *requested_at);
+                    }
+                    self.attempts.record(run, *requested_at);
+                }
                 for account in &mut self.accounts {
                     account.refreshing = false;
                 }
@@ -386,8 +553,8 @@ impl ReviewQueue {
     /// has is another account: the first release shows the active account of each host only,
     /// so it takes the place of the one before.
     fn account(&mut self, host: &str, login: Option<&str>) -> &mut Account {
-        let refreshing = self.inflight.is_some();
-        let at = match self.accounts.iter().position(|a| a.host == host) {
+        let refreshing = self.inflight.as_ref().is_some_and(InFlight::is_network);
+        let at = match self.accounts.iter().position(|a| a.is_on(host)) {
             Some(at) => at,
             None => {
                 self.accounts.push(Account::new(host, None));
@@ -398,7 +565,7 @@ impl ReviewQueue {
         if let Some(login) = login {
             match &account.login {
                 Some(known) if known == login => {}
-                Some(_) => *account = Account::new(host, Some(login.to_string())),
+                Some(_) => *account = Account::new(&account.host, Some(login.to_string())),
                 None => account.login = Some(login.to_string()),
             }
         }
@@ -406,20 +573,47 @@ impl ReviewQueue {
         account
     }
 
-    /// The rows of `view`, sorted by its `sort:`. A row the query answers `No` for is left
-    /// out; one it cannot answer for is kept and marked `uncertain`.
-    pub fn rows(&self, view: &ViewQuery) -> Vec<VisibleRow<'_>> {
-        let Some(source) = SourceKey::of(view) else {
-            return Vec::new();
-        };
+    /// The rows of `view`, narrowed by the ad hoc `filter` when there is one, sorted by the
+    /// filter's `sort:` when it names one and by the view's otherwise. A row either query
+    /// answers `No` for is left out; one that is kept although a query cannot answer for it is
+    /// marked `uncertain`. The filter is evaluated in memory: it never asks a host, and its
+    /// own source, if it names one, is not read.
+    pub fn rows(&self, view: &ViewQuery, filter: Option<&ViewQuery>) -> Vec<VisibleRow<'_>> {
+        let mut rows = self.visible(view, filter).unwrap_or_default();
+        let (key, descending) = filter
+            .and_then(ViewQuery::named_sort)
+            .unwrap_or(view.sort());
+        rows.sort_by(|a, b| compare(&a.row.item, &b.row.item, key, descending));
+        rows
+    }
+
+    /// How many rows [`Self::rows`] gives; `None` while the view's listing was never fetched.
+    pub fn count(&self, view: &ViewQuery, filter: Option<&ViewQuery>) -> Option<usize> {
+        self.visible(view, filter).map(|rows| rows.len())
+    }
+
+    /// The rows of `view` and `filter`, unsorted; `None` while no account has the listing.
+    fn visible(&self, view: &ViewQuery, filter: Option<&ViewQuery>) -> Option<Vec<VisibleRow<'_>>> {
+        let source = SourceKey::of(view)?;
         let mut rows = Vec::new();
+        let mut any = false;
         for account in &self.accounts {
             let Some(listing) = account.listing(&source) else {
                 continue;
             };
+            any = true;
             let viewer = account.login.as_deref().unwrap_or_default();
             for row in &listing.rows {
-                match view.matches(row, viewer) {
+                let answer = match (view.matches(row, viewer), filter) {
+                    (Tri::No, _) => Tri::No,
+                    (answer, None) => answer,
+                    (answer, Some(filter)) => match (answer, filter.matches(row, viewer)) {
+                        (_, Tri::No) => Tri::No,
+                        (Tri::Yes, Tri::Yes) => Tri::Yes,
+                        _ => Tri::Unknown,
+                    },
+                };
+                match answer {
                     Tri::No => {}
                     Tri::Yes => rows.push(VisibleRow {
                         row,
@@ -432,18 +626,7 @@ impl ReviewQueue {
                 }
             }
         }
-        let (key, descending) = view.sort();
-        rows.sort_by(|a, b| compare(&a.row.item, &b.row.item, key, descending));
-        rows
-    }
-
-    /// How many rows `view` has; `None` while its listing was never fetched.
-    pub fn count(&self, view: &ViewQuery) -> Option<usize> {
-        let source = SourceKey::of(view)?;
-        self.accounts
-            .iter()
-            .any(|account| account.listing(&source).is_some())
-            .then(|| self.rows(view).len())
+        any.then_some(rows)
     }
 
     /// What each account's header says for `view`.
@@ -458,6 +641,7 @@ impl ReviewQueue {
                     login: account.login.clone(),
                     fetched_at: listing.map(|listing| listing.fetched_at),
                     refreshing: account.refreshing,
+                    listed: listing.map_or(0, |listing| listing.rows.len()),
                     truncated: listing.is_some_and(|listing| listing.truncated),
                     error: account.error.as_ref().map(|(_, error)| error.clone()),
                 }
@@ -471,7 +655,7 @@ impl ReviewQueue {
     pub fn status_line(&self, view: &ViewQuery, clock: &Clock) -> String {
         let accounts = self.accounts(view);
         if accounts.is_empty() {
-            return if self.inflight.is_some() {
+            return if self.inflight.as_ref().is_some_and(InFlight::is_network) {
                 "refreshing…".to_string()
             } else {
                 "not updated yet".to_string()
@@ -493,13 +677,26 @@ impl ReviewQueue {
     }
 }
 
+/// Takes what `update` knows into `fact`; a fact it does not know leaves the one known
+/// before. Returns whether `fact` changed.
+fn learn<T: Clone + PartialEq>(fact: &mut Known<T>, update: &Known<T>) -> bool {
+    if *update == Known::Unknown || fact == update {
+        return false;
+    }
+    *fact = update.clone();
+    true
+}
+
+/// Whether two keys name the same pull request: a host name is the same in any case.
+fn same_pull_request(a: &QueueItemKey, b: &QueueItemKey) -> bool {
+    a.number == b.number && a.repo_path == b.repo_path && a.host.eq_ignore_ascii_case(&b.host)
+}
+
 /// Gives the rows of `listing` the enrichment and local facts the same rows had in any listing
 /// of `account`, where the host did not send new ones.
 fn carry_over(account: &Account, listing: &mut Listing) {
     let known: HashMap<&QueueItemKey, &QueueRow> = account
-        .involvement
-        .iter()
-        .chain(account.searches.values())
+        .listings()
         .flat_map(|listing| &listing.rows)
         .map(|row| (&row.item.key, row))
         .collect();
@@ -575,7 +772,7 @@ fn account_line(account: &AccountStatus, clock: &Clock) -> String {
         (None, None) => parts.push("not updated yet".to_string()),
     }
     if account.truncated {
-        parts.push(format!("first {LIST_CAP} shown"));
+        parts.push(format!("{} listed, the host has more", account.listed));
     }
     parts.join(" · ")
 }
@@ -586,10 +783,11 @@ fn error_text(error: &ProviderError, clock: &Clock) -> String {
     if error.kind == ProviderErrorKind::RateLimited {
         let host = host_name(error);
         return match error.retry_at {
-            Some(at) => format!(
+            Some(at) if at > clock.now() => format!(
                 "{host}'s request limit is used up until {}",
                 clock.time_of_day(at)
             ),
+            Some(_) => format!("{host}'s request limit was used up"),
             None => format!("{host}'s request limit is used up"),
         };
     }
@@ -614,9 +812,10 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
+    use crate::review_queue::local::LocalScan;
     use crate::review_queue::provider::QueueEnrichment;
-    use crate::review_queue::run::QueuePart;
     use crate::review_queue::run::tests::{enrichment, item};
+    use crate::review_queue::run::{QueuePart, ReviewQueueRun};
     use crate::review_queue::{CiRollup, DiffSize, LocalFacts, ThreadCount};
 
     const FRESH: Duration = Duration::from_secs(30 * 60);
@@ -799,7 +998,7 @@ mod tests {
             ),
             at(0)
         ));
-        assert_eq!(queue.count(&involvement), None);
+        assert_eq!(queue.count(&involvement, None), None);
         assert!(queue.apply(
             new.seq,
             listed(
@@ -809,11 +1008,11 @@ mod tests {
             ),
             at(0)
         ));
-        assert_eq!(numbers(&queue.rows(&involvement)), [2]);
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [2]);
         // Nor does a finished run take events.
         queue.apply(new.seq, QueueEvent::Finished, at(0));
         assert!(!queue.apply(new.seq, listed("github.com", None, Vec::new()), at(0)));
-        assert_eq!(numbers(&queue.rows(&involvement)), [2]);
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [2]);
     }
 
     #[test]
@@ -834,7 +1033,7 @@ mod tests {
         );
         queue.apply(request.seq, QueueEvent::Finished, at(40));
 
-        assert_eq!(numbers(&queue.rows(&involvement)), [1]);
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [1]);
         let status = &queue.accounts(&involvement)[0];
         assert_eq!(
             status.error.as_ref().unwrap().kind,
@@ -846,8 +1045,13 @@ mod tests {
             "GitHub's request limit is used up until 11:00 · showing rows from 42m ago"
         );
 
+        // The failed attempt counts as one: not asked again before `refresh_after` is over.
+        assert_eq!(
+            queue.refresh_request(&involvement, at(61), FRESH, false),
+            None
+        );
         let request = queue
-            .refresh_request(&involvement, at(61), FRESH, false)
+            .refresh_request(&involvement, at(71), FRESH, false)
             .unwrap();
         queue.apply(
             request.seq,
@@ -856,13 +1060,13 @@ mod tests {
                 None,
                 vec![requested("github.com", "acme/app", 3)],
             ),
-            at(61),
+            at(71),
         );
-        queue.apply(request.seq, QueueEvent::Finished, at(61));
+        queue.apply(request.seq, QueueEvent::Finished, at(71));
         assert_eq!(queue.accounts(&involvement)[0].error, None);
-        assert_eq!(numbers(&queue.rows(&involvement)), [3]);
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [3]);
         assert_eq!(
-            queue.status_line(&involvement, &Clock::fixed(at(65))),
+            queue.status_line(&involvement, &Clock::fixed(at(75))),
             "updated 4m ago"
         );
     }
@@ -894,8 +1098,8 @@ mod tests {
             queue.status_line(&involvement, &Clock::fixed(at(1))),
             "GitHub could not be reached. Check your connection and try again"
         );
-        assert_eq!(queue.count(&involvement), None);
-        assert_eq!(queue.count(&mine), Some(0));
+        assert_eq!(queue.count(&involvement, None), None);
+        assert_eq!(queue.count(&mine, None), Some(0));
     }
 
     #[test]
@@ -924,26 +1128,29 @@ mod tests {
         let queue = filled(vec![a, b, c]);
 
         let resolved = view("review-requested:@me threads:resolved");
-        let rows = queue.rows(&resolved);
+        let rows = queue.rows(&resolved, None);
         assert_eq!(numbers(&rows), [3, 1]);
         assert_eq!(
             rows.iter().map(|row| row.uncertain).collect::<Vec<_>>(),
             [true, false]
         );
-        assert_eq!(queue.count(&resolved), Some(2));
+        assert_eq!(queue.count(&resolved, None), Some(2));
 
-        assert_eq!(numbers(&queue.rows(&view("in:queue"))), [3, 2, 1]);
+        assert_eq!(numbers(&queue.rows(&view("in:queue"), None)), [3, 2, 1]);
         assert_eq!(
-            numbers(&queue.rows(&view("in:queue sort:updated-asc"))),
-            [1, 2, 3]
-        );
-        assert_eq!(numbers(&queue.rows(&view("in:queue sort:size"))), [2, 1, 3]);
-        assert_eq!(
-            numbers(&queue.rows(&view("in:queue sort:size-asc"))),
+            numbers(&queue.rows(&view("in:queue sort:updated-asc"), None)),
             [1, 2, 3]
         );
         assert_eq!(
-            numbers(&queue.rows(&view("in:queue sort:repo-asc"))),
+            numbers(&queue.rows(&view("in:queue sort:size"), None)),
+            [2, 1, 3]
+        );
+        assert_eq!(
+            numbers(&queue.rows(&view("in:queue sort:size-asc"), None)),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            numbers(&queue.rows(&view("in:queue sort:repo-asc"), None)),
             [2, 3, 1]
         );
     }
@@ -1001,14 +1208,15 @@ mod tests {
         let request = queue
             .refresh_request(&involvement, at(80), FRESH, false)
             .unwrap();
+        let two_key = two.key.clone();
         queue.apply(
             request.seq,
             listed("github.com", None, vec![one.clone(), two]),
             at(80),
         );
-        let rows = queue.rows(&involvement);
+        let rows = queue.rows(&involvement, None);
         let first = rows.iter().find(|row| row.row.item.key == one.key).unwrap();
-        assert_eq!(first.row.local, Known::Known(facts));
+        assert_eq!(first.row.local, Known::Known(facts.clone()));
         assert_eq!(first.row.item.threads, enrichment(2).threads);
         assert_eq!(first.row.item.ci, Known::Known(CiRollup::Passing));
         let second = rows.iter().find(|row| row.row.item.key != one.key).unwrap();
@@ -1028,9 +1236,29 @@ mod tests {
             },
             at(80),
         );
-        let rows = queue.rows(&involvement);
+        let rows = queue.rows(&involvement, None);
         let first = rows.iter().find(|row| row.row.item.key == one.key).unwrap();
         assert_eq!(first.row.item.ci, Known::Known(CiRollup::Failing));
+        // A count the enrichment did not know is not forgotten.
+        assert_eq!(first.row.item.threads, enrichment(2).threads);
+
+        // Local facts find their row whatever the case of the host's name.
+        let mut key = two_key.clone();
+        key.host = "GitHub.com".to_string();
+        let facts = LocalFacts {
+            open_comments: 4,
+            ..facts
+        };
+        assert!(queue.apply(
+            request.seq,
+            QueueEvent::Local {
+                updates: vec![(key, facts.clone())],
+            },
+            at(80)
+        ));
+        let rows = queue.rows(&involvement, None);
+        let second = rows.iter().find(|row| row.row.item.key == two_key).unwrap();
+        assert_eq!(second.row.local, Known::Known(facts));
     }
 
     #[test]
@@ -1052,7 +1280,7 @@ mod tests {
             at(1),
         );
         queue.apply(request.seq, QueueEvent::Finished, at(1));
-        let rows = queue.rows(&view("author:@me why:team"));
+        let rows = queue.rows(&view("author:@me why:team"), None);
         // `author:@me` fails for both (the author is maria); the flags are what matter here.
         assert!(rows.is_empty());
         let search = &queue.accounts[0].searches["author:@me why:team"];
@@ -1075,7 +1303,7 @@ mod tests {
             ),
             at(2),
         );
-        assert_eq!(numbers(&queue.rows(&team)), [1]);
+        assert_eq!(numbers(&queue.rows(&team, None)), [1]);
     }
 
     #[test]
@@ -1104,7 +1332,7 @@ mod tests {
             at(0),
         );
         queue.apply(request.seq, QueueEvent::Finished, at(0));
-        assert_eq!(numbers(&queue.rows(&involvement)), [2, 1]);
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [2, 1]);
 
         let request = queue
             .refresh_request(&involvement, at(31), FRESH, false)
@@ -1133,7 +1361,7 @@ mod tests {
             at(31),
         );
         queue.apply(request.seq, QueueEvent::Finished, at(31));
-        assert_eq!(numbers(&queue.rows(&involvement)), [3, 2]);
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [3, 2]);
         assert_eq!(
             queue.status_line(&involvement, &Clock::fixed(at(33))),
             "github.com: updated 2m ago · github.example.com: GitHub could not be reached · \
@@ -1156,7 +1384,7 @@ mod tests {
             },
             at(31),
         );
-        assert_eq!(queue.count(&involvement), None);
+        assert_eq!(queue.count(&involvement, None), None);
         let status = &queue.accounts(&involvement)[0];
         assert_eq!(status.login.as_deref(), Some("other"));
         assert!(status.refreshing);
@@ -1192,7 +1420,7 @@ mod tests {
         queue.apply(request.seq, QueueEvent::Finished, at(0));
         assert_eq!(
             queue.status_line(&involvement, &Clock::fixed(at(4))),
-            "updated 4m ago · first 200 shown"
+            "updated 4m ago · 1 listed, the host has more"
         );
         assert!(queue.accounts(&involvement)[0].truncated);
 
@@ -1209,7 +1437,309 @@ mod tests {
         assert_eq!(
             queue.status_line(&involvement, &Clock::fixed(at(41))),
             "GitHub's request limit is used up until Thu 10 Dec 11:00 · showing rows from 41m \
-             ago · first 200 shown"
+             ago · 1 listed, the host has more"
         );
+        // Once that time has passed, the line no longer names it.
+        assert_eq!(
+            queue.status_line(&involvement, &Clock::fixed(at(60 * 26))),
+            "GitHub's request limit was used up · showing rows from Dec 9 · 1 listed, the \
+             host has more"
+        );
+    }
+
+    fn unreachable(host: &str) -> ProviderError {
+        ProviderError {
+            provider: "github".to_string(),
+            host: Some(host.to_string()),
+            kind: ProviderErrorKind::Unreachable,
+            retry_at: None,
+            message: "GitHub could not be reached.".to_string(),
+        }
+    }
+
+    fn hosts(names: &[&str]) -> QueueEvent {
+        QueueEvent::Hosts {
+            hosts: names.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_host_that_failed_is_not_asked_again_before_refresh_after() {
+        let involvement = view("review-requested:@me");
+        let mut queue = ReviewQueue::default();
+        let request = queue
+            .refresh_request(&involvement, at(0), FRESH, false)
+            .unwrap();
+        for event in [
+            hosts(&["github.com", "github.example.com"]),
+            listed(
+                "github.com",
+                None,
+                vec![requested("github.com", "acme/app", 1)],
+            ),
+            failed("github.example.com", unreachable("github.example.com")),
+            QueueEvent::Finished,
+        ] {
+            queue.apply(request.seq, event, at(0));
+        }
+        // The account that failed has no listing, but it was asked: the view is fresh.
+        assert_eq!(
+            queue.refresh_request(&involvement, at(29), FRESH, false),
+            None
+        );
+        assert!(
+            queue
+                .refresh_request(&involvement, at(29), FRESH, true)
+                .is_some()
+        );
+        queue.cancel_refresh();
+        // A cancelled run is no attempt: what counts is still the run at `at(0)`.
+        assert!(
+            queue
+                .refresh_request(&involvement, at(30), FRESH, false)
+                .is_some()
+        );
+        queue.cancel_refresh();
+        // Another source was never asked for.
+        assert!(
+            queue
+                .refresh_request(&view("author:@me"), at(1), FRESH, false)
+                .is_some()
+        );
+
+        // With no host to ask at all, the run that found none counts as well.
+        let mut empty = ReviewQueue::default();
+        let request = empty
+            .refresh_request(&involvement, at(0), FRESH, false)
+            .unwrap();
+        for event in [hosts(&[]), QueueEvent::Finished] {
+            empty.apply(request.seq, event, at(0));
+        }
+        assert_eq!(
+            empty.refresh_request(&involvement, at(10), FRESH, false),
+            None
+        );
+        assert!(
+            empty
+                .refresh_request(&involvement, at(30), FRESH, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_finished_run_drops_the_accounts_of_hosts_it_no_longer_asks() {
+        let involvement = view("review-requested:@me");
+        let mut queue = ReviewQueue::default();
+        let request = queue
+            .refresh_request(&involvement, at(0), FRESH, false)
+            .unwrap();
+        for event in [
+            hosts(&["github.com", "github.example.com"]),
+            listed(
+                "github.com",
+                None,
+                vec![requested("github.com", "acme/app", 1)],
+            ),
+            listed(
+                "github.example.com",
+                None,
+                vec![requested("github.example.com", "corp/app", 2)],
+            ),
+            QueueEvent::Finished,
+        ] {
+            queue.apply(request.seq, event, at(0));
+        }
+        assert_eq!(queue.accounts.len(), 2);
+
+        // A run that ends before it names its hosts drops nothing, nor does a cancelled one.
+        let request = queue
+            .refresh_request(&involvement, at(40), FRESH, false)
+            .unwrap();
+        queue.apply(request.seq, QueueEvent::Finished, at(40));
+        assert_eq!(queue.accounts.len(), 2);
+        let request = queue
+            .refresh_request(&involvement, at(80), FRESH, false)
+            .unwrap();
+        queue.apply(request.seq, hosts(&["github.com"]), at(80));
+        queue.cancel_refresh();
+        assert_eq!(queue.accounts.len(), 2);
+        // A local run drops nothing either.
+        let local = queue.local_request().unwrap();
+        queue.apply(local.seq, QueueEvent::Finished, at(80));
+        assert_eq!(queue.accounts.len(), 2);
+
+        // A host that is asked keeps its account even when it failed; one that is not goes.
+        let request = queue
+            .refresh_request(&involvement, at(120), FRESH, false)
+            .unwrap();
+        for event in [
+            hosts(&["GitHub.com"]),
+            failed("github.com", unreachable("github.com")),
+            QueueEvent::Finished,
+        ] {
+            queue.apply(request.seq, event, at(120));
+        }
+        assert_eq!(numbers(&queue.rows(&involvement, None)), [1]);
+        assert_eq!(
+            queue
+                .accounts(&involvement)
+                .iter()
+                .map(|account| account.host.as_str())
+                .collect::<Vec<_>>(),
+            ["github.com"]
+        );
+    }
+
+    #[test]
+    fn a_superseded_run_hands_on_only_what_is_not_fresh_yet() {
+        let mine = view("author:@me");
+        let theirs = view("author:maria");
+        let involvement = view("review-requested:@me");
+        let mut queue = ReviewQueue::default();
+        queue.refresh_request(&mine, at(0), FRESH, false).unwrap();
+        let both = queue.refresh_request(&theirs, at(0), FRESH, false).unwrap();
+        assert_eq!(both.searches.len(), 2);
+        // The run lists `author:@me` before it is superseded; `author:maria` is not in yet.
+        queue.apply(
+            both.seq,
+            listed("github.com", Some("author:@me"), Vec::new()),
+            at(1),
+        );
+        let next = queue
+            .refresh_request(&involvement, at(2), FRESH, false)
+            .unwrap();
+        assert!(next.involvement);
+        assert_eq!(
+            next.searches
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["author:maria"]
+        );
+    }
+
+    #[test]
+    fn an_ad_hoc_filter_narrows_a_view_in_memory() {
+        let mine = view("author:@me");
+        let mut queue = ReviewQueue::default();
+        let request = queue.refresh_request(&mine, at(0), FRESH, false).unwrap();
+        let rows: Vec<QueueItem> = [
+            ("acme/app", 1, 30),
+            ("acme/lib", 2, 10),
+            ("acme/lib", 3, 20),
+        ]
+        .into_iter()
+        .map(|(repo, number, additions)| {
+            let mut item = item("github.com", repo, number);
+            item.author.login = "niklas".to_string();
+            item.size = Some(DiffSize {
+                additions,
+                deletions: 0,
+                changed_files: 1,
+            });
+            item
+        })
+        .collect();
+        for event in [
+            listed("github.com", Some("author:@me"), rows),
+            QueueEvent::Finished,
+        ] {
+            queue.apply(request.seq, event, at(0));
+        }
+        assert_eq!(numbers(&queue.rows(&mine, None)), [3, 2, 1]);
+
+        let lib = view("repo:acme/lib");
+        assert_eq!(numbers(&queue.rows(&mine, Some(&lib))), [3, 2]);
+        assert_eq!(queue.count(&mine, Some(&lib)), Some(2));
+        // The filter's own sort orders the rows; without one, the view's does.
+        assert_eq!(
+            numbers(&queue.rows(&mine, Some(&view("repo:acme/lib sort:size-asc")))),
+            [2, 3]
+        );
+        // A fact the filter asks about that is not known keeps the row, marked.
+        let resolved = queue.rows(&mine, Some(&view("threads:resolved")));
+        assert_eq!(numbers(&resolved), [3, 2, 1]);
+        assert!(resolved.iter().all(|row| row.uncertain));
+        // A filter never asks for anything, and the view is as fresh as before.
+        assert_eq!(queue.refresh_request(&mine, at(1), FRESH, false), None);
+        // Nothing is counted for a view whose listing was never fetched, filter or not.
+        assert_eq!(queue.count(&view("review-requested:@me"), Some(&lib)), None);
+    }
+
+    #[test]
+    fn retain_views_drops_the_listings_of_views_no_longer_configured() {
+        let mine = view("author:@me");
+        let theirs = view("author:maria");
+        let involvement = view("review-requested:@me");
+        let mut queue = filled(vec![requested("github.com", "acme/app", 1)]);
+        let request = queue.refresh_request(&mine, at(0), FRESH, false).unwrap();
+        let request = queue
+            .refresh_request(&theirs, at(0), FRESH, false)
+            .map_or(request.seq, |both| both.seq);
+        for event in [
+            listed("github.com", Some("author:@me"), Vec::new()),
+            listed("github.com", Some("author:maria"), Vec::new()),
+            QueueEvent::Finished,
+        ] {
+            queue.apply(request, event, at(0));
+        }
+        queue.retain_views(&[&involvement, &mine]);
+        let account = &queue.accounts[0];
+        assert_eq!(account.searches.keys().collect::<Vec<_>>(), ["author:@me"]);
+        assert!(account.involvement.is_some());
+        assert_eq!(queue.count(&theirs, None), None);
+        // The view that comes back is not fresh: it is fetched again.
+        assert_eq!(queue.refresh_request(&mine, at(1), FRESH, false), None);
+        assert!(
+            queue
+                .refresh_request(&theirs, at(1), FRESH, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn local_facts_fill_in_from_a_loaded_snapshot_without_a_provider() {
+        let involvement = view("review-requested:@me");
+        let one = requested("github.com", "acme/app", 1);
+        let two = requested("github.com", "acme/lib", 2);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("review_queue.json");
+        filled(vec![one.clone(), two.clone()]).save(&file).unwrap();
+
+        let mut queue = ReviewQueue::load(&file);
+        assert!(
+            queue
+                .rows(&involvement, None)
+                .iter()
+                .all(|row| row.row.local == Known::Unknown)
+        );
+        let request = queue.local_request().unwrap();
+        assert_eq!(request.keys, [one.key.clone(), two.key.clone()]);
+        // A local run is no refresh.
+        assert!(!queue.accounts(&involvement)[0].refreshing);
+        assert_eq!(
+            queue.status_line(&involvement, &Clock::fixed(at(1))),
+            "updated 1m ago"
+        );
+        let seq = request.seq;
+        let events = ReviewQueueRun::start_local(request, LocalScan::default(), None).wait();
+        for event in events {
+            queue.apply(seq, event, at(1));
+        }
+        assert!(
+            queue
+                .rows(&involvement, None)
+                .iter()
+                .all(|row| matches!(&row.row.local, Known::Known(facts) if facts.clone.is_none()))
+        );
+        // The local run did not count as asking the host.
+        assert!(
+            queue
+                .refresh_request(&involvement, at(31), FRESH, false)
+                .is_some()
+        );
+        // While a network run is on its way there is no local one: it joins its rows itself.
+        assert_eq!(queue.local_request(), None);
+        assert_eq!(ReviewQueue::default().local_request(), None);
     }
 }

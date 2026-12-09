@@ -116,6 +116,14 @@ impl Clock {
         }
     }
 
+    /// The time it is.
+    pub fn now(&self) -> DateTime<Utc> {
+        match self {
+            Self::System => Utc::now(),
+            Self::Fixed { now, .. } => *now,
+        }
+    }
+
     /// [`short`] for this clock.
     pub fn short(&self, at: DateTime<Utc>) -> String {
         match self {

@@ -204,7 +204,7 @@ query = "review-requested:@me size:<200 ci:passing"
 ```
 
 - `enabled` turns the queue on.
-- `refresh_after_minutes` is how old the queue may be when it is opened; opening it older than this refreshes it.
+- `refresh_after_minutes` is how old the queue may be when it is opened; opening it older than this refreshes it. A host that could not be asked (its request limit is used up, the login is refused, it cannot be reached) is not asked again on its own before this time has passed, or before the time it said its limit lifts; a refresh by hand always asks. A host that is no longer configured leaves the queue at the next refresh.
 - `[[review_queue.views]]` are the view tabs, in the order written. A configured view replaces the built-ins; with none configured, the built-ins are *Needs review* (`review-requested:@me`), *Re-review* (`re-review:yes`), *No open threads* (`review-requested:@me threads:resolved`), *Has local drafts* (`in:queue local:drafts`) and *Mine* (`author:@me`).
 - A view with no name, a name used twice, a query that cannot be read (including one that names nothing to fetch), and a `refresh_after_minutes` outside 1 to 1440 are reported at start, each saying to edit `[review_queue]` in `config.toml`. None of them stops a start, and they never block saving other settings.
 - **Reset to Defaults** leaves `[review_queue]` as it is, the way it leaves `[ui.animations]`: Settings does not count it as unsaved and does not wipe it.
@@ -246,9 +246,10 @@ The queue keeps its last listings on disk so it can show them before anything is
 | macOS, Linux | `$XDG_STATE_HOME/glintdiff/review_queue.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/review_queue.json` |
 | Windows | `%LOCALAPPDATA%\glintdiff\review_queue.json` |
 
-- It holds, for each host and login, the listings the queue fetched (the involvement listing and one per custom-search view), when each was fetched, whether it was cut at 200 rows, and the pull requests' fields: titles, authors, labels, sizes, unresolved-thread counts and CI. Titles of private repositories are among them.
+- It holds, for each host and login, the listings the queue fetched (the involvement listing and one per custom-search view), when each was fetched, whether the host had more rows than were listed, and the pull requests' fields: titles, authors, labels, sizes, unresolved-thread counts and CI. Titles of private repositories are among them.
 - It never holds a token, an error, or anything about your clones: local review progress and drafts are read again from each clone's review database, read-only.
 - It is written atomically with owner-only permissions on Unix. A file that is missing, damaged or written by another version reads as an empty queue, and the next refresh writes it again.
+- The listing of a custom-search view that is no longer configured is dropped from it.
 - Turning the queue off (`enabled = false`) deletes it. Deleting it by hand is always safe.
 
 ## Recent repositories state

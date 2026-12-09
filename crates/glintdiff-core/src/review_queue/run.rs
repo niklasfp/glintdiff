@@ -7,28 +7,38 @@
 //! at the next request boundary. It is not a request on the per-repository worker: the queue
 //! belongs to no repository.
 //!
-//! Per host, in this order: [`ReviewQueueProvider::viewer`], then one
-//! [`ReviewQueueProvider::list`] per requested search (at most [`LIST_CAP`] rows each; the
-//! `ReviewRequested` and `Reviewed` listings merge into one involvement listing, in which a
-//! row both found has both flags), then the local join of the listed rows, then
-//! [`ReviewQueueProvider::enrich`] in batches of [`ENRICH_BATCH`] for the rows whose facts are
-//! unknown. Rows are sent ([`QueueEvent::Listed`]) before any enrichment, so they show at once.
-//! A failure in one part or one host is sent as [`QueueEvent::Failed`] and the run goes on with
-//! the rest; [`QueueEvent::Finished`] is always the last event.
+//! Once the providers are built, [`QueueEvent::Hosts`] names the hosts the run asks. Per host,
+//! in this order: [`ReviewQueueProvider::viewer`], then one [`ReviewQueueProvider::list`] per
+//! requested search (at most [`LIST_CAP`] rows each; the `ReviewRequested` and `Reviewed`
+//! listings merge into one involvement listing, in which a row both found has both flags),
+//! then the local join of the listed rows, then [`ReviewQueueProvider::enrich`] in batches of
+//! [`ENRICH_BATCH`] for the rows whose facts are unknown. Rows are sent
+//! ([`QueueEvent::Listed`]) before any enrichment, so they show at once.
+//!
+//! A failure is sent as [`QueueEvent::Failed`]. One that says the host will not answer for now
+//! ([`ends_host`]: a used-up request limit, a refused or missing login, an unreachable host)
+//! ends the host's part of the run: nothing more is asked of it, the rows it already listed
+//! are still joined locally, and the run goes on with the next host. Any other failure leaves
+//! the rest of the host's work to be done. [`QueueEvent::Finished`] is always the last event,
+//! also when the thread panics.
+//!
+//! [`ReviewQueueRun::start_local`] is the same run without a host: the local join of rows the
+//! queue already has (from its snapshot, or after a review was opened), with no provider and
+//! no network.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 
 use crate::error::{CoreError, Result};
 use crate::providers::error::{ProviderError, ProviderErrorKind};
+use crate::review_queue::local::{KnownClones, LocalScan};
 use crate::review_queue::provider::{
     QueueEnrichment, QueueListing, QueueSearch, ReviewQueueProvider,
 };
 use crate::review_queue::query::HostSearch;
-use crate::review_queue::{Known, LocalFacts, QueueItem, QueueItemKey, local};
+use crate::review_queue::{Known, LocalFacts, QueueItem, QueueItemKey};
 use crate::worker::WorkerNotify;
 
 /// The most rows one search lists.
@@ -46,10 +56,15 @@ pub struct QueueRequest {
     pub involvement: bool,
     /// Custom searches to fetch, keyed by the view's query text.
     pub searches: Vec<(String, HostSearch)>,
-    /// The `[github] host` setting, which stands in for a remote's host when a clone's remote
-    /// URL uses an SSH alias. The local join matches clones with it; the caller sets it from
-    /// its configuration.
-    pub host_override: Option<String>,
+}
+
+/// A run of the local join alone, for rows the queue already has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalRequest {
+    /// Tells this run's events from those of an older one.
+    pub seq: u64,
+    /// The rows to look up, each once.
+    pub keys: Vec<QueueItemKey>,
 }
 
 /// The part of a run a failure belongs to.
@@ -67,6 +82,9 @@ pub enum QueuePart {
 /// What a run learned, in the order it learned it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueEvent {
+    /// The hosts this run asks, once their providers are built, before anything about any of
+    /// them. A host that is not among them is no longer one the queue is fetched from.
+    Hosts { hosts: Vec<String> },
     /// The login the host's credentials belong to.
     Viewer { host: String, login: String },
     /// One listing: the involvement listing when `search` is `None`, else the custom search
@@ -87,7 +105,7 @@ pub enum QueueEvent {
     Local {
         updates: Vec<(QueueItemKey, LocalFacts)>,
     },
-    /// One part of one host failed; the run went on with the rest.
+    /// One part of one host failed.
     Failed {
         host: String,
         part: QueuePart,
@@ -100,6 +118,20 @@ pub enum QueueEvent {
 /// The providers of a run, one per host, or why the host's provider could not be built.
 pub type ProviderSlots = Vec<(String, Result<Box<dyn ReviewQueueProvider>>)>;
 
+/// Whether a failure says the host will not answer for now, so nothing more is asked of it in
+/// this run: its request limit is used up, the login is missing, refused or may not do this, or
+/// the host cannot be reached.
+pub fn ends_host(error: &ProviderError) -> bool {
+    matches!(
+        error.kind,
+        ProviderErrorKind::RateLimited
+            | ProviderErrorKind::Unauthenticated
+            | ProviderErrorKind::Unreachable
+            | ProviderErrorKind::NotConfigured
+            | ProviderErrorKind::Forbidden
+    )
+}
+
 /// A run of the Review Queue on a background thread. Dropping it stops the run at the next
 /// request boundary: a request already sent to a host is not interrupted, and nothing is sent
 /// after it.
@@ -108,21 +140,47 @@ pub struct ReviewQueueRun {
     events: mpsc::Receiver<QueueEvent>,
     notify: Arc<OnceLock<WorkerNotify>>,
     stop: Arc<AtomicBool>,
-    /// Whether `Finished` was handed out: a thread that ended without sending it (it
-    /// panicked) still ends the run for the caller.
+    /// Whether `Finished` was handed out: a run whose thread could not even start still ends
+    /// for the caller.
     finished: AtomicBool,
 }
 
 impl ReviewQueueRun {
     /// Starts fetching `request`. `providers` is called on the run's thread, because building
-    /// a provider may run a program (`gh auth token`). `repositories` are the known working
-    /// trees the local join looks for clones in, the most recently opened first. `notify`,
-    /// when given, is called on the thread after each event.
+    /// a provider may run a program (`gh auth token`). `local` says where the local join looks
+    /// for clones. `notify`, when given, is called on the thread after each event.
     pub fn start(
         request: QueueRequest,
         providers: impl FnOnce() -> ProviderSlots + Send + 'static,
-        repositories: Vec<PathBuf>,
+        local: LocalScan,
         notify: Option<WorkerNotify>,
+    ) -> Self {
+        Self::spawn(request.seq, notify, move |out| {
+            run(&request, providers, &local, out);
+        })
+    }
+
+    /// Starts the local join of `request`'s rows: no provider is built and nothing goes over
+    /// the network. Its events are one [`QueueEvent::Local`] and [`QueueEvent::Finished`].
+    pub fn start_local(
+        request: LocalRequest,
+        local: LocalScan,
+        notify: Option<WorkerNotify>,
+    ) -> Self {
+        Self::spawn(request.seq, notify, move |out| {
+            let stopped = || out.stopped();
+            let updates = KnownClones::scan_until(&local, &stopped)
+                .and_then(|clones| clones.join_until(&request.keys, &stopped));
+            if let Some(updates) = updates {
+                out.send(QueueEvent::Local { updates });
+            }
+        })
+    }
+
+    fn spawn(
+        seq: u64,
+        notify: Option<WorkerNotify>,
+        body: impl FnOnce(&Emitter) + Send + 'static,
     ) -> Self {
         let (tx, events) = mpsc::channel();
         let slot = Arc::new(OnceLock::new());
@@ -130,7 +188,6 @@ impl ReviewQueueRun {
             let _ = slot.set(notify);
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let seq = request.seq;
         let out = Emitter {
             tx,
             notify: Arc::clone(&slot),
@@ -140,8 +197,10 @@ impl ReviewQueueRun {
         let _ = thread::Builder::new()
             .name("glintdiff-review-queue".to_string())
             .spawn(move || {
-                run(&request, providers, &repositories, &out);
-                out.send(QueueEvent::Finished);
+                // Sends `Finished` when the body is done, and while unwinding from a panic.
+                let finish = Finish(&out);
+                body(&out);
+                drop(finish);
             });
         Self {
             seq,
@@ -238,201 +297,259 @@ impl Emitter {
         }
         true
     }
+}
 
-    fn failed(&self, host: &str, part: QueuePart, error: ProviderError) -> bool {
-        self.send(QueueEvent::Failed {
-            host: host.to_string(),
-            part,
-            error,
-        })
+/// Sends [`QueueEvent::Finished`] when it is dropped: at the end of the run's thread, however
+/// it ends.
+struct Finish<'a>(&'a Emitter);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        self.0.send(QueueEvent::Finished);
     }
 }
 
-/// Whether to go on with the next host or part, or the run was dropped.
-enum Flow {
-    Continue,
+/// What comes after one step of a host's work.
+enum Step {
+    /// Go on with the host.
+    Go,
+    /// The host will not answer for now: go on with the next one.
+    HostDone,
+    /// The run was dropped.
     Stop,
 }
 
 fn run(
     request: &QueueRequest,
     providers: impl FnOnce() -> ProviderSlots,
-    repositories: &[PathBuf],
+    local: &LocalScan,
     out: &Emitter,
 ) {
     if out.stopped() {
         return;
     }
-    for (host, slot) in providers() {
+    let slots = providers();
+    let hosts = slots.iter().map(|(host, _)| host.clone()).collect();
+    if !out.send(QueueEvent::Hosts { hosts }) {
+        return;
+    }
+    // The known repositories are scanned once, when the first host has rows to join.
+    let mut clones: Option<KnownClones> = None;
+    for (host, slot) in slots {
         if out.stopped() {
             return;
         }
-        let flow = match slot {
-            Ok(provider) => run_host(request, &host, provider.as_ref(), repositories, out),
+        let step = match slot {
+            Ok(provider) => {
+                let mut host_run = HostRun {
+                    request,
+                    host: &host,
+                    provider: provider.as_ref(),
+                    local,
+                    clones: &mut clones,
+                    out,
+                };
+                host_run.run()
+            }
             Err(error) => {
                 let error = provider_error(error, "review-queue", &host);
-                if out.failed(&host, QueuePart::Providers, error) {
-                    Flow::Continue
+                if out.send(QueueEvent::Failed {
+                    host: host.clone(),
+                    part: QueuePart::Providers,
+                    error,
+                }) {
+                    Step::HostDone
                 } else {
-                    Flow::Stop
+                    Step::Stop
                 }
             }
         };
-        if matches!(flow, Flow::Stop) {
+        if matches!(step, Step::Stop) {
             return;
         }
     }
 }
 
-/// Asks `provider` for everything `request` wants from `host`.
-fn run_host(
-    request: &QueueRequest,
-    host: &str,
-    provider: &dyn ReviewQueueProvider,
-    repositories: &[PathBuf],
-    out: &Emitter,
-) -> Flow {
-    let name = provider.provider_name();
-    let failed = |part, error| {
-        if out.failed(host, part, provider_error(error, name, host)) {
-            Flow::Continue
-        } else {
-            Flow::Stop
-        }
-    };
-    let login = match provider.viewer() {
-        Ok(login) => login,
-        Err(error) => return failed(QueuePart::Viewer, error),
-    };
-    if !out.send(QueueEvent::Viewer {
-        host: host.to_string(),
-        login: login.clone(),
-    }) {
-        return Flow::Stop;
-    }
-
-    // Every row this host listed, once, in the order first listed.
-    let mut listed: Vec<QueueItem> = Vec::new();
-    let mut seen: HashSet<QueueItemKey> = HashSet::new();
-    let mut note = |items: &[QueueItem]| {
-        for item in items {
-            if seen.insert(item.key.clone()) {
-                listed.push(item.clone());
-            }
-        }
-    };
-
-    if request.involvement {
-        // Half an involvement listing is none: after a failed half the other is not asked for.
-        let merged = match list(provider, &QueueSearch::ReviewRequested, out) {
-            None => return Flow::Stop,
-            Some(Err(error)) => Err(error),
-            Some(Ok(requested)) => match list(provider, &QueueSearch::Reviewed, out) {
-                None => return Flow::Stop,
-                Some(Err(error)) => Err(error),
-                Some(Ok(reviewed)) => Ok(merge_involvement(requested, reviewed)),
-            },
-        };
-        match merged {
-            Ok(listing) => {
-                note(&listing.items);
-                if !out.send(QueueEvent::Listed {
-                    host: host.to_string(),
-                    login: login.clone(),
-                    search: None,
-                    items: listing.items,
-                    truncated: listing.truncated,
-                }) {
-                    return Flow::Stop;
-                }
-            }
-            Err(error) => {
-                if let Flow::Stop = failed(QueuePart::List, error) {
-                    return Flow::Stop;
-                }
-            }
-        }
-    }
-
-    for (text, search) in &request.searches {
-        let answer = match list(provider, &QueueSearch::Custom(search.clone()), out) {
-            None => return Flow::Stop,
-            Some(answer) => answer,
-        };
-        match answer {
-            Ok(listing) => {
-                let items = dedupe(listing.items);
-                note(&items);
-                if !out.send(QueueEvent::Listed {
-                    host: host.to_string(),
-                    login: login.clone(),
-                    search: Some(text.clone()),
-                    items,
-                    truncated: listing.truncated,
-                }) {
-                    return Flow::Stop;
-                }
-            }
-            Err(error) => {
-                if let Flow::Stop = failed(QueuePart::List, error) {
-                    return Flow::Stop;
-                }
-            }
-        }
-    }
-
-    if listed.is_empty() {
-        return Flow::Continue;
-    }
-    if out.stopped() {
-        return Flow::Stop;
-    }
-    let keys: Vec<QueueItemKey> = listed.iter().map(|item| item.key.clone()).collect();
-    let updates = local::join(&keys, repositories, request.host_override.as_deref());
-    if !out.send(QueueEvent::Local { updates }) {
-        return Flow::Stop;
-    }
-
-    let mut asked = HashSet::new();
-    let unknown: Vec<String> = listed
-        .iter()
-        .filter(|item| item.threads == Known::Unknown || item.ci == Known::Unknown)
-        .filter(|item| !item.node_id.is_empty() && asked.insert(item.node_id.clone()))
-        .map(|item| item.node_id.clone())
-        .collect();
-    for batch in unknown.chunks(ENRICH_BATCH) {
-        if out.stopped() {
-            return Flow::Stop;
-        }
-        match provider.enrich(batch) {
-            Ok(updates) => {
-                if !out.send(QueueEvent::Enriched {
-                    host: host.to_string(),
-                    updates,
-                }) {
-                    return Flow::Stop;
-                }
-            }
-            Err(error) => {
-                if let Flow::Stop = failed(QueuePart::Enrich, error) {
-                    return Flow::Stop;
-                }
-            }
-        }
-    }
-    Flow::Continue
+/// Everything a run asks of one host.
+struct HostRun<'a> {
+    request: &'a QueueRequest,
+    host: &'a str,
+    provider: &'a dyn ReviewQueueProvider,
+    local: &'a LocalScan,
+    clones: &'a mut Option<KnownClones>,
+    out: &'a Emitter,
 }
 
-/// One listing, unless the run was dropped before it was asked for.
-fn list(
-    provider: &dyn ReviewQueueProvider,
-    search: &QueueSearch,
-    out: &Emitter,
-) -> Option<Result<QueueListing>> {
-    if out.stopped() {
-        return None;
+impl HostRun<'_> {
+    /// Sends a failure of `part`, and says what comes after it.
+    fn failed(&self, part: QueuePart, error: CoreError) -> Step {
+        let error = provider_error(error, self.provider.provider_name(), self.host);
+        let done = ends_host(&error);
+        if !self.out.send(QueueEvent::Failed {
+            host: self.host.to_string(),
+            part,
+            error,
+        }) {
+            Step::Stop
+        } else if done {
+            Step::HostDone
+        } else {
+            Step::Go
+        }
     }
-    Some(provider.list(search, LIST_CAP))
+
+    fn listed(&self, login: &str, search: Option<String>, listing: QueueListing) -> bool {
+        self.out.send(QueueEvent::Listed {
+            host: self.host.to_string(),
+            login: login.to_string(),
+            search,
+            items: listing.items,
+            truncated: listing.truncated,
+        })
+    }
+
+    /// One listing, unless the run was dropped before it was asked for.
+    fn list(&self, search: &QueueSearch) -> Option<Result<QueueListing>> {
+        if self.out.stopped() {
+            return None;
+        }
+        Some(self.provider.list(search, LIST_CAP))
+    }
+
+    fn run(&mut self) -> Step {
+        let login = match self.provider.viewer() {
+            Ok(login) => login,
+            Err(error) => {
+                return match self.failed(QueuePart::Viewer, error) {
+                    Step::Stop => Step::Stop,
+                    Step::Go | Step::HostDone => Step::HostDone,
+                };
+            }
+        };
+        if !self.out.send(QueueEvent::Viewer {
+            host: self.host.to_string(),
+            login: login.clone(),
+        }) {
+            return Step::Stop;
+        }
+
+        // Every row this host listed, once, in the order first listed.
+        let mut listed: Vec<QueueItem> = Vec::new();
+        let mut seen: HashSet<QueueItemKey> = HashSet::new();
+        let mut note = |items: &[QueueItem]| {
+            for item in items {
+                if seen.insert(item.key.clone()) {
+                    listed.push(item.clone());
+                }
+            }
+        };
+        let mut host_done = false;
+
+        if self.request.involvement {
+            // Half an involvement listing is none: after a failed half the other is not asked
+            // for.
+            let merged = match self.list(&QueueSearch::ReviewRequested) {
+                None => return Step::Stop,
+                Some(Err(error)) => Err(error),
+                Some(Ok(requested)) => match self.list(&QueueSearch::Reviewed) {
+                    None => return Step::Stop,
+                    Some(Err(error)) => Err(error),
+                    Some(Ok(reviewed)) => Ok(merge_involvement(requested, reviewed)),
+                },
+            };
+            match merged {
+                Ok(listing) => {
+                    note(&listing.items);
+                    if !self.listed(&login, None, listing) {
+                        return Step::Stop;
+                    }
+                }
+                Err(error) => match self.failed(QueuePart::List, error) {
+                    Step::Stop => return Step::Stop,
+                    Step::HostDone => host_done = true,
+                    Step::Go => {}
+                },
+            }
+        }
+
+        if !host_done {
+            for (text, search) in &self.request.searches {
+                match self.list(&QueueSearch::Custom(search.clone())) {
+                    None => return Step::Stop,
+                    Some(Ok(listing)) => {
+                        let listing = QueueListing {
+                            items: dedupe(listing.items),
+                            truncated: listing.truncated,
+                        };
+                        note(&listing.items);
+                        if !self.listed(&login, Some(text.clone()), listing) {
+                            return Step::Stop;
+                        }
+                    }
+                    Some(Err(error)) => match self.failed(QueuePart::List, error) {
+                        Step::Stop => return Step::Stop,
+                        Step::HostDone => {
+                            host_done = true;
+                            break;
+                        }
+                        Step::Go => {}
+                    },
+                }
+            }
+        }
+
+        if listed.is_empty() {
+            return Step::HostDone;
+        }
+        // The local join needs no host: the rows listed before a failure are joined too.
+        let out = self.out;
+        let stopped = || out.stopped();
+        if self.clones.is_none() {
+            *self.clones = KnownClones::scan_until(self.local, &stopped);
+        }
+        let Some(clones) = self.clones.as_ref() else {
+            return Step::Stop;
+        };
+        let keys: Vec<QueueItemKey> = listed.iter().map(|item| item.key.clone()).collect();
+        let Some(updates) = clones.join_until(&keys, &stopped) else {
+            return Step::Stop;
+        };
+        if !self.out.send(QueueEvent::Local { updates }) {
+            return Step::Stop;
+        }
+        if host_done {
+            return Step::HostDone;
+        }
+
+        let mut asked = HashSet::new();
+        let unknown: Vec<String> = listed
+            .iter()
+            .filter(|item| item.threads == Known::Unknown || item.ci == Known::Unknown)
+            .filter(|item| !item.node_id.is_empty() && asked.insert(item.node_id.clone()))
+            .map(|item| item.node_id.clone())
+            .collect();
+        for batch in unknown.chunks(ENRICH_BATCH) {
+            if self.out.stopped() {
+                return Step::Stop;
+            }
+            match self.provider.enrich(batch) {
+                Ok(updates) => {
+                    if !self.out.send(QueueEvent::Enriched {
+                        host: self.host.to_string(),
+                        updates,
+                    }) {
+                        return Step::Stop;
+                    }
+                }
+                Err(error) => match self.failed(QueuePart::Enrich, error) {
+                    Step::Stop => return Step::Stop,
+                    Step::HostDone => return Step::HostDone,
+                    Step::Go => {}
+                },
+            }
+        }
+        Step::HostDone
+    }
 }
 
 /// The involvement listing: the rows a review is requested on, then the rows only reviewed.
@@ -565,9 +682,13 @@ pub(crate) mod tests {
         pub requested: Vec<QueueItem>,
         pub reviewed: Vec<QueueItem>,
         pub custom: Vec<QueueItem>,
+        /// Fail this search with `list_error_kind`.
         pub list_error: Option<QueueSearch>,
-        /// Fail the enrichment batch that asks about this id.
+        pub list_error_kind: ProviderErrorKind,
+        /// Fail the enrichment batch that asks about this id, with `enrich_error_kind`, or
+        /// with an error that is no provider failure when that is `None`.
         pub enrich_fails_for: Option<String>,
+        pub enrich_error_kind: Option<ProviderErrorKind>,
         pub calls: Arc<Mutex<Vec<String>>>,
         /// Hold `list` until the test lets it go.
         pub gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
@@ -584,7 +705,9 @@ pub(crate) mod tests {
                 reviewed: Vec::new(),
                 custom: Vec::new(),
                 list_error: None,
+                list_error_kind: ProviderErrorKind::RateLimited,
                 enrich_fails_for: None,
+                enrich_error_kind: None,
                 calls: Arc::new(Mutex::new(Vec::new())),
                 gate: None,
                 guard: None,
@@ -629,7 +752,7 @@ pub(crate) mod tests {
             self.calls.lock().unwrap().push(name.to_string());
             if self.list_error.as_ref() == Some(search) {
                 return Err(failure(
-                    ProviderErrorKind::RateLimited,
+                    self.list_error_kind,
                     "GitHub's request limit is used up.",
                 ));
             }
@@ -653,7 +776,10 @@ pub(crate) mod tests {
             if let Some(bad) = &self.enrich_fails_for
                 && node_ids.contains(bad)
             {
-                return Err(CoreError::Http("the connection was reset".to_string()));
+                return Err(match self.enrich_error_kind {
+                    Some(kind) => failure(kind, "GitHub could not be reached."),
+                    None => CoreError::Http("the connection was reset".to_string()),
+                });
             }
             Ok(node_ids
                 .iter()
@@ -667,7 +793,6 @@ pub(crate) mod tests {
             seq: 1,
             involvement,
             searches,
-            host_override: None,
         }
     }
 
@@ -685,6 +810,7 @@ pub(crate) mod tests {
 
     fn kind(event: &QueueEvent) -> String {
         match event {
+            QueueEvent::Hosts { hosts } => format!("hosts {}", hosts.join(" ")),
             QueueEvent::Viewer { host, .. } => format!("viewer {host}"),
             QueueEvent::Listed { host, search, .. } => {
                 format!(
@@ -699,6 +825,14 @@ pub(crate) mod tests {
         }
     }
 
+    fn search(text: &str) -> (String, HostSearch) {
+        (text.to_string(), HostSearch { terms: Vec::new() })
+    }
+
+    fn kinds(events: &[QueueEvent]) -> Vec<String> {
+        events.iter().map(kind).collect()
+    }
+
     #[test]
     fn events_of_one_host_arrive_in_order_and_end_with_finished() {
         let mut fake = FakeProvider::new("github.com");
@@ -708,18 +842,17 @@ pub(crate) mod tests {
         fake.reviewed = vec![item("github.com", "acme/app", 30)];
         fake.custom = vec![item("github.com", "acme/lib", 2)];
         let calls = Arc::clone(&fake.calls);
-        let search = HostSearch { terms: Vec::new() };
         let events = ReviewQueueRun::start(
-            request(true, vec![("author:@me".to_string(), search)]),
+            request(true, vec![search("author:@me")]),
             slots(vec![fake]),
-            Vec::new(),
+            LocalScan::default(),
             None,
         )
         .wait();
-        let kinds: Vec<String> = events.iter().map(kind).collect();
         assert_eq!(
-            kinds,
+            kinds(&events),
             [
+                "hosts github.com",
                 "viewer github.com",
                 "listed github.com involvement",
                 "listed github.com author:@me",
@@ -741,7 +874,7 @@ pub(crate) mod tests {
             ]
         );
         // Nothing local: no clone among no repositories.
-        let QueueEvent::Local { updates } = &events[3] else {
+        let QueueEvent::Local { updates } = &events[4] else {
             panic!("{events:?}")
         };
         assert!(updates.iter().all(|(_, facts)| facts.clone.is_none()));
@@ -761,11 +894,11 @@ pub(crate) mod tests {
         let events = ReviewQueueRun::start(
             request(true, Vec::new()),
             slots(vec![fake]),
-            Vec::new(),
+            LocalScan::default(),
             None,
         )
         .wait();
-        let QueueEvent::Listed { items, search, .. } = &events[1] else {
+        let QueueEvent::Listed { items, search, .. } = &events[2] else {
             panic!("{events:?}")
         };
         assert_eq!(search, &None);
@@ -789,23 +922,24 @@ pub(crate) mod tests {
         fake.requested = (1..=15)
             .map(|n| item("github.com", "acme/app", n))
             .collect();
-        fake.enrich_fails_for = Some("PR_acme/app_12".to_string());
+        // The first batch fails with an error that says nothing about the host.
+        fake.enrich_fails_for = Some("PR_acme/app_3".to_string());
         let events = ReviewQueueRun::start(
             request(true, Vec::new()),
             slots(vec![fake]),
-            Vec::new(),
+            LocalScan::default(),
             None,
         )
         .wait();
-        let kinds: Vec<String> = events.iter().map(kind).collect();
         assert_eq!(
-            kinds,
+            kinds(&events),
             [
+                "hosts github.com",
                 "viewer github.com",
                 "listed github.com involvement",
                 "local 15",
-                "enriched github.com 10",
                 "failed github.com Enrich",
+                "enriched github.com 5",
                 "finished",
             ]
         );
@@ -816,6 +950,117 @@ pub(crate) mod tests {
         assert_eq!(error.kind, ProviderErrorKind::Other);
         assert_eq!(error.host.as_deref(), Some("github.com"));
         assert!(error.message.contains("the connection was reset"));
+        let QueueEvent::Enriched { updates, .. } = &events[5] else {
+            panic!()
+        };
+        // The rows of the failed batch stay unknown; the next batch's are enriched.
+        assert!(updates.iter().all(|(id, _)| {
+            let number: u64 = id.rsplit('_').next().unwrap().parse().unwrap();
+            number > 10
+        }));
+    }
+
+    #[test]
+    fn a_host_that_will_not_answer_is_asked_nothing_more() {
+        // A used-up request limit in the middle of the searches: no further search and no
+        // enrichment goes to the host, and the rows it listed are still joined locally.
+        let mut fake = FakeProvider::new("github.com");
+        fake.requested = vec![item("github.com", "acme/app", 1)];
+        fake.list_error = Some(QueueSearch::Custom(HostSearch { terms: Vec::new() }));
+        let calls = Arc::clone(&fake.calls);
+        let mut other = FakeProvider::new("github.example.com");
+        other.requested = vec![item("github.example.com", "corp/app", 1)];
+        let events = ReviewQueueRun::start(
+            request(true, vec![search("author:@me"), search("repo:acme/app")]),
+            slots(vec![fake, other]),
+            LocalScan::default(),
+            None,
+        )
+        .wait();
+        assert_eq!(
+            kinds(&events),
+            [
+                "hosts github.com github.example.com",
+                "viewer github.com",
+                "listed github.com involvement",
+                "failed github.com List",
+                "local 1",
+                // The other host is asked everything.
+                "viewer github.example.com",
+                "listed github.example.com involvement",
+                "listed github.example.com author:@me",
+                "listed github.example.com repo:acme/app",
+                "local 1",
+                "enriched github.example.com 1",
+                "finished",
+            ]
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["viewer", "list:requested", "list:reviewed", "list:custom"]
+        );
+
+        // The same for an enrichment batch: the batches after it are not asked for.
+        let mut fake = FakeProvider::new("github.com");
+        fake.requested = (1..=25)
+            .map(|n| item("github.com", "acme/app", n))
+            .collect();
+        fake.enrich_fails_for = Some("PR_acme/app_1".to_string());
+        fake.enrich_error_kind = Some(ProviderErrorKind::Unreachable);
+        let calls = Arc::clone(&fake.calls);
+        let events = ReviewQueueRun::start(
+            request(true, Vec::new()),
+            slots(vec![fake]),
+            LocalScan::default(),
+            None,
+        )
+        .wait();
+        assert_eq!(
+            kinds(&events)[3..],
+            ["local 25", "failed github.com Enrich", "finished"]
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["viewer", "list:requested", "list:reviewed", "enrich:10"]
+        );
+    }
+
+    #[test]
+    fn a_failure_that_says_nothing_about_the_host_leaves_its_other_searches() {
+        let mut fake = FakeProvider::new("github.com");
+        fake.custom = vec![item("github.com", "acme/app", 1)];
+        fake.list_error = Some(QueueSearch::Reviewed);
+        fake.list_error_kind = ProviderErrorKind::Other;
+        let calls = Arc::clone(&fake.calls);
+        let events = ReviewQueueRun::start(
+            request(true, vec![search("author:@me")]),
+            slots(vec![fake]),
+            LocalScan::default(),
+            None,
+        )
+        .wait();
+        assert_eq!(
+            kinds(&events),
+            [
+                "hosts github.com",
+                "viewer github.com",
+                "failed github.com List",
+                "listed github.com author:@me",
+                "local 1",
+                "enriched github.com 1",
+                "finished",
+            ]
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "viewer",
+                "list:requested",
+                "list:reviewed",
+                "list:custom",
+                "enrich:1"
+            ]
+        );
     }
 
     #[test]
@@ -845,12 +1090,17 @@ pub(crate) mod tests {
                 ),
             ]
         };
-        let events =
-            ReviewQueueRun::start(request(true, Vec::new()), providers, Vec::new(), None).wait();
-        let kinds: Vec<String> = events.iter().map(kind).collect();
+        let events = ReviewQueueRun::start(
+            request(true, Vec::new()),
+            providers,
+            LocalScan::default(),
+            None,
+        )
+        .wait();
         assert_eq!(
-            kinds,
+            kinds(&events),
             [
+                "hosts ghe.invalid github.example.com github.com",
                 "failed ghe.invalid Providers",
                 "viewer github.example.com",
                 "failed github.example.com List",
@@ -863,11 +1113,11 @@ pub(crate) mod tests {
         );
         // Half an involvement listing is none: the reviewed half is not asked for.
         assert_eq!(*down_calls.lock().unwrap(), ["viewer", "list:requested"]);
-        let QueueEvent::Failed { error, .. } = &events[0] else {
+        let QueueEvent::Failed { error, .. } = &events[1] else {
             panic!()
         };
         assert_eq!(error.kind, ProviderErrorKind::Unauthenticated);
-        let QueueEvent::Failed { error, .. } = &events[2] else {
+        let QueueEvent::Failed { error, .. } = &events[3] else {
             panic!()
         };
         assert_eq!(error.kind, ProviderErrorKind::RateLimited);
@@ -881,12 +1131,14 @@ pub(crate) mod tests {
         let events = ReviewQueueRun::start(
             request(true, Vec::new()),
             slots(vec![fake]),
-            Vec::new(),
+            LocalScan::default(),
             None,
         )
         .wait();
-        let kinds: Vec<String> = events.iter().map(kind).collect();
-        assert_eq!(kinds, ["failed github.com Viewer", "finished"]);
+        assert_eq!(
+            kinds(&events),
+            ["hosts github.com", "failed github.com Viewer", "finished"]
+        );
         assert_eq!(*calls.lock().unwrap(), ["viewer"]);
     }
 
@@ -905,7 +1157,7 @@ pub(crate) mod tests {
                 ..request(true, Vec::new())
             },
             slots(vec![fake]),
-            Vec::new(),
+            LocalScan::default(),
             Some(notify),
         );
         assert_eq!(run.seq(), 7);
@@ -920,6 +1172,35 @@ pub(crate) mod tests {
             .unwrap();
         assert!(listed < enriched);
         assert_eq!(woken.load(Ordering::Relaxed), events.len());
+    }
+
+    #[test]
+    fn a_local_run_joins_without_a_provider() {
+        let keys = vec![
+            item("github.com", "acme/app", 1).key,
+            item("github.com", "acme/lib", 2).key,
+        ];
+        let run = ReviewQueueRun::start_local(
+            LocalRequest {
+                seq: 3,
+                keys: keys.clone(),
+            },
+            LocalScan::default(),
+            None,
+        );
+        assert_eq!(run.seq(), 3);
+        let events = run.wait();
+        assert_eq!(kinds(&events), ["local 2", "finished"]);
+        let QueueEvent::Local { updates } = &events[0] else {
+            panic!()
+        };
+        assert_eq!(
+            updates
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>(),
+            keys
+        );
     }
 
     #[test]
@@ -940,16 +1221,14 @@ pub(crate) mod tests {
         let run = ReviewQueueRun::start(
             request(true, Vec::new()),
             providers,
-            Vec::new(),
+            LocalScan::default(),
             Some(notify),
         );
-        // The viewer is told; the listing blocks.
+        // The hosts and the viewer are told; the listing blocks.
+        woken.recv_timeout(Duration::from_secs(10)).unwrap();
         woken.recv_timeout(Duration::from_secs(10)).unwrap();
         let first = run.poll();
-        assert_eq!(
-            first.iter().map(kind).collect::<Vec<_>>(),
-            ["viewer github.com"]
-        );
+        assert_eq!(kinds(&first), ["hosts github.com", "viewer github.com"]);
         drop(run);
         {
             let (open, wake) = &*gate;
@@ -968,10 +1247,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_run_whose_thread_ended_without_finishing_still_finishes() {
+    fn a_run_whose_thread_panics_still_finishes_and_wakes_the_caller() {
         let providers = || -> ProviderSlots { panic!("a provider that cannot be built") };
-        let run = ReviewQueueRun::start(request(true, Vec::new()), providers, Vec::new(), None);
-        let events = run.wait();
-        assert_eq!(events, [QueueEvent::Finished]);
+        let (tx, woken) = mpsc::channel();
+        let notify: WorkerNotify = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let run = ReviewQueueRun::start(
+            request(true, Vec::new()),
+            providers,
+            LocalScan::default(),
+            Some(notify),
+        );
+        woken.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(run.wait(), [QueueEvent::Finished]);
     }
 }

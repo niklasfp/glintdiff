@@ -19,6 +19,8 @@ pub struct ViewQuery {
     text: String,
     terms: Vec<Term>,
     sort: (SortKey, bool),
+    /// The text has a `sort:` term; without one, `sort` is the default.
+    sort_named: bool,
 }
 
 /// A query that could not be parsed, with the byte span of the offending term in the text.
@@ -376,6 +378,11 @@ impl ViewQuery {
         self.sort
     }
 
+    /// The order the text asks for with a `sort:` term, or `None` when it names none.
+    pub fn named_sort(&self) -> Option<(SortKey, bool)> {
+        self.sort_named.then_some(self.sort)
+    }
+
     /// The text the query was parsed from. A custom-search view's listing is kept under it.
     pub fn text(&self) -> &str {
         &self.text
@@ -413,6 +420,7 @@ impl Parser<'_> {
     fn run(&mut self) -> std::result::Result<ViewQuery, QueryError> {
         let mut terms = Vec::new();
         let mut sort = (SortKey::Updated, true);
+        let mut sort_named = false;
         loop {
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
                 self.pos += 1;
@@ -422,13 +430,17 @@ impl Parser<'_> {
             }
             match self.term()? {
                 ParsedTerm::Filter(term) => terms.push(term),
-                ParsedTerm::Sort(chosen) => sort = chosen,
+                ParsedTerm::Sort(chosen) => {
+                    sort = chosen;
+                    sort_named = true;
+                }
             }
         }
         Ok(ViewQuery {
             text: self.text.to_string(),
             terms,
             sort,
+            sort_named,
         })
     }
 
@@ -1066,9 +1078,10 @@ mod tests {
         let default = ViewQuery::parse("").unwrap();
         assert_eq!(default.sort(), (SortKey::Updated, true));
         assert_eq!(
-            ViewQuery::parse("sort:created").unwrap().sort(),
-            (SortKey::Created, true)
+            ViewQuery::parse("sort:created").unwrap().named_sort(),
+            Some((SortKey::Created, true))
         );
+        assert_eq!(default.named_sort(), None);
         assert_eq!(
             ViewQuery::parse("sort:size-asc").unwrap().sort(),
             (SortKey::Size, false)

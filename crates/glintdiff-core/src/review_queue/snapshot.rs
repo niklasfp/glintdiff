@@ -238,12 +238,14 @@ mod tests {
         queue
     }
 
-    /// The accounts as they read back: no local facts, no errors, nothing refreshing.
+    /// The accounts as they read back: no local facts, no errors, no attempts, nothing
+    /// refreshing.
     fn as_kept(queue: &ReviewQueue) -> Vec<Account> {
         let mut accounts = queue.accounts.clone();
         for account in &mut accounts {
             account.error = None;
             account.refreshing = false;
+            account.attempts = Default::default();
             let listings = account
                 .involvement
                 .iter_mut()

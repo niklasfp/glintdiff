@@ -315,22 +315,29 @@ pub fn repository_for(
     repositories
         .iter()
         .find(|path| {
-            if !path.is_dir() {
-                return false;
-            }
-            GitRepository::discover(path).is_ok_and(|git| {
-                let same_workdir = match (
-                    std::fs::canonicalize(path),
-                    std::fs::canonicalize(git.workdir()),
-                ) {
-                    (Ok(listed), Ok(found)) => listed == found,
-                    _ => false,
-                };
-                same_workdir
-                    && match_remote(reference, &hosted_remotes(&git), host_override).is_ok()
+            open_working_tree(path).is_some_and(|git| {
+                match_remote(reference, &hosted_remotes(&git), host_override).is_ok()
             })
         })
         .cloned()
+}
+
+/// The repository whose working tree `path` is itself: not one that `path` merely lies inside
+/// (a listed folder whose `.git` was removed must not match a parent repository). `None` for a
+/// folder that is not there or is no such working tree. Reads; writes nothing.
+pub(crate) fn open_working_tree(path: &Path) -> Option<GitRepository> {
+    if !path.is_dir() {
+        return None;
+    }
+    let git = GitRepository::discover(path).ok()?;
+    let same_workdir = match (
+        std::fs::canonicalize(path),
+        std::fs::canonicalize(git.workdir()),
+    ) {
+        (Ok(listed), Ok(found)) => listed == found,
+        _ => false,
+    };
+    same_workdir.then_some(git)
 }
 
 /// What to say when a reference names a repository that none of the known ones is: which
