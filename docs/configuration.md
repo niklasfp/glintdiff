@@ -191,7 +191,7 @@ Every built-in theme's `comment_border` and `github_border` have at least 3:1 co
 
 ## Review Queue
 
-The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). For now the `[review_queue]` section is edited in `config.toml`; Settings does not show it yet.
+The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). The desktop app shows it on its start page ([Features](features.md#start-page-recent-repositories-and-file-menu-desktop-app)); **Turn on** there saves `enabled = true`. In the desktop app's Settings, **Appearance → Review Queue** has the on/off switch and the refresh interval; the views are edited in `config.toml` for now.
 
 ```toml
 [review_queue]
@@ -203,11 +203,11 @@ name = "Small and green"
 query = "review-requested:@me size:<200 ci:passing"
 ```
 
-- `enabled` turns the queue on.
+- `enabled` turns the queue on. Turning it off in Settings deletes the saved list (`review_queue.json`, see below); a desktop app that starts with the queue off deletes it too.
 - `refresh_after_minutes` is how old the queue may be when it is opened; opening it older than this refreshes it. A host that could not be asked (its request limit is used up, the login is refused, it cannot be reached) is not asked again on its own before this time has passed, or before the time it said its limit lifts; a refresh by hand always asks. A host that is no longer configured leaves the queue at the next refresh.
 - `[[review_queue.views]]` are the view tabs, in the order written. A configured view replaces the built-ins; with none configured, the built-ins are *Needs review* (`review-requested:@me`), *Re-review* (`re-review:yes`), *No open threads* (`review-requested:@me threads:resolved`), *Has local drafts* (`in:queue local:drafts`) and *Mine* (`author:@me`).
 - A view with no name, a name used twice, a query that cannot be read (including one that names nothing to fetch), and a `refresh_after_minutes` outside 1 to 1440 are reported at start, each saying to edit `[review_queue]` in `config.toml`. None of them stops a start, and they never block saving other settings.
-- **Reset to Defaults** leaves `[review_queue]` as it is, the way it leaves `[ui.animations]`: Settings does not count it as unsaved and does not wipe it.
+- In the desktop app, **Reset Section** on Appearance and **Reset to Defaults** turn the queue off and put the refresh interval back to 5 minutes; both leave the views as they are, because Settings does not show them yet. The TUI's Settings has no Review Queue rows yet, and its resets leave all of `[review_queue]` as it is. In the desktop app the interval is chosen from 1, 2, 5, 10, 15, 30, 60, 120, 240, 480 and 1440 minutes; any other value in `config.toml` is kept until the slider is moved.
 
 ### View queries
 

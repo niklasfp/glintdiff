@@ -68,6 +68,11 @@ pub enum SettingId {
     RememberRecent,
     /// Whether the terminal app takes the mouse.
     TerminalMouse,
+    /// Whether the Review Queue is on (`[review_queue] enabled`).
+    ReviewQueueEnabled,
+    /// Minutes before the Review Queue is refreshed again (`[review_queue]
+    /// refresh_after_minutes`).
+    ReviewQueueRefresh,
     Font(FontRole, FontField),
     AnimationMode,
     AnimationSpeed,
@@ -93,11 +98,13 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 19] = [
+const PLAIN_SETTINGS: [SettingId; 21] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
     SettingId::TerminalMouse,
+    SettingId::ReviewQueueEnabled,
+    SettingId::ReviewQueueRefresh,
     SettingId::AnimationMode,
     SettingId::AnimationSpeed,
     SettingId::PanelTransitions,
@@ -122,6 +129,8 @@ impl SettingId {
             | Self::InspectorOpen
             | Self::RememberRecent
             | Self::TerminalMouse
+            | Self::ReviewQueueEnabled
+            | Self::ReviewQueueRefresh
             | Self::Font(..)
             | Self::AnimationMode
             | Self::AnimationSpeed
@@ -153,19 +162,25 @@ impl SettingId {
                 | Self::LandingHighlight
         )
     }
+
+    /// Whether this setting belongs to `[review_queue]`, which the terminal UI does not show yet.
+    pub fn is_review_queue(self) -> bool {
+        matches!(self, Self::ReviewQueueEnabled | Self::ReviewQueueRefresh)
+    }
 }
 
 /// Which settings a Settings dialog shows and can change.
 ///
 /// The desktop app shows every setting ([`Scope::All`]). The terminal UI has no animations and
-/// shows no `[ui.animations]` rows ([`Scope::WithoutAnimations`]), so unseen animation settings
-/// are neither counted as changes nor wiped by section or full resets.
+/// shows no `[ui.animations]` rows, nor yet the `[review_queue]` rows
+/// ([`Scope::WithoutAnimations`]), so settings it does not show are neither counted as changes
+/// nor wiped by section or full resets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Scope {
     /// Every setting in `config.toml` (desktop app).
     #[default]
     All,
-    /// Every setting except `[ui.animations]` (terminal UI).
+    /// Every setting except `[ui.animations]` and `[review_queue]` (terminal UI).
     WithoutAnimations,
 }
 
@@ -174,7 +189,7 @@ impl Scope {
     pub fn includes(self, id: SettingId) -> bool {
         match self {
             Self::All => true,
-            Self::WithoutAnimations => !id.is_animation(),
+            Self::WithoutAnimations => !id.is_animation() && !id.is_review_queue(),
         }
     }
 }
@@ -186,6 +201,8 @@ impl fmt::Display for SettingId {
             Self::InspectorOpen => "ui.inspector_open",
             Self::RememberRecent => "ui.remember_recent_repositories",
             Self::TerminalMouse => "ui.terminal_mouse",
+            Self::ReviewQueueEnabled => "review_queue.enabled",
+            Self::ReviewQueueRefresh => "review_queue.refresh_after_minutes",
             Self::Font(role, field) => {
                 return write!(
                     f,
@@ -739,6 +756,8 @@ impl ChangeTracker {
                 self.reset_to_default(draft, providers, SettingId::InspectorOpen);
                 self.reset_to_default(draft, providers, SettingId::RememberRecent);
                 self.reset_to_default(draft, providers, SettingId::TerminalMouse);
+                self.reset_to_default(draft, providers, SettingId::ReviewQueueEnabled);
+                self.reset_to_default(draft, providers, SettingId::ReviewQueueRefresh);
                 draft.ui.theme_overrides = None;
                 draft.themes.clear();
                 draft.ui.fonts = FontConfig::default();
@@ -762,17 +781,23 @@ impl ChangeTracker {
     }
 
     /// Resets every setting in this tracker's [`Scope`] to its built-in default. Settings
-    /// outside the scope (such as `[ui.animations]` under [`Scope::WithoutAnimations`]) keep
-    /// what `draft` holds, and so does `[review_queue]`, which Settings does not show yet.
+    /// outside the scope (`[ui.animations]` and `[review_queue]` under
+    /// [`Scope::WithoutAnimations`]) keep what `draft` holds, and so do the views of
+    /// `[review_queue]`, which Settings does not show yet.
     pub fn reset_all(&self, draft: &mut AppConfig, providers: &mut ProviderSetups) {
-        let animations = (self.scope == Scope::WithoutAnimations)
-            .then(|| std::mem::take(&mut draft.ui.animations));
-        let review_queue = std::mem::take(&mut draft.review_queue);
+        let unseen = (self.scope == Scope::WithoutAnimations).then(|| {
+            (
+                std::mem::take(&mut draft.ui.animations),
+                std::mem::take(&mut draft.review_queue),
+            )
+        });
+        let views = std::mem::take(&mut draft.review_queue.views);
         *draft = self.default.clone();
-        if let Some(animations) = animations {
+        draft.review_queue.views = views;
+        if let Some((animations, review_queue)) = unseen {
             draft.ui.animations = animations;
+            draft.review_queue = review_queue;
         }
-        draft.review_queue = review_queue;
         *providers = ProviderSetups::from_config(draft);
     }
 
@@ -828,6 +853,10 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
             a.ui.remember_recent_repositories == b.ui.remember_recent_repositories
         }
         SettingId::TerminalMouse => a.ui.terminal_mouse == b.ui.terminal_mouse,
+        SettingId::ReviewQueueEnabled => a.review_queue.enabled == b.review_queue.enabled,
+        SettingId::ReviewQueueRefresh => {
+            a.review_queue.refresh_after_minutes == b.review_queue.refresh_after_minutes
+        }
         SettingId::Font(role, field) => same_font_field(&a.ui.fonts, &b.ui.fonts, role, field),
         SettingId::AnimationMode => anim_a.mode == anim_b.mode,
         SettingId::AnimationSpeed => {
@@ -949,6 +978,10 @@ fn copy_setting(
             draft.ui.remember_recent_repositories = from.ui.remember_recent_repositories;
         }
         SettingId::TerminalMouse => draft.ui.terminal_mouse = from.ui.terminal_mouse,
+        SettingId::ReviewQueueEnabled => draft.review_queue.enabled = from.review_queue.enabled,
+        SettingId::ReviewQueueRefresh => {
+            draft.review_queue.refresh_after_minutes = from.review_queue.refresh_after_minutes;
+        }
         SettingId::Font(role, field) => {
             copy_font_field(&from.ui.fonts, &mut draft.ui.fonts, role, field);
         }
@@ -1020,6 +1053,10 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
         SettingId::InspectorOpen => on_off(config.ui.inspector_open),
         SettingId::RememberRecent => on_off(config.ui.remember_recent_repositories),
         SettingId::TerminalMouse => on_off(config.ui.terminal_mouse),
+        SettingId::ReviewQueueEnabled => on_off(config.review_queue.enabled),
+        SettingId::ReviewQueueRefresh => {
+            format!("{} min", config.review_queue.refresh_after_minutes)
+        }
         SettingId::Font(role, field) => {
             font_settings::field_value_label(&config.ui.fonts, role, field)
         }
@@ -1196,6 +1233,12 @@ mod tests {
             d.ui.remember_recent_repositories = false
         });
         assert_lifecycle(SettingId::TerminalMouse, |d, _| d.ui.terminal_mouse = false);
+        assert_lifecycle(SettingId::ReviewQueueEnabled, |d, _| {
+            d.review_queue.enabled = true
+        });
+        assert_lifecycle(SettingId::ReviewQueueRefresh, |d, _| {
+            d.review_queue.refresh_after_minutes = 30
+        });
         assert_lifecycle(SettingId::SmoothScroll, |d, _| {
             d.ui.animations.smooth_scroll = false
         });
@@ -1688,6 +1731,37 @@ mod tests {
     }
 
     #[test]
+    fn without_animations_scope_ignores_and_preserves_the_review_queue() {
+        let mut saved = AppConfig::default();
+        saved.review_queue.enabled = true;
+        saved.review_queue.refresh_after_minutes = 0;
+        saved.ui.theme = "nord".to_string();
+
+        let tracker = ChangeTracker::with_scope(&saved, &saved, Scope::WithoutAnimations);
+        let mut draft = saved.clone();
+        let mut providers = ProviderSetups::from_config(&draft);
+
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(
+            changes.counts(Section::Appearance),
+            Counts {
+                modified: 1,
+                unsaved: 0
+            }
+        );
+        assert_eq!(
+            changes.state(SettingId::ReviewQueueEnabled),
+            SettingState::Default
+        );
+
+        tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
+        assert_eq!(draft.review_queue, saved.review_queue);
+        tracker.reset_all(&mut draft, &mut providers);
+        assert_eq!(draft.review_queue, saved.review_queue);
+        assert_eq!(draft.ui.theme, "dark");
+    }
+
+    #[test]
     fn without_animations_scope_ignores_and_preserves_animations() {
         let mut saved = AppConfig::default();
         saved.ui.theme = "nord".to_string();
@@ -1773,7 +1847,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_all_preserves_review_queue_settings() {
+    fn reset_all_resets_the_review_queue_switches_and_keeps_its_views() {
         let mut saved = AppConfig::default();
         saved.ui.theme = "nord".to_string();
         saved.review_queue.enabled = true;
@@ -1787,7 +1861,13 @@ mod tests {
 
         tracker.reset_all(&mut draft, &mut providers);
 
-        assert_eq!(draft.review_queue, saved.review_queue);
+        // Settings shows the switch and the interval, not the views yet.
+        assert!(!draft.review_queue.enabled);
+        assert_eq!(
+            draft.review_queue.refresh_after_minutes,
+            AppConfig::default().review_queue.refresh_after_minutes
+        );
+        assert_eq!(draft.review_queue.views, saved.review_queue.views);
         assert_eq!(draft.ui.theme, AppConfig::default().ui.theme);
         assert_eq!(
             draft.diff.context_lines,

@@ -172,7 +172,14 @@ the keyboard:
   or `Backspace` removes the focused recent repository from the list; `o` opens the folder
   picker; `#` opens the pull request prompt; `/` or `⌘K` / `Ctrl+K` opens the command palette;
   `T` cycles the theme; `⌘,` / `Ctrl+,` opens Settings. `Esc` returns to the review when the
-  page was toggled over one.
+  page was toggled over one. While the Review Queue is on, its rows are part of the same
+  cursor, between **Open Pull Request…** and the recent repositories, and `Enter` opens the
+  pull request of a row; `r` refreshes the queue, `[` / `]` choose the view before or after
+  (wrapping around), and `f` goes to its filter line (`Enter` or `Esc` leaves it).
+- **In the Open Pull Request prompt**, while the Review Queue is on, the rows of its first view
+  are offered under the field and narrowed by what is typed; `↓` / `↑` choose one and `Enter`
+  opens it. While no repository is open and a bare number is typed, `↓` / `↑` choose the
+  repository the number is opened in instead.
 
 A key that acts on the cursor line or its hunk does nothing, and the status bar says why, while
 the file in the pane is not the selected one or another version of it has just arrived. `x`,

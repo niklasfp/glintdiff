@@ -1573,7 +1573,7 @@ impl RowLook {
 /// How the long lists size their rows: at once. A growth stack eases a row to a new height
 /// by default (it was made for rows that stream in); here a row has its height in the frame
 /// it is laid out.
-fn rows_land_at_once() -> GrowthSpec {
+pub(crate) fn rows_land_at_once() -> GrowthSpec {
     GrowthSpec {
         spring: Spring::NONE,
         ..GrowthSpec::default()

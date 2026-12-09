@@ -211,7 +211,10 @@ fn main() {
         }
         // Only a real window remembers repositories and updates the native menu bar.
         if !headless {
-            state = state.with_recent_repositories().with_crash_check();
+            state = state
+                .with_recent_repositories()
+                .with_review_queue()
+                .with_crash_check();
             let handle = menu_handle.clone();
             state.set_menu_hook(Box::new(move |items| {
                 let _ = handle.set_menu(items);

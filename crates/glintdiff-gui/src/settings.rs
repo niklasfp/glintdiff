@@ -274,6 +274,23 @@ pub(crate) fn matches_query(query: &str, haystack: &str) -> bool {
 
 const RECENT_KEYWORDS: &str =
     "workspace window remember recent repositories start page open recent list history privacy";
+const QUEUE_KEYWORDS: &str =
+    "workspace home start page review queue pull requests waiting needs review github on off";
+const QUEUE_REFRESH_KEYWORDS: &str =
+    "workspace home start page review queue refresh minutes stale interval github";
+
+/// The steps of the Review Queue's refresh interval slider, in minutes.
+const QUEUE_REFRESH_STEPS: [u32; 11] = [1, 2, 5, 10, 15, 30, 60, 120, 240, 480, 1440];
+
+/// The step of [`QUEUE_REFRESH_STEPS`] nearest to `minutes`.
+fn queue_refresh_step(minutes: u32) -> usize {
+    QUEUE_REFRESH_STEPS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, step)| step.abs_diff(minutes))
+        .map_or(0, |(index, _)| index)
+}
+
 const TERMINAL_MOUSE_KEYWORDS: &str =
     "workspace terminal tui mouse click scroll wheel select text capture";
 const INSPECTOR_KEYWORDS: &str =
@@ -588,6 +605,8 @@ fn section_match_count(
                     (SettingId::InspectorOpen, INSPECTOR_KEYWORDS),
                     (SettingId::RememberRecent, RECENT_KEYWORDS),
                     (SettingId::TerminalMouse, TERMINAL_MOUSE_KEYWORDS),
+                    (SettingId::ReviewQueueEnabled, QUEUE_KEYWORDS),
+                    (SettingId::ReviewQueueRefresh, QUEUE_REFRESH_KEYWORDS),
                     (SettingId::Theme, THEME_KEYWORDS),
                 ]) + fonts::match_count(marks, query)
                     + count(&ANIMATION_ROWS)
@@ -1100,6 +1119,9 @@ fn append_appearance_groups(
     let show_inspector = marks.shows(SettingId::InspectorOpen, query, INSPECTOR_KEYWORDS);
     let show_recent = marks.shows(SettingId::RememberRecent, query, RECENT_KEYWORDS);
     let show_mouse = marks.shows(SettingId::TerminalMouse, query, TERMINAL_MOUSE_KEYWORDS);
+    let show_queue = marks.shows(SettingId::ReviewQueueEnabled, query, QUEUE_KEYWORDS);
+    let show_queue_refresh =
+        marks.shows(SettingId::ReviewQueueRefresh, query, QUEUE_REFRESH_KEYWORDS);
     let show_themes = marks.shows(SettingId::Theme, query, THEME_KEYWORDS);
 
     let mut theme_window_groups = Vec::new();
@@ -1177,6 +1199,70 @@ fn append_appearance_groups(
     }
     if !workspace_rows.is_empty() {
         theme_window_groups.push(settings_group("Workspace", workspace_rows, theme, kit));
+    }
+
+    let mut queue_rows = Vec::new();
+    if show_queue {
+        let sw = Switch::new(s.settings.draft.review_queue.enabled)
+            .label("Review Queue on Home")
+            .hide_label()
+            .on_toggle(|st: &mut AppState| {
+                st.settings.draft.review_queue.enabled = !st.settings.draft.review_queue.enabled;
+            })
+            .build(kit);
+        queue_rows.push(marks.wrap(
+            SettingId::ReviewQueueEnabled,
+            "settings-toggle-review-queue",
+            theme,
+            kit,
+            setting_row(
+                "settings-toggle-review-queue",
+                "Review Queue on Home",
+                "Ask GitHub for the pull requests that involve you; turning off deletes the \
+                 saved list",
+                sw,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if show_queue_refresh {
+        let minutes = s.settings.draft.review_queue.refresh_after_minutes;
+        let slider = Slider::new(
+            "settings-review-queue-refresh-slider",
+            queue_refresh_step(minutes) as f32,
+        )
+        .range(0.0..=(QUEUE_REFRESH_STEPS.len() - 1) as f32)
+        .step(1.0)
+        .width(150.0)
+        .on_change(|st: &mut AppState, val, _dragging| {
+            let at = (val.round().max(0.0) as usize).min(QUEUE_REFRESH_STEPS.len() - 1);
+            st.settings.draft.review_queue.refresh_after_minutes = QUEUE_REFRESH_STEPS[at];
+        })
+        .build(kit);
+        queue_rows.push(
+            marks.wrap(
+                SettingId::ReviewQueueRefresh,
+                "settings-review-queue-refresh",
+                theme,
+                kit,
+                setting_row(
+                    "settings-review-queue-refresh",
+                    "Refresh the queue after",
+                    "Opening Home asks again once the list is this old; r on Home always asks",
+                    row().gap(10.0).center_y().child(slider).child(
+                        text(format!("{minutes} min"))
+                            .font(theme.mono(kit))
+                            .color(theme.ink),
+                    ),
+                    theme,
+                    kit,
+                ),
+            ),
+        );
+    }
+    if !queue_rows.is_empty() {
+        theme_window_groups.push(settings_group("Review Queue", queue_rows, theme, kit));
     }
 
     if show_themes {
