@@ -153,10 +153,7 @@ impl AppState {
             None if self.is_switching_to_pull_request() => Activity::opening_review(reference),
             // A state that shows a fetch without running one (a scene) is at its first step
             // that asks the host.
-            None => match reference.parse::<PullRequestRef>() {
-                Ok(parsed) => OpenStage::LookingUp.activity(&parsed),
-                Err(_) => Activity::fetching_pull_request(reference),
-            },
+            None => glintdiff_core::pull_request::fetch_activity(reference),
         })
     }
 

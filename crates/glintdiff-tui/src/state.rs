@@ -832,7 +832,7 @@ impl AppModel {
             out.push(
                 self.opening_activity
                     .clone()
-                    .unwrap_or_else(|| Activity::fetching_pull_request(reference)),
+                    .unwrap_or_else(|| glintdiff_core::pull_request::fetch_activity(reference)),
             );
         }
         if self.syncing_external {
@@ -3416,6 +3416,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.pending_jump = None;
             model.pending_comment = None;
             model.pending_thread = None;
+            if task == WorkerTask::Open {
+                // The worker has stopped: nothing it was asked for will be answered.
+                model.thread_actions.stopped();
+                model.pattern_import_running = false;
+            }
             if matches!(task, WorkerTask::Sync | WorkerTask::Open) {
                 model.syncing_external = false;
             }

@@ -3562,6 +3562,14 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         }
 
         stack = stack.child(pr_card);
+    } else if s.is_syncing_external() {
+        stack = stack.child(crate::activity_ui::indicator(
+            "pr-sync-activity",
+            &glintdiff_core::activity::Activity::syncing_context(),
+            0,
+            theme,
+            kit,
+        ));
     } else {
         stack = stack.child(
             text("No cached PR for this branch. Press S or click Sync PR & Jira.")

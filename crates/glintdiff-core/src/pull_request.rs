@@ -741,6 +741,16 @@ pub fn fetch_for_review_with(
     })
 }
 
+/// What the indicator says about a fetch of `reference` whose thread it cannot ask (a scene,
+/// a test, a frame before the thread has said anything): at its first step that asks the
+/// host, or plainly fetching when `reference` does not parse.
+pub fn fetch_activity(reference: &str) -> Activity {
+    match reference.parse::<PullRequestRef>() {
+        Ok(parsed) => OpenStage::LookingUp.activity(&parsed),
+        Err(_) => Activity::fetching_pull_request(reference),
+    }
+}
+
 /// A pull request being opened on a background thread, for the "Open pull request" prompt of
 /// both frontends: the UI stays responsive, polls for the result, and can cancel.
 pub struct PullRequestOpening {

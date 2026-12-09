@@ -8,7 +8,6 @@ use ratatui::widgets::{
     Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 
-use glintdiff_core::activity::Activity;
 use glintdiff_core::ast::{SyntaxSpan, SyntaxTokenKind};
 use glintdiff_core::comment_labels::{LabelPick, LabelSet, display_name};
 use glintdiff_core::comment_time::Clock;
@@ -3051,7 +3050,7 @@ fn render_open_pull_request(
             let said = model
                 .opening_activity
                 .clone()
-                .unwrap_or_else(|| Activity::fetching_pull_request(reference))
+                .unwrap_or_else(|| glintdiff_core::pull_request::fetch_activity(reference))
                 .text();
             lines.push(Line::from(vec![
                 Span::styled(
@@ -3064,10 +3063,7 @@ fn render_open_pull_request(
                 ),
             ]));
             lines.push(Line::raw(""));
-            lines.push(Line::styled(
-                " Looking it up at its host and fetching its commits. Esc stops.",
-                muted,
-            ));
+            lines.push(Line::styled(" Esc stops.", muted));
             &[
                 (" Open pull request (", None),
                 ("Esc: stop", Some(Action::Cancel)),

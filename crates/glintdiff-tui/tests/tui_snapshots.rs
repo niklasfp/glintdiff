@@ -6683,7 +6683,7 @@ fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
     let screen = render_to_string(&mut model, 130, 30);
     assert!(screen.contains("Open pull request (Esc: stop)"), "{screen}");
     assert!(
-        screen.contains("⠋ Fetching pull request acme/app#7…"),
+        screen.contains("⠋ Looking up pull request acme/app#7 at its host…"),
         "{screen}"
     );
     // Typing does nothing while it is fetched.
@@ -15346,6 +15346,35 @@ mod activity_indicators {
     }
 
     #[test]
+    fn a_stopped_worker_ends_every_indicator_that_waited_for_it() {
+        let (_dir, mut model) = model();
+        model.syncing_external = true;
+        model.publishing_review = Some(42);
+        model.thread_actions.start(PendingThreadAction {
+            thread_id: "PRRT_1".into(),
+            action: ThreadAction::Resolve,
+        });
+        model.pattern_import_running = true;
+        // A file that failed to load ends none of them.
+        let _ = update(
+            &mut model,
+            Msg::WorkerError {
+                task: WorkerTask::File,
+                message: "unreadable".into(),
+            },
+        );
+        assert_eq!(model.activities().len(), 4);
+        let _ = update(
+            &mut model,
+            Msg::WorkerError {
+                task: WorkerTask::Open,
+                message: "stopped".into(),
+            },
+        );
+        assert!(kinds(&model).is_empty());
+    }
+
+    #[test]
     fn a_sync_shows_in_the_footer_until_it_is_answered_or_fails() {
         let (_dir, mut model) = model();
         assert!(model.activities().is_empty());
@@ -15495,7 +15524,8 @@ mod activity_indicators {
         let _ = update(&mut model, Msg::OverlayConfirm);
         assert_eq!(kinds(&model), [ActivityKind::OpenPullRequest]);
         assert!(
-            render_to_string(&mut model, 140, 30).contains("⠋ Fetching pull request acme/app#128…")
+            render_to_string(&mut model, 140, 30)
+                .contains("⠋ Looking up pull request acme/app#128 at its host…")
         );
 
         // The event loop reads the step from the worker before each frame.

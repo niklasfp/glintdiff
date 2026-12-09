@@ -22165,7 +22165,8 @@ fn a_new_step_of_the_fetch_wakes_the_window_and_shows_in_the_prompt() {
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    // The new step asked the window for a frame, and that frame's poll draws it.
+    // The new step asked the window for a frame, and the poll of that frame says so.
+    assert!(rt.state.poll_open_pull_request());
     rt.frame(1.0 / 60.0);
     assert_eq!(
         activity_label(&rt, OPEN_PR_ACTIVITY_KEY).as_deref(),
@@ -22187,6 +22188,22 @@ fn a_new_step_of_the_fetch_wakes_the_window_and_shows_in_the_prompt() {
     rt.frame(1.0 / 60.0);
     assert_eq!(activity_label(&rt, OPEN_PR_ACTIVITY_KEY), None);
     assert!(rt.state.open_pr.fetching.is_none());
+}
+
+#[test]
+fn the_pr_tab_says_a_sync_is_on_its_way_instead_of_asking_for_one() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = true;
+    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    let mut rt = runtime(state, true);
+    assert_eq!(activity_label(&rt, "pr-sync-activity"), None);
+    rt.update(|s, _| s.mark_external_work_for_scene(true, false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        activity_label(&rt, "pr-sync-activity").as_deref(),
+        Some("Syncing the pull request and its issues…")
+    );
 }
 
 #[test]
