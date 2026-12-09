@@ -16,9 +16,9 @@
 //! ([`QueueEvent::Listed`]) before any enrichment, so they show at once.
 //!
 //! A failure is sent as [`QueueEvent::Failed`]. One that says the host will not answer for now
-//! ([`ends_host`]: a used-up request limit, a refused or missing login, an unreachable host)
-//! ends the host's part of the run: nothing more is asked of it, the rows it already listed
-//! are still joined locally, and the run goes on with the next host. Any other failure leaves
+//! ([`ends_host`]: `RateLimited`, `Unauthenticated`, `Unreachable`, `NotConfigured` or
+//! `Forbidden`) ends the host's part of the run: nothing more is asked of it, the rows it
+//! already listed are still joined locally, and the run goes on with the next host. Any other failure leaves
 //! the rest of the host's work to be done. [`QueueEvent::Finished`] is always the last event,
 //! also when the thread panics.
 //!
@@ -119,8 +119,8 @@ pub enum QueueEvent {
 pub type ProviderSlots = Vec<(String, Result<Box<dyn ReviewQueueProvider>>)>;
 
 /// Whether a failure says the host will not answer for now, so nothing more is asked of it in
-/// this run: its request limit is used up, the login is missing, refused or may not do this, or
-/// the host cannot be reached.
+/// this run: its request limit is used up, the login is missing or refused, the provider is not
+/// configured, the host forbids the request, or the host cannot be reached.
 pub fn ends_host(error: &ProviderError) -> bool {
     matches!(
         error.kind,

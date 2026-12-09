@@ -1,8 +1,9 @@
 //! What the local clones know about listed pull requests, with no network and no writes.
 //!
-//! The known repositories are scanned once per join: each that is the working tree of a
-//! repository itself (the rule [`crate::pull_request::repository_for`] applies) with its hosted
-//! remotes and where its review database is. Then, for each row, the first of them that has the
+//! The known repositories are scanned once per run, the first time it has rows to join: each
+//! that is the working tree of a repository itself (the rule
+//! [`crate::pull_request::repository_for`] applies) with its hosted remotes and where its review
+//! database is. Then, for each row, the first of them that has the
 //! row's repository as a Git remote by the rule of [`match_remote`] is its clone, the matched
 //! remote's name is what the pull request is reviewed under, and [`ReviewStore::glance`] reads
 //! the review of [`PullRequestKey::review_name`] from that clone's database: read-only, never

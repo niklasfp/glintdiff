@@ -30,7 +30,7 @@ use crate::error::Result;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::review_queue::query::{HostSearch, SortKey, Source, Tri, ViewQuery};
 use crate::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
-use crate::review_queue::{Involvement, Known, QueueItem, QueueItemKey, QueueRow};
+use crate::review_queue::{Involvement, Known, LocalFacts, QueueItem, QueueItemKey, QueueRow};
 
 /// What a header says about one account of a view.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,31 +199,15 @@ impl Account {
     }
 }
 
-/// A run that was asked for and has not finished.
+/// A run that asks the hosts, asked for at `requested_at`, that has not finished.
 #[derive(Clone, Debug, PartialEq)]
 struct InFlight {
     seq: u64,
-    kind: RunKind,
+    requested_at: DateTime<Utc>,
+    /// The hosts it said it asks, once it said.
+    hosts: Option<Vec<String>>,
     involvement: bool,
     searches: Vec<(String, HostSearch)>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum RunKind {
-    /// A run that asks the hosts, asked for at `requested_at`. `hosts` are the hosts it said it
-    /// asks, once it said.
-    Network {
-        requested_at: DateTime<Utc>,
-        hosts: Option<Vec<String>>,
-    },
-    /// A local join of the rows the queue holds, without a host.
-    Local,
-}
-
-impl InFlight {
-    fn is_network(&self) -> bool {
-        matches!(self.kind, RunKind::Network { .. })
-    }
 }
 
 /// Which listing a view reads.
@@ -253,6 +237,9 @@ pub struct ReviewQueue {
     /// The `seq` of the last request handed out.
     seq: u64,
     inflight: Option<InFlight>,
+    /// The `seq` of the local run on its way: it runs beside a network run, neither drops the
+    /// other's events.
+    local_seq: Option<u64>,
     /// The attempts of runs that found no account at all: no host configured, or none built.
     attempts: Attempts,
 }
@@ -283,10 +270,11 @@ impl ReviewQueue {
     /// a run that finished, within `refresh_after`, or when a run already fetching it has not
     /// finished. An account whose host said its request limit is used up until a later time
     /// counts as fresh until then. A request asks for the source the view needs, together with
-    /// whatever a run that has not finished was asked for and is not fresh yet: that run's
-    /// events are dropped from now on, and the new one fetches its part again. A local run on
-    /// its way is dropped too, because a network run joins its rows itself. `None` for a view
-    /// whose query names no source.
+    /// everything a network run that has not finished was asked for: that run's events are
+    /// dropped from now on, and the new one fetches all of it again, because a source the old
+    /// run already listed can still be waiting for its local join and enrichment, and a source
+    /// it was forced to fetch stays forced. A local run on its way is left alone. `None` for a
+    /// view whose query names no source.
     pub fn refresh_request(
         &mut self,
         view: &ViewQuery,
@@ -296,32 +284,19 @@ impl ReviewQueue {
     ) -> Option<QueueRequest> {
         let source = SourceKey::of(view)?;
         if !force {
-            let fetching = self.inflight.as_ref().is_some_and(|run| {
-                run.is_network()
-                    && match &source {
-                        SourceKey::Involvement => run.involvement,
-                        SourceKey::Search(text, _) => run.searches.iter().any(|(t, _)| t == text),
-                    }
+            let fetching = self.inflight.as_ref().is_some_and(|run| match &source {
+                SourceKey::Involvement => run.involvement,
+                SourceKey::Search(text, _) => run.searches.iter().any(|(t, _)| t == text),
             });
             if fetching || self.is_fresh(&source, now, refresh_after) {
                 return None;
             }
         }
-        let (mut involvement, mut searches) = match self.inflight.take() {
-            Some(run) if run.is_network() => {
-                let involvement =
-                    run.involvement && !self.is_fresh(&SourceKey::Involvement, now, refresh_after);
-                let searches: Vec<(String, HostSearch)> = run
-                    .searches
-                    .into_iter()
-                    .filter(|(text, search)| {
-                        !self.is_fresh(&SourceKey::Search(text, search.clone()), now, refresh_after)
-                    })
-                    .collect();
-                (involvement, searches)
-            }
-            _ => (false, Vec::new()),
-        };
+        let (mut involvement, mut searches) = self
+            .inflight
+            .take()
+            .map(|run| (run.involvement, run.searches))
+            .unwrap_or_default();
         match source {
             SourceKey::Involvement => involvement = true,
             SourceKey::Search(text, search) => {
@@ -333,10 +308,8 @@ impl ReviewQueue {
         self.seq += 1;
         self.inflight = Some(InFlight {
             seq: self.seq,
-            kind: RunKind::Network {
-                requested_at: now,
-                hosts: None,
-            },
+            requested_at: now,
+            hosts: None,
             involvement,
             searches: searches.clone(),
         });
@@ -353,13 +326,11 @@ impl ReviewQueue {
     /// A local join of every row the queue holds, for the caller to start with
     /// [`super::run::ReviewQueueRun::start_local`]: no provider is built and no host is asked,
     /// so a queue loaded from its snapshot shows its local facts before any refresh. `None`
-    /// while a network run is on its way (it joins its rows itself) or when there are no rows.
-    /// A local run that has not finished is dropped for the new one. It marks nothing as
-    /// refreshing and does not count as an attempt.
+    /// when there are no rows. It runs beside a network run: a network run joins only the rows
+    /// it lists, and neither drops the other's events. A local run that has not finished is
+    /// dropped for the new one; one whose handle is dropped needs no cancelling. It marks
+    /// nothing as refreshing and does not count as an attempt.
     pub fn local_request(&mut self) -> Option<LocalRequest> {
-        if self.inflight.as_ref().is_some_and(InFlight::is_network) {
-            return None;
-        }
         let mut seen = HashSet::new();
         let keys: Vec<QueueItemKey> = self
             .accounts
@@ -373,12 +344,7 @@ impl ReviewQueue {
             return None;
         }
         self.seq += 1;
-        self.inflight = Some(InFlight {
-            seq: self.seq,
-            kind: RunKind::Local,
-            involvement: false,
-            searches: Vec::new(),
-        });
+        self.local_seq = Some(self.seq);
         Some(LocalRequest {
             seq: self.seq,
             keys,
@@ -412,9 +378,9 @@ impl ReviewQueue {
         })
     }
 
-    /// For a caller that drops a run before its [`QueueEvent::Finished`]: the queue stops
-    /// saying it refreshes, and the events of that run are dropped from now on. Nothing counts
-    /// as attempted and no account is dropped.
+    /// For a caller that drops a network run before its [`QueueEvent::Finished`]: the queue
+    /// stops saying it refreshes, and the events of that run are dropped from now on. Nothing
+    /// counts as attempted and no account is dropped. A local run on its way is left alone.
     pub fn cancel_refresh(&mut self) {
         self.inflight = None;
         for account in &mut self.accounts {
@@ -442,14 +408,22 @@ impl ReviewQueue {
     /// Applies an event of the run with `seq`. Events of an older run are dropped. Returns
     /// whether anything a frontend draws changed.
     pub fn apply(&mut self, seq: u64, event: QueueEvent, now: DateTime<Utc>) -> bool {
+        if self.local_seq == Some(seq) {
+            return match event {
+                QueueEvent::Local { updates } => self.learn_local(updates),
+                QueueEvent::Finished => {
+                    self.local_seq = None;
+                    false
+                }
+                _ => false,
+            };
+        }
         let Some(run) = self.inflight.as_mut().filter(|run| run.seq == seq) else {
             return false;
         };
         match event {
             QueueEvent::Hosts { hosts } => {
-                if let RunKind::Network { hosts: asked, .. } = &mut run.kind {
-                    *asked = Some(hosts);
-                }
+                run.hosts = Some(hosts);
                 false
             }
             QueueEvent::Viewer { host, login } => {
@@ -495,51 +469,22 @@ impl ReviewQueue {
                 }
                 changed
             }
-            QueueEvent::Local { updates } => {
-                let mut changed = false;
-                for (key, facts) in updates {
-                    let Some(account) = self.accounts.iter_mut().find(|a| a.is_on(&key.host))
-                    else {
-                        continue;
-                    };
-                    for listing in account.listings_mut() {
-                        for row in &mut listing.rows {
-                            if same_pull_request(&row.item.key, &key)
-                                && row.local != Known::Known(facts.clone())
-                            {
-                                row.local = Known::Known(facts.clone());
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                changed
-            }
+            QueueEvent::Local { updates } => self.learn_local(updates),
             QueueEvent::Failed { host, error, .. } => {
                 let account = self.account(&host, None);
                 account.error = Some((seq, error));
                 true
             }
             QueueEvent::Finished => {
-                let run = self.inflight.take();
-                if let Some(InFlight {
-                    kind:
-                        RunKind::Network {
-                            requested_at,
-                            hosts,
-                        },
-                    ..
-                }) = &run
-                {
-                    if let Some(hosts) = hosts {
+                if let Some(run) = self.inflight.take() {
+                    if let Some(hosts) = &run.hosts {
                         self.accounts
                             .retain(|account| hosts.iter().any(|host| account.is_on(host)));
                     }
-                    let run = run.as_ref().expect("matched above");
                     for account in &mut self.accounts {
-                        account.attempts.record(run, *requested_at);
+                        account.attempts.record(&run, run.requested_at);
                     }
-                    self.attempts.record(run, *requested_at);
+                    self.attempts.record(&run, run.requested_at);
                 }
                 for account in &mut self.accounts {
                     account.refreshing = false;
@@ -549,11 +494,32 @@ impl ReviewQueue {
         }
     }
 
+    /// Gives the rows of `updates` their local facts, in every listing that has them.
+    fn learn_local(&mut self, updates: Vec<(QueueItemKey, LocalFacts)>) -> bool {
+        let mut changed = false;
+        for (key, facts) in updates {
+            let Some(account) = self.accounts.iter_mut().find(|a| a.is_on(&key.host)) else {
+                continue;
+            };
+            for listing in account.listings_mut() {
+                for row in &mut listing.rows {
+                    if same_pull_request(&row.item.key, &key)
+                        && row.local != Known::Known(facts.clone())
+                    {
+                        row.local = Known::Known(facts.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     /// The account of `host`, made when there is none. A login other than the one the account
     /// has is another account: the first release shows the active account of each host only,
     /// so it takes the place of the one before.
     fn account(&mut self, host: &str, login: Option<&str>) -> &mut Account {
-        let refreshing = self.inflight.as_ref().is_some_and(InFlight::is_network);
+        let refreshing = self.inflight.is_some();
         let at = match self.accounts.iter().position(|a| a.is_on(host)) {
             Some(at) => at,
             None => {
@@ -655,7 +621,7 @@ impl ReviewQueue {
     pub fn status_line(&self, view: &ViewQuery, clock: &Clock) -> String {
         let accounts = self.accounts(view);
         if accounts.is_empty() {
-            return if self.inflight.as_ref().is_some_and(InFlight::is_network) {
+            return if self.inflight.is_some() {
                 "refreshing…".to_string()
             } else {
                 "not updated yet".to_string()
@@ -1591,31 +1557,81 @@ mod tests {
     }
 
     #[test]
-    fn a_superseded_run_hands_on_only_what_is_not_fresh_yet() {
-        let mine = view("author:@me");
-        let theirs = view("author:maria");
+    fn a_superseded_run_hands_on_what_it_listed_so_its_rows_are_still_filled_in() {
         let involvement = view("review-requested:@me");
+        let mine = view("author:@me");
+        let one = requested("github.com", "acme/app", 1);
         let mut queue = ReviewQueue::default();
-        queue.refresh_request(&mine, at(0), FRESH, false).unwrap();
-        let both = queue.refresh_request(&theirs, at(0), FRESH, false).unwrap();
-        assert_eq!(both.searches.len(), 2);
-        // The run lists `author:@me` before it is superseded; `author:maria` is not in yet.
-        queue.apply(
-            both.seq,
-            listed("github.com", Some("author:@me"), Vec::new()),
-            at(1),
-        );
-        let next = queue
-            .refresh_request(&involvement, at(2), FRESH, false)
+        let old = queue
+            .refresh_request(&involvement, at(0), FRESH, false)
             .unwrap();
-        assert!(next.involvement);
-        assert_eq!(
-            next.searches
-                .iter()
-                .map(|(text, _)| text.as_str())
-                .collect::<Vec<_>>(),
-            ["author:maria"]
+        // The rows are listed; their local join and enrichment have not arrived when the
+        // reader switches to another view.
+        queue.apply(
+            old.seq,
+            listed("github.com", None, vec![one.clone()]),
+            at(0),
         );
+        let new = queue.refresh_request(&mine, at(1), FRESH, false).unwrap();
+        assert!(new.involvement);
+        assert_eq!(new.searches.len(), 1);
+        let facts = LocalFacts {
+            clone: None,
+            remote: None,
+            reviewed_files: 0,
+            flagged_files: 0,
+            open_comments: 1,
+            unpublished_comments: 0,
+            last_opened_head: None,
+        };
+        // What the old run still sends is dropped; the new one fills the rows in.
+        assert!(!queue.apply(
+            old.seq,
+            QueueEvent::Enriched {
+                host: "github.com".to_string(),
+                updates: vec![(one.node_id.clone(), enrichment(2))],
+            },
+            at(1)
+        ));
+        for event in [
+            listed("github.com", None, vec![one.clone()]),
+            listed("github.com", Some("author:@me"), Vec::new()),
+            QueueEvent::Local {
+                updates: vec![(one.key.clone(), facts.clone())],
+            },
+            QueueEvent::Enriched {
+                host: "github.com".to_string(),
+                updates: vec![(one.node_id.clone(), enrichment(2))],
+            },
+            QueueEvent::Finished,
+        ] {
+            queue.apply(new.seq, event, at(1));
+        }
+        let rows = queue.rows(&involvement, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].row.local, Known::Known(facts));
+        assert_eq!(rows[0].row.item.threads, enrichment(2).threads);
+        assert_eq!(rows[0].row.item.ci, Known::Known(CiRollup::Passing));
+    }
+
+    #[test]
+    fn a_forced_refresh_survives_a_switch_of_view() {
+        let involvement = view("review-requested:@me");
+        let mine = view("author:@me");
+        let mut queue = filled(vec![requested("github.com", "acme/app", 1)]);
+        // Fresh, so only a forced refresh asks for it.
+        assert_eq!(
+            queue.refresh_request(&involvement, at(1), FRESH, false),
+            None
+        );
+        let forced = queue
+            .refresh_request(&involvement, at(1), FRESH, true)
+            .unwrap();
+        assert!(forced.involvement);
+        // A switch to a stale view before it finished hands the forced source on.
+        let next = queue.refresh_request(&mine, at(2), FRESH, false).unwrap();
+        assert!(next.involvement);
+        assert_eq!(next.searches.len(), 1);
     }
 
     #[test]
@@ -1738,8 +1754,74 @@ mod tests {
                 .refresh_request(&involvement, at(31), FRESH, false)
                 .is_some()
         );
-        // While a network run is on its way there is no local one: it joins its rows itself.
-        assert_eq!(queue.local_request(), None);
         assert_eq!(ReviewQueue::default().local_request(), None);
+    }
+
+    #[test]
+    fn a_local_run_and_a_network_run_keep_each_others_events() {
+        let involvement = view("review-requested:@me");
+        let mine = view("author:@me");
+        let one = requested("github.com", "acme/app", 1);
+        let mut queue = filled(vec![one.clone()]);
+        let local = queue.local_request().unwrap();
+        // A network run for another view starts while the local join is on its way: it lists
+        // and joins only its own rows, so the involvement row's facts come from the local run.
+        let network = queue.refresh_request(&mine, at(1), FRESH, false).unwrap();
+        assert!(!network.involvement);
+        let facts = LocalFacts {
+            clone: None,
+            remote: None,
+            reviewed_files: 2,
+            flagged_files: 0,
+            open_comments: 0,
+            unpublished_comments: 0,
+            last_opened_head: None,
+        };
+        assert!(queue.apply(
+            local.seq,
+            QueueEvent::Local {
+                updates: vec![(one.key.clone(), facts.clone())],
+            },
+            at(1)
+        ));
+        // The local run's end is not the network run's: the queue still refreshes.
+        assert!(!queue.apply(local.seq, QueueEvent::Finished, at(1)));
+        assert!(queue.accounts(&mine)[0].refreshing);
+        assert!(queue.apply(
+            network.seq,
+            listed("github.com", Some("author:@me"), Vec::new()),
+            at(1)
+        ));
+        // A local run started while the network run is on its way is not dropped by it.
+        let again = queue.local_request().unwrap();
+        assert!(queue.apply(network.seq, QueueEvent::Finished, at(1)));
+        assert!(!queue.apply(
+            again.seq,
+            QueueEvent::Local {
+                updates: vec![(one.key.clone(), facts.clone())],
+            },
+            at(1)
+        ));
+        assert_eq!(
+            queue.rows(&involvement, None)[0].row.local,
+            Known::Known(facts.clone())
+        );
+        // A local run that was superseded by a newer local run is dropped.
+        let first = queue.local_request().unwrap();
+        let second = queue.local_request().unwrap();
+        assert!(!queue.apply(
+            first.seq,
+            QueueEvent::Local {
+                updates: vec![(
+                    one.key.clone(),
+                    LocalFacts {
+                        open_comments: 9,
+                        ..facts
+                    }
+                )],
+            },
+            at(2)
+        ));
+        assert!(second.seq > first.seq);
     }
 }
