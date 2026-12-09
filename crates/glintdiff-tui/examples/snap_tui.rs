@@ -120,6 +120,8 @@ const SCENES: &[&str] = &[
     "link-card-issue",
     "link-card-loading",
     "link-card-offline",
+    "worktrees",
+    "worktrees-confirm",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -369,6 +371,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     thread_id: "PRRT_sample".to_string(),
                     action: glintdiff_core::thread_actions::ThreadAction::Resolve,
                 });
+        }
+        "worktrees" | "worktrees-confirm" => {
+            model.worktrees = glintdiff_core::refs::sample_worktrees();
+            model.worktrees_loading = false;
+            if scene == "worktrees-confirm" {
+                model.overlay = glintdiff_tui::Overlay::SwitchReviewConfirm {
+                    target: DiffTarget::BranchAndWorkingTree,
+                    repository: Some(PathBuf::from("/repos/review-queue")),
+                    notice: Some("Switched to worktree review-queue.".to_string()),
+                    drafts: vec![
+                        "The comment you are writing",
+                        "The answer the assistant is still writing",
+                    ],
+                    discard_selected: false,
+                    previous: None,
+                };
+            } else {
+                model.overlay = glintdiff_tui::Overlay::WorktreeSwitcher { selected: 1 };
+            }
         }
         "issues" => {
             // A canned pull request and issue references, so the links can be inspected

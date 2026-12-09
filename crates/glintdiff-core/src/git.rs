@@ -543,6 +543,12 @@ impl GitRepository {
         &self.git_common_dir
     }
 
+    /// The repository opened on the calling thread, for read-only discovery of the refs and
+    /// worktrees the shared modules need (`refs`, branches).
+    pub(crate) fn local_repo(&self) -> gix::Repository {
+        self.repo.to_thread_local()
+    }
+
     /// Loads `.gitattributes` and `.git/info/attributes` for smart triage classification.
     pub fn load_gitattributes(&self) -> GitAttributes {
         GitAttributes::load(&self.workdir, &self.git_dir)

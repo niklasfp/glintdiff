@@ -6966,7 +6966,11 @@ fn a_late_answer_of_the_repository_before_changes_nothing() {
     assert!(state.is_listing_changes());
     assert!(state.entries.is_empty());
     assert!(state.focused.is_none() && state.pending_load().is_none());
-    assert_eq!(state.outstanding_requests(), 1, "only its own change list");
+    assert_eq!(
+        state.outstanding_requests(),
+        2,
+        "its change list and its worktrees"
+    );
 
     // Everything that arrives from here on is the other repository's.
     state.settle();
@@ -14857,7 +14861,11 @@ fn the_window_draws_before_the_change_list_and_stats_fill_in_place() {
     assert!(state.startup_error.is_none());
     assert!(state.is_listing_changes());
     assert!(state.entries.is_empty() && state.focused.is_none());
-    assert_eq!(state.outstanding_requests(), 1);
+    assert_eq!(
+        state.outstanding_requests(),
+        2,
+        "the change list and the worktrees"
+    );
     let mut rt = window_runtime(state);
     rt.poll = None;
     rt.frame(0.0);
@@ -14872,7 +14880,7 @@ fn the_window_draws_before_the_change_list_and_stats_fill_in_place() {
     assert!(rt.state.summary.pending_stats > 0);
     assert!(rt.state.entries.iter().all(|e| e.stat.stats_pending));
     assert_eq!(rt.state.selected_path.as_deref(), Some(PRICING));
-    assert_eq!(rt.state.outstanding_requests(), 2);
+    assert_eq!(rt.state.outstanding_requests(), 3);
     let listed = entry_paths(&rt.state);
     let order = rt.state.ordered_visible_paths();
     rt.frame(0.016);
@@ -14885,7 +14893,8 @@ fn the_window_draws_before_the_change_list_and_stats_fill_in_place() {
             .any(|t| t.starts_with('+') && t[1..].parse::<u32>().is_ok())
     );
 
-    // The file, then the stats. No row moves, appears or disappears.
+    // The worktrees, the file, then the stats. No row moves, appears or disappears.
+    assert!(rt.state.apply_next_answer(), "the worktrees");
     rt.update(|s, _| assert!(s.apply_next_answer()));
     assert_eq!(focused_path(&rt.state), Some(PRICING));
     rt.update(|s, _| s.settle());
@@ -14952,6 +14961,8 @@ fn a_list_that_is_asked_for_again_gets_its_stats_again() {
     assert!(state.apply_next_answer(), "the change list");
     let pending = state.summary.pending_stats;
     assert!(pending > 0);
+    // The worktrees of this state are read in the same local pass.
+    assert!(state.apply_next_answer(), "the worktrees");
 
     // The review is listed again (a file was marked, say) while the stats of the first list
     // are on their way. They still belong to the list on screen and fill it in.
@@ -16488,7 +16499,7 @@ fn focus_and_keys_before_the_change_list_has_arrived() {
         assert_eq!(cursor_line(&rt), None);
         assert!(rt.state.peek_snippet.is_none());
         assert!(rt.state.is_listing_changes(), "no key asked for anything");
-        assert_eq!(rt.state.outstanding_requests(), 1);
+        assert_eq!(rt.state.outstanding_requests(), 2);
         press(&mut rt, Key::Tab, plain());
     }
     assert_eq!(rt.state.focused_pane(), FocusPane::Files);
@@ -22333,4 +22344,182 @@ fn the_card_scenes_show_each_state_of_a_card() {
         assert_eq!(text_of_key(&rt, "link-card-heading"), heading, "{scene}");
         assert!(drawn_text(&rt).contains(expected), "{scene}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Worktrees: the badge, the switcher, switching, comparing, and the question before a switch
+// that would lose text.
+// ---------------------------------------------------------------------------------------------
+
+/// The fixture repository with a second, linked worktree on branch `feat/linked`, next to it.
+fn create_worktree_fixture() -> Fixture {
+    let fx = create_fixture();
+    let repo = fx.config.repo_path.clone();
+    let linked = fx._dir.path().join("linked");
+    let out = Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "feat/linked",
+            linked.to_str().unwrap(),
+        ])
+        .current_dir(&repo)
+        .env("GIT_AUTHOR_NAME", "Reviewer")
+        .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+        .env("GIT_COMMITTER_NAME", "Reviewer")
+        .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fx
+}
+
+#[test]
+fn the_worktree_scene_shows_the_switcher_with_branches_glances_and_broken_worktrees() {
+    let fx = create_fixture();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    let setup = SCENES
+        .iter()
+        .find(|(scene, _)| *scene == "worktrees")
+        .expect("the worktrees scene")
+        .1;
+    rt.update(|s, _| setup(s));
+    settle(&mut rt);
+    assert!(rt.find(crate::worktree_ui::WORKTREE_DIALOG_KEY).is_some());
+    let drawn = drawn_text(&rt);
+    for expected in [
+        "Worktree Switcher",
+        "feat/review-queue",
+        "12 files marked reviewed",
+        "PROJ-1234",
+        "prunable",
+        "external disk",
+    ] {
+        assert!(drawn.contains(expected), "{expected:?} in\n{drawn}");
+    }
+}
+
+#[test]
+fn the_badge_shows_only_with_linked_worktrees_and_ctrl_w_or_the_palette_opens_the_switcher() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    // One worktree: no badge, and nothing to switch to.
+    assert!(rt.state.worktree_badge().is_none());
+    assert!(rt.find("toolbar-worktree-badge").is_none());
+
+    rt.update(|s, _| s.worktrees = glintdiff_core::refs::sample_worktrees());
+    rt.frame(0.0);
+    assert!(rt.find("toolbar-worktree-badge").is_some());
+    assert_eq!(
+        rt.state.worktree_badge().as_deref(),
+        Some("wt:acme-platform")
+    );
+
+    window_key(
+        &mut rt,
+        Key::Text("w".into()),
+        Mods {
+            ctrl: true,
+            ..Default::default()
+        },
+    );
+    assert!(rt.state.worktree_ui.open);
+    assert!(rt.find(crate::worktree_ui::WORKTREE_DIALOG_KEY).is_some());
+    window_key(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.worktree_ui.open);
+
+    // The palette's entry opens it too.
+    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::SwitchWorktree));
+    assert!(rt.state.worktree_ui.open);
+}
+
+#[test]
+fn switching_to_a_linked_worktree_opens_its_repository_in_place() {
+    let fx = create_worktree_fixture();
+    let linked = std::fs::canonicalize(fx._dir.path().join("linked")).unwrap();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    settle(&mut rt);
+    assert_eq!(rt.state.worktrees.len(), 2, "{:?}", rt.state.worktrees);
+    let index = rt
+        .state
+        .worktrees
+        .iter()
+        .position(|worktree| !worktree.is_main)
+        .expect("the linked worktree");
+
+    rt.update(|s, _| {
+        s.worktree_ui.open = true;
+        s.worktree_ui.selected = index;
+        s.switch_selected_worktree();
+    });
+    settle(&mut rt);
+    let workdir = rt
+        .state
+        .workspace
+        .as_ref()
+        .map(|ws| ws.git.workdir().to_path_buf())
+        .expect("a repository is open");
+    assert_eq!(std::fs::canonicalize(&workdir).unwrap(), linked);
+    assert!(
+        rt.state
+            .current_worktree()
+            .is_some_and(|worktree| worktree.name == "linked"),
+        "{:?}",
+        rt.state.worktrees
+    );
+}
+
+#[test]
+fn comparing_a_linked_worktree_sets_a_range_target_and_checks_nothing_out() {
+    let fx = create_worktree_fixture();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    settle(&mut rt);
+    let index = rt
+        .state
+        .worktrees
+        .iter()
+        .position(|worktree| !worktree.is_main)
+        .expect("the linked worktree");
+    rt.update(|s, _| {
+        s.worktree_ui.open = true;
+        s.worktree_ui.selected = index;
+        s.compare_selected_worktree();
+    });
+    settle(&mut rt);
+    assert!(!rt.state.worktree_ui.open);
+    match &rt.state.config.target {
+        DiffTarget::Range { head, .. } => assert_eq!(head, "feat/linked"),
+        other => panic!("expected a range review, got {other:?}"),
+    }
+    assert!(!rt.state.config.target.is_checked_out());
+}
+
+#[test]
+fn switching_worktrees_asks_before_it_gives_up_a_comment_being_written() {
+    let fx = create_worktree_fixture();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    settle(&mut rt);
+    let index = rt
+        .state
+        .worktrees
+        .iter()
+        .position(|worktree| !worktree.is_main)
+        .expect("the linked worktree");
+    rt.update(|s, _| {
+        s.composer_open = true;
+        s.composer_body = rune::TextEdit::new("a comment not yet stored");
+        s.worktree_ui.open = true;
+        s.worktree_ui.selected = index;
+        s.switch_selected_worktree();
+    });
+    settle(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    assert!(rt.state.composer_open);
+    assert_eq!(rt.state.worktrees.len(), 2, "nothing was switched");
 }

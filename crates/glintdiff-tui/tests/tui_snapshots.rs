@@ -297,6 +297,20 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 }
             }
             // A network request on the worker thread: never run by a test.
+            Effect::ListWorktrees { seq } => {
+                let resolver = ws.link_resolver(None, None).unwrap_or_default();
+                let worktrees =
+                    glintdiff_core::refs::list_worktrees(&ws.git, &resolver).unwrap_or_default();
+                let next = update(
+                    model,
+                    Msg::WorkerWorktrees {
+                        seq,
+                        worktrees,
+                        error: None,
+                    },
+                );
+                apply_effects_sync(next, model, ws);
+            }
             Effect::ImportPatterns
             | Effect::OpenInEditor { .. }
             | Effect::OpenUrl(_)
@@ -15657,4 +15671,239 @@ fn a_hovered_link_without_details_is_fetched_after_the_dwell_and_falls_back_when
     // The pointer leaving the link takes the card down; a click does too.
     let _ = update(&mut model, Msg::PointerMoved { column: 0, row: 0 });
     assert!(!render_to_string(&mut model, 156, 48).contains("Preview · Esc"));
+}
+// Worktrees: the badge, the switcher, switching and comparing, and the question before a
+// switch that would lose text.
+// ---------------------------------------------------------------------------------------------
+
+mod worktrees {
+    use std::path::PathBuf;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use glintdiff_core::refs::sample_worktrees;
+    use glintdiff_tui::runtime::map_key;
+
+    use super::*;
+
+    fn model() -> (tempfile::TempDir, AppModel) {
+        let dir = setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        (dir, model)
+    }
+
+    fn ctrl_w(model: &AppModel) -> Option<Msg> {
+        map_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            model,
+            10,
+        )
+    }
+
+    #[test]
+    fn the_header_badge_shows_only_when_linked_worktrees_exist() {
+        let (_dir, mut model) = model();
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(!screen.contains("wt:"), "{screen}");
+
+        model.worktrees = sample_worktrees();
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(screen.contains("wt:acme-platform"), "{screen}");
+    }
+
+    #[test]
+    fn ctrl_w_or_a_click_on_the_badge_opens_the_switcher_and_lists_them_again() {
+        let (_dir, mut model) = model();
+        model.worktrees = sample_worktrees();
+        assert!(matches!(ctrl_w(&model), Some(Msg::OpenWorktreeSwitcher)));
+
+        let effects = update(&mut model, Msg::OpenWorktreeSwitcher);
+        assert_eq!(
+            effects,
+            [Effect::ListWorktrees { seq: 1 }],
+            "the list is read again"
+        );
+        assert!(matches!(
+            model.overlay,
+            Overlay::WorktreeSwitcher { selected: 0 }
+        ));
+
+        // The answer puts the cursor on the worktree that is open.
+        let _ = update(
+            &mut model,
+            Msg::WorkerWorktrees {
+                seq: 1,
+                worktrees: sample_worktrees(),
+                error: None,
+            },
+        );
+        assert!(matches!(
+            model.overlay,
+            Overlay::WorktreeSwitcher { selected: 0 }
+        ));
+    }
+
+    #[test]
+    fn a_click_on_the_badge_opens_the_switcher() {
+        let (_dir, mut model) = model();
+        model.worktrees = sample_worktrees();
+        let screen = render_to_string(&mut model, 156, 36);
+        let (x, y) = cell_of(&screen, "wt:acme-platform", None);
+        let effects = click(&mut model, (x, y));
+        assert!(matches!(model.overlay, Overlay::WorktreeSwitcher { .. }));
+        assert_eq!(effects, [Effect::ListWorktrees { seq: 1 }]);
+    }
+
+    #[test]
+    fn enter_switches_to_the_selected_worktree_in_its_own_repository() {
+        let (_dir, mut model) = model();
+        model.worktrees = sample_worktrees();
+        let _ = update(&mut model, Msg::OpenWorktreeSwitcher);
+        let _ = update(&mut model, Msg::MoveDown);
+        let effects = update(&mut model, Msg::OverlayConfirm);
+        assert_eq!(
+            effects,
+            [Effect::SwitchReview {
+                target: DiffTarget::BranchAndWorkingTree,
+                notice: Some("Switched to worktree review-queue.".to_string()),
+                repository: Some(PathBuf::from("/repos/review-queue")),
+            }]
+        );
+        assert_eq!(model.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn a_prunable_worktree_is_listed_but_cannot_be_switched_to() {
+        let (_dir, mut model) = model();
+        model.worktrees = sample_worktrees();
+        let last = model.worktrees.len() - 1;
+        model.overlay = Overlay::WorktreeSwitcher { selected: last };
+        let effects = update(&mut model, Msg::OverlayConfirm);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(
+            model
+                .status_message
+                .as_deref()
+                .is_some_and(|said| said.contains("prune")),
+            "{:?}",
+            model.status_message
+        );
+    }
+
+    #[test]
+    fn c_compares_the_branch_with_the_review_base_and_checks_nothing_out() {
+        let (_dir, mut model) = model();
+        model.worktrees = sample_worktrees();
+        let _ = update(&mut model, Msg::OpenWorktreeSwitcher);
+        let _ = update(&mut model, Msg::MoveDown);
+        let effects = update(&mut model, Msg::CompareWorktree);
+        let [Effect::SwitchReview { target, .. }] = effects.as_slice() else {
+            panic!("expected a switch, got {effects:?}");
+        };
+        assert_eq!(
+            target,
+            &DiffTarget::Range {
+                base: model.context.base_ref.clone(),
+                head: "feat/review-queue".to_string(),
+            }
+        );
+        assert!(
+            !target.is_checked_out(),
+            "a range reads the object database only"
+        );
+    }
+
+    #[test]
+    fn a_switch_asks_before_it_gives_up_an_assistant_answer_being_written() {
+        let (_dir, mut model) = model();
+        model.worktrees = sample_worktrees();
+        model.assistant.busy = true;
+        let _ = update(&mut model, Msg::OpenWorktreeSwitcher);
+        let _ = update(&mut model, Msg::MoveDown);
+        let effects = update(&mut model, Msg::OverlayConfirm);
+        assert!(effects.is_empty(), "nothing switched: {effects:?}");
+        let Overlay::SwitchReviewConfirm { drafts, .. } = &model.overlay else {
+            panic!("expected the question, got {:?}", model.overlay);
+        };
+        assert_eq!(
+            drafts.as_slice(),
+            ["The answer the assistant is still writing"]
+        );
+
+        // `Enter` keeps the text and goes back to the switcher; `y` gives it up and switches.
+        assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+        assert!(matches!(
+            model.overlay,
+            Overlay::WorktreeSwitcher { selected: 1 }
+        ));
+        let effects = update(&mut model, Msg::OverlayConfirm);
+        assert!(effects.is_empty(), "nothing switched yet: {effects:?}");
+        let effects = update(&mut model, Msg::OverlayChar('y'));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SwitchReview { repository: Some(path), .. }]
+                if path == &PathBuf::from("/repos/review-queue")
+        ));
+    }
+
+    #[test]
+    fn a_mode_switch_asks_before_it_gives_up_text_too() {
+        let (_dir, mut model) = model();
+        // In a range review, a mode of the checked-out branch is another review.
+        model.target = DiffTarget::Range {
+            base: model.context.base_ref.clone(),
+            head: model.context.head_oid.clone().unwrap(),
+        };
+        model.assistant.busy = true;
+        let _ = update(&mut model, Msg::OpenModeSwitcher);
+        let _ = update(&mut model, Msg::MoveDown);
+        let effects = update(&mut model, Msg::OverlayConfirm);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SwitchReview { .. })),
+            "{effects:?}"
+        );
+        assert!(matches!(model.overlay, Overlay::SwitchReviewConfirm { .. }));
+    }
+
+    #[test]
+    fn the_switcher_draws_branches_glances_issue_keys_and_broken_worktrees() {
+        let (_dir, mut model) = model();
+        model.worktrees = sample_worktrees();
+        model.overlay = Overlay::WorktreeSwitcher { selected: 1 };
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(screen.contains("Worktree Switcher"), "{screen}");
+        assert!(screen.contains("feat/review-queue"), "{screen}");
+        assert!(screen.contains("12 files marked reviewed"), "{screen}");
+        assert!(screen.contains("PROJ-1234"), "{screen}");
+        assert!(screen.contains("prunable"), "{screen}");
+        assert!(screen.contains("external disk"), "{screen}");
+    }
+
+    #[test]
+    fn keeping_an_interrupted_comment_goes_back_to_it_with_its_text() {
+        let (_dir, mut model) = model();
+        let _ = update(&mut model, Msg::OpenCommentComposer);
+        for ch in "a comment being written".chars() {
+            let _ = update(&mut model, Msg::OverlayChar(ch));
+        }
+        let mut effects = Vec::new();
+        model.request_review_switch(
+            DiffTarget::BranchAndWorkingTree,
+            Some(PathBuf::from("/repos/review-queue")),
+            None,
+            &mut effects,
+        );
+        assert!(effects.is_empty());
+        assert!(matches!(model.overlay, Overlay::SwitchReviewConfirm { .. }));
+
+        // "Keep editing" goes back to the composer, with every character still there.
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        match &model.overlay {
+            Overlay::CommentComposer { body, .. } => assert_eq!(body, "a comment being written"),
+            other => panic!("expected the composer, got {other:?}"),
+        }
+    }
 }

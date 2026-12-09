@@ -34,6 +34,7 @@ pub mod theme;
 pub mod thread_actions_ui;
 pub mod views;
 pub mod worker;
+pub mod worktree_ui;
 
 #[cfg(test)]
 mod tests;
@@ -405,6 +406,8 @@ pub enum PaletteAction {
     Reload,
     /// Open Repository: the folder picker.
     OpenRepository,
+    /// Show the Worktree Switcher: the main and linked worktrees of the repository.
+    SwitchWorktree,
     /// A repository of the recent list.
     OpenRecent(PathBuf),
     ClearRecent,
@@ -659,6 +662,13 @@ pub struct AppState {
     pub patterns_ui: PatternsUi,
     /// The "Open pull request" prompt and its background fetch.
     pub open_pr: OpenPullRequestUi,
+    /// The main and linked worktrees, as the worker last listed them, and the switcher over
+    /// the window.
+    pub worktrees: Vec<glintdiff_core::refs::WorktreeInfo>,
+    pub worktrees_loading: bool,
+    pub worktrees_error: Option<String>,
+    pub worktrees_seq: u64,
+    pub worktree_ui: worktree_ui::WorktreeUi,
     /// The worker thread that does the repository work, and what is on its way to or from it.
     pub(crate) background: Background,
     /// The rows of the long lists (diff, Source view, navigator, palette), kept until their
@@ -920,6 +930,11 @@ impl AppState {
             fonts_ui: FontSettingsUi::default(),
             patterns_ui: PatternsUi::default(),
             open_pr: OpenPullRequestUi::default(),
+            worktrees: Vec::new(),
+            worktrees_loading: false,
+            worktrees_error: None,
+            worktrees_seq: 0,
+            worktree_ui: worktree_ui::WorktreeUi::default(),
             background: Background::default(),
             rows: rows::RowCache::default(),
         }
@@ -947,6 +962,7 @@ impl AppState {
         self.start_worker();
         self.list_changes_at_start();
         self.remember_open_repository();
+        self.request_worktrees();
     }
 
     /// Attaches a repository that was already opened (along with its watcher, assistant
@@ -961,6 +977,7 @@ impl AppState {
         self.no_repository = false;
         self.start_worker();
         self.list_changes_at_start();
+        self.request_worktrees();
         if let Some(result) = opened.recent {
             self.apply_recent_record(result);
         }
@@ -2316,6 +2333,11 @@ impl AppState {
                     Some("i"),
                     PaletteAction::ToggleInspector,
                 ),
+                (
+                    "Switch Worktree…",
+                    Some("Ctrl-W"),
+                    PaletteAction::SwitchWorktree,
+                ),
             ]);
         }
         commands.extend([
@@ -2593,6 +2615,7 @@ impl AppState {
             }
             PaletteAction::Reload => self.reload_repo(),
             PaletteAction::OpenRepository => self.choose_repository(),
+            PaletteAction::SwitchWorktree => self.open_worktree_switcher(),
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
@@ -3344,6 +3367,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return open_pull_request_key(s, e);
     }
 
+    if s.worktree_ui.open {
+        s.pending_g = false;
+        return worktree_ui::worktree_key(s, e, tx);
+    }
+
     // Without a repository the keys are the start page's.
     if s.shows_start_page() {
         s.pending_g = false;
@@ -3372,6 +3400,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if chord_char == Some('i') {
         s.pending_g = false;
         s.jump_forward(Some(tx));
+        return true;
+    }
+    // Ctrl-W opens the Worktree Switcher. `⌘W` is the window's own close.
+    if chord_char == Some('w') && e.mods.ctrl && !e.mods.logo {
+        s.pending_g = false;
+        s.open_worktree_switcher();
         return true;
     }
 
@@ -4706,6 +4740,21 @@ pub const SCENES: &[SceneDef] = &[
         // The queue as a first start has it, whatever the settings of whoever renders.
         s.review_queue_scene(false, |_| {});
         s.toggle_start_page();
+    }),
+    ("worktrees", |s| {
+        // The main and linked worktrees as a repository with four linked ones lists them:
+        // one current, one locked, one gone.
+        s.worktrees = glintdiff_core::refs::sample_worktrees();
+        s.worktrees_loading = false;
+        s.worktree_ui.selected = 1;
+        s.worktree_ui.open = true;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
     }),
     ("tree", |s| {
         s.palette_open = false;

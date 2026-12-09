@@ -1504,6 +1504,11 @@ impl AppState {
             }
             // The GUI imports patterns on its own thread (`settings/patterns.rs`).
             WorkerResp::PatternsImported { .. } => {}
+            WorkerResp::WorktreesLoaded {
+                seq,
+                worktrees,
+                error,
+            } => self.apply_worktrees(seq, worktrees, error),
             WorkerResp::DefinitionResolved {
                 seq,
                 query_name,

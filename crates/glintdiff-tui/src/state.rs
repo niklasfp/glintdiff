@@ -35,6 +35,7 @@ use glintdiff_core::pull_request::{
     OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_title,
 };
 use glintdiff_core::references::IssuePin;
+use glintdiff_core::refs::WorktreeInfo;
 use glintdiff_core::review_queue::QueueItemKey;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueRequest};
 use glintdiff_core::review_threads::{
@@ -494,6 +495,24 @@ pub enum Overlay {
     },
     /// The Review Queue (`Q`). Its state is [`AppModel::queue`], which outlives the overlay.
     ReviewQueue,
+    /// The Worktree Switcher: the main and linked worktrees of the repository, and the row
+    /// the cursor rests on in [`AppModel::worktrees`].
+    WorktreeSwitcher {
+        selected: usize,
+    },
+    /// A switch to another review would lose text typed and not sent: the question comes
+    /// before it, as the Review Queue's does before another repository is opened.
+    SwitchReviewConfirm {
+        target: DiffTarget,
+        repository: Option<PathBuf>,
+        notice: Option<String>,
+        drafts: Vec<&'static str>,
+        /// The button `Enter` presses; it starts on the one that loses nothing.
+        discard_selected: bool,
+        /// The dialog that was open when the switch was asked for, if any: "Keep editing" goes
+        /// back to it, so the text it holds is never lost by the question itself.
+        previous: Option<Box<Overlay>>,
+    },
     /// The report of a crash of an earlier run (`!`), scrolled by `scroll` lines.
     CrashReport {
         scroll: usize,
@@ -650,6 +669,10 @@ pub enum Effect {
     /// Add the draft of the Review Queue's Save as view to the views of the settings file,
     /// read again first; the outcome comes back as [`Msg::QueueViewSaved`].
     SaveQueueView(Box<ViewForm>),
+    /// Ask the worker for the main and linked worktrees; the answer is [`Msg::WorkerWorktrees`].
+    ListWorktrees {
+        seq: u64,
+    },
     Quit,
 }
 
@@ -803,6 +826,15 @@ pub struct AppModel {
     /// The preview card of the issue or pull request link under the pointer, or the one `K`
     /// asked for in the `PR & Jira` tab.
     pub link_card: crate::link_card::LinkCardState,
+    /// The repository's main and linked worktrees, as the worker last listed them. Empty
+    /// until the first answer, and in a repository with a single worktree.
+    pub worktrees: Vec<WorktreeInfo>,
+    /// A worktree listing is with the worker.
+    pub worktrees_loading: bool,
+    /// Why the last listing failed or came back short.
+    pub worktrees_error: Option<String>,
+    /// Sequence number of the listing last asked for.
+    pub worktrees_seq: u64,
 }
 
 /// A row of the PR & Jira tab the cursor can rest on, in display order.
@@ -1433,6 +1465,10 @@ impl AppModel {
             hits: crate::mouse::HitMap::default(),
             queue: QueuePanel::new(Default::default(), &config_review_queue),
             link_card: Default::default(),
+            worktrees: Vec::new(),
+            worktrees_loading: false,
+            worktrees_error: None,
+            worktrees_seq: 0,
             nav_wheel_anchor: None,
             nav_viewport: 0,
             diff_viewport: 0,
@@ -2392,24 +2428,125 @@ impl AppModel {
         found.unwrap_or((DiffSide::New, None, None))
     }
 
-    /// What switching to another repository would lose: text typed and not sent, and an answer
-    /// still being written. One line each, in the words of the desktop app's question. Only
-    /// the queue opens another repository, and a composer is never open under it, so what is
-    /// left is the reply to a GitHub thread put aside unsent and the assistant's answer.
+    /// What switching to another review would lose: text typed and not sent, and an answer
+    /// still being written. One line each, in the words of the desktop app's question. It is
+    /// asked before a worktree switch, before another mode of the checked-out branch, before
+    /// a fetched pull request replaces the review, and before the queue opens another
+    /// repository or pull request.
     pub fn unsaved_drafts(&self) -> Vec<&'static str> {
         let mut drafts = Vec::new();
+        if let Overlay::CommentComposer { body, .. } = &self.overlay
+            && !body.trim().is_empty()
+        {
+            drafts.push("The comment you are writing");
+        }
+        if let Overlay::PublishReview { summary_body, .. } = &self.overlay
+            && !summary_body.trim().is_empty()
+        {
+            drafts.push("The review summary you are writing");
+        }
         let kept_reply = self.external.pull_request.as_ref().is_some_and(|pr| {
             pr.threads
                 .iter()
                 .any(|thread| self.thread_actions.kept_reply(&thread.id).is_some())
         });
-        if kept_reply {
+        let reply_open = matches!(
+            &self.overlay,
+            Overlay::ThreadReply { body, .. } if !body.trim().is_empty()
+        );
+        if kept_reply || reply_open {
             drafts.push("The reply to a GitHub thread you are writing");
+        }
+        if let Overlay::AssistantPrompt { input, .. } = &self.overlay
+            && !input.trim().is_empty()
+        {
+            drafts.push("The question to the assistant you have not sent");
         }
         if self.assistant.busy {
             drafts.push("The answer the assistant is still writing");
         }
+        if let Overlay::Settings(st) = &self.overlay
+            && st.dirty
+        {
+            drafts.push("The settings you changed and have not saved");
+        }
         drafts
+    }
+
+    /// The worktree the app has open, once the worker has listed them.
+    pub fn current_worktree(&self) -> Option<&WorktreeInfo> {
+        self.worktrees.iter().find(|worktree| worktree.is_current)
+    }
+
+    /// The worktree the switcher's cursor rests on.
+    pub fn selected_worktree(&self) -> Option<&WorktreeInfo> {
+        let Overlay::WorktreeSwitcher { selected } = &self.overlay else {
+            return None;
+        };
+        self.worktrees.get(*selected)
+    }
+
+    /// The header's badge, shown when the repository has linked worktrees besides the one
+    /// open: `wt:<name of this worktree>`.
+    pub fn worktree_badge(&self) -> Option<String> {
+        if self.worktrees.len() < 2 {
+            return None;
+        }
+        let current = self.current_worktree()?;
+        Some(format!("wt:{}", current.name))
+    }
+
+    /// The name a comparison review of `worktree` goes by: its branch (or detached commit) and
+    /// the worktree's id, so it is a review of its own and never mixes with the branch's
+    /// checked-out review.
+    pub fn worktree_review_name(worktree: &WorktreeInfo) -> String {
+        format!("{} ({})", worktree.head_label(), worktree.id)
+    }
+
+    /// The range that compares `worktree`'s head with this review's base, read from the object
+    /// database: nothing is checked out.
+    pub fn worktree_compare_target(&self, worktree: &WorktreeInfo) -> Option<DiffTarget> {
+        let head = worktree.compare_rev()?;
+        Some(DiffTarget::Range {
+            base: self.context.base_ref.clone(),
+            head,
+        })
+    }
+
+    /// Leaves this review for `target`, unless text would be lost: then the question comes
+    /// first and the switch is what "Discard and switch" pushes. Every switch of review goes
+    /// through here, so no path drops a draft without asking.
+    pub fn request_review_switch(
+        &mut self,
+        target: DiffTarget,
+        repository: Option<PathBuf>,
+        notice: Option<String>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let drafts = self.unsaved_drafts();
+        if drafts.is_empty() {
+            self.overlay = Overlay::None;
+            effects.push(Effect::SwitchReview {
+                target,
+                notice,
+                repository,
+            });
+        } else {
+            // The dialog the switch came from is put aside, not closed: "Keep editing" goes
+            // back to it with the text it holds.
+            let previous = match std::mem::replace(&mut self.overlay, Overlay::None) {
+                Overlay::None => None,
+                other => Some(Box::new(other)),
+            };
+            self.overlay = Overlay::SwitchReviewConfirm {
+                target,
+                repository,
+                notice,
+                drafts,
+                discard_selected: false,
+                previous,
+            };
+        }
     }
 
     /// Closes the composer once the edit of `comment_id` has been stored. The composer stays
@@ -2863,6 +3000,15 @@ pub enum Msg {
     OpenPullRequestPrompt,
     /// Show the Review Queue (`Q`).
     OpenReviewQueue,
+    /// Show the Worktree Switcher (`Ctrl-W`), listing the repository's worktrees.
+    OpenWorktreeSwitcher,
+    /// Compare with the branch of the worktree under the switcher's cursor (`c`): a range
+    /// review read from the object database, without checking it out.
+    CompareWorktree,
+    /// Copy the path of the worktree under the switcher's cursor (`y`).
+    CopyWorktreePath,
+    /// "Discard and switch": the question about unsaved text is answered by giving it up.
+    DiscardReviewSwitch,
     /// Open the next pull request of the Review Queue (`N`): the row after the one last
     /// opened from it, in the view it was opened from.
     NextInReviewQueue,
@@ -2876,6 +3022,12 @@ pub enum Msg {
     QueueViewSaved(Box<ViewForm>, Result<Option<SavedViews>, String>),
     /// The background lookup and fetch of a pull request finished.
     PullRequestOpened(Box<Result<OpenedPullRequest, String>>),
+    /// The worker listed the main and linked worktrees.
+    WorkerWorktrees {
+        seq: u64,
+        worktrees: Vec<WorktreeInfo>,
+        error: Option<String>,
+    },
     AssistantCancel,
     AssistantClear,
     AssistantEvent(AssistantEvent),
@@ -3151,13 +3303,16 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         return effects;
                     };
                     let repository = repository.clone();
+                    let notice = opened.summary();
                     model.queue.finish_open(&opened.key);
-                    model.overlay = Overlay::None;
-                    effects.push(Effect::SwitchReview {
-                        notice: Some(opened.summary()),
-                        target: opened.target,
+                    // The fetched pull request replaces the review: the reviewer is asked first
+                    // when text would be lost, as before another repository is opened.
+                    model.request_review_switch(
+                        opened.target,
                         repository,
-                    });
+                        Some(notice),
+                        &mut effects,
+                    );
                 }
                 Err(message) => {
                     model.queue.cancel_open();
@@ -3450,6 +3605,26 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             // The links and the primary issue come from the stored patterns.
             if changed {
                 effects.push(Effect::RequestReload);
+            }
+            return effects;
+        }
+        Msg::WorkerWorktrees {
+            seq,
+            worktrees,
+            error,
+        } => {
+            if seq < model.worktrees_seq {
+                return effects;
+            }
+            model.worktrees_loading = false;
+            model.worktrees = worktrees;
+            model.worktrees_error = error;
+            if let Overlay::WorktreeSwitcher { selected } = &mut model.overlay {
+                *selected = model
+                    .worktrees
+                    .iter()
+                    .position(|worktree| worktree.is_current)
+                    .unwrap_or(0);
             }
             return effects;
         }
@@ -4460,6 +4635,22 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 apply_queue_effect(model, effect, &mut effects);
             }
         }
+        Msg::OpenWorktreeSwitcher => {
+            // The list is local and cheap to read again: a worktree added since the last one
+            // is in it, and one removed is gone.
+            model.worktrees_seq += 1;
+            model.worktrees_loading = true;
+            model.worktrees_error = None;
+            effects.push(Effect::ListWorktrees {
+                seq: model.worktrees_seq,
+            });
+            let selected = model
+                .worktrees
+                .iter()
+                .position(|worktree| worktree.is_current)
+                .unwrap_or(0);
+            model.overlay = Overlay::WorktreeSwitcher { selected };
+        }
         // The queue shows the row it goes to, so the lookup, the question about unsaved text
         // and what went wrong are seen where they are with `Enter`. Nothing is fetched to
         // show it: no host is asked.
@@ -4820,16 +5011,146 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.overlay = Overlay::None;
                     if target.range_head() != model.target.range_head() {
                         // Another review, with its own session, comments and conversation.
-                        effects.push(Effect::SwitchReview {
-                            target,
-                            notice: None,
-                            repository: None,
-                        });
+                        model.request_review_switch(target, None, None, &mut effects);
                     } else {
                         model.target = target;
                         model.reload_seq += 1;
                         effects.push(Effect::RequestReload);
                     }
+                }
+            }
+            _ => {}
+        },
+        Overlay::WorktreeSwitcher { selected } => match msg {
+            Msg::OverlayCancel | Msg::Quit => model.overlay = Overlay::None,
+            Msg::MoveDown => {
+                if *selected + 1 < model.worktrees.len() {
+                    *selected += 1;
+                }
+            }
+            Msg::MoveUp => *selected = selected.saturating_sub(1),
+            Msg::OverlayConfirm | Msg::SelectOrActivate => {
+                let switch = model
+                    .worktrees
+                    .get(*selected)
+                    .filter(|worktree| worktree.is_switchable())
+                    .cloned();
+                match switch {
+                    Some(worktree) => {
+                        let Some(path) = worktree.path.clone() else {
+                            return effects;
+                        };
+                        model.request_review_switch(
+                            DiffTarget::BranchAndWorkingTree,
+                            Some(path),
+                            Some(format!("Switched to worktree {}.", worktree.name)),
+                            &mut effects,
+                        );
+                    }
+                    None => {
+                        model.status_message = Some(match model.worktrees.get(*selected) {
+                            Some(worktree) if worktree.is_current => {
+                                format!("This is the worktree already open ({}).", worktree.name)
+                            }
+                            Some(worktree) if worktree.is_prunable => format!(
+                                "{} is gone or its registration points nowhere: Git would prune \
+                                 it, so it cannot be opened.",
+                                worktree.name
+                            ),
+                            Some(worktree) => {
+                                format!("{} has no working tree to open.", worktree.name)
+                            }
+                            None => "No worktree is listed yet.".to_string(),
+                        });
+                    }
+                }
+            }
+            Msg::CompareWorktree => {
+                let target = model
+                    .worktrees
+                    .get(*selected)
+                    .filter(|worktree| worktree.is_comparable())
+                    .and_then(|worktree| {
+                        let target = model.worktree_compare_target(worktree)?;
+                        Some((worktree.clone(), target))
+                    });
+                match target {
+                    Some((worktree, target)) => model.request_review_switch(
+                        target,
+                        None,
+                        Some(format!(
+                            "Comparing {} with {}.",
+                            worktree.head_label(),
+                            model.context.base_ref
+                        )),
+                        &mut effects,
+                    ),
+                    None => {
+                        model.status_message = Some(
+                            "Only another worktree's branch or commit can be compared.".to_string(),
+                        )
+                    }
+                }
+            }
+            Msg::CopyWorktreePath => match model.worktrees.get(*selected) {
+                Some(worktree) => match &worktree.path {
+                    Some(path) => effects.push(Effect::CopyText(path.display().to_string())),
+                    None => {
+                        model.status_message = Some(format!(
+                            "{} has no working tree path to copy.",
+                            worktree.name
+                        ))
+                    }
+                },
+                None => model.status_message = Some("No worktree is listed yet.".to_string()),
+            },
+            _ => {}
+        },
+        Overlay::SwitchReviewConfirm {
+            target,
+            repository,
+            notice,
+            discard_selected,
+            previous,
+            ..
+        } => match msg {
+            Msg::OverlayCancel | Msg::Quit => {
+                // Back to the dialog the question interrupted, with its text.
+                model.overlay = previous.take().map_or(Overlay::None, |dialog| *dialog);
+            }
+            Msg::OverlayTab | Msg::MoveLeft | Msg::MoveRight => {
+                *discard_selected = !*discard_selected;
+            }
+            Msg::OverlayChar('y') | Msg::DiscardReviewSwitch => {
+                let target = target.clone();
+                let repository = repository.clone();
+                let notice = notice.clone();
+                previous.take();
+                model.overlay = Overlay::None;
+                effects.push(Effect::SwitchReview {
+                    target,
+                    notice,
+                    repository,
+                });
+            }
+            Msg::OverlayChar(_) => {}
+            Msg::OverlayConfirm | Msg::SelectOrActivate => {
+                let target = target.clone();
+                let repository = repository.clone();
+                let notice = notice.clone();
+                if *discard_selected {
+                    previous.take();
+                    model.overlay = Overlay::None;
+                    effects.push(Effect::SwitchReview {
+                        target,
+                        notice,
+                        repository,
+                    });
+                } else {
+                    model.overlay = previous.take().map_or(Overlay::None, |dialog| *dialog);
+                    model.status_message = Some(
+                        "The switch was not made: what you were writing is still here.".to_string(),
+                    );
                 }
             }
             _ => {}

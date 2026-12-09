@@ -138,6 +138,8 @@ impl ReviewUi {
             seq: model.reload_seq,
             target,
         });
+        // The header's worktree badge is drawn from the first frame on: a local read.
+        worker.send(WorkerReq::ListWorktrees { seq: 0 });
 
         // Images are drawn only where the terminal has a graphics protocol.
         model.preview.graphics = GraphicsProtocol::detect();
@@ -725,6 +727,15 @@ fn event_loop(
                     Msg::WorkerImagePrepared { key, result }
                 }
                 WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+                WorkerResp::WorktreesLoaded {
+                    seq,
+                    worktrees,
+                    error,
+                } => Msg::WorkerWorktrees {
+                    seq,
+                    worktrees,
+                    error,
+                },
                 WorkerResp::Error { task, message, .. } => Msg::WorkerError { task, message },
             };
             let effects = update(model, msg);
@@ -1212,6 +1223,10 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
             KeyCode::Char('b') if matches!(overlay, Overlay::CommentComposer { .. }) => {
                 Some(Msg::ComposerToggleBlocking)
             }
+            // The worktree switcher, beside the queue's `Q` and the mode switcher's `m`.
+            KeyCode::Char('w') if matches!(overlay, Overlay::None) => {
+                Some(Msg::OpenWorktreeSwitcher)
+            }
             _ => None,
         };
     }
@@ -1250,6 +1265,25 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
                 KeyCode::Enter => Some(Msg::OverlayConfirm),
                 KeyCode::Down | KeyCode::Char('j') => Some(Msg::MoveDown),
                 KeyCode::Up | KeyCode::Char('k') => Some(Msg::MoveUp),
+                _ => None,
+            };
+        }
+        Overlay::WorktreeSwitcher { .. } => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Down | KeyCode::Char('j') => Some(Msg::MoveDown),
+                KeyCode::Up | KeyCode::Char('k') => Some(Msg::MoveUp),
+                KeyCode::Char('c') => Some(Msg::CompareWorktree),
+                KeyCode::Char('y') => Some(Msg::CopyWorktreePath),
+                _ => None,
+            };
+        }
+        Overlay::SwitchReviewConfirm { .. } => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Enter | KeyCode::Char('y') => Some(Msg::OverlayConfirm),
+                KeyCode::Tab | KeyCode::Left | KeyCode::Right => Some(Msg::OverlayTab),
                 _ => None,
             };
         }
@@ -1427,6 +1461,7 @@ fn execute_effects(
                 worker.open_pull_request(&repository, reference, &model.config);
             }
             Effect::CancelOpenPullRequest => worker.cancel_pull_request(),
+            Effect::ListWorktrees { seq } => worker.send(WorkerReq::ListWorktrees { seq }),
             Effect::SwitchReview {
                 target,
                 notice,

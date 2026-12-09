@@ -79,6 +79,10 @@ pub enum Action {
     ToggleFiles,
     /// `i`, from the header.
     ToggleSidePanel,
+    /// `Ctrl-W`, from the header's worktree badge: the Worktree Switcher.
+    OpenWorktrees,
+    /// "Discard and switch" in the question before a switch of review.
+    DiscardSwitch,
     /// `r` in the Review Queue.
     QueueRefresh,
 }
@@ -96,6 +100,8 @@ impl Action {
             Self::Reload => Msg::RequestReload,
             Self::ToggleFiles => Msg::ToggleNavPane,
             Self::ToggleSidePanel => Msg::ToggleInspector,
+            Self::OpenWorktrees => Msg::OpenWorktreeSwitcher,
+            Self::DiscardSwitch => Msg::DiscardReviewSwitch,
             Self::QueueRefresh => Msg::Queue(crate::queue_view::QueueMsg::Refresh),
         }
     }
@@ -396,6 +402,7 @@ fn dialog_selected(overlay: &Overlay) -> Option<usize> {
         Overlay::ModeSwitcher { selected, .. }
         | Overlay::ThemePicker { selected, .. }
         | Overlay::FuzzyJump { selected, .. }
+        | Overlay::WorktreeSwitcher { selected }
         | Overlay::DefinitionPicker { selected, .. } => Some(*selected),
         _ => None,
     }
@@ -472,6 +479,7 @@ fn scrolls_with_keys(overlay: &Overlay) -> bool {
         Overlay::ModeSwitcher { .. }
             | Overlay::ThemePicker { .. }
             | Overlay::FuzzyJump { .. }
+            | Overlay::WorktreeSwitcher { .. }
             | Overlay::DefinitionPicker { .. }
             | Overlay::DefinitionPeek { .. }
             | Overlay::CrashReport { .. }

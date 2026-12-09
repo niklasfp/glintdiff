@@ -56,6 +56,7 @@ has them. `?` shows the key map inside the terminal UI.
 | `j` / `k` (`↓` / `↑`), `Ctrl-n` / `Ctrl-p`, `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp`, `g` / `G` in the Review Queue (`glintdiff`) | Move the cursor a row (`j` / `k`, `Ctrl-n` / `Ctrl-p`), a page of rows (`Ctrl-d` / `Ctrl-u` and `PageDown` / `PageUp` alike), or to the first or the last row (`g` / `G`) |
 | `z` / `u` in the Review Queue (`glintdiff`) | Snooze the pull request under the cursor (then `c` until it changes, `t` until tomorrow, or `Tab` / the arrows and `Enter`; `Esc` snoozes nothing) / bring a snoozed one back (in the *Snoozed* view or under an `is:snoozed` filter) |
 | `N` | Open the next pull request of the Review Queue: the row after the one last opened from it, in the view it was opened from, skipping rows with no clone here. At the end of the view the status line says so |
+| `Ctrl-W` (both apps) | Open the Worktree Switcher: the main and linked worktrees of the repository, each with its branch, lock state and review glance (see [Worktrees](features.md#worktrees)). `j` / `k` move, `Enter` switches to the selected worktree, `c` compares its branch with this review's base as a range (nothing is checked out), `y` copies its working tree path, `Esc` closes. In `glintdiff-gui` the `wt:` badge in the title bar and **Switch Worktree…** in the command palette open it, and `e` opens the worktree in the editor. Before a switch over unsent text both apps ask: `Enter` keeps the text, `y` gives it up and switches |
 | `Enter` / `r` / `[` `]` (`Tab` `Shift-Tab`) / `f` or `/` / `Esc` or `q` in the Review Queue (`glintdiff`) | Open the pull request under the cursor in its clone / fetch the view now / previous or next view / filter the rows (`Enter` keeps the filter, `Esc` clears it) / close (in `glintdiff queue`: quit). While the queue is off only `Enter` (turn it on), `Esc` and `q` do anything. Before switching to another repository over unsent text the queue asks; `Tab` or the arrows pick **Stay** or **Discard and open**, `Enter` chooses, `Esc` stays |
 | `S` / `E` in the Review Queue (`glintdiff`) | Save the view with the filter as a view of its own, after asking for its name (`Enter` saves, `Esc` cancels) / open the views in Settings (in `glintdiff queue`, which has no Settings, it says where views are edited). **Save as view** and **Edit views** next to the filter in `glintdiff-gui` |
 | `j` / `k`, `Ctrl-d` / `Ctrl-u`, `gg` / `G` in the `PR & Jira` tab (`glintdiff`) | Go to the next / previous row the cursor rests on (the pull request, its threads, the issues) while it is in view, and scroll one row otherwise, which is how a long description is read; scroll half a page; jump to the top / bottom (in `glintdiff-gui`: scroll the panel) |
@@ -99,15 +100,15 @@ Every click does what a key does, and the keys work as before:
 - In the Review Queue a click on a row selects it and a click on the selected row opens it, a
   click on a view's tab shows that view and a click on the filter line starts typing a filter. While
   the queue is off, only a click on the footer's **Enter: turn the queue on** turns it on.
-- In a dialog with a list (diff modes, themes, the fuzzy jump, definitions) a click selects an
-  item and a click on the selected one chooses it, as `Enter` does. In Settings a click on a
-  section opens it, a click on a row selects it and a click on the selected row is `Enter` on it
-  (a switch such as Mouse changes). A click outside a dialog does nothing.
+- In a dialog with a list (diff modes, themes, the fuzzy jump, definitions, worktrees) a click
+  selects an item and a click on the selected one chooses it, as `Enter` does. In Settings a
+  click on a section opens it, a click on a row selects it and a click on the selected row is
+  `Enter` on it (a switch such as Mouse changes). A click outside a dialog does nothing.
 - The keys a dialog or notice names in its frame (`Enter: publish`, `Tab: verdict`,
   `Esc: cancel`, `y Copy`, `d Dismiss`, …) take a click, as does the verdict line of the publish
   dialog. In the header a click on the crash notice opens the report, a click on the
-  `Changes detected` banner reloads, and a click on `b:files` / `i:side panel` shows or hides
-  that pane.
+  `Changes detected` banner reloads, a click on `wt:<name>` opens the Worktree Switcher, and a
+  click on `b:files` / `i:side panel` shows or hides that pane.
 - A click on a link (a pull request, an issue, a web address) opens it in the browser, as
   `Enter` on it does.
 - The pointer resting on a link to an issue or a pull request shows its preview card, which
@@ -165,9 +166,10 @@ the keyboard:
   Definitions are looked up from the files the review changes: in the Source view of another
   file the status bar says so.
 - `e` opens the file at the cursor line. From a deleted line, which the file on disk no longer
-  has, the editor opens at the line that follows it there.
+  has, the editor opens at the line that follows it there. In the Worktree Switcher it opens
+  the selected worktree's folder.
 - `v`, `s`, `w`, `o`, `M`, `t`, `a`, `b`, `i`, `]`, `1` / `2` / `3` / `4`, `gt` / `gT`, `A`, `T`,
-  `S`, `P`, `#`, `r`, `N` and `/` do what the table says.
+  `S`, `P`, `#`, `r`, `N`, `Ctrl-W` and `/` do what the table says.
 - `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
   `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘+` / `⌘-` / `⌘0`
   (code font size), and `+` (or `=`) / `-` / `0` / `1` while an image preview shows.
