@@ -506,6 +506,15 @@ impl<F: WorkerFrontend> WorkerHandle<F> {
         self.opening.borrow_mut().take();
     }
 
+    /// What the pull request being opened is doing now, for the indicator; `None` when none
+    /// is being opened.
+    pub fn pull_request_activity(&self) -> Option<crate::activity::Activity> {
+        self.opening
+            .borrow()
+            .as_ref()
+            .map(PullRequestOpening::activity)
+    }
+
     /// The outcome of the pull request being opened, once: `None` while it is still running or
     /// when none was started.
     pub fn poll_pull_request(&self) -> Option<crate::error::Result<OpenedPullRequest>> {

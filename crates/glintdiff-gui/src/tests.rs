@@ -83,7 +83,7 @@ fn create_fixture() -> Fixture {
 
 /// The scenes of the start page. Each closes the review for good, so it cannot share a
 /// runtime with the scenes of a review.
-const START_PAGE_SCENES: [&str; 11] = [
+const START_PAGE_SCENES: [&str; 12] = [
     crate::START_PAGE_SCENE,
     crate::START_PAGE_RECENT_SCENE,
     crate::HOME_QUEUE_SCENE,
@@ -95,6 +95,7 @@ const START_PAGE_SCENES: [&str; 11] = [
     crate::HOME_QUEUE_LOCAL_FIRST_SCENE,
     crate::HOME_QUEUE_SNOOZE_SCENE,
     crate::HOME_QUEUE_SNOOZED_SCENE,
+    crate::HOME_QUEUE_ENRICHING_SCENE,
 ];
 
 /// Every scene that shows a review. The ones left out close the review for good or hide it
@@ -21974,5 +21975,160 @@ query = "is:snoozed"
         assert_eq!(shown_keys(&rt), shown);
         assert_eq!(rt.state.queue.runs_started, runs);
         assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// The label of the element keyed `key`, or `None` when it is not drawn.
+fn activity_label(rt: &Runtime<AppState>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .map(|e| e.label.unwrap_or_default())
+}
+
+/// The phases of every looping element drawn: the loader of an indicator.
+fn loop_phases(rt: &Runtime<AppState>) -> Vec<f64> {
+    rt.elements()
+        .into_iter()
+        .filter_map(|e| e.loop_phase)
+        .collect()
+}
+
+#[test]
+fn the_status_bar_shows_external_work_until_it_ends() {
+    use crate::activity_ui::STATUS_ACTIVITY_KEY;
+    use glintdiff_core::thread_actions::{PendingThreadAction, ThreadAction};
+
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = runtime(state, true);
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY), None);
+    assert!(rt.state.activities().is_empty());
+
+    rt.update(|s, _| s.mark_external_work_for_scene(true, false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        activity_label(&rt, STATUS_ACTIVITY_KEY).as_deref(),
+        Some("Syncing the pull request and its issues…")
+    );
+
+    rt.update(|s, _| {
+        s.thread_actions.start(PendingThreadAction {
+            thread_id: "PRRT_1".into(),
+            action: ThreadAction::Reopen,
+        });
+        s.mark_external_work_for_scene(false, true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        activity_label(&rt, STATUS_ACTIVITY_KEY).as_deref(),
+        Some("Publishing the review… (+1 more)")
+    );
+    assert_eq!(
+        crate::activity_ui::summary(&rt.state).as_deref(),
+        Some("Publishing the review… (+1 more)")
+    );
+
+    // The answers are in: nothing is left on screen.
+    rt.update(|s, _| {
+        s.mark_external_work_for_scene(false, false);
+        s.thread_actions = Default::default();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY), None);
+}
+
+#[test]
+fn a_sync_that_fails_takes_its_indicator_with_it() {
+    use glintdiff_core::worker::WorkerTask;
+
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.mark_external_work_for_scene(true, true);
+    assert_eq!(state.activities().len(), 2);
+    state.apply_worker_error(0, WorkerTask::Sync, "unreachable".into());
+    state.apply_worker_error(0, WorkerTask::Publish, "refused".into());
+    assert!(state.activities().is_empty());
+}
+
+#[test]
+fn the_review_queue_heading_counts_the_rows_it_enriches_until_the_run_is_dropped() {
+    use crate::activity_ui::{QUEUE_ACTIVITY_KEY, STATUS_ACTIVITY_KEY};
+
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    let enriching = SCENES
+        .iter()
+        .find(|(name, _)| *name == crate::HOME_QUEUE_ENRICHING_SCENE)
+        .unwrap()
+        .1;
+    enriching(&mut state);
+    let mut rt = runtime(state, false);
+    let said = "Fetching checks and threads on github.com 20/45";
+    assert_eq!(
+        activity_label(&rt, QUEUE_ACTIVITY_KEY).as_deref(),
+        Some(said)
+    );
+    assert_eq!(
+        activity_label(&rt, STATUS_ACTIVITY_KEY).as_deref(),
+        Some(said)
+    );
+    // Counted work draws a ring filled to the share done.
+    let ring = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.role == "progressbar"
+                && e.label.as_deref() == Some("Fetching checks and threads on github.com")
+        })
+        .expect("a progress ring");
+    assert!(!ring.exiting);
+
+    rt.update(|s, _| s.queue.queue.cancel_refresh());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(activity_label(&rt, QUEUE_ACTIVITY_KEY), None);
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY), None);
+}
+
+#[test]
+fn the_open_pull_request_prompt_says_the_step_and_stopping_clears_it() {
+    use crate::activity_ui::OPEN_PR_ACTIVITY_KEY;
+
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_pull_request_prompt();
+    state.open_pr.fetching = Some("acme/app#128".to_string());
+    let mut rt = runtime(state, true);
+    assert_eq!(
+        activity_label(&rt, OPEN_PR_ACTIVITY_KEY).as_deref(),
+        Some("Looking up pull request acme/app#128 at its host…")
+    );
+    rt.update(|s, _| s.close_open_pull_request());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(activity_label(&rt, OPEN_PR_ACTIVITY_KEY), None);
+    assert!(rt.state.activities().is_empty());
+}
+
+#[test]
+fn the_loader_turns_with_animations_on_and_stands_still_with_them_off() {
+    let fx = create_fixture();
+    for (mode, moves) in [
+        (glintdiff_core::config::AnimationMode::On, true),
+        (glintdiff_core::config::AnimationMode::Off, false),
+    ] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        state.app_config.ui.animations.mode = mode;
+        state.mark_external_work_for_scene(true, false);
+        let mut rt = runtime(state, true);
+        rt.frame(0.1);
+        let before = loop_phases(&rt);
+        assert!(!before.is_empty(), "the loader is drawn ({mode:?})");
+        rt.frame(0.3);
+        let after = loop_phases(&rt);
+        assert_eq!(
+            before != after,
+            moves,
+            "{mode:?}: {before:?} then {after:?}"
+        );
     }
 }

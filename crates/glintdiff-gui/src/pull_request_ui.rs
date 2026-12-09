@@ -19,10 +19,11 @@
 
 use std::path::PathBuf;
 
+use glintdiff_core::activity::{Activity, ActivityKind};
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::pull_request::{
-    OpenedPullRequest, PullRequestOpening, PullRequestRef, RepositorySearch, reopen_reference,
-    unknown_repository_message,
+    OpenStage, OpenedPullRequest, PullRequestOpening, PullRequestRef, RepositorySearch,
+    reopen_reference, unknown_repository_message,
 };
 use glintdiff_core::recent::repository_name;
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
@@ -138,6 +139,28 @@ impl AppState {
             self.open_pr.input = TextEdit::new(reference);
         }
         self.pending_focus = Some(OPEN_PR_INPUT_KEY);
+    }
+
+    /// What the pull request being opened is doing: the step of the fetch, then the switch
+    /// to its review until the worker has resolved it. `None` when none is being opened.
+    pub fn opening_activity(&self) -> Option<Activity> {
+        let reference = self.open_pr.fetching.as_deref()?;
+        Some(match &self.open_pr.opening {
+            Some(opening) => opening.activity(),
+            None if self.is_switching_to_pull_request() => Activity::new(
+                ActivityKind::OpenPullRequest,
+                format!("Opening the review of pull request {reference}"),
+            ),
+            // A state that shows a fetch without running one (a scene) is at its first step
+            // that asks the host.
+            None => match reference.parse::<PullRequestRef>() {
+                Ok(parsed) => OpenStage::LookingUp.activity(&parsed),
+                Err(_) => Activity::new(
+                    ActivityKind::OpenPullRequest,
+                    format!("Fetching pull request {reference}"),
+                ),
+            },
+        })
     }
 
     /// Whether the prompt is busy with what was typed: looking for its repository, or
@@ -404,6 +427,15 @@ pub fn mount_open_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
                     .font(theme.ui_semibold(kit))
                     .color(theme.accent),
                 )
+                .children(s.opening_activity().map(|activity| {
+                    crate::activity_ui::indicator(
+                        crate::activity_ui::OPEN_PR_ACTIVITY_KEY,
+                        &activity,
+                        0,
+                        theme,
+                        kit,
+                    )
+                }))
                 .child(
                     text("Looking it up at its host and fetching its commits.")
                         .font(theme.small(kit))

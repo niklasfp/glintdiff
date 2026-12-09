@@ -383,6 +383,14 @@ impl AppState {
         self.background.syncing
     }
 
+    /// Marks a sync and a publish as on their way without sending anything, for the scenes
+    /// and tests of the activity indicator: a real one would ask a host.
+    #[doc(hidden)]
+    pub fn mark_external_work_for_scene(&mut self, syncing: bool, publishing: bool) {
+        self.background.syncing = syncing;
+        self.background.publishing = publishing;
+    }
+
     /// A review is being published and has not been answered yet.
     pub fn is_publishing(&self) -> bool {
         self.background.publishing
@@ -801,7 +809,8 @@ impl AppState {
             return;
         }
         self.background.syncing = true;
-        self.status_message = Some("Syncing the pull request and its issues...".to_string());
+        // The status bar says the sync is on its way for as long as it is.
+        self.status_message = None;
         let config = Box::new(self.app_config.clone());
         self.send_worker(WorkerReq::SyncExternal { config });
     }
@@ -845,7 +854,8 @@ impl AppState {
         self.publish_open = false;
         self.publish_summary = rune::TextEdit::default();
         self.background.publishing = true;
-        self.status_message = Some("Publishing the review...".to_string());
+        // The status bar says the review is being published until the worker answers.
+        self.status_message = None;
         let config = Box::new(self.app_config.clone());
         self.send_worker(WorkerReq::PublishReview {
             config,
@@ -1539,7 +1549,7 @@ impl AppState {
         }
     }
 
-    fn apply_worker_error(&mut self, seq: u64, task: WorkerTask, message: String) {
+    pub(crate) fn apply_worker_error(&mut self, seq: u64, task: WorkerTask, message: String) {
         match task {
             WorkerTask::Open => self.worker_stopped(Some(message)),
             WorkerTask::Reload => {

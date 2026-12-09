@@ -441,9 +441,10 @@ fn tab_rows(model: &AppModel, active: bool, width: u16) -> TabRows {
     };
 
     if model.syncing_external {
+        let said = glintdiff_core::activity::Activity::syncing_context().text();
         out.plain(
-            " Syncing GitHub PR & Atlassian issues...",
-            Style::default().fg(t.warn),
+            &format!(" {} {said}", model.spin.glyph()),
+            Style::default().fg(t.info),
         );
     }
 

@@ -59,6 +59,11 @@ impl PatternsUi {
 }
 
 impl AppState {
+    /// An import of issue tracker patterns is on its way, whether or not Settings is open.
+    pub fn importing_patterns(&self) -> bool {
+        self.patterns_ui.fetch.is_some()
+    }
+
     /// Starts the section afresh when Settings opens: the stored patterns are read, and a
     /// draft or a question left from last time is dropped. An import that is still running
     /// stays marked as running.

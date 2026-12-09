@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
+use glintdiff_core::activity::{Activity, ActivityKind};
 use glintdiff_core::assistant::{
     AssistantChat, AssistantError, AssistantEvent, ChatMessage, Citation, PromptContext,
     QuickAction, TurnSummary,
@@ -54,10 +55,12 @@ use glintdiff_core::thread_actions::{
     ThreadOutcome,
 };
 use glintdiff_core::whole_files::WholeFiles;
+use glintdiff_core::worker::WorkerTask;
 use glintdiff_core::{
     FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
 };
 
+use crate::activity_view::Spin;
 use crate::links::LinkState;
 use crate::preview::{ImageKey, PictureSide, PreparedImage, PreviewState};
 use crate::queue_view::{QueueEffect, QueueMsg, QueuePanel};
@@ -757,6 +760,13 @@ pub struct AppModel {
     /// Settings dialog, so that closing and reopening Settings neither hides a running import
     /// nor lets a second one start.
     pub pattern_import_running: bool,
+    /// The pull request a review is being published to, while the worker publishes it.
+    pub publishing_review: Option<u64>,
+    /// What the pull request being opened is doing, as the event loop last read it from the
+    /// worker. `None` when none is being opened, and in a model no event loop runs.
+    pub opening_activity: Option<Activity>,
+    /// Which frame of the activity spinner to draw, set by the event loop before each frame.
+    pub spin: Spin,
     pub file_seq: u64,
     pub nav_seq: u64,
 
@@ -805,6 +815,42 @@ pub enum PrTabItem {
 }
 
 impl AppModel {
+    /// The external work on its way, the one that started first first: the Review Queue's
+    /// run, a pull request being opened, a sync, a publish, a thread action and an import of
+    /// issue tracker patterns. Worked out from the state that says each is on its way, so an
+    /// activity is gone as soon as its answer, failure or cancellation is in.
+    pub fn activities(&self) -> Vec<Activity> {
+        let mut out = Vec::new();
+        if let Some(activity) = self.queue.queue.activity() {
+            out.push(activity);
+        }
+        if let Overlay::OpenPullRequest {
+            fetching: Some(reference),
+            ..
+        } = &self.overlay
+        {
+            out.push(self.opening_activity.clone().unwrap_or_else(|| {
+                Activity::new(
+                    ActivityKind::OpenPullRequest,
+                    format!("Fetching pull request {reference}"),
+                )
+            }));
+        }
+        if self.syncing_external {
+            out.push(Activity::syncing_context());
+        }
+        if let Some(number) = self.publishing_review {
+            out.push(Activity::publishing_review(Some(number)));
+        }
+        if let Some(pending) = self.thread_actions.running() {
+            out.push(Activity::thread_action(&pending.action));
+        }
+        if self.pattern_import_running {
+            out.push(Activity::importing_patterns());
+        }
+        out
+    }
+
     /// The rows of the PR & Jira tab the cursor moves over: the pull request, its review
     /// threads, then the review's issues (primary first).
     pub fn pr_tab_items(&self) -> Vec<PrTabItem> {
@@ -1289,6 +1335,7 @@ impl AppModel {
             .or_else(|| review_queue_startup_warnings(&config).into_iter().next());
 
         let config_review_queue = config.review_queue.clone();
+        let animate = Spin::animates(&config.ui.animations);
         let mut model = Self {
             inspector_open: config.ui.inspector_open,
             diff_opts: DiffOptions {
@@ -1359,6 +1406,9 @@ impl AppModel {
             stats: StatsProgress::default(),
             counts_missing: false,
             pattern_import_running: false,
+            publishing_review: None,
+            opening_activity: None,
+            spin: Spin { millis: 0, animate },
             file_seq: 0,
             nav_seq: 0,
             jump_history: JumpHistory::default(),
@@ -2894,7 +2944,10 @@ pub enum Msg {
     WorkerPatternsImported {
         outcome: Result<ImportReport, String>,
     },
-    WorkerError(String),
+    WorkerError {
+        task: WorkerTask,
+        message: String,
+    },
 }
 
 /// Pure MVU state reducer returning side-effects for the runtime to execute.
@@ -3305,6 +3358,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return effects;
         }
         Msg::WorkerReviewPublished { message } => {
+            model.publishing_review = None;
             let mut said = format!("Published PR review: {message}");
             // A pull request opened from the queue: the key that goes on is named, and
             // nothing opens until it is pressed.
@@ -3351,7 +3405,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             return effects;
         }
-        Msg::WorkerError(err) => {
+        Msg::WorkerError { task, message: err } => {
+            if task == WorkerTask::Publish {
+                model.publishing_review = None;
+            }
             // If it was the change list that failed, it is not on its way any more.
             model.changes_loading = false;
             model.loading_file = false;
@@ -4426,7 +4483,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.syncing_external = true;
             model.inspector_open = true;
             model.inspector_tab = InspectorTab::PrAndIssues;
-            model.status_message = Some("Syncing GitHub PR & Atlassian issues...".to_string());
+            // The footer says the sync is on its way for as long as it is.
+            model.status_message = None;
             effects.push(Effect::SyncExternal);
         }
         Msg::OpenPublishReview => {
@@ -4913,7 +4971,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             Msg::OverlayConfirm => {
                 let pending = pending.clone();
                 model.overlay = Overlay::None;
-                model.status_message = Some(pending.action.sending_message().to_string());
+                // The footer says the action is on its way until GitHub answers.
+                model.status_message = None;
                 effects.push(Effect::ActOnThread {
                     thread_id: pending.thread_id.clone(),
                     action: pending.action.clone(),
@@ -4943,11 +5002,9 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     &model.comment_labels,
                 );
                 model.overlay = Overlay::None;
-                model.status_message = Some(format!(
-                    "Publishing {} review to PR #{}...",
-                    request.verdict.label(),
-                    request.pr_number
-                ));
+                // The footer says the review is being published until the worker answers.
+                model.publishing_review = Some(request.pr_number);
+                model.status_message = None;
                 effects.push(Effect::PublishPrReview { request });
             }
             _ => {}

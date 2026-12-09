@@ -21,7 +21,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use crate::ReviewWorkspace;
+use crate::activity::{Activity, ActivityKind};
 use crate::config::AppConfig;
 use crate::error::{CoreError, Result};
 use crate::git::{DiffTarget, GitRepository, OWNED_REF_NAMESPACE, RepoContext};
@@ -587,6 +588,37 @@ impl OpenedPullRequest {
     }
 }
 
+/// Which step of opening a pull request is under way, for the indicator of both frontends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenStage {
+    /// Finding its remote and the login for its host, which can run `gh`.
+    Preparing = 0,
+    /// Looking it up at its host.
+    LookingUp = 1,
+    /// Fetching its commits with `git fetch`.
+    Fetching = 2,
+}
+
+impl OpenStage {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::LookingUp,
+            2 => Self::Fetching,
+            _ => Self::Preparing,
+        }
+    }
+
+    /// What the indicator says while `reference` is at this step.
+    pub fn activity(self, reference: &PullRequestRef) -> Activity {
+        let label = match self {
+            Self::Preparing => format!("Preparing to open pull request {reference}"),
+            Self::LookingUp => format!("Looking up pull request {reference} at its host"),
+            Self::Fetching => format!("Fetching the commits of pull request {reference}"),
+        };
+        Activity::new(ActivityKind::OpenPullRequest, label)
+    }
+}
+
 /// Looks a pull request up at its host and fetches it for review.
 ///
 /// This is the only step that uses the network. It writes fetched objects, the two refs of the
@@ -598,6 +630,18 @@ pub fn open_pull_request(
     config: &AppConfig,
     cancel: &AtomicBool,
 ) -> Result<OpenedPullRequest> {
+    open_pull_request_with(repo_path, reference, config, cancel, &|_| {})
+}
+
+/// [`open_pull_request`], telling `stage` each step as it starts.
+pub fn open_pull_request_with(
+    repo_path: &Path,
+    reference: &PullRequestRef,
+    config: &AppConfig,
+    cancel: &AtomicBool,
+    stage: &dyn Fn(OpenStage),
+) -> Result<OpenedPullRequest> {
+    stage(OpenStage::Preparing);
     let git = GitRepository::discover(repo_path)?;
     let remotes = hosted_remotes(&git);
     let remote = match_remote(reference, &remotes, config.github.host.as_deref())?;
@@ -611,13 +655,14 @@ pub fn open_pull_request(
         ))
     })?;
     let store = ReviewStore::open(&ReviewStore::default_db_path(git.git_common_dir()))?;
-    fetch_for_review(
+    fetch_for_review_with(
         &git,
         &store,
         &key,
         &remote.slug(),
         provider.as_ref(),
         cancel,
+        stage,
     )
 }
 
@@ -631,7 +676,21 @@ pub fn fetch_for_review(
     provider: &dyn PullRequestProvider,
     cancel: &AtomicBool,
 ) -> Result<OpenedPullRequest> {
+    fetch_for_review_with(git, store, key, repo_name, provider, cancel, &|_| {})
+}
+
+/// [`fetch_for_review`], telling `stage` each step as it starts.
+pub fn fetch_for_review_with(
+    git: &GitRepository,
+    store: &ReviewStore,
+    key: &PullRequestKey,
+    repo_name: &str,
+    provider: &dyn PullRequestProvider,
+    cancel: &AtomicBool,
+    stage: &dyn Fn(OpenStage),
+) -> Result<OpenedPullRequest> {
     let number = key.number();
+    stage(OpenStage::LookingUp);
     let mut lookup = provider
         .fetch_by_number(number)
         .map_err(|e| {
@@ -652,6 +711,7 @@ pub fn fetch_for_review(
     // a pull request that is in use.
     let session = store.ensure_session(&key.review_name(), None, None)?;
 
+    stage(OpenStage::Fetching);
     let fetched = fetch_pull_request(git, key, &lookup, cancel, FETCH_TIMEOUT)?;
     lookup.info = store.upsert_pr_cache(session.id, &lookup.info)?;
     // Pruning is housekeeping: a failure must not stop the review that was just fetched.
@@ -686,6 +746,8 @@ pub fn fetch_for_review(
 pub struct PullRequestOpening {
     reference: PullRequestRef,
     cancel: Arc<AtomicBool>,
+    /// The [`OpenStage`] the thread is at.
+    stage: Arc<AtomicU8>,
     result: mpsc::Receiver<Result<OpenedPullRequest>>,
 }
 
@@ -694,9 +756,15 @@ impl PullRequestOpening {
     pub fn start(repo_path: &Path, reference: PullRequestRef, config: &AppConfig) -> Self {
         let (path, config) = (repo_path.to_path_buf(), config.clone());
         let wanted = reference.clone();
-        Self::run(reference, move |cancel| {
-            open_pull_request(&path, &wanted, &config, cancel)
-        })
+        let stage = Arc::new(AtomicU8::new(OpenStage::Preparing as u8));
+        let at = Arc::clone(&stage);
+        let mut opening = Self::run(reference, move |cancel| {
+            open_pull_request_with(&path, &wanted, &config, cancel, &|step| {
+                at.store(step as u8, Ordering::Relaxed);
+            })
+        });
+        opening.stage = stage;
+        opening
     }
 
     /// Runs `open`, which opens `reference`, on a background thread. It is handed the flag
@@ -718,6 +786,7 @@ impl PullRequestOpening {
         Self {
             reference,
             cancel,
+            stage: Arc::new(AtomicU8::new(OpenStage::LookingUp as u8)),
             result,
         }
     }
@@ -725,6 +794,17 @@ impl PullRequestOpening {
     /// The pull request being opened.
     pub fn reference(&self) -> &PullRequestRef {
         &self.reference
+    }
+
+    /// The step the opening is at. One started with [`Self::run`] says it is looking the pull
+    /// request up throughout.
+    pub fn stage(&self) -> OpenStage {
+        OpenStage::from_u8(self.stage.load(Ordering::Relaxed))
+    }
+
+    /// What the indicator says about this opening now.
+    pub fn activity(&self) -> Activity {
+        self.stage().activity(&self.reference)
     }
 
     /// Stops the fetch. The result that follows is the cancellation error.

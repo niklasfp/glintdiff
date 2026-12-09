@@ -14,7 +14,7 @@ use crate::comment_time::Clock;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::review_queue::provider::QueueEnrichment;
 use crate::review_queue::query::ViewQuery;
-use crate::review_queue::run::{QueueEvent, QueuePart};
+use crate::review_queue::run::{QueueEvent, QueuePart, QueueStep};
 use crate::review_queue::{
     CiRollup, DiffSize, Involvement, Known, LocalFacts, QueueAuthor, QueueItem, QueueItemKey,
     RequestedReviewer, ReviewQueue, Reviewer, SnoozeUntil, ThreadCount,
@@ -41,6 +41,12 @@ pub enum SampleQueue {
     /// review was opened here, `acme/web #1203` is snoozed until tomorrow and
     /// `acme/infra #77` until it changes.
     LocalFirst,
+    /// [`Self::Rows`] with a forced refresh on its way that has listed again and is asking
+    /// for the checks and threads of the rows: 20 of 45 done.
+    Enriching,
+    /// [`Self::Rows`] with a forced refresh on its way that is still finding the accounts,
+    /// before any host is asked.
+    Refreshing,
 }
 
 /// The head `acme/app #412` was last opened at here in [`SampleQueue::LocalFirst`]: not the
@@ -92,6 +98,25 @@ pub fn sample_queue(state: SampleQueue) -> ReviewQueue {
                     number,
                 };
                 queue.snooze(&key, until, &clock);
+            }
+        }
+        SampleQueue::Enriching | SampleQueue::Refreshing => {
+            fill(&mut queue, sample_items(), true, at);
+            let request = queue
+                .refresh_request(&involvement_view(), at, Duration::ZERO, true)
+                .expect("a forced request");
+            if state == SampleQueue::Enriching {
+                queue.apply(
+                    request.seq,
+                    QueueEvent::Progress {
+                        host: SAMPLE_HOST.to_string(),
+                        step: QueueStep::Enriching {
+                            done: 20,
+                            total: 45,
+                        },
+                    },
+                    at,
+                );
             }
         }
         SampleQueue::Empty => fill(&mut queue, Vec::new(), false, at),

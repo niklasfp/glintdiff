@@ -6683,7 +6683,7 @@ fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
     let screen = render_to_string(&mut model, 130, 30);
     assert!(screen.contains("Open pull request (Esc: stop)"), "{screen}");
     assert!(
-        screen.contains("◔ Fetching pull request acme/app#7..."),
+        screen.contains("⠋ Fetching pull request acme/app#7…"),
         "{screen}"
     );
     // Typing does nothing while it is fetched.
@@ -8372,7 +8372,13 @@ fn a_start_whose_change_list_fails_stops_saying_that_it_is_listing() {
     let mut model = starting_model(&ws);
     assert!(render_to_string(&mut model, 140, 30).contains("Listing changes…"));
 
-    let _ = update(&mut model, Msg::WorkerError("database is locked".into()));
+    let _ = update(
+        &mut model,
+        Msg::WorkerError {
+            task: glintdiff_core::worker::WorkerTask::Reload,
+            message: "database is locked".into(),
+        },
+    );
     let frame = render_to_string(&mut model, 140, 30);
     assert!(!frame.contains("Listing changes…"), "{frame}");
     assert!(frame.contains("database is locked"), "{frame}");
@@ -12552,7 +12558,7 @@ fn r_and_o_on_a_github_thread_ask_first_and_send_only_when_confirmed() {
     assert_eq!(model.overlay, Overlay::None);
     assert!(model.thread_actions.running().is_none());
 
-    // Asked again and confirmed: one request, and the status line says it is on its way.
+    // Asked again and confirmed: one request, and the footer says it is on its way.
     key_effects(&mut model, KeyCode::Char('R'));
     assert_eq!(
         key_effects(&mut model, KeyCode::Enter),
@@ -12562,8 +12568,9 @@ fn r_and_o_on_a_github_thread_ask_first_and_send_only_when_confirmed() {
         }]
     );
     assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.status_message, None);
     assert_eq!(
-        model.status_message.as_deref(),
+        glintdiff_core::activity::summary(&model.activities()).as_deref(),
         Some("Resolving the thread on GitHub…")
     );
     // One at a time.
@@ -15296,5 +15303,198 @@ query = "is:snoozed"
             model.queue.said.as_deref(),
             Some(glintdiff_core::review_queue::text::HELD_VIEW_REFRESH_NOTE)
         );
+    }
+}
+
+mod activity_indicators {
+    use glintdiff_core::activity::{ActivityKind, STATIC_INDICATOR};
+    use glintdiff_core::pull_request::OpenStage;
+    use glintdiff_core::review_queue::sample::{SampleQueue, sample_clock, sample_queue};
+    use glintdiff_core::thread_actions::{PendingThreadAction, ThreadAction};
+    use glintdiff_core::worker::WorkerTask;
+    use glintdiff_tui::queue_view::QueuePanel;
+
+    use super::*;
+
+    fn model() -> (tempfile::TempDir, AppModel) {
+        let dir = setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        (dir, model)
+    }
+
+    fn footer(model: &mut AppModel) -> String {
+        let screen = render_to_string(model, 140, 30);
+        screen.lines().last().unwrap().to_string()
+    }
+
+    fn kinds(model: &AppModel) -> Vec<ActivityKind> {
+        model.activities().iter().map(|a| a.kind).collect()
+    }
+
+    #[test]
+    fn a_sync_shows_in_the_footer_until_it_is_answered_or_fails() {
+        let (_dir, mut model) = model();
+        assert!(model.activities().is_empty());
+        assert!(!footer(&mut model).contains('…'));
+
+        let _ = update(&mut model, Msg::SyncExternal);
+        assert_eq!(kinds(&model), [ActivityKind::SyncContext]);
+        let line = footer(&mut model);
+        assert!(
+            line.contains("⠋ Syncing the pull request and its issues…"),
+            "{line}"
+        );
+        // A key press clears the status message, never the indicator.
+        model.status_message = None;
+        assert!(footer(&mut model).contains("Syncing the pull request"));
+
+        let _ = update(
+            &mut model,
+            Msg::WorkerError {
+                task: WorkerTask::Sync,
+                message: "GitHub could not be reached".into(),
+            },
+        );
+        assert!(model.activities().is_empty());
+        let line = footer(&mut model);
+        assert!(!line.contains("Syncing the pull request"), "{line}");
+        assert!(
+            line.contains("Error: GitHub could not be reached"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_publish_ends_with_its_answer_or_its_own_failure_only() {
+        let (_dir, mut model) = model();
+        model.publishing_review = Some(42);
+        assert!(footer(&mut model).contains("Publishing the review to PR #42…"));
+        // A failure of other work leaves the publish on its way.
+        let _ = update(
+            &mut model,
+            Msg::WorkerError {
+                task: WorkerTask::File,
+                message: "cannot read".into(),
+            },
+        );
+        assert_eq!(model.publishing_review, Some(42));
+        let _ = update(
+            &mut model,
+            Msg::WorkerError {
+                task: WorkerTask::Publish,
+                message: "refused".into(),
+            },
+        );
+        assert_eq!(model.publishing_review, None);
+
+        model.publishing_review = Some(42);
+        let _ = update(
+            &mut model,
+            Msg::WorkerReviewPublished {
+                message: "1 comment".into(),
+            },
+        );
+        assert!(model.activities().is_empty());
+    }
+
+    #[test]
+    fn several_activities_name_the_first_and_count_the_others() {
+        let (_dir, mut model) = model();
+        let _ = update(&mut model, Msg::SyncExternal);
+        model.thread_actions.start(PendingThreadAction {
+            thread_id: "PRRT_1".into(),
+            action: ThreadAction::Resolve,
+        });
+        model.pattern_import_running = true;
+        assert_eq!(
+            kinds(&model),
+            [
+                ActivityKind::SyncContext,
+                ActivityKind::ThreadAction,
+                ActivityKind::ImportPatterns
+            ]
+        );
+        let line = footer(&mut model);
+        assert!(
+            line.contains("Syncing the pull request and its issues… (+2 more)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_spinner_turns_with_time_and_stands_still_with_animations_off() {
+        let (_dir, mut model) = model();
+        let _ = update(&mut model, Msg::SyncExternal);
+        model.spin.millis = 350;
+        assert!(footer(&mut model).contains("⠸ Syncing"));
+        model.spin.animate = false;
+        model.spin.millis = 9_999;
+        let line = footer(&mut model);
+        assert!(
+            line.contains(&format!("{STATIC_INDICATOR} Syncing")),
+            "{line}"
+        );
+        // `[ui.animations] mode = "off"` is read when the model is built.
+        let dir = setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut config = AppConfig::default();
+        config.ui.animations.mode = glintdiff_core::config::AnimationMode::Off;
+        let still = AppModel::from_workspace(&ws, config, None).unwrap();
+        assert!(!still.spin.animate);
+    }
+
+    #[test]
+    fn the_review_queue_counts_the_rows_it_enriches_in_the_footer_and_its_header() {
+        let (_dir, mut model) = model();
+        model.config.review_queue.enabled = true;
+        model.queue = QueuePanel::new(
+            sample_queue(SampleQueue::Enriching),
+            &model.config.review_queue,
+        );
+        model.queue.clock = sample_clock();
+        let line = footer(&mut model);
+        assert!(
+            line.contains("Fetching checks and threads on github.com 20/45 ████░░░░░░"),
+            "{line}"
+        );
+        let _ = update(&mut model, Msg::OpenReviewQueue);
+        let screen = render_to_string(&mut model, 140, 30);
+        let header = screen
+            .lines()
+            .find(|line| line.contains("│") && line.contains("20/45"))
+            .unwrap_or_else(|| panic!("the queue's header counts the rows:\n{screen}"));
+        assert!(header.contains("████░░░░░░"), "{header}");
+
+        // A run dropped before it finished leaves nothing behind.
+        model.queue.queue.cancel_refresh();
+        assert!(model.activities().is_empty());
+        assert!(!render_to_string(&mut model, 140, 30).contains("20/45"));
+    }
+
+    #[test]
+    fn a_pull_request_being_opened_says_its_step_until_it_is_stopped() {
+        let (_dir, mut model) = model();
+        let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+        for ch in "acme/app#128".chars() {
+            let _ = update(&mut model, Msg::OverlayChar(ch));
+        }
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        assert_eq!(kinds(&model), [ActivityKind::OpenPullRequest]);
+        assert!(
+            render_to_string(&mut model, 140, 30).contains("⠋ Fetching pull request acme/app#128…")
+        );
+
+        // The event loop reads the step from the worker before each frame.
+        let reference: PullRequestRef = "acme/app#128".parse().unwrap();
+        model.opening_activity = Some(OpenStage::Fetching.activity(&reference));
+        let screen = render_to_string(&mut model, 140, 30);
+        assert!(
+            screen.contains("Fetching the commits of pull request acme/app#128…"),
+            "{screen}"
+        );
+
+        let _ = update(&mut model, Msg::OverlayCancel);
+        assert!(model.activities().is_empty());
     }
 }

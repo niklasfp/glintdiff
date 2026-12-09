@@ -113,6 +113,9 @@ const SCENES: &[&str] = &[
     "queue-snooze",
     "queue-snoozed",
     "queue-next",
+    "queue-enriching",
+    "activity",
+    "activity-static",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -345,6 +348,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "pr" => {
             model.inspector_open = true;
             model.inspector_tab = InspectorTab::PrAndIssues;
+        }
+        // A sync of the pull request and its issues on its way, with a thread being resolved
+        // on GitHub: the footer names the first and counts the other. `activity-static` is
+        // the same with `[ui.animations] mode = "off"`, where the spinner stands still.
+        "activity" | "activity-static" => {
+            model.set_external(glintdiff_core::providers::sample_review_context());
+            if scene == "activity-static" {
+                model.config.ui.animations.mode = glintdiff_core::config::AnimationMode::Off;
+                model.spin.animate = false;
+            }
+            let _ = update(&mut model, Msg::SyncExternal);
+            model
+                .thread_actions
+                .start(glintdiff_core::thread_actions::PendingThreadAction {
+                    thread_id: "PRRT_sample".to_string(),
+                    action: glintdiff_core::thread_actions::ThreadAction::Resolve,
+                });
         }
         "issues" => {
             // A canned pull request and issue references, so the links can be inspected
@@ -989,13 +1009,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "queue" | "queue-off" | "queue-empty" | "queue-rate-limited" | "queue-signed-out"
         | "queue-confirm" | "queue-picker" | "queue-save-view" | "queue-local-first"
-        | "queue-snooze" | "queue-snoozed" | "queue-next" => {
+        | "queue-snooze" | "queue-snoozed" | "queue-next" | "queue-enriching" => {
             // The sample queue both apps draw: the rows a run would have listed, never a
             // request. Opening the overlay asks for runs that a headless frame does not start.
             let state = match scene.as_str() {
                 "queue-empty" => SampleQueue::Empty,
                 "queue-rate-limited" => SampleQueue::RateLimited,
                 "queue-signed-out" => SampleQueue::SignedOut,
+                "queue-enriching" => SampleQueue::Enriching,
                 "queue-local-first" | "queue-snooze" | "queue-snoozed" | "queue-next" => {
                     SampleQueue::LocalFirst
                 }

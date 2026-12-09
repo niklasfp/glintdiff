@@ -126,7 +126,7 @@ smooth_scroll = true       # wheel glide and jump-to-line
 landing_highlight = true   # flash on the line a jump lands on
 ```
 
-`[ui.animations]` applies to `glintdiff-gui` only: the TUI has no animations and shows no rows for them, and its **Reset Section** (`D`) on Appearance and **Reset to Defaults** (`R`) leave these keys as they are. A file that still has the old `tui_spinners` key loads as before: the key is ignored, and the next save from Settings leaves it out.
+`[ui.animations]` applies to `glintdiff-gui`, with one exception: the terminal app's activity spinner reads `mode`, and stands still while it is `"off"` (`auto` turns, since a terminal cannot tell whether the system reduces motion). The TUI shows no rows for these keys, and its **Reset Section** (`D`) on Appearance and **Reset to Defaults** (`R`) leave these keys as they are. A file that still has the old `tui_spinners` key loads as before: the key is ignored, and the next save from Settings leaves it out.
 
 Fonts apply to `glintdiff-gui` only: a terminal chooses its own font, size and ligatures, so the TUI shows and edits `[ui.fonts]` under **Settings → Appearance & UI → Fonts** but draws with your terminal emulator's font. A family that is not installed falls back to the default without an error, and out-of-range numbers are clamped. Code is always drawn without ligatures.
 

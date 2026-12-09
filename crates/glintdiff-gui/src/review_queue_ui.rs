@@ -195,7 +195,7 @@ enum QueueFileOp {
 enum QueueFileOutcome {
     Loaded {
         generation: u64,
-        queue: ReviewQueue,
+        queue: Box<ReviewQueue>,
     },
     SnapshotSaved,
     SnoozesSaved {
@@ -236,7 +236,10 @@ impl QueueFileWriter {
                             if let Some(snooze_file) = snooze_file {
                                 queue.set_snoozes(Snoozes::load(&snooze_file));
                             }
-                            QueueFileOutcome::Loaded { generation, queue }
+                            QueueFileOutcome::Loaded {
+                                generation,
+                                queue: Box::new(queue),
+                            }
                         }
                         QueueFileOp::SaveSnapshot { file, queue } => {
                             let _ = queue.save(&file);
@@ -908,7 +911,7 @@ impl AppState {
             match outcome {
                 QueueFileOutcome::Loaded { generation, queue } => {
                     if generation == self.queue.generation && self.queue.loading {
-                        self.queue_snapshot_loaded(queue);
+                        self.queue_snapshot_loaded(*queue);
                         changed = true;
                     }
                 }
@@ -1712,8 +1715,18 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
     let status = view
         .map(|view| ui.queue.status_line(view, &s.clock))
         .unwrap_or_default();
+    heading = heading.child(el().grow(1.0));
+    // The run on its way: what it asks, and how many rows it has enriched.
+    if let Some(activity) = ui.queue.activity() {
+        heading = heading.child(crate::activity_ui::indicator(
+            crate::activity_ui::QUEUE_ACTIVITY_KEY,
+            &activity,
+            0,
+            theme,
+            kit,
+        ));
+    }
     heading = heading
-        .child(el().grow(1.0))
         .child(
             text(status)
                 .key(QUEUE_STATUS_KEY)

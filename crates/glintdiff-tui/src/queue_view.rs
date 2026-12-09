@@ -45,6 +45,7 @@ use glintdiff_core::review_queue::{
     AccountStatus, CiRollup, Known, QueueItemKey, QueueView, ReviewQueue, SnoozeUntil, VisibleRow,
 };
 
+use crate::activity_view::Spin;
 use crate::mouse::{Action, Hit, HitMap};
 use crate::theme::TuiTheme;
 use crate::view::{border_track, fill_row, render_scrollbar, wrap_words};
@@ -210,6 +211,8 @@ pub struct QueuePanel {
     pub looking_up: Option<QueueItemKey>,
     /// What the picker of `glintdiff queue` is doing with the row it opens (fetching it).
     pub progress: Option<String>,
+    /// Which frame of the activity spinner to draw, set by the event loop before each frame.
+    pub spin: Spin,
     /// The question about unsaved text, while it waits for an answer.
     pub confirm: Option<PendingOpen>,
     /// The name prompt of Save as view, while it is open: the new view's query is the
@@ -255,6 +258,7 @@ impl QueuePanel {
             notice: None,
             looking_up: None,
             progress: None,
+            spin: Spin::default(),
             confirm: None,
             save_view: None,
             saved_view: None,
@@ -1044,9 +1048,16 @@ pub fn render(
             .as_ref()
             .map(|key| format!("Looking for a clone of {}…", one_line(&key.repo_path)))
     });
+    // The run on its way, counted while it enriches rows.
+    if let Some(activity) = panel.queue.activity() {
+        lines.push(Line::from(crate::activity_view::spans(
+            &activity, 0, panel.spin, t,
+        )));
+    }
     let said = panel.said.as_deref().filter(|_| panel.snooze.is_none());
+    let spinner = format!(" {} ", panel.spin.glyph());
     for (text, color, mark) in [
-        (looking.as_deref(), t.info, " ! "),
+        (looking.as_deref(), t.info, spinner.as_str()),
         (said, t.info, " ! "),
         (notice, t.warn, " ! "),
         (panel.saved_view.as_deref(), t.good, " ✓ "),
@@ -1058,7 +1069,7 @@ pub fn render(
         {
             let prefix = if i == 0 { mark } else { "   " };
             lines.push(Line::from(vec![
-                Span::styled(prefix, Style::default().fg(color)),
+                Span::styled(prefix.to_string(), Style::default().fg(color)),
                 Span::styled(chunk, Style::default().fg(color)),
             ]));
         }

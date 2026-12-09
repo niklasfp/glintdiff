@@ -234,7 +234,8 @@ impl AppState {
         }
         self.thread_dialog = None;
         self.thread_reply = TextEdit::default();
-        self.status_message = Some(pending.action.sending_message().to_string());
+        // The status bar says the action is on its way until GitHub answers.
+        self.status_message = None;
         let req = WorkerReq::ThreadAction {
             config: Box::new(self.app_config.clone()),
             thread_id: pending.thread_id.clone(),
