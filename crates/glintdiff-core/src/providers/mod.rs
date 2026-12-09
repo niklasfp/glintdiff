@@ -548,44 +548,7 @@ pub trait PullRequestProvider: Send + Sync {
     fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<String>;
 }
 
-/// Linked Confluence or specification document attached to an issue.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkedDocument {
-    pub title: String,
-    pub url: String,
-    pub excerpt_md: Option<String>,
-}
-
-/// Normalized issue / ticket metadata cached in `issue_cache`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IssueInfo {
-    pub key: String,
-    pub provider: String,
-    pub url: String,
-    pub title: String,
-    pub status: String,
-    pub description_md: String,
-    pub acceptance_criteria_md: Option<String>,
-    pub linked_docs: Vec<LinkedDocument>,
-    pub fetched_at: DateTime<Utc>,
-}
-
-impl IssueInfo {
-    /// Whether this is a GitHub pull request rather than an issue. GitHub numbers both in one
-    /// sequence, and the fetched page address says which one a number is.
-    pub fn is_pull_request(&self) -> bool {
-        self.provider == "github" && self.url.contains("/pull/")
-    }
-
-    /// "pull request" or "issue".
-    pub fn kind_label(&self) -> &'static str {
-        if self.is_pull_request() {
-            "pull request"
-        } else {
-            "issue"
-        }
-    }
-}
+pub use crate::issues::{IssueInfo, LinkedDocument};
 
 /// Read-only issue tracker boundary (Atlassian MCP / Jira Cloud or Data Center REST, and
 /// GitHub for a repository's own issue numbers).
@@ -728,7 +691,9 @@ impl ExternalReviewContext {
 
     /// Fetched details of the issue with this key, if any.
     pub fn issue(&self, key: &str) -> Option<&IssueInfo> {
-        self.issues.iter().find(|i| i.key.eq_ignore_ascii_case(key))
+        self.issues
+            .iter()
+            .find(|i| i.display_key.eq_ignore_ascii_case(key))
     }
 
     /// The primary issue as one line of text: `PROJ-1234 (from the branch name) <url>`.
@@ -1014,29 +979,31 @@ fn sample_context(description: &str) -> ExternalReviewContext {
     );
     let fetched = [
         IssueInfo {
-            key: "PROJ-1234".into(),
-            provider: "atlassian-mcp".into(),
-            url: "https://jira.example.com/browse/PROJ-1234".into(),
-            title: "Login redirects forever after SSO".into(),
-            status: "In Progress".into(),
             description_md: "Users land back on the login page after signing in.".into(),
             acceptance_criteria_md: Some(
                 "- Signing in ends on the page the user asked for\n- An expired session asks once"
                     .into(),
             ),
-            linked_docs: Vec::new(),
             fetched_at: now,
+            ..IssueInfo::new(
+                crate::issues::IssueId::jira("jira.example.com", "PROJ-1234"),
+                "PROJ-1234",
+                "atlassian-mcp",
+                "https://jira.example.com/browse/PROJ-1234",
+                "Login redirects forever after SSO",
+                crate::issues::state::jira_state(Some("indeterminate"), "In Progress", None),
+            )
         },
         IssueInfo {
-            key: "#37".into(),
-            provider: "github".into(),
-            url: "https://github.com/acme/widgets/issues/37".into(),
-            title: "Redirect loop on an expired session".into(),
-            status: "open".into(),
-            description_md: String::new(),
-            acceptance_criteria_md: None,
-            linked_docs: Vec::new(),
             fetched_at: now,
+            ..IssueInfo::new(
+                crate::issues::IssueId::github("github.com", "acme/widgets", 37),
+                "#37",
+                "github",
+                "https://github.com/acme/widgets/issues/37",
+                "Redirect loop on an expired session",
+                crate::issues::state::github_issue_state("open", None),
+            )
         },
     ];
     ExternalReviewContext::assemble(
@@ -1044,7 +1011,7 @@ fn sample_context(description: &str) -> ExternalReviewContext {
         Some(pull_request),
         references,
         IssuePin::Auto,
-        |key| fetched.iter().find(|i| i.key == key).cloned(),
+        |key| fetched.iter().find(|i| i.display_key == key).cloned(),
     )
 }
 

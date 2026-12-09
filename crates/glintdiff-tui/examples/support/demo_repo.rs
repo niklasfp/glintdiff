@@ -283,11 +283,6 @@ fn add_external_context(ws: &ReviewWorkspace) -> DemoResult<()> {
     )?;
     for issue in [
         IssueInfo {
-            key: "PROJ-142".to_string(),
-            provider: "atlassian-mcp".to_string(),
-            url: "https://jira.example.com/browse/PROJ-142".to_string(),
-            title: "Order totals overflow for bulk orders".to_string(),
-            status: "In Progress".to_string(),
             description_md: "A bulk order of 40,000 units wraps the subtotal to a negative \
                              amount."
                 .to_string(),
@@ -296,19 +291,40 @@ fn add_external_context(ws: &ReviewWorkspace) -> DemoResult<()> {
                  percent"
                     .to_string(),
             ),
-            linked_docs: Vec::new(),
             fetched_at,
+            ..IssueInfo::new(
+                glintdiff_core::issues::IssueId::from_legacy(
+                    "atlassian-mcp",
+                    "https://jira.example.com/browse/PROJ-142",
+                    "PROJ-142",
+                    None,
+                ),
+                "PROJ-142",
+                "atlassian-mcp",
+                "https://jira.example.com/browse/PROJ-142",
+                "Order totals overflow for bulk orders",
+                glintdiff_core::issues::state::jira_state(
+                    Some("indeterminate"),
+                    "In Progress",
+                    None,
+                ),
+            )
         },
         IssueInfo {
-            key: "#37".to_string(),
-            provider: "github".to_string(),
-            url: "https://github.com/acme/checkout/issues/37".to_string(),
-            title: "A discount above 100% makes the total negative".to_string(),
-            status: "open".to_string(),
-            description_md: String::new(),
-            acceptance_criteria_md: None,
-            linked_docs: Vec::new(),
             fetched_at,
+            ..IssueInfo::new(
+                glintdiff_core::issues::IssueId::from_legacy(
+                    "github",
+                    "https://github.com/acme/checkout/issues/37",
+                    "#37",
+                    None,
+                ),
+                "#37",
+                "github",
+                "https://github.com/acme/checkout/issues/37",
+                "A discount above 100% makes the total negative",
+                glintdiff_core::issues::state::github_issue_state("open", None),
+            )
         },
     ] {
         ws.store.upsert_issue_cache(&issue)?;

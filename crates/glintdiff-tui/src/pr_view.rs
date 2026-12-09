@@ -756,12 +756,12 @@ fn issue_lines(model: &AppModel, row: &IssueRow<'_>, item: PrTabItem, out: &mut 
     ];
     if let Some(issue) = row.details {
         head.push(Span::styled(
-            format!(" [{}]", issue.status),
+            format!(" [{}]", issue.state.label()),
             Style::default().fg(t.warn),
         ));
-        if issue.provider == "github" {
+        if let Some(kind) = issue.kind_badge() {
             head.push(Span::styled(
-                format!(" {}", issue.kind_label()),
+                format!(" {kind}"),
                 Style::default().fg(t.muted),
             ));
         }

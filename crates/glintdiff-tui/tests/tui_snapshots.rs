@@ -1330,11 +1330,6 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
         .unwrap();
     ws.store
         .upsert_issue_cache(&IssueInfo {
-            key: "PROJ-303".into(),
-            provider: "atlassian-mcp".into(),
-            url: "https://acme.atlassian.net/browse/PROJ-303".into(),
-            title: "Prevent integer overflow in calculator".into(),
-            status: "In Review".into(),
             description_md: "Prevent overflow.".into(),
             acceptance_criteria_md: Some("- Saturate on overflow".into()),
             linked_docs: vec![LinkedDocument {
@@ -1343,6 +1338,19 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
                 excerpt_md: Some("Use saturating arithmetic.".into()),
             }],
             fetched_at: Utc::now(),
+            ..IssueInfo::new(
+                glintdiff_core::issues::IssueId::from_legacy(
+                    "atlassian-mcp",
+                    "https://acme.atlassian.net/browse/PROJ-303",
+                    "PROJ-303",
+                    None,
+                ),
+                "PROJ-303",
+                "atlassian-mcp",
+                "https://acme.atlassian.net/browse/PROJ-303",
+                "Prevent integer overflow in calculator",
+                glintdiff_core::issues::state::jira_state(Some("indeterminate"), "In Review", None),
+            )
         })
         .unwrap();
     ws.store
@@ -5843,15 +5851,20 @@ fn issue_repo() -> (tempfile::TempDir, ReviewWorkspace) {
         .unwrap();
     ws.store
         .upsert_issue_cache(&IssueInfo {
-            key: "#37".into(),
-            provider: "github".into(),
-            url: "https://github.com/acme/widgets/issues/37".into(),
-            title: "Login loops on an expired session".into(),
-            status: "open".into(),
-            description_md: String::new(),
-            acceptance_criteria_md: None,
-            linked_docs: Vec::new(),
             fetched_at: Utc::now(),
+            ..IssueInfo::new(
+                glintdiff_core::issues::IssueId::from_legacy(
+                    "github",
+                    "https://github.com/acme/widgets/issues/37",
+                    "#37",
+                    None,
+                ),
+                "#37",
+                "github",
+                "https://github.com/acme/widgets/issues/37",
+                "Login loops on an expired session",
+                glintdiff_core::issues::state::github_issue_state("open", None),
+            )
         })
         .unwrap();
     (dir, ws)

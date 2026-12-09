@@ -20,6 +20,10 @@ use serde_json::{Value, json};
 use crate::autolinks::{self, Autolink};
 use crate::config::{GitHubConfig, McpServerConfig, resolve_secret_spec};
 use crate::error::{CoreError, Result};
+use crate::issues::state as issues_state;
+use crate::issues::{
+    IssueId, IssueKind, SubIssueProgress, extract_acceptance_criteria_section, parse_tasks,
+};
 use crate::mcp_client::{McpClient, McpToolInfo};
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::{
@@ -885,7 +889,7 @@ impl GitHubRestProvider {
         if (200..300).contains(&status) {
             let val: Value =
                 serde_json::from_str(&text).map_err(|_| self.http.not_its_api("GET", &url))?;
-            return Ok(Some(normalize_github_issue(&val, number)));
+            return Ok(Some(normalize_github_issue(&val, number, &self.repo)));
         }
         if matches!(status, 404 | 410) {
             return Ok(None);
@@ -1816,20 +1820,26 @@ const MAX_ISSUE_BODY_BYTES: usize = 16 * 1024;
 
 /// Normalizes GitHub's issue payload, which also describes a pull request (it then carries a
 /// `pull_request` object and an `html_url` under `/pull/`).
-fn normalize_github_issue(val: &Value, number: u64) -> IssueInfo {
+fn normalize_github_issue(val: &Value, number: u64, repo: &GitHubRepoRef) -> IssueInfo {
     let text = |key: &str| {
         val.get(key)
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string()
     };
-    let merged = val
-        .pointer("/pull_request/merged_at")
-        .is_some_and(|v| !v.is_null());
-    let status = if merged {
-        "merged".to_string()
+    let is_pull = val.get("pull_request").is_some_and(Value::is_object);
+    let raw_state = text("state");
+    let state = if is_pull {
+        let merged = val
+            .pointer("/pull_request/merged_at")
+            .is_some_and(|v| !v.is_null());
+        let draft = val.get("draft").and_then(Value::as_bool) == Some(true);
+        issues_state::github_pull_state(&raw_state, draft, merged)
     } else {
-        text("state").to_ascii_lowercase()
+        issues_state::github_issue_state(
+            &raw_state,
+            val.get("state_reason").and_then(Value::as_str),
+        )
     };
     // Cut on a word boundary: the description is shown with its references linked, and half
     // a key would link another issue.
@@ -1838,17 +1848,71 @@ fn normalize_github_issue(val: &Value, number: u64) -> IssueInfo {
         cut if cut.len() < body.len() => format!("{cut} …"),
         _ => body,
     };
-    IssueInfo {
-        key: format!("#{number}"),
-        provider: "github".to_string(),
-        url: text("html_url"),
-        title: text("title"),
-        status,
-        description_md,
-        acceptance_criteria_md: None,
-        linked_docs: Vec::new(),
-        fetched_at: Utc::now(),
+    let login = |v: &Value| v.get("login").and_then(Value::as_str).map(str::to_string);
+    let time = |key: &str| {
+        val.get(key)
+            .and_then(Value::as_str)
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc))
+    };
+    let mut issue = IssueInfo::new(
+        IssueId::github(&repo.host, &format!("{}/{}", repo.owner, repo.repo), number),
+        format!("#{number}"),
+        "github",
+        text("html_url"),
+        text("title"),
+        state,
+    );
+    issue.kind = if is_pull {
+        IssueKind::PullRequest
+    } else {
+        IssueKind::Issue
+    };
+    issue.type_name = val
+        .pointer("/type/name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    issue.tasks = parse_tasks(&description_md);
+    issue.acceptance_criteria_md = extract_acceptance_criteria_section(&description_md);
+    issue.description_md = description_md;
+    issue.labels = val
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|l| l.get("name").and_then(Value::as_str).or_else(|| l.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    issue.assignees = val
+        .get("assignees")
+        .and_then(Value::as_array)
+        .map(|people| people.iter().filter_map(login).collect())
+        .unwrap_or_default();
+    issue.author = val.get("user").and_then(login);
+    issue.milestone = val
+        .pointer("/milestone/title")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    issue.comment_count = val.get("comments").and_then(Value::as_u64);
+    issue.comment_cut = issue.comment_count.is_some_and(|n| n > 0);
+    if let (Some(total), Some(done)) = (
+        val.pointer("/sub_issues_summary/total")
+            .and_then(Value::as_u64),
+        val.pointer("/sub_issues_summary/completed")
+            .and_then(Value::as_u64),
+    ) && total > 0
+    {
+        issue.sub_issue_progress = Some(SubIssueProgress {
+            done: u32::try_from(done).unwrap_or(u32::MAX),
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+        });
     }
+    issue.created_at = time("created_at");
+    issue.updated_at = time("updated_at");
+    issue
 }
 
 /// Builds a [`PullRequestLookup`] from a pull request payload (REST, or the GitHub MCP server's
@@ -2762,14 +2826,17 @@ mod tests {
         let provider = GitHubIssueProvider(provider_at(&base_url));
 
         let issue = provider.fetch_issue("#37").unwrap().unwrap();
-        assert_eq!(issue.key, "#37");
-        assert_eq!(issue.provider, "github");
-        assert_eq!(issue.status, "open");
+        assert_eq!(issue.display_key, "#37");
+        assert_eq!(issue.id, IssueId::github("github.com", "acme/app", 37));
+        assert_eq!(issue.backend, "github");
+        assert_eq!(issue.state.label(), "open");
+        assert_eq!(issue.state.category, crate::issues::StateCategory::Open);
         assert_eq!(issue.description_md, "Show pictures in the diff.");
         assert!(!issue.is_pull_request());
 
         let pull = provider.fetch_issue("#38").unwrap().unwrap();
-        assert_eq!(pull.status, "merged");
+        assert_eq!(pull.state.label(), "merged");
+        assert_eq!(pull.state.category, crate::issues::StateCategory::Done);
         assert_eq!(pull.title, "Add image preview");
         assert!(pull.is_pull_request());
 

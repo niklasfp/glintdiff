@@ -144,11 +144,6 @@ fn stdio_mcp_client_drives_glintdiff_mcp_server_and_summary_surfaces_cached_pr_a
         .unwrap();
     ws.store
         .upsert_issue_cache(&IssueInfo {
-            key: "PROJ-77".into(),
-            provider: "atlassian-mcp".into(),
-            url: "https://acme.atlassian.net/browse/PROJ-77".into(),
-            title: "Return answer to everything".into(),
-            status: "In Progress".into(),
             description_md: "Must return 42.".into(),
             acceptance_criteria_md: Some("- `v()` returns 42".into()),
             linked_docs: vec![LinkedDocument {
@@ -157,6 +152,23 @@ fn stdio_mcp_client_drives_glintdiff_mcp_server_and_summary_surfaces_cached_pr_a
                 excerpt_md: Some("Canonical constant spec.".into()),
             }],
             fetched_at: Utc::now(),
+            ..IssueInfo::new(
+                glintdiff_core::issues::IssueId::from_legacy(
+                    "atlassian-mcp",
+                    "https://acme.atlassian.net/browse/PROJ-77",
+                    "PROJ-77",
+                    None,
+                ),
+                "PROJ-77",
+                "atlassian-mcp",
+                "https://acme.atlassian.net/browse/PROJ-77",
+                "Return answer to everything",
+                glintdiff_core::issues::state::jira_state(
+                    Some("indeterminate"),
+                    "In Progress",
+                    None,
+                ),
+            )
         })
         .unwrap();
 
