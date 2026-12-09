@@ -1866,7 +1866,7 @@ fn render_comments_tab(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, 
         .collect();
     if heights.is_empty() {
         let text = if model.all_comments.is_empty() && list.github_threads == 0 {
-            " No comments yet (press c)".to_string()
+            " No comments yet (press c on a changed file)".to_string()
         } else {
             format!(" {}", list.filter.empty_sentence())
         };

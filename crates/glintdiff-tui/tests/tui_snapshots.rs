@@ -1937,6 +1937,36 @@ fn a_new_comment_is_refused_on_a_file_the_review_does_not_change() {
         &model.overlay,
         Overlay::CommentComposer { path: Some(p), .. } if p == "src/calc.rs"
     ));
+    // The change list drops the file while the composer is open: the comment is not stored
+    // and the draft stays in the composer.
+    for ch in "keep".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let kept = std::mem::take(&mut model.entries);
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::PersistNewComment { .. })),
+        "{effects:?}"
+    );
+    assert!(matches!(
+        &model.overlay,
+        Overlay::CommentComposer { body, .. } if body == "keep"
+    ));
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("src/calc.rs is not changed in this review."))
+    );
+    model.entries = kept;
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::PersistNewComment { .. }))
+    );
 
     // A review with no changes: no file takes a comment, the branch does.
     std::fs::write(

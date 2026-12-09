@@ -3906,7 +3906,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
                 InspectorTab::Assistant => {
                     let cursor = model.inspector_cursor;
-                    if let Some(proposal) = model.assistant.proposals.get(cursor) {
+                    if model.changes_loading && cursor < model.assistant.proposals.len() {
+                        // Whether the draft's file is a change is not known yet.
+                        model.status_message = Some(
+                            "The changes are still being listed. Accept the draft when they are."
+                                .to_string(),
+                        );
+                    } else if let Some(proposal) = model.assistant.proposals.get(cursor) {
                         // A draft whose file the review no longer changes becomes no comment.
                         match comment_location::new_comment_refusal(proposal.path.as_deref(), |p| {
                             model.entries.iter().any(|e| e.stat.path == p)
