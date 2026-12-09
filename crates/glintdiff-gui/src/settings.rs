@@ -31,6 +31,7 @@ use crate::theme::{GuiTheme, from_rgb};
 pub mod fonts;
 pub mod labels;
 pub mod patterns;
+pub mod views;
 
 /// Focus key for the Settings sidebar search input (`⌘F` / `/`).
 pub const SETTINGS_SEARCH_INPUT_KEY: &str = "settings-search-input";
@@ -45,18 +46,21 @@ pub enum SettingsSection {
     Comments,
     Editor,
     Providers,
+    /// The Review Queue's views: the built-in ones until the first change.
+    QueueViews,
     /// The repository's issue tracker patterns: stored at once, outside the config draft.
     Patterns,
     Assistant,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Diff,
         Self::Comments,
         Self::Editor,
         Self::Providers,
+        Self::QueueViews,
         Self::Patterns,
         Self::Assistant,
     ];
@@ -68,6 +72,7 @@ impl SettingsSection {
             Self::Comments => glintdiff_core::comment_label_settings::SECTION_LABEL,
             Self::Editor => "Editor Handoff",
             Self::Providers => "Providers",
+            Self::QueueViews => glintdiff_core::review_queue::view_settings::SECTION_LABEL,
             Self::Patterns => glintdiff_core::autolink_settings::SECTION_LABEL,
             Self::Assistant => "Review Assistant",
         }
@@ -80,6 +85,7 @@ impl SettingsSection {
             Self::Comments => "◆",
             Self::Editor => "✎",
             Self::Providers => "⚡",
+            Self::QueueViews => "☰",
             Self::Patterns => "#",
             Self::Assistant => "✧",
         }
@@ -93,6 +99,7 @@ impl SettingsSection {
             Self::Comments => Section::Comments,
             Self::Editor => Section::Editor,
             Self::Providers => Section::Providers,
+            Self::QueueViews => Section::QueueViews,
             Self::Patterns => Section::Patterns,
             Self::Assistant => Section::Assistant,
         }
@@ -105,6 +112,7 @@ impl SettingsSection {
             Self::Comments => "settings-nav-comments",
             Self::Editor => "settings-nav-editor",
             Self::Providers => "settings-nav-providers",
+            Self::QueueViews => "settings-nav-views",
             Self::Patterns => "settings-nav-patterns",
             Self::Assistant => "settings-nav-assistant",
         }
@@ -145,6 +153,14 @@ pub struct GuiSettingsState {
     pub labels: glintdiff_core::comment_label_settings::LabelForm,
     /// Text input of the draft label's name.
     pub label_name: TextEdit,
+
+    /// The Review Queue view being added or edited, and what the last action did. The views
+    /// themselves are `draft.review_queue.views`.
+    pub views: glintdiff_core::review_queue::view_settings::ViewForm,
+    /// Text input of the draft view's name.
+    pub view_name: TextEdit,
+    /// Text input of the draft view's query.
+    pub view_query: TextEdit,
 }
 
 impl Default for GuiSettingsState {
@@ -168,6 +184,9 @@ impl Default for GuiSettingsState {
             assistant_edits: BTreeMap::new(),
             labels: Default::default(),
             label_name: TextEdit::default(),
+            views: Default::default(),
+            view_name: TextEdit::default(),
+            view_query: TextEdit::default(),
         }
     }
 }
@@ -629,6 +648,7 @@ fn section_match_count(
                         .count()
                 })
                 .sum(),
+            SettingsSection::QueueViews => views::match_count(s, marks, query),
             SettingsSection::Patterns => patterns::match_count(s, marks, query),
             SettingsSection::Assistant => {
                 assistant_setup::visible_fields(&s.settings.draft.assistant)
@@ -1001,6 +1021,9 @@ fn render_right_pane(
             }
             SettingsSection::Editor => append_editor_groups(s, theme, kit, "", marks, body),
             SettingsSection::Providers => append_providers_groups(s, theme, kit, "", marks, body),
+            SettingsSection::QueueViews => {
+                views::append_views_groups(s, theme, kit, "", marks, body)
+            }
             SettingsSection::Patterns => {
                 patterns::append_patterns_groups(s, theme, kit, "", marks, body)
             }
@@ -1059,6 +1082,7 @@ fn render_right_pane(
         body = labels::append_labels_groups(s, theme, kit, query, marks, body);
         body = append_editor_groups(s, theme, kit, query, marks, body);
         body = append_providers_groups(s, theme, kit, query, marks, body);
+        body = views::append_views_groups(s, theme, kit, query, marks, body);
         body = patterns::append_patterns_groups(s, theme, kit, query, marks, body);
         body = append_assistant_groups(s, theme, kit, query, marks, body);
     }

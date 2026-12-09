@@ -22,6 +22,7 @@ use glintdiff_core::review_queue::QueueItemKey;
 use glintdiff_core::review_queue::ReviewQueue;
 use glintdiff_core::review_queue::local::LocalScan;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest, ReviewQueueRun};
+use glintdiff_core::review_queue::view_settings::{self, SavedViews, ViewForm};
 use glintdiff_core::worker::WorkerNotify;
 
 use crate::queue_view::QueueMsg;
@@ -194,6 +195,16 @@ pub(crate) fn turn_queue_on(paths: &ConfigPaths) -> Result<String, String> {
         .save(&saved)
         .map(|saved| saved.message())
         .map_err(|e| format!("The Review Queue stays off: the settings could not be saved. ({e})"))
+}
+
+/// Adds the draft of the queue's Save as view to the views of the settings file, read again
+/// first: only `[[review_queue.views]]` changes, and a file that cannot be read is refused with
+/// a sentence and never overwritten. The one way either host saves a view from the queue.
+pub(crate) fn save_view(
+    paths: &ConfigPaths,
+    form: &mut ViewForm,
+) -> Result<Option<SavedViews>, String> {
+    view_settings::save_views(paths, form, |form, views| form.submit(views))
 }
 
 /// Puts `repository` first among the recent repositories, when they are remembered, so the

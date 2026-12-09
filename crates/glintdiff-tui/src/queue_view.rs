@@ -29,6 +29,9 @@ use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
 use glintdiff_core::review_queue::text::{
     ci_badge, clipped_line, local_line, one_line, size_text, threads_text, why_text,
 };
+use glintdiff_core::review_queue::view_settings::{
+    QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, SavedViews, ViewForm,
+};
 use glintdiff_core::review_queue::{
     AccountStatus, CiRollup, Known, QueueItemKey, QueueView, ReviewQueue, VisibleRow,
 };
@@ -83,6 +86,17 @@ pub enum QueueMsg {
     ConfirmAnswer,
     /// The question about unsaved text: `Esc` stays.
     ConfirmStay,
+    /// `S`: save the selected view with the filter as a view of its own; asks for its name.
+    SaveViewStart,
+    /// A character of the new view's name.
+    SaveViewChar(char),
+    SaveViewBackspace,
+    /// `Enter` in the name prompt: save the view.
+    SaveViewConfirm,
+    /// `Esc` in the name prompt: nothing is saved.
+    SaveViewCancel,
+    /// `E`: edit the views in Settings.
+    EditViews,
     /// `Esc` or `q`: close the overlay, or leave the picker.
     Close,
 }
@@ -107,6 +121,11 @@ pub enum QueueEffect {
     },
     /// Save `[review_queue] enabled = true`.
     TurnOn,
+    /// Add the draft of `form` to the views of the settings file, read again first, and
+    /// answer with [`QueuePanel::view_saved`].
+    SaveView(ViewForm),
+    /// Open the views in Settings.
+    EditViews,
     /// Leave the overlay or the picker; the runs are dropped.
     Close,
 }
@@ -151,6 +170,11 @@ pub struct QueuePanel {
     pub progress: Option<String>,
     /// The question about unsaved text, while it waits for an answer.
     pub confirm: Option<PendingOpen>,
+    /// The name prompt of Save as view, while it is open: the new view's query is the
+    /// selected view's and the filter's together.
+    pub save_view: Option<ViewForm>,
+    /// What the last save of a view did.
+    pub saved_view: Option<String>,
     /// The listings changed since they were last saved.
     pub snapshot_dirty: bool,
     /// Where "updated 4m ago" and a row's age are read against.
@@ -181,6 +205,8 @@ impl QueuePanel {
             looking_up: None,
             progress: None,
             confirm: None,
+            save_view: None,
+            saved_view: None,
             snapshot_dirty: false,
             clock: Clock::default(),
         };
@@ -308,6 +334,24 @@ impl QueuePanel {
                 _ => Vec::new(),
             };
         }
+        if let Some(form) = &mut self.save_view {
+            match msg {
+                QueueMsg::SaveViewChar(ch) => {
+                    form.draft.name.push(ch);
+                    form.notice = None;
+                }
+                QueueMsg::SaveViewBackspace => {
+                    form.draft.name.pop();
+                    form.notice = None;
+                }
+                QueueMsg::SaveViewConfirm => return vec![QueueEffect::SaveView(form.clone())],
+                QueueMsg::SaveViewCancel | QueueMsg::Close => self.save_view = None,
+                QueueMsg::Event { seq, event } => return self.apply(seq, *event),
+                QueueMsg::Found { key, clone, recent } => return self.found(key, clone, recent),
+                _ => {}
+            }
+            return Vec::new();
+        }
         match msg {
             QueueMsg::MoveDown => self.step(1),
             QueueMsg::MoveUp => self.step(-1),
@@ -362,12 +406,75 @@ impl QueuePanel {
             QueueMsg::Event { seq, event } => return self.apply(seq, *event),
             QueueMsg::Found { key, clone, recent } => return self.found(key, clone, recent),
             QueueMsg::ConfirmToggle | QueueMsg::ConfirmAnswer | QueueMsg::ConfirmStay => {}
+            QueueMsg::SaveViewStart => self.begin_save_view(),
+            QueueMsg::SaveViewChar(_)
+            | QueueMsg::SaveViewBackspace
+            | QueueMsg::SaveViewConfirm
+            | QueueMsg::SaveViewCancel => {}
+            QueueMsg::EditViews => return vec![QueueEffect::EditViews],
             QueueMsg::Close => {
                 self.looking_up = None;
                 return vec![QueueEffect::Close];
             }
         }
         Vec::new()
+    }
+
+    /// Opens the name prompt of Save as view, or says why there is nothing to save: no
+    /// filter, or one that cannot be read.
+    fn begin_save_view(&mut self) {
+        self.saved_view = None;
+        let Some((view, _)) = self.views.get(self.view) else {
+            return;
+        };
+        if self.filter.trim().is_empty() || self.filter_error.is_some() {
+            self.notice = Some(SAVE_FILTER_FIRST.to_string());
+            return;
+        }
+        let mut form = ViewForm::default();
+        form.begin_save_filter(&view.query, &self.filter);
+        self.notice = None;
+        self.save_view = Some(form);
+    }
+
+    /// The answer to [`QueueEffect::SaveView`]. `config` holds the views as saved. Saved, the
+    /// new view is selected and the filter, which it now holds, is cleared; refused or not
+    /// written, the prompt stays with the reason.
+    pub fn view_saved(
+        &mut self,
+        mut form: ViewForm,
+        outcome: Result<Option<SavedViews>, String>,
+        config: &ReviewQueueConfig,
+    ) -> Vec<QueueEffect> {
+        match outcome {
+            Ok(Some(saved)) => {
+                self.save_view = None;
+                self.configure(config);
+                self.set_filter(String::new());
+                self.filter_editing = false;
+                self.saved_view = Some(saved.message.clone());
+                // Save as view adds the view at the end of the list.
+                let name = saved.views.last().map(|view| view.name.trim().to_string());
+                let at = name.and_then(|name| {
+                    self.views
+                        .iter()
+                        .rposition(|(view, _)| view.name.trim() == name)
+                });
+                match at {
+                    Some(at) if at != self.view => self.select_view(at, config),
+                    _ => Vec::new(),
+                }
+            }
+            Ok(None) => {
+                self.save_view = Some(form);
+                Vec::new()
+            }
+            Err(sentence) => {
+                form.fail(sentence);
+                self.save_view = Some(form);
+                Vec::new()
+            }
+        }
     }
 
     fn step(&mut self, delta: isize) {
@@ -488,6 +595,15 @@ pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<Queue
             _ => None,
         };
     }
+    if panel.save_view.is_some() {
+        return match key.code {
+            KeyCode::Esc => Some(QueueMsg::SaveViewCancel),
+            KeyCode::Enter => Some(QueueMsg::SaveViewConfirm),
+            KeyCode::Backspace => Some(QueueMsg::SaveViewBackspace),
+            KeyCode::Char(ch) => Some(QueueMsg::SaveViewChar(ch)),
+            _ => None,
+        };
+    }
     if panel.filter_editing {
         return match key.code {
             KeyCode::Esc => Some(QueueMsg::FilterClear),
@@ -511,6 +627,8 @@ pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<Queue
         KeyCode::Char('[') | KeyCode::BackTab => Some(QueueMsg::PrevView),
         KeyCode::Char('f') | KeyCode::Char('/') => Some(QueueMsg::FilterFocus),
         KeyCode::Char('r') => Some(QueueMsg::Refresh),
+        KeyCode::Char('S') => Some(QueueMsg::SaveViewStart),
+        KeyCode::Char('E') => Some(QueueMsg::EditViews),
         KeyCode::Enter => Some(QueueMsg::Activate),
         _ => None,
     }
@@ -629,13 +747,17 @@ pub fn render(
             .as_ref()
             .map(|key| format!("Looking for a clone of {}…", one_line(&key.repo_path)))
     });
-    for (text, color) in [(looking.as_deref(), t.info), (notice, t.warn)] {
+    for (text, color, mark) in [
+        (looking.as_deref(), t.info, " ! "),
+        (notice, t.warn, " ! "),
+        (panel.saved_view.as_deref(), t.good, " ✓ "),
+    ] {
         let Some(text) = text else { continue };
         for (i, chunk) in wrap_words(text, usize::from(inner.width).saturating_sub(4))
             .into_iter()
             .enumerate()
         {
-            let prefix = if i == 0 { " ! " } else { "   " };
+            let prefix = if i == 0 { mark } else { "   " };
             lines.push(Line::from(vec![
                 Span::styled(prefix, Style::default().fg(color)),
                 Span::styled(chunk, Style::default().fg(color)),
@@ -676,6 +798,92 @@ pub fn render(
     if let Some(pending) = &panel.confirm {
         render_confirm(pending, t, frame, area);
     }
+    if let Some(form) = &panel.save_view {
+        render_save_view(form, config, t, frame, area);
+    }
+}
+
+/// The name prompt of Save as view: the name being typed, the query the view will have with
+/// what it asks of the host, and why it cannot be saved yet.
+fn render_save_view(
+    form: &ViewForm,
+    config: &ReviewQueueConfig,
+    t: &TuiTheme,
+    frame: &mut Frame<'_>,
+    area: Rect,
+) {
+    let width = area.width.saturating_sub(8).min(84);
+    let inner_width = usize::from(width.saturating_sub(4)).max(10);
+    let label = Style::default().fg(t.muted);
+    let mut lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" Name:  ", label),
+            Span::styled(
+                one_line(&form.draft.name),
+                Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("▏", Style::default().fg(t.accent)),
+        ]),
+    ];
+    for (i, chunk) in wrap_words(&one_line(&form.draft.query), inner_width.saturating_sub(8))
+        .into_iter()
+        .enumerate()
+    {
+        let prefix = if i == 0 { " Query: " } else { "        " };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, label),
+            Span::styled(chunk, Style::default().fg(t.ink_secondary)),
+        ]));
+    }
+    let check = form.draft_query_check();
+    let mut sentences: Vec<(String, ratatui::style::Color)> = Vec::new();
+    if let Some(check) = &check {
+        let color = match check {
+            QueryCheck::Problem(_) => t.crit,
+            QueryCheck::CustomSearch => t.info,
+            QueryCheck::Involvement => t.muted,
+        };
+        sentences.push((check.sentence().to_string(), color));
+    }
+    if let Some(problem) = form.draft_name_problem(&config.views) {
+        sentences.push((problem, t.crit));
+    } else if let Some(notice) = form.notice.as_ref().filter(|notice| notice.is_error) {
+        sentences.push((notice.text.clone(), t.crit));
+    }
+    lines.push(Line::raw(""));
+    for (sentence, color) in sentences {
+        for chunk in wrap_words(&sentence, inner_width) {
+            lines.push(Line::styled(
+                format!(" {chunk}"),
+                Style::default().fg(color),
+            ));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " Enter: save the view · Esc: cancel",
+        Style::default().fg(t.muted),
+    ));
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).style(t.surface_style()).block(
+            Block::default()
+                .title(format!(" {SAVE_AS_VIEW} "))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.border_focus)),
+        ),
+        popup,
+    );
 }
 
 /// The status line: the account's login, then how fresh the view is.
@@ -959,10 +1167,16 @@ fn row_keys(panel: &QueuePanel, kind: QueueFrame) -> FooterKeys {
             (" ", None),
         ];
     }
+    if panel.save_view.is_some() {
+        return vec![(" Enter: save the view · Esc: cancel ", None)];
+    }
     vec![
         (" ↑↓ move · ", None),
         ("Enter: open", Some(Action::Confirm)),
-        (" · [ ] view · f filter · ", None),
+        (
+            " · [ ] view · f filter · S save as view · E edit views · ",
+            None,
+        ),
         ("r: refresh", Some(Action::QueueRefresh)),
         (" · ", None),
         (close, Some(Action::Cancel)),

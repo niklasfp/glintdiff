@@ -81,6 +81,7 @@ const SCENES: &[&str] = &[
     "settings-changes",
     "settings-patterns",
     "settings-comment-labels",
+    "settings-queue-views",
     "fonts",
     "help",
     "crash-notice",
@@ -106,6 +107,7 @@ const SCENES: &[&str] = &[
     "queue-signed-out",
     "queue-confirm",
     "queue-picker",
+    "queue-save-view",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -710,6 +712,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = update(&mut model, Msg::MoveLeft);
             let _ = update(&mut model, Msg::SettingsToggleBlocking);
         }
+        "settings-queue-views" => {
+            // Settings → Review Queue Views: the built-in views, and a view being added whose
+            // query names a qualifier that does not exist, marked in the prompt.
+            let _ = update(&mut model, Msg::OpenSettings);
+            while !matches!(
+                &model.overlay,
+                glintdiff_tui::state::Overlay::Settings(st)
+                    if st.section == glintdiff_tui::SettingsSection::QueueViews
+            ) {
+                let _ = update(&mut model, Msg::OverlayTab);
+            }
+            for _ in 0..5 {
+                let _ = update(&mut model, Msg::MoveDown);
+            }
+            let _ = update(&mut model, Msg::OverlayConfirm);
+            for ch in "Security".chars() {
+                let _ = update(&mut model, Msg::OverlayChar(ch));
+            }
+            let _ = update(&mut model, Msg::OverlayConfirm);
+            for ch in "org:acme milestone:q4 label:security".chars() {
+                let _ = update(&mut model, Msg::OverlayChar(ch));
+            }
+        }
         "fonts" => {
             let _ = update(&mut model, Msg::OpenSettings);
             // Focus the first row of the Fonts subsection under Appearance & UI.
@@ -944,7 +969,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "queue" | "queue-off" | "queue-empty" | "queue-rate-limited" | "queue-signed-out"
-        | "queue-confirm" | "queue-picker" => {
+        | "queue-confirm" | "queue-picker" | "queue-save-view" => {
             // The sample queue both apps draw: the rows a run would have listed, never a
             // request. Opening the overlay asks for runs that a headless frame does not start.
             let state = match scene.as_str() {
@@ -965,6 +990,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 model.queue = panel;
                 let _ = update(&mut model, Msg::OpenReviewQueue);
+            }
+            if scene == "queue-save-view" {
+                // The filter narrows Needs review to what passes CI, and S asks for the name
+                // of the view that keeps it.
+                for ch in "ci:passing".chars() {
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::FilterChar(ch)));
+                }
+                let _ = update(&mut model, Msg::Queue(QueueMsg::FilterDone));
+                let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewStart));
+                for ch in "Passing CI".chars() {
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewChar(ch)));
+                }
             }
             if scene == "queue-confirm" {
                 // A row of another repository, opened while the assistant still writes.

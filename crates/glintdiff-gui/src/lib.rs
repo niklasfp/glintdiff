@@ -2626,6 +2626,7 @@ impl AppState {
         self.fonts_ui.sync_from(&fonts);
         self.open_patterns();
         self.open_comment_labels();
+        self.open_queue_views();
         self.settings.open = true;
         self.revalidate_settings();
     }
@@ -3659,6 +3660,10 @@ pub const HOME_QUEUE_RATE_LIMITED_SCENE: &str = "home-review-queue-rate-limited"
 /// The scene of the Review Queue without a GitHub login.
 pub const HOME_QUEUE_SIGNED_OUT_SCENE: &str = "home-review-queue-signed-out";
 
+/// The scene of the Review Queue asking for the name of the view Save as view keeps: the
+/// chosen view with the filter line.
+pub const HOME_QUEUE_SAVE_VIEW_SCENE: &str = "home-review-queue-save-view";
+
 /// The start page with the made-up repositories of its scenes and the Review Queue of `scene`,
 /// or the card that turns it on for `None`. Read against the scenes' fixed clock.
 fn review_queue_scene(s: &mut AppState, scene: Option<review_queue_ui::QueueScene>) {
@@ -4389,6 +4394,21 @@ pub const SCENES: &[SceneDef] = &[
         s.submit_comment_label();
         s.edit_comment_label(LabelRowId::Entry(0));
     }),
+    ("settings-queue-views", |s| {
+        // Settings → Review Queue Views: the built-in views are kept with Security added in
+        // the dialog, so the list is an unsaved change, and a new view's query has a term the
+        // queue cannot read, marked.
+        s.app_config.review_queue.views = Vec::new();
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::QueueViews;
+        s.settings.view_name = TextEdit::new("Security");
+        s.settings.view_query = TextEdit::new("review-requested:@me label:security");
+        s.submit_queue_view();
+        s.settings.view_name = TextEdit::new("Milestone");
+        s.settings.view_query = TextEdit::new("org:acme milestone:q4 label:security");
+        s.queue_view_draft_changed();
+        s.pending_scroll_key = Some("settings-view-actions".to_string());
+    }),
     ("about", |s| {
         s.peek_snippet = None;
         s.def_picker = None;
@@ -4487,6 +4507,13 @@ pub const SCENES: &[SceneDef] = &[
     }),
     (HOME_QUEUE_SIGNED_OUT_SCENE, |s| {
         review_queue_scene(s, Some(review_queue_ui::QueueScene::SignedOut));
+    }),
+    (HOME_QUEUE_SAVE_VIEW_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
+        s.set_review_queue_filter("ci:passing");
+        s.begin_save_queue_view();
+        s.queue.save_view_name = TextEdit::new("Passing CI");
+        s.save_view_name_changed();
     }),
     (HOME_SCENE, |s| {
         // The queue as a first start has it, whatever the settings of whoever renders.

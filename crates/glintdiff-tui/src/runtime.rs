@@ -45,7 +45,8 @@ use crate::preview::{
 };
 use crate::queue_picker::{PickerEffect, PickerMsg, QueuePicker};
 use crate::queue_runs::{
-    QueueRuns, known_repositories, load_snapshot, record_recent, save_snapshot, turn_queue_on,
+    QueueRuns, known_repositories, load_snapshot, record_recent, save_snapshot, save_view,
+    turn_queue_on,
 };
 use crate::queue_view::QueuePanel;
 use crate::state::{AppModel, Effect, InspectorTab, Msg, Overlay, update};
@@ -504,6 +505,10 @@ fn picker_loop(
                     PickerEffect::TurnOn => {
                         let outcome = turn_queue_on(paths);
                         effects.extend(picker.update(PickerMsg::TurnedOn(outcome)));
+                    }
+                    PickerEffect::SaveView(mut form) => {
+                        let outcome = save_view(paths, &mut form);
+                        effects.extend(picker.update(PickerMsg::ViewSaved(form, outcome)));
                     }
                     PickerEffect::Open { key, clone } => {
                         opening = Some(PullRequestOpening::start(
@@ -1397,6 +1402,16 @@ fn execute_effects(
             Effect::TurnQueueOn => {
                 let outcome = turn_queue_on(&model.config_paths);
                 let more = update(model, Msg::QueueTurnedOn(outcome));
+                let flow = execute_effects(
+                    more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+                )?;
+                if !matches!(flow, Flow::Continue) {
+                    return Ok(flow);
+                }
+            }
+            Effect::SaveQueueView(mut form) => {
+                let outcome = save_view(&model.config_paths, &mut form);
+                let more = update(model, Msg::QueueViewSaved(form, outcome));
                 let flow = execute_effects(
                     more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
                 )?;

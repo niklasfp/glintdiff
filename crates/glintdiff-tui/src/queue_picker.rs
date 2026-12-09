@@ -17,9 +17,15 @@ use glintdiff_core::review_queue::QueueItemKey;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueRequest};
 use glintdiff_core::review_queue::text::one_line;
 
+use glintdiff_core::review_queue::view_settings::{SavedViews, ViewForm};
+
 use crate::mouse::HitMap;
 use crate::queue_view::{self, QueueEffect, QueueFrame, QueueMsg, QueuePanel};
 use crate::theme::TuiTheme;
+
+/// What `E` says in the picker, where no review is open for Settings to open over.
+pub const EDIT_VIEWS_ELSEWHERE: &str = "Views are edited in Settings, which opens over a review: \
+     open one, then press Q and E. Here, S saves the view with the filter as a view of its own.";
 
 /// What the picker was told.
 #[derive(Debug)]
@@ -37,6 +43,9 @@ pub enum PickerMsg {
     /// The settings file was asked to turn the queue on: the sentence the save reports, or
     /// why the queue stays off.
     TurnedOn(Result<String, String>),
+    /// The settings file was asked to add the view of Save as view: the form after the
+    /// change, and what was saved or why nothing was.
+    ViewSaved(Box<ViewForm>, Result<Option<SavedViews>, String>),
     /// `Ctrl-C`.
     Quit,
 }
@@ -58,6 +67,9 @@ pub enum PickerEffect {
     /// Turn the queue on in the settings file, read again first, and answer with
     /// [`PickerMsg::TurnedOn`].
     TurnOn,
+    /// Add the draft of Save as view to the views of the settings file, read again first,
+    /// and answer with [`PickerMsg::ViewSaved`].
+    SaveView(Box<ViewForm>),
     /// Review the fetched pull request in `clone`. The runs are dropped.
     Review {
         clone: PathBuf,
@@ -110,6 +122,15 @@ impl QueuePicker {
                 self.config.review_queue.enabled = true;
                 self.panel.configure(&self.config.review_queue);
                 self.shown()
+            }
+            PickerMsg::ViewSaved(form, outcome) => {
+                if let Ok(Some(saved)) = &outcome {
+                    self.config.review_queue.views = saved.views.clone();
+                }
+                let effects = self
+                    .panel
+                    .view_saved(*form, outcome, &self.config.review_queue);
+                self.carry_out(effects)
             }
             PickerMsg::Opened(outcome) => {
                 let Some((_, clone)) = self.opening.take() else {
@@ -175,6 +196,11 @@ impl QueuePicker {
                 QueueEffect::FindRepository(key) => out.push(PickerEffect::FindRepository(key)),
                 // On only once the settings file says so: see `PickerMsg::TurnedOn`.
                 QueueEffect::TurnOn => out.push(PickerEffect::TurnOn),
+                QueueEffect::SaveView(form) => out.push(PickerEffect::SaveView(Box::new(form))),
+                // Settings opens over a review, and there is none here.
+                QueueEffect::EditViews => {
+                    self.panel.notice = Some(EDIT_VIEWS_ELSEWHERE.to_string());
+                }
                 // No review is open here, so there is no text to lose: the question is never
                 // asked.
                 QueueEffect::Open { key, clone, .. } => {

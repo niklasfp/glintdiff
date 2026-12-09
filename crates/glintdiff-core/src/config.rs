@@ -240,21 +240,21 @@ fn parse_usable_views(views: Vec<QueueView>) -> Vec<(QueueView, ViewQuery)> {
         .collect()
 }
 
-/// Whether a validation problem in `field` belongs to `[review_queue]`, the section Settings
-/// does not show until it can edit it.
+/// Whether a validation problem in `field` belongs to `[review_queue]`.
 fn is_review_queue_field(field: &str) -> bool {
     field == "review_queue" || field.starts_with("review_queue.")
 }
 
 /// Whether a validation problem stops a Settings save. A problem in `[review_queue]` is
-/// reported at start and edited in `config.toml`, so it never blocks saving the other
-/// settings.
+/// reported at start and never blocks saving the other settings: a view that `config.toml`
+/// holds and that does not parse is left as it is until it is corrected, in Settings or in the
+/// file, and the views form never writes a view with a problem
+/// ([`crate::review_queue::view_settings`]).
 pub fn blocks_settings_save(issue: &ValidationIssue) -> bool {
     !is_review_queue_field(&issue.field)
 }
 
-/// The problems in `[review_queue]` as a start reports them, one sentence each: the section is
-/// edited in `config.toml` until Settings shows it.
+/// The problems in `[review_queue]` as a start reports them, one sentence each.
 pub fn review_queue_startup_warnings(config: &AppConfig) -> Vec<String> {
     config
         .validate(None)

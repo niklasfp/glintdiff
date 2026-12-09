@@ -2213,6 +2213,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Review Queue: Q Open   j/k Move   Ctrl-d/u Page   [ ] View   f Filter   r Refresh   Enter Open review   Esc Close",
                 ),
                 Line::raw(
+                    "               S Save the view with the filter as a view   E Edit the views in Settings",
+                ),
+                Line::raw(
                     " AST Symbols:  Enter Jump to symbol   / Filter the list (fn: struct: by kind)   Esc Clear filter",
                 ),
                 Line::raw(
@@ -2229,6 +2232,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     "               Comment labels: Enter Rename / add   ←/→ Icon   b Blocking   J/K Move   d Remove",
+                ),
+                Line::raw(
+                    "               Review Queue views: Enter Edit / add / restore built-ins   J/K Move   d Remove",
                 ),
             ];
             // The key list is longer than the other dialogs: it takes more of the screen.
