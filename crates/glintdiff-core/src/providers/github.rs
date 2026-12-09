@@ -720,6 +720,10 @@ impl GitHubHttp {
 /// them: a node `take` turns down does not count against the cap. Returns them with whether
 /// there were more. A page that says there are more but brings nothing new (no nodes, or the
 /// cursor of the page before) ends the reading as a cut rather than asking for it again.
+///
+/// Once a node has been turned down, pages are asked for whole rather than only as large as
+/// the cap still needs, and no more than `cap + page` nodes are read in all: what is left
+/// over then is a cut, so nodes that are turned down never make the reading run on.
 pub(crate) fn graphql_pages<T>(
     mut run: impl FnMut(&Value) -> Result<Value>,
     mut variables: Value,
@@ -730,8 +734,15 @@ pub(crate) fn graphql_pages<T>(
 ) -> Result<(Vec<T>, bool)> {
     let mut nodes = Vec::new();
     let mut cursors: Vec<String> = Vec::new();
+    let mut read = 0usize;
+    let mut turned_down = false;
     loop {
-        variables["first"] = json!(cap.saturating_sub(nodes.len()).clamp(1, page));
+        let first = if turned_down {
+            page
+        } else {
+            cap.saturating_sub(nodes.len()).clamp(1, page)
+        };
+        variables["first"] = json!(first);
         let resp = run(&variables)?;
         let conn = resp.pointer(connection).ok_or_else(|| {
             CoreError::Provider(format!("missing {connection} in GraphQL response"))
@@ -742,7 +753,10 @@ pub(crate) fn graphql_pages<T>(
             .cloned()
             .unwrap_or_default();
         let empty = batch.is_empty();
+        let (count, kept_before) = (batch.len(), nodes.len());
+        read += count;
         nodes.extend(batch.into_iter().filter_map(&mut take));
+        turned_down |= nodes.len() - kept_before < count;
         let more = conn
             .pointer("/pageInfo/hasNextPage")
             .and_then(Value::as_bool)
@@ -754,6 +768,9 @@ pub(crate) fn graphql_pages<T>(
         }
         if !more {
             return Ok((nodes, false));
+        }
+        if read >= cap.saturating_add(page) {
+            return Ok((nodes, true));
         }
         let cursor = conn.pointer("/pageInfo/endCursor").and_then(Value::as_str);
         match cursor {
@@ -2185,6 +2202,63 @@ mod tests {
     use crate::providers::DraftPrComment;
 
     use super::*;
+
+    #[test]
+    fn nodes_that_are_turned_down_never_make_the_reading_run_on() {
+        // One node is kept, then only nulls, with always another page after them.
+        let mut asked = Vec::new();
+        let (kept, cut) = graphql_pages(
+            |variables| {
+                let first = variables["first"].as_u64().unwrap() as usize;
+                asked.push(first);
+                let call = asked.len();
+                let mut nodes = vec![Value::Null; first];
+                if call == 1 {
+                    nodes[0] = json!({"id": "kept"});
+                }
+                Ok(json!({"data": {"c": {
+                    "nodes": nodes,
+                    "pageInfo": {"hasNextPage": true, "endCursor": format!("cursor-{call}")}
+                }}}))
+            },
+            json!({}),
+            "/data/c",
+            50,
+            25,
+            |node| node.get("id").and_then(Value::as_str).map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(kept, vec!["kept".to_string()]);
+        assert!(cut);
+        // Whole pages after the first null, and no more than cap + page nodes read.
+        assert_eq!(asked, vec![25, 25, 25]);
+
+        // Without a node turned down, the last page asks only for what the cap still needs.
+        let mut asked = Vec::new();
+        let (kept, cut) = graphql_pages(
+            |variables| {
+                let first = variables["first"].as_u64().unwrap() as usize;
+                asked.push(first);
+                let call = asked.len();
+                let nodes: Vec<Value> = (0..first)
+                    .map(|i| json!({"id": format!("{call}-{i}")}))
+                    .collect();
+                Ok(json!({"data": {"c": {
+                    "nodes": nodes,
+                    "pageInfo": {"hasNextPage": true, "endCursor": format!("cursor-{call}")}
+                }}}))
+            },
+            json!({}),
+            "/data/c",
+            30,
+            25,
+            |node| node.get("id").and_then(Value::as_str).map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(kept.len(), 30);
+        assert!(cut);
+        assert_eq!(asked, vec![25, 5]);
+    }
 
     #[test]
     fn parses_github_and_ghes_remote_urls() {

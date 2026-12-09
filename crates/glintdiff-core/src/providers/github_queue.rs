@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,8 +28,8 @@ use crate::error::{CoreError, Result};
 use crate::providers::ReviewState;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::github::{
-    GITHUB_SIGN_IN, GitHubHttp, gh_cli_auth_token, graphql_pages, graphql_url_for_host,
-    resolve_github_token, truncate_error,
+    GITHUB_SIGN_IN, GitHubHttp, graphql_pages, graphql_url_for_host, resolve_github_token,
+    truncate_error,
 };
 use crate::references::is_github_host;
 use crate::review_queue::provider::{
@@ -143,8 +143,23 @@ impl GitHubQueueProvider {
         if !is_github_host(&host, cfg.host.as_deref()) && !gh_hosts().contains(&host) {
             return Err(not_a_github_host(&host));
         }
-        let token = token(&host, cfg);
-        Self::build(host.clone(), graphql_url_for_host(&host), token)
+        let Some(token) = token(&host, cfg) else {
+            // The environment's token belongs to the configured host alone, so another host
+            // is signed in to through `gh` only.
+            if host != home_host(cfg) {
+                return Err(refusal(
+                    &host,
+                    ProviderErrorKind::Unauthenticated,
+                    no_login_for(&host),
+                ));
+            }
+            return Err(refusal(
+                &host,
+                ProviderErrorKind::Unauthenticated,
+                GITHUB_SIGN_IN.to_string(),
+            ));
+        };
+        Self::build(host.clone(), graphql_url_for_host(&host), Some(token))
     }
 
     /// The provider for `host` at an explicit GraphQL endpoint (tests, GitHub Enterprise
@@ -373,9 +388,42 @@ fn home_host(cfg: &GitHubConfig) -> String {
 /// The login the queue sends to `host`, and to no other host. The configured host
 /// ([`home_host`]) gets what every GitHub request uses ([`resolve_github_token`]: `token_env`,
 /// then `gh`, then `GITHUB_TOKEN` / `GH_TOKEN`); any other host only the login `gh` keeps for
-/// it, so a token meant for one host is never sent to another.
+/// it ([`gh_stored_token`]), so a token meant for one host is never sent to another.
 fn queue_token(host: &str, cfg: &GitHubConfig) -> Option<String> {
-    queue_token_with(host, cfg, resolve_github_token, gh_cli_auth_token)
+    queue_token_with(host, cfg, resolve_github_token, |host| {
+        gh_stored_token(OsStr::new("gh"), host, GH_STATUS_LIMIT)
+    })
+}
+
+/// The variables `gh auth token` answers with before any login it keeps: `GH_TOKEN` and
+/// `GITHUB_TOKEN` for GitHub.com, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` for any
+/// other host.
+const GH_TOKEN_VARIABLES: [&str; 4] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
+/// The login `program` keeps for `host`, and only that: the token variables of the
+/// environment are taken out of its environment ([`gh_stored_token_command`]), because `gh`
+/// would answer with them for whichever host it is asked about. Nothing when it fails, says
+/// nothing or takes longer than `limit`.
+fn gh_stored_token(program: &OsStr, host: &str, limit: Duration) -> Option<String> {
+    let (status, stdout) = output_within(&mut gh_stored_token_command(program, host), limit)?;
+    let token = String::from_utf8_lossy(&stdout).trim().to_string();
+    (status.success() && !token.is_empty()).then_some(token)
+}
+
+fn gh_stored_token_command(program: &OsStr, host: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(["auth", "token", "--hostname", host])
+        .env("GH_PROMPT_DISABLED", "1");
+    for variable in GH_TOKEN_VARIABLES {
+        command.env_remove(variable);
+    }
+    command
 }
 
 fn queue_token_with(
@@ -419,13 +467,13 @@ fn gh_auth_hosts(program: &OsStr, limit: Duration) -> Vec<String> {
         .args(["auth", "status", "--json", "hosts"])
         .env("GH_PROMPT_DISABLED", "1");
     output_within(&mut command, limit)
-        .map(|stdout| parse_gh_auth_hosts(&String::from_utf8_lossy(&stdout)))
+        .map(|(_, stdout)| parse_gh_auth_hosts(&String::from_utf8_lossy(&stdout)))
         .unwrap_or_default()
 }
 
-/// What `command` writes to its standard output, when it ends within `limit`. One that takes
-/// longer is killed and reaped, and gives nothing.
-fn output_within(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+/// How `command` ended and what it wrote to its standard output, when it ends within `limit`.
+/// One that takes longer is killed and reaped, and gives nothing.
+fn output_within(command: &mut Command, limit: Duration) -> Option<(ExitStatus, Vec<u8>)> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -445,9 +493,9 @@ fn output_within(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
         let _ = sender.send(out);
     });
     let deadline = Instant::now() + limit;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
@@ -455,9 +503,10 @@ fn output_within(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
                 return None;
             }
         }
-    }
+    };
     // A program that ended has closed its end; anything it left running may not have.
-    received.recv_timeout(Duration::from_secs(1)).ok()
+    let stdout = received.recv_timeout(Duration::from_secs(1)).ok()?;
+    Some((status, stdout))
 }
 
 /// The host names of `gh auth status --json hosts` (`{"hosts": {"github.com": [...]}}`). A
@@ -494,6 +543,14 @@ fn refusal(host: &str, kind: ProviderErrorKind, message: String) -> CoreError {
         retry_at: None,
         message,
     })
+}
+
+/// What a host other than the configured one says when `gh` keeps no login for it.
+fn no_login_for(host: &str) -> String {
+    format!(
+        "GitHub authentication required for {host}: run `gh auth login --hostname {host}` to sign \
+         in to it."
+    )
 }
 
 fn not_a_github_host(host: &str) -> CoreError {
@@ -1707,7 +1764,7 @@ mod tests {
     }
 
     #[test]
-    fn a_secondary_rate_limit_without_retry_after_names_no_time() {
+    fn a_secondary_rate_limit_without_retry_after_waits_a_minute() {
         let reset = (Utc::now() + chrono::Duration::minutes(55))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let first = PAGE_1.replace("2026-12-09T07:27:59Z", &reset);
@@ -1728,7 +1785,45 @@ mod tests {
         // A minute from the classifier's own rule for a secondary limit, never the reset of
         // the hour's budget.
         let retry_at = error.retry_at.unwrap();
+        assert!(retry_at >= Utc::now() + chrono::Duration::seconds(50));
         assert!(retry_at <= Utc::now() + chrono::Duration::seconds(61));
+    }
+
+    #[test]
+    fn gh_is_asked_for_its_stored_login_without_the_token_variables() {
+        let command = gh_stored_token_command(OsStr::new("gh"), "git.corp.example");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["auth", "token", "--hostname", "git.corp.example"]);
+        let envs: Vec<_> = command.get_envs().collect();
+        for variable in GH_TOKEN_VARIABLES {
+            assert!(
+                envs.contains(&(OsStr::new(variable), None)),
+                "{variable} is taken out of gh's environment"
+            );
+        }
+        assert!(envs.contains(&(OsStr::new("GH_PROMPT_DISABLED"), Some(OsStr::new("1")))));
+    }
+
+    #[test]
+    fn another_host_without_a_gh_login_is_told_to_sign_in_to_it() {
+        let error = provider_error(
+            GitHubQueueProvider::from_config_with(
+                "github.acme.test",
+                &GitHubConfig::default(),
+                Vec::new,
+                |_, _| None,
+            )
+            .err()
+            .unwrap(),
+        );
+        assert_eq!(error.kind, ProviderErrorKind::Unauthenticated);
+        assert_eq!(error.host.as_deref(), Some("github.acme.test"));
+        assert!(
+            error
+                .message
+                .contains("gh auth login --hostname github.acme.test")
+        );
+        assert!(!error.message.contains("GITHUB_TOKEN"));
     }
 
     #[test]
@@ -1822,7 +1917,8 @@ mod tests {
 
         let mut quick = Command::new("/bin/sh");
         quick.args(["-c", "printf '{\"hosts\":{\"github.com\":[]}}'"]);
-        let out = output_within(&mut quick, Duration::from_secs(5)).unwrap();
+        let (status, out) = output_within(&mut quick, Duration::from_secs(5)).unwrap();
+        assert!(status.success());
         assert_eq!(
             parse_gh_auth_hosts(&String::from_utf8_lossy(&out)),
             vec!["github.com"]
