@@ -375,6 +375,11 @@ impl ViewQuery {
     pub fn sort(&self) -> (SortKey, bool) {
         self.sort
     }
+
+    /// The text the query was parsed from. A custom-search view's listing is kept under it.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
 }
 
 fn bare_matches(item: &QueueItem, text: &str) -> bool {

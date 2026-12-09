@@ -216,41 +216,46 @@ impl RecentRepositories {
         };
         let mut text = serde_json::to_string_pretty(&stored)?;
         text.push('\n');
-
-        let parent = file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let name = file
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "recent.json".to_string());
-        let temp = parent.join(format!(
-            ".{name}.tmp.{}.{}",
-            std::process::id(),
-            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = (|| -> std::io::Result<()> {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            // The paths of someone's repositories are theirs to read.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut out = options.open(&temp)?;
-            out.write_all(text.as_bytes())?;
-            out.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = written.and_then(|()| std::fs::rename(&temp, file)) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(CoreError::Io(e));
-        }
-        Ok(())
+        write_owner_only(file, &text)
     }
+}
+
+/// Writes `text` to `file` whole or not at all: into a temporary file next to it, readable by
+/// its owner only, which is then renamed over `file`. The directory is created when missing.
+/// For the files of the state directory, which hold what is the user's to read.
+pub(crate) fn write_owner_only(file: &Path, text: &str) -> Result<()> {
+    let parent = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.json".to_string());
+    let temp = parent.join(format!(
+        ".{name}.tmp.{}.{}",
+        std::process::id(),
+        TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.open(&temp)?;
+        out.write_all(text.as_bytes())?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written.and_then(|()| std::fs::rename(&temp, file)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(CoreError::Io(e));
+    }
+    Ok(())
 }
 
 /// What can be said about a listed repository without opening its review.

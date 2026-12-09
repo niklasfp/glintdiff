@@ -151,6 +151,28 @@ impl Clock {
             Self::Fixed { offset, .. } => full(at, offset),
         }
     }
+
+    /// [`time_of_day`] for this clock.
+    pub fn time_of_day(&self, at: DateTime<Utc>) -> String {
+        match self {
+            Self::System => time_of_day(at, Utc::now(), &Local),
+            Self::Fixed { now, offset } => time_of_day(at, *now, offset),
+        }
+    }
+}
+
+/// `at` as a time to wait for, in `tz`: "14:32" on the day of `now` in `tz`, and with its day
+/// otherwise ("Thu 10 Dec 11:00").
+pub fn time_of_day<Tz: TimeZone>(at: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let local = at.with_timezone(tz);
+    if local.date_naive() == now.with_timezone(tz).date_naive() {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%a %-d %b %H:%M").to_string()
+    }
 }
 
 /// When the canned comments of headless scenes and tests were written
