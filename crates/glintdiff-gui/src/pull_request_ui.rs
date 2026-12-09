@@ -126,6 +126,8 @@ impl AppState {
         self.open_pr.unmatched = None;
         self.open_pr.pick = 0;
         self.open_pr.suggestion = None;
+        // The suggestions come from the queue's snapshot, read now if Home has not been.
+        self.review_queue_prompt_opened();
         // In a pull request review the prompt starts with that pull request, so opening it
         // again (which fetches its new commits) is `#` and Enter.
         if self.open_pr.input.text.is_empty()
@@ -308,10 +310,6 @@ impl AppState {
     pub fn finish_open_pull_request(&mut self, outcome: Result<OpenedPullRequest, String>) {
         match outcome {
             Ok(opened) => {
-                // Home was over the review: the pull request is what is shown now.
-                if self.start_page_open {
-                    self.close_start_page();
-                }
                 let mut notice = opened.summary();
                 // A repository that was opened for it is named: the reviewer did not pick it.
                 if let Some(repository) = self.open_pr.opened_in.take() {
@@ -430,6 +428,8 @@ pub fn mount_open_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
                 .placeholder("123, owner/repo#123, or https://github.com/owner/repo/pull/123")
                 .width(None)
                 .on_edit(|st: &mut AppState| &mut st.open_pr.input)
+                // A suggestion chosen for what was typed before is not one for what is typed.
+                .on_change(|st: &mut AppState, _| st.open_pr.suggestion = None)
                 .on_submit(|st: &mut AppState, _| st.submit_open_pull_request())
                 .build(kit);
             let mut dialog = dialog.child(col().key(OPEN_PR_INPUT_KEY).w_full().child(input));
@@ -578,8 +578,9 @@ fn number_repositories(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 /// Keys of the "Open pull request" prompt: `Esc` closes it (or stops what it is busy with),
-/// `↑` / `↓` choose a suggestion of the Review Queue and `Enter` opens the one chosen, and while no repository is open and a
-/// number is typed they choose the repository the number is opened in. The prompt installs
+/// `↑` / `↓` choose a suggestion of the Review Queue and `Enter` opens the one chosen, and
+/// while no repository is open and a number is typed they choose the repository the number
+/// is opened in. The prompt installs
 /// it as its key preview too, so the keys work from the focused field.
 pub fn open_pull_request_key(s: &mut AppState, e: &KeyEvent) -> bool {
     let typed_number = s

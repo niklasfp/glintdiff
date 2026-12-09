@@ -20022,14 +20022,27 @@ mod review_queue {
                 .any(|row| matches!(row, StartRow::Queue(_)))
         );
 
-        // Turn on: the setting is saved and the queue is asked for.
+        // Turn on: the setting is saved and the queue is asked for. A font zoomed for this
+        // session only is not saved with it, and stays zoomed.
+        rt.update(|s, _| s.zoom_code_font(Some(4)));
+        let zoomed = rt.state.app_config.ui.fonts.clone();
+        assert_ne!(zoomed, glintdiff_core::config::FontConfig::default());
         click(&mut rt, QUEUE_TURN_ON_KEY);
         frames(&mut rt);
         assert!(rt.state.review_queue_enabled());
-        let saved =
-            std::fs::read_to_string(scratch_home_paths(home.path()).file().unwrap()).unwrap();
+        let file = scratch_home_paths(home.path())
+            .file()
+            .unwrap()
+            .to_path_buf();
+        let saved = std::fs::read_to_string(&file).unwrap();
         assert!(saved.contains("[review_queue]"), "{saved}");
         assert!(saved.contains("enabled = true"), "{saved}");
+        let on_disk = glintdiff_core::config::AppConfig::load_from(&file).unwrap();
+        assert_eq!(
+            on_disk.ui.fonts,
+            glintdiff_core::config::FontConfig::default()
+        );
+        assert_eq!(rt.state.app_config.ui.fonts, zoomed);
         assert_eq!(rt.state.queue.runs_started, 1);
         assert_eq!(numbers(&rt.state), [1]);
         assert!(rt.find(QUEUE_SECTION_KEY).is_some());
@@ -20380,7 +20393,20 @@ mod review_queue {
         assert_eq!(rt.state.queue.suggestions().len(), 1);
         assert_eq!(rt.state.queue.suggestions()[0].row.item.key.number, 2);
 
-        // `↓` chooses it, and Enter opens it the way its reference would be.
+        // `↓` chooses it; an edit of what is typed lets go of it again.
+        window_key(&mut rt, Key::Down, plain());
+        assert_eq!(rt.state.open_pr.suggestion, Some(0));
+        click_shown(&mut rt, crate::pull_request_ui::OPEN_PR_INPUT_KEY);
+        // A space leaves the same suggestions, so only the edit can let go of the choice.
+        type_keys(&mut rt, " ");
+        frames(&mut rt);
+        assert_eq!(rt.state.open_pr.input.text, "infra ");
+        assert_eq!(rt.state.queue.suggestions().len(), 1);
+        assert_eq!(rt.state.open_pr.suggestion, None);
+
+        // Chosen again, Enter opens it the way its reference would be.
+        rt.update(|s, _| s.open_pr.input = rune::TextEdit::new("infra".to_string()));
+        frames(&mut rt);
         window_key(&mut rt, Key::Down, plain());
         assert_eq!(rt.state.open_pr.suggestion, Some(0));
         window_key(&mut rt, Key::Enter, plain());
@@ -20405,7 +20431,7 @@ mod review_queue {
         kept.save(&file).unwrap();
         assert!(file.exists());
 
-        let mut state = start_page_app(home.path());
+        let mut state = start_page_app(home.path()).with_review_queue_snapshot(file.clone());
         state.app_config.review_queue.enabled = true;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut state = state.with_review_queue_providers(fake_providers(
@@ -20420,5 +20446,192 @@ mod review_queue {
         assert!(state.save_settings(true));
         assert!(!file.exists(), "the snapshot was deleted");
         assert!(state.queue.rows().is_empty());
+    }
+
+    /// Applies `items` as the involvement listing of a run, as its events arrive.
+    fn arrive(state: &mut AppState, items: Vec<QueueItem>) {
+        let now = state.clock.now();
+        let view = ViewQuery::parse("review-requested:@me").unwrap();
+        let request = state
+            .queue
+            .queue
+            .refresh_request(&view, now, std::time::Duration::from_secs(60), true)
+            .unwrap();
+        state.apply_queue_events(
+            request.seq,
+            vec![
+                QueueEvent::Hosts {
+                    hosts: vec!["github.com".to_string()],
+                },
+                QueueEvent::Listed {
+                    host: "github.com".to_string(),
+                    login: "niklas".to_string(),
+                    search: None,
+                    items,
+                    truncated: false,
+                },
+                QueueEvent::Finished,
+            ],
+        );
+    }
+
+    fn items(numbers: &[u64]) -> Vec<QueueItem> {
+        numbers
+            .iter()
+            .map(|&number| item("acme/app", number, &format!("Change {number}")))
+            .collect()
+    }
+
+    #[test]
+    fn the_home_cursor_stays_on_what_it_was_on_while_the_queue_changes() {
+        let mut state = AppState::from_config(create_fixture().config, false);
+        state.start_page_scene(true);
+        let now = state.clock.now();
+        state.review_queue_scene(true, |queue| fill(queue, items(&[1, 2]), now));
+
+        // On a repository: rows that arrive above it leave it on that repository.
+        state.set_start_cursor(StartRow::Recent(2));
+        arrive(&mut state, items(&[1, 2, 3, 4]));
+        assert_eq!(numbers(&state), [4, 3, 2, 1]);
+        assert_eq!(state.start_cursor(), StartRow::Recent(2));
+        arrive(&mut state, items(&[5]));
+        assert_eq!(state.start_cursor(), StartRow::Recent(2));
+
+        // On a pull request: it stays on that pull request wherever its row goes.
+        arrive(&mut state, items(&[1, 2]));
+        state.set_start_cursor(StartRow::Queue(0));
+        assert_eq!(state.queue.rows()[0].row.item.key.number, 2);
+        arrive(&mut state, items(&[1, 2, 3, 4]));
+        let StartRow::Queue(at) = state.start_cursor() else {
+            panic!("the cursor left the queue: {:?}", state.start_cursor());
+        };
+        assert_eq!(state.queue.rows()[at].row.item.key.number, 2);
+        assert_eq!(at, 2);
+
+        // Its row gone: the row that took its place.
+        arrive(&mut state, items(&[1, 3, 4]));
+        assert_eq!(state.start_cursor(), StartRow::Queue(2));
+        assert_eq!(state.queue.rows()[2].row.item.key.number, 1);
+
+        // A filter: the same pull request while it is shown, "Open pull request" when the
+        // view has no rows left.
+        state.set_start_cursor(StartRow::Queue(1));
+        assert_eq!(state.queue.rows()[1].row.item.key.number, 3);
+        state.set_review_queue_filter("Change 3");
+        assert_eq!(numbers(&state), [3]);
+        assert_eq!(state.start_cursor(), StartRow::Queue(0));
+        state.set_review_queue_filter("nothing-matches-this");
+        assert!(numbers(&state).is_empty());
+        assert_eq!(state.start_cursor(), StartRow::OpenPullRequest);
+
+        // An action stays the action.
+        state.set_review_queue_filter("");
+        assert_eq!(state.start_cursor(), StartRow::OpenPullRequest);
+    }
+
+    /// Writes a snapshot that is fresh now, so a refresh that is not forced asks nothing.
+    fn fresh_snapshot(home: &Path) -> std::path::PathBuf {
+        let file = scratch_home_paths(home)
+            .review_queue_file()
+            .unwrap()
+            .to_path_buf();
+        let mut kept = ReviewQueue::default();
+        fill(&mut kept, items(&[1, 2]), Utc::now());
+        kept.save(&file).unwrap();
+        file
+    }
+
+    fn await_queue(rt: &mut Runtime<AppState>) {
+        let started = std::time::Instant::now();
+        while !rt.state.review_queue_loaded() || rt.state.queue.is_running() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            rt.frame(1.0 / 60.0);
+        }
+        frames(rt);
+    }
+
+    #[test]
+    fn a_refresh_asked_for_before_the_snapshot_is_read_is_forced_once_it_is() {
+        let home = tempfile::tempdir().unwrap();
+        let repos = tempfile::tempdir().unwrap();
+        let app = scratch_repository(
+            repos.path(),
+            "example-app",
+            "feature/proj-128-csv-export",
+            APP_FILE,
+            None,
+        );
+        let file = fresh_snapshot(home.path());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let providers = fake_providers(
+            items(&[1, 2]),
+            Vec::new(),
+            Arc::clone(&calls),
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        );
+
+        // The palette's "Refresh Review Queue" from a review: Home, and one forced run,
+        // although the snapshot is fresh and is still being read.
+        let mut state = window_app(home.path(), &app).with_review_queue_snapshot(file.clone());
+        state.app_config.review_queue.enabled = true;
+        state.background.set_wait(false);
+        let mut state = state.with_review_queue_providers(Arc::clone(&providers));
+        state.settle();
+        let mut rt = polled_window(state);
+        assert!(!rt.state.review_queue_loaded());
+        rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::RefreshReviewQueue));
+        assert!(rt.state.shows_start_page());
+        await_queue(&mut rt);
+        assert_eq!(rt.state.queue.runs_started, 1);
+
+        // `r` on Home before the snapshot is read: one forced run once it is.
+        let mut state = start_page_app(home.path()).with_review_queue_snapshot(file);
+        state.app_config.review_queue.enabled = true;
+        state.background.set_wait(false);
+        let mut state = state.with_review_queue_providers(providers);
+        assert!(!state.review_queue_loaded());
+        state.refresh_review_queue();
+        assert_eq!(state.queue.runs_started, 0);
+        let mut rt = polled_window(state);
+        await_queue(&mut rt);
+        assert_eq!(rt.state.queue.runs_started, 1);
+    }
+
+    #[test]
+    fn the_open_pull_request_prompt_reads_the_snapshot_without_asking_a_host() {
+        let home = tempfile::tempdir().unwrap();
+        let repos = tempfile::tempdir().unwrap();
+        let app = scratch_repository(
+            repos.path(),
+            "example-app",
+            "feature/proj-128-csv-export",
+            APP_FILE,
+            None,
+        );
+        let file = fresh_snapshot(home.path());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut state = window_app(home.path(), &app).with_review_queue_snapshot(file);
+        state.app_config.review_queue.enabled = true;
+        let state = state.with_review_queue_providers(fake_providers(
+            Vec::new(),
+            Vec::new(),
+            Arc::clone(&calls),
+            None,
+            Arc::clone(&runs),
+        ));
+        let mut rt = polled_window(state);
+        assert!(!rt.state.review_queue_loaded());
+
+        window_key(&mut rt, Key::Text("#".into()), plain());
+        frames(&mut rt);
+        assert!(rt.state.open_pr.open);
+        assert_eq!(rt.state.queue.suggestions().len(), 2);
+        assert!(rt.find(&queue_suggestion_key(0)).is_some());
+        assert_eq!(rt.state.queue.runs_started, 0);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(take_calls(&calls).is_empty());
     }
 }

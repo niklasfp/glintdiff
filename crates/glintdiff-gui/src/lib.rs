@@ -2547,10 +2547,7 @@ impl AppState {
                 }
             }
             PaletteAction::ShowReviewQueue => self.show_review_queue(),
-            PaletteAction::RefreshReviewQueue => {
-                self.show_review_queue();
-                self.refresh_review_queue();
-            }
+            PaletteAction::RefreshReviewQueue => self.refresh_review_queue_on_home(),
             PaletteAction::GoToDefinition => {
                 if self.acts_on_drawn_rows() {
                     self.trigger_code_nav_at_cursor(false, None);

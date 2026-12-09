@@ -36,7 +36,8 @@ use glintdiff_core::review_queue::run::{ProviderSlots, QueueEvent, QueueRequest,
 use glintdiff_core::review_queue::text::{
     ci_badge, clipped_line, local_line, one_line, size_text, threads_text, why_text,
 };
-use glintdiff_core::review_queue::{QueueItemKey, QueueRow, QueueView, ReviewQueue};
+
+use glintdiff_core::review_queue::{AccountStatus, QueueItemKey, QueueRow, QueueView, ReviewQueue};
 use glintdiff_core::worker::WorkerNotify;
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
@@ -138,6 +139,12 @@ pub struct QueueUi {
     pub(crate) filter_error: Option<String>,
     /// The rows of the chosen view under the filter, worked out when they change.
     shown: Vec<ShownRow>,
+    /// How many rows each view has, as its tab says; worked out with the rows.
+    counts: Vec<Option<usize>>,
+    /// The accounts of the chosen view as its header says; worked out with the rows.
+    accounts: Vec<AccountStatus>,
+    /// A refresh was asked for before the snapshot was read: it is forced once it has been.
+    pending_force: bool,
     /// The rows of the first view that the "Open pull request" prompt suggests.
     suggestions: Vec<ShownRow>,
     /// The prompt's text the suggestions were worked out for.
@@ -199,14 +206,27 @@ impl AppState {
         self
     }
 
-    /// For tests: the queue asks `providers` instead of the hosts, and keeps no snapshot.
+    /// For tests: the queue asks `providers` instead of the hosts, and keeps no snapshot
+    /// unless [`Self::with_review_queue_snapshot`] named one first.
     pub fn with_review_queue_providers(mut self, providers: QueueProviders) -> Self {
         self.queue.providers = Some(providers);
-        self.queue.snapshot_file = None;
         if self.shows_start_page() {
             self.review_queue_home_shown();
         }
         self
+    }
+
+    /// For tests: the queue keeps its snapshot in `file`, in a scratch directory.
+    #[cfg(test)]
+    pub(crate) fn with_review_queue_snapshot(mut self, file: PathBuf) -> Self {
+        self.queue.snapshot_file = Some(file);
+        self
+    }
+
+    /// Whether the queue's snapshot was read, or there was none to read.
+    #[cfg(test)]
+    pub(crate) fn review_queue_loaded(&self) -> bool {
+        self.queue.loaded
     }
 
     /// Whether the queue is turned on.
@@ -250,8 +270,18 @@ impl AppState {
             self.load_queue_snapshot();
             return;
         }
+        let force = std::mem::take(&mut self.queue.pending_force);
         self.start_queue_local();
-        self.refresh_review_queue_view(false);
+        self.refresh_review_queue_view(force);
+    }
+
+    /// The "Open pull request" prompt opened: its suggestions are the rows of the snapshot,
+    /// which is read now when Home has not read it yet. Nothing is asked of a host.
+    pub(crate) fn review_queue_prompt_opened(&mut self) {
+        self.sync_queue_views();
+        if self.review_queue_enabled() && self.queue.providers.is_some() && !self.queue.loaded {
+            self.load_queue_snapshot();
+        }
     }
 
     /// Reads the snapshot on a thread of its own. The refresh waits for it, because whether
@@ -293,9 +323,10 @@ impl AppState {
         let views: Vec<&ViewQuery> = self.queue.views.iter().map(|(_, query)| query).collect();
         self.queue.queue.retain_views(&views);
         self.queue_rows_changed();
+        let force = std::mem::take(&mut self.queue.pending_force);
         if self.shows_start_page() && self.review_queue_enabled() {
             self.start_queue_local();
-            self.refresh_review_queue_view(false);
+            self.refresh_review_queue_view(force);
         }
     }
 
@@ -354,11 +385,33 @@ impl AppState {
 
     /// `r` and the refresh button: asks the hosts again, whether or not the view is stale.
     /// A run on its way is dropped for the new one.
+    /// Before the snapshot was read the refresh waits for it, and is forced then.
     pub fn refresh_review_queue(&mut self) {
-        if !self.review_queue_enabled() {
+        if !self.review_queue_enabled() || self.queue.providers.is_none() {
+            return;
+        }
+        if !self.queue.loaded {
+            self.queue.pending_force = true;
+            self.load_queue_snapshot();
             return;
         }
         self.refresh_review_queue_view(true);
+    }
+
+    /// The palette's "Refresh Review Queue": Home, with the cursor on the queue, and one
+    /// forced refresh, not a refresh of a stale view followed by another.
+    pub fn refresh_review_queue_on_home(&mut self) {
+        if self.shows_start_page() {
+            self.show_review_queue();
+            self.refresh_review_queue();
+            return;
+        }
+        // Home asks for the view as it comes on screen: forced, once.
+        self.queue.pending_force = self.review_queue_enabled();
+        self.show_review_queue();
+        if !self.shows_start_page() {
+            self.queue.pending_force = false;
+        }
     }
 
     fn start_queue_run(&mut self, request: QueueRequest) {
@@ -425,6 +478,7 @@ impl AppState {
 
     /// Drops the runs on their way: Home was left.
     pub(crate) fn stop_review_queue(&mut self) {
+        self.queue.pending_force = false;
         if self.queue.run.take().is_some() {
             self.queue.queue.cancel_refresh();
             self.queue_rows_changed();
@@ -543,16 +597,74 @@ impl AppState {
 
     /// Works the rows of the chosen view out again: the queue, the view or the filter
     /// changed.
+    ///
+    /// The start page's cursor stays on what it was on: the same repository or action, or
+    /// the same pull request wherever its row is now. A row that is gone leaves it on the
+    /// row that took its place, or on "Open pull request" when the view has no rows left.
     pub(crate) fn queue_rows_changed(&mut self) {
+        let anchor = self.start_anchor();
         self.queue.revision = self.queue.revision.wrapping_add(1);
         self.queue.suggest_text = None;
-        let Some(view) = self.queue.chosen() else {
-            self.queue.shown.clear();
-            return;
+        let ui = &mut self.queue;
+        ui.counts = ui
+            .views
+            .iter()
+            .map(|(_, query)| ui.queue.count(query, None))
+            .collect();
+        match ui.views.get(ui.view.min(ui.views.len().saturating_sub(1))) {
+            Some((_, view)) => {
+                ui.shown = shown_rows(&ui.queue, view, ui.filter_query.as_ref());
+                ui.accounts = ui.queue.accounts(view);
+            }
+            None => {
+                ui.shown.clear();
+                ui.accounts.clear();
+            }
+        }
+        self.restore_start_anchor(anchor);
+    }
+
+    /// What the start page's cursor is on, in terms that outlast the rows moving.
+    fn start_anchor(&self) -> StartAnchor {
+        match self.start_cursor() {
+            StartRow::Queue(at) => match self.queue.shown.get(at) {
+                Some(shown) => StartAnchor::Queue {
+                    key: shown.row.item.key.clone(),
+                    at,
+                },
+                None => StartAnchor::Row(StartRow::Queue(at)),
+            },
+            row => StartAnchor::Row(row),
+        }
+    }
+
+    /// Puts the start page's cursor back on what [`Self::start_anchor`] said it was on.
+    fn restore_start_anchor(&mut self, anchor: StartAnchor) {
+        let rows = self.start_rows();
+        let has_queue_rows = rows.iter().any(|row| matches!(row, StartRow::Queue(_)));
+        let nearest_queue_row = |at: usize| {
+            if has_queue_rows {
+                StartRow::Queue(at.min(self.queue.shown.len().saturating_sub(1)))
+            } else {
+                StartRow::OpenPullRequest
+            }
         };
-        self.queue.shown = shown_rows(&self.queue.queue, view, self.queue.filter_query.as_ref());
-        let last = self.start_rows().len().saturating_sub(1);
-        self.start.cursor = self.start.cursor.min(last);
+        let row = match anchor {
+            StartAnchor::Queue { key, at } => self
+                .queue
+                .shown
+                .iter()
+                .position(|shown| shown.row.item.key == key)
+                .filter(|_| has_queue_rows)
+                .map(StartRow::Queue)
+                .unwrap_or_else(|| nearest_queue_row(at)),
+            StartAnchor::Row(StartRow::Queue(at)) => nearest_queue_row(at),
+            StartAnchor::Row(row) => row,
+        };
+        match rows.iter().position(|r| *r == row) {
+            Some(at) => self.start.cursor = at,
+            None => self.start.cursor = self.start.cursor.min(rows.len().saturating_sub(1)),
+        }
     }
 
     // ----- Opening a row ------------------------------------------------------------------
@@ -639,15 +751,19 @@ impl AppState {
         if self.review_queue_enabled() {
             return;
         }
-        let mut config = self.app_config.clone();
-        config.review_queue.enabled = true;
-        let saved = match &self.settings.config_path_override {
-            Some(path) => glintdiff_core::config_paths::ConfigPaths::for_file(path).save(&config),
-            None => self.config_paths.save(&config),
+        // The file as it is saved, with only the switch changed: what this session changed
+        // without saving (a font zoomed with ⌘+) stays unsaved.
+        let paths = match &self.settings.config_path_override {
+            Some(path) => glintdiff_core::config_paths::ConfigPaths::for_file(path),
+            None => self.config_paths.clone(),
         };
+        let saved = paths.load().and_then(|mut config| {
+            config.review_queue.enabled = true;
+            paths.save(&config)
+        });
         match saved {
             Ok(saved) => {
-                self.app_config = config;
+                self.app_config.review_queue.enabled = true;
                 self.status_message =
                     Some(format!("Turned the Review Queue on. {}", saved.message()));
                 if self.shows_start_page() {
@@ -671,8 +787,7 @@ impl AppState {
             self.queue.loaded = false;
             self.queue.queue = ReviewQueue::default();
             self.queue_rows_changed();
-            if self.queue.providers.is_some()
-                && let Some(file) = self.config_paths.review_queue_file()
+            if let Some(file) = &self.queue.snapshot_file
                 && let Err(e) = ReviewQueue::delete(file)
             {
                 self.status_message = Some(format!(
@@ -700,6 +815,14 @@ impl AppState {
         fill(&mut self.queue.queue);
         self.queue_rows_changed();
     }
+}
+
+/// What the start page's cursor is on while the rows of the queue are worked out again.
+enum StartAnchor {
+    /// A row that is not one of the queue's, or a queue row past the last.
+    Row(StartRow),
+    /// The row of a pull request, and where it was.
+    Queue { key: QueueItemKey, at: usize },
 }
 
 /// The most suggestions the "Open pull request" prompt lists.
@@ -801,7 +924,7 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
             .font(theme.section_heading(kit))
             .color(theme.muted),
     );
-    let accounts = view.map(|view| ui.queue.accounts(view)).unwrap_or_default();
+    let accounts = &ui.accounts;
     let logins: Vec<String> = accounts
         .iter()
         .filter_map(|account| account.login.as_deref())
@@ -844,9 +967,9 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
     // The view tabs, each with its count once its listing was fetched.
     let mut tabs = row().key("start-queue-views").w_full().gap(6.0).flex_wrap();
     let chosen = ui.view_index();
-    for (index, (queue_view, query)) in ui.views.iter().enumerate() {
+    for (index, (queue_view, _)) in ui.views.iter().enumerate() {
         let on = index == chosen;
-        let count = ui.queue.count(query, None);
+        let count = ui.counts.get(index).copied().flatten();
         let name = clipped_line(&queue_view.name, 40);
         let label = match count {
             Some(count) => format!("{name} {count}"),
@@ -931,7 +1054,7 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
         }
     }
 
-    let count = view.and_then(|view| ui.queue.count(view, None));
+    let count = ui.counts.get(chosen).copied().flatten();
     if ui.shown.is_empty() {
         let refreshing = accounts.iter().any(|account| account.refreshing) || ui.run.is_some();
         let says = match count {
