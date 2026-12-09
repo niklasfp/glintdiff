@@ -633,6 +633,8 @@ pub enum Effect {
     StartQueueLocal(LocalRequest),
     /// Keep the Review Queue's listings in its snapshot file.
     SaveQueueSnapshot,
+    /// Keep the Review Queue's snoozes in their file.
+    SaveQueueSnoozes,
     /// Look for the clone of a queue row's repository among the known repositories.
     FindQueueRepository(QueueItemKey),
     /// Drop the Review Queue's runs: the overlay was left.
@@ -1165,11 +1167,9 @@ impl AppModel {
                 {
                     let _ = glintdiff_core::recent::RecentRepositories::clear(file);
                 }
-                // The queue is off: the listings it kept are not kept any more.
-                if !config.review_queue.enabled
-                    && let Some(file) = self.config_paths.review_queue_file()
-                {
-                    let _ = glintdiff_core::review_queue::ReviewQueue::delete(file);
+                // The queue is off: the listings and snoozes it kept are not kept any more.
+                if !config.review_queue.enabled {
+                    crate::queue_runs::delete_queue_files(&self.config_paths);
                 }
                 saved.message()
             }
@@ -2806,6 +2806,9 @@ pub enum Msg {
     OpenPullRequestPrompt,
     /// Show the Review Queue (`Q`).
     OpenReviewQueue,
+    /// Open the next pull request of the Review Queue (`N`): the row after the one last
+    /// opened from it, in the view it was opened from.
+    NextInReviewQueue,
     /// A key, a click or a run's event for the Review Queue.
     Queue(QueueMsg),
     /// The settings file was asked to turn the Review Queue on: the sentence the save
@@ -2920,6 +2923,18 @@ fn pattern_effect(request: PatternRequest) -> Effect {
         PatternRequest::Apply(change) => Effect::ApplyPatternChange(change),
         PatternRequest::Import => Effect::ImportPatterns,
     }
+}
+
+/// The view "Next in Review Queue" goes on in, when the review on screen is the pull request
+/// last opened from the queue: in its clone, with its number.
+fn next_in_queue_view(model: &AppModel) -> Option<&str> {
+    let opened = model.queue.opened.as_ref()?;
+    let key = PullRequestKey::from_target(&model.target)?;
+    let same_clone =
+        std::path::absolute(&opened.clone).ok() == std::path::absolute(&model.context.workdir).ok();
+    (model.config.review_queue.enabled && same_clone && key.number() == opened.key.number)
+        .then(|| model.queue.opened_view_name())
+        .flatten()
 }
 
 /// What a review that is not the checked-out branch is called in a sentence.
@@ -3286,7 +3301,16 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return effects;
         }
         Msg::WorkerReviewPublished { message } => {
-            model.status_message = Some(format!("Published PR review: {message}"));
+            let mut said = format!("Published PR review: {message}");
+            // A pull request opened from the queue: the key that goes on is named, and
+            // nothing opens until it is pressed.
+            if let Some(view) = next_in_queue_view(model) {
+                said.push_str(" · ");
+                said.push_str(&glintdiff_core::review_queue::text::published_next_hint(
+                    view,
+                ));
+            }
+            model.status_message = Some(said);
             // The comments that went out are locked now: read them again, so their cards say
             // so and `U` refuses them.
             model.reload_seq += 1;
@@ -4298,6 +4322,19 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 apply_queue_effect(model, effect, &mut effects);
             }
         }
+        // The queue shows the row it goes to, so the lookup, the question about unsaved text
+        // and what went wrong are seen where they are with `Enter`. Nothing is fetched to
+        // show it: no host is asked.
+        Msg::NextInReviewQueue => match model.queue.next_in_queue(&model.config.review_queue) {
+            Ok((queue_effects, sentence)) => {
+                model.overlay = Overlay::ReviewQueue;
+                model.status_message = Some(sentence);
+                for effect in queue_effects {
+                    apply_queue_effect(model, effect, &mut effects);
+                }
+            }
+            Err(sentence) => model.status_message = Some(sentence),
+        },
         // On the list of the AST Symbols tab `/` filters that list instead.
         Msg::OpenFuzzyJump if model.symbol_list_focused() => {
             crate::symbols_view::update_filter(model, SymbolFilterMsg::Focus, &mut effects);
@@ -4531,6 +4568,7 @@ fn apply_queue_effect(model: &mut AppModel, effect: QueueEffect, effects: &mut V
         QueueEffect::StartRun(request) => effects.push(Effect::StartQueueRun(request)),
         QueueEffect::StartLocal(request) => effects.push(Effect::StartQueueLocal(request)),
         QueueEffect::SaveSnapshot => effects.push(Effect::SaveQueueSnapshot),
+        QueueEffect::SaveSnoozes => effects.push(Effect::SaveQueueSnoozes),
         QueueEffect::FindRepository(key) => effects.push(Effect::FindQueueRepository(key)),
         // On only once the settings file says so: see `Msg::QueueTurnedOn`.
         QueueEffect::TurnOn => effects.push(Effect::TurnQueueOn),
@@ -4559,6 +4597,7 @@ fn apply_queue_effect(model: &mut AppModel, effect: QueueEffect, effects: &mut V
 fn leave_queue(model: &mut AppModel, effects: &mut Vec<Effect>) {
     model.queue.looking_up = None;
     model.queue.confirm = None;
+    model.queue.snooze = None;
     model.queue.queue.cancel_refresh();
     effects.push(Effect::StopQueueRuns);
     if std::mem::take(&mut model.queue.snapshot_dirty) {
@@ -4586,6 +4625,7 @@ fn open_queue_row(
     }
     leave_queue(model, effects);
     let reference = key.reference();
+    model.queue.opened(key, clone.clone());
     let repository = elsewhere.then_some(clone);
     model.overlay = Overlay::OpenPullRequest {
         input: reference.to_string(),

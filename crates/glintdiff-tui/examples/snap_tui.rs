@@ -108,6 +108,10 @@ const SCENES: &[&str] = &[
     "queue-confirm",
     "queue-picker",
     "queue-save-view",
+    "queue-local-first",
+    "queue-snooze",
+    "queue-snoozed",
+    "queue-next",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -969,13 +973,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "queue" | "queue-off" | "queue-empty" | "queue-rate-limited" | "queue-signed-out"
-        | "queue-confirm" | "queue-picker" | "queue-save-view" => {
+        | "queue-confirm" | "queue-picker" | "queue-save-view" | "queue-local-first"
+        | "queue-snooze" | "queue-snoozed" | "queue-next" => {
             // The sample queue both apps draw: the rows a run would have listed, never a
             // request. Opening the overlay asks for runs that a headless frame does not start.
             let state = match scene.as_str() {
                 "queue-empty" => SampleQueue::Empty,
                 "queue-rate-limited" => SampleQueue::RateLimited,
                 "queue-signed-out" => SampleQueue::SignedOut,
+                "queue-local-first" | "queue-snooze" | "queue-snoozed" | "queue-next" => {
+                    SampleQueue::LocalFirst
+                }
                 _ => SampleQueue::Rows,
             };
             model.config.review_queue.enabled = scene != "queue-off";
@@ -991,17 +999,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model.queue = panel;
                 let _ = update(&mut model, Msg::OpenReviewQueue);
             }
-            if scene == "queue-save-view" {
+            match scene.as_str() {
                 // The filter narrows Needs review to what passes CI, and S asks for the name
                 // of the view that keeps it.
-                for ch in "ci:passing".chars() {
-                    let _ = update(&mut model, Msg::Queue(QueueMsg::FilterChar(ch)));
+                "queue-save-view" => {
+                    for ch in "ci:passing".chars() {
+                        let _ = update(&mut model, Msg::Queue(QueueMsg::FilterChar(ch)));
+                    }
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::FilterDone));
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewStart));
+                    for ch in "Passing CI".chars() {
+                        let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewChar(ch)));
+                    }
                 }
-                let _ = update(&mut model, Msg::Queue(QueueMsg::FilterDone));
-                let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewStart));
-                for ch in "Passing CI".chars() {
-                    let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewChar(ch)));
+                // `z` on the first row: the question how long.
+                "queue-snooze" => {
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::Snooze));
                 }
+                // The Snoozed view, the last of the built-in views.
+                "queue-snoozed" => {
+                    let last = model.queue.views.len().saturating_sub(1);
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::SelectView(last)));
+                }
+                // A review of `acme/app #412`, opened from Needs review, was published; `N`
+                // goes on to the next row that has a clone.
+                "queue-next" => {
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::Close));
+                    let first = model
+                        .queue
+                        .rows()
+                        .first()
+                        .map(|row| row.row.item.key.clone());
+                    if let Some(key) = first {
+                        model.queue.opened(key, model.context.workdir.clone());
+                    }
+                    let _ = update(&mut model, Msg::NextInReviewQueue);
+                }
+                _ => {}
             }
             if scene == "queue-confirm" {
                 // A row of another repository, opened while the assistant still writes.

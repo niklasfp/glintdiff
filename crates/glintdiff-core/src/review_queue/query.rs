@@ -9,7 +9,8 @@ use std::fmt;
 
 use crate::review_queue::text::clipped_line;
 use crate::review_queue::{
-    CiRollup, Known, QueueItem, QueueRow, Reviewer, ThreadCount, viewer_involvement,
+    CiRollup, Known, QueueItem, QueueRow, Reviewer, ThreadCount, changed_since_opened,
+    viewer_involvement,
 };
 
 /// The parsed form of a view query.
@@ -71,11 +72,16 @@ impl Tri {
     }
 }
 
-/// What a view lists: the shared involvement set, or a host search of its own.
+/// What a view lists: the shared involvement set, a host search of its own, or the rows the
+/// queue already holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Involvement,
     Search(HostSearch),
+    /// Every row of every listing the queue holds, each once, and no host is asked: a view
+    /// of snoozed pull requests (`is:snoozed` with nothing else that lists), whose rows can
+    /// come from any view.
+    Held,
 }
 
 /// The terms a custom-search view sends to its host. The local pass still applies the whole
@@ -140,6 +146,8 @@ enum Filter {
     Base(String),
     Draft(bool),
     Bot,
+    /// `is:snoozed`: the reviewer snoozed the pull request here.
+    Snoozed,
     /// `true` for `threads:resolved`, `false` for `threads:unresolved`.
     ThreadsResolved(bool),
     /// `true` for `re-review:yes`, `false` for `re-review:no`.
@@ -186,6 +194,8 @@ enum LocalKind {
     Cloned,
     Started,
     Drafts,
+    /// The pull request's head moved since its review was last opened here.
+    Changed,
 }
 
 impl Filter {
@@ -207,7 +217,7 @@ impl Filter {
         })
     }
 
-    fn evaluate(&self, row: &QueueRow, viewer: &str) -> Tri {
+    fn evaluate(&self, row: &QueueRow, viewer: &str, snoozed: bool) -> Tri {
         let item = &row.item;
         match self {
             Self::Bare(text) => Tri::of(bare_matches(item, text)),
@@ -257,6 +267,7 @@ impl Filter {
             Self::Base(branch) => Tri::of(item.base_ref == *branch),
             Self::Draft(draft) => Tri::of(item.is_draft == *draft),
             Self::Bot => Tri::of(item.author.is_bot),
+            Self::Snoozed => Tri::of(snoozed),
             Self::ThreadsResolved(resolved) => match item.threads {
                 Known::Unknown => Tri::Unknown,
                 Known::Known(ThreadCount { unresolved, .. }) => {
@@ -289,25 +300,24 @@ impl Filter {
                     Why::CodeOwner => involvement.code_owner,
                 })
             }
-            Self::Local(kind) => match &row.local {
-                Known::Unknown => Tri::Unknown,
-                Known::Known(local) => Tri::of(match kind {
-                    LocalKind::Cloned => local.clone.is_some(),
-                    LocalKind::Started => {
-                        local.reviewed_files > 0
-                            || local.flagged_files > 0
-                            || local.open_comments > 0
-                    }
-                    LocalKind::Drafts => local.unpublished_comments > 0,
-                }),
+            Self::Local(kind) => match (kind, &row.local) {
+                (LocalKind::Changed, _) => changed_since_opened(row).map_or(Tri::Unknown, Tri::of),
+                (_, Known::Unknown) => Tri::Unknown,
+                (LocalKind::Cloned, Known::Known(local)) => Tri::of(local.clone.is_some()),
+                (LocalKind::Started, Known::Known(local)) => Tri::of(
+                    local.reviewed_files > 0 || local.flagged_files > 0 || local.open_comments > 0,
+                ),
+                (LocalKind::Drafts, Known::Known(local)) => {
+                    Tri::of(local.unpublished_comments > 0)
+                }
             },
         }
     }
 }
 
 impl Term {
-    fn evaluate(&self, row: &QueueRow, viewer: &str) -> Tri {
-        let value = self.filter.evaluate(row, viewer);
+    fn evaluate(&self, row: &QueueRow, viewer: &str, snoozed: bool) -> Tri {
+        let value = self.filter.evaluate(row, viewer, snoozed);
         if self.negated { value.not() } else { value }
     }
 }
@@ -322,11 +332,19 @@ impl ViewQuery {
         parser.run()
     }
 
-    /// Whether the row belongs in the view, given who is looking.
+    /// Whether the row belongs in the view, given who is looking, for a row that is not
+    /// snoozed.
     pub fn matches(&self, row: &QueueRow, viewer: &str) -> Tri {
+        self.matches_with(row, viewer, false)
+    }
+
+    /// Whether the row belongs in the view, given who is looking and whether the row is
+    /// snoozed (`is:snoozed`). Whether a snoozed row is shown at all is
+    /// [`Self::shows_snoozed`]'s answer, not this one's.
+    pub fn matches_with(&self, row: &QueueRow, viewer: &str, snoozed: bool) -> Tri {
         let mut answer = Tri::Yes;
         for term in &self.terms {
-            match term.evaluate(row, viewer) {
+            match term.evaluate(row, viewer, snoozed) {
                 Tri::No => return Tri::No,
                 Tri::Unknown => answer = Tri::Unknown,
                 Tri::Yes => {}
@@ -363,6 +381,9 @@ impl ViewQuery {
             })
             .collect();
         if !terms.iter().any(|term| !term.negated) {
+            if self.shows_snoozed() {
+                return Ok(Source::Held);
+            }
             return Err(QueryError::new(
                 0,
                 self.text.len(),
@@ -371,6 +392,14 @@ impl ViewQuery {
             ));
         }
         Ok(Source::Search(HostSearch { terms }))
+    }
+
+    /// Whether the query asks for snoozed pull requests (`is:snoozed`, not negated). Every
+    /// other query leaves them out.
+    pub fn shows_snoozed(&self) -> bool {
+        self.terms
+            .iter()
+            .any(|term| !term.negated && term.filter == Filter::Snoozed)
     }
 
     /// The sort key and whether it descends.
@@ -658,7 +687,8 @@ fn parse_filter(
             "draft" => Filter::Draft(true),
             "ready" => Filter::Draft(false),
             "bot" => Filter::Bot,
-            _ => return Err(unknown_value("draft, ready and bot")),
+            "snoozed" => Filter::Snoozed,
+            _ => return Err(unknown_value("draft, ready, bot and snoozed")),
         },
         "threads" => match value.to_ascii_lowercase().as_str() {
             "resolved" => Filter::ThreadsResolved(true),
@@ -689,7 +719,8 @@ fn parse_filter(
             "cloned" => LocalKind::Cloned,
             "started" => LocalKind::Started,
             "drafts" => LocalKind::Drafts,
-            _ => return Err(unknown_value("cloned, started and drafts")),
+            "changed" => LocalKind::Changed,
+            _ => return Err(unknown_value("cloned, started, drafts and changed")),
         }),
         _ => {
             return Err(error(format!(
@@ -1126,7 +1157,7 @@ mod tests {
             QueryError {
                 start: 0,
                 end: 9,
-                message: "\"merged\" is not a value for is:. The values are draft, ready and bot."
+                message: "\"merged\" is not a value for is:. The values are draft, ready, bot and snoozed."
                     .to_string(),
             }
         );
@@ -1723,6 +1754,7 @@ mod tests {
                     kind: HostTermKind::Author(UserRef::Me),
                 }],
             }),
+            Source::Held,
         ];
         let views = builtin_views();
         assert_eq!(views.len(), expected.len());
@@ -1731,5 +1763,83 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", view.name));
             assert_eq!(query.source().unwrap(), expected, "{}", view.name);
         }
+    }
+
+    #[test]
+    fn local_changed_compares_the_head_last_opened_here_with_the_hosts() {
+        let changed = ViewQuery::parse("local:changed").unwrap();
+        let unchanged = ViewQuery::parse("-local:changed").unwrap();
+        let facts = |last_opened_head: Option<&str>| {
+            Known::Known(crate::review_queue::LocalFacts {
+                clone: Some(std::path::PathBuf::from("/repos/app")),
+                remote: Some("origin".to_string()),
+                reviewed_files: 0,
+                flagged_files: 0,
+                open_comments: 0,
+                unpublished_comments: 0,
+                last_opened_head: last_opened_head.map(str::to_string),
+            })
+        };
+        let mut row = base_row();
+
+        // Opened here at the head the host lists: not changed.
+        row.local = facts(Some(&row.item.head_oid.clone()));
+        assert_eq!(changed.matches(&row, VIEWER), Tri::No);
+        assert_eq!(unchanged.matches(&row, VIEWER), Tri::Yes);
+
+        // Opened at an older head: changed since.
+        row.local = facts(Some("0000000"));
+        assert_eq!(changed.matches(&row, VIEWER), Tri::Yes);
+        assert_eq!(unchanged.matches(&row, VIEWER), Tri::No);
+
+        // No local session, a row not looked up, or a head the host did not say: unknown.
+        for local in [facts(None), Known::Unknown] {
+            row.local = local;
+            assert_eq!(changed.matches(&row, VIEWER), Tri::Unknown);
+            assert_eq!(unchanged.matches(&row, VIEWER), Tri::Unknown);
+        }
+        row.local = facts(Some("0000000"));
+        row.item.head_oid.clear();
+        assert_eq!(changed.matches(&row, VIEWER), Tri::Unknown);
+    }
+
+    #[test]
+    fn is_snoozed_asks_whether_the_row_is_snoozed_and_lists_what_the_queue_holds() {
+        let row = base_row();
+        let snoozed = ViewQuery::parse("is:snoozed").unwrap();
+        assert!(snoozed.shows_snoozed());
+        assert_eq!(snoozed.matches_with(&row, VIEWER, true), Tri::Yes);
+        assert_eq!(snoozed.matches_with(&row, VIEWER, false), Tri::No);
+        // `matches` is for a row that is not snoozed.
+        assert_eq!(snoozed.matches(&row, VIEWER), Tri::No);
+        let not = ViewQuery::parse("-is:snoozed").unwrap();
+        assert!(!not.shows_snoozed());
+        assert_eq!(not.matches_with(&row, VIEWER, true), Tri::No);
+        assert!(!ViewQuery::parse("in:queue").unwrap().shows_snoozed());
+
+        // Alone it lists the rows the queue holds; with what lists, that listing.
+        assert_eq!(snoozed.source().unwrap(), Source::Held);
+        assert_eq!(
+            ViewQuery::parse("is:snoozed ci:failing")
+                .unwrap()
+                .source()
+                .unwrap(),
+            Source::Held
+        );
+        assert_eq!(
+            ViewQuery::parse("in:queue is:snoozed")
+                .unwrap()
+                .source()
+                .unwrap(),
+            Source::Involvement
+        );
+        assert!(matches!(
+            ViewQuery::parse("author:@me is:snoozed")
+                .unwrap()
+                .source()
+                .unwrap(),
+            Source::Search(_)
+        ));
+        assert!(ViewQuery::parse("-is:snoozed").unwrap().source().is_err());
     }
 }

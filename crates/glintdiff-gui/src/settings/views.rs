@@ -355,7 +355,9 @@ fn query_check_el(query: &str, check: Option<&QueryCheck>, theme: &GuiTheme, kit
     let sentence = match check {
         QueryCheck::Problem(_) => text(check.sentence().to_string()).color(theme.crit),
         QueryCheck::CustomSearch => text(check.sentence().to_string()).color(theme.info),
-        QueryCheck::Involvement => text(check.sentence().to_string()).color(theme.muted),
+        QueryCheck::Involvement | QueryCheck::Snoozed => {
+            text(check.sentence().to_string()).color(theme.muted)
+        }
     }
     .key(VIEW_QUERY_CHECK_KEY)
     .wrap()

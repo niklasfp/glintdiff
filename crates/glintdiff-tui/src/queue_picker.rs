@@ -56,6 +56,8 @@ pub enum PickerEffect {
     StartRun(QueueRequest),
     StartLocal(LocalRequest),
     SaveSnapshot,
+    /// Keep the snoozes in their file.
+    SaveSnoozes,
     FindRepository(QueueItemKey),
     /// Fetch `key`'s pull request in `clone`.
     Open {
@@ -133,15 +135,19 @@ impl QueuePicker {
                 self.carry_out(effects)
             }
             PickerMsg::Opened(outcome) => {
-                let Some((_, clone)) = self.opening.take() else {
+                let Some((key, clone)) = self.opening.take() else {
                     return Vec::new();
                 };
                 self.panel.progress = None;
                 match *outcome {
-                    Ok(opened) => self.leave(PickerEffect::Review {
-                        clone,
-                        opened: Box::new(opened),
-                    }),
+                    Ok(opened) => {
+                        // "Next in Review Queue" goes on from here in the review.
+                        self.panel.opened(key, clone.clone());
+                        self.leave(PickerEffect::Review {
+                            clone,
+                            opened: Box::new(opened),
+                        })
+                    }
                     Err(error) => {
                         self.panel.notice = Some(error);
                         Vec::new()
@@ -193,6 +199,7 @@ impl QueuePicker {
                 QueueEffect::StartRun(request) => out.push(PickerEffect::StartRun(request)),
                 QueueEffect::StartLocal(request) => out.push(PickerEffect::StartLocal(request)),
                 QueueEffect::SaveSnapshot => out.push(PickerEffect::SaveSnapshot),
+                QueueEffect::SaveSnoozes => out.push(PickerEffect::SaveSnoozes),
                 QueueEffect::FindRepository(key) => out.push(PickerEffect::FindRepository(key)),
                 // On only once the settings file says so: see `PickerMsg::TurnedOn`.
                 QueueEffect::TurnOn => out.push(PickerEffect::TurnOn),

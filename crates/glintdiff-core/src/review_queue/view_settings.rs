@@ -52,6 +52,9 @@ pub const CUSTOM_SEARCH_NOTE: &str =
 /// What a query served from the involvement listing says next to it while it is edited.
 pub const INVOLVEMENT_NOTE: &str =
     "Served from the pull requests that involve you: it asks the host nothing of its own.";
+/// What the form says next to a query that only lists snoozed pull requests (`is:snoozed`).
+pub const SNOOZED_NOTE: &str =
+    "Lists the snoozed pull requests the other views hold: it asks the host nothing.";
 /// Label of the action that starts a new view.
 pub const ADD_VIEW: &str = "Add view";
 /// Label of the action that empties the list, so the built-in views are shown again.
@@ -76,6 +79,8 @@ pub enum QueryCheck {
     Involvement,
     /// A search of its own, fetched when its view is first selected.
     CustomSearch,
+    /// Read from the rows the other views hold: the snoozed ones, asking no host.
+    Snoozed,
     /// It cannot be used.
     Problem(QueryProblem),
 }
@@ -86,6 +91,7 @@ impl QueryCheck {
         match self {
             Self::Involvement => INVOLVEMENT_NOTE,
             Self::CustomSearch => CUSTOM_SEARCH_NOTE,
+            Self::Snoozed => SNOOZED_NOTE,
             Self::Problem(problem) => &problem.message,
         }
     }
@@ -149,6 +155,7 @@ pub fn check_query(text: &str) -> QueryCheck {
         Ok(query) => match query.source() {
             Ok(Source::Involvement) => QueryCheck::Involvement,
             Ok(Source::Search(_)) => QueryCheck::CustomSearch,
+            Ok(Source::Held) => QueryCheck::Snoozed,
             Err(error) => problem(error),
         },
     }
@@ -201,6 +208,7 @@ impl ViewRow {
         match self.check {
             QueryCheck::Involvement => "involvement",
             QueryCheck::CustomSearch => "custom search",
+            QueryCheck::Snoozed => "snoozed rows",
             QueryCheck::Problem(_) => "not shown: its query cannot be used",
         }
     }
@@ -646,7 +654,7 @@ mod tests {
         assert_eq!(names(&views)[..2], ["Re-review", "Needs review"]);
         let mut views = Vec::new();
         assert!(form.remove(&mut views, 4));
-        assert_eq!(views.len(), 4);
+        assert_eq!(views.len(), 5);
         assert_eq!(
             form.notice.as_ref().unwrap().text,
             "Removed view Mine. The built-in views are kept as your own."
@@ -753,6 +761,9 @@ mod tests {
             check_query("org:acme label:security").sentence(),
             CUSTOM_SEARCH_NOTE
         );
+        // The view of snoozed rows reads what the others hold and asks no host.
+        assert_eq!(check_query("is:snoozed"), QueryCheck::Snoozed);
+        assert_eq!(check_query("is:snoozed").sentence(), SNOOZED_NOTE);
 
         // A submit refuses each, says why, and keeps what was typed.
         let mut list = views.clone();
@@ -772,7 +783,7 @@ mod tests {
             "B",
             "is:open",
             "The query cannot be used: \"open\" is not a value for is:. The values are draft, \
-             ready and bot.",
+             ready, bot and snoozed.",
         );
         assert_eq!(list, views);
     }
@@ -969,7 +980,7 @@ mod tests {
         let saved = save_views(&paths, &mut form, |form, views| form.submit(views))
             .unwrap()
             .unwrap();
-        assert_eq!(saved.views.len(), 6);
+        assert_eq!(saved.views.len(), 7);
         assert!(
             saved.message.starts_with("Added view App."),
             "{}",

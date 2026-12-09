@@ -930,6 +930,79 @@ fn a_force_pushed_head_is_followed_and_applied_only_on_reload() {
     assert_eq!(entries[0].stat.path, "src/rewritten.rs");
 }
 
+/// A Review Queue row of `acme/app #1` whose host lists `head`, joined with a local session
+/// last opened at `opened`.
+fn queue_row(head: &str, opened: Option<String>) -> glintdiff_core::review_queue::QueueRow {
+    use glintdiff_core::review_queue::{
+        Involvement, Known, LocalFacts, QueueAuthor, QueueItem, QueueItemKey, QueueRow,
+    };
+    let at = Utc::now();
+    QueueRow {
+        item: QueueItem {
+            key: QueueItemKey {
+                host: "github.com".to_string(),
+                repo_path: "acme/app".to_string(),
+                number: 1,
+            },
+            node_id: "PR_1".to_string(),
+            url: "https://github.com/acme/app/pull/1".to_string(),
+            title: "The answer".to_string(),
+            author: QueueAuthor {
+                login: "maria".to_string(),
+                is_bot: false,
+            },
+            is_draft: false,
+            created_at: at,
+            updated_at: at,
+            base_ref: "main".to_string(),
+            head_oid: head.to_string(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            size: None,
+            review_decision: None,
+            requested: Vec::new(),
+            involvement: Involvement {
+                review_requested: true,
+                reviewed: false,
+            },
+            my_review: None,
+            threads: Known::Unknown,
+            ci: Known::Unknown,
+        },
+        local: Known::Known(LocalFacts {
+            clone: Some(PathBuf::from("/repos/app")),
+            remote: Some("origin".to_string()),
+            reviewed_files: 0,
+            flagged_files: 0,
+            open_comments: 0,
+            unpublished_comments: 0,
+            last_opened_head: opened,
+        }),
+    }
+}
+
+#[test]
+fn opening_a_pull_request_records_the_head_the_review_queue_compares_with() {
+    use glintdiff_core::review_queue::changed_since_opened;
+
+    let fx = Fixture::new();
+    let host = fx.host();
+    let opened = fx.fetch(&host, 1).unwrap();
+    let ws = ReviewWorkspace::open(&fx.clone, None, opened.target.clone()).unwrap();
+    let db = ws.git.git_common_dir().join("glintdiff.db");
+    drop(ws);
+
+    // The review session was opened at the pull request's head, and a glance reads it back.
+    let glance = ReviewStore::glance(&db, "PR #1 (origin)").unwrap();
+    assert_eq!(glance.last_opened_head.as_deref(), Some(fx.oid("pr1")));
+
+    // The host still lists that head: not changed. A new head on the host: changed.
+    let row = queue_row(fx.oid("pr1"), glance.last_opened_head.clone());
+    assert_eq!(changed_since_opened(&row), Some(false));
+    let row = queue_row("0123abcd", glance.last_opened_head);
+    assert_eq!(changed_since_opened(&row), Some(true));
+}
+
 #[test]
 fn a_sync_refreshes_the_cached_pull_request_and_reports_new_commits_without_fetching() {
     let fx = Fixture::new();

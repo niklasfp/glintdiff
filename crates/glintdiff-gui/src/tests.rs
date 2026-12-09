@@ -83,7 +83,7 @@ fn create_fixture() -> Fixture {
 
 /// The scenes of the start page. Each closes the review for good, so it cannot share a
 /// runtime with the scenes of a review.
-const START_PAGE_SCENES: [&str; 8] = [
+const START_PAGE_SCENES: [&str; 11] = [
     crate::START_PAGE_SCENE,
     crate::START_PAGE_RECENT_SCENE,
     crate::HOME_QUEUE_SCENE,
@@ -92,6 +92,9 @@ const START_PAGE_SCENES: [&str; 8] = [
     crate::HOME_QUEUE_RATE_LIMITED_SCENE,
     crate::HOME_QUEUE_SIGNED_OUT_SCENE,
     crate::HOME_QUEUE_SAVE_VIEW_SCENE,
+    crate::HOME_QUEUE_LOCAL_FIRST_SCENE,
+    crate::HOME_QUEUE_SNOOZE_SCENE,
+    crate::HOME_QUEUE_SNOOZED_SCENE,
 ];
 
 /// Every scene that shows a review. The ones left out close the review for good or hide it
@@ -19830,15 +19833,16 @@ mod review_queue {
     use glintdiff_core::review_queue::query::ViewQuery;
     use glintdiff_core::review_queue::run::QueueEvent;
     use glintdiff_core::review_queue::{
-        Involvement, Known, QueueAuthor, QueueItem, QueueItemKey, ReviewQueue,
+        Involvement, Known, QueueAuthor, QueueItem, QueueItemKey, ReviewQueue, SnoozeUntil,
     };
     use rune::Key;
 
     use super::*;
     use crate::pull_request_ui::OPEN_PR_CHOOSE_FOLDER_KEY;
     use crate::review_queue_ui::{
-        QUEUE_FILTER_ERROR_KEY, QUEUE_OFF_KEY, QUEUE_SECTION_KEY, QUEUE_TURN_ON_KEY,
-        QueueProviders, queue_row_key, queue_suggestion_key,
+        QUEUE_FILTER_ERROR_KEY, QUEUE_OFF_KEY, QUEUE_SECTION_KEY, QUEUE_SNOOZE_CHANGED_KEY,
+        QUEUE_SNOOZE_KEY, QUEUE_TURN_ON_KEY, QueueProviders, queue_row_key, queue_row_snooze_key,
+        queue_suggestion_key,
     };
     use crate::start_ui::StartRow;
 
@@ -20442,11 +20446,391 @@ mod review_queue {
             None,
             Arc::new(AtomicUsize::new(0)),
         ));
+        // A snooze next to it, kept as a snooze is kept.
+        let snooze_file = file.with_file_name("review_queue_snoozed.json");
+        let key = state.queue.rows()[0].row.item.key.clone();
+        state.ask_snooze_review_queue_row(&key);
+        state.snooze_review_queue_row(SnoozeUntil::Changed);
+        assert!(snooze_file.exists());
         state.open_settings();
         state.settings.draft.review_queue.enabled = false;
         assert!(state.save_settings(true));
         assert!(!file.exists(), "the snapshot was deleted");
+        assert!(!snooze_file.exists(), "the snoozes were deleted");
         assert!(state.queue.rows().is_empty());
+    }
+
+    #[test]
+    fn the_badge_snoozing_and_bringing_back_ask_no_host() {
+        use glintdiff_core::review_queue::sample::{SampleQueue, sample_queue};
+        use glintdiff_core::review_queue::text::{
+            CHANGED_SINCE_OPENED, snoozed_sentence, unsnoozed_sentence,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let file = scratch_home_paths(home.path())
+            .review_queue_file()
+            .unwrap()
+            .to_path_buf();
+        let snooze_file = file.with_file_name("review_queue_snoozed.json");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut state = start_page_app(home.path()).with_review_queue_snapshot(file);
+        state.clock = glintdiff_core::review_queue::sample::sample_clock();
+        state.app_config.review_queue.enabled = true;
+        let mut state = state.with_review_queue_providers(fake_providers(
+            Vec::new(),
+            Vec::new(),
+            Arc::clone(&calls),
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        state.fill_review_queue(sample_queue(SampleQueue::LocalFirst));
+        take_calls(&calls);
+        let runs = state.queue.runs_started;
+        let mut rt = polled_window(state);
+
+        // The pull request that moved on since its review was opened here says so; the two
+        // snoozed ones are not in Needs review.
+        let drawn = drawn_text(&rt);
+        assert!(drawn.contains(CHANGED_SINCE_OPENED), "{drawn}");
+        assert!(drawn.contains("z snooze"), "{drawn}");
+        let shown = numbers(&rt.state);
+        assert!(shown.contains(&412), "{shown:?}");
+        assert!(!shown.contains(&1203) && !shown.contains(&77), "{shown:?}");
+
+        // `z` asks until when; `t` snoozes it until tomorrow, and the file keeps it.
+        let at = shown.iter().position(|n| *n == 412).unwrap();
+        let key = rt.state.queue.rows()[at].row.item.key.clone();
+        rt.update(|s, _| s.set_start_cursor(StartRow::Queue(at)));
+        window_key(&mut rt, Key::Text("z".into()), plain());
+        frames(&mut rt);
+        assert!(rt.find(QUEUE_SNOOZE_KEY).is_some());
+        window_key(&mut rt, Key::Text("t".into()), plain());
+        frames(&mut rt);
+        assert!(rt.find(QUEUE_SNOOZE_KEY).is_none());
+        assert!(!numbers(&rt.state).contains(&412));
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some(snoozed_sentence(&key, SnoozeUntil::Tomorrow).as_str())
+        );
+        let kept = glintdiff_core::review_queue::Snoozes::load(&snooze_file);
+        assert!(matches!(
+            kept.get(&key).map(|snooze| &snooze.end),
+            Some(glintdiff_core::review_queue::SnoozeEnd::At { .. })
+        ));
+
+        // The Snoozed view lists it with the other two, and `u` brings it back.
+        let snoozed = rt
+            .state
+            .queue
+            .views()
+            .iter()
+            .position(|(view, _)| view.name == "Snoozed")
+            .expect("the Snoozed view");
+        rt.update(|s, _| s.select_review_queue_view(snoozed));
+        frames(&mut rt);
+        let listed = numbers(&rt.state);
+        for number in [412, 1203, 77] {
+            assert!(listed.contains(&number), "{listed:?}");
+        }
+        assert!(drawn_text(&rt).contains("u bring back"));
+        let at = listed.iter().position(|n| *n == 412).unwrap();
+        rt.update(|s, _| s.set_start_cursor(StartRow::Queue(at)));
+        window_key(&mut rt, Key::Text("u".into()), plain());
+        frames(&mut rt);
+        assert!(!numbers(&rt.state).contains(&412));
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some(unsnoozed_sentence(&key).as_str())
+        );
+        assert!(
+            glintdiff_core::review_queue::Snoozes::load(&snooze_file)
+                .get(&key)
+                .is_none()
+        );
+
+        // A row's own button asks too, and the question's buttons answer it.
+        rt.update(|s, _| s.select_review_queue_view(0));
+        frames(&mut rt);
+        let other = rt.state.queue.rows()[0].row.item.key.clone();
+        click(&mut rt, &queue_row_snooze_key(&other));
+        frames(&mut rt);
+        assert!(rt.find(QUEUE_SNOOZE_KEY).is_some());
+        assert!(
+            !rt.state.open_pr.open,
+            "the press was the button's, not the row's"
+        );
+        click(&mut rt, QUEUE_SNOOZE_CHANGED_KEY);
+        frames(&mut rt);
+        assert!(
+            rt.state.queue.snooze.is_none(),
+            "{:?}",
+            rt.state.status_message
+        );
+        assert!(
+            !rt.state
+                .queue
+                .rows()
+                .iter()
+                .any(|shown| shown.row.item.key == other)
+        );
+
+        // None of it asked a host.
+        assert!(take_calls(&calls).is_empty());
+        assert_eq!(rt.state.queue.runs_started, runs);
+    }
+
+    #[test]
+    fn after_publishing_n_opens_the_next_row_of_the_view_it_was_opened_from() {
+        use glintdiff_core::pull_request::OpenedPullRequest;
+        use glintdiff_core::review_queue::LocalFacts;
+
+        let fx = create_fixture();
+        let key = fetch_pull_request_locally(&fx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let state = AppState::from_config(fx.config.clone(), false).with_review_queue_providers(
+            fake_providers(
+                Vec::new(),
+                Vec::new(),
+                Arc::clone(&calls),
+                None,
+                Arc::new(AtomicUsize::new(0)),
+            ),
+        );
+        let mut rt = polled_window(state);
+        // Newest first: #7 is the pull request on screen, #6 has no clone here, #5 comes next.
+        let mut queue = ReviewQueue::default();
+        let now = rt.state.clock.now();
+        fill(
+            &mut queue,
+            vec![
+                item("acme/app", 7, "Clamp the discount"),
+                item("acme/app", 6, "No clone of this one"),
+                item("acme/app", 5, "Next one"),
+            ],
+            now,
+        );
+        let local = queue.local_request().unwrap();
+        let six = item("acme/app", 6, "").key;
+        for event in [
+            QueueEvent::Local {
+                updates: vec![(
+                    six,
+                    LocalFacts {
+                        clone: None,
+                        remote: None,
+                        reviewed_files: 0,
+                        flagged_files: 0,
+                        open_comments: 0,
+                        unpublished_comments: 0,
+                        last_opened_head: None,
+                    },
+                )],
+            },
+            QueueEvent::Finished,
+        ] {
+            queue.apply(local.seq, event, now);
+        }
+        rt.update(|s, _| s.fill_review_queue(queue));
+        let order = numbers(&rt.state);
+        let seven = item("acme/app", 7, "").key;
+        let five = item("acme/app", 5, "").key;
+
+        // The row opened from the first view is fetched and shown.
+        let opened = OpenedPullRequest {
+            key: key.clone(),
+            target: key.target(),
+            pull_request: rt_pull_request(&fx, &key),
+            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        rt.update(|s, _| {
+            s.queue.opening = Some((0, seven.clone()));
+            s.finish_open_pull_request(Ok(opened));
+        });
+        settle_frames(&mut rt);
+        assert_eq!(
+            rt.state.queue.opened.as_ref().map(|o| o.key.clone()),
+            Some(seven.clone())
+        );
+
+        // Published: the status line names the key, and nothing opens on its own.
+        rt.update(|s, _| {
+            s.apply_worker_resp(crate::worker::WorkerResp::ReviewPublished {
+                message: "1 comment".into(),
+            })
+        });
+        settle_frames(&mut rt);
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some("Published PR review: 1 comment · N opens the next pull request in Needs review.")
+        );
+        assert!(!rt.state.open_pr.open);
+
+        // `N` goes on in that view: #6 has no clone and is skipped, #5 is looked up.
+        window_key(&mut rt, Key::Text("N".into()), plain());
+        frames(&mut rt);
+        assert!(rt.state.open_pr.open, "{order:?}");
+        assert_eq!(
+            rt.state.open_pr.input.text,
+            five.reference().to_string(),
+            "{:?}",
+            rt.state.status_message
+        );
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some("Next in Needs review: opening acme/app #5…")
+        );
+
+        // After the last row the view is done, in one sentence.
+        rt.update(|s, _| {
+            s.close_open_pull_request();
+            if let Some(opened) = s.queue.opened.as_mut() {
+                opened.key = five.clone();
+            }
+        });
+        window_key(&mut rt, Key::Text("N".into()), plain());
+        assert!(!rt.state.open_pr.open);
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some(
+                "Needs review is done: no pull request with a clone here comes after acme/app #5."
+            )
+        );
+        assert!(take_calls(&calls).is_empty());
+        assert_eq!(rt.state.queue.runs_started, 0);
+    }
+
+    #[test]
+    fn n_moves_past_a_row_whose_clone_was_not_found_before_any_local_join() {
+        use glintdiff_core::pull_request::OpenedPullRequest;
+
+        let fx = create_fixture();
+        let key = fetch_pull_request_locally(&fx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let state = AppState::from_config(fx.config.clone(), false).with_review_queue_providers(
+            fake_providers(
+                Vec::new(),
+                Vec::new(),
+                Arc::clone(&calls),
+                None,
+                Arc::new(AtomicUsize::new(0)),
+            ),
+        );
+        let mut rt = polled_window(state);
+        // Newest first: #7 is on screen, #6 is of a repository with no clone here, #5 comes
+        // after it. No local join has run, so nothing is known about #6's clone.
+        let mut queue = ReviewQueue::default();
+        let now = rt.state.clock.now();
+        fill(
+            &mut queue,
+            vec![
+                item("acme/app", 7, "Clamp the discount"),
+                item("acme/elsewhere", 6, "No clone of this one"),
+                item("acme/app", 5, "Next one"),
+            ],
+            now,
+        );
+        rt.update(|s, _| s.fill_review_queue(queue));
+        let seven = item("acme/app", 7, "").key;
+        let six = item("acme/elsewhere", 6, "").key;
+        let five = item("acme/app", 5, "").key;
+        let opened = OpenedPullRequest {
+            key: key.clone(),
+            target: key.target(),
+            pull_request: rt_pull_request(&fx, &key),
+            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        rt.update(|s, _| {
+            s.queue.opening = Some((0, seven.clone()));
+            s.finish_open_pull_request(Ok(opened));
+        });
+        settle_frames(&mut rt);
+
+        // `N` looks for #6's clone and finds none.
+        window_key(&mut rt, Key::Text("N".into()), plain());
+        frames(&mut rt);
+        assert_eq!(rt.state.open_pr.input.text, six.reference().to_string());
+        assert!(
+            rt.state.open_pr.error.is_some(),
+            "{:?}",
+            rt.state.status_message
+        );
+        let row = (0..)
+            .map_while(|at| rt.state.queue_row_at(at))
+            .find(|shown| shown.row.item.key == six)
+            .expect("the row of #6");
+        assert!(
+            matches!(&row.row.local, Known::Known(local) if local.clone.is_none()),
+            "{:?}",
+            row.row.local
+        );
+
+        // Closed and pressed again, `N` goes past it to #5 instead of looking for #6 again.
+        rt.update(|s, _| s.close_open_pull_request());
+        window_key(&mut rt, Key::Text("N".into()), plain());
+        frames(&mut rt);
+        assert_eq!(
+            rt.state.open_pr.input.text,
+            five.reference().to_string(),
+            "{:?}",
+            rt.state.status_message
+        );
+        assert!(take_calls(&calls).is_empty());
+    }
+
+    #[test]
+    fn the_empty_snoozed_view_does_not_offer_a_refresh() {
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut state = start_page_app(home.path());
+        state.app_config.review_queue.enabled = true;
+        let mut state = state.with_review_queue_providers(fake_providers(
+            Vec::new(),
+            Vec::new(),
+            Arc::clone(&calls),
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        // Nothing is listed at all: the view of snoozed rows still has nothing to fetch.
+        state.fill_review_queue(ReviewQueue::default());
+        let snoozed = state
+            .queue
+            .views()
+            .iter()
+            .position(|(_, query)| query.shows_snoozed())
+            .expect("the Snoozed view");
+        state.select_review_queue_view(snoozed);
+        take_calls(&calls);
+        let rt = polled_window(state);
+        let drawn = drawn_text(&rt);
+        assert!(
+            drawn.contains("No pull request is snoozed. z on a row snoozes it."),
+            "{drawn}"
+        );
+        assert!(!drawn.contains("Press r to refresh"), "{drawn}");
+        assert!(take_calls(&calls).is_empty());
+    }
+
+    #[test]
+    fn leaving_home_drops_an_unanswered_snooze_question() {
+        let fx = create_fixture();
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        let mut queue = ReviewQueue::default();
+        let now = state.clock.now();
+        fill(&mut queue, vec![item("acme/app", 7, "Snooze me")], now);
+        state.fill_review_queue(queue);
+        state.toggle_start_page();
+        assert!(state.start_page_open);
+        let seven = item("acme/app", 7, "").key;
+        state.ask_snooze_review_queue_row(&seven);
+        assert!(state.queue.snooze.is_some());
+        state.toggle_start_page();
+        assert!(!state.start_page_open);
+        assert!(state.queue.snooze.is_none());
     }
 
     /// Applies `items` as the involvement listing of a run, as its events arrive.
@@ -20675,6 +21059,10 @@ query = "in:queue local:drafts"
 [[review_queue.views]]
 name = "Security"
 query = "org:acme label:security"
+
+[[review_queue.views]]
+name = "Snoozed"
+query = "is:snoozed"
 "#;
 
     fn view_names(rt: &Runtime<AppState>) -> Vec<String> {
@@ -20740,10 +21128,11 @@ query = "org:acme label:security"
         settle(&mut rt);
         assert_eq!(text_of_key(&rt, VIEW_QUERY_CHECK_KEY), CUSTOM_SEARCH_NOTE);
         click_shown(&mut rt, "settings-view-submit");
-        assert_eq!(rt.state.settings.draft.review_queue.views.len(), 6);
+        assert_eq!(rt.state.settings.draft.review_queue.views.len(), 7);
         assert!(rt.state.settings.view_name.text.is_empty());
 
-        // ↑ moves it above Mine; Remove on Mine removes it.
+        // ↑ twice moves it above Snoozed and Mine; Remove on Mine removes it.
+        click_shown(&mut rt, "settings-view-6-up");
         click_shown(&mut rt, "settings-view-5-up");
         click_shown(&mut rt, "settings-view-5-remove");
         assert_eq!(
@@ -20753,7 +21142,8 @@ query = "org:acme label:security"
                 "Re-review",
                 "No open threads",
                 "Has local drafts",
-                "Security"
+                "Security",
+                "Snoozed"
             ]
         );
         assert!(change_marks(&rt).contains(&"settings-views-list-marked".to_string()));
@@ -20781,7 +21171,8 @@ query = "org:acme label:security"
                 "Re-review",
                 "No open threads",
                 "Has local drafts",
-                "Security"
+                "Security",
+                "Snoozed"
             ]
         );
     }
@@ -20931,7 +21322,7 @@ query = "org:acme label:security"
             .collect();
         assert_eq!(rows, shown);
         let saved = glintdiff_core::config::AppConfig::load_from(&cfg_path).unwrap();
-        assert_eq!(saved.review_queue.views.len(), 6);
+        assert_eq!(saved.review_queue.views.len(), 7);
         assert_eq!(
             saved.review_queue.views,
             rt.state.app_config.review_queue.views
@@ -21061,7 +21452,7 @@ query = "org:acme label:security"
         assert!(state.save_settings(true));
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("author:@me"), "{text}");
-        assert_eq!(state.queue.views().len(), 4);
+        assert_eq!(state.queue.views().len(), 5);
     }
 
     #[test]

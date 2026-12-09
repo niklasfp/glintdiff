@@ -8,8 +8,9 @@
 //!
 //! Between the provider and the apps: [`run::ReviewQueueRun`] fetches on a thread of its own
 //! and streams [`run::QueueEvent`]s, [`local`] joins listed rows with the local clones'
-//! review databases (read-only), [`ReviewQueue`] is the state both apps draw from, and
-//! `snapshot.rs` keeps its listings in the state directory between runs.
+//! review databases (read-only), [`ReviewQueue`] is the state both apps draw from,
+//! `snapshot.rs` keeps its listings in the state directory between runs, and [`snooze`] keeps
+//! the pull requests the reviewer snoozed, on this machine only.
 
 pub mod local;
 pub mod provider;
@@ -19,6 +20,7 @@ pub mod run;
 #[doc(hidden)]
 pub mod sample;
 mod snapshot;
+pub mod snooze;
 mod state;
 pub mod text;
 pub mod view_settings;
@@ -29,6 +31,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use snooze::{Snooze, SnoozeChanges, SnoozeEnd, SnoozeUntil, Snoozes};
 pub use state::{AccountStatus, ReviewQueue, VisibleRow};
 pub use views::{QueueView, builtin_views};
 
@@ -176,6 +179,26 @@ pub struct LocalFacts {
 pub struct QueueRow {
     pub item: QueueItem,
     pub local: Known<LocalFacts>,
+}
+
+/// Whether the pull request moved on since its review was last opened here: its head on the
+/// host is not the head the local review session was last opened at. `None` while either is
+/// unknown: the row has no local session (never opened here, not cloned, or not looked up
+/// yet), or the host did not say its head. `local:changed` and [`text::local_line`] both ask
+/// this, so the filter and the words cannot disagree.
+pub fn changed_since_opened(row: &QueueRow) -> Option<bool> {
+    let Known::Known(local) = &row.local else {
+        return None;
+    };
+    let opened = local
+        .last_opened_head
+        .as_deref()
+        .filter(|oid| !oid.is_empty())?;
+    let head = row.item.head_oid.as_str();
+    if head.is_empty() {
+        return None;
+    }
+    Some(!opened.eq_ignore_ascii_case(head))
 }
 
 /// How the viewer is on a pull request, worked out once for the `why:` qualifiers and

@@ -45,8 +45,8 @@ use crate::preview::{
 };
 use crate::queue_picker::{PickerEffect, PickerMsg, QueuePicker};
 use crate::queue_runs::{
-    QueueRuns, known_repositories, load_snapshot, record_recent, save_snapshot, save_view,
-    turn_queue_on,
+    QueueRuns, known_repositories, load_snapshot, record_recent, save_snapshot, save_snoozes,
+    save_view, turn_queue_on,
 };
 use crate::queue_view::QueuePanel;
 use crate::state::{AppModel, Effect, InspectorTab, Msg, Overlay, update};
@@ -498,7 +498,16 @@ fn picker_loop(
                         );
                     }
                     PickerEffect::SaveSnapshot => {
-                        if let Some(error) = save_snapshot(&picker.panel.queue, paths) {
+                        if let Some(error) =
+                            save_snapshot(&mut picker.panel.queue, picker.panel.clock.now(), paths)
+                        {
+                            picker.panel.notice = Some(error);
+                        }
+                    }
+                    PickerEffect::SaveSnoozes => {
+                        if let Some(error) =
+                            save_snoozes(&mut picker.panel.queue, picker.panel.clock.now(), paths)
+                        {
                             picker.panel.notice = Some(error);
                         }
                     }
@@ -1295,6 +1304,7 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         KeyCode::Char('P') => Some(Msg::OpenPublishReview),
         KeyCode::Char('#') => Some(Msg::OpenPullRequestPrompt),
         KeyCode::Char('Q') => Some(Msg::OpenReviewQueue),
+        KeyCode::Char('N') => Some(Msg::NextInReviewQueue),
         KeyCode::Char('A') => Some(Msg::OpenAssistantPrompt),
         KeyCode::Char('C') => Some(Msg::AssistantClear),
         KeyCode::Esc => Some(Msg::AssistantCancel),
@@ -1420,7 +1430,20 @@ fn execute_effects(
                 }
             }
             Effect::SaveQueueSnapshot => {
-                if let Some(error) = save_snapshot(&model.queue.queue, &model.config_paths) {
+                if let Some(error) = save_snapshot(
+                    &mut model.queue.queue,
+                    model.queue.clock.now(),
+                    &model.config_paths,
+                ) {
+                    model.status_message = Some(error);
+                }
+            }
+            Effect::SaveQueueSnoozes => {
+                if let Some(error) = save_snoozes(
+                    &mut model.queue.queue,
+                    model.queue.clock.now(),
+                    &model.config_paths,
+                ) {
                     model.status_message = Some(error);
                 }
             }

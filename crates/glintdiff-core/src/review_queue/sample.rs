@@ -17,7 +17,7 @@ use crate::review_queue::query::ViewQuery;
 use crate::review_queue::run::{QueueEvent, QueuePart};
 use crate::review_queue::{
     CiRollup, DiffSize, Involvement, Known, LocalFacts, QueueAuthor, QueueItem, QueueItemKey,
-    RequestedReviewer, ReviewQueue, Reviewer, ThreadCount,
+    RequestedReviewer, ReviewQueue, Reviewer, SnoozeUntil, ThreadCount,
 };
 
 /// The host of every sample row.
@@ -37,7 +37,15 @@ pub enum SampleQueue {
     RateLimited,
     /// No login: the host refused before anything was listed.
     SignedOut,
+    /// [`Self::Rows`] with what only this machine knows: `acme/app #412` changed since its
+    /// review was opened here, `acme/web #1203` is snoozed until tomorrow and
+    /// `acme/infra #77` until it changes.
+    LocalFirst,
 }
+
+/// The head `acme/app #412` was last opened at here in [`SampleQueue::LocalFirst`]: not the
+/// one its host lists, so it changed since.
+pub const SAMPLE_OPENED_HEAD: &str = "0a1b2c3d";
 
 /// When the sample listing was fetched: 4 minutes before [`sample_clock`].
 pub fn sample_fetched_at() -> DateTime<Utc> {
@@ -57,6 +65,35 @@ pub fn sample_queue(state: SampleQueue) -> ReviewQueue {
     let at = sample_fetched_at();
     match state {
         SampleQueue::Rows => fill(&mut queue, sample_items(), true, at),
+        SampleQueue::LocalFirst => {
+            fill(&mut queue, sample_items(), true, at);
+            let local = queue.local_request().expect("rows to look up");
+            let mut opened = sample_local_facts()
+                .into_iter()
+                .find(|(key, _)| key.number == 412)
+                .expect("a sample row");
+            opened.1.last_opened_head = Some(SAMPLE_OPENED_HEAD.to_string());
+            queue.apply(
+                local.seq,
+                QueueEvent::Local {
+                    updates: vec![opened],
+                },
+                at,
+            );
+            queue.apply(local.seq, QueueEvent::Finished, at);
+            let clock = sample_clock();
+            for (repo_path, number, until) in [
+                ("acme/web", 1203, SnoozeUntil::Tomorrow),
+                ("acme/infra", 77, SnoozeUntil::Changed),
+            ] {
+                let key = QueueItemKey {
+                    host: SAMPLE_HOST.to_string(),
+                    repo_path: repo_path.to_string(),
+                    number,
+                };
+                queue.snooze(&key, until, &clock);
+            }
+        }
         SampleQueue::Empty => fill(&mut queue, Vec::new(), false, at),
         SampleQueue::RateLimited => {
             fill(&mut queue, sample_items(), true, at - TimeDelta::hours(1));
@@ -394,5 +431,33 @@ mod tests {
         let empty = sample_queue(SampleQueue::Empty);
         assert_eq!(empty.count(&view, None), Some(0));
         assert_eq!(sample_queue_of(500).count(&view, None), Some(500));
+    }
+
+    #[test]
+    fn the_local_first_sample_has_a_changed_row_and_two_snoozed_ones() {
+        use crate::review_queue::text::second_line;
+
+        let queue = sample_queue(SampleQueue::LocalFirst);
+        let view = involvement_view();
+        let rows = queue.rows(&view, None);
+        let labels: Vec<String> = rows.iter().map(|row| row.row.item.key.label()).collect();
+        assert_eq!(labels, ["acme/app #412", "acme/app #398"]);
+        assert_eq!(
+            local_line(rows[0].row).as_deref(),
+            Some("changed since you opened it · 3 of 6 files reviewed · 2 local drafts")
+        );
+        let snoozed = ViewQuery::parse("is:snoozed").unwrap();
+        let rows = queue.rows(&snoozed, None);
+        let lines: Vec<Option<String>> = rows
+            .iter()
+            .map(|row| second_line(row.row, queue.snooze_of(&row.row.item.key), &sample_clock()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                Some("snoozed until tomorrow".to_string()),
+                Some("not cloned · snoozed until it changes".to_string()),
+            ]
+        );
     }
 }

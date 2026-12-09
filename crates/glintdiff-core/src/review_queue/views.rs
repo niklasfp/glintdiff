@@ -10,7 +10,8 @@ pub struct QueueView {
     pub query: String,
 }
 
-/// The five views both apps show when `config.toml` configures none.
+/// The six views both apps show when `config.toml` configures none. *Snoozed* lists the pull
+/// requests snoozed here, from every listing the queue holds, and asks no host.
 pub fn builtin_views() -> Vec<QueueView> {
     [
         ("Needs review", "review-requested:@me"),
@@ -18,6 +19,7 @@ pub fn builtin_views() -> Vec<QueueView> {
         ("No open threads", "review-requested:@me threads:resolved"),
         ("Has local drafts", "in:queue local:drafts"),
         ("Mine", "author:@me"),
+        ("Snoozed", "is:snoozed"),
     ]
     .into_iter()
     .map(|(name, query)| QueueView {

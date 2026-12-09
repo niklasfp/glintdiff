@@ -241,6 +241,7 @@ impl AppState {
         match found {
             Some(path) => self.open_repository_for(path, reference),
             None => {
+                self.queue_clone_not_found(&reference);
                 self.open_pr.error = Some(unknown_repository_message(&reference));
                 self.open_pr.unmatched = Some(reference);
             }
@@ -282,6 +283,8 @@ impl AppState {
         self.open_pr.open = false;
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
+        // A pull request already fetched was recorded when it was; anything else stopped.
+        self.queue_opening_ended();
     }
 
     /// Picks up the outcome of the background search and of the background fetch. Returns
@@ -310,6 +313,7 @@ impl AppState {
     pub fn finish_open_pull_request(&mut self, outcome: Result<OpenedPullRequest, String>) {
         match outcome {
             Ok(opened) => {
+                self.queue_pull_request_fetched(&opened.key);
                 let mut notice = opened.summary();
                 // A repository that was opened for it is named: the reviewer did not pick it.
                 if let Some(repository) = self.open_pr.opened_in.take() {
@@ -318,6 +322,7 @@ impl AppState {
                 self.switch_target(opened.target, AfterReload::PullRequest { notice });
             }
             Err(message) => {
+                self.queue_opening_ended();
                 self.open_pr.fetching = None;
                 self.open_pr.opened_in = None;
                 if self.open_pr.open {

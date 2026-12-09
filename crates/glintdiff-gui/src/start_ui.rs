@@ -24,6 +24,7 @@ use chrono::Utc;
 use glintdiff_core::recent::{
     GlanceRun, RecentRepositories, RecentRepository, RepositoryGlance, repository_name,
 };
+use glintdiff_core::review_queue::SnoozeUntil;
 use glintdiff_core::store::ReviewGlance;
 use rune::{El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
@@ -331,6 +332,7 @@ impl AppState {
         }
         self.start_page_open = false;
         self.start.run = None;
+        self.queue.snooze = None;
         self.stop_review_queue();
         if self.workspace.is_some() {
             let pane = self.focused_pane();
@@ -560,7 +562,9 @@ impl AppState {
 /// Keys of the start page: `j` / `k` and the arrows move the cursor (`Tab` too), `Enter`
 /// opens what it is on, `x` takes a repository out of the list, `o` opens a repository and
 /// `#` a pull request. While the Review Queue is on, `r` refreshes it, `[` and `]` choose the
-/// view before or after, and `f` goes to its filter line.
+/// view before or after, `f` goes to its filter line, `z` snoozes the row under the cursor
+/// (asking until when), `u` brings a snoozed row back, and `N` opens the next row after the
+/// one last opened.
 pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.mods.alt || e.mods.cmd || e.mods.ctrl {
         return false;
@@ -568,6 +572,28 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // Save as view's card is the innermost thing open: Esc cancels it first.
     if e.key == Key::Escape && s.queue.save_view.is_some() {
         s.cancel_save_queue_view();
+        return true;
+    }
+    // The question how long to snooze a row takes the keys while it is asked.
+    if let Some(pending) = &mut s.queue.snooze {
+        match &e.key {
+            Key::Escape => s.cancel_review_queue_snooze(),
+            Key::Tab | Key::Left | Key::Right => {
+                pending.tomorrow_selected = !pending.tomorrow_selected;
+            }
+            Key::Enter => {
+                let until = if pending.tomorrow_selected {
+                    SnoozeUntil::Tomorrow
+                } else {
+                    SnoozeUntil::Changed
+                };
+                s.snooze_review_queue_row(until);
+            }
+            Key::Text(t) if t == "c" => s.snooze_review_queue_row(SnoozeUntil::Changed),
+            Key::Text(t) if t == "t" => s.snooze_review_queue_row(SnoozeUntil::Tomorrow),
+            Key::Text(t) if t == "q" => s.cancel_review_queue_snooze(),
+            _ => {}
+        }
         return true;
     }
     // The page was toggled over a review that is still open: Esc is the way back.
@@ -618,6 +644,26 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                     s.set_start_cursor(StartRow::Queue(0));
                 }
                 s.scroll_start_cursor_into_view(tx);
+            }
+            "z" | "u" if s.review_queue_enabled() => {
+                let key = match s.start_cursor() {
+                    StartRow::Queue(at) => s.queue_row_at(at).map(|r| r.row.item.key.clone()),
+                    _ => None,
+                };
+                match key {
+                    Some(key) if t == "z" => s.ask_snooze_review_queue_row(&key),
+                    Some(key) => s.unsnooze_review_queue_row(&key),
+                    None => {
+                        s.status_message = Some(
+                            "Move the cursor to a pull request of the Review Queue first."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            "N" if s.review_queue_enabled() => {
+                s.next_in_review_queue();
+                focus_prompt(s, tx);
             }
             "f" if s.review_queue_enabled() => {
                 tx.focus_when_shown(QUEUE_FILTER_KEY, false);
@@ -852,10 +898,12 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     }
     page = page.child(list);
 
-    let queue_keys = if s.review_queue_enabled() {
-        "r refresh · [ ] views · f filter · "
-    } else {
+    let queue_keys = if !s.review_queue_enabled() {
         ""
+    } else if s.queue_view_shows_snoozed() {
+        "r refresh · [ ] views · f filter · u bring back · "
+    } else {
+        "r refresh · [ ] views · f filter · z snooze · "
     };
     let hints = if s.start_page_open {
         format!(
