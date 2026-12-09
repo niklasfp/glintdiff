@@ -875,9 +875,9 @@ impl ReviewStore {
 
             CREATE TABLE IF NOT EXISTS issues (
                 tracker TEXT NOT NULL,
-                host TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                issue_key TEXT NOT NULL,
+                host TEXT NOT NULL COLLATE NOCASE,
+                scope TEXT NOT NULL COLLATE NOCASE,
+                issue_key TEXT NOT NULL COLLATE NOCASE,
                 display_key TEXT NOT NULL,
                 url TEXT NOT NULL,
                 title TEXT NOT NULL,
@@ -2044,28 +2044,26 @@ impl ReviewStore {
                 issue_from_row,
             )
             .optional()?;
-        if let Some(issue) = row {
-            return Ok(Some(issue));
-        }
+        // An older version of GlintDiff on the same database writes only `issue_cache`; what
+        // it fetched after this row was written is the fresher answer.
         let github_host = self.github_remote_host()?;
-        let row = self
+        let legacy = self
             .conn
             .query_row(
-                &format!("SELECT {LEGACY_ISSUE_COLUMNS} FROM issue_cache WHERE issue_key = ?1"),
+                &format!(
+                    "SELECT {LEGACY_ISSUE_COLUMNS} FROM issue_cache
+                     WHERE issue_key = ?1 COLLATE NOCASE
+                     ORDER BY fetched_at DESC LIMIT 1"
+                ),
                 params![display_key],
                 |row| legacy_issue_from_row(row, github_host.as_deref()),
             )
             .optional()?;
-        Ok(row)
-    }
-
-    /// Every cached issue, most recently fetched first.
-    pub fn list_issues(&self) -> Result<Vec<IssueInfo>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {ISSUE_COLUMNS} FROM issues ORDER BY fetched_at DESC, display_key"
-        ))?;
-        let rows = stmt.query_map([], issue_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(match (row, legacy) {
+            (Some(issue), Some(older)) if older.fetched_at > issue.fetched_at => Some(older),
+            (Some(issue), _) => Some(issue),
+            (None, legacy) => legacy,
+        })
     }
 
     /// Every stored autolink pattern of the repository, valid or not, sorted by prefix.
@@ -2301,10 +2299,8 @@ impl ReviewStore {
         // The pin is resolved by its key, as before the issue model; the issue it names is
         // noted next to it when its details are cached, so a later version can tell two
         // trackers' keys apart.
-        let id = match key {
-            Some(key) => self.get_issue_cache(key)?.map(|issue| issue.id),
-            None => None,
-        };
+        // Only a note: a pin is never refused because the cache cannot be read.
+        let id = key.and_then(|key| self.get_issue_cache(key).ok().flatten().map(|i| i.id));
         let (tracker, host, scope) = match &id {
             Some(id) if id.tracker != TrackerKind::Unknown => (
                 Some(id.tracker.as_str()),
@@ -2314,15 +2310,25 @@ impl ReviewStore {
             _ => (None, None, None),
         };
         self.conn.execute(
-            "INSERT INTO session_issue_pins (session_id, mode, issue_key, tracker, host, scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO session_issue_pins
+                (session_id, mode, issue_key, tracker, host, scope, noted_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(session_id) DO UPDATE SET
                 mode = excluded.mode,
                 issue_key = excluded.issue_key,
                 tracker = excluded.tracker,
                 host = excluded.host,
-                scope = excluded.scope",
-            params![session_id, mode, key, tracker, host, scope],
+                scope = excluded.scope,
+                noted_key = excluded.noted_key",
+            params![
+                session_id,
+                mode,
+                key,
+                tracker,
+                host,
+                scope,
+                tracker.and(key)
+            ],
         )?;
         Ok(())
     }
@@ -2563,11 +2569,7 @@ fn legacy_issue_from_row(
     let provider: String = row.get(1)?;
     let url: String = row.get(2)?;
     let id = IssueId::from_legacy(&provider, &url, &key, github_host);
-    let kind = if id.tracker == TrackerKind::GitHub && url.contains("/pull/") {
-        IssueKind::PullRequest
-    } else {
-        IssueKind::Issue
-    };
+    let kind = IssueKind::from_legacy(id.tracker, &url);
     let mut issue = IssueInfo::new(
         id,
         key,
@@ -2635,8 +2637,10 @@ fn copy_issue_cache(conn: &Connection) -> Result<()> {
 }
 
 /// Gives `session_issue_pins` the columns that say which tracker's issue a pin names,
-/// `tracker`, `host` and `scope`, when it does not have them yet. A pin written before has
-/// none and is resolved by its key, as it always was.
+/// `tracker`, `host` and `scope`, and `noted_key`, the key they were noted for, when it does
+/// not have them yet. A pin written before has none and is resolved by its key, as it always
+/// was. An older version that pins again changes `issue_key` and none of the others, so the
+/// three hold only while `noted_key` equals `issue_key`.
 fn add_issue_pin_columns(conn: &Connection) -> Result<()> {
     let has_column = |conn: &Connection| -> Result<bool> {
         Ok(conn
@@ -2654,7 +2658,8 @@ fn add_issue_pin_columns(conn: &Connection) -> Result<()> {
         tx.execute_batch(
             "ALTER TABLE session_issue_pins ADD COLUMN tracker TEXT;
              ALTER TABLE session_issue_pins ADD COLUMN host TEXT;
-             ALTER TABLE session_issue_pins ADD COLUMN scope TEXT;",
+             ALTER TABLE session_issue_pins ADD COLUMN scope TEXT;
+             ALTER TABLE session_issue_pins ADD COLUMN noted_key TEXT;",
         )?;
     }
     tx.commit()?;
@@ -4530,6 +4535,7 @@ mod tests {
                  ALTER TABLE session_issue_pins DROP COLUMN tracker;
                  ALTER TABLE session_issue_pins DROP COLUMN host;
                  ALTER TABLE session_issue_pins DROP COLUMN scope;
+                 ALTER TABLE session_issue_pins DROP COLUMN noted_key;
                  DELETE FROM issue_cache;
                  UPDATE meta SET value = '4' WHERE key = 'schema_version';
                  INSERT INTO meta(key, value) VALUES ('github_remote_host', 'git.corp.example');",
@@ -4705,6 +4711,11 @@ mod tests {
         assert_eq!(back.labels, ["bug"]);
         assert_eq!(back.title, "Fetched title");
         assert_eq!(issue_rows(&store), 6, "the unscoped row was replaced");
+        // The same issue under another spelling of its repository is the same row.
+        let mut respelled = fetched_issue(Utc::now());
+        respelled.id.scope = "Acme/App".into();
+        store.upsert_issue_cache(&respelled).unwrap();
+        assert_eq!(issue_rows(&store), 6);
         // An older version reading `issue_cache` sees the fetch too.
         let status: String = store
             .conn
@@ -4732,6 +4743,11 @@ mod tests {
                 params![Utc::now().to_rfc3339()],
             )
             .unwrap();
+        // Seen at once, before the next open copies it.
+        assert_eq!(
+            store.get_issue_cache("#39").unwrap().unwrap().state.label(),
+            "open"
+        );
         drop(store);
         let store = ReviewStore::open(&db_path).unwrap();
         let issue = store.get_issue_cache("#39").unwrap().unwrap();
@@ -4766,10 +4782,32 @@ mod tests {
                 Some("acme/app".into())
             )
         );
+        let noted_key = |store: &ReviewStore| -> (Option<String>, Option<String>) {
+            store
+                .conn
+                .query_row(
+                    "SELECT issue_key, noted_key FROM session_issue_pins WHERE session_id = ?1",
+                    params![session.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(noted_key(&store), (Some("#39".into()), Some("#39".into())));
         assert_eq!(
             store.get_issue_pin(session.id).unwrap(),
             IssuePin::Pinned("#39".into())
         );
+        // An older version pins another key and leaves the note: it no longer holds.
+        store
+            .conn
+            .execute(
+                "UPDATE session_issue_pins SET mode = 'pinned', issue_key = 'PROJ-10'
+                 WHERE session_id = ?1",
+                params![session.id],
+            )
+            .unwrap();
+        let (key, noted) = noted_key(&store);
+        assert_ne!(key, noted);
         // A key with no cached issue is pinned without them.
         store
             .set_issue_pin(session.id, &IssuePin::Pinned("PROJ-1".into()))

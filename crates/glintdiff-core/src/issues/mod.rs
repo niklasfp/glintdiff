@@ -18,6 +18,7 @@ pub use markdown_tasks::{TaskItem, extract_acceptance_criteria_section, parse_ta
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackerKind {
+    #[serde(rename = "github")]
     GitHub,
     Jira,
     /// A tracker that is not known, such as a cached row whose provider could not be told.
@@ -75,7 +76,9 @@ impl IssueId {
         Self {
             tracker: TrackerKind::GitHub,
             host: host.to_ascii_lowercase(),
-            scope: owner_repo.to_string(),
+            // GitHub names repositories without regard to case; the remote and the
+            // addresses GitHub gives may spell one differently.
+            scope: owner_repo.to_ascii_lowercase(),
             key: number.to_string(),
         }
     }
@@ -133,7 +136,7 @@ fn jira_project(key: &str) -> &str {
     key.rsplit_once('-').map_or(key, |(project, _)| project)
 }
 
-/// The host of an `http(s)` address, in lower case.
+/// The host of an `http(s)` address, as written.
 pub(crate) fn url_host(url: &str) -> Option<&str> {
     let rest = url
         .strip_prefix("https://")
@@ -151,7 +154,8 @@ fn github_url_parts(url: &str) -> Option<(String, String)> {
     let mut parts = path.split('/');
     let owner = parts.next().filter(|s| !s.is_empty())?;
     let repo = parts.next().filter(|s| !s.is_empty())?;
-    matches!(parts.next(), Some("issues" | "pull")).then(|| (host, format!("{owner}/{repo}")))
+    matches!(parts.next(), Some("issues" | "pull"))
+        .then(|| (host, format!("{owner}/{repo}").to_ascii_lowercase()))
 }
 
 /// The category every tracker's states map onto. Decisions (is it finished, should it be
@@ -250,6 +254,16 @@ impl IssueKind {
             "pull_request" => Self::PullRequest,
             "merge_request" => Self::MergeRequest,
             _ => Self::Other,
+        }
+    }
+
+    /// The kind of an issue cached before the issue model: on GitHub, the address says
+    /// whether a number is a pull request.
+    pub fn from_legacy(tracker: TrackerKind, url: &str) -> Self {
+        if tracker == TrackerKind::GitHub && url.contains("/pull/") {
+            Self::PullRequest
+        } else {
+            Self::Issue
         }
     }
 
@@ -521,7 +535,7 @@ impl IssueInfo {
         self.kind == IssueKind::PullRequest
     }
 
-    /// "pull request" or "issue".
+    /// "issue", "pull request" or "merge request".
     pub fn kind_label(&self) -> &'static str {
         self.kind.label()
     }
@@ -612,13 +626,9 @@ mod wire {
             let id = w
                 .id
                 .unwrap_or_else(|| IssueId::from_legacy(&w.provider, &w.url, &display_key, None));
-            let kind = w.kind.unwrap_or(
-                if id.tracker == TrackerKind::GitHub && w.url.contains("/pull/") {
-                    IssueKind::PullRequest
-                } else {
-                    IssueKind::Issue
-                },
-            );
+            let kind = w
+                .kind
+                .unwrap_or_else(|| IssueKind::from_legacy(id.tracker, &w.url));
             let state = w.state.unwrap_or(IssueState {
                 category: StateCategory::Unknown,
                 name: w.status,
@@ -780,6 +790,45 @@ mod tests {
             IssueId::from_legacy("linear", "https://linear.app/x", "ENG-1", None),
             IssueId::unattributed("ENG-1")
         );
+    }
+
+    #[test]
+    fn json_names_are_the_stored_names() {
+        for kind in [TrackerKind::GitHub, TrackerKind::Jira, TrackerKind::Unknown] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+            assert_eq!(
+                serde_json::from_value::<TrackerKind>(kind.as_str().into()).unwrap(),
+                kind
+            );
+        }
+        for category in [
+            StateCategory::Open,
+            StateCategory::Started,
+            StateCategory::Done,
+            StateCategory::Canceled,
+            StateCategory::Unknown,
+        ] {
+            assert_eq!(serde_json::to_value(category).unwrap(), category.as_str());
+        }
+        for kind in [
+            IssueKind::Issue,
+            IssueKind::PullRequest,
+            IssueKind::MergeRequest,
+            IssueKind::Other,
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+        let github = IssueInfo::new(
+            IssueId::github("github.com", "Acme/App", 1),
+            "#1",
+            "github",
+            "",
+            "",
+            IssueState::default(),
+        );
+        let json = serde_json::to_value(&github).unwrap();
+        assert_eq!(json["id"]["tracker"], "github");
+        assert_eq!(json["id"]["scope"], "acme/app");
     }
 
     #[test]

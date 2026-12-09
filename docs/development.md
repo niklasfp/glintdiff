@@ -140,8 +140,9 @@ the host the repository is known to use, else `github.com`), its state is uncate
 is fetched again, and a row that cannot be attributed is kept under its display key.
 `issue_cache` stays and is still written, because an older version may use the same database at
 the same time; a row it writes there later is copied on the next open. `session_issue_pins`
-gained nullable `tracker`, `host` and `scope`, noted when the pinned issue is cached; a pin is
-still resolved by its key.
+gained nullable `tracker`, `host` and `scope`, noted when the pinned issue is cached, and
+`noted_key`, the key they were noted for: they hold only while it equals `issue_key`, since an
+older version that pins again changes the key alone. A pin is still resolved by its key.
 
 Comments are anchored to a branch, a file, a hunk, a line or a line range, and move through
 `Open -> Addressed -> Resolved`. Agents may reply and mark a comment addressed; only the

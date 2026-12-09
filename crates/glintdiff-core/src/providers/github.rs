@@ -21,9 +21,7 @@ use crate::autolinks::{self, Autolink};
 use crate::config::{GitHubConfig, McpServerConfig, resolve_secret_spec};
 use crate::error::{CoreError, Result};
 use crate::issues::state as issues_state;
-use crate::issues::{
-    IssueId, IssueKind, SubIssueProgress, extract_acceptance_criteria_section, parse_tasks,
-};
+use crate::issues::{IssueId, IssueKind, SubIssueProgress, parse_tasks};
 use crate::mcp_client::{McpClient, McpToolInfo};
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::{
@@ -1873,7 +1871,6 @@ fn normalize_github_issue(val: &Value, number: u64, repo: &GitHubRepoRef) -> Iss
         .and_then(Value::as_str)
         .map(str::to_string);
     issue.tasks = parse_tasks(&description_md);
-    issue.acceptance_criteria_md = extract_acceptance_criteria_section(&description_md);
     issue.description_md = description_md;
     issue.labels = val
         .get("labels")

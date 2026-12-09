@@ -533,6 +533,8 @@ pub(crate) fn normalize_jira_issue(
         });
     }
     issue.comment_count = fields.pointer("/comment/total").and_then(Value::as_u64);
+    // No comment is read here; any the issue has are left out.
+    issue.comment_cut = issue.comment_count.is_some_and(|n| n > 0);
     issue.created_at = time("created");
     issue.updated_at = time("updated");
     issue
