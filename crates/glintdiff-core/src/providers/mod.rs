@@ -6,7 +6,10 @@
 //! `set_thread_resolved`) are only executed after explicit human confirmation.
 
 pub mod atlassian;
+pub mod error;
 pub mod github;
+
+pub use error::{ProviderError, ProviderErrorKind};
 
 use std::path::Path;
 

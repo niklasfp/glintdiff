@@ -43,6 +43,15 @@ An outdated thread keeps the line it was written on, never the line that is ther
 
 Both apps show what was read. The review threads are cards in the diff and entries of the `Comments` tab, next to your own comments ([Review threads from GitHub](features.md#review-threads-from-github)). The `PR & Jira` tab lists the threads with their place and first comment, then the review summaries and conversation comments in the order they were written, each with its author, what it did (`approved`, `requested changes`, `reviewed`, `commented`), its time and a link to it. What reading left out, or a part that could not be read, is said above the threads in the same words as `glintdiff sync`.
 
+## When GitHub refuses or cannot answer
+
+When GitHub refuses a request or cannot be reached, the app says what kind of failure it was and what to do, rather than reporting every one as a missing login or a broken answer.
+
+- **A rate limit** says when requests are accepted again, in your local time, when GitHub names a usable time: `GitHub's request limit is used up until 14:32. Try again then.` A time on another day names the day, and without a usable time it says `GitHub's request limit is used up. Try again in a few minutes.` The time comes from `Retry-After` (seconds or a date), or from `X-RateLimit-Reset` once `X-RateLimit-Remaining` is `0`; a blocked secondary rate limit waits 60 seconds. Every `429` is a rate limit, as is a `403` that carries one of those headers or a secondary-limit message, and a GraphQL answer with a `RATE_LIMITED` error. Nothing is retried in the background: try again after the time it names.
+- **A refused login** is a `401`, or a `403` while no login was found: the message says to run `gh auth login` or set `GITHUB_TOKEN`. A `403` with a login that is not allowed to do what was asked says so instead, and names the token's lack of access.
+- **A missing resource** is a `404`: a pull request that does not exist is still reported as not found, not as a failure.
+- **A host that cannot answer** is a `5xx` status, a body that is not GitHub's JSON (an HTML page from a proxy, for example), or no connection at all: the message says GitHub could not be reached and to try again later, instead of calling the HTML an invalid answer. A write whose answer never arrives (a timeout, or an answer that could not be read) says that it is not known whether GitHub took it, and to look at the pull request before sending again.
+
 ## Publishing a review
 
 `P` opens the publish dialog for the pull request of the review; nothing is sent until you confirm it. The open comments go with the review: a comment on a line or a range as an inline comment, one on a file or the branch in the review's summary. Each body starts with its label ([Comment labels](features.md#comment-labels)): `blocker: Avoid unwrap here`, and `change (blocking): …` or `blocker (non-blocking): …` where the comment differs from what its label does by default. A plain `comment` is sent as its text alone.
