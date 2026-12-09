@@ -25,6 +25,8 @@ use serde_json::{Value, json};
 
 use crate::config::{AppConfig, GitHubBackend, GitHubConfig};
 use crate::error::{CoreError, Result};
+use crate::issues::IssueLink;
+use crate::issues::state as issue_states;
 use crate::providers::ReviewState;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::github::{
@@ -32,6 +34,9 @@ use crate::providers::github::{
     truncate_error,
 };
 use crate::references::is_github_host;
+use crate::review_queue::detail::{
+    CheckLine, CheckOutcome, LatestReview, MAX_CLOSING_ISSUES, MAX_DETAIL_CHECKS, PullRequestDetail,
+};
 use crate::review_queue::provider::{
     QueueEnrichment, QueueListing, QueueSearch, ReviewQueueProvider,
 };
@@ -88,6 +93,26 @@ const ENRICH_QUERY: &str = "query($ids: [ID!]!) {
         id
         reviewThreads(first: 100) { totalCount pageInfo { hasNextPage } nodes { isResolved } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    } }
+}";
+
+/// What the details pane adds to a listed pull request, by node id.
+const DETAIL_QUERY: &str = "query($id: ID!) {
+    rateLimit { remaining resetAt }
+    node(id: $id) { ... on PullRequest {
+        id number state isDraft merged updatedAt body headRefName baseRefName
+        closingIssuesReferences(first: 10) { nodes {
+            number title url state stateReason repository { nameWithOwner }
+        } }
+        latestReviews(first: 30) { nodes { state author { login } } }
+        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 30) {
+            totalCount
+            nodes {
+                __typename
+                ... on CheckRun { name status conclusion }
+                ... on StatusContext { context state }
+            }
+        } } } } }
     } }
 }";
 
@@ -330,6 +355,153 @@ impl ReviewQueueProvider for GitHubQueueProvider {
         }
         Ok(out)
     }
+
+    fn detail(&self, key: &QueueItemKey, node_id: &str) -> Result<PullRequestDetail> {
+        let answer = self.query(DETAIL_QUERY, &json!({ "id": node_id }), "/data/node")?;
+        let node = answer.pointer("/data/node").unwrap_or(&Value::Null);
+        if node.get("number").and_then(Value::as_u64) != Some(key.number) {
+            return Err(self.http.failure(
+                ProviderErrorKind::NotFound,
+                None,
+                format!("GitHub no longer has {}.", key.label()),
+            ));
+        }
+        Ok(pull_request_detail(node, key, Utc::now()))
+    }
+}
+
+/// The details of the pull request `node` (an answer to [`DETAIL_QUERY`]).
+fn pull_request_detail(node: &Value, key: &QueueItemKey, now: DateTime<Utc>) -> PullRequestDetail {
+    let text = |pointer: &str| text_at(node, pointer).unwrap_or_default().to_string();
+    let merged = node.get("merged").and_then(Value::as_bool) == Some(true);
+    let draft = node.get("isDraft").and_then(Value::as_bool) == Some(true);
+    let state = issue_states::github_pull_state(&text("/state"), draft, merged);
+    let closing_issues = node
+        .pointer("/closingIssuesReferences/nodes")
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|issue| {
+                    let number = issue.get("number").and_then(Value::as_u64)?;
+                    let repo = text_at(issue, "/repository/nameWithOwner").unwrap_or_default();
+                    let display_key =
+                        if repo.is_empty() || repo.eq_ignore_ascii_case(&key.repo_path) {
+                            format!("#{number}")
+                        } else {
+                            format!("{repo}#{number}")
+                        };
+                    Some(IssueLink {
+                        display_key,
+                        url: text_at(issue, "/url").unwrap_or_default().to_string(),
+                        title: text_at(issue, "/title").unwrap_or_default().to_string(),
+                        state: text_at(issue, "/state").map(|state| {
+                            issue_states::github_issue_state(state, text_at(issue, "/stateReason"))
+                        }),
+                    })
+                })
+                .take(MAX_CLOSING_ISSUES)
+                .collect()
+        })
+        .unwrap_or_default();
+    let reviews = node
+        .pointer("/latestReviews/nodes")
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|review| {
+                    let login = text_at(review, "/author/login")?.to_string();
+                    let state = match text_at(review, "/state")? {
+                        "APPROVED" => ReviewState::Approved,
+                        "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
+                        "DISMISSED" => ReviewState::Dismissed,
+                        "COMMENTED" => ReviewState::Commented,
+                        _ => return None,
+                    };
+                    Some(LatestReview { login, state })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (checks, checks_total) = check_lines(node);
+    PullRequestDetail {
+        key: key.clone(),
+        state,
+        head_ref: text("/headRefName"),
+        base_ref: text("/baseRefName"),
+        body: text("/body"),
+        closing_issues,
+        reviews,
+        checks,
+        checks_total,
+        updated_at: text_at(node, "/updatedAt")
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map_or(now, |t| t.with_timezone(&Utc)),
+        fetched_at: now,
+    }
+}
+
+/// The checks of the head commit: `Unknown` when GitHub did not say, none when the commit
+/// has no rollup.
+fn check_lines(node: &Value) -> (Known<Vec<CheckLine>>, u32) {
+    let Some(commit) = node.pointer("/commits/nodes/0/commit") else {
+        return (Known::Unknown, 0);
+    };
+    let Some(rollup) = commit.get("statusCheckRollup") else {
+        return (Known::Unknown, 0);
+    };
+    if rollup.is_null() {
+        return (Known::Known(Vec::new()), 0);
+    }
+    let Some(contexts) = rollup.get("contexts") else {
+        return (Known::Unknown, 0);
+    };
+    let total = count_at(contexts, "totalCount").unwrap_or(0);
+    let lines = contexts
+        .get("nodes")
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|check| {
+                    let (name, outcome) = match text_at(check, "/__typename")? {
+                        "CheckRun" => {
+                            let outcome =
+                                match (text_at(check, "/status"), text_at(check, "/conclusion")) {
+                                    (Some("COMPLETED"), Some("SUCCESS")) => CheckOutcome::Passed,
+                                    (
+                                        Some("COMPLETED"),
+                                        Some(
+                                            "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED"
+                                            | "STARTUP_FAILURE",
+                                        ),
+                                    ) => CheckOutcome::Failed,
+                                    (Some("COMPLETED"), _) => CheckOutcome::Neutral,
+                                    _ => CheckOutcome::Pending,
+                                };
+                            (text_at(check, "/name")?, outcome)
+                        }
+                        "StatusContext" => {
+                            let outcome = match text_at(check, "/state") {
+                                Some("SUCCESS") => CheckOutcome::Passed,
+                                Some("FAILURE" | "ERROR") => CheckOutcome::Failed,
+                                _ => CheckOutcome::Pending,
+                            };
+                            (text_at(check, "/context")?, outcome)
+                        }
+                        _ => return None,
+                    };
+                    Some(CheckLine {
+                        name: name.to_string(),
+                        outcome,
+                    })
+                })
+                .take(MAX_DETAIL_CHECKS)
+                .collect()
+        })
+        .unwrap_or_default();
+    (Known::Known(lines), total)
 }
 
 /// The hosts the queue asks, in order and without duplicates: `github.com` (unless
@@ -927,7 +1099,10 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    use chrono::TimeZone;
+
     use super::*;
+    use crate::issues::StateCategory;
 
     const PAGE_1: &str =
         include_str!("../../tests/fixtures/github/graphql_queue_search_page_1.json");
@@ -1412,6 +1587,151 @@ mod tests {
             })
         );
         assert_eq!(by_id("paged:SUCCESS").threads, Known::Unknown);
+    }
+
+    const DETAIL_ANSWER: &str = r##"{"data": {
+        "rateLimit": {"remaining": 4000, "resetAt": "2026-12-08T11:00:00Z"},
+        "node": {
+            "id": "PR_kw1", "number": 412, "state": "OPEN", "isDraft": false, "merged": false,
+            "updatedAt": "2026-12-08T09:30:00Z", "body": "Fixes the login. See #38.",
+            "headRefName": "feature/PROJ-1234-login", "baseRefName": "main",
+            "closingIssuesReferences": {"nodes": [
+                {"number": 38, "title": "Login fails", "url": "https://github.com/acme/app/issues/38",
+                 "state": "CLOSED", "stateReason": "COMPLETED",
+                 "repository": {"nameWithOwner": "Acme/App"}},
+                {"number": 9, "title": "Tracking", "url": "https://github.com/acme/platform/issues/9",
+                 "state": "OPEN", "stateReason": null,
+                 "repository": {"nameWithOwner": "acme/platform"}}
+            ]},
+            "latestReviews": {"nodes": [
+                {"state": "APPROVED", "author": {"login": "maria"}},
+                {"state": "CHANGES_REQUESTED", "author": {"login": "jo"}},
+                {"state": "PENDING", "author": {"login": "sam"}},
+                {"state": "COMMENTED", "author": null}
+            ]},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "totalCount": 41,
+                "nodes": [
+                    {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "TIMED_OUT"},
+                    {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SKIPPED"},
+                    {"__typename": "CheckRun", "name": "e2e", "status": "IN_PROGRESS", "conclusion": null},
+                    {"__typename": "StatusContext", "context": "ci/legacy", "state": "ERROR"},
+                    {"__typename": "StatusContext", "context": "deploy", "state": "PENDING"}
+                ]
+            }}}}]}
+        }
+    }}"##;
+
+    fn detail_key() -> QueueItemKey {
+        QueueItemKey {
+            host: "github.com".to_string(),
+            repo_path: "acme/app".to_string(),
+            number: 412,
+        }
+    }
+
+    #[test]
+    fn detail_reads_state_closing_issues_reviews_and_checks() {
+        let (url, seen) = serve(|_| ok(DETAIL_ANSWER));
+        let detail = provider(&url).detail(&detail_key(), "PR_kw1").unwrap();
+        assert_eq!(requests(&seen)[0].body["variables"]["id"], "PR_kw1");
+        assert_eq!(detail.key, detail_key());
+        assert_eq!(detail.state.category, StateCategory::Open);
+        assert_eq!(detail.head_ref, "feature/PROJ-1234-login");
+        assert_eq!(detail.base_ref, "main");
+        assert_eq!(detail.body, "Fixes the login. See #38.");
+        assert_eq!(
+            detail.updated_at,
+            Utc.with_ymd_and_hms(2026, 12, 8, 9, 30, 0).unwrap()
+        );
+        let closing: Vec<(&str, StateCategory)> = detail
+            .closing_issues
+            .iter()
+            .map(|issue| {
+                (
+                    issue.display_key.as_str(),
+                    issue.state.as_ref().unwrap().category,
+                )
+            })
+            .collect();
+        assert_eq!(
+            closing,
+            [
+                ("#38", StateCategory::Done),
+                ("acme/platform#9", StateCategory::Open)
+            ]
+        );
+        assert_eq!(
+            detail
+                .reviews
+                .iter()
+                .map(|review| (review.login.as_str(), review.state))
+                .collect::<Vec<_>>(),
+            [
+                ("maria", ReviewState::Approved),
+                ("jo", ReviewState::ChangesRequested)
+            ]
+        );
+        let Known::Known(checks) = &detail.checks else {
+            panic!("checks are known");
+        };
+        assert_eq!(
+            checks
+                .iter()
+                .map(|check| (check.name.as_str(), check.outcome))
+                .collect::<Vec<_>>(),
+            [
+                ("build", CheckOutcome::Passed),
+                ("test", CheckOutcome::Failed),
+                ("lint", CheckOutcome::Neutral),
+                ("e2e", CheckOutcome::Pending),
+                ("ci/legacy", CheckOutcome::Failed),
+                ("deploy", CheckOutcome::Pending),
+            ]
+        );
+        assert_eq!(detail.checks_total, 41);
+    }
+
+    #[test]
+    fn detail_of_a_merged_pull_request_without_checks() {
+        let answer = DETAIL_ANSWER
+            .replace(
+                r#""state": "OPEN", "isDraft""#,
+                r#""state": "MERGED", "isDraft""#,
+            )
+            .replace(r#""merged": false"#, r#""merged": true"#);
+        let start = answer.find(r#""statusCheckRollup": {"#).unwrap();
+        let end = answer.find("}}]}").unwrap();
+        let answer = format!(
+            "{}\"statusCheckRollup\": null{}",
+            &answer[..start],
+            &answer[end..]
+        );
+        let (url, _) = serve(move |_| ok(answer.clone()));
+        let detail = provider(&url).detail(&detail_key(), "PR_kw1").unwrap();
+        assert_eq!(detail.state.category, StateCategory::Done);
+        assert_eq!(detail.checks, Known::Known(Vec::new()));
+        assert_eq!(detail.checks_total, 0);
+    }
+
+    #[test]
+    fn detail_of_a_node_that_is_another_pull_request_is_refused() {
+        let answer = DETAIL_ANSWER.replace(r#""number": 412"#, r#""number": 413"#);
+        let (url, _) = serve(move |_| ok(answer.clone()));
+        let error = provider_error(provider(&url).detail(&detail_key(), "PR_kw1").unwrap_err());
+        assert_eq!(error.kind, ProviderErrorKind::NotFound);
+        assert_eq!(error.message, "GitHub no longer has acme/app #412.");
+    }
+
+    #[test]
+    fn detail_of_a_pull_request_github_no_longer_has() {
+        let (url, _) = serve(|_| {
+            ok(r#"{"data": {"node": null}, "errors": [{"type": "NOT_FOUND",
+                "path": ["node"], "message": "Could not resolve to a node with the global id of 'PR_kw1'"}]}"#)
+        });
+        let error = provider_error(provider(&url).detail(&detail_key(), "PR_kw1").unwrap_err());
+        assert_eq!(error.kind, ProviderErrorKind::NotFound);
     }
 
     #[test]

@@ -4,7 +4,10 @@
 //! that cost a second request (`threads`, `ci`) arrive through [`ReviewQueueProvider::enrich`]
 //! as a fact that is [`Known`] or [`Unknown`] per id.
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
+use crate::providers::error::{ProviderError, ProviderErrorKind};
+use crate::review_queue::QueueItemKey;
+use crate::review_queue::detail::PullRequestDetail;
 use crate::review_queue::query::HostSearch;
 use crate::review_queue::{CiRollup, Known, QueueItem, ThreadCount};
 
@@ -49,4 +52,20 @@ pub trait ReviewQueueProvider: Send + Sync {
     /// Thread counts and CI for the given `node_id`s. An id that is missing from the answer
     /// stays unknown.
     fn enrich(&self, node_ids: &[String]) -> Result<Vec<(String, QueueEnrichment)>>;
+
+    /// The details of one listed pull request (`node_id` is the listing's id for it), read
+    /// from the host alone. A provider that cannot read them says so.
+    fn detail(&self, key: &QueueItemKey, node_id: &str) -> Result<PullRequestDetail> {
+        let _ = (key, node_id);
+        Err(CoreError::ProviderRequest(ProviderError {
+            provider: self.provider_name().to_string(),
+            host: Some(self.host().to_string()),
+            kind: ProviderErrorKind::Unsupported,
+            retry_at: None,
+            message: format!(
+                "The details of a pull request cannot be read from {} here.",
+                self.host()
+            ),
+        }))
+    }
 }

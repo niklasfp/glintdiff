@@ -12,6 +12,7 @@
 //! `snapshot.rs` keeps its listings in the state directory between runs, and [`snooze`] keeps
 //! the pull requests the reviewer snoozed, on this machine only.
 
+pub mod detail;
 pub mod local;
 pub mod provider;
 pub mod query;
