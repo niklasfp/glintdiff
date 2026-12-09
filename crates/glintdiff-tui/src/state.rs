@@ -4541,6 +4541,7 @@ fn apply_queue_effect(model: &mut AppModel, effect: QueueEffect, effects: &mut V
             let mut st = SettingsOverlayState::from_model(model);
             st.section = SettingsSection::QueueViews;
             model.overlay = Overlay::Settings(Box::new(st));
+            effects.push(Effect::LoadPatterns);
         }
         QueueEffect::Close => {
             model.overlay = Overlay::None;
@@ -5262,6 +5263,10 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             model.queue.clock = clock;
                         } else {
                             model.queue.configure(&model.config.review_queue);
+                            // A view that went took its listing along: the snapshot follows.
+                            if std::mem::take(&mut model.queue.snapshot_dirty) {
+                                effects.push(Effect::SaveQueueSnapshot);
+                            }
                         }
                         model.apply_settings_preview(&saved, &mut effects);
                         model.status_message = Some("Saving settings...".to_string());

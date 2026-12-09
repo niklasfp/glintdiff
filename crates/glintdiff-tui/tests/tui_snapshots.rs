@@ -14267,10 +14267,119 @@ query = "org:acme label:security"
         );
         let effects = update(&mut model, msg.unwrap());
         assert!(effects.contains(&Effect::StopQueueRuns), "{effects:?}");
+        // As `,` does, Settings reads the repository's patterns when it opens.
+        assert!(effects.contains(&Effect::LoadPatterns), "{effects:?}");
         assert_eq!(
             settings_state(&model).section,
             glintdiff_tui::SettingsSection::QueueViews
         );
+        // `d` removes only a view: the footer offers it on a view's row, not on Add.
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains("[d: Remove view]"), "{screen}");
+        for _ in 0..5 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(!screen.contains("[d: Remove view]"), "{screen}");
+        assert!(screen.contains("[u: Revert views]"), "{screen}");
+    }
+
+    #[test]
+    fn the_queue_footer_fits_in_a_hundred_columns() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        let screen = render_to_string(&mut model, 100, 30);
+        assert!(screen.contains("S save · E views"), "{screen}");
+        assert!(screen.contains("r: refresh · Esc: close"), "{screen}");
+    }
+
+    #[test]
+    fn a_custom_search_saved_with_its_filter_keeps_its_rows_without_asking_the_host() {
+        let mut listed = sample_queue(SampleQueue::Rows);
+        glintdiff_core::review_queue::sample::list_mine(&mut listed);
+        let (dir, mut model) = model_with(queue_on(), listed);
+        let _ = open(&mut model);
+        // Mine, the built-in custom search, is fresh: choosing it asks nothing.
+        let effects = queue(&mut model, QueueMsg::SelectView(4));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::StartQueueRun(_))),
+            "{effects:?}"
+        );
+        for ch in "-is:draft".chars() {
+            let _ = queue(&mut model, QueueMsg::FilterChar(ch));
+        }
+        let _ = queue(&mut model, QueueMsg::FilterDone);
+        let shown: Vec<QueueItemKey> = model
+            .queue
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.clone())
+            .collect();
+        assert!(!shown.is_empty());
+
+        let _ = queue(&mut model, QueueMsg::SaveViewStart);
+        for ch in "Mine, ready".chars() {
+            let _ = queue(&mut model, QueueMsg::SaveViewChar(ch));
+        }
+        let effects = queue(&mut model, QueueMsg::SaveViewConfirm);
+        let [Effect::SaveQueueView(form)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        let paths = paths_in(dir.path());
+        let mut form = form.clone();
+        let outcome =
+            view_settings::save_views(&paths, &mut form, |form, views| form.submit(views));
+        let effects = update(&mut model, Msg::QueueViewSaved(form, outcome));
+
+        // The new view holds the rows that were on screen, and no host is asked for them.
+        let (view, _) = &model.queue.views[model.queue.view];
+        assert_eq!(view.name, "Mine, ready");
+        let rows: Vec<QueueItemKey> = model
+            .queue
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.clone())
+            .collect();
+        assert_eq!(rows, shown);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::StartQueueRun(_))),
+            "{effects:?}"
+        );
+        // Its listing is kept for the next start.
+        assert!(effects.contains(&Effect::SaveQueueSnapshot), "{effects:?}");
+    }
+
+    #[test]
+    fn removing_a_custom_search_view_in_settings_drops_its_listing_from_the_snapshot() {
+        let mut listed = sample_queue(SampleQueue::Rows);
+        glintdiff_core::review_queue::sample::list_mine(&mut listed);
+        let (dir, mut model) = model_with(queue_on(), listed);
+        let mine = glintdiff_core::review_queue::query::ViewQuery::parse("author:@me").unwrap();
+        assert!(model.queue.queue.count(&mine, None).is_some());
+
+        open_views_settings(&mut model);
+        // Mine is the fifth built-in view.
+        for _ in 0..4 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
+        let _ = update(&mut model, Msg::SettingsResetField);
+        assert_eq!(settings_state(&model).draft.review_queue.views.len(), 4);
+        let effects = update(&mut model, Msg::SettingsSave);
+        assert!(effects.contains(&Effect::SaveQueueSnapshot), "{effects:?}");
+
+        // What the runtime writes for that effect no longer holds Mine's listing.
+        let file = paths_in(dir.path())
+            .review_queue_file()
+            .unwrap()
+            .to_path_buf();
+        model.queue.queue.save(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("author:@me"), "{text}");
+        assert_eq!(model.queue.queue.count(&mine, None), None);
     }
 
     #[test]

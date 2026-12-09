@@ -351,6 +351,16 @@ impl ViewForm {
         name_problem(views, name, self.editing_index())
     }
 
+    /// Why [`ViewForm::submit`] would refuse the draft's name, an empty one included: for a
+    /// form that asks for the name before the query.
+    pub fn name_refusal(&self, views: &[QueueView]) -> Option<String> {
+        let name = self.draft.name.trim();
+        if name.is_empty() {
+            return Some("Enter a name for the view first.".to_string());
+        }
+        name_problem(views, name, self.editing_index())
+    }
+
     /// What the draft's query is, as it is typed; `None` while it is empty.
     pub fn draft_query_check(&self) -> Option<QueryCheck> {
         (!self.draft.query.trim().is_empty()).then(|| check_query(&self.draft.query))
@@ -362,10 +372,7 @@ impl ViewForm {
     pub fn submit(&mut self, views: &mut Vec<QueueView>) -> bool {
         let name = self.draft.name.trim().to_string();
         let query = self.draft.query.trim().to_string();
-        if name.is_empty() {
-            return self.fail("Enter a name for the view first.".to_string());
-        }
-        if let Some(problem) = name_problem(views, &name, self.editing_index()) {
+        if let Some(problem) = self.name_refusal(views) {
             return self.fail(problem);
         }
         if let QueryCheck::Problem(problem) = check_query(&query) {
@@ -418,11 +425,13 @@ impl ViewForm {
         };
         let kept = materialize(views);
         views.remove(index);
-        self.draft.editing = match self.draft.editing.take() {
-            Some((at, _)) if at == index => None,
-            Some((at, name)) if at > index => Some((at - 1, name)),
-            other => other,
-        };
+        // The view being edited is gone, and with the last one the rows are the built-ins:
+        // the draft goes with them, as it does when the built-ins are restored.
+        match self.draft.editing.take() {
+            Some((at, _)) if at == index || views.is_empty() => self.draft = ViewDraft::default(),
+            Some((at, name)) if at > index => self.draft.editing = Some((at - 1, name)),
+            other => self.draft.editing = other,
+        }
         let message = format!("Removed view {}.", row.display_name());
         if views.is_empty() {
             return self.done(format!(
@@ -826,6 +835,13 @@ mod tests {
         form.draft.name = "D".to_string();
         assert!(form.submit(&mut views));
         assert_eq!(names(&views), ["D"]);
+
+        // Removing the view being edited drops the draft with it.
+        views.push(view("E", "author:@me label:e"));
+        assert!(form.begin_edit(&views, 1));
+        assert!(form.remove(&mut views, 1));
+        assert_eq!(form.draft, ViewDraft::default());
+        assert_eq!(names(&views), ["D"]);
     }
 
     #[test]
@@ -842,6 +858,55 @@ mod tests {
             end: 2,
         };
         assert_eq!(problem.split("ab"), ("ab", "", ""));
+    }
+
+    #[test]
+    fn a_custom_search_saved_with_its_filter_keeps_its_rows_without_asking_the_host() {
+        use crate::review_queue::sample::sample_clock;
+        let mut queue = sample_queue(SampleQueue::Rows);
+        let now = sample_clock().now();
+        let fresh = std::time::Duration::from_secs(5 * 60);
+        let mine = ViewQuery::parse("author:@me").unwrap();
+        let filter = ViewQuery::parse("-is:draft").unwrap();
+        crate::review_queue::sample::list_mine(&mut queue);
+        let shown: Vec<_> = queue
+            .rows(&mine, Some(&filter))
+            .into_iter()
+            .map(|v| (v.row.item.key.clone(), v.uncertain))
+            .collect();
+        assert!(!shown.is_empty());
+
+        let mut views = Vec::new();
+        let mut form = ViewForm::default();
+        form.begin_save_filter("author:@me", "-is:draft");
+        form.draft.name = "Mine, ready".to_string();
+        assert!(form.submit(&mut views));
+        let saved = ViewQuery::parse(&views.last().unwrap().query).unwrap();
+        assert!(matches!(
+            check_query(saved.text()),
+            QueryCheck::CustomSearch
+        ));
+        // Without its own listing the new view shows nothing and asks the host.
+        assert!(queue.rows(&saved, None).is_empty());
+        assert!(
+            queue
+                .clone()
+                .refresh_request(&saved, now, fresh, false)
+                .is_some()
+        );
+
+        assert!(queue.copy_search_listing(&mine, &saved));
+        let rows: Vec<_> = queue
+            .rows(&saved, None)
+            .into_iter()
+            .map(|v| (v.row.item.key.clone(), v.uncertain))
+            .collect();
+        assert_eq!(rows, shown);
+        assert_eq!(queue.refresh_request(&saved, now, fresh, false), None);
+        // An involvement view has no listing of its own to copy.
+        let involvement = ViewQuery::parse("review-requested:@me").unwrap();
+        let narrower = ViewQuery::parse("review-requested:@me acme").unwrap();
+        assert!(!queue.copy_search_listing(&involvement, &narrower));
     }
 
     #[test]

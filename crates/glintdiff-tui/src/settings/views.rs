@@ -139,12 +139,7 @@ impl SettingsOverlayState {
     /// that cannot keeps the prompt open with the reason.
     pub(super) fn commit_view_name(&mut self, edit: SettingsTextEdit, value: String) {
         self.views.draft.name = value.clone();
-        let problem = if value.is_empty() {
-            Some("Enter a name for the view first.".to_string())
-        } else {
-            self.views
-                .draft_name_problem(&self.draft.review_queue.views)
-        };
+        let problem = self.views.name_refusal(&self.draft.review_queue.views);
         self.editing = Some(match problem {
             Some(problem) => SettingsTextEdit {
                 hint: problem,
@@ -175,7 +170,7 @@ impl SettingsOverlayState {
         self.editing = Some(
             if self
                 .views
-                .draft_name_problem(&self.draft.review_queue.views)
+                .name_refusal(&self.draft.review_queue.views)
                 .is_some()
             {
                 SettingsTextEdit {

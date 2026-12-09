@@ -139,6 +139,43 @@ fn fill(queue: &mut ReviewQueue, items: Vec<QueueItem>, facts: bool, at: DateTim
     }
 }
 
+/// Adds the listing of the built-in *Mine* view (`author:@me`) to `queue`, as a run that
+/// finished at [`sample_fetched_at`] lists it: the sample rows, written by the viewer, with
+/// their facts. For the tests of a custom-search view.
+pub fn list_mine(queue: &mut ReviewQueue) {
+    let at = sample_fetched_at();
+    let mine = ViewQuery::parse("author:@me").expect("a built-in view");
+    let request = queue
+        .refresh_request(&mine, at, Duration::ZERO, true)
+        .expect("a forced request");
+    let items = sample_items()
+        .into_iter()
+        .map(|mut item| {
+            item.author.login = SAMPLE_LOGIN.to_string();
+            item
+        })
+        .collect();
+    for event in [
+        QueueEvent::Listed {
+            host: SAMPLE_HOST.to_string(),
+            login: SAMPLE_LOGIN.to_string(),
+            search: Some("author:@me".to_string()),
+            items,
+            truncated: false,
+        },
+        QueueEvent::Enriched {
+            host: SAMPLE_HOST.to_string(),
+            updates: sample_enrichment(),
+        },
+        QueueEvent::Local {
+            updates: sample_local_facts(),
+        },
+        QueueEvent::Finished,
+    ] {
+        queue.apply(request.seq, event, at);
+    }
+}
+
 /// One finished run whose host refused with `error`.
 fn fail(queue: &mut ReviewQueue, error: ProviderError, at: DateTime<Utc>) {
     let request = queue

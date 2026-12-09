@@ -76,9 +76,15 @@ impl AppState {
     /// Remove on a view. Removing the last one brings the built-in views back.
     pub fn remove_queue_view(&mut self, index: usize) {
         let settings = &mut self.settings;
+        let editing = settings.views.draft.editing.is_some();
         settings
             .views
             .remove(&mut settings.draft.review_queue.views, index);
+        // The view being edited went with it, and the draft with the view.
+        if editing && settings.views.draft.editing.is_none() {
+            settings.view_name = Default::default();
+            settings.view_query = Default::default();
+        }
         self.revalidate_settings();
     }
 

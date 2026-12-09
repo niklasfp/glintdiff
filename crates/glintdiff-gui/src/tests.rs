@@ -20644,6 +20644,9 @@ mod review_queue_views {
         QUEUE_EDIT_VIEWS_KEY, QUEUE_SAVE_VIEW_CARD_KEY, QUEUE_SAVE_VIEW_KEY,
         QUEUE_SAVE_VIEW_NAME_KEY, QUEUE_SAVE_VIEW_NOTICE_KEY, QueueScene,
     };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::settings::SettingsSection;
     use crate::settings::views::{VIEW_NAME_INPUT_KEY, VIEW_QUERY_CHECK_KEY, VIEW_QUERY_INPUT_KEY};
     use glintdiff_core::review_queue::QueueView;
@@ -20813,6 +20816,20 @@ query = "org:acme label:security"
         settle(&mut rt);
         assert!(rt.state.settings.draft.review_queue.views.is_empty());
 
+        // Removing the view being edited clears the form with it.
+        click_shown(&mut rt, "settings-view-0-edit");
+        assert_eq!(rt.state.settings.view_name.text, "Needs review");
+        rt.update(|s, _| s.remove_queue_view(0));
+        assert!(rt.state.settings.view_name.text.is_empty());
+        assert!(rt.state.settings.views.draft.editing.is_none());
+        rt.update(|s, _| {
+            s.revert_setting(
+                glintdiff_core::settings_changes::SettingId::ReviewQueueViews,
+                true,
+            )
+        });
+        settle(&mut rt);
+
         // Removing the last view brings the built-in views back.
         rt.update(|s, _| {
             s.revert_setting(
@@ -20927,6 +20944,124 @@ query = "org:acme label:security"
                 .unwrap()
                 .starts_with("Added view Passing CI. The built-in views are kept as your own.")
         );
+    }
+
+    /// Home with the scene's queue, in a window that takes keys, with `providers` counting
+    /// every time a host would be asked.
+    fn home_window_counting(cfg_path: &Path) -> (Runtime<AppState>, Arc<AtomicUsize>) {
+        let mut state = AppState::from_config(create_fixture().config, false);
+        state.settings.config_path_override = Some(cfg_path.to_path_buf());
+        crate::review_queue_scene(&mut state, Some(QueueScene::Rows));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let state = state.with_review_queue_providers(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }));
+        // Polled as the window is: a focus asked for by a press is given at the next frame.
+        let mut rt = window_runtime(state);
+        rt.poll = Some(crate::poll_state);
+        settle(&mut rt);
+        (rt, asked)
+    }
+
+    fn shown_keys(rt: &Runtime<AppState>) -> Vec<glintdiff_core::review_queue::QueueItemKey> {
+        rt.state
+            .queue
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_custom_search_saved_with_its_filter_keeps_its_rows_without_asking_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
+        let (mut rt, asked) = home_window_counting(&cfg_path);
+        let runs = rt.state.queue.runs_started;
+
+        // Mine, the built-in custom search, with a filter.
+        rt.update(|s, _| s.select_review_queue_view(4));
+        assert_eq!(rt.state.queue.views()[4].0.name, "Mine");
+        rt.update(|s, _| s.set_review_queue_filter("-is:draft"));
+        settle(&mut rt);
+        let shown = shown_keys(&rt);
+        assert!(!shown.is_empty());
+
+        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.queue.save_view_name = rune::TextEdit::new("Mine, ready");
+            s.save_view_name_changed();
+        });
+        click(&mut rt, "start-queue-save-view-save");
+        settle(&mut rt);
+
+        let chosen = rt.state.queue.view_index();
+        assert_eq!(rt.state.queue.views()[chosen].0.name, "Mine, ready");
+        assert_eq!(shown_keys(&rt), shown);
+        assert_eq!(rt.state.queue.runs_started, runs);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_save_as_view_card_takes_the_typing_and_esc_cancels_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rt, _) = home_window_counting(&dir.path().join("config.toml"));
+        rt.update(|s, _| s.set_review_queue_filter("ci:passing"));
+        settle(&mut rt);
+        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
+        settle(&mut rt);
+        assert!(field_has_focus(&rt, QUEUE_SAVE_VIEW_NAME_KEY));
+        // Letters the start page would take (o, r, f, x) are the name.
+        type_keys(&mut rt, "for x");
+        assert_eq!(rt.state.queue.save_view_name.text, "for x");
+        assert!(rt.state.open_pr.input.text.is_empty());
+
+        // One Esc cancels the card from its field, and Home stays.
+        window_key(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_none());
+        assert!(rt.state.shows_start_page());
+
+        // Without the focus in the field, Esc still closes the card before anything else.
+        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
+        settle(&mut rt);
+        rt.update(|_, tx| tx.focus_when_shown(crate::start_ui::START_PAGE_KEY, false));
+        settle(&mut rt);
+        window_key(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_none());
+        assert!(rt.state.shows_start_page());
+    }
+
+    #[test]
+    fn removing_a_custom_search_view_in_settings_drops_its_listing_from_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let file = dir.path().join("review_queue.json");
+        let mut state = AppState::from_config(create_fixture().config, false);
+        state.settings.config_path_override = Some(cfg_path);
+        crate::review_queue_scene(&mut state, Some(QueueScene::Rows));
+        let mut state = state.with_review_queue_snapshot(file.clone());
+        state.queue.queue.save(&file).unwrap();
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("author:@me")
+        );
+
+        state.open_settings();
+        let mut views = Vec::new();
+        let mut form = glintdiff_core::review_queue::view_settings::ViewForm::default();
+        assert!(form.remove(&mut views, 4));
+        state.settings.draft.review_queue.views = views;
+        assert!(state.save_settings(true));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("author:@me"), "{text}");
+        assert_eq!(state.queue.views().len(), 4);
     }
 
     #[test]

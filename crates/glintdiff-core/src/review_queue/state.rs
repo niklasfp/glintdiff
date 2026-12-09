@@ -390,19 +390,53 @@ impl ReviewQueue {
 
     /// Keeps the custom-search listings of `views` only: for after the configured views
     /// changed, so a view that was removed does not leave its listing in the snapshot.
-    pub fn retain_views(&mut self, views: &[&ViewQuery]) {
+    /// Returns whether a listing was dropped, so the caller saves the snapshot again.
+    pub fn retain_views(&mut self, views: &[&ViewQuery]) -> bool {
         let keep: BTreeSet<&str> = views
             .iter()
             .filter(|view| matches!(view.source(), Ok(Source::Search(_))))
             .map(|view| search_key(view))
             .collect();
+        let mut dropped = false;
         for account in &mut self.accounts {
+            let before = account.searches.len();
             account
                 .searches
                 .retain(|text, _| keep.contains(text.as_str()));
+            dropped |= account.searches.len() != before;
             account.attempts.retain(&keep);
         }
         self.attempts.retain(&keep);
+        dropped
+    }
+
+    /// Gives `to`, a custom-search view made from the custom-search view `from` with more
+    /// terms (Save as view: the view with the filter line), a copy of the listing `from` has,
+    /// with when it was asked for. Every term of `to` is evaluated in memory, so the copy shows
+    /// the rows that were on screen at once, offline too, and nothing is asked of a host until
+    /// `to` is stale. Returns whether anything was copied, so the caller saves the snapshot.
+    pub fn copy_search_listing(&mut self, from: &ViewQuery, to: &ViewQuery) -> bool {
+        let (Ok(Source::Search(_)), Ok(Source::Search(_))) = (from.source(), to.source()) else {
+            return false;
+        };
+        let (from, to) = (search_key(from).to_string(), search_key(to).to_string());
+        if from == to {
+            return false;
+        }
+        let mut copied = false;
+        for account in &mut self.accounts {
+            if let Some(listing) = account.searches.get(&from).cloned() {
+                account.searches.insert(to.clone(), listing);
+                copied = true;
+            }
+            if let Some(at) = account.attempts.searches.get(&from).copied() {
+                account.attempts.searches.insert(to.clone(), at);
+            }
+        }
+        if let Some(at) = self.attempts.searches.get(&from).copied() {
+            self.attempts.searches.insert(to, at);
+        }
+        copied
     }
 
     /// Applies an event of the run with `seq`. Events of an older run are dropped. Returns
@@ -1699,7 +1733,9 @@ mod tests {
         ] {
             queue.apply(request, event, at(0));
         }
-        queue.retain_views(&[&involvement, &mine]);
+        assert!(queue.retain_views(&[&involvement, &mine]));
+        // Nothing more to drop: nothing to save again.
+        assert!(!queue.retain_views(&[&involvement, &mine]));
         let account = &queue.accounts[0];
         assert_eq!(account.searches.keys().collect::<Vec<_>>(), ["author:@me"]);
         assert!(account.involvement.is_some());

@@ -260,10 +260,14 @@ impl AppState {
             return;
         }
         let keep: Vec<&ViewQuery> = views.iter().map(|(_, query)| query).collect();
-        self.queue.queue.retain_views(&keep);
+        // A listing that was dropped must leave the snapshot too.
+        let dropped = self.queue.queue.retain_views(&keep);
         self.queue.views = views;
         self.queue.view = self.queue.view_index();
         self.queue_rows_changed();
+        if dropped {
+            self.save_queue_snapshot();
+        }
     }
 
     /// Attaches the window waker to runs that started before `setup`.
@@ -340,7 +344,9 @@ impl AppState {
         self.queue.loaded = true;
         self.queue.queue = queue;
         let views: Vec<&ViewQuery> = self.queue.views.iter().map(|(_, query)| query).collect();
-        self.queue.queue.retain_views(&views);
+        if self.queue.queue.retain_views(&views) {
+            self.save_queue_snapshot();
+        }
         self.queue_rows_changed();
         let force = std::mem::take(&mut self.queue.pending_force);
         if self.shows_start_page() && self.review_queue_enabled() {
@@ -782,6 +788,8 @@ impl AppState {
         ui.save_view = Some(form);
         ui.save_view_name = rune::TextEdit::default();
         ui.save_view_notice = None;
+        // The name is typed at once: the start page's keys do not get the letters.
+        self.pending_focus = Some(QUEUE_SAVE_VIEW_NAME_KEY);
     }
 
     /// The name input of the Save as view card changed.
@@ -807,6 +815,8 @@ impl AppState {
         let Some(mut form) = self.queue.save_view.take() else {
             return;
         };
+        // The card is open on the view it was asked from.
+        let from = self.queue.chosen().cloned();
         let paths = match &self.settings.config_path_override {
             Some(path) => glintdiff_core::config_paths::ConfigPaths::for_file(path),
             None => self.config_paths.clone(),
@@ -820,12 +830,21 @@ impl AppState {
                 self.sync_queue_views();
                 // Save as view adds the view at the end of the list.
                 let name = saved.views.last().map(|view| view.name.trim().to_string());
-                if let Some(at) = name.and_then(|name| {
+                let at = name.and_then(|name| {
                     self.queue
                         .views
                         .iter()
                         .rposition(|(view, _)| view.name.trim() == name)
-                }) {
+                });
+                // A custom search saved with its filter starts from the listing it was made
+                // from, so it shows the rows that were on screen without asking the host.
+                if let (Some(from), Some((_, to))) =
+                    (&from, at.and_then(|at| self.queue.views.get(at)))
+                    && self.queue.queue.copy_search_listing(from, to)
+                {
+                    self.save_queue_snapshot();
+                }
+                if let Some(at) = at {
                     self.select_review_queue_view(at);
                 }
                 self.status_message = Some(saved.message);
@@ -1804,6 +1823,15 @@ fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, kit: &Kit) ->
         .radius(8.0)
         .fill(theme.panel)
         .border(1.0, theme.accent)
+        // One `Esc` closes the card from its field, which would otherwise only lose the focus.
+        .on_key_preview(|st: &mut AppState, e: &rune::KeyEvent, tx: &mut Tx| {
+            if e.key != rune::Key::Escape {
+                return false;
+            }
+            st.cancel_save_queue_view();
+            tx.focus_when_shown(START_PAGE_KEY, false);
+            true
+        })
         .child(
             text(SAVE_AS_VIEW)
                 .font(theme.ui_semibold(kit))

@@ -219,7 +219,8 @@ impl QueuePanel {
     pub fn configure(&mut self, config: &ReviewQueueConfig) {
         self.views = config.usable_views();
         let queries: Vec<&ViewQuery> = self.views.iter().map(|(_, query)| query).collect();
-        self.queue.retain_views(&queries);
+        // A listing that was dropped must leave the snapshot too.
+        self.snapshot_dirty |= self.queue.retain_views(&queries);
         self.view = self.view.min(self.views.len().saturating_sub(1));
         self.clamp_cursor();
     }
@@ -449,6 +450,8 @@ impl QueuePanel {
         match outcome {
             Ok(Some(saved)) => {
                 self.save_view = None;
+                // The prompt holds the keyboard, so the view it was opened on is still chosen.
+                let from = self.view_query().cloned();
                 self.configure(config);
                 self.set_filter(String::new());
                 self.filter_editing = false;
@@ -460,10 +463,19 @@ impl QueuePanel {
                         .iter()
                         .rposition(|(view, _)| view.name.trim() == name)
                 });
-                match at {
+                // A custom search saved with its filter starts from the listing it was made
+                // from, so it shows the rows that were on screen without asking the host.
+                if let (Some(from), Some((_, to))) = (&from, at.and_then(|at| self.views.get(at))) {
+                    self.snapshot_dirty |= self.queue.copy_search_listing(from, to);
+                }
+                let mut effects = match at {
                     Some(at) if at != self.view => self.select_view(at, config),
                     _ => Vec::new(),
+                };
+                if std::mem::take(&mut self.snapshot_dirty) {
+                    effects.push(QueueEffect::SaveSnapshot);
                 }
+                effects
             }
             Ok(None) => {
                 self.save_view = Some(form);
@@ -1173,10 +1185,7 @@ fn row_keys(panel: &QueuePanel, kind: QueueFrame) -> FooterKeys {
     vec![
         (" ↑↓ move · ", None),
         ("Enter: open", Some(Action::Confirm)),
-        (
-            " · [ ] view · f filter · S save as view · E edit views · ",
-            None,
-        ),
+        (" · [ ] view · f filter · S save · E views · ", None),
         ("r: refresh", Some(Action::QueueRefresh)),
         (" · ", None),
         (close, Some(Action::Cancel)),

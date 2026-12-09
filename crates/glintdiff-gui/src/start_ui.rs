@@ -565,6 +565,11 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.mods.alt || e.mods.cmd || e.mods.ctrl {
         return false;
     }
+    // Save as view's card is the innermost thing open: Esc cancels it first.
+    if e.key == Key::Escape && s.queue.save_view.is_some() {
+        s.cancel_save_queue_view();
+        return true;
+    }
     // The page was toggled over a review that is still open: Esc is the way back.
     if e.key == Key::Escape && s.start_page_open {
         s.close_start_page();

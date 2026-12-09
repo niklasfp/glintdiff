@@ -1011,8 +1011,14 @@ pub fn render_settings_overlay(
                             SettingsSection::Comments => {
                                 "[d: Remove label]  [u: Revert labels]  [D: Reset section]  [R: Reset all]"
                             }
-                            SettingsSection::QueueViews => {
+                            // `d` removes only a view: on the Add and Restore rows it does nothing.
+                            SettingsSection::QueueViews
+                                if matches!(settings.view_cursor(), Some(ViewCursor::Row(_))) =>
+                            {
                                 "[d: Remove view]  [u: Revert views]  [D: Reset section]  [R: Reset all]"
+                            }
+                            SettingsSection::QueueViews => {
+                                "[u: Revert views]  [D: Reset section]  [R: Reset all]"
                             }
                             _ => "[d: Reset]  [u: Revert]  [D: Reset section]  [R: Reset all]",
                         }
