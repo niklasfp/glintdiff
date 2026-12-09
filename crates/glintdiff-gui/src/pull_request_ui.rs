@@ -19,7 +19,7 @@
 
 use std::path::PathBuf;
 
-use glintdiff_core::activity::{Activity, ActivityKind};
+use glintdiff_core::activity::Activity;
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::pull_request::{
     OpenStage, OpenedPullRequest, PullRequestOpening, PullRequestRef, RepositorySearch,
@@ -55,6 +55,8 @@ pub struct OpenPullRequestUi {
     pub fetching: Option<String>,
     /// The fetch itself, on its own thread.
     opening: Option<PullRequestOpening>,
+    /// The step of the fetch the last frame showed, so a poll knows when it changed.
+    shown_stage: Option<OpenStage>,
     /// The pull request whose repository is being looked for among the known ones.
     pub searching: Option<String>,
     /// The search itself, on its own thread.
@@ -84,6 +86,7 @@ impl Default for OpenPullRequestUi {
             error: None,
             fetching: None,
             opening: None,
+            shown_stage: None,
             searching: None,
             search: None,
             unmatched: None,
@@ -147,18 +150,12 @@ impl AppState {
         let reference = self.open_pr.fetching.as_deref()?;
         Some(match &self.open_pr.opening {
             Some(opening) => opening.activity(),
-            None if self.is_switching_to_pull_request() => Activity::new(
-                ActivityKind::OpenPullRequest,
-                format!("Opening the review of pull request {reference}"),
-            ),
+            None if self.is_switching_to_pull_request() => Activity::opening_review(reference),
             // A state that shows a fetch without running one (a scene) is at its first step
             // that asks the host.
             None => match reference.parse::<PullRequestRef>() {
                 Ok(parsed) => OpenStage::LookingUp.activity(&parsed),
-                Err(_) => Activity::new(
-                    ActivityKind::OpenPullRequest,
-                    format!("Fetching pull request {reference}"),
-                ),
+                Err(_) => Activity::fetching_pull_request(reference),
             },
         })
     }
@@ -222,11 +219,12 @@ impl AppState {
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
         self.open_pr.fetching = Some(reference.to_string());
-        self.open_pr.opening = Some((self.open_pr.starter)(
-            &self.config.repo_path,
-            reference,
-            &self.app_config,
-        ));
+        let opening = (self.open_pr.starter)(&self.config.repo_path, reference, &self.app_config);
+        if let Some(waker) = self.repository.waker() {
+            opening.set_notify(waker);
+        }
+        self.open_pr.shown_stage = Some(opening.stage());
+        self.open_pr.opening = Some(opening);
     }
 
     /// Looks for the repository `reference` names: the open one, then the ones opened
@@ -290,12 +288,29 @@ impl AppState {
         }
     }
 
+    /// The step the fetch on its way is at.
+    #[cfg(test)]
+    pub(crate) fn open_pr_stage(&self) -> Option<OpenStage> {
+        self.open_pr.opening.as_ref().map(PullRequestOpening::stage)
+    }
+
+    /// The worker stopped: a fetched pull request that waited for it to switch the review
+    /// will not be switched to, so the prompt stops saying it is being opened. A fetch still
+    /// on its own thread is not the worker's and goes on.
+    pub(crate) fn pull_request_switch_stopped(&mut self) {
+        if self.open_pr.opening.is_none() && self.open_pr.fetching.take().is_some() {
+            self.open_pr.opened_in = None;
+            self.queue_opening_ended();
+        }
+    }
+
     /// `Esc`, Cancel, or a click outside: closes the prompt and stops a fetch in progress.
     /// A pull request that is already fetched and being switched to is not stopped.
     pub fn close_open_pull_request(&mut self) {
         if self.open_pr.fetching.take().is_some() && !self.is_switching_to_pull_request() {
             // Dropping the fetch cancels it.
             self.open_pr.opening = None;
+            self.open_pr.shown_stage = None;
             self.status_message = Some("Stopped fetching the pull request.".to_string());
         }
         if self.open_pr.search.take().is_some() {
@@ -320,8 +335,13 @@ impl AppState {
             return true;
         }
         let Some(outcome) = self.open_pr.opening.as_ref().and_then(|o| o.poll()) else {
-            return false;
+            // The indicator names the step the fetch is at: a new step is a new frame.
+            let stage = self.open_pr.opening.as_ref().map(PullRequestOpening::stage);
+            let changed = stage != self.open_pr.shown_stage;
+            self.open_pr.shown_stage = stage;
+            return changed;
         };
+        self.open_pr.shown_stage = None;
         self.open_pr.opening = None;
         self.finish_open_pull_request(outcome.map_err(|e| e.to_string()));
         true
@@ -435,12 +455,7 @@ pub fn mount_open_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
                         theme,
                         kit,
                     )
-                }))
-                .child(
-                    text("Looking it up at its host and fetching its commits.")
-                        .font(theme.small(kit))
-                        .color(theme.muted),
-                ),
+                })),
         ),
         (None, Some(reference)) => dialog.child(
             col()

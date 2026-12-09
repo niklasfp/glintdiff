@@ -77,10 +77,7 @@ pub fn indicator(
     theme: &GuiTheme,
     kit: &Kit,
 ) -> El {
-    let mut said = activity.text();
-    if more > 0 {
-        said.push_str(&format!(" (+{more} more)"));
-    }
+    let said = format!("{}{}", activity.text(), activity::more_suffix(more));
     row()
         .key(key)
         .role("status")

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
-use glintdiff_core::activity::{Activity, ActivityKind};
+use glintdiff_core::activity::Activity;
 use glintdiff_core::assistant::{
     AssistantChat, AssistantError, AssistantEvent, ChatMessage, Citation, PromptContext,
     QuickAction, TurnSummary,
@@ -829,12 +829,11 @@ impl AppModel {
             ..
         } = &self.overlay
         {
-            out.push(self.opening_activity.clone().unwrap_or_else(|| {
-                Activity::new(
-                    ActivityKind::OpenPullRequest,
-                    format!("Fetching pull request {reference}"),
-                )
-            }));
+            out.push(
+                self.opening_activity
+                    .clone()
+                    .unwrap_or_else(|| Activity::fetching_pull_request(reference)),
+            );
         }
         if self.syncing_external {
             out.push(Activity::syncing_context());
@@ -3406,7 +3405,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return effects;
         }
         Msg::WorkerError { task, message: err } => {
-            if task == WorkerTask::Publish {
+            // Each indicator ends with its own task's failure, or with the worker's.
+            if matches!(task, WorkerTask::Publish | WorkerTask::Open) {
                 model.publishing_review = None;
             }
             // If it was the change list that failed, it is not on its way any more.
@@ -3416,7 +3416,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.pending_jump = None;
             model.pending_comment = None;
             model.pending_thread = None;
-            model.syncing_external = false;
+            if matches!(task, WorkerTask::Sync | WorkerTask::Open) {
+                model.syncing_external = false;
+            }
             model.status_message = Some(format!("Error: {err}"));
             return effects;
         }

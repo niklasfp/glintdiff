@@ -11,11 +11,11 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 
+use glintdiff_core::activity::Activity;
 use glintdiff_core::config::AppConfig;
-use glintdiff_core::pull_request::OpenedPullRequest;
+use glintdiff_core::pull_request::{OpenStage, OpenedPullRequest};
 use glintdiff_core::review_queue::QueueItemKey;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueRequest};
-use glintdiff_core::review_queue::text::one_line;
 
 use glintdiff_core::review_queue::view_settings::{SavedViews, ViewForm};
 
@@ -212,18 +212,26 @@ impl QueuePicker {
                 // asked.
                 QueueEffect::Open { key, clone, .. } => {
                     self.panel.notice = None;
-                    self.panel.progress = Some(format!(
-                        "Fetching {} into {}… Esc stops.",
-                        one_line(&key.label()),
-                        clone.display()
-                    ));
                     self.opening = Some((key.clone(), clone.clone()));
+                    self.show_opening(&OpenStage::Preparing.activity(&key.reference()));
                     out.push(PickerEffect::Open { key, clone });
                 }
                 QueueEffect::Close => out.extend(self.leave(PickerEffect::Quit)),
             }
         }
         out
+    }
+
+    /// Says what the fetch of the row being opened is doing now: `activity`, the step it is
+    /// at, in the clone it goes to.
+    pub fn show_opening(&mut self, activity: &Activity) {
+        if let Some((_, clone)) = &self.opening {
+            self.panel.progress = Some(format!(
+                "{} in {}… Esc stops.",
+                activity.label,
+                clone.display()
+            ));
+        }
     }
 
     /// The picker is left for `then`: the runs stop and what they listed is kept.

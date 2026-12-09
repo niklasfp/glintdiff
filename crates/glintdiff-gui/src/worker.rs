@@ -583,6 +583,7 @@ impl AppState {
         self.background.publishing = false;
         // An action on a GitHub thread that was on its way will not be answered.
         self.thread_actions.stopped();
+        self.pull_request_switch_stopped();
         self.status_message = Some(match reason {
             Some(reason) => format!("Repository work stopped: {reason}"),
             None => "Repository work stopped unexpectedly. Restart GlintDiff to load files again."

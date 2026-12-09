@@ -125,6 +125,22 @@ impl Activity {
         Self::new(ActivityKind::ThreadAction, label)
     }
 
+    /// Fetching the pull request `reference`, while its step is not known.
+    pub fn fetching_pull_request(reference: &str) -> Self {
+        Self::new(
+            ActivityKind::OpenPullRequest,
+            format!("Fetching pull request {reference}"),
+        )
+    }
+
+    /// Switching to the review of the fetched pull request `reference`.
+    pub fn opening_review(reference: &str) -> Self {
+        Self::new(
+            ActivityKind::OpenPullRequest,
+            format!("Opening the review of pull request {reference}"),
+        )
+    }
+
     /// Importing issue tracker patterns.
     pub fn importing_patterns() -> Self {
         Self::new(
@@ -138,10 +154,20 @@ impl Activity {
 /// more there are. `None` when nothing is.
 pub fn summary(activities: &[Activity]) -> Option<String> {
     let first = activities.first()?;
-    Some(match activities.len() {
-        1 => first.text(),
-        n => format!("{} (+{} more)", first.text(), n - 1),
-    })
+    Some(format!(
+        "{}{}",
+        first.text(),
+        more_suffix(activities.len() - 1)
+    ))
+}
+
+/// What follows the first activity when `more` others are on their way: ` (+2 more)`, or
+/// nothing.
+pub fn more_suffix(more: usize) -> String {
+    match more {
+        0 => String::new(),
+        n => format!(" (+{n} more)"),
+    }
 }
 
 /// The terminal's spinner, one frame every [`FRAME_MILLIS`].
@@ -168,7 +194,8 @@ pub fn spinner_frame(elapsed_millis: u64, animate: bool) -> &'static str {
 pub fn progress_bar(progress: Progress, width: usize) -> String {
     let filled = (progress.done * width)
         .checked_div(progress.total)
-        .unwrap_or(width);
+        .unwrap_or(width)
+        .min(width);
     let mut bar = "█".repeat(filled);
     bar.push_str(&"░".repeat(width - filled));
     bar
@@ -237,6 +264,16 @@ mod tests {
         assert_eq!(
             Activity::publishing_review(Some(12)).text(),
             "Publishing the review to PR #12…"
+        );
+        assert_eq!(more_suffix(0), "");
+        assert_eq!(more_suffix(2), " (+2 more)");
+        assert_eq!(
+            Activity::fetching_pull_request("acme/app#7").text(),
+            "Fetching pull request acme/app#7…"
+        );
+        assert_eq!(
+            Activity::opening_review("acme/app#7").text(),
+            "Opening the review of pull request acme/app#7…"
         );
     }
 }

@@ -1026,9 +1026,6 @@ impl ReviewQueue {
             .collect()
     }
 
-    /// One line about how fresh `view` is: `updated 4m ago`, `refreshing…`, or why the last
-    /// refresh failed and how old the rows shown are. With more than one account each part
-    /// names its host.
     /// What the network run on its way is doing, for the indicator of both apps: finding the
     /// accounts (which can run `gh`), then per host the login, the listings, the local join,
     /// and the enrichment counted in rows. `None` when no network run is on its way; a local
@@ -1054,6 +1051,9 @@ impl ReviewQueue {
         })
     }
 
+    /// One line about how fresh `view` is: `updated 4m ago`, `refreshing…`, or why the last
+    /// refresh failed and how old the rows shown are. With more than one account each part
+    /// names its host.
     pub fn status_line(&self, view: &ViewQuery, clock: &Clock) -> String {
         let accounts = self.accounts(view);
         if accounts.is_empty() {

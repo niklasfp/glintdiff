@@ -554,6 +554,9 @@ fn picker_loop(
 
         sync_mouse_capture(terminal.backend_mut(), picker.config.ui.terminal_mouse)?;
         picker.panel.spin = Spin::now(&picker.config.ui.animations);
+        if let Some(opening) = &opening {
+            picker.show_opening(&opening.activity());
+        }
         terminal.draw(|frame| crate::queue_picker::render(picker, frame))?;
 
         // A fetch has no waker: while one runs, the loop looks at it every few milliseconds.

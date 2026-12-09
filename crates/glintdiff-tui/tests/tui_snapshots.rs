@@ -14484,7 +14484,20 @@ mod review_queue {
             effects.as_slice(),
             [PickerEffect::Open { key: k, clone: c }] if *k == key && *c == clone
         ));
-        assert!(render_picker(&picker, 140, 30).contains("Fetching acme/app #412"));
+        let shown = render_picker(&picker, 140, 30);
+        assert!(
+            shown.contains("Preparing to open pull request https://github.com/acme/app/pull/412"),
+            "{shown}"
+        );
+        // The step of the fetch shows as the event loop hands it over.
+        picker.show_opening(
+            &glintdiff_core::pull_request::OpenStage::Fetching.activity(&key.reference()),
+        );
+        assert!(
+            render_picker(&picker, 140, 30).contains(
+                "Fetching the commits of pull request https://github.com/acme/app/pull/412"
+            )
+        );
         // A failed fetch stays in the picker and says why.
         let effects = picker.update(PickerMsg::Opened(Box::new(Err("No network.".into()))));
         assert!(effects.is_empty());

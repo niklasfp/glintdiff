@@ -81,7 +81,7 @@ pub fn spans(activity: &Activity, more: usize, spin: Spin, t: &TuiTheme) -> Vec<
     }
     if more > 0 {
         spans.push(Span::styled(
-            format!(" (+{more} more)"),
+            activity::more_suffix(more),
             Style::default().fg(t.muted),
         ));
     }

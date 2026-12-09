@@ -748,6 +748,9 @@ pub struct PullRequestOpening {
     cancel: Arc<AtomicBool>,
     /// The [`OpenStage`] the thread is at.
     stage: Arc<AtomicU8>,
+    /// Called on each new stage and once the result is sent, so a window that draws only on
+    /// demand shows the step as it changes.
+    notify: Arc<Mutex<Option<crate::worker::WorkerNotify>>>,
     result: mpsc::Receiver<Result<OpenedPullRequest>>,
 }
 
@@ -756,38 +759,62 @@ impl PullRequestOpening {
     pub fn start(repo_path: &Path, reference: PullRequestRef, config: &AppConfig) -> Self {
         let (path, config) = (repo_path.to_path_buf(), config.clone());
         let wanted = reference.clone();
-        let stage = Arc::new(AtomicU8::new(OpenStage::Preparing as u8));
-        let at = Arc::clone(&stage);
-        let mut opening = Self::run(reference, move |cancel| {
-            open_pull_request_with(&path, &wanted, &config, cancel, &|step| {
-                at.store(step as u8, Ordering::Relaxed);
-            })
-        });
-        opening.stage = stage;
-        opening
+        Self::run_staged(reference, OpenStage::Preparing, move |cancel, step| {
+            open_pull_request_with(&path, &wanted, &config, cancel, step)
+        })
     }
 
     /// Runs `open`, which opens `reference`, on a background thread. It is handed the flag
     /// that [`Self::cancel`] sets. For a caller that opens the pull request in its own way:
-    /// [`Self::start`] is this with [`open_pull_request`].
+    /// [`Self::start`] is [`Self::run_staged`] with [`open_pull_request`]. The opening says it
+    /// is looking the pull request up throughout.
     pub fn run(
         reference: PullRequestRef,
         open: impl FnOnce(&AtomicBool) -> Result<OpenedPullRequest> + Send + 'static,
     ) -> Self {
+        Self::run_staged(reference, OpenStage::LookingUp, move |cancel, _| {
+            open(cancel)
+        })
+    }
+
+    /// [`Self::run`] for an `open` that also says each [`OpenStage`] it comes to, starting at
+    /// `first`. A new stage wakes the caller (see [`Self::set_notify`]).
+    pub fn run_staged(
+        reference: PullRequestRef,
+        first: OpenStage,
+        open: impl FnOnce(&AtomicBool, &dyn Fn(OpenStage)) -> Result<OpenedPullRequest> + Send + 'static,
+    ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
+        let stage = Arc::new(AtomicU8::new(first as u8));
+        let notify: Arc<Mutex<Option<crate::worker::WorkerNotify>>> = Arc::default();
         let (tx, result) = mpsc::channel();
-        let thread_cancel = Arc::clone(&cancel);
+        let (thread_cancel, at, wake) =
+            (Arc::clone(&cancel), Arc::clone(&stage), Arc::clone(&notify));
         thread::Builder::new()
             .name("glintdiff-open-pr".to_string())
             .spawn(move || {
-                let _ = tx.send(open(&thread_cancel));
+                let step = |next: OpenStage| {
+                    if at.swap(next as u8, Ordering::Relaxed) != next as u8 {
+                        call(&wake);
+                    }
+                };
+                let _ = tx.send(open(&thread_cancel, &step));
+                call(&wake);
             })
             .expect("spawn the pull request thread");
         Self {
             reference,
             cancel,
-            stage: Arc::new(AtomicU8::new(OpenStage::LookingUp as u8)),
+            stage,
+            notify,
             result,
+        }
+    }
+
+    /// Wakes the caller through `notify` on each new stage and once the result is there.
+    pub fn set_notify(&self, notify: crate::worker::WorkerNotify) {
+        if let Ok(mut slot) = self.notify.lock() {
+            *slot = Some(notify);
         }
     }
 
@@ -796,8 +823,7 @@ impl PullRequestOpening {
         &self.reference
     }
 
-    /// The step the opening is at. One started with [`Self::run`] says it is looking the pull
-    /// request up throughout.
+    /// The step the opening is at.
     pub fn stage(&self) -> OpenStage {
         OpenStage::from_u8(self.stage.load(Ordering::Relaxed))
     }
@@ -822,6 +848,14 @@ impl PullRequestOpening {
                 self.reference
             )))),
         }
+    }
+}
+
+/// Calls the waker in `slot`, if one is set.
+fn call(slot: &Mutex<Option<crate::worker::WorkerNotify>>) {
+    let notify = slot.lock().ok().and_then(|guard| guard.clone());
+    if let Some(notify) = notify {
+        notify();
     }
 }
 
@@ -1255,6 +1289,49 @@ pub fn prune_stale_refs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opening_says_each_new_step_and_wakes_its_caller() {
+        use std::sync::atomic::AtomicUsize;
+        let (go, gate) = mpsc::channel::<()>();
+        let opening = PullRequestOpening::run_staged(
+            parse("acme/app#7"),
+            OpenStage::Preparing,
+            move |_, step| {
+                let _ = gate.recv();
+                step(OpenStage::LookingUp);
+                step(OpenStage::LookingUp);
+                step(OpenStage::Fetching);
+                let _ = gate.recv();
+                Err(CoreError::PullRequest("offline".to_string()))
+            },
+        );
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        opening.set_notify(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(opening.stage(), OpenStage::Preparing);
+        assert_eq!(
+            opening.activity().text(),
+            "Preparing to open pull request acme/app#7…"
+        );
+        go.send(()).unwrap();
+        let wait_for = |n: usize| {
+            let started = std::time::Instant::now();
+            while wakes.load(Ordering::SeqCst) < n {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        // Two new steps; the repeated one wakes nobody.
+        wait_for(2);
+        assert_eq!(opening.stage(), OpenStage::Fetching);
+        go.send(()).unwrap();
+        wait_for(3);
+        assert!(opening.poll().is_some_and(|outcome| outcome.is_err()));
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    }
 
     fn parse(text: &str) -> PullRequestRef {
         text.parse()
