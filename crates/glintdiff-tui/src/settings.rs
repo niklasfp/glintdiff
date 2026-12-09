@@ -13,8 +13,9 @@ use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
 use glintdiff_core::autolink_settings::{self, PatternChange, PatternField, PatternForm};
 use glintdiff_core::comment_label_settings::{self, LabelForm};
 use glintdiff_core::config::{
-    AppConfig, MAX_CONTEXT_LINES, MAX_SIDE_BY_SIDE_MIN_COLS, MIN_CONTEXT_LINES,
-    MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus, ValidationIssue, blocks_settings_save,
+    AppConfig, MAX_CONTEXT_LINES, MAX_REVIEW_QUEUE_REFRESH_MINUTES, MAX_SIDE_BY_SIDE_MIN_COLS,
+    MIN_CONTEXT_LINES, MIN_REVIEW_QUEUE_REFRESH_MINUTES, MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus,
+    ValidationIssue, blocks_settings_save,
 };
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::preview::PreviewClass;
@@ -131,8 +132,12 @@ impl SettingsSection {
     }
 }
 
-/// Number of Theme & Window rows before the Fonts subsection inside `Appearance & UI`.
-const APPEARANCE_GENERAL_ROWS: usize = 4;
+/// Number of Theme & Window rows before the Fonts subsection inside `Appearance & UI`: the
+/// four of the window, then the Review Queue's switch and refresh age ([`QUEUE_ROW`]).
+const APPEARANCE_GENERAL_ROWS: usize = 6;
+
+/// The row of the Review Queue's switch in `Appearance & UI`; its refresh age is the next.
+const QUEUE_ROW: usize = 4;
 
 /// Which text field is currently being edited inline inside the TUI Settings modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +314,8 @@ impl SettingsOverlayState {
                 SettingId::InspectorOpen,
                 SettingId::RememberRecent,
                 SettingId::TerminalMouse,
+                SettingId::ReviewQueueEnabled,
+                SettingId::ReviewQueueRefresh,
             ]
             .get(index)
             .copied()
@@ -404,6 +411,18 @@ impl SettingsOverlayState {
             }
             (SettingsSection::Appearance, 3) => {
                 self.draft.ui.terminal_mouse = !self.draft.ui.terminal_mouse;
+            }
+            (SettingsSection::Appearance, QUEUE_ROW) => {
+                let queue = &mut self.draft.review_queue;
+                queue.enabled = !queue.enabled;
+            }
+            (SettingsSection::Appearance, idx) if idx == QUEUE_ROW + 1 => {
+                let queue = &mut self.draft.review_queue;
+                let next = i64::from(queue.refresh_after_minutes) + i64::from(delta);
+                queue.refresh_after_minutes = next.clamp(
+                    i64::from(MIN_REVIEW_QUEUE_REFRESH_MINUTES),
+                    i64::from(MAX_REVIEW_QUEUE_REFRESH_MINUTES),
+                ) as u32;
             }
             (SettingsSection::Appearance, idx) if idx >= APPEARANCE_GENERAL_ROWS => {
                 fonts::step(
@@ -1149,13 +1168,37 @@ fn build_section_lines<'a>(
                 2,
                 "Remember recent repositories",
                 bool_badge(draft.ui.remember_recent_repositories),
-                "desktop app: start page and Open Recent",
+                "start page, Open Recent, Review Queue clones",
             ));
             lines.push(field_row(
                 3,
                 "Mouse",
                 bool_badge(draft.ui.terminal_mouse),
                 "terminal: click and scroll · off: the terminal selects text",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "   Review Queue",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  Open pull requests that wait for you, across repositories (Q)",
+                    Style::default().fg(t.muted),
+                ),
+            ]));
+            let queue = &draft.review_queue;
+            lines.push(field_row(
+                QUEUE_ROW,
+                "Review Queue",
+                bool_badge(queue.enabled),
+                "Asks GitHub with your gh login; off deletes the kept listing",
+            ));
+            lines.push(field_row(
+                QUEUE_ROW + 1,
+                "Refresh after",
+                format!("‹ {} min ›", queue.refresh_after_minutes),
+                "←/→ to change · a view older than this is fetched again when shown",
             ));
             entry_rows(&mut lines);
             // The directory this process loads them from, not a path written out here.

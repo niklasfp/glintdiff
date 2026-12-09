@@ -9,6 +9,8 @@
 //!   `graphics` encodes images for the Kitty, iTerm2 and Sixel protocols)
 //! - `worker`: background worker thread for non-blocking Git/diff/AST/syntax work
 //! - `mouse`: hit regions of the frame on screen, and what a click or the wheel does there
+//! - `queue_view`: the Review Queue, as the overlay over a review and the `glintdiff queue`
+//!   picker
 //! - `runtime`: `crossterm` event loop, watcher integration, and `$EDITOR` handoff
 #![forbid(unsafe_code)]
 
@@ -21,6 +23,9 @@ pub mod markdown_view;
 pub mod mouse;
 pub mod pr_view;
 pub mod preview;
+pub mod queue_picker;
+mod queue_runs;
+pub mod queue_view;
 pub mod runtime;
 pub mod settings;
 pub mod state;
@@ -29,7 +34,7 @@ pub mod theme;
 pub mod view;
 pub mod worker;
 
-pub use runtime::{CRASH_APP, restore_terminal_after_panic, run_tui};
+pub use runtime::{CRASH_APP, restore_terminal_after_panic, run_queue, run_tui};
 pub use settings::{SettingsOverlayState, SettingsSection};
 pub use state::{
     AppModel, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, Msg, NavFilter,

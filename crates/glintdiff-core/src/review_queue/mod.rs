@@ -15,6 +15,9 @@ pub mod local;
 pub mod provider;
 pub mod query;
 pub mod run;
+/// The queue the headless scenes and tests of both apps draw.
+#[doc(hidden)]
+pub mod sample;
 mod snapshot;
 mod state;
 pub mod text;

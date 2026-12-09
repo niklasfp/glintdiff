@@ -28,6 +28,8 @@ glintdiff-gui --pr https://github.com/owner/repo/pull/123
 
 The switch itself is described with the others in [Command line](cli.md#switches).
 
+In the terminal app a pull request can also be opened from the [Review Queue](features.md#the-review-queue-terminal-app) (`Q`, or `glintdiff queue`): one of the repository on screen opens as `#` opens it, one of another repository is fetched in its clone and the app switches to that repository.
+
 ## What is read from GitHub
 
 Opening a pull request and a sync (`S`) read its discussion, along with its title, description and checks. It is kept with the review, so it is there offline until the next sync.

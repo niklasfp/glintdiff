@@ -9,8 +9,8 @@
 ## Commands
 
 Run bare, `glintdiff` opens the terminal UI. The subcommands are `summary`, `export`, `sync`,
-`autolink`, `issue`, `ask`, `review` and `mcp`; `glintdiff <command> --help` lists the options
-of each.
+`autolink`, `issue`, `ask`, `review`, `queue` and `mcp`; `glintdiff <command> --help` lists the
+options of each.
 
 ```bash
 # Launch the interactive terminal UI in the current repository
@@ -52,6 +52,9 @@ glintdiff autolink remove T-
 glintdiff issue
 glintdiff issue pin PROJ-1234                # choose it by hand; `clear` for none, `auto` to deduce again
 
+# Pick a pull request from the Review Queue and review it; needs no repository
+glintdiff queue
+
 # Start the stdio MCP server for coding-agent review handoff
 glintdiff mcp
 
@@ -59,6 +62,17 @@ glintdiff mcp
 glintdiff ask "Does the retry logic handle a dropped connection?" --file src/client.rs
 glintdiff review
 ```
+
+`glintdiff queue` draws the [Review Queue](features.md#the-review-queue-terminal-app) on the
+whole screen and needs no repository, so it starts anywhere. `Enter` on a row looks for a clone
+of its repository among the repositories GlintDiff has opened, fetches the pull request there as
+`--pr` does, and opens its review in the same terminal; from then on it is the terminal UI, and
+`Q` shows the queue again. The clones are found in the list of recent repositories, which the
+desktop app and the terminal UI add to whenever they open a repository while
+`[ui] remember_recent_repositories` is on ([Configuration](configuration.md#recent-repositories-state)):
+open GlintDiff once in a repository for the queue to find it. `q` or `Esc` leaves, with status 0.
+Of the switches it takes only `--theme`; `--repo`, `--pr`, `--base`, `--mode` and `--commit`
+are refused, because the queue picks the repository and the pull request.
 
 `glintdiff sync` fetches the pull request and issue context of the branch from the providers
 you have configured, as `S` does in the apps. What the issue commands find and link is

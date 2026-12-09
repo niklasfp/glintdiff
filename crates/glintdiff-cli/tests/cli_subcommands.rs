@@ -1585,3 +1585,37 @@ fn the_primary_issue_can_be_pinned_cleared_and_deduced_again() {
         "{out}"
     );
 }
+
+#[test]
+fn queue_reads_its_switches_before_any_repository_inside_one_or_not() {
+    let repo = two_commit_branch();
+    let outside = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_glintdiff");
+    for dir in [repo.path(), outside.path()] {
+        // A switch that picks what to review is refused: the queue picks it.
+        let out = Command::new(bin)
+            .args(["queue", "--pr", "5"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{dir:?}: {stderr}");
+        assert!(
+            stderr.contains(
+                "error: 'queue' cannot be used with '--pr <PR>': the queue picks the repository \
+                 and the pull request"
+            ),
+            "{dir:?}: {stderr}"
+        );
+        assert!(out.stdout.is_empty());
+
+        let out = Command::new(bin)
+            .args(["queue", "--help"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{dir:?}: {out:?}");
+        assert!(stdout.contains("Review Queue"), "{stdout}");
+    }
+}

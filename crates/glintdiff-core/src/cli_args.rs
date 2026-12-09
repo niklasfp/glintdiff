@@ -229,14 +229,67 @@ where
     T: Into<OsString> + Clone,
 {
     let parsed = P::try_parse_from(argv)?;
-    let selection = review(&parsed)
-        .selection()
-        .map_err(|conflict| conflict_error::<P>(&conflict))?;
+    let selection = selection_for::<P>(review(&parsed))?;
     Ok((parsed, selection))
+}
+
+/// [`ReviewArgs::selection`] for a binary's parser `P`, for a binary that parses first and then
+/// decides how to read the shared switches (`glintdiff queue` reads them its own way): a
+/// conflict is reported like any other clap error, with the binary's usage line.
+pub fn selection_for<P: CommandFactory>(
+    review: &ReviewArgs,
+) -> Result<ReviewSelection, clap::Error> {
+    review
+        .selection()
+        .map_err(|conflict| conflict_error::<P>(&conflict))
 }
 
 fn conflict_error<P: CommandFactory>(conflict: &SwitchConflict) -> clap::Error {
     P::command().error(ErrorKind::ArgumentConflict, conflict)
+}
+
+/// What `glintdiff queue` takes of the shared switches. The queue picks the repository and the
+/// pull request itself, so only `--theme` applies to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueueSelection {
+    /// `--theme`: overrides `[ui] theme` for this run.
+    pub theme: Option<String>,
+}
+
+impl ReviewArgs {
+    /// The shared switches as `glintdiff queue` reads them: a switch that chooses what to review
+    /// is refused, because the queue chooses it.
+    pub fn queue_selection(&self) -> Result<QueueSelection, SwitchConflict> {
+        let refused = [
+            (self.repo.is_some(), "'--repo <PATH>'"),
+            (self.pr.is_some(), "'--pr <PR>'"),
+            (self.head.is_some(), "'--head <REV>'"),
+            (self.base.is_some(), "'--base <REF>'"),
+            (
+                self.commit.is_some() || self.mode != DiffMode::Branch,
+                "'--mode <MODE>' or '--commit <REV>'",
+            ),
+        ];
+        if let Some((_, switch)) = refused.into_iter().find(|(given, _)| *given) {
+            return Err(SwitchConflict(format!(
+                "'queue' cannot be used with {switch}: the queue picks the repository and the \
+                 pull request"
+            )));
+        }
+        Ok(QueueSelection {
+            theme: self.theme.clone(),
+        })
+    }
+}
+
+/// [`ReviewArgs::queue_selection`] for a binary's parser `P`: a conflict is reported like any
+/// other clap error, with the binary's usage line.
+pub fn queue_selection_for<P: CommandFactory>(
+    review: &ReviewArgs,
+) -> Result<QueueSelection, clap::Error> {
+    review
+        .queue_selection()
+        .map_err(|conflict| conflict_error::<P>(&conflict))
 }
 
 /// Command lines made of shared switches, with what they must do in every binary.
@@ -248,7 +301,7 @@ pub mod conformance {
 
     use clap::{Arg, Args, Command};
 
-    use super::{DiffTarget, PullRequestRef, ReviewArgs, ReviewSelection};
+    use super::{DiffTarget, PullRequestRef, QueueSelection, ReviewArgs, ReviewSelection};
 
     /// One command line (without the program name) and its required outcome: the selection, or
     /// the error message up to the first blank line.
@@ -468,6 +521,73 @@ pub mod conformance {
         ]
     }
 
+    /// One `queue` command line (without the program name) and its required outcome.
+    pub struct QueueCase {
+        pub args: &'static [&'static str],
+        pub expect: Result<QueueSelection, &'static str>,
+    }
+
+    /// The cases a binary with a `queue` subcommand must pass. The shared switches are global,
+    /// so they are accepted before and after the subcommand alike.
+    pub fn queue_cases() -> Vec<QueueCase> {
+        let accept = |args, theme: Option<&str>| QueueCase {
+            args,
+            expect: Ok(QueueSelection {
+                theme: theme.map(str::to_string),
+            }),
+        };
+        let reject = |args, message| QueueCase {
+            args,
+            expect: Err(message),
+        };
+        vec![
+            accept(&["queue"], None),
+            accept(&["queue", "--theme", "nord"], Some("nord")),
+            accept(&["--theme=nord", "queue"], Some("nord")),
+            // The default mode, named, is no choice of what to review.
+            accept(&["queue", "--mode", "branch"], None),
+            reject(
+                &["queue", "--pr", "123"],
+                "error: 'queue' cannot be used with '--pr <PR>': the queue picks the repository and the pull request",
+            ),
+            reject(
+                &["--repo", "/work/repo", "queue"],
+                "error: 'queue' cannot be used with '--repo <PATH>': the queue picks the repository and the pull request",
+            ),
+            reject(
+                &["queue", "--base", "main"],
+                "error: 'queue' cannot be used with '--base <REF>': the queue picks the repository and the pull request",
+            ),
+            reject(
+                &["queue", "--mode", "committed"],
+                "error: 'queue' cannot be used with '--mode <MODE>' or '--commit <REV>': the queue picks the repository and the pull request",
+            ),
+            reject(
+                &["queue", "--commit", "abc123"],
+                "error: 'queue' cannot be used with '--mode <MODE>' or '--commit <REV>': the queue picks the repository and the pull request",
+            ),
+            reject(
+                &["queue", "--head", "feature"],
+                "error: 'queue' cannot be used with '--head <REV>': the queue picks the repository and the pull request",
+            ),
+            reject(
+                &["queue", "--theme"],
+                "error: a value is required for '--theme <THEME>' but none was supplied",
+            ),
+        ]
+    }
+
+    /// Asserts that a binary's `queue` subcommand passes every case in [`queue_cases`].
+    /// `parse` runs the binary's real argument handling on a command line (without the program
+    /// name) and returns what `queue` selected.
+    pub fn check_queue(parse: impl Fn(&[&str]) -> Result<QueueSelection, clap::Error>) {
+        for case in queue_cases() {
+            let outcome = parse(case.args).map_err(|err| headline(&err));
+            let expected = case.expect.map_err(str::to_string);
+            assert_eq!(outcome, expected, "command line {:?}", case.args);
+        }
+    }
+
     /// Asserts that a binary defines every shared switch exactly as [`ReviewArgs`] does and
     /// passes every case in [`cases`].
     ///
@@ -597,6 +717,31 @@ mod tests {
     fn parse(args: &[&str]) -> Result<ReviewSelection, clap::Error> {
         let argv = std::iter::once("reference").chain(args.iter().copied());
         parse_from::<Reference, _, _>(argv, |cli| &cli.review).map(|(_, selection)| selection)
+    }
+
+    /// A parser with the shared switches and a `queue` subcommand, standing in for `glintdiff`.
+    #[derive(Parser, Debug)]
+    #[command(name = "reference")]
+    struct WithQueue {
+        #[command(flatten)]
+        review: ReviewArgs,
+        #[command(subcommand)]
+        command: Option<QueueCommand>,
+    }
+
+    #[derive(clap::Subcommand, Debug)]
+    enum QueueCommand {
+        Queue,
+    }
+
+    #[test]
+    fn the_queue_subcommand_passes_its_conformance_cases() {
+        conformance::check_queue(|args| {
+            let argv = std::iter::once("reference").chain(args.iter().copied());
+            let parsed = WithQueue::try_parse_from(argv)?;
+            assert!(matches!(parsed.command, Some(QueueCommand::Queue)));
+            queue_selection_for::<WithQueue>(&parsed.review)
+        });
     }
 
     #[test]

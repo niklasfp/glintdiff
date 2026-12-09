@@ -34,6 +34,8 @@ use glintdiff_core::pull_request::{
     OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_title,
 };
 use glintdiff_core::references::IssuePin;
+use glintdiff_core::review_queue::QueueItemKey;
+use glintdiff_core::review_queue::run::{LocalRequest, QueueRequest};
 use glintdiff_core::review_threads::{
     self, CommentFilter, CommentItem, CommentKey, PlacedThread, ShownThread, ThreadFolds,
     ThreadPlace,
@@ -58,6 +60,7 @@ use glintdiff_core::{
 
 use crate::links::LinkState;
 use crate::preview::{ImageKey, PictureSide, PreparedImage, PreviewState};
+use crate::queue_view::{QueueEffect, QueueMsg, QueuePanel};
 use crate::settings::{LabelCursor, PatternRequest, SettingsOverlayState, SettingsSection};
 use crate::symbols_view::SymbolFilterMsg;
 use crate::theme::{ColorSupport, TuiTheme};
@@ -481,7 +484,12 @@ pub enum Overlay {
         error: Option<String>,
         /// The pull request being fetched. The prompt waits for it and `Esc` cancels.
         fetching: Option<String>,
+        /// The other repository the pull request is fetched in, when it was opened from the
+        /// Review Queue: the review that opens is of that repository.
+        repository: Option<PathBuf>,
     },
+    /// The Review Queue (`Q`). Its state is [`AppModel::queue`], which outlives the overlay.
+    ReviewQueue,
     /// The report of a crash of an earlier run (`!`), scrolled by `scroll` lines.
     CrashReport {
         scroll: usize,
@@ -602,18 +610,35 @@ pub enum Effect {
     DismissProposal {
         id: i64,
     },
-    /// Look a pull request up and fetch it in the background.
+    /// Look a pull request up and fetch it in the background, in `repository` when it is
+    /// another repository than the one open.
     OpenPullRequest {
         reference: PullRequestRef,
+        repository: Option<PathBuf>,
     },
     /// Stop the fetch started by [`Effect::OpenPullRequest`].
     CancelOpenPullRequest,
     /// Leave this review for another one: a fetched pull request, or back to the checked-out
-    /// branch. `notice` is shown in the status line of the review that opens.
+    /// branch. `notice` is shown in the status line of the review that opens. With
+    /// `repository`, the review that opens is of that repository.
     SwitchReview {
         target: DiffTarget,
         notice: Option<String>,
+        repository: Option<PathBuf>,
     },
+    /// Start a Review Queue run that asks the hosts, dropping the one on its way.
+    StartQueueRun(QueueRequest),
+    /// Start the local join of the rows the Review Queue holds: no network.
+    StartQueueLocal(LocalRequest),
+    /// Keep the Review Queue's listings in its snapshot file.
+    SaveQueueSnapshot,
+    /// Look for the clone of a queue row's repository among the known repositories.
+    FindQueueRepository(QueueItemKey),
+    /// Drop the Review Queue's runs: the overlay was left.
+    StopQueueRuns,
+    /// Turn the Review Queue on in the settings file, read again first; the outcome comes
+    /// back as [`Msg::QueueTurnedOn`].
+    TurnQueueOn,
     Quit,
 }
 
@@ -754,6 +779,9 @@ pub struct AppModel {
     pub links: LinkState,
     /// What the last frame drew where, for the mouse.
     pub hits: crate::mouse::HitMap,
+    /// The Review Queue: its listings, the view and filter shown, and what is looked up. It
+    /// is carried over when the app switches to another review or repository.
+    pub queue: QueuePanel,
 }
 
 /// A row of the PR & Jira tab the cursor can rest on, in display order.
@@ -1133,6 +1161,12 @@ impl AppModel {
                 {
                     let _ = glintdiff_core::recent::RecentRepositories::clear(file);
                 }
+                // The queue is off: the listings it kept are not kept any more.
+                if !config.review_queue.enabled
+                    && let Some(file) = self.config_paths.review_queue_file()
+                {
+                    let _ = glintdiff_core::review_queue::ReviewQueue::delete(file);
+                }
                 saved.message()
             }
             Err(e) => format!("Failed to save settings: {e}"),
@@ -1250,6 +1284,7 @@ impl AppModel {
             .or_else(|| label_warnings.into_iter().next())
             .or_else(|| review_queue_startup_warnings(&config).into_iter().next());
 
+        let config_review_queue = config.review_queue.clone();
         let mut model = Self {
             inspector_open: config.ui.inspector_open,
             diff_opts: DiffOptions {
@@ -1336,6 +1371,7 @@ impl AppModel {
             terminal_dark,
             links: LinkState::default(),
             hits: crate::mouse::HitMap::default(),
+            queue: QueuePanel::new(Default::default(), &config_review_queue),
             nav_wheel_anchor: None,
             nav_viewport: 0,
             diff_viewport: 0,
@@ -2295,6 +2331,26 @@ impl AppModel {
         found.unwrap_or((DiffSide::New, None, None))
     }
 
+    /// What switching to another repository would lose: text typed and not sent, and an answer
+    /// still being written. One line each, in the words of the desktop app's question. Only
+    /// the queue opens another repository, and a composer is never open under it, so what is
+    /// left is the reply to a GitHub thread put aside unsent and the assistant's answer.
+    pub fn unsaved_drafts(&self) -> Vec<&'static str> {
+        let mut drafts = Vec::new();
+        let kept_reply = self.external.pull_request.as_ref().is_some_and(|pr| {
+            pr.threads
+                .iter()
+                .any(|thread| self.thread_actions.kept_reply(&thread.id).is_some())
+        });
+        if kept_reply {
+            drafts.push("The reply to a GitHub thread you are writing");
+        }
+        if self.assistant.busy {
+            drafts.push("The answer the assistant is still writing");
+        }
+        drafts
+    }
+
     /// Closes the composer once the edit of `comment_id` has been stored. The composer stays
     /// open while the edit is on its way, so one that is refused keeps its text.
     pub fn close_comment_editor(&mut self, comment_id: i64) {
@@ -2744,6 +2800,13 @@ pub enum Msg {
     OpenAssistantPrompt,
     /// Ask for a pull request to review (`#`).
     OpenPullRequestPrompt,
+    /// Show the Review Queue (`Q`).
+    OpenReviewQueue,
+    /// A key, a click or a run's event for the Review Queue.
+    Queue(QueueMsg),
+    /// The settings file was asked to turn the Review Queue on: the sentence the save
+    /// reports, or why the queue stays off (the file could not be read or written).
+    QueueTurnedOn(Result<String, String>),
     /// The background lookup and fetch of a pull request finished.
     PullRequestOpened(Box<Result<OpenedPullRequest, String>>),
     AssistantCancel,
@@ -2918,24 +2981,43 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::Click { column, row } => return crate::mouse::click(model, column, row),
         Msg::Wheel { column, row, down } => return crate::mouse::wheel(model, column, row, down),
+        Msg::Queue(queue_msg) => return queue_update(model, queue_msg),
+        // A settings file that could not be read is not overwritten, and the queue stays off.
+        Msg::QueueTurnedOn(Err(sentence)) => {
+            model.queue.notice = Some(sentence);
+            return effects;
+        }
+        Msg::QueueTurnedOn(Ok(saved)) => {
+            model.status_message = Some(saved);
+            model.config.review_queue.enabled = true;
+            model.queue.configure(&model.config.review_queue);
+            if model.overlay == Overlay::ReviewQueue {
+                let shown = model.queue.shown(&model.config.review_queue);
+                for effect in shown {
+                    apply_queue_effect(model, effect, &mut effects);
+                }
+            }
+            return effects;
+        }
         Msg::PullRequestOpened(outcome) => {
             match *outcome {
                 Ok(opened) => {
                     // Only a fetch the prompt still waits for switches the review. One that
                     // was stopped after it had finished its network part has no say any more.
-                    if !matches!(
-                        model.overlay,
-                        Overlay::OpenPullRequest {
-                            fetching: Some(_),
-                            ..
-                        }
-                    ) {
+                    let Overlay::OpenPullRequest {
+                        fetching: Some(_),
+                        repository,
+                        ..
+                    } = &model.overlay
+                    else {
                         return effects;
-                    }
+                    };
+                    let repository = repository.clone();
                     model.overlay = Overlay::None;
                     effects.push(Effect::SwitchReview {
                         notice: Some(opened.summary()),
                         target: opened.target,
+                        repository,
                     });
                 }
                 Err(message) => match &mut model.overlay {
@@ -4184,7 +4266,15 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 input,
                 error: None,
                 fetching: None,
+                repository: None,
             };
+        }
+        Msg::OpenReviewQueue => {
+            model.overlay = Overlay::ReviewQueue;
+            let shown = model.queue.shown(&model.config.review_queue);
+            for effect in shown {
+                apply_queue_effect(model, effect, &mut effects);
+            }
         }
         // On the list of the AST Symbols tab `/` filters that list instead.
         Msg::OpenFuzzyJump if model.symbol_list_focused() => {
@@ -4396,6 +4486,88 @@ fn show_inspector_tab(model: &mut AppModel, tab: InspectorTab) {
     }
 }
 
+/// Answers a message of the Review Queue. Its events and the clone it looked up arrive also
+/// while the overlay is closed: they change only the queue's state.
+fn queue_update(model: &mut AppModel, msg: QueueMsg) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    let shown = model.overlay == Overlay::ReviewQueue;
+    // Keys and clicks mean something only while the queue is shown.
+    if !shown && !matches!(msg, QueueMsg::Event { .. } | QueueMsg::Found { .. }) {
+        return effects;
+    }
+    let queue_effects = model.queue.handle(msg, &model.config.review_queue);
+    for effect in queue_effects {
+        apply_queue_effect(model, effect, &mut effects);
+    }
+    effects
+}
+
+/// Carries out what the queue asked for: the runs, the snapshot and the lookup become effects
+/// for the runtime, opening a row goes through the open-pull-request path.
+fn apply_queue_effect(model: &mut AppModel, effect: QueueEffect, effects: &mut Vec<Effect>) {
+    match effect {
+        QueueEffect::StartRun(request) => effects.push(Effect::StartQueueRun(request)),
+        QueueEffect::StartLocal(request) => effects.push(Effect::StartQueueLocal(request)),
+        QueueEffect::SaveSnapshot => effects.push(Effect::SaveQueueSnapshot),
+        QueueEffect::FindRepository(key) => effects.push(Effect::FindQueueRepository(key)),
+        // On only once the settings file says so: see `Msg::QueueTurnedOn`.
+        QueueEffect::TurnOn => effects.push(Effect::TurnQueueOn),
+        QueueEffect::Close => {
+            model.overlay = Overlay::None;
+            leave_queue(model, effects);
+        }
+        QueueEffect::Open {
+            key,
+            clone,
+            confirmed,
+        } => open_queue_row(model, key, clone, confirmed, effects),
+    }
+}
+
+/// The queue is no longer shown: its runs stop, and what they listed is kept.
+fn leave_queue(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    model.queue.looking_up = None;
+    model.queue.confirm = None;
+    model.queue.queue.cancel_refresh();
+    effects.push(Effect::StopQueueRuns);
+    if std::mem::take(&mut model.queue.snapshot_dirty) {
+        effects.push(Effect::SaveQueueSnapshot);
+    }
+}
+
+/// Opens the pull request of a queue row found in `clone`. In the repository open, that is the
+/// "Open pull request" prompt's path; in another repository the pull request is fetched there
+/// and the app switches to it, after asking when text of this review would be lost.
+fn open_queue_row(
+    model: &mut AppModel,
+    key: QueueItemKey,
+    clone: PathBuf,
+    confirmed: bool,
+    effects: &mut Vec<Effect>,
+) {
+    let elsewhere = clone != model.context.workdir;
+    if elsewhere && !confirmed {
+        let drafts = model.unsaved_drafts();
+        if !drafts.is_empty() {
+            model.queue.ask_before_open(key, clone, drafts);
+            return;
+        }
+    }
+    leave_queue(model, effects);
+    let reference = key.reference();
+    let repository = elsewhere.then_some(clone);
+    model.overlay = Overlay::OpenPullRequest {
+        input: reference.to_string(),
+        error: None,
+        fetching: Some(reference.to_string()),
+        repository: repository.clone(),
+    };
+    effects.push(Effect::OpenPullRequest {
+        reference,
+        repository,
+    });
+}
+
 fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     let mut effects = Vec::new();
     if matches!(model.overlay, Overlay::CrashReport { .. }) {
@@ -4403,6 +4575,20 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     }
     match &mut model.overlay {
         Overlay::None | Overlay::CrashReport { .. } => {}
+        // Its keys arrive as `Msg::Queue`; these are the generic ones of a dialog: the wheel,
+        // and the text of the footer a click presses.
+        Overlay::ReviewQueue => {
+            let queue_msg = match msg {
+                Msg::MoveDown => QueueMsg::MoveDown,
+                Msg::MoveUp => QueueMsg::MoveUp,
+                Msg::OverlayConfirm | Msg::SelectOrActivate => QueueMsg::Activate,
+                Msg::OverlayCancel | Msg::Quit => QueueMsg::Close,
+                Msg::OverlayTab => QueueMsg::NextView,
+                Msg::OverlayBackTab => QueueMsg::PrevView,
+                _ => return effects,
+            };
+            return queue_update(model, queue_msg);
+        }
         Overlay::Help => match msg {
             Msg::OverlayCancel | Msg::ToggleHelp | Msg::Quit | Msg::OverlayConfirm => {
                 model.overlay = Overlay::None;
@@ -4427,6 +4613,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         effects.push(Effect::SwitchReview {
                             target,
                             notice: None,
+                            repository: None,
                         });
                     } else {
                         model.target = target;
@@ -5021,8 +5208,20 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         if model.config.diff.preview != saved.diff.preview {
                             model.preview.modes = saved.diff.preview;
                         }
+                        let queue_was_on = model.config.review_queue.enabled;
                         model.config = saved.clone();
                         model.comment_labels = model.config.comments.labels();
+                        if queue_was_on && !model.config.review_queue.enabled {
+                            // Turned off: the runs stop and the listings go; saving deletes
+                            // the snapshot.
+                            effects.push(Effect::StopQueueRuns);
+                            let clock = model.queue.clock;
+                            model.queue =
+                                QueuePanel::new(Default::default(), &model.config.review_queue);
+                            model.queue.clock = clock;
+                        } else {
+                            model.queue.configure(&model.config.review_queue);
+                        }
                         model.apply_settings_preview(&saved, &mut effects);
                         model.status_message = Some("Saving settings...".to_string());
                         effects.push(Effect::SaveConfig(Box::new(saved)));
@@ -5037,6 +5236,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             input,
             error,
             fetching,
+            repository,
         } => {
             if fetching.is_some() {
                 // Nothing to type while it is being fetched; Esc stops it.
@@ -5049,19 +5249,26 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             match msg {
                 Msg::OverlayCancel => model.overlay = Overlay::None,
+                // What is typed is a pull request of the repository open, not the one the
+                // queue had found.
                 Msg::OverlayChar(ch) => {
                     input.push(ch);
                     *error = None;
+                    *repository = None;
                 }
                 Msg::OverlayBackspace => {
                     input.pop();
                     *error = None;
+                    *repository = None;
                 }
                 Msg::OverlayConfirm => match input.parse::<PullRequestRef>() {
                     Ok(reference) => {
                         *error = None;
                         *fetching = Some(reference.to_string());
-                        effects.push(Effect::OpenPullRequest { reference });
+                        effects.push(Effect::OpenPullRequest {
+                            reference,
+                            repository: repository.clone(),
+                        });
                     }
                     Err(e) => *error = Some(e.to_string()),
                 },
