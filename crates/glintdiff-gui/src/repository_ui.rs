@@ -763,6 +763,8 @@ impl AppState {
         // names a row of the new one.
         next.rows = self.rows.continued();
         next.start = std::mem::take(&mut self.start);
+        // The Review Queue belongs to the window, not to a review.
+        next.queue = std::mem::take(&mut self.queue);
         // The notice about an earlier crash is about the app, not the review: it stays, and so
         // does a check that has not answered yet.
         next.crash = std::mem::take(&mut self.crash);

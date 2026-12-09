@@ -238,6 +238,7 @@ impl AppState {
             worker.set_notify(waker.clone());
         }
         self.set_start_waker(waker.clone());
+        self.set_queue_waker(waker.clone());
         self.set_crash_waker(waker.clone());
         // Kept for the worker of a repository that is opened later, and for the threads
         // that look at the repositories of the start page.

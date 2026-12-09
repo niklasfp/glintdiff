@@ -1,6 +1,6 @@
 //! The start page: what the window shows while no repository is open. Open Repository, Open
-//! Pull Request and the repositories opened before, each with what can be said about it
-//! without opening its review.
+//! Pull Request, the Review Queue (`review_queue_ui.rs`) and the repositories opened before,
+//! each with what can be said about it without opening its review.
 //!
 //! The list and what is said about a repository are `glintdiff_core::recent`; this module
 //! holds the page's state and lays it out with Rune.
@@ -10,8 +10,9 @@
 //!   such line.
 //! - **Nothing is read on the UI thread and nothing is fetched.** The repositories are looked
 //!   at on a thread of their own (`GlanceRun`), read-only, and a row is laid out with room
-//!   for what arrives, so no row moves when it does. Only Open Pull Request uses the network,
-//!   and only once the reviewer has asked for a pull request.
+//!   for what arrives, so no row moves when it does. Only Open Pull Request and the Review
+//!   Queue use the network: the first once the reviewer has asked for a pull request, the
+//!   second once the reviewer has turned it on.
 //! - **The list is the window's.** A headless render and a test never read or write the list
 //!   of whoever runs them: a state keeps one only after [`AppState::with_recent_repositories`].
 
@@ -29,6 +30,9 @@ use rune_kit::Kit;
 
 use crate::focus_ui::Move;
 use crate::repository_ui::{OPEN_REPOSITORY_KEY_LABEL, PALETTE_KEY_LABEL, SETTINGS_KEY_LABEL};
+use crate::review_queue_ui::{
+    QUEUE_FILTER_KEY, QUEUE_SECTION_KEY, queue_row_key, render_queue_off, render_queue_section,
+};
 use crate::theme::GuiTheme;
 use crate::{AppState, OPEN_PR_INPUT_KEY, PALETTE_INPUT_KEY};
 
@@ -63,6 +67,8 @@ pub fn recent_remove_key(index: usize) -> String {
 pub enum StartRow {
     OpenRepository,
     OpenPullRequest,
+    /// A pull request of the Review Queue, by its place among the rows of the chosen view.
+    Queue(usize),
     /// A repository of the list, by its place in it.
     Recent(usize),
 }
@@ -80,7 +86,7 @@ pub struct StartUi {
     /// The thread that looks at them, while it has not answered for all.
     run: Option<GlanceRun>,
     /// The row the cursor is on, as its place among [`AppState::start_rows`].
-    cursor: usize,
+    pub(crate) cursor: usize,
 }
 
 impl StartUi {
@@ -325,6 +331,7 @@ impl AppState {
         }
         self.start_page_open = false;
         self.start.run = None;
+        self.stop_review_queue();
         if self.workspace.is_some() {
             let pane = self.focused_pane();
             self.pending_focus = Some(self.pane_element_key(pane));
@@ -336,6 +343,7 @@ impl AppState {
     /// render, a test) has them when this returns.
     pub(crate) fn show_start_page(&mut self) {
         self.reload_recents();
+        self.review_queue_home_shown();
         let paths = self.start.list.paths();
         if paths.is_empty() {
             self.start.run = None;
@@ -409,6 +417,8 @@ impl AppState {
         self.start.glances.clear();
         self.start.list = RecentRepositories::default();
         self.nav_values_changed();
+        // The scenes of the page show the queue as a first start has it: off.
+        self.review_queue_scene(false, |_| {});
         if !recent {
             return;
         }
@@ -467,8 +477,23 @@ impl AppState {
     /// What the cursor can rest on, from the top of the page.
     pub fn start_rows(&self) -> Vec<StartRow> {
         let mut rows = vec![StartRow::OpenRepository, StartRow::OpenPullRequest];
+        if self.review_queue_enabled() {
+            rows.extend((0..self.queue.rows().len()).map(StartRow::Queue));
+        }
         rows.extend((0..self.start.list.entries().len()).map(StartRow::Recent));
         rows
+    }
+
+    /// The palette's "Review Queue": Home, with the cursor on the queue.
+    pub fn show_review_queue(&mut self) {
+        if self.workspace.is_some() && !self.start_page_open {
+            self.toggle_start_page();
+        }
+        if !self.shows_start_page() {
+            return;
+        }
+        self.set_start_cursor(StartRow::Queue(0));
+        self.pending_focus = Some(START_PAGE_KEY);
     }
 
     /// The row the cursor is on.
@@ -494,11 +519,19 @@ impl AppState {
             Move::Bottom | Move::PageDown | Move::HalfPageDown => last,
             Move::Activate => at,
         };
+        self.scroll_start_cursor_into_view(tx);
+    }
+
+    fn scroll_start_cursor_into_view(&self, tx: &mut Tx) {
         match self.start_cursor() {
             StartRow::Recent(index) => tx.scroll_into_view(recent_row_key(index)),
             StartRow::OpenRepository | StartRow::OpenPullRequest => {
                 tx.scroll_into_view(START_OPEN_REPOSITORY_KEY);
             }
+            StartRow::Queue(index) => match self.queue_row_at(index) {
+                Some(shown) => tx.scroll_into_view(queue_row_key(&shown.row.item.key)),
+                None => tx.scroll_into_view(QUEUE_SECTION_KEY),
+            },
         }
     }
 
@@ -506,6 +539,11 @@ impl AppState {
         match row {
             StartRow::OpenRepository => self.choose_repository(),
             StartRow::OpenPullRequest => self.open_pull_request_prompt(),
+            StartRow::Queue(index) => {
+                if let Some(key) = self.queue_row_at(index).map(|r| r.row.item.key.clone()) {
+                    self.open_review_queue_row(&key);
+                }
+            }
             StartRow::Recent(index) => {
                 if let Some(path) = self
                     .recent_repositories()
@@ -521,7 +559,8 @@ impl AppState {
 
 /// Keys of the start page: `j` / `k` and the arrows move the cursor (`Tab` too), `Enter`
 /// opens what it is on, `x` takes a repository out of the list, `o` opens a repository and
-/// `#` a pull request.
+/// `#` a pull request. While the Review Queue is on, `r` refreshes it, `[` and `]` choose the
+/// view before or after, and `f` goes to its filter line.
 pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.mods.alt || e.mods.cmd || e.mods.ctrl {
         return false;
@@ -567,6 +606,18 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 focus_prompt(s, tx);
             }
             "T" => s.cycle_theme(true),
+            "r" if s.review_queue_enabled() => s.refresh_review_queue(),
+            "[" | "]" if s.review_queue_enabled() => {
+                s.step_review_queue_view(t == "]");
+                if matches!(s.start_cursor(), StartRow::Queue(_)) {
+                    s.set_start_cursor(StartRow::Queue(0));
+                }
+                s.scroll_start_cursor_into_view(tx);
+            }
+            "f" if s.review_queue_enabled() => {
+                tx.focus_when_shown(QUEUE_FILTER_KEY, false);
+                s.pending_focus = None;
+            }
             "/" => {
                 s.open_palette();
                 tx.focus_when_shown(PALETTE_INPUT_KEY, false);
@@ -745,6 +796,12 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     page = page.child(actions);
 
+    page = page.child(if s.review_queue_enabled() {
+        render_queue_section(s, cursor, theme, kit)
+    } else {
+        render_queue_off(s, theme, kit)
+    });
+
     let recents = s.recent_repositories();
     let mut heading = row().w_full().gap(8.0).center_y().child(
         text("RECENT REPOSITORIES")
@@ -790,15 +847,20 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     }
     page = page.child(list);
 
+    let queue_keys = if s.review_queue_enabled() {
+        "r refresh · [ ] views · f filter · "
+    } else {
+        ""
+    };
     let hints = if s.start_page_open {
         format!(
             "Esc back to review · ↑ ↓ move · Enter open · x remove from the list · \
-             {PALETTE_KEY_LABEL} commands · {SETTINGS_KEY_LABEL} settings"
+             {queue_keys}{PALETTE_KEY_LABEL} commands · {SETTINGS_KEY_LABEL} settings"
         )
     } else {
         format!(
-            "↑ ↓ move · Enter open · x remove from the list · {PALETTE_KEY_LABEL} \
-             commands · {SETTINGS_KEY_LABEL} settings"
+            "↑ ↓ move · Enter open · x remove from the list · {queue_keys}\
+             {PALETTE_KEY_LABEL} commands · {SETTINGS_KEY_LABEL} settings"
         )
     };
     let mut hints_col = col()

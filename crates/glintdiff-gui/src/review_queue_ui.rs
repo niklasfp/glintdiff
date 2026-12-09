@@ -1,0 +1,1493 @@
+//! The Review Queue on Home: the pull requests that wait for the reviewer, across their
+//! repositories, in view tabs with counts, a filter line, and rows that open through the
+//! "Open pull request" flow.
+//!
+//! Everything the section shows comes from `glintdiff_core::review_queue`: the rows and their
+//! order ([`ReviewQueue::rows`]), the counts, the status line, the words of a row
+//! (`review_queue::text`) and the views ([`ReviewQueueConfig::usable_views`]). This module
+//! holds what the window adds: which view and filter are chosen, the runs on their way, and
+//! the layout.
+//!
+//! - **Off until asked.** While `[review_queue] enabled` is off, Home shows a card that says
+//!   what turning it on does, and nothing is read or fetched.
+//! - **Nothing blocks a frame.** The snapshot is read, the hosts are asked and the clones are
+//!   looked at on threads of their own ([`ReviewQueueRun`]); a frame draws what has arrived.
+//!   A state that waits for its answers (a headless render, a test) has them when the call
+//!   that started them returns.
+//! - **A run belongs to Home.** Showing Home asks for what the chosen view needs, once it is
+//!   stale; leaving Home drops the run on its way and tells the queue so
+//!   ([`ReviewQueue::cancel_refresh`]).
+//! - **The queue is the window's.** A headless render and a test never read or write the
+//!   snapshot of whoever runs them, and never ask a host: a state does either only after
+//!   [`AppState::with_review_queue`] or [`AppState::with_review_queue_providers`].
+//!
+//! [`ReviewQueueConfig::usable_views`]: glintdiff_core::config::ReviewQueueConfig::usable_views
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use glintdiff_core::config::AppConfig;
+use glintdiff_core::providers::github_queue::queue_providers;
+use glintdiff_core::review_queue::local::LocalScan;
+use glintdiff_core::review_queue::query::ViewQuery;
+use glintdiff_core::review_queue::run::{ProviderSlots, QueueEvent, QueueRequest, ReviewQueueRun};
+use glintdiff_core::review_queue::text::{
+    ci_badge, clipped_line, local_line, one_line, size_text, threads_text, why_text,
+};
+use glintdiff_core::review_queue::{QueueItemKey, QueueRow, QueueView, ReviewQueue};
+use glintdiff_core::worker::WorkerNotify;
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{Kit, TextInput};
+
+use crate::AppState;
+use crate::start_ui::{START_PAGE_KEY, StartRow};
+use crate::theme::GuiTheme;
+
+/// Rune key of the Review Queue section on Home.
+pub const QUEUE_SECTION_KEY: &str = "start-queue";
+/// Rune key of the card Home shows while the queue is off.
+pub const QUEUE_OFF_KEY: &str = "start-queue-off";
+/// Rune key of the card's button that turns the queue on.
+pub const QUEUE_TURN_ON_KEY: &str = "start-queue-turn-on";
+/// Rune key of the filter line's text field.
+pub const QUEUE_FILTER_KEY: &str = "start-queue-filter";
+/// Rune key of what the filter line says when what was typed does not parse.
+pub const QUEUE_FILTER_ERROR_KEY: &str = "start-queue-filter-error";
+/// Rune key of the refresh button.
+pub const QUEUE_REFRESH_KEY: &str = "start-queue-refresh";
+/// Rune key of the status line.
+pub const QUEUE_STATUS_KEY: &str = "start-queue-status";
+/// Rune key of the scroll view the rows are in.
+pub const QUEUE_SCROLL_KEY: &str = "start-queue-scroll";
+/// Rune key of the list of rows, built by index.
+pub const QUEUE_ROWS_KEY: &str = "start-queue-rows";
+/// Rune key of what the section says in place of rows.
+pub const QUEUE_EMPTY_KEY: &str = "start-queue-empty";
+
+/// How many rows the list shows before it scrolls.
+const VISIBLE_ROWS: usize = 6;
+
+/// Rune key of the tab of the view at `index`.
+pub fn queue_view_key(index: usize) -> String {
+    format!("start-queue-view-{index}")
+}
+
+/// Rune key of the sentence of the account error at `index`.
+pub fn queue_error_key(index: usize) -> String {
+    format!("start-queue-error-{index}")
+}
+
+/// Rune key of the row of the pull request `key`.
+pub fn queue_row_key(key: &QueueItemKey) -> String {
+    format!(
+        "start-queue-row-{}-{}-{}",
+        key.host.to_ascii_lowercase(),
+        key.repo_path,
+        key.number
+    )
+}
+
+/// Rune key of the suggestion at `index` in the "Open pull request" prompt.
+pub fn queue_suggestion_key(index: usize) -> String {
+    format!("open-pr-suggestion-{index}")
+}
+
+/// Builds the providers of a run, one per host. Called on the run's thread: building one may
+/// run a program (`gh auth token`).
+pub type QueueProviders = Arc<dyn Fn(&AppConfig) -> ProviderSlots + Send + Sync>;
+
+/// A row as the section draws it: the row, whether the view could not tell whether it
+/// belongs, and the login of the account it was listed for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownRow {
+    pub row: QueueRow,
+    pub uncertain: bool,
+    pub viewer: String,
+}
+
+/// The Review Queue of the window.
+#[derive(Default)]
+pub struct QueueUi {
+    /// Builds the providers of a run. `None`: this state never asks a host (see the module
+    /// documentation).
+    providers: Option<QueueProviders>,
+    /// Where the snapshot is kept: a window's only.
+    snapshot_file: Option<PathBuf>,
+    pub(crate) queue: ReviewQueue,
+    /// The snapshot was read, or there is none to read.
+    loaded: bool,
+    /// The snapshot being read on a thread of its own.
+    loading: Option<mpsc::Receiver<ReviewQueue>>,
+    /// The run that asks the hosts, while it has not finished.
+    run: Option<ReviewQueueRun>,
+    /// The local join of the rows the queue holds, while it has not finished.
+    local_run: Option<ReviewQueueRun>,
+    /// The views the tabs show, with their parsed queries.
+    views: Vec<(QueueView, ViewQuery)>,
+    /// The view the tabs have chosen, as its place among them.
+    view: usize,
+    /// The filter line.
+    pub filter: rune::TextEdit,
+    /// The text the filter was last read from.
+    filter_text: String,
+    /// The filter last typed that parses; `None` while the line is empty.
+    filter_query: Option<ViewQuery>,
+    /// Why what is typed now does not parse: the rows keep the last filter that did.
+    pub(crate) filter_error: Option<String>,
+    /// The rows of the chosen view under the filter, worked out when they change.
+    shown: Vec<ShownRow>,
+    /// The rows of the first view that the "Open pull request" prompt suggests.
+    suggestions: Vec<ShownRow>,
+    /// The prompt's text the suggestions were worked out for.
+    suggest_text: Option<String>,
+    /// Counts the times the rows were worked out, for the list's version.
+    revision: u64,
+    /// How many runs that ask the hosts were started.
+    pub(crate) runs_started: usize,
+}
+
+impl QueueUi {
+    /// The rows of the chosen view, in order.
+    pub fn rows(&self) -> &[ShownRow] {
+        &self.shown
+    }
+
+    /// The views of the tabs.
+    pub fn views(&self) -> &[(QueueView, ViewQuery)] {
+        &self.views
+    }
+
+    /// The chosen view, as its place among the tabs.
+    pub fn view_index(&self) -> usize {
+        self.view.min(self.views.len().saturating_sub(1))
+    }
+
+    /// The suggestions of the "Open pull request" prompt.
+    pub fn suggestions(&self) -> &[ShownRow] {
+        &self.suggestions
+    }
+
+    /// Whether a run that asks the hosts is on its way.
+    pub fn is_running(&self) -> bool {
+        self.run.is_some()
+    }
+
+    fn chosen(&self) -> Option<&ViewQuery> {
+        self.views.get(self.view_index()).map(|(_, query)| query)
+    }
+}
+
+impl AppState {
+    // ----- Setup --------------------------------------------------------------------------
+
+    /// For a start that opens a window: the queue is read from its snapshot and asked of the
+    /// hosts once it is on. While it is off any snapshot left behind is deleted, so titles
+    /// of pull requests are not kept on disk.
+    pub fn with_review_queue(mut self) -> Self {
+        self.queue.providers = Some(Arc::new(queue_providers));
+        self.queue.snapshot_file = self.config_paths.review_queue_file().map(PathBuf::from);
+        if !self.app_config.review_queue.enabled
+            && let Some(file) = &self.queue.snapshot_file
+        {
+            let _ = ReviewQueue::delete(file);
+        }
+        if self.shows_start_page() {
+            self.review_queue_home_shown();
+        }
+        self
+    }
+
+    /// For tests: the queue asks `providers` instead of the hosts, and keeps no snapshot.
+    pub fn with_review_queue_providers(mut self, providers: QueueProviders) -> Self {
+        self.queue.providers = Some(providers);
+        self.queue.snapshot_file = None;
+        if self.shows_start_page() {
+            self.review_queue_home_shown();
+        }
+        self
+    }
+
+    /// Whether the queue is turned on.
+    pub fn review_queue_enabled(&self) -> bool {
+        self.app_config.review_queue.enabled
+    }
+
+    /// Reads the views from the settings again: they may have changed.
+    pub(crate) fn sync_queue_views(&mut self) {
+        let views = self.app_config.review_queue.usable_views();
+        if views == self.queue.views {
+            return;
+        }
+        let keep: Vec<&ViewQuery> = views.iter().map(|(_, query)| query).collect();
+        self.queue.queue.retain_views(&keep);
+        self.queue.views = views;
+        self.queue.view = self.queue.view_index();
+        self.queue_rows_changed();
+    }
+
+    /// Attaches the window waker to runs that started before `setup`.
+    pub(crate) fn set_queue_waker(&self, waker: WorkerNotify) {
+        for run in [&self.queue.run, &self.queue.local_run]
+            .into_iter()
+            .flatten()
+        {
+            run.set_notify(waker.clone());
+        }
+    }
+
+    // ----- Home ---------------------------------------------------------------------------
+
+    /// Home came on screen: the snapshot is read once, the rows are looked up in the clones,
+    /// and the chosen view is fetched when it is stale.
+    pub(crate) fn review_queue_home_shown(&mut self) {
+        self.sync_queue_views();
+        if !self.review_queue_enabled() || self.queue.providers.is_none() {
+            return;
+        }
+        if !self.queue.loaded {
+            self.load_queue_snapshot();
+            return;
+        }
+        self.start_queue_local();
+        self.refresh_review_queue_view(false);
+    }
+
+    /// Reads the snapshot on a thread of its own. The refresh waits for it, because whether
+    /// a view is stale depends on what it holds.
+    fn load_queue_snapshot(&mut self) {
+        if self.queue.loading.is_some() {
+            return;
+        }
+        let Some(file) = self.queue.snapshot_file.clone() else {
+            self.queue_snapshot_loaded(ReviewQueue::default());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let waker = self.repository.waker();
+        let spawned = std::thread::Builder::new()
+            .name("glintdiff-review-queue-snapshot".to_string())
+            .spawn(move || {
+                let _ = tx.send(ReviewQueue::load(&file));
+                if let Some(waker) = waker {
+                    waker();
+                }
+            });
+        if spawned.is_err() {
+            self.queue_snapshot_loaded(ReviewQueue::default());
+            return;
+        }
+        if self.background.waits() {
+            let queue = rx.recv().unwrap_or_default();
+            self.queue_snapshot_loaded(queue);
+        } else {
+            self.queue.loading = Some(rx);
+        }
+    }
+
+    fn queue_snapshot_loaded(&mut self, queue: ReviewQueue) {
+        self.queue.loading = None;
+        self.queue.loaded = true;
+        self.queue.queue = queue;
+        let views: Vec<&ViewQuery> = self.queue.views.iter().map(|(_, query)| query).collect();
+        self.queue.queue.retain_views(&views);
+        self.queue_rows_changed();
+        if self.shows_start_page() && self.review_queue_enabled() {
+            self.start_queue_local();
+            self.refresh_review_queue_view(false);
+        }
+    }
+
+    /// What the local join looks at: the open repository, then the ones opened before.
+    fn queue_scan(&self) -> LocalScan {
+        let mut repositories: Vec<PathBuf> = Vec::new();
+        if let Some(ws) = &self.workspace {
+            repositories.push(ws.git.workdir().to_path_buf());
+        }
+        for recent in self.recent_repositories() {
+            if !repositories.contains(&recent.path) {
+                repositories.push(recent.path.clone());
+            }
+        }
+        LocalScan {
+            repositories,
+            host_override: self.app_config.github.host.clone(),
+        }
+    }
+
+    /// Looks the rows the queue holds up in the clones, with no network: a review opened
+    /// since they were listed shows its progress.
+    fn start_queue_local(&mut self) {
+        let Some(request) = self.queue.queue.local_request() else {
+            return;
+        };
+        let seq = request.seq;
+        let run = ReviewQueueRun::start_local(request, self.queue_scan(), self.repository.waker());
+        if self.background.waits() {
+            self.apply_queue_events(seq, run.wait());
+        } else {
+            self.queue.local_run = Some(run);
+        }
+    }
+
+    /// Asks for what the chosen view needs: when it is stale, or always with `force`.
+    pub(crate) fn refresh_review_queue_view(&mut self, force: bool) {
+        if !self.review_queue_enabled() || self.queue.providers.is_none() || !self.queue.loaded {
+            return;
+        }
+        let Some(view) = self.queue.chosen().cloned() else {
+            return;
+        };
+        let minutes = u64::from(self.app_config.review_queue.refresh_after_minutes);
+        let refresh_after = Duration::from_secs(minutes.saturating_mul(60));
+        let now = self.clock.now();
+        if let Some(request) = self
+            .queue
+            .queue
+            .refresh_request(&view, now, refresh_after, force)
+        {
+            self.start_queue_run(request);
+        }
+        self.queue_rows_changed();
+    }
+
+    /// `r` and the refresh button: asks the hosts again, whether or not the view is stale.
+    /// A run on its way is dropped for the new one.
+    pub fn refresh_review_queue(&mut self) {
+        if !self.review_queue_enabled() {
+            return;
+        }
+        self.refresh_review_queue_view(true);
+    }
+
+    fn start_queue_run(&mut self, request: QueueRequest) {
+        let Some(providers) = self.queue.providers.clone() else {
+            return;
+        };
+        let seq = request.seq;
+        let config = self.app_config.clone();
+        // The run it replaces is dropped: its events are not applied any more.
+        self.queue.run = None;
+        let run = ReviewQueueRun::start(
+            request,
+            move || providers(&config),
+            self.queue_scan(),
+            self.repository.waker(),
+        );
+        self.queue.runs_started += 1;
+        if self.background.waits() {
+            self.apply_queue_events(seq, run.wait());
+            self.save_queue_snapshot();
+        } else {
+            self.queue.run = Some(run);
+        }
+    }
+
+    /// The `seq` of the run that asks the hosts, while one is on its way.
+    #[cfg(test)]
+    pub(crate) fn queue_run_seq(&self) -> Option<u64> {
+        self.queue.run.as_ref().map(ReviewQueueRun::seq)
+    }
+
+    /// Applies `events` of the run with `seq`. Returns whether anything shown changed.
+    pub(crate) fn apply_queue_events(&mut self, seq: u64, events: Vec<QueueEvent>) -> bool {
+        let now = self.clock.now();
+        let mut changed = false;
+        for event in events {
+            changed |= self.queue.queue.apply(seq, event, now);
+        }
+        if changed {
+            self.queue_rows_changed();
+        }
+        changed
+    }
+
+    /// Keeps the listings for the next start, off the UI thread.
+    fn save_queue_snapshot(&self) {
+        let Some(file) = self.queue.snapshot_file.clone() else {
+            return;
+        };
+        if !self.review_queue_enabled() {
+            return;
+        }
+        let queue = self.queue.queue.clone();
+        if self.background.waits() {
+            let _ = queue.save(&file);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("glintdiff-review-queue-save".to_string())
+                .spawn(move || {
+                    let _ = queue.save(&file);
+                });
+        }
+    }
+
+    /// Drops the runs on their way: Home was left.
+    pub(crate) fn stop_review_queue(&mut self) {
+        if self.queue.run.take().is_some() {
+            self.queue.queue.cancel_refresh();
+            self.queue_rows_changed();
+        }
+        self.queue.local_run = None;
+    }
+
+    /// Takes what the snapshot reader and the runs have sent. Returns whether anything shown
+    /// changed.
+    pub(crate) fn poll_review_queue(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.queue.loading {
+            match rx.try_recv() {
+                Ok(queue) => {
+                    self.queue_snapshot_loaded(queue);
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.queue_snapshot_loaded(ReviewQueue::default());
+                    changed = true;
+                }
+            }
+        }
+        if !self.shows_start_page() && (self.queue.run.is_some() || self.queue.local_run.is_some())
+        {
+            self.stop_review_queue();
+            changed = true;
+        }
+        if let Some(run) = &self.queue.run {
+            let seq = run.seq();
+            let events = run.poll();
+            if !events.is_empty() {
+                let finished = events.contains(&QueueEvent::Finished);
+                changed |= self.apply_queue_events(seq, events);
+                if finished {
+                    self.queue.run = None;
+                    self.save_queue_snapshot();
+                    changed = true;
+                }
+            }
+        }
+        if let Some(run) = &self.queue.local_run {
+            let seq = run.seq();
+            let events = run.poll();
+            if !events.is_empty() {
+                let finished = events.contains(&QueueEvent::Finished);
+                changed |= self.apply_queue_events(seq, events);
+                if finished {
+                    self.queue.local_run = None;
+                }
+            }
+        }
+        changed |= self.sync_open_pr_suggestions();
+        changed
+    }
+
+    // ----- Views and the filter -----------------------------------------------------------
+
+    /// Chooses the view at `index` and asks for what it needs when it is stale.
+    pub fn select_review_queue_view(&mut self, index: usize) {
+        if index >= self.queue.views.len() || index == self.queue.view_index() {
+            return;
+        }
+        self.queue.view = index;
+        self.queue_rows_changed();
+        self.refresh_review_queue_view(false);
+    }
+
+    /// `[` and `]`: the view before or after the chosen one, wrapping around.
+    pub fn step_review_queue_view(&mut self, forward: bool) {
+        let count = self.queue.views.len();
+        if count < 2 {
+            return;
+        }
+        let at = self.queue.view_index();
+        let next = if forward {
+            (at + 1) % count
+        } else {
+            (at + count - 1) % count
+        };
+        self.select_review_queue_view(next);
+    }
+
+    /// Reads the filter line again after an edit. What does not parse leaves the rows under
+    /// the last filter that did, and says why.
+    pub(crate) fn queue_filter_edited(&mut self) {
+        let text = self.queue.filter.text.clone();
+        if text == self.queue.filter_text {
+            return;
+        }
+        self.queue.filter_text = text.clone();
+        if text.trim().is_empty() {
+            self.queue.filter_query = None;
+            self.queue.filter_error = None;
+        } else {
+            match ViewQuery::parse(&text) {
+                Ok(query) => {
+                    self.queue.filter_query = Some(query);
+                    self.queue.filter_error = None;
+                }
+                Err(error) => {
+                    self.queue.filter_error = Some(error.message);
+                    return;
+                }
+            }
+        }
+        self.queue_rows_changed();
+    }
+
+    /// Sets the filter line, as typing it would.
+    pub fn set_review_queue_filter(&mut self, filter: &str) {
+        self.queue.filter = rune::TextEdit::new(filter.to_string());
+        self.queue_filter_edited();
+    }
+
+    /// Works the rows of the chosen view out again: the queue, the view or the filter
+    /// changed.
+    pub(crate) fn queue_rows_changed(&mut self) {
+        self.queue.revision = self.queue.revision.wrapping_add(1);
+        self.queue.suggest_text = None;
+        let Some(view) = self.queue.chosen() else {
+            self.queue.shown.clear();
+            return;
+        };
+        self.queue.shown = shown_rows(&self.queue.queue, view, self.queue.filter_query.as_ref());
+        let last = self.start_rows().len().saturating_sub(1);
+        self.start.cursor = self.start.cursor.min(last);
+    }
+
+    // ----- Opening a row ------------------------------------------------------------------
+
+    /// Opens the pull request of a row the way "Open pull request" opens `owner/repo#N`: the
+    /// clone that has its repository as a remote is opened and the pull request fetched
+    /// there. With no clone the prompt offers "Choose its folder…".
+    pub fn open_review_queue_row(&mut self, key: &QueueItemKey) {
+        if self.open_pull_request_is_busy() {
+            return;
+        }
+        let reference = key.reference();
+        if !self.open_pr.open {
+            self.open_pull_request_prompt();
+            if !self.open_pr.open {
+                return;
+            }
+        }
+        self.open_pr.input = rune::TextEdit::new(reference.to_string());
+        self.open_pr.suggestion = None;
+        self.open_pr.error = None;
+        self.open_pr.unmatched = None;
+        self.find_repository_for(reference);
+    }
+
+    /// The row the start page's cursor is on, when it is on one of the queue.
+    pub(crate) fn queue_row_at(&self, index: usize) -> Option<&ShownRow> {
+        self.queue.shown.get(index)
+    }
+
+    // ----- The "Open pull request" prompt -------------------------------------------------
+
+    /// Works the prompt's suggestions out again when what is typed changed: the rows of the
+    /// first view, filtered by the words typed. A text that is no query suggests nothing.
+    fn sync_open_pr_suggestions(&mut self) -> bool {
+        if !self.open_pr.open || !self.review_queue_enabled() {
+            let had = !self.queue.suggestions.is_empty();
+            self.queue.suggestions.clear();
+            self.queue.suggest_text = None;
+            return had;
+        }
+        let typed = self.open_pr.input.text.trim().to_string();
+        if self.queue.suggest_text.as_deref() == Some(typed.as_str()) {
+            return false;
+        }
+        let Some((_, first)) = self.queue.views.first() else {
+            return false;
+        };
+        let suggestions = if typed.is_empty() {
+            shown_rows(&self.queue.queue, first, None)
+        } else {
+            match ViewQuery::parse(&typed) {
+                Ok(filter) => shown_rows(&self.queue.queue, first, Some(&filter)),
+                Err(_) => Vec::new(),
+            }
+        };
+        self.queue.suggestions = suggestions;
+        self.queue.suggest_text = Some(typed);
+        self.open_pr.suggestion = self
+            .open_pr
+            .suggestion
+            .filter(|at| *at < self.queue.suggestions.len().min(MAX_SUGGESTIONS));
+        true
+    }
+
+    /// The suggestion `↑` / `↓` would move from, and how many there are to move over.
+    pub(crate) fn suggestion_count(&self) -> usize {
+        self.queue.suggestions.len().min(MAX_SUGGESTIONS)
+    }
+
+    /// The pull request of the suggestion at `index`.
+    pub(crate) fn suggestion_key(&self, index: usize) -> Option<QueueItemKey> {
+        self.queue
+            .suggestions
+            .get(index)
+            .filter(|_| index < MAX_SUGGESTIONS)
+            .map(|shown| shown.row.item.key.clone())
+    }
+
+    // ----- Settings -----------------------------------------------------------------------
+
+    /// The card's Turn on: `enabled = true` is saved, and the queue is asked for.
+    pub fn turn_on_review_queue(&mut self) {
+        if self.review_queue_enabled() {
+            return;
+        }
+        let mut config = self.app_config.clone();
+        config.review_queue.enabled = true;
+        let saved = match &self.settings.config_path_override {
+            Some(path) => glintdiff_core::config_paths::ConfigPaths::for_file(path).save(&config),
+            None => self.config_paths.save(&config),
+        };
+        match saved {
+            Ok(saved) => {
+                self.app_config = config;
+                self.status_message =
+                    Some(format!("Turned the Review Queue on. {}", saved.message()));
+                if self.shows_start_page() {
+                    self.review_queue_home_shown();
+                }
+            }
+            Err(e) => {
+                self.status_message = Some(format!("The Review Queue could not be turned on: {e}"));
+            }
+        }
+    }
+
+    /// Settings saved the queue's switch or its views: turned off, the runs stop, the rows
+    /// go and the snapshot is deleted; turned on, Home asks for it.
+    pub(crate) fn review_queue_setting_saved(&mut self, was_enabled: bool) {
+        self.sync_queue_views();
+        let enabled = self.review_queue_enabled();
+        if was_enabled && !enabled {
+            self.stop_review_queue();
+            self.queue.loading = None;
+            self.queue.loaded = false;
+            self.queue.queue = ReviewQueue::default();
+            self.queue_rows_changed();
+            if self.queue.providers.is_some()
+                && let Some(file) = self.config_paths.review_queue_file()
+                && let Err(e) = ReviewQueue::delete(file)
+            {
+                self.status_message = Some(format!(
+                    "The Review Queue's saved list could not be deleted: {e}"
+                ));
+            }
+        } else if enabled && self.shows_start_page() {
+            self.review_queue_home_shown();
+        }
+    }
+
+    // ----- Scenes -------------------------------------------------------------------------
+
+    /// For the scenes of the queue: it is turned on and holds what `fill` gives it, with no
+    /// run, no snapshot and no network.
+    pub(crate) fn review_queue_scene(
+        &mut self,
+        enabled: bool,
+        fill: impl FnOnce(&mut ReviewQueue),
+    ) {
+        self.app_config.review_queue.enabled = enabled;
+        self.queue = QueueUi::default();
+        self.sync_queue_views();
+        self.queue.loaded = true;
+        fill(&mut self.queue.queue);
+        self.queue_rows_changed();
+    }
+}
+
+/// The most suggestions the "Open pull request" prompt lists.
+pub const MAX_SUGGESTIONS: usize = 6;
+
+/// The rows of `view` under `filter`, each with the login it was listed for.
+fn shown_rows(queue: &ReviewQueue, view: &ViewQuery, filter: Option<&ViewQuery>) -> Vec<ShownRow> {
+    let accounts = queue.accounts(view);
+    let viewer = |host: &str| {
+        accounts
+            .iter()
+            .find(|account| account.host.eq_ignore_ascii_case(host))
+            .and_then(|account| account.login.clone())
+            .unwrap_or_default()
+    };
+    queue
+        .rows(view, filter)
+        .into_iter()
+        .map(|visible| ShownRow {
+            row: visible.row.clone(),
+            uncertain: visible.uncertain,
+            viewer: viewer(&visible.row.item.key.host),
+        })
+        .collect()
+}
+
+// ----- Layout --------------------------------------------------------------------------------
+
+/// The height of a row: two lines and their padding. Every row has it, with or without its
+/// second line, so no row moves when what it says arrives.
+fn row_height(theme: &GuiTheme) -> f32 {
+    theme.fonts.ui.line_height + theme.fonts.small.line_height + 2.0 * 6.0 + 2.0
+}
+
+/// The card Home shows while the queue is off.
+pub fn render_queue_off(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    col()
+        .key(QUEUE_OFF_KEY)
+        .w_full()
+        .padding(12.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(theme.panel)
+        .border(1.0, theme.border_subtle)
+        .child(
+            text("REVIEW QUEUE")
+                .font(theme.section_heading(kit))
+                .color(theme.muted),
+        )
+        .child(
+            text(
+                "The pull requests that wait for your review, across your repositories, in \
+                 views such as Needs review and Re-review. Turning it on asks GitHub for the \
+                 pull requests that involve you each time Home opens.",
+            )
+            .wrap()
+            .font(theme.small(kit))
+            .color(theme.ink_secondary),
+        )
+        .child(
+            row().w_full().child(
+                row()
+                    .key(QUEUE_TURN_ON_KEY)
+                    .role("button")
+                    .label("Turn on the Review Queue")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(theme.accent)
+                    .on_press(|st: &mut AppState| st.turn_on_review_queue())
+                    .child(
+                        text("Turn on")
+                            .font(theme.small(kit))
+                            .color(theme.on_accent),
+                    ),
+            ),
+        )
+        .child(
+            text(
+                if s.app_config.github.backend == glintdiff_core::config::GitHubBackend::Mcp {
+                    "GitHub is read through an MCP server: the queue needs a GitHub login instead."
+                } else {
+                    "Uses your GitHub login (gh). Nothing is written to GitHub."
+                },
+            )
+            .font(theme.small(kit))
+            .color(theme.muted),
+        )
+}
+
+/// The Review Queue section: the view tabs, the filter line, the status, and the rows.
+pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, kit: &Kit) -> El {
+    let ui = &s.queue;
+    let view = ui.chosen();
+
+    // The heading, the account, the status line and the refresh button.
+    let mut heading = row().w_full().gap(8.0).center_y().child(
+        text("REVIEW QUEUE")
+            .font(theme.section_heading(kit))
+            .color(theme.muted),
+    );
+    let accounts = view.map(|view| ui.queue.accounts(view)).unwrap_or_default();
+    let logins: Vec<String> = accounts
+        .iter()
+        .filter_map(|account| account.login.as_deref())
+        .map(|login| format!("@{}", one_line(login)))
+        .collect();
+    if !logins.is_empty() {
+        heading = heading.child(
+            text(logins.join(" · "))
+                .font(theme.small(kit))
+                .color(theme.ink_secondary),
+        );
+    }
+    let status = view
+        .map(|view| ui.queue.status_line(view, &s.clock))
+        .unwrap_or_default();
+    heading = heading
+        .child(el().grow(1.0))
+        .child(
+            text(status)
+                .key(QUEUE_STATUS_KEY)
+                .truncate()
+                .min_w(0.0)
+                .font(theme.small(kit))
+                .color(theme.muted),
+        )
+        .child(
+            row()
+                .key(QUEUE_REFRESH_KEY)
+                .role("button")
+                .label("Refresh the Review Queue")
+                .help("Refresh (r)")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(theme.panel)
+                .on_press(|st: &mut AppState| st.refresh_review_queue())
+                .child(text("↻ Refresh").font(theme.small(kit)).color(theme.muted)),
+        );
+
+    // The view tabs, each with its count once its listing was fetched.
+    let mut tabs = row().key("start-queue-views").w_full().gap(6.0).flex_wrap();
+    let chosen = ui.view_index();
+    for (index, (queue_view, query)) in ui.views.iter().enumerate() {
+        let on = index == chosen;
+        let count = ui.queue.count(query, None);
+        let name = clipped_line(&queue_view.name, 40);
+        let label = match count {
+            Some(count) => format!("{name} {count}"),
+            None => name.clone(),
+        };
+        tabs = tabs.child(
+            row()
+                .key(queue_view_key(index))
+                .role("tab")
+                .label(label.clone())
+                .checked(on)
+                .help(if on {
+                    "The view shown ([ and ] change it)".to_string()
+                } else {
+                    format!("Show {name} ([ and ] change the view)")
+                })
+                .px(9.0)
+                .py(3.0)
+                .gap(6.0)
+                .radius(5.0)
+                .center_y()
+                .fill(if on { theme.selected_bg } else { theme.panel })
+                .border(
+                    1.0,
+                    if on {
+                        theme.accent
+                    } else {
+                        theme.border_subtle
+                    },
+                )
+                .on_press(move |st: &mut AppState| st.select_review_queue_view(index))
+                .child(text(name).font(theme.small(kit)).color(if on {
+                    theme.accent
+                } else {
+                    theme.ink
+                }))
+                .child(
+                    text(count.map(|count| count.to_string()).unwrap_or_default())
+                        .font(theme.mono_small(kit))
+                        .color(theme.muted),
+                ),
+        );
+    }
+
+    let filter = TextInput::new(&ui.filter)
+        .label("Filter the Review Queue")
+        .placeholder("Filter: words, author:, repo:, ci:failing, threads:unresolved… (f)")
+        .width(None)
+        .invalid(ui.filter_error.is_some())
+        .on_edit(|st: &mut AppState| &mut st.queue.filter)
+        .on_change(|st: &mut AppState, _| st.queue_filter_edited())
+        .on_submit(|_: &mut AppState, tx: &mut Tx| tx.focus_when_shown(START_PAGE_KEY, false))
+        .build(kit);
+
+    let mut section = col()
+        .key(QUEUE_SECTION_KEY)
+        .w_full()
+        .gap(8.0)
+        .child(heading)
+        .child(tabs)
+        .child(col().key(QUEUE_FILTER_KEY).w_full().child(filter));
+    if let Some(error) = &ui.filter_error {
+        section = section.child(
+            text(error.clone())
+                .key(QUEUE_FILTER_ERROR_KEY)
+                .wrap()
+                .font(theme.small(kit))
+                .color(theme.crit),
+        );
+    }
+
+    // What went wrong for an account: above the rows it still has.
+    for (index, account) in accounts.iter().enumerate() {
+        if let Some(error) = &account.error {
+            section = section.child(
+                text(error.to_string())
+                    .key(queue_error_key(index))
+                    .wrap()
+                    .font(theme.small(kit))
+                    .color(theme.warn),
+            );
+        }
+    }
+
+    let count = view.and_then(|view| ui.queue.count(view, None));
+    if ui.shown.is_empty() {
+        let refreshing = accounts.iter().any(|account| account.refreshing) || ui.run.is_some();
+        let says = match count {
+            _ if refreshing => "Asking for the pull requests…",
+            None if accounts.iter().any(|account| account.error.is_some()) => {
+                "Nothing is listed yet."
+            }
+            None => "Nothing is listed yet. Press r to refresh.",
+            Some(0) => "No pull request waits in this view.",
+            Some(_) => "No pull request in this view matches the filter.",
+        };
+        return section.child(
+            text(says)
+                .key(QUEUE_EMPTY_KEY)
+                .font(theme.small(kit))
+                .color(theme.muted),
+        );
+    }
+
+    let height = row_height(theme);
+    let shown = ui.shown.len();
+    let visible = shown.min(VISIBLE_ROWS) as f32;
+    let selected = match cursor {
+        StartRow::Queue(index) => Some(index),
+        _ => None,
+    };
+    let (row_theme, row_kit) = (theme.clone(), kit.clone());
+    let list = col()
+        .key(QUEUE_ROWS_KEY)
+        .w_full()
+        .gap(0.0)
+        .growth(crate::views::rows_land_at_once())
+        .virtual_rows(
+            shown,
+            height,
+            |st: &AppState, index| match st.queue.shown.get(index) {
+                Some(shown) => Cow::Owned(queue_row_key(&shown.row.item.key)),
+                None => Cow::Borrowed(""),
+            },
+            move |st: &AppState, index| {
+                queue_row(
+                    st,
+                    index,
+                    selected == Some(index),
+                    height,
+                    &row_theme,
+                    &row_kit,
+                )
+            },
+        )
+        .virtual_rows_version((ui.revision, selected));
+    section.child(
+        kit.scroll_bar(
+            col()
+                .key(QUEUE_SCROLL_KEY)
+                .w_full()
+                .h(visible * height)
+                .radius(8.0)
+                .border(1.0, theme.border_subtle)
+                .clip_rounded(8.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        ),
+    )
+}
+
+/// One pull request: its repository and number, title, author, size, CI, threads, why the
+/// reviewer is on it and when it changed; what the clone knows on a second line.
+fn queue_row(s: &AppState, index: usize, on: bool, height: f32, theme: &GuiTheme, kit: &Kit) -> El {
+    let Some(shown) = s.queue.shown.get(index) else {
+        return el().h(height);
+    };
+    let item = &shown.row.item;
+    let key = item.key.clone();
+    let small = theme.small(kit);
+    let mono = theme.mono_small(kit);
+
+    let mut first = row().w_full().gap(8.0).center_y();
+    if shown.uncertain {
+        first = first.child(
+            text("?")
+                .help("A fact this view asks about is not known yet: the row may not belong")
+                .font(theme.mono_small(kit))
+                .color(theme.warn),
+        );
+    }
+    if item.is_draft {
+        first = first.child(
+            row()
+                .px(5.0)
+                .radius(4.0)
+                .fill(theme.hunk_bg)
+                .child(text("draft").font(small).color(theme.hunk_fg)),
+        );
+    }
+    first = first
+        .child(
+            text(item.key.label())
+                .font(theme.ui_semibold(kit))
+                .color(theme.ink),
+        )
+        .child(
+            text(clipped_line(&item.title, 200))
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme.ui(kit))
+                .color(theme.ink),
+        )
+        .child(
+            text(format!("@{}", clipped_line(&item.author.login, 40)))
+                .font(small)
+                .color(theme.ink_secondary),
+        );
+    let size = size_text(item.size.as_ref());
+    if !size.is_empty() {
+        first = first.child(text(size).font(mono).color(theme.muted));
+    }
+    let ci = ci_badge(&item.ci);
+    if !ci.is_empty() {
+        first = first.child(text(ci).font(mono).color(match ci {
+            "✓" => theme.good,
+            "✗" => theme.crit,
+            "?" => theme.muted,
+            _ => theme.warn,
+        }));
+    }
+    first = first.child(
+        text(threads_text(&item.threads))
+            .font(small)
+            .color(theme.muted),
+    );
+    let why = why_text(item, &shown.viewer);
+    if !why.is_empty() {
+        first = first.child(text(why).font(small).color(theme.accent));
+    }
+    first = first.child(
+        text(s.clock.short(item.updated_at))
+            .font(small)
+            .color(theme.muted),
+    );
+
+    let second = local_line(&shown.row).unwrap_or_default();
+    col()
+        .key(queue_row_key(&key))
+        .role("button")
+        .label(format!(
+            "Open {}, {}",
+            item.key.label(),
+            one_line(&item.title)
+        ))
+        .checked(on)
+        .w_full()
+        .h(height)
+        .px(10.0)
+        .py(6.0)
+        .gap(2.0)
+        .fill(if on { theme.selected_bg } else { theme.bg })
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |st: &mut AppState| {
+            if let Some(at) = st.queue.shown.iter().position(|r| r.row.item.key == key) {
+                st.set_start_cursor(StartRow::Queue(at));
+            }
+            st.open_review_queue_row(&key);
+        })
+        .child(first)
+        .child(
+            row().w_full().min_h(theme.fonts.small.line_height).child(
+                text(second)
+                    .truncate()
+                    .font(small)
+                    .color(theme.ink_secondary),
+            ),
+        )
+}
+
+/// The suggestions under the "Open pull request" prompt's field.
+pub fn render_suggestions(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let suggestions = &s.queue.suggestions;
+    if suggestions.is_empty() {
+        return None;
+    }
+    let mut list = col().key("open-pr-suggestions").w_full().gap(4.0).child(
+        text("From your Review Queue (↑ ↓ to choose):")
+            .font(theme.small(kit))
+            .color(theme.muted),
+    );
+    for (index, shown) in suggestions.iter().take(MAX_SUGGESTIONS).enumerate() {
+        let on = s.open_pr.suggestion == Some(index);
+        let item = &shown.row.item;
+        let key = item.key.clone();
+        list = list.child(
+            row()
+                .key(queue_suggestion_key(index))
+                .role("button")
+                .label(format!(
+                    "Open {}, {}",
+                    item.key.label(),
+                    one_line(&item.title)
+                ))
+                .checked(on)
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .gap(8.0)
+                .radius(5.0)
+                .center_y()
+                .fill(if on { theme.selected_bg } else { theme.panel })
+                .border(
+                    1.0,
+                    if on {
+                        theme.border_focus
+                    } else {
+                        theme.border_subtle
+                    },
+                )
+                .on_press(move |st: &mut AppState| st.open_review_queue_row(&key))
+                .child(text(item.key.label()).font(theme.small(kit)).color(if on {
+                    theme.accent
+                } else {
+                    theme.ink
+                }))
+                .child(
+                    text(clipped_line(&item.title, 200))
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(theme.small(kit))
+                        .color(theme.ink_secondary),
+                )
+                .child(
+                    text(local_line(&shown.row).unwrap_or_default())
+                        .font(theme.small(kit))
+                        .color(theme.muted),
+                ),
+        );
+    }
+    Some(list)
+}
+
+// ----- Scenes --------------------------------------------------------------------------------
+
+/// What the scenes of the queue show, made up for the picture: no host is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueScene {
+    /// Rows with facts known, unknown, and from the local clones.
+    Rows,
+    /// The hosts answered with nothing.
+    Empty,
+    /// The rows of an earlier refresh, and the request limit the last one ran into.
+    RateLimited,
+    /// No login was found: no rows, and what to do.
+    SignedOut,
+}
+
+/// Fills `queue` for `scene`, as runs that finished at `now` would have.
+pub(crate) fn fill_scene_queue(
+    queue: &mut ReviewQueue,
+    scene: QueueScene,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    use chrono::Duration as Minutes;
+    use glintdiff_core::providers::error::{ProviderError, ProviderErrorKind};
+    use glintdiff_core::review_queue::provider::QueueEnrichment;
+    use glintdiff_core::review_queue::run::QueuePart;
+
+    let host = "github.com".to_string();
+    let login = "niklas".to_string();
+    let needs_review = ViewQuery::parse("review-requested:@me").expect("a built-in view");
+    let mine = ViewQuery::parse("author:@me").expect("a built-in view");
+    let refresh_after = Duration::from_secs(60);
+    let run = |queue: &mut ReviewQueue,
+               view: &ViewQuery,
+               at: chrono::DateTime<chrono::Utc>,
+               events: Vec<QueueEvent>| {
+        let Some(request) = queue.refresh_request(view, at, refresh_after, true) else {
+            return;
+        };
+        for event in events {
+            queue.apply(request.seq, event, at);
+        }
+        queue.apply(request.seq, QueueEvent::Finished, at);
+    };
+    let hosts = || QueueEvent::Hosts {
+        hosts: vec![host.clone()],
+    };
+
+    if scene == QueueScene::SignedOut {
+        run(
+            queue,
+            &needs_review,
+            now,
+            vec![
+                hosts(),
+                QueueEvent::Failed {
+                    host: host.clone(),
+                    part: QueuePart::Providers,
+                    error: ProviderError {
+                        provider: "github".to_string(),
+                        host: Some(host.clone()),
+                        kind: ProviderErrorKind::Unauthenticated,
+                        retry_at: None,
+                        message: "GitHub authentication required: run `gh auth login` or set \
+                                  GITHUB_TOKEN."
+                            .to_string(),
+                    },
+                },
+            ],
+        );
+        return;
+    }
+
+    let items = if scene == QueueScene::Empty {
+        Vec::new()
+    } else {
+        scene_items(now)
+    };
+    let keys: Vec<QueueItemKey> = items.iter().map(|item| item.key.clone()).collect();
+    let listed_at = if scene == QueueScene::RateLimited {
+        now - Minutes::minutes(12)
+    } else {
+        now - Minutes::minutes(4)
+    };
+    let known = |unresolved: u32, ci: glintdiff_core::review_queue::CiRollup| QueueEnrichment {
+        threads: glintdiff_core::review_queue::Known::Known(
+            glintdiff_core::review_queue::ThreadCount {
+                unresolved,
+                total: unresolved + 1,
+            },
+        ),
+        ci: glintdiff_core::review_queue::Known::Known(ci),
+    };
+    let enriched: Vec<(String, QueueEnrichment)> = items
+        .iter()
+        .filter_map(|item| match item.key.number {
+            412 => Some((
+                item.node_id.clone(),
+                known(2, glintdiff_core::review_queue::CiRollup::Passing),
+            )),
+            398 => Some((
+                item.node_id.clone(),
+                known(0, glintdiff_core::review_queue::CiRollup::Failing),
+            )),
+            77 => Some((
+                item.node_id.clone(),
+                QueueEnrichment {
+                    threads: glintdiff_core::review_queue::Known::Unknown,
+                    ci: glintdiff_core::review_queue::Known::Known(
+                        glintdiff_core::review_queue::CiRollup::Pending,
+                    ),
+                },
+            )),
+            _ => None,
+        })
+        .collect();
+    let local: Vec<(QueueItemKey, glintdiff_core::review_queue::LocalFacts)> = keys
+        .iter()
+        .filter_map(|key| {
+            let facts =
+                |clone: Option<&str>, reviewed, drafts| glintdiff_core::review_queue::LocalFacts {
+                    clone: clone.map(PathBuf::from),
+                    remote: clone.map(|_| "origin".to_string()),
+                    reviewed_files: reviewed,
+                    flagged_files: 0,
+                    open_comments: drafts,
+                    unpublished_comments: drafts,
+                    last_opened_head: None,
+                };
+            let facts = match key.number {
+                412 => facts(Some("/home/dev/src/app"), 3, 2),
+                398 => facts(Some("/home/dev/src/app"), 3, 0),
+                77 => facts(None, 0, 0),
+                _ => return None,
+            };
+            Some((key.clone(), facts))
+        })
+        .collect();
+    run(
+        queue,
+        &needs_review,
+        listed_at,
+        vec![
+            hosts(),
+            QueueEvent::Viewer {
+                host: host.clone(),
+                login: login.clone(),
+            },
+            QueueEvent::Listed {
+                host: host.clone(),
+                login: login.clone(),
+                search: None,
+                items: items.clone(),
+                truncated: false,
+            },
+            QueueEvent::Enriched {
+                host: host.clone(),
+                updates: enriched,
+            },
+            QueueEvent::Local { updates: local },
+        ],
+    );
+    let mine_items = if scene == QueueScene::Empty {
+        Vec::new()
+    } else {
+        scene_mine(now)
+    };
+    run(
+        queue,
+        &mine,
+        listed_at,
+        vec![
+            hosts(),
+            QueueEvent::Listed {
+                host: host.clone(),
+                login: login.clone(),
+                search: Some(mine.text().trim().to_string()),
+                items: mine_items,
+                truncated: false,
+            },
+        ],
+    );
+
+    if scene == QueueScene::RateLimited {
+        let until = now + Minutes::minutes(40);
+        let clock = glintdiff_core::comment_time::Clock::fixed(now);
+        run(
+            queue,
+            &needs_review,
+            now,
+            vec![
+                hosts(),
+                QueueEvent::Failed {
+                    host: host.clone(),
+                    part: QueuePart::List,
+                    error: ProviderError {
+                        provider: "github".to_string(),
+                        host: Some(host.clone()),
+                        kind: ProviderErrorKind::RateLimited,
+                        retry_at: Some(until),
+                        message: format!(
+                            "GitHub's request limit is used up until {}. Try again then.",
+                            clock.time_of_day(until)
+                        ),
+                    },
+                },
+            ],
+        );
+    }
+}
+
+/// The pull requests of the scenes that wait for the reviewer.
+fn scene_items(now: chrono::DateTime<chrono::Utc>) -> Vec<glintdiff_core::review_queue::QueueItem> {
+    use glintdiff_core::review_queue::{
+        DiffSize, Involvement, QueueAuthor, QueueItem, RequestedReviewer, Reviewer,
+    };
+    let item = |repo: &str,
+                number: u64,
+                title: &str,
+                author: &str,
+                minutes_ago: i64,
+                size: Option<(u32, u32, u32)>,
+                requested: Reviewer| {
+        let at = now - chrono::Duration::minutes(minutes_ago);
+        QueueItem {
+            key: QueueItemKey {
+                host: "github.com".to_string(),
+                repo_path: repo.to_string(),
+                number,
+            },
+            node_id: format!("PR_{repo}_{number}"),
+            url: format!("https://github.com/{repo}/pull/{number}"),
+            title: title.to_string(),
+            author: QueueAuthor {
+                login: author.to_string(),
+                is_bot: author.ends_with("[bot]") || author == "dependabot",
+            },
+            is_draft: false,
+            created_at: at - chrono::Duration::days(1),
+            updated_at: at,
+            base_ref: "main".to_string(),
+            head_oid: format!("{number:040x}"),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            size: size.map(|(additions, deletions, changed_files)| DiffSize {
+                additions,
+                deletions,
+                changed_files,
+            }),
+            review_decision: None,
+            requested: vec![RequestedReviewer {
+                who: requested,
+                code_owner: false,
+            }],
+            involvement: Involvement {
+                review_requested: true,
+                reviewed: false,
+            },
+            my_review: None,
+            threads: glintdiff_core::review_queue::Known::Unknown,
+            ci: glintdiff_core::review_queue::Known::Unknown,
+        }
+    };
+    let you = || Reviewer::User("niklas".to_string());
+    let mut draft = item(
+        "acme/web",
+        1203,
+        "New onboarding flow for teams",
+        "lena",
+        300,
+        None,
+        you(),
+    );
+    draft.is_draft = true;
+    vec![
+        item(
+            "acme/app",
+            412,
+            "Fix token refresh race",
+            "maria",
+            35,
+            Some((182, 40, 6)),
+            you(),
+        ),
+        item(
+            "acme/app",
+            398,
+            "Split billing worker",
+            "jon",
+            90,
+            Some((940, 310, 31)),
+            Reviewer::Team("acme/platform".to_string()),
+        ),
+        item(
+            "acme/infra",
+            77,
+            "Bump base image",
+            "dependabot",
+            180,
+            Some((4, 4, 1)),
+            you(),
+        ),
+        draft,
+    ]
+}
+
+/// The reviewer's own pull requests in the scenes, for the count of the Mine tab.
+fn scene_mine(now: chrono::DateTime<chrono::Utc>) -> Vec<glintdiff_core::review_queue::QueueItem> {
+    let mut items = scene_items(now);
+    items.truncate(2);
+    for item in &mut items {
+        item.key.number += 1000;
+        item.node_id = format!("{}_mine", item.node_id);
+        item.author.login = "niklas".to_string();
+        item.requested.clear();
+        item.involvement.review_requested = false;
+    }
+    items
+}

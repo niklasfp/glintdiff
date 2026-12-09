@@ -21,6 +21,7 @@ pub mod panel_toggle;
 pub mod preview;
 pub mod pull_request_ui;
 pub mod repository_ui;
+pub mod review_queue_ui;
 pub mod rows;
 pub mod settings;
 pub mod start_ui;
@@ -406,6 +407,10 @@ pub enum PaletteAction {
     CloseRepository,
     /// Show the start page over the open review, the palette's way to Home.
     ShowStartPage,
+    /// Show Home on its Review Queue.
+    ShowReviewQueue,
+    /// Ask the hosts for the Review Queue again.
+    RefreshReviewQueue,
     /// Go to Definition (`gd`) from the cursor line.
     GoToDefinition,
     /// Peek Definition (`K`) from the cursor line.
@@ -482,6 +487,9 @@ pub struct AppState {
     /// The start page, the list of repositories opened before, and what switching to
     /// another repository is waiting for. Session-wide: it outlives the review on screen.
     pub start: start_ui::StartUi,
+    /// The Review Queue on Home: its rows, the chosen view and filter, and the runs that
+    /// fill it. Session-wide, like the start page.
+    pub queue: review_queue_ui::QueueUi,
     /// The notice about a crash of an earlier run, and the dialog with its report.
     pub crash: crash_ui::CrashUi,
     /// What opens, replaces and closes the repository in this window: the question asked
@@ -813,6 +821,7 @@ impl AppState {
             no_repository: false,
             start_page_open: false,
             start: start_ui::StartUi::default(),
+            queue: review_queue_ui::QueueUi::default(),
             crash: crash_ui::CrashUi::default(),
             repository: repository_ui::RepositoryUi::default(),
             entries: Vec::new(),
@@ -2380,6 +2389,18 @@ impl AppState {
                 PaletteAction::ShowStartPage,
             ));
         }
+        file.push((
+            "Review Queue".to_string(),
+            Some("Home".to_string()),
+            PaletteAction::ShowReviewQueue,
+        ));
+        if self.review_queue_enabled() {
+            file.push((
+                "Refresh Review Queue".to_string(),
+                Some("r on Home".to_string()),
+                PaletteAction::RefreshReviewQueue,
+            ));
+        }
         for (label, hint, action) in file {
             let matches = |text: &str| text.to_ascii_lowercase().contains(&q);
             if q.is_empty() || matches(&label) || hint.as_deref().is_some_and(matches) {
@@ -2480,6 +2501,8 @@ impl AppState {
                 | PaletteAction::SelectTheme(_)
                 | PaletteAction::CloseRepository
                 | PaletteAction::ShowStartPage
+                | PaletteAction::ShowReviewQueue
+                | PaletteAction::RefreshReviewQueue
         );
         if self.start_page_open && !stays_on_page {
             self.close_start_page();
@@ -2522,6 +2545,11 @@ impl AppState {
                 if !self.start_page_open {
                     self.toggle_start_page();
                 }
+            }
+            PaletteAction::ShowReviewQueue => self.show_review_queue(),
+            PaletteAction::RefreshReviewQueue => {
+                self.show_review_queue();
+                self.refresh_review_queue();
             }
             PaletteAction::GoToDefinition => {
                 if self.acts_on_drawn_rows() {
@@ -2806,6 +2834,8 @@ impl AppState {
                 }
                 let remembers = self.app_config.ui.remember_recent_repositories;
                 let remembers_changed = remembers != to_save.ui.remember_recent_repositories;
+                let queue_was = self.app_config.review_queue.clone();
+                let queue_changed = queue_was != to_save.review_queue;
                 self.app_config = to_save;
                 self.comment_labels = self.app_config.comments.labels();
                 self.apply_settings_live_preview(system_dark);
@@ -2814,6 +2844,10 @@ impl AppState {
                 if remembers_changed {
                     // Turned off, the list is deleted with the save that says so.
                     self.recent_setting_saved();
+                }
+                if queue_changed {
+                    // Turned off, the queue's saved list is deleted too.
+                    self.review_queue_setting_saved(queue_was.enabled);
                 }
                 true
             }
@@ -3610,6 +3644,38 @@ pub const START_PAGE_RECENT_SCENE: &str = "start-page-recent";
 /// The scene of the start page toggled over a review that stays open, with the way back to
 /// it. Unlike the scenes of a start outside a repository it can be left again.
 pub const HOME_SCENE: &str = "home";
+
+/// The scene of the start page with the Review Queue on: rows with facts known, unknown and
+/// from the local clones. It cannot be left again.
+pub const HOME_QUEUE_SCENE: &str = "home-review-queue";
+
+/// The scene of the start page with the card that turns the Review Queue on.
+pub const HOME_QUEUE_OFF_SCENE: &str = "home-review-queue-off";
+
+/// The scene of the Review Queue when the host lists nothing.
+pub const HOME_QUEUE_EMPTY_SCENE: &str = "home-review-queue-empty";
+
+/// The scene of the Review Queue with the rows of an earlier refresh and the request limit the
+/// last one ran into.
+pub const HOME_QUEUE_RATE_LIMITED_SCENE: &str = "home-review-queue-rate-limited";
+
+/// The scene of the Review Queue without a GitHub login.
+pub const HOME_QUEUE_SIGNED_OUT_SCENE: &str = "home-review-queue-signed-out";
+
+/// The start page with the made-up repositories of its scenes and the Review Queue of `scene`,
+/// or the card that turns it on for `None`. Read against the scenes' fixed clock.
+fn review_queue_scene(s: &mut AppState, scene: Option<review_queue_ui::QueueScene>) {
+    s.clock = glintdiff_core::comment_time::sample_clock();
+    s.start_page_scene(true);
+    let Some(scene) = scene else {
+        return;
+    };
+    let now = s.clock.now();
+    s.review_queue_scene(true, |queue| {
+        review_queue_ui::fill_scene_queue(queue, scene, now);
+    });
+    s.set_start_cursor(start_ui::StartRow::Queue(0));
+}
 
 /// The scene of a review with the notice about a crash of an earlier run.
 pub const CRASH_NOTICE_SCENE: &str = "crash-notice";
@@ -4412,7 +4478,24 @@ pub const SCENES: &[SceneDef] = &[
     (CRASH_REPORT_SCENE, |s| s.crash_scene(true)),
     (START_PAGE_SCENE, |s| s.start_page_scene(false)),
     (START_PAGE_RECENT_SCENE, |s| s.start_page_scene(true)),
-    (HOME_SCENE, |s| s.toggle_start_page()),
+    (HOME_QUEUE_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
+    }),
+    (HOME_QUEUE_OFF_SCENE, |s| review_queue_scene(s, None)),
+    (HOME_QUEUE_EMPTY_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::Empty));
+    }),
+    (HOME_QUEUE_RATE_LIMITED_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::RateLimited));
+    }),
+    (HOME_QUEUE_SIGNED_OUT_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::SignedOut));
+    }),
+    (HOME_SCENE, |s| {
+        // The queue as a first start has it, whatever the settings of whoever renders.
+        s.review_queue_scene(false, |_| {});
+        s.toggle_start_page();
+    }),
     ("tree", |s| {
         s.palette_open = false;
         s.composer_open = false;
@@ -4868,6 +4951,8 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_pattern_import();
     // The repositories of the start page are looked at on a thread of their own.
     changed |= s.poll_start_page();
+    // The Review Queue is read, fetched and joined with the clones on threads of its own.
+    changed |= s.poll_review_queue();
     // Reports of an earlier crash are looked for on a thread of their own.
     changed |= s.poll_crash_check();
     // Open Repository was asked for: the folder picker is shown from here.

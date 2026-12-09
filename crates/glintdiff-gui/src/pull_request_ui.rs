@@ -64,6 +64,9 @@ pub struct OpenPullRequestUi {
     /// While no repository is open: which of the repositories opened before a number is
     /// opened in, by its place in the list.
     pub pick: usize,
+    /// The Review Queue suggestion `↑` / `↓` chose, by its place among the suggestions;
+    /// `Enter` opens it instead of what was typed.
+    pub suggestion: Option<usize>,
     /// The repository that was opened for the pull request being fetched, as the status bar
     /// names it once the review shows.
     pub(crate) opened_in: Option<String>,
@@ -84,6 +87,7 @@ impl Default for OpenPullRequestUi {
             search: None,
             unmatched: None,
             pick: 0,
+            suggestion: None,
             opened_in: None,
             starter: PullRequestOpening::start,
         }
@@ -121,6 +125,7 @@ impl AppState {
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
         self.open_pr.pick = 0;
+        self.open_pr.suggestion = None;
         // In a pull request review the prompt starts with that pull request, so opening it
         // again (which fetches its new commits) is `#` and Enter.
         if self.open_pr.input.text.is_empty()
@@ -143,6 +148,15 @@ impl AppState {
     /// says why it is not a pull request or has no repository. Does nothing while busy.
     pub fn submit_open_pull_request(&mut self) {
         if self.open_pull_request_is_busy() {
+            return;
+        }
+        // A suggestion of the Review Queue that was chosen is what opens.
+        if let Some(key) = self
+            .open_pr
+            .suggestion
+            .and_then(|index| self.suggestion_key(index))
+        {
+            self.open_review_queue_row(&key);
             return;
         }
         let reference = match self.open_pr.input.text.parse::<PullRequestRef>() {
@@ -193,7 +207,7 @@ impl AppState {
     /// Looks for the repository `reference` names: the open one, then the ones opened
     /// before. The remotes are read on a thread; a state that waits for its answers has the
     /// outcome when this returns.
-    fn find_repository_for(&mut self, reference: PullRequestRef) {
+    pub(crate) fn find_repository_for(&mut self, reference: PullRequestRef) {
         let mut known: Vec<PathBuf> = Vec::new();
         if let Some(ws) = &self.workspace {
             known.push(ws.git.workdir().to_path_buf());
@@ -294,6 +308,10 @@ impl AppState {
     pub fn finish_open_pull_request(&mut self, outcome: Result<OpenedPullRequest, String>) {
         match outcome {
             Ok(opened) => {
+                // Home was over the review: the pull request is what is shown now.
+                if self.start_page_open {
+                    self.close_start_page();
+                }
                 let mut notice = opened.summary();
                 // A repository that was opened for it is named: the reviewer did not pick it.
                 if let Some(repository) = self.open_pr.opened_in.take() {
@@ -415,6 +433,9 @@ pub fn mount_open_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
                 .on_submit(|st: &mut AppState, _| st.submit_open_pull_request())
                 .build(kit);
             let mut dialog = dialog.child(col().key(OPEN_PR_INPUT_KEY).w_full().child(input));
+            if let Some(suggestions) = crate::review_queue_ui::render_suggestions(s, theme, kit) {
+                dialog = dialog.child(suggestions);
+            }
             if s.workspace.is_none() {
                 dialog = dialog.child(number_repositories(s, theme, kit));
             }
@@ -557,11 +578,35 @@ fn number_repositories(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 /// Keys of the "Open pull request" prompt: `Esc` closes it (or stops what it is busy with),
-/// and while no repository is open `↑` / `↓` choose the repository a number is opened in.
-/// The prompt installs it as its key preview too, so the keys work from the focused field.
+/// `↑` / `↓` choose a suggestion of the Review Queue and `Enter` opens the one chosen, and while no repository is open and a
+/// number is typed they choose the repository the number is opened in. The prompt installs
+/// it as its key preview too, so the keys work from the focused field.
 pub fn open_pull_request_key(s: &mut AppState, e: &KeyEvent) -> bool {
+    let typed_number = s
+        .open_pr
+        .input
+        .text
+        .parse::<PullRequestRef>()
+        .is_ok_and(|reference| reference.repo.is_none());
+    let suggestions = s.suggestion_count();
     match e.key {
         Key::Escape => s.close_open_pull_request(),
+        // A chosen suggestion opens from wherever the keyboard is.
+        Key::Enter if s.open_pr.suggestion.is_some() && !s.open_pull_request_is_busy() => {
+            s.submit_open_pull_request();
+        }
+        Key::Up | Key::Down
+            if suggestions > 0
+                && !s.open_pull_request_is_busy()
+                && !(typed_number && s.workspace.is_none()) =>
+        {
+            s.open_pr.suggestion = match (e.key == Key::Down, s.open_pr.suggestion) {
+                (true, None) => Some(0),
+                (true, Some(at)) => Some((at + 1).min(suggestions - 1)),
+                (false, Some(0) | None) => None,
+                (false, Some(at)) => Some(at - 1),
+            };
+        }
         Key::Up | Key::Down
             if s.workspace.is_none()
                 && !s.open_pull_request_is_busy()
