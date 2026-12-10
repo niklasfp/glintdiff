@@ -725,8 +725,10 @@ pub enum Effect {
     SaveQueueSnoozes,
     /// Look for the clone of a queue row's repository among the known repositories.
     FindQueueRepository(QueueItemKey),
-    /// Drop the Review Queue's runs: the overlay was left.
+    /// Drop the Review Queue's runs and the reading of details: the overlay was left.
     StopQueueRuns,
+    /// Read a queue row's pull request details from its host, on a thread of its own.
+    ReadQueueDetail(glintdiff_core::review_queue::detail::DetailRequest),
     /// Turn the Review Queue on in the settings file, read again first; the outcome comes
     /// back as [`Msg::QueueTurnedOn`].
     TurnQueueOn,
@@ -969,6 +971,11 @@ impl AppModel {
     pub fn activities(&self) -> Vec<Activity> {
         let mut out = Vec::new();
         if let Some(activity) = self.queue.queue.activity() {
+            out.push(activity);
+        }
+        if self.overlay == Overlay::ReviewQueue
+            && let Some(activity) = self.queue.detail_activity()
+        {
             out.push(activity);
         }
         if let Overlay::OpenPullRequest {
@@ -4050,6 +4057,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 .link_card
                 .previews
                 .answer(&url, outcome, std::time::Instant::now());
+            share_host_holds(model);
             return effects;
         }
         Msg::Click { column, row } => {
@@ -6079,14 +6087,47 @@ fn queue_update(model: &mut AppModel, msg: QueueMsg) -> Vec<Effect> {
     let mut effects = Vec::new();
     let shown = model.overlay == Overlay::ReviewQueue;
     // Keys and clicks mean something only while the queue is shown.
-    if !shown && !matches!(msg, QueueMsg::Event { .. } | QueueMsg::Found { .. }) {
+    if !shown
+        && !matches!(
+            msg,
+            QueueMsg::Event { .. } | QueueMsg::Found { .. } | QueueMsg::Detail(_)
+        )
+    {
         return effects;
     }
+    let detail = matches!(msg, QueueMsg::Detail(_));
     let queue_effects = model.queue.handle(msg, &model.config.review_queue);
     for effect in queue_effects {
         apply_queue_effect(model, effect, &mut effects);
     }
+    // A queue that is not on screen (left by this message, or closed before an answer came)
+    // reads no details: what it asked for is dropped and asked again when it is shown.
+    if model.overlay != Overlay::ReviewQueue {
+        let before = effects.len();
+        effects.retain(|effect| !matches!(effect, Effect::ReadQueueDetail(_)));
+        if effects.len() != before {
+            model.queue.details.cancel_loading();
+        }
+    }
+    if detail {
+        share_host_holds(model);
+    }
     effects
+}
+
+/// Tells the link cards about a host the queue's details found out of reach, and the details
+/// about one the link cards found signed out or out of reach
+/// ([`glintdiff_core::link_preview::HostHold`]).
+fn share_host_holds(model: &mut AppModel) {
+    let to_details = model.link_card.previews.take_holds();
+    let wall = model.queue.clock.now();
+    for hold in &to_details {
+        model.queue.details.hold(hold, wall);
+    }
+    let now = std::time::Instant::now();
+    for hold in model.queue.details.take_holds() {
+        model.link_card.previews.hold(&hold, now);
+    }
 }
 
 /// Carries out what the queue asked for: the runs, the snapshot and the lookup become effects
@@ -6109,6 +6150,7 @@ fn apply_queue_effect(model: &mut AppModel, effect: QueueEffect, effects: &mut V
             model.overlay = Overlay::Settings(Box::new(st));
             effects.push(Effect::LoadPatterns);
         }
+        QueueEffect::ReadDetail(request) => effects.push(Effect::ReadQueueDetail(request)),
         QueueEffect::Close => {
             model.overlay = Overlay::None;
             leave_queue(model, effects);
@@ -6126,7 +6168,10 @@ fn leave_queue(model: &mut AppModel, effects: &mut Vec<Effect>) {
     model.queue.looking_up = None;
     model.queue.confirm = None;
     model.queue.snooze = None;
+    model.queue.detail_focus = false;
     model.queue.queue.cancel_refresh();
+    // The reading of details stops with the runs: what was on its way is asked again.
+    model.queue.details.cancel_loading();
     effects.push(Effect::StopQueueRuns);
     if std::mem::take(&mut model.queue.snapshot_dirty) {
         effects.push(Effect::SaveQueueSnapshot);
@@ -7246,6 +7291,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         } else {
                             if github_changed {
                                 model.queue.queue.reset_freshness();
+                                // Another sign-in can answer what could not be read.
+                                model.queue.details.forget_failures();
                             }
                             model.queue.configure(&model.config.review_queue);
                             // A view that went took its listing along: the snapshot follows.

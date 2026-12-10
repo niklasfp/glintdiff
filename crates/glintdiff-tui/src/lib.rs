@@ -27,6 +27,7 @@ pub mod markdown_view;
 pub mod mouse;
 pub mod pr_view;
 pub mod preview;
+pub mod queue_detail_view;
 pub mod queue_picker;
 mod queue_runs;
 pub mod queue_view;

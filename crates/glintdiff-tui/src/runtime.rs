@@ -525,6 +525,7 @@ fn picker_loop(
                             known_repositories(None, &picker.config, paths),
                         );
                     }
+                    PickerEffect::ReadDetail(request) => runs.read_detail(request, &picker.config),
                     PickerEffect::SaveSnapshot => {
                         if let Some(error) =
                             save_snapshot(&mut picker.panel.queue, picker.panel.clock.now(), paths)
@@ -601,7 +602,9 @@ fn picker_loop(
             }
             Event::Mouse(mouse) => match crate::mouse::map_mouse_event(mouse) {
                 Some(Msg::Click { column, row }) => Some(PickerMsg::Click { column, row }),
-                Some(Msg::Wheel { down, .. }) => Some(PickerMsg::Wheel { down }),
+                Some(Msg::Wheel { column, row, down }) => {
+                    Some(PickerMsg::Wheel { column, row, down })
+                }
                 _ => None,
             },
             _ => None,
@@ -1691,6 +1694,7 @@ fn execute_effects(
                 queue_runs.find(key, &model.config, known);
             }
             Effect::StopQueueRuns => queue_runs.stop(),
+            Effect::ReadQueueDetail(request) => queue_runs.read_detail(request, &model.config),
             Effect::TurnQueueOn => {
                 let outcome = turn_queue_on(&model.config_paths);
                 let more = update(model, Msg::QueueTurnedOn(outcome));

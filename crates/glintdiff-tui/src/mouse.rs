@@ -58,6 +58,8 @@ pub enum Hit {
     QueueView(usize),
     /// The filter line of the Review Queue.
     QueueFilter,
+    /// The details of the Review Queue's selected pull request: the wheel scrolls them.
+    QueueDetail,
 }
 
 /// What a click on text that names a key does: what that key does.
@@ -354,7 +356,8 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
         | Hit::SettingsLine(_)
         | Hit::Action(_)
         | Hit::QueueView(_)
-        | Hit::QueueFilter => {}
+        | Hit::QueueFilter
+        | Hit::QueueDetail => {}
     }
     effects
 }
@@ -447,6 +450,16 @@ fn dialog_selected(overlay: &Overlay) -> Option<usize> {
 /// the keyboard stays where it is.
 pub(crate) fn wheel(model: &mut AppModel, column: u16, row: u16, down: bool) -> Vec<Effect> {
     let hits = model.hits.at(column, row);
+    if model.overlay == Overlay::ReviewQueue {
+        if !hits.contains(&Hit::Dialog) {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        for msg in crate::queue_view::wheel(&hits, down) {
+            effects.extend(crate::state::update(model, Msg::Queue(msg)));
+        }
+        return effects;
+    }
     if model.overlay != Overlay::None {
         if !hits.contains(&Hit::Dialog) || !scrolls_with_keys(&model.overlay) {
             return Vec::new();

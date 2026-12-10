@@ -28,7 +28,9 @@ use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::pull_request::PullRequestKey;
-use glintdiff_core::review_queue::sample::{SampleQueue, sample_clock, sample_queue};
+use glintdiff_core::review_queue::sample::{
+    SampleQueue, sample_clock, sample_details, sample_queue,
+};
 use glintdiff_core::search::{SearchEvent, SearchMatch, SearchQuery, SearchView};
 use glintdiff_core::theme::Theme;
 use glintdiff_tui::queue_picker::QueuePicker;
@@ -116,6 +118,12 @@ const SCENES: &[&str] = &[
     "queue-snoozed",
     "queue-next",
     "queue-enriching",
+    // The details of the selected pull request beside the rows; `-narrow` is drawn with
+    // `--cols 100`, where they go below them.
+    "queue-detail",
+    "queue-detail-narrow",
+    "queue-detail-loading",
+    "queue-detail-uncloned",
     "activity",
     "activity-static",
     "link-card-pr",
@@ -1310,9 +1318,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        "queue" | "queue-off" | "queue-empty" | "queue-rate-limited" | "queue-signed-out"
-        | "queue-confirm" | "queue-picker" | "queue-save-view" | "queue-local-first"
-        | "queue-snooze" | "queue-snoozed" | "queue-next" | "queue-enriching" => {
+        "queue"
+        | "queue-off"
+        | "queue-empty"
+        | "queue-rate-limited"
+        | "queue-signed-out"
+        | "queue-confirm"
+        | "queue-picker"
+        | "queue-save-view"
+        | "queue-local-first"
+        | "queue-snooze"
+        | "queue-snoozed"
+        | "queue-next"
+        | "queue-enriching"
+        | "queue-detail"
+        | "queue-detail-narrow"
+        | "queue-detail-loading"
+        | "queue-detail-uncloned" => {
             // The sample queue both apps draw: the rows a run would have listed, never a
             // request. Opening the overlay asks for runs that a headless frame does not start.
             let state = match scene.as_str() {
@@ -1328,6 +1350,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.config.review_queue.enabled = scene != "queue-off";
             let mut panel = QueuePanel::new(sample_queue(state), &model.config.review_queue);
             panel.clock = sample_clock();
+            // The details of the rows as their host would have answered, or still on their
+            // way: never a request.
+            let rows: Vec<_> = panel.rows().iter().map(|shown| shown.row.clone()).collect();
+            panel.details = sample_details(rows.iter(), scene == "queue-detail-loading");
             if scene == "queue-picker" {
                 picker = Some(QueuePicker::new(
                     panel,
@@ -1349,6 +1375,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewStart));
                     for ch in "Passing CI".chars() {
                         let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewChar(ch)));
+                    }
+                }
+                // A pull request of a repository with no clone here.
+                "queue-detail-uncloned" => {
+                    let at = model
+                        .queue
+                        .rows()
+                        .iter()
+                        .position(|shown| shown.row.item.key.label() == "acme/infra #77");
+                    if let Some(at) = at {
+                        let _ = update(&mut model, Msg::Queue(QueueMsg::ClickRow(at)));
                     }
                 }
                 // `z` on the first row: the question how long.
