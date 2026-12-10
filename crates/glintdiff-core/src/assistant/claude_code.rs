@@ -805,7 +805,8 @@ mod tests {
             dir.path(),
             "fake-claude",
             &format!(
-                "#!/bin/sh\ncat > /dev/null\nfor a in \"$@\"; do if [ \"$a\" = \"--resume\" ]; then echo '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"No conversation found with session ID: gone\"]}}'; exit 1; fi; done\ncat <<'EOF'\n{RECORDED}\nEOF\n"
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{dir}/args.txt'\necho '--' >> '{dir}/args.txt'\ncat > /dev/null\nfor a in \"$@\"; do if [ \"$a\" = \"--resume\" ]; then echo '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"No conversation found with session ID: gone\"]}}'; exit 1; fi; done\ncat <<'EOF'\n{RECORDED}\nEOF\n",
+                dir = dir.path().display(),
             ),
         );
         // What was kept of a session whose directory is gone again, as every directory is
@@ -818,6 +819,15 @@ mod tests {
         let (result, _) = run(&script, &mut session, &mut Vec::new(), None);
         assert!(result.is_ok());
         assert_eq!(session_id(&session).as_deref(), Some("sess-1"));
+        // The first question did continue the kept session: the agent was asked to resume it,
+        // and only its answer that the session is gone started a new one.
+        let args = recorded(dir.path(), "args.txt");
+        let first: Vec<&str> = args.split("--\n").next().unwrap().lines().collect();
+        let resumed = first
+            .iter()
+            .position(|a| *a == "--resume")
+            .unwrap_or_else(|| panic!("no --resume in {first:?}"));
+        assert_eq!(first[resumed + 1], "gone");
 
         // A missing executable explains how to fix it.
         let missing = dir.path().join("no-such-claude");

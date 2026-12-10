@@ -2740,54 +2740,83 @@ mod tests {
     fn documents_written_to_be_slow_are_read_in_time_proportional_to_their_size() {
         use std::time::{Duration, Instant};
 
-        let size = 256 * 1024;
-        let fill = |unit: &str| unit.repeat(size / unit.len());
-        let cases = [
+        /// A document of about `size` bytes: `unit` repeated.
+        fn fill(size: usize, unit: &str) -> String {
+            unit.repeat(size / unit.len())
+        }
+
+        // Every case is read at two sizes: linear work costs about four times as much on the
+        // larger one, a scan that starts over at every line about sixteen times.
+        const SIZE: usize = 24 * 1024;
+        const LARGE: usize = 4 * SIZE;
+        // The fastest of three runs, so that a moment of load is not what the comparison sees.
+        const RUNS: usize = 3;
+        // Far above any linear read of these sizes; only a stall reaches it.
+        const BACKSTOP: Duration = Duration::from_secs(60);
+
+        type Case = (&'static str, fn(usize) -> String);
+
+        let cases: [Case; 19] = [
             // Quotes that look like alerts until their last character.
-            fill("> [!NOTE\n\n"),
-            fill("> [!NOTE]x\n\n"),
-            fill("> [!NOTE]\n\n"),
-            fill("> [!NOTE]\n> [a]\n\n"),
+            ("alert until the last character", |size| {
+                fill(size, "> [!NOTE\n\n")
+            }),
+            ("alert marker followed by text", |size| {
+                fill(size, "> [!NOTE]x\n\n")
+            }),
+            ("alert", |size| fill(size, "> [!NOTE]\n\n")),
+            ("alert with a reference", |size| {
+                fill(size, "> [!NOTE]\n> [a]\n\n")
+            }),
             // One line as long as the document, in a quote and as its marker.
-            format!("> [!NOTE]{}\n", fill(" ")),
-            format!("> [!{}]\n", fill("NOTE")),
-            format!("> {}\n", fill("[!")),
-            format!("> [!NOTE]\n{}\n", fill("> ")),
-            format!("> [!NOTE]\n> x\n{}", fill("=\n")),
+            ("long alert line", |size| {
+                format!("> [!NOTE]{}\n", fill(size, " "))
+            }),
+            ("long kind", |size| format!("> [!{}]\n", fill(size, "NOTE"))),
+            ("long quote", |size| format!("> {}\n", fill(size, "[!"))),
+            ("long quoted line", |size| {
+                format!("> [!NOTE]\n{}\n", fill(size, "> "))
+            }),
+            ("alert then a long line", |size| {
+                format!("> [!NOTE]\n> x\n{}", fill(size, "=\n"))
+            }),
             // Alerts and definitions whose product is what the bound is for.
-            format!("{}{}", fill("> [!NOTE]\n\n"), fill("[a]: b\n")),
-            format!(
-                "{}{}",
-                "> [!NOTE]\n\n".repeat(MAX_MARKDOWN_ALERTS),
-                (0..size / 16)
-                    .map(|i| format!("[l{i}]: <u{i}>\n"))
-                    .collect::<String>()
-            ),
-            fill(">"),
-            fill("> [!NOTE]\n> > [!NOTE]\n"),
+            ("many alerts and definitions", |size| {
+                format!("{}{}", fill(size, "> [!NOTE]\n\n"), fill(size, "[a]: b\n"))
+            }),
+            ("long line", |size| fill(size, ">")),
+            ("nested alerts", |size| {
+                fill(size, "> [!NOTE]\n> > [!NOTE]\n")
+            }),
             // Alerts that are cut, whose pieces are read again and compared.
-            fill("> [!NOTE]\n> x\n\n"),
-            format!("> [!NOTE]\n{}", fill("> x\n")),
-            format!("> [!NOTE]\n> {}\n", fill("[")),
-            format!("> [!NOTE]\n> {}\n", fill("a*")),
-            format!("> [!NOTE]\n> x\n{}", fill("--\n")),
-            format!("> [!NOTE]\n> x\n{}", fill("> \ty\n")),
-            format!("{}> [!NOTE]\n> x\n", fill("text [a]\n\n")),
+            ("cut alerts", |size| fill(size, "> [!NOTE]\n> x\n\n")),
+            ("alert then quoted text", |size| {
+                format!("> [!NOTE]\n{}", fill(size, "> x\n"))
+            }),
+            ("alert then brackets", |size| {
+                format!("> [!NOTE]\n> {}\n", fill(size, "["))
+            }),
+            ("alert then emphasis", |size| {
+                format!("> [!NOTE]\n> {}\n", fill(size, "a*"))
+            }),
+            ("alert then a rule", |size| {
+                format!("> [!NOTE]\n> x\n{}", fill(size, "--\n"))
+            }),
+            ("alert then quoted tabs", |size| {
+                format!("> [!NOTE]\n> x\n{}", fill(size, "> \ty\n"))
+            }),
+            ("text then alert", |size| {
+                format!("{}> [!NOTE]\n> x\n", fill(size, "text [a]\n\n"))
+            }),
         ];
-        for case in &cases {
+
+        // Reads `case` as both ways do, and asserts what the pieces may repeat and that both
+        // ways find the same alerts. Returns how long the read took.
+        let read = |case: &str| {
             let started = Instant::now();
             let doc = parse_markdown(case);
             let segments = alert_segments(case);
             let took = started.elapsed();
-            // Linear work on 256 KiB takes milliseconds; the bound leaves room for a slow,
-            // busy machine and an unoptimised build. A scan that starts over at every line
-            // needs about a minute for these inputs even as a bare byte scan, so work that is
-            // not linear still fails here.
-            assert!(
-                took < Duration::from_secs(30),
-                "{took:?} for {:?}...",
-                &case[..40]
-            );
             let total: usize = segments
                 .iter()
                 .map(|s| match s {
@@ -2810,7 +2839,52 @@ mod tests {
                 .filter(|s| matches!(s, MdSegment::Alert { .. }))
                 .count();
             assert_eq!(alerts, callouts, "{:?}...", &case[..40]);
+            took
+        };
+
+        for (what, build) in &cases {
+            let small = build(SIZE);
+            let large = build(LARGE);
+            // Each round reads the small and the large input next to each other, and the round
+            // with the best ratio decides: a round that a busy machine stalled must not
+            // condemn the case.
+            let mut best: Option<(Duration, Duration)> = None;
+            for _ in 0..RUNS {
+                let small_took = read(&small);
+                let large_took = read(&large);
+                let better = best.is_none_or(|(best_small, best_large)| {
+                    large_took.as_secs_f64() / small_took.as_secs_f64()
+                        < best_large.as_secs_f64() / best_small.as_secs_f64()
+                });
+                if better {
+                    best = Some((small_took, large_took));
+                }
+            }
+            let (small_took, large_took) = best.unwrap();
+            let bound = small_took * 8 + Duration::from_millis(50);
+            assert!(
+                large_took < bound,
+                "{what}: {large_took:?} at {LARGE} bytes over {small_took:?} at {SIZE} bytes \
+                 (bound {bound:?})"
+            );
+            assert!(
+                large_took < BACKSTOP,
+                "{what}: {large_took:?} at {LARGE} bytes"
+            );
         }
+
+        // This case reaches the cap on alerts, so the small and the large input do the same
+        // alert work and their ratio would say nothing. It is read at the large size only,
+        // against the backstop.
+        let capped = format!(
+            "{}{}",
+            "> [!NOTE]\n\n".repeat(MAX_MARKDOWN_ALERTS),
+            (0..LARGE / 16)
+                .map(|i| format!("[l{i}]: <u{i}>\n"))
+                .collect::<String>()
+        );
+        let took = read(&capped);
+        assert!(took < BACKSTOP, "alerts at the cap: {took:?}");
     }
 
     #[test]
