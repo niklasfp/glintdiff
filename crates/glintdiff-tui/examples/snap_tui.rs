@@ -126,7 +126,12 @@ const SCENES: &[&str] = &[
     "worktrees",
     "worktrees-confirm",
     "repo-commits",
+    "repo-blame",
 ];
+
+/// The clock the blame scene's ages are read against, so a render does not change with the
+/// day it was made.
+const REPO_BLAME_NOW: i64 = 1_796_600_000;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut repo = PathBuf::from(".");
@@ -312,6 +317,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model.file_dossier.path = Some(path);
                 model.file_dossier.dossier = Some(dossier);
                 glintdiff_tui::history_view::rebuild_file_info(&mut model);
+            }
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::FileInfo;
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            model.status_message = None;
+        }
+        "repo-blame" => {
+            model.enter_workspace_view(WorkspaceView::Repo);
+            model.nav_scope = NavScope::AllFiles;
+            model.repo_files = ws.list_repo_files()?;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            // The longest changed Rust file: enough lines for runs of one commit and the
+            // working tree's own lines to both be in view.
+            let path = model
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.stat.path.ends_with(".rs")
+                        && entry.stat.kind == glintdiff_core::git::FileChangeKind::Modified
+                })
+                .max_by_key(|entry| entry.stat.additions + entry.stat.deletions)
+                .map(|entry| entry.stat.path.clone())
+                .or_else(|| {
+                    model
+                        .repo_files
+                        .iter()
+                        .find(|path| path.ends_with(".rs"))
+                        .cloned()
+                });
+            if let Some(path) = path {
+                model.blame.shown = true;
+                model.load_source_sync(&ws, &path, false)?;
+                glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, REPO_BLAME_NOW);
+                let line = model
+                    .blame
+                    .file
+                    .as_ref()
+                    .map(|file| (file.first_line + 14).min(file.last_line()))
+                    .unwrap_or(1);
+                model.diff_cursor = line.saturating_sub(1) as usize;
+                model.diff_scroll = line.saturating_sub(6) as usize;
+                if let Some(pos) = model.nav_rows.iter().position(|row| {
+                    matches!(row, glintdiff_tui::NavRow::RepoFile { path: p, .. } if p == &path)
+                }) {
+                    model.nav_cursor = pos;
+                }
+                let links = model.external.links.clone();
+                if let Ok(dossier) = ws.file_dossier(&path, None, &links) {
+                    model.file_dossier.path = Some(path.clone());
+                    model.file_dossier.dossier = Some(dossier);
+                    glintdiff_tui::history_view::rebuild_file_info(&mut model);
+                }
             }
             model.inspector_open = true;
             model.inspector_tab = InspectorTab::FileInfo;

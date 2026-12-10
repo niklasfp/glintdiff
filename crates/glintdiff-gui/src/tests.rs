@@ -23457,6 +23457,747 @@ fn repo_view_source_shows_the_gutter_and_d_opens_the_line_in_review() {
     );
 }
 
+/// The clock the blame tests read ages against, so a run on another day reads the same words.
+const BLAME_NOW: i64 = 1_796_600_000;
+
+/// Repo View's Source view of `src/pricing.rs`, as a window has it.
+fn repo_source_rt(fx: &Fixture) -> Runtime<AppState> {
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file(PRICING, true));
+    settle(&mut rt);
+    rt.state.blame.now = Some(BLAME_NOW);
+    rt.state.active_diff_cursor = Some((DiffSide::New, 2, None));
+    rt
+}
+
+#[test]
+fn b_shows_the_blame_gutter_in_repo_source_and_review_view_draws_none() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    assert!(rt.state.blame.shown);
+    let file = rt.state.blame.file.as_ref().expect("the lines are read");
+    let commit = file
+        .at(2)
+        .and_then(|line| line.commit.as_ref())
+        .expect("line 2 was changed by the feature commit")
+        .clone();
+    assert_eq!(commit.subject, "feat: clamp discount percentage");
+    assert!(
+        rt.find("btn-source-blame").is_some(),
+        "the header button is there"
+    );
+    assert!(rt.find("blame-strip").is_some(), "the strip is there");
+
+    // Review View draws none of it, and `B` there changes nothing.
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert!(rt.find("blame-strip").is_none());
+    assert!(rt.find("btn-source-blame").is_none());
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    assert!(rt.state.blame.shown, "Review View's B means nothing");
+    assert!(rt.find("blame-strip").is_none());
+}
+
+#[test]
+fn gb_opens_the_cursor_lines_commit() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    let commit = rt
+        .state
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.at(2))
+        .and_then(|line| line.commit.as_ref())
+        .cloned()
+        .expect("line 2's commit");
+
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("b".into()), plain());
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .history
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.detail.oid.as_str()),
+        Some(commit.oid.as_str())
+    );
+}
+
+#[test]
+fn enter_on_a_blamed_line_opens_its_commit() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    let commit = rt
+        .state
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.at(2))
+        .and_then(|line| line.commit.as_ref())
+        .cloned()
+        .expect("line 2's commit");
+
+    rt.update(|s, _| s.focus = FocusPane::Diff);
+    window_key(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .history
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.detail.oid.as_str()),
+        Some(commit.oid.as_str())
+    );
+}
+
+#[test]
+fn gp_blames_the_parents_version_and_ctrl_o_comes_back() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    let parent = rt
+        .state
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.parent_target(2))
+        .expect("a parent")
+        .rev;
+
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("p".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.source_rev.as_deref(), Some(parent.as_str()));
+    assert_eq!(
+        rt.state.blame.file.as_ref().map(|file| file.rev.as_str()),
+        Some(parent.as_str())
+    );
+    rt.update(|s, _| s.jump_back(None));
+    settle(&mut rt);
+    assert_eq!(rt.state.source_rev, None);
+}
+
+#[test]
+fn enter_does_not_replace_an_open_commit_inspector() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("b".into()), plain());
+    settle(&mut rt);
+    let opened = rt
+        .state
+        .history
+        .inspector
+        .as_ref()
+        .map(|inspector| inspector.detail.oid.clone())
+        .expect("gb opens the inspector");
+
+    rt.update(|s, _| s.focus = FocusPane::Diff);
+    press(&mut rt, Key::Text("j".into()), plain());
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .history
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.detail.oid.as_str()),
+        Some(opened.as_str()),
+        "the inspector keeps the commit it was opened on"
+    );
+}
+
+#[test]
+fn gb_opens_an_inspector_that_keeps_the_keyboard_and_esc_closes_it() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("b".into()), plain());
+    settle(&mut rt);
+    let opened = rt
+        .state
+        .history
+        .inspector
+        .as_ref()
+        .map(|inspector| inspector.detail.oid.clone())
+        .expect("gb opens the inspector");
+
+    press(&mut rt, Key::Text("j".into()), plain());
+    press(&mut rt, Key::Enter, plain());
+    assert_eq!(
+        rt.state
+            .history
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.detail.oid.as_str()),
+        Some(opened.as_str())
+    );
+    press(&mut rt, Key::Escape, plain());
+    assert!(
+        rt.state.history.inspector.is_none(),
+        "Esc closes the inspector"
+    );
+}
+
+#[test]
+fn review_view_keeps_its_own_meaning_for_g_b_and_g_p() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+
+    let before = rt.state.nav_open;
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("b".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.nav_open, !before, "g b toggles the navigator");
+
+    // `g p` stays the previous-hunk key: nothing asks for a blame.
+    let seq = rt.state.blame.seq;
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("p".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.blame.seq, seq);
+    assert!(rt.state.source_rev.is_none());
+}
+
+#[test]
+fn one_blame_thread_serves_every_file_and_wakes_the_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&fired);
+    rt.state.repository.set_waker(std::sync::Arc::new(move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file(PRICING, true));
+    while rt.state.is_loading() {
+        assert!(rt.state.apply_next_answer());
+    }
+
+    press(&mut rt, Key::Text("B".into()), plain());
+    let run = rt
+        .state
+        .blame
+        .run
+        .as_ref()
+        .map(|run| run as *const _)
+        .expect("a blame thread");
+    let started = std::time::Instant::now();
+    while !fired.load(std::sync::atomic::Ordering::SeqCst)
+        && started.elapsed() < std::time::Duration::from_secs(10)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the blame thread wakes the window"
+    );
+    settle(&mut rt);
+
+    // Another file is another request, but the same thread reads it.
+    rt.update(|s, _| s.open_repo_file("tests/pricing_test.rs", true));
+    while rt.state.is_loading() {
+        assert!(rt.state.apply_next_answer());
+    }
+    assert_eq!(
+        rt.state.blame.run.as_ref().map(|run| run as *const _),
+        Some(run),
+        "one blame thread for the window"
+    );
+}
+
+#[test]
+fn e_refuses_another_commits_version_with_a_sentence() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("p".into()), plain());
+    settle(&mut rt);
+    assert!(rt.state.source_rev.is_some());
+
+    rt.update(|s, _| s.open_in_editor(1));
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(said.contains("another commit's version"), "{said}");
+}
+
+#[test]
+fn the_file_info_blame_row_never_hides_the_gutter() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("2".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.request_dossier_if_wanted());
+    settle(&mut rt);
+    click_shown(&mut rt, "file-info-blame");
+    settle(&mut rt);
+    assert!(rt.state.blame.shown);
+    click_shown(&mut rt, "file-info-blame");
+    settle(&mut rt);
+    assert!(rt.state.blame.shown, "the row only turns it on");
+}
+
+#[test]
+fn the_blame_placeholder_matches_a_blamed_cell_in_both_layouts() {
+    let rect = |rt: &Runtime<AppState>, key: &str| rt.presented(key).expect(key).0;
+    for width in [1320.0f32, 520.0] {
+        let fx = create_fixture();
+        let state = AppState::from_config(fx.config.clone(), false);
+        let mut rt = Runtime::new(state, view, (width, 800.0), Env::new(true, 2.0));
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+        press(&mut rt, Key::Text("\\".into()), plain());
+        settle(&mut rt);
+        rt.update(|s, _| s.open_repo_file(PRICING, true));
+        settle(&mut rt);
+        rt.state.blame.now = Some(BLAME_NOW);
+        press(&mut rt, Key::Text("B".into()), plain());
+        settle(&mut rt);
+        let blamed = rect(&rt, "blame-cell-1")[2];
+        assert!(blamed > 0.0, "a blamed cell at {width}");
+        // The lines of a file on their way are a blank cell of the same width.
+        rt.state.blame.file = None;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let placeholder = rect(&rt, "blame-cell-1")[2];
+        assert_eq!(
+            placeholder, blamed,
+            "the placeholder and the blamed cell at {width} must be as wide"
+        );
+    }
+}
+
+/// A repository whose `a.rs` is renamed to `b.rs`, then to `c.rs`, with one line changed in
+/// each rename.
+fn rename_chain_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(repo.join("a.rs"), "one\ntwo\nthree\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "start"]);
+    std::fs::rename(repo.join("a.rs"), repo.join("b.rs")).unwrap();
+    std::fs::write(repo.join("b.rs"), "one\nTWO\nthree\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "rename a to b"]);
+    std::fs::rename(repo.join("b.rs"), repo.join("c.rs")).unwrap();
+    std::fs::write(repo.join("c.rs"), "one\nTWO\nTHREE\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "rename b to c"]);
+    dir
+}
+
+/// A repository with one long source file, longer than the blame line cap.
+fn long_source_repo(lines: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    let text: String = (1..=lines).map(|line| format!("line {line}\n")).collect();
+    std::fs::write(repo.join("long.rs"), text).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "start"]);
+    dir
+}
+
+/// A window on the repository at `repo`, as a test opens one.
+fn window_on(repo: std::path::PathBuf) -> Runtime<AppState> {
+    let config = GuiConfig {
+        repo_path: repo,
+        cli_base: None,
+        target: DiffTarget::BranchAndWorkingTree,
+        cli_theme: Some("auto".into()),
+        open_pr: None,
+        view: WorkspaceView::Review,
+    };
+    window_runtime(AppState::from_config(config, false))
+}
+
+#[test]
+fn after_a_parent_blame_review_view_allows_the_editor() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("p".into()), plain());
+    settle(&mut rt);
+    assert!(rt.state.source_rev.is_some());
+
+    // The diff of the file is not an older version: `e` opens the file on disk again.
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert_eq!(rt.state.source_rev, None);
+    press(&mut rt, Key::Text("e".into()), plain());
+    settle(&mut rt);
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(
+        !said.contains("another commit's version"),
+        "the editor is allowed again: {said}"
+    );
+}
+
+#[test]
+fn ctrl_o_and_i_restore_the_version_a_parent_blame_peeled_back() {
+    let dir = rename_chain_repo();
+    let mut rt = window_on(dir.path().to_path_buf());
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file("c.rs", true));
+    settle(&mut rt);
+    rt.state.blame.now = Some(BLAME_NOW);
+    rt.state.active_diff_cursor = Some((DiffSide::New, 3, None));
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    let target = rt
+        .state
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.parent_target(3))
+        .expect("a parent");
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("p".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.source_rev.as_deref(), Some(target.rev.as_str()));
+    assert_eq!(rt.state.shown_path(), Some("b.rs"));
+
+    window_key(&mut rt, Key::Text("o".into()), ctrl());
+    settle(&mut rt);
+    assert_eq!(rt.state.source_rev, None);
+    assert_eq!(rt.state.shown_path(), Some("c.rs"));
+    window_key(&mut rt, Key::Text("i".into()), ctrl());
+    settle(&mut rt);
+    assert_eq!(rt.state.source_rev.as_deref(), Some(target.rev.as_str()));
+    assert_eq!(rt.state.shown_path(), Some("b.rs"));
+}
+
+#[test]
+fn the_gutter_follows_the_view_when_the_cursor_is_far_away() {
+    let dir = long_source_repo(25_000);
+    let mut rt = window_on(dir.path().to_path_buf());
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file("long.rs", true));
+    settle(&mut rt);
+    rt.state.blame.now = Some(BLAME_NOW);
+    rt.state.focus = FocusPane::Diff;
+    rt.poll = Some(crate::poll_state);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    assert!(rt.state.blame.shown);
+
+    // `G` takes the cursor to the last line, which the first window does not cover.
+    press(&mut rt, Key::Text("G".into()), plain());
+    settle(&mut rt);
+    let cursor = rt.state.cursor_line_in_pane();
+    assert_eq!(cursor, 25_000);
+    assert!(
+        rt.state
+            .blame
+            .file
+            .as_ref()
+            .is_some_and(|file| file.covers(cursor)),
+        "the last line is blamed"
+    );
+
+    // `gg` back to the first.
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("g".into()), plain());
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .blame
+            .file
+            .as_ref()
+            .is_some_and(|file| file.covers(1)),
+        "the first line is blamed"
+    );
+
+    // The wheel takes the view to the top while the cursor stays on the last line: the view
+    // is what is blamed, not the cursor far below it.
+    press(&mut rt, Key::Text("G".into()), plain());
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .blame
+            .file
+            .as_ref()
+            .is_some_and(|file| !file.covers(1)),
+        "the last window is away from the top"
+    );
+    let (x, y) = rt
+        .find(crate::preview::SOURCE_SCROLL_KEY)
+        .expect("source pane");
+    for _ in 0..500 {
+        if rt.state.preview.text_scroll_offset() <= 0.0 {
+            break;
+        }
+        rt.wheel(x, y, 10_000.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .blame
+            .file
+            .as_ref()
+            .is_some_and(|file| file.covers(1)),
+        "the view at the top is blamed"
+    );
+
+    // Idle frames ask for nothing: the view is what is blamed and it is covered, so the
+    // cursor far below it is not chased. An odd and an even number of frames both end here,
+    // so the old alternation (ask around the view, then around the cursor, then around the
+    // view again) cannot hide behind a frame count.
+    let seq = rt.state.blame.seq;
+    for frames in [5, 6] {
+        for _ in 0..frames {
+            rt.frame(1.0 / 60.0);
+            assert!(
+                !rt.state.poll_blame(),
+                "an idle frame answers no blame and asks for no repaint"
+            );
+        }
+        assert!(!rt.state.blame.loading, "no blame is on its way");
+        assert_eq!(
+            rt.state.blame.seq, seq,
+            "{frames} idle frames ask for no blame while the cursor is outside the view"
+        );
+        assert!(
+            rt.state
+                .blame
+                .file
+                .as_ref()
+                .is_some_and(|file| file.covers(1)),
+            "the view at the top is still blamed"
+        );
+    }
+}
+
+#[test]
+fn a_widening_blame_does_not_say_blame_read_again() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.status_message.as_deref(), Some("Blame read."));
+    rt.state.status_message = None;
+    let file = rt.state.blame.file.clone().expect("the lines are read");
+    let seq = rt.state.blame.seq;
+    assert!(rt.state.apply_blame_answer(seq, Ok(file)));
+    assert_eq!(rt.state.status_message, None, "a widening answer is quiet");
+}
+
+#[test]
+fn a_dead_blame_thread_is_dropped_and_not_repainted() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file(PRICING, true));
+    while rt.state.is_loading() {
+        assert!(rt.state.apply_next_answer());
+    }
+    press(&mut rt, Key::Text("B".into()), plain());
+    assert!(rt.state.blame.run.is_some());
+    let seq = rt.state.blame.seq;
+    assert!(
+        rt.state
+            .apply_blame_answer(seq, Err("The blame thread stopped.".into()))
+    );
+    assert!(
+        rt.state.blame.run.is_none(),
+        "the next request starts a new one"
+    );
+    assert!(
+        !rt.state.poll_blame(),
+        "a dead thread must not repaint every frame"
+    );
+    // Shown again, it starts a new thread.
+    press(&mut rt, Key::Text("B".into()), plain());
+    press(&mut rt, Key::Text("B".into()), plain());
+    assert!(rt.state.blame.run.is_some());
+}
+
+#[test]
+fn a_press_on_the_gutter_opens_the_inspector() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    let commit = rt
+        .state
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.at(2))
+        .and_then(|line| line.commit.as_ref())
+        .cloned()
+        .expect("line 2's commit");
+    click_shown(&mut rt, "blame-cell-2");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .history
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.detail.oid.as_str()),
+        Some(commit.oid.as_str()),
+        "a press on the gutter opens the blame commit"
+    );
+}
+
+#[test]
+fn enter_on_the_file_info_blame_row_turns_the_gutter_on() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("2".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.request_dossier_if_wanted());
+    settle(&mut rt);
+    let row = rt
+        .state
+        .file_info
+        .iter()
+        .position(|row| row.blame)
+        .expect("the dossier's blame row");
+    rt.update(|s, _| s.file_info_cursor = row);
+    rt.state.focus = FocusPane::Inspector;
+    window_key(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(rt.state.blame.shown);
+}
+
+#[test]
+fn a_working_tree_line_is_marked_not_committed_yet() {
+    let fx = create_fixture();
+    std::fs::write(
+        fx.config.repo_path.join(PRICING),
+        "// one more\n// and another\npub fn discount(price: i64, pct: i64) -> i64 {\n    let clamped = pct.clamp(0, 100);\n    price.saturating_sub(price.saturating_mul(clamped) / 100)\n}\n",
+    )
+    .unwrap();
+    let mut rt = repo_source_rt(&fx);
+    rt.state.active_diff_cursor = Some((DiffSide::New, 1, None));
+    press(&mut rt, Key::Text("B".into()), plain());
+    settle(&mut rt);
+    let file = rt.state.blame.file.as_ref().expect("the lines are read");
+    assert!(file.at(1).unwrap().uncommitted);
+    assert!(file.at(2).unwrap().uncommitted);
+    assert_eq!(file.at(3).unwrap().author(), "Reviewer");
+    assert!(rt.find("blame-strip").is_some());
+}
+
+#[test]
+fn an_overtaken_blame_answer_is_dropped() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file(PRICING, true));
+    while rt.state.is_loading() {
+        assert!(rt.state.apply_next_answer());
+    }
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
+
+    // `B` starts a run that is not awaited.
+    press(&mut rt, Key::Text("B".into()), plain());
+    assert!(rt.state.blame.run.is_some());
+    let first = rt.state.blame.seq;
+    // Hidden and shown again: a second request replaces the first.
+    press(&mut rt, Key::Text("B".into()), plain());
+    press(&mut rt, Key::Text("B".into()), plain());
+    assert!(rt.state.blame.seq > first);
+
+    let stale = {
+        let workspace = rt.state.workspace.as_ref().expect("a workspace");
+        glintdiff_core::blame::blame_file(
+            &workspace.git,
+            &workspace.context,
+            &workspace.target,
+            &glintdiff_core::blame::BlameRequest::around(PRICING, 1),
+            BLAME_NOW,
+        )
+        .unwrap()
+    };
+    let before = rt.state.blame.file.clone();
+    assert!(!rt.state.apply_blame_answer(first, Ok(stale)));
+    assert_eq!(rt.state.blame.file, before, "the stale answer is dropped");
+}
+
+#[test]
+fn the_file_info_blame_row_turns_the_gutter_on() {
+    let fx = create_fixture();
+    let mut rt = repo_source_rt(&fx);
+    press(&mut rt, Key::Text("2".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.request_dossier_if_wanted());
+    settle(&mut rt);
+    assert!(rt.state.file_info.iter().any(|row| row.blame));
+    click_shown(&mut rt, "file-info-blame");
+    settle(&mut rt);
+    assert!(rt.state.blame.shown);
+}
+
 #[test]
 fn the_view_switch_is_in_the_palette_and_opens_in_repo_view_from_the_config() {
     let fx = create_fixture();

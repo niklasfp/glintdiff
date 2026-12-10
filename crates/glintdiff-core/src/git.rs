@@ -1399,6 +1399,32 @@ impl GitRepository {
         )
     }
 
+    /// [`Self::read_repo_file`] for `path` as it is at `rev`, never the working tree: the
+    /// Source view of an older commit's version of a file (blame peeled back to a parent).
+    pub fn read_repo_file_at_rev(
+        &self,
+        path: &str,
+        rev: &str,
+        allow_large: bool,
+    ) -> Result<SourceFileBlob> {
+        let repo = self.repo.to_thread_local();
+        let oid = resolve_commit_oid(&repo, rev)?;
+        let cap = display_read_cap(path, allow_large);
+        let (bytes, size, cut) = read_tree_path_bounded(&repo, Some(oid), path, cap)?;
+        if bytes.is_none() && !cut {
+            // The path is not in that commit (an empty file reads as `Some(vec![])`).
+            return Err(CoreError::Git(format!("`{path}` is not in {rev}.")));
+        }
+        Ok(source_blob_from_read(
+            path,
+            bytes,
+            size,
+            cut,
+            allow_large,
+            None,
+        ))
+    }
+
     /// [`Self::read_repo_file`] reading at most `max_bytes`: a file over that, or over what
     /// `read_repo_file` would read, has no bytes and was not read. For reads that share a
     /// budget, such as the images a Markdown preview links to.
@@ -1452,24 +1478,46 @@ impl GitRepository {
 
         let is_binary = bytes.as_deref().is_some_and(is_binary_bytes)
             || (cut && unread_side_is_binary(path, disk.as_deref()));
-        let truncated = cut || (!is_binary && text_over_limit(bytes.as_deref(), allow_large));
-        let text = if is_binary || truncated {
-            String::new()
-        } else {
-            bytes
-                .as_deref()
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default()
-        };
-
-        Ok(SourceFileBlob {
-            path: path.to_string(),
+        Ok(source_blob_from_read(
+            path,
             bytes,
-            text,
-            is_binary,
-            truncated,
             size,
-        })
+            cut,
+            allow_large,
+            Some(is_binary),
+        ))
+    }
+}
+
+/// The [`SourceFileBlob`] of what a read found: its bytes, size and whether it was cut,
+/// decoded when it is text. `binary` is what only the reader of the file knows (a header, a
+/// sniff of a file it did not read whole); `None` asks for the bytes alone to decide.
+fn source_blob_from_read(
+    path: &str,
+    bytes: Option<Vec<u8>>,
+    size: u64,
+    cut: bool,
+    allow_large: bool,
+    binary: Option<bool>,
+) -> SourceFileBlob {
+    let is_binary = binary.unwrap_or_else(|| bytes.as_deref().is_some_and(is_binary_bytes));
+    let truncated = cut || (!is_binary && text_over_limit(bytes.as_deref(), allow_large));
+    let text = if is_binary || truncated {
+        String::new()
+    } else {
+        bytes
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default()
+    };
+
+    SourceFileBlob {
+        path: path.to_string(),
+        bytes,
+        text,
+        is_binary,
+        truncated,
+        size,
     }
 }
 
@@ -3010,7 +3058,10 @@ fn read_blob_bounded(
     Ok((Some(blob.take_data()), size, false))
 }
 
-fn read_workdir_bounded(path: &Path, cap: ReadCap) -> Result<Option<(Vec<u8>, u64, bool)>> {
+pub(crate) fn read_workdir_bounded(
+    path: &Path,
+    cap: ReadCap,
+) -> Result<Option<(Vec<u8>, u64, bool)>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if is_no_file_error(&e) => return Ok(None),

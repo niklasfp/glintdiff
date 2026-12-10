@@ -955,6 +955,11 @@ pub struct JumpLocation {
     /// the checked-out branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
+    /// The commit whose version of the file the Source view showed, when it was not the
+    /// checked-out one (blame peeled back to a parent). Restoring the position reads that
+    /// version again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_rev: Option<String>,
 }
 
 /// Bounded browser/Vim-style jump history stack (`Ctrl-o` back, `Ctrl-i` forward).
@@ -989,6 +994,7 @@ impl JumpHistory {
                 && last.view == current.view
                 && last.main_view_mode == current.main_view_mode
                 && last.rev == current.rev
+                && last.source_rev == current.source_rev
         }) {
             return;
         }

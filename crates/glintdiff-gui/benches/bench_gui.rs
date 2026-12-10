@@ -52,6 +52,9 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
 /// cannot stall the whole run. Each loop still takes at least one sample.
 const LOOP_BUDGET: Duration = Duration::from_secs(20);
 
+/// The clock a blame's ages are read against, fixed so a run on another day measures the same.
+const BLAME_NOW: i64 = 1_796_600_000;
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if started_by_bare_cargo_bench(&raw) {
@@ -330,6 +333,62 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     // Review ↔ Repo: the source view of the repository tree and back.
     gui.text_key(&mut rec, "switch_to_repo_view", "\\");
     gui.frames(&mut rec, "repo_view_first_file", 30);
+
+    // The blame gutter of the source in Repo View: the toggle and its first window on the
+    // blame thread, a jump to the end (which asks for the rest when the file is longer than
+    // that window), and off again.
+    if gui.rt.state.view() == glintdiff_gui::WorkspaceView::Repo
+        && gui.rt.state.main_view_mode == MainViewMode::Source
+    {
+        gui.rt.update(|s, _| s.blame.now = Some(BLAME_NOW));
+        let started = Instant::now();
+        gui.act(&mut rec, "blame_toggle", |s, _| s.toggle_blame());
+        while gui.rt.state.blame.loading && started.elapsed() < WORKER_TIMEOUT {
+            gui.rt.update(|s, _| {
+                s.poll_blame();
+            });
+            gui.rt.frame(DT);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        rec.sample("settled:blame_toggle", started.elapsed());
+        rec.counter(
+            "blame_lines",
+            gui.rt
+                .state
+                .blame
+                .file
+                .as_ref()
+                .map(|file| file.lines.len())
+                .unwrap_or(0),
+        );
+        gui.frames(&mut rec, "blame_view", 20);
+        gui.act(&mut rec, "blame_focus_main", |s, _| {
+            s.focus = FocusPane::Diff
+        });
+        let jump_started = Instant::now();
+        gui.text_key(&mut rec, "blame_jump_bottom", "G");
+        while gui.rt.state.blame.loading && jump_started.elapsed() < WORKER_TIMEOUT {
+            gui.rt.update(|s, _| {
+                s.poll_blame();
+            });
+            gui.rt.frame(DT);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        rec.sample("settled:blame_jump_bottom", jump_started.elapsed());
+        gui.frames(&mut rec, "blame_scrolled", 10);
+        rec.counter(
+            "blame_lines_after_jump",
+            gui.rt
+                .state
+                .blame
+                .file
+                .as_ref()
+                .map(|file| file.lines.len())
+                .unwrap_or(0),
+        );
+        gui.act(&mut rec, "blame_toggle_off", |s, _| s.toggle_blame());
+    }
+
     // Repo View's commits: the list, its filters, the next page and a commit's inspector.
     gui.text_key(&mut rec, "open_commits_g", "g");
     gui.text_key(&mut rec, "open_commits_c", "c");
@@ -606,7 +665,6 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     });
     if gui.rt.state.main_view_mode == MainViewMode::Source {
         gui.frames(&mut rec, "source_view", 30);
-
         // The symbol list of that file: show it, narrow the outline as typed, jump to the
         // first match. The drawer is put back for the steps that follow.
         let (inspector_open, inspector_tab) =

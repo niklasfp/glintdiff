@@ -116,6 +116,9 @@ pub enum WorkerReq<F: WorkerFrontend> {
         path: String,
         target: DiffTarget,
         allow_large: bool,
+        /// The commit whose version of the file to read, for a blame peeled back to a parent;
+        /// `None` reads the file the target shows.
+        rev: Option<String>,
         /// The changed row of `path`, when it is one: the source is then loaded with its
         /// [`SourceDiffGutter`](crate::workspace_view::SourceDiffGutter).
         gutter: Option<Box<FileChangeStat>>,
@@ -456,11 +459,16 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             path,
             target,
             allow_large,
+            rev,
             gutter,
             diff_opts,
         } => {
             ws.target = target;
-            match ws.load_source_file(&path, allow_large) {
+            let loaded = match &rev {
+                Some(rev) => ws.load_source_file_at_rev(&path, rev, allow_large),
+                None => ws.load_source_file(&path, allow_large),
+            };
+            match loaded {
                 Ok(source) => {
                     let syntax = if source.blob.is_binary || source.blob.truncated {
                         F::Syntax::default()
@@ -468,8 +476,10 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                         F::highlight(&source.path, &source.blob.text)
                     };
                     // The gutter is worked out here, on the worker thread: a frontend never
-                    // diffs a file while it draws.
+                    // diffs a file while it draws. A version of another commit is not a
+                    // changed file of the review.
                     let gutter = gutter
+                        .filter(|_| rev.is_none())
                         .and_then(|stat| ws.load_source_gutter(&stat, &diff_opts).ok())
                         .map(Box::new);
                     WorkerResp::SourceLoaded {

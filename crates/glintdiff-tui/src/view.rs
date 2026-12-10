@@ -730,9 +730,15 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         return;
     }
     let title = if model.main_view_mode == MainViewMode::Source {
+        let blame = if model.blame.shown { " · Blame" } else { "" };
+        let rev = model
+            .source_rev
+            .as_deref()
+            .map(|rev| format!(" @ {}", rev.chars().take(8).collect::<String>()))
+            .unwrap_or_default();
         match &model.source_view {
             Some(sv) => format!(
-                " {} [Source · {} lines] ",
+                " {} [Source{rev}{blame} · {} lines] ",
                 sv.path,
                 sv.blob.text.lines().count()
             ),
@@ -807,6 +813,24 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         );
         return;
     }
+
+    // The blame strip under the rows names the cursor line's commit; the rows take the row
+    // above it.
+    let strip_area = Rect {
+        x: inner.x,
+        y: inner.bottom().saturating_sub(1),
+        width: inner.width,
+        height: 1,
+    };
+    let strip = crate::blame_view::strip_line(model, inner.width as usize);
+    let inner = if strip.is_some() {
+        Rect {
+            height: inner.height.saturating_sub(1),
+            ..inner
+        }
+    } else {
+        inner
+    };
 
     // The cursor stays in view: it moves with the wheel, so a key never acts on a row the
     // reader cannot see.
@@ -883,6 +907,33 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         model
             .hits
             .add_row(inner, y, rows, Hit::DiffRow(start + offset));
+        // The blame gutter of a source line opens the commit that last changed it.
+        let blame_cells = if model.view() == WorkspaceView::Repo
+            && model.main_view_mode == MainViewMode::Source
+            && model.blame.shown
+        {
+            crate::blame_view::gutter_width(inner.width as usize)
+        } else {
+            0
+        };
+        if blame_cells > 0
+            && let Some(DiffVisualRow::SourceLine { line_no, .. }) =
+                model.diff_rows.get(start + offset)
+            && crate::blame_view::commit_at(model, *line_no).is_some()
+        {
+            model.hits.add(
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: u16::try_from(blame_cells).unwrap_or(u16::MAX),
+                    height: rows,
+                },
+                Hit::Blame {
+                    row: start + offset,
+                    line: *line_no,
+                },
+            );
+        }
         // The gutter of a source line is a pressable way back to Review View.
         if model.view() == WorkspaceView::Repo
             && let Some(DiffVisualRow::SourceLine { line_no, .. }) =
@@ -894,7 +945,9 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         {
             model.hits.add(
                 Rect {
-                    x: inner.x,
+                    x: inner
+                        .x
+                        .saturating_add(u16::try_from(blame_cells).unwrap_or(u16::MAX)),
                     y,
                     width: inner.width.min(2),
                     height: rows,
@@ -922,6 +975,9 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         height,
         model.diff_scroll,
     );
+    if let Some(line) = strip {
+        frame.render_widget(Paragraph::new(line).style(t.surface_style()), strip_area);
+    }
 }
 
 /// The line of row `abs_idx` of the main pane, as drawn on the screen row `row_y` of `inner`.
@@ -977,6 +1033,14 @@ fn diff_row_line(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let mut spans = Vec::new();
+            if model.view() == WorkspaceView::Repo && model.blame.shown {
+                spans.extend(crate::blame_view::line_spans(
+                    model,
+                    t,
+                    *line_no,
+                    inner.width as usize,
+                ));
+            }
             if model.view() == WorkspaceView::Repo {
                 let mark = model
                     .source_gutter
@@ -2493,6 +2557,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     " File view:    O Diff / Source   M Source / Preview (Markdown, images)   L Load large file   D Repo: line in Review",
+                ),
+                Line::raw(
+                    " Blame (Repo): B Gutter   gb / Enter Open the commit   gp Blame the parent commit   Ctrl-o Back",
                 ),
                 Line::raw(
                     " Images:       I Compare a changed image (Side by side / Flip / Difference)   < / > Old / new in Flip",

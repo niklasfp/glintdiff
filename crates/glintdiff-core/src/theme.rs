@@ -211,6 +211,119 @@ pub struct DiffPalette {
     pub cursor_bg: Rgb,
 }
 
+/// The colours of the blame gutter's age bars, one per [`BlameAge`](crate::blame::BlameAge)
+/// bucket, and the one a line that is not committed yet draws.
+///
+/// A theme derives them from its accent unless it sets them: the newest lines take the accent,
+/// and each older bucket is a step further towards the pane's background, down to a floor that
+/// still has 3:1 contrast. The steps are taken in contrast, so the buckets stay distinct and
+/// in order in every built-in preset (colourblind ones included). A standalone custom theme
+/// derives the colours it does not set from its own chrome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlamePalette {
+    pub fresh: Rgb,
+    pub recent: Rgb,
+    pub month: Rgb,
+    pub year: Rgb,
+    pub older: Rgb,
+    /// A line of the working tree that no commit has yet.
+    pub uncommitted: Rgb,
+}
+
+impl BlamePalette {
+    /// The palette of a theme that sets none of its own: one heat gradient from the theme's
+    /// accent down to a 3:1 floor against the pane's background, and the working tree in the
+    /// theme's warning colour. The five steps are spaced in contrast, not in mix, so adjacent
+    /// buckets differ and the order never inverts.
+    pub fn from_chrome(chrome: &ChromePalette) -> Self {
+        let readable = readable_on(chrome.accent, chrome.bg, chrome.ink, 3.0);
+        // A faint accent leaves too little room between the 3:1 floor and the top of the
+        // ramp for four visible steps: lift the top towards the ink colour until it does.
+        let fresh = readable_on(readable, chrome.bg, chrome.ink, MIN_BLAME_TOP_CONTRAST);
+        let top = fresh.contrast_ratio(chrome.bg).max(3.0);
+        let step = |amount: f32| contrast_toward(fresh, chrome.bg, top - (top - 3.0) * amount);
+        Self {
+            fresh,
+            recent: step(0.25),
+            month: step(0.5),
+            year: step(0.75),
+            older: step(1.0),
+            uncommitted: readable_on(chrome.warn, chrome.bg, chrome.ink, 3.0),
+        }
+    }
+}
+
+/// The least contrast the newest blame bar is given, so four steps can fit between it and the
+/// 3:1 floor even in a theme whose accent is barely readable.
+const MIN_BLAME_TOP_CONTRAST: f32 = 3.9;
+
+/// `color` moved towards `background` until its contrast against it is `target` (1.0–21.0).
+/// Mixing towards the background lowers the contrast monotonically, so bisection finds the
+/// one point that has the asked-for contrast.
+fn contrast_toward(color: Rgb, background: Rgb, target: f32) -> Rgb {
+    let target = target.clamp(1.0, 21.0);
+    let mut near = 0.0f32;
+    let mut far = 1.0f32;
+    for _ in 0..24 {
+        let middle = (near + far) / 2.0;
+        if mix(color, background, middle).contrast_ratio(background) > target {
+            near = middle;
+        } else {
+            far = middle;
+        }
+    }
+    // `near` is the last mix that is still above the target: rounding cannot leave a step
+    // below the 3:1 floor.
+    let _ = far;
+    mix(color, background, near)
+}
+
+/// `color` moved `amount` of the way to `other` (0.0 is `color`, 1.0 is `other`).
+fn mix(color: Rgb, other: Rgb, amount: f32) -> Rgb {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |a: u8, b: u8| {
+        (a as f32 + (b as f32 - a as f32) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Rgb {
+        r: channel(color.r, other.r),
+        g: channel(color.g, other.g),
+        b: channel(color.b, other.b),
+    }
+}
+
+/// `color` moved towards `ink` until it has at least `ratio` contrast against `bg`, so a mark
+/// stays visible in a theme whose accents are faint.
+fn readable_on(color: Rgb, bg: Rgb, ink: Rgb, ratio: f32) -> Rgb {
+    if color.contrast_ratio(bg) >= ratio {
+        return color;
+    }
+    let mut out = color;
+    for step in 1..=10 {
+        out = mix(color, ink, step as f32 / 10.0);
+        if out.contrast_ratio(bg) >= ratio {
+            break;
+        }
+    }
+    out
+}
+
+impl Default for BlamePalette {
+    /// The dark theme's semantic colours, for a theme table that sets only some of them.
+    fn default() -> Self {
+        Self {
+            fresh: Rgb::from_hex(0x6aa5f8),
+            recent: Rgb::from_hex(0x62d0e0),
+            month: Rgb::from_hex(0x3fb950),
+            year: Rgb::from_hex(0xc792ea),
+            older: Rgb::from_hex(0x7e8596),
+            uncommitted: Rgb::from_hex(0xe3b341),
+        }
+    }
+}
+
 /// Review status badge colors (`Unreviewed`, `Reviewed`, `Stale`, `Flagged`, `Question`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusPalette {
@@ -288,6 +401,7 @@ pub struct Theme {
     pub appearance: ThemeAppearance,
     pub chrome: ChromePalette,
     pub diff: DiffPalette,
+    pub blame: BlamePalette,
     pub status: StatusPalette,
     pub tags: TagPalette,
     pub syntax: SyntaxPalette,
@@ -363,6 +477,17 @@ impl Theme {
         }
     }
 
+    /// The colour of a blame age bar.
+    pub const fn blame_color(&self, age: crate::blame::BlameAge) -> Rgb {
+        match age {
+            crate::blame::BlameAge::Fresh => self.blame.fresh,
+            crate::blame::BlameAge::Recent => self.blame.recent,
+            crate::blame::BlameAge::Month => self.blame.month,
+            crate::blame::BlameAge::Year => self.blame.year,
+            crate::blame::BlameAge::Older => self.blame.older,
+        }
+    }
+
     /// Resolves a `tree-sitter` syntax token color.
     pub const fn syntax_color(&self, kind: SyntaxTokenKind) -> Rgb {
         self.syntax.color_for_token(kind)
@@ -418,6 +543,7 @@ impl Theme {
             label: "Glint Dark".to_string(),
             appearance: ThemeAppearance::Dark,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x193124),
                 add_emph_bg: Rgb::from_hex(0x285a3a),
@@ -533,6 +659,7 @@ impl Theme {
             label: "Glint Light".to_string(),
             appearance: ThemeAppearance::Light,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xe6ffec),
                 add_emph_bg: Rgb::from_hex(0xabf2bc),
@@ -612,6 +739,7 @@ impl Theme {
             label: "High Contrast Dark".to_string(),
             appearance: ThemeAppearance::Dark,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x0c381c),
                 add_emph_bg: Rgb::from_hex(0x1c6b36),
@@ -691,6 +819,7 @@ impl Theme {
             label: "High Contrast Light".to_string(),
             appearance: ThemeAppearance::Light,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xdafbe1),
                 add_emph_bg: Rgb::from_hex(0x82e596),
@@ -771,6 +900,7 @@ impl Theme {
             label: "Colorblind Safe Dark".to_string(),
             appearance: ThemeAppearance::Dark,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x122a40),
                 add_emph_bg: Rgb::from_hex(0x1e4d78),
@@ -850,6 +980,7 @@ impl Theme {
             label: "Colorblind Safe Light".to_string(),
             appearance: ThemeAppearance::Light,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xe1f1ff),
                 add_emph_bg: Rgb::from_hex(0xa8d5ff),
@@ -929,6 +1060,7 @@ impl Theme {
             label: "Catppuccin Mocha".to_string(),
             appearance: ThemeAppearance::Dark,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x23352f),
                 add_emph_bg: Rgb::from_hex(0x335546),
@@ -1008,6 +1140,7 @@ impl Theme {
             label: "Catppuccin Latte".to_string(),
             appearance: ThemeAppearance::Light,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xdff1df),
                 add_emph_bg: Rgb::from_hex(0xb2dfaf),
@@ -1087,6 +1220,7 @@ impl Theme {
             label: "Tokyo Night".to_string(),
             appearance: ThemeAppearance::Dark,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x20303b),
                 add_emph_bg: Rgb::from_hex(0x2f534c),
@@ -1166,6 +1300,7 @@ impl Theme {
             label: "Nord".to_string(),
             appearance: ThemeAppearance::Dark,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x303f39),
                 add_emph_bg: Rgb::from_hex(0x45604d),
@@ -1245,6 +1380,7 @@ impl Theme {
             label: "Gruvbox Dark".to_string(),
             appearance: ThemeAppearance::Dark,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x2c3624),
                 add_emph_bg: Rgb::from_hex(0x4b5c2d),
@@ -1324,6 +1460,7 @@ impl Theme {
             label: "Dracula".to_string(),
             appearance: ThemeAppearance::Dark,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x213c2e),
                 add_emph_bg: Rgb::from_hex(0x2e6645),
@@ -1403,6 +1540,7 @@ impl Theme {
             label: "Solarized Dark".to_string(),
             appearance: ThemeAppearance::Dark,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x0c3c31),
                 add_emph_bg: Rgb::from_hex(0x1f5f3a),
@@ -1482,6 +1620,7 @@ impl Theme {
             label: "Solarized Light".to_string(),
             appearance: ThemeAppearance::Light,
             chrome,
+            blame: BlamePalette::from_chrome(&chrome),
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xe9f0d2),
                 add_emph_bg: Rgb::from_hex(0xc8dc9a),
@@ -1546,6 +1685,7 @@ impl Theme {
         }
         ov.chrome.apply_to(&mut out.chrome);
         ov.diff.apply_to(&mut out.diff);
+        ov.blame.apply_to(&mut out.blame);
         ov.status.apply_to(&mut out.status);
         ov.tags.apply_to(&mut out.tags);
         ov.syntax.apply_to(&mut out.syntax);
@@ -1566,6 +1706,7 @@ pub struct ThemeOverride {
     pub appearance: Option<ThemeAppearance>,
     pub chrome: ChromePaletteOverride,
     pub diff: DiffPaletteOverride,
+    pub blame: BlamePaletteOverride,
     pub status: StatusPaletteOverride,
     pub tags: TagPaletteOverride,
     pub syntax: SyntaxPaletteOverride,
@@ -1579,6 +1720,7 @@ impl ThemeOverride {
             && self.appearance.is_none()
             && self.chrome == ChromePaletteOverride::default()
             && self.diff == DiffPaletteOverride::default()
+            && self.blame == BlamePaletteOverride::default()
             && self.status == StatusPaletteOverride::default()
             && self.tags == TagPaletteOverride::default()
             && self.syntax == SyntaxPaletteOverride::default()
@@ -1725,6 +1867,41 @@ impl DiffPaletteOverride {
         }
         if let Some(v) = self.cursor_bg {
             dst.cursor_bg = v;
+        }
+    }
+}
+
+/// Partial override of the blame gutter's age colours (`[blame]` in a theme).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlamePaletteOverride {
+    pub fresh: Option<Rgb>,
+    pub recent: Option<Rgb>,
+    pub month: Option<Rgb>,
+    pub year: Option<Rgb>,
+    pub older: Option<Rgb>,
+    pub uncommitted: Option<Rgb>,
+}
+
+impl BlamePaletteOverride {
+    fn apply_to(&self, dst: &mut BlamePalette) {
+        if let Some(v) = self.fresh {
+            dst.fresh = v;
+        }
+        if let Some(v) = self.recent {
+            dst.recent = v;
+        }
+        if let Some(v) = self.month {
+            dst.month = v;
+        }
+        if let Some(v) = self.year {
+            dst.year = v;
+        }
+        if let Some(v) = self.older {
+            dst.older = v;
+        }
+        if let Some(v) = self.uncommitted {
+            dst.uncommitted = v;
         }
     }
 }
@@ -2048,6 +2225,13 @@ impl ThemeRegistry {
         if ov.extends.is_none() && ov.diff.github_border.is_none() && base_id != id {
             theme.diff.github_border = theme.chrome.accent;
         }
+        // A theme of its own derives its blame gradient from its own accent, not from the
+        // preset it was based on; the colours it sets itself win.
+        if ov.extends.is_none() && base_id != id {
+            let mut blame = BlamePalette::from_chrome(&theme.chrome);
+            ov.blame.apply_to(&mut blame);
+            theme.blame = blame;
+        }
         theme.id = id.to_string();
         if ov.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
             theme.label = title_case_slug(id);
@@ -2211,6 +2395,57 @@ mod tests {
         assert_eq!(Rgb::new(0x0a, 0xbc, 0x05).to_hex_string(), "#0abc05");
         assert!(Rgb::parse_hex("#12345").is_err());
         assert!(Rgb::parse_hex("#gggggg").is_err());
+    }
+
+    #[test]
+    fn every_builtin_blame_bar_is_readable_and_in_age_order() {
+        for &id in BUILTIN_THEME_IDS {
+            let theme = Theme::builtin(id).unwrap_or_else(|| panic!("no built-in theme {id}"));
+            let bucket = [
+                ("fresh", theme.blame.fresh),
+                ("recent", theme.blame.recent),
+                ("month", theme.blame.month),
+                ("year", theme.blame.year),
+                ("older", theme.blame.older),
+            ];
+            let contrasts: Vec<f32> = bucket
+                .iter()
+                .map(|(_, color)| color.contrast_ratio(theme.chrome.bg))
+                .collect();
+            for (index, (name, color)) in bucket.iter().enumerate() {
+                assert!(
+                    contrasts[index] >= 3.0 - 0.01,
+                    "{id}: {name} {} has {:.2}:1 against the background",
+                    color.to_hex_string(),
+                    contrasts[index]
+                );
+            }
+            for index in 0..bucket.len() - 1 {
+                assert!(
+                    contrasts[index] >= contrasts[index + 1] + 0.15,
+                    "{id}: {} and {} are not distinct enough or out of age order: {:?}",
+                    bucket[index].0,
+                    bucket[index + 1].0,
+                    contrasts
+                );
+                assert_ne!(
+                    bucket[index].1,
+                    bucket[index + 1].1,
+                    "{id}: {} and {} draw the same bar",
+                    bucket[index].0,
+                    bucket[index + 1].0
+                );
+            }
+            // A line that is not committed yet is told apart from every age bucket.
+            let uncommitted = theme.blame.uncommitted.contrast_ratio(theme.chrome.bg);
+            assert!(
+                uncommitted >= 3.0 - 0.01,
+                "{id}: uncommitted is {uncommitted:.2}:1"
+            );
+            for (_, color) in &bucket {
+                assert_ne!(theme.blame.uncommitted, *color, "{id}");
+            }
+        }
     }
 
     #[test]
@@ -2663,6 +2898,41 @@ comment_border = "#654321"
         reg.register_override("mine-light", &ov);
         let theme = &reg.resolve("mine-light", true, None).theme;
         assert_eq!(theme.diff.comment_border, Rgb::from_hex(0x654321));
+    }
+
+    #[test]
+    fn a_theme_of_its_own_derives_its_blame_gradient_from_its_own_accent() {
+        let mut reg = ThemeRegistry::builtin();
+        let ov: ThemeOverride = toml::from_str(
+            r##"
+[chrome]
+accent = "#123456"
+"##,
+        )
+        .unwrap();
+        reg.register_override("mine", &ov);
+        let theme = &reg.resolve("mine", true, None).theme;
+        let derived = BlamePalette::from_chrome(&theme.chrome);
+        assert_eq!(theme.blame.fresh, derived.fresh);
+        assert_eq!(theme.blame.older, derived.older);
+        assert_ne!(
+            theme.blame.fresh,
+            Theme::dark().blame.fresh,
+            "the gradient is the theme's own, not the preset's"
+        );
+
+        // A colour the theme names itself wins over the derived one.
+        let ov: ThemeOverride = toml::from_str(
+            r##"
+extends = "light"
+[blame]
+fresh = "#654321"
+"##,
+        )
+        .unwrap();
+        reg.register_override("mine-light", &ov);
+        let theme = &reg.resolve("mine-light", true, None).theme;
+        assert_eq!(theme.blame.fresh, Rgb::from_hex(0x654321));
     }
 
     #[test]

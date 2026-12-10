@@ -41,7 +41,8 @@ USAGE:
   glintdiff-bench core --repo <PATH> --scenario startup|watch [--base <REF>] [--mode <MODE>]
 
 FIXTURES (generated, deterministic, no network):
-  small, huge-file, many-files, pathological; history (built on request, for the history target)
+  small, huge-file, many-files, pathological; history (about 1,400 lines, built on request
+  for the history and blame targets and the frontends' blame step)
 
 RUN OPTIONS:
   --out <DIR>            Where results.json and summary.md are written (required)
@@ -92,7 +93,11 @@ fn main() -> ExitCode {
 
 fn parse_fixture(name: &str) -> Result<RepoKind, String> {
     RepoKind::parse(name).ok_or_else(|| {
-        let known: Vec<&str> = RepoKind::ALL.iter().map(|k| k.name()).collect();
+        let known: Vec<&str> = RepoKind::ALL
+            .iter()
+            .map(|k| k.name())
+            .chain([RepoKind::History.name()])
+            .collect();
         format!(
             "unknown fixture '{name}' (expected one of: {})",
             known.join(", ")

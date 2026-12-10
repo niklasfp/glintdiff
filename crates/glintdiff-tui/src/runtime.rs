@@ -829,6 +829,17 @@ fn event_loop(
             }
         }
 
+        // 1a-bis. A blame of the Source view came back.
+        if let Some(blame_msg) = crate::blame_view::poll(model) {
+            let effects = update(model, Msg::Blame(blame_msg));
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
         // Drop any queued image jobs that belong to a file we have already left.
         if model.preview.generation != synced_image_generation {
             synced_image_generation = model.preview.generation;
@@ -911,6 +922,7 @@ fn event_loop(
         // finishes.
         let active_work = model.loading_file
             || model.changes_loading
+            || model.blame.loading
             || model.preview.in_flight > 0
             || debounce_until.is_some();
         if let Some(msg) = next_input(
@@ -1436,6 +1448,7 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         KeyCode::PageUp => Some(Msg::HalfPageUp(half_page * 2)),
         KeyCode::Char('n') => Some(Msg::NextHunk),
         KeyCode::Char('p') => Some(Msg::PrevHunk),
+        KeyCode::Char('B') => Some(Msg::Blame(crate::blame_view::BlameMsg::Toggle)),
         KeyCode::Tab => Some(Msg::NextPane),
         KeyCode::BackTab => Some(Msg::PrevPane),
         KeyCode::Enter | KeyCode::Char(' ') => Some(Msg::SelectOrActivate),
@@ -1679,7 +1692,11 @@ fn execute_effects(
                     links: Box::new(model.external.links.clone()),
                 });
             }
-            Effect::RequestLoadSource { path, allow_large } => {
+            Effect::RequestLoadSource {
+                path,
+                allow_large,
+                rev,
+            } => {
                 let gutter = if model.view() == WorkspaceView::Repo {
                     model
                         .entries
@@ -1694,9 +1711,32 @@ fn execute_effects(
                     path,
                     target: model.target.clone(),
                     allow_large,
+                    rev,
                     gutter,
                     diff_opts: model.diff_opts.clone(),
                 });
+            }
+            Effect::RequestBlame {
+                seq,
+                request,
+                context,
+                target,
+            } => {
+                let job = glintdiff_core::blame::BlameJob {
+                    seq,
+                    git: workspace.git.clone(),
+                    context: *context,
+                    target,
+                    request,
+                    now: chrono::Utc::now().timestamp(),
+                };
+                // One blame thread for the whole app: it keeps the newest request and reads
+                // one at a time, so a reader who steps through files starts no second one.
+                model
+                    .blame
+                    .run
+                    .get_or_insert_with(|| glintdiff_core::blame::BlameRun::start(None))
+                    .request(job);
             }
             Effect::RequestLoadFile { stat, allow_large } => {
                 worker.send(WorkerReq::LoadFile {

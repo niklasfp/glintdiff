@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Bumped whenever generated content changes, so cached fixture repositories are rebuilt.
-pub const FIXTURE_VERSION: &str = "2";
+pub const FIXTURE_VERSION: &str = "3";
 
 /// Branch that holds the base commit of every fixture repository.
 pub const BASE_BRANCH: &str = "main";
@@ -773,13 +773,14 @@ pub enum RepoKind {
     /// of them over the 2 MiB load cap).
     Pathological,
     /// A generated history: 300 commits that touch one file, for the commit log, a file's
-    /// history and its dossier.
+    /// history and its dossier, and for the blame of a viewport and of the whole file.
     History,
 }
 
 impl RepoKind {
     /// The fixtures the end-to-end runner measures by default. `History` is built on request
-    /// (the `history` criterion target), not measured by the runner: it has no change branch.
+    /// for the `history` criterion target and the frontends' blame step, not measured by the
+    /// runner.
     pub const ALL: [Self; 4] = [
         Self::Small,
         Self::HugeFile,
@@ -798,7 +799,11 @@ impl RepoKind {
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.name() == name)
+        // `History` is not measured by the runner but is still built by `fixtures --fixture`.
+        Self::ALL
+            .into_iter()
+            .chain([Self::History])
+            .find(|kind| kind.name() == name)
     }
 
     pub fn description(self) -> &'static str {
@@ -811,7 +816,7 @@ impl RepoKind {
             Self::Pathological => {
                 "minified JS, very long lines, generated file, lockfiles, binary files"
             }
-            Self::History => "300 commits touching one file",
+            Self::History => "300 commits touching one file, then a review of it",
         }
     }
 }
@@ -957,7 +962,9 @@ pub fn build_repo(kind: RepoKind, repo: &Path) -> io::Result<()> {
 pub const HISTORY_COMMITS: usize = 300;
 
 fn build_history(repo: &Path) -> io::Result<()> {
-    let base = rust_source(700, 8 * KIB);
+    // Longer than a blame viewport (about 1,500 lines), so a viewport and the whole file are
+    // different work.
+    let base = rust_source(700, 40 * KIB);
     write_file(repo, "src/history.rs", &base)?;
     write_file(repo, "README.md", "# History benchmark fixture\n")?;
     commit_all(repo, "base")?;
@@ -967,7 +974,12 @@ fn build_history(repo: &Path) -> io::Result<()> {
         write_file(repo, "src/history.rs", &text)?;
         commit_all(repo, &format!("change {i}"))?;
     }
-    Ok(())
+    // A review of the file, for the frontends' blame step: one committed change on the branch
+    // every fixture keeps its changes on.
+    start_change_branch(repo)?;
+    text = mutate_lines_surely(&text, 900, Mutation::LIGHT);
+    write_file(repo, "src/history.rs", &text)?;
+    commit_all(repo, "feat: change the history file")
 }
 
 fn start_change_branch(repo: &Path) -> io::Result<()> {

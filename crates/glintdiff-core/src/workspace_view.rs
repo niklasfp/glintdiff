@@ -560,6 +560,8 @@ pub struct FileInfoRow {
     pub heading: bool,
     /// The row opens the file's history in the commits list.
     pub file_history: bool,
+    /// The row turns the blame gutter on for the file in the pane, as `B` does.
+    pub blame: bool,
 }
 
 impl FileInfoRow {
@@ -571,6 +573,7 @@ impl FileInfoRow {
             commit: None,
             heading: false,
             file_history: false,
+            blame: false,
         }
     }
 
@@ -582,6 +585,7 @@ impl FileInfoRow {
             commit: None,
             heading: true,
             file_history: false,
+            blame: false,
         }
     }
 
@@ -593,6 +597,7 @@ impl FileInfoRow {
             commit: None,
             heading: false,
             file_history: true,
+            blame: false,
         }
     }
 
@@ -604,6 +609,19 @@ impl FileInfoRow {
             commit: Some(oid.into()),
             heading: false,
             file_history: false,
+            blame: false,
+        }
+    }
+
+    /// The row that turns the blame gutter on for the file in the pane, as `B` does.
+    pub fn blame(label: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            label,
+            value: value.into(),
+            commit: None,
+            heading: false,
+            file_history: false,
+            blame: true,
         }
     }
 }

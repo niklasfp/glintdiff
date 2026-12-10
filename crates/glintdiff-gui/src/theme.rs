@@ -75,6 +75,10 @@ pub struct GuiTheme {
     pub comment_border: Color,
     /// The outline of the card of a review thread from GitHub.
     pub github_border: Color,
+    /// The blame gutter's age bars, in the order of [`BlameAge::all`], and the one a line
+    /// that is not committed yet draws.
+    blame_colors: [Color; 5],
+    blame_uncommitted: Color,
     pub scrim: Color,
 
     pub status_unreviewed: Color,
@@ -102,6 +106,19 @@ pub struct GuiTheme {
 }
 
 impl GuiTheme {
+    /// The colour of a blamed line's age bar: the age bucket's colour, or the working tree's
+    /// own for a line no commit has yet.
+    pub fn blame_color(&self, age: glintdiff_core::blame::BlameAge, uncommitted: bool) -> Color {
+        if uncommitted {
+            return self.blame_uncommitted;
+        }
+        let index = glintdiff_core::blame::BlameAge::all()
+            .iter()
+            .position(|bucket| *bucket == age)
+            .unwrap_or(0);
+        self.blame_colors[index]
+    }
+
     /// Builds a desktop `GuiTheme` from a resolved `glintdiff_core::theme::Theme`.
     pub fn from_core(theme: &Theme) -> Self {
         let dark = theme.is_dark();
@@ -143,6 +160,9 @@ impl GuiTheme {
             comment_bg: from_rgb(theme.diff.comment_bg),
             comment_border: from_rgb(theme.diff.comment_border),
             github_border: from_rgb(theme.diff.github_border),
+            blame_colors: glintdiff_core::blame::BlameAge::all()
+                .map(|age| from_rgb(theme.blame_color(age))),
+            blame_uncommitted: from_rgb(theme.blame.uncommitted),
             scrim: from_rgb(theme.chrome.scrim).alpha(scrim_alpha),
 
             status_unreviewed: from_rgb(theme.status.unreviewed),

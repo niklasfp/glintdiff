@@ -189,6 +189,20 @@ github_border = "#4a7bd0"   # the outline of a review thread from GitHub
 
 Every built-in theme's `comment_border` and `github_border` have at least 3:1 contrast against the pane's background, so a card stands out in light and dark themes alike. A theme that `extends` another inherits both outlines; a theme of its own that sets no `comment_border` outlines cards in its `[chrome] border` colour, and one that sets no `github_border` outlines GitHub's threads in its `[chrome] accent` colour.
 
+The blame gutter's age bars are theme colours under `[blame]`, in a theme file, in `[themes.<name>.blame]` and in `[ui.theme_overrides.blame]`:
+
+```toml
+[blame]
+fresh = "#6aa5f8"       # changed today
+recent = "#62d0e0"      # within a week
+month = "#3fb950"       # within a month
+year = "#c792ea"        # within a year
+older = "#7e8596"       # older than that
+uncommitted = "#e3b341" # a line no commit has yet
+```
+
+A built-in theme derives every one of them from its own accent: the four older buckets are steps further towards the pane's background, spaced in contrast and ending at a floor that still has 3:1 against it. A theme that `extends` another inherits the six colours it does not set, and a theme of its own derives the ones it does not name from its own accent.
+
 ## Review Queue
 
 The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). The desktop app shows it on its start page ([Features](features.md#start-page-recent-repositories-and-file-menu-desktop-app)); **Turn on** there saves `enabled = true`. The terminal app shows it over a review with `Q` and on the whole screen with `glintdiff queue` ([Features](features.md#the-review-queue-terminal-app)); `Enter` on its off card turns it on. Turning it on reads `config.toml` again and changes only `enabled`; a file that cannot be read is left as it is, and the queue stays off. In both apps' Settings, **Appearance → Review Queue** has the on/off switch and the refresh interval, and **Review Queue Views** has the views ([Editing views in Settings](#editing-views-in-settings)).
