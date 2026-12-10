@@ -378,15 +378,18 @@ impl ReviewQueueProvider for GitHubQueueProvider {
         };
         let node = answer.pointer("/data/node").unwrap_or(&Value::Null);
         if node.is_null() {
-            let errors = answer
-                .get("errors")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let not_found = errors.is_empty()
-                || errors
-                    .iter()
-                    .any(|e| e.get("type").and_then(Value::as_str) == Some("NOT_FOUND"));
+            // Gone only when GitHub says so, or says nothing at all: an `errors` it did not
+            // shape as a list is a refusal, not a deletion.
+            let not_found = match answer.get("errors") {
+                None | Some(Value::Null) => true,
+                Some(Value::Array(errors)) => {
+                    errors.is_empty()
+                        || errors
+                            .iter()
+                            .any(|e| e.get("type").and_then(Value::as_str) == Some("NOT_FOUND"))
+                }
+                Some(_) => false,
+            };
             if not_found {
                 return Err(gone());
             }
@@ -1891,6 +1894,18 @@ mod tests {
         assert_eq!(detail.reviews, Known::Unknown);
         assert_eq!(detail.closing_issues, Known::Unknown);
         assert_eq!(detail.checks, Known::Unknown);
+    }
+
+    #[test]
+    fn a_null_node_with_errors_it_cannot_read_is_not_taken_for_a_deleted_one() {
+        let (url, _) = serve(|_| ok(r#"{"data": {"node": null}, "errors": "oops"}"#));
+        let error = provider_error(provider(&url).detail(&detail_key(), "PR_kw1").unwrap_err());
+        assert_ne!(error.kind, ProviderErrorKind::NotFound);
+        assert_ne!(error.message, "GitHub no longer has acme/app #412.");
+
+        let (url, _) = serve(|_| ok(r#"{"data": {"node": null}}"#));
+        let error = provider_error(provider(&url).detail(&detail_key(), "PR_kw1").unwrap_err());
+        assert_eq!(error.kind, ProviderErrorKind::NotFound);
     }
 
     #[test]

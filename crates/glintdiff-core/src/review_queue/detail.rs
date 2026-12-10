@@ -24,9 +24,10 @@
 //! fetcher: they hold no frontend type, and the view is built from a [`PreparedDetail`]
 //! whatever filled it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use chrono::{DateTime, Duration, Utc};
@@ -186,7 +187,9 @@ pub struct DetailEntry {
     pub loading: bool,
     /// The last request failed; nothing is asked before its `retry_at`.
     pub failure: Option<DetailFailure>,
-    /// The row's `updated_at` when it was last asked about.
+    /// The row's `updated_at` that the request on its way was asked for.
+    pending_for: Option<DateTime<Utc>>,
+    /// The row's `updated_at` that the last answer read was asked for.
     asked_for: Option<DateTime<Utc>>,
     /// When the last answer was read.
     read_at: Option<DateTime<Utc>>,
@@ -267,7 +270,7 @@ impl DetailCache {
         self.touch(key);
         let entry = self.entries.entry(key.clone()).or_default();
         entry.loading = true;
-        entry.asked_for = Some(row.item.updated_at);
+        entry.pending_for = Some(row.item.updated_at);
     }
 
     /// Takes an answer in. A failure keeps what was read before, which is still worth
@@ -278,7 +281,9 @@ impl DetailCache {
         match outcome {
             DetailOutcome::Skipped => {
                 if let Some(entry) = self.entries.get_mut(&key) {
+                    // The host was not asked, so nothing is known about this change of the row.
                     entry.loading = false;
+                    entry.pending_for = None;
                     if entry.is_empty() {
                         self.forget(&key);
                     }
@@ -291,6 +296,7 @@ impl DetailCache {
                 entry.detail = Some(Arc::new(*prepared));
                 entry.loading = false;
                 entry.failure = None;
+                entry.asked_for = entry.pending_for.take();
                 entry.read_at = Some(now);
             }
             DetailOutcome::Read(Err(error)) => {
@@ -313,6 +319,7 @@ impl DetailCache {
                 }
                 let entry = self.entries.entry(key).or_default();
                 entry.loading = false;
+                entry.pending_for = None;
                 entry.failure = Some(failure);
             }
         }
@@ -322,6 +329,7 @@ impl DetailCache {
     pub fn cancel_loading(&mut self) {
         for entry in self.entries.values_mut() {
             entry.loading = false;
+            entry.pending_for = None;
         }
         self.drop_empty();
     }
@@ -388,8 +396,7 @@ pub struct DetailAnswer {
 }
 
 enum Message {
-    /// A request, with the generation of providers it was asked under.
-    Read(DetailRequest, u64),
+    Read(DetailRequest),
     /// Build the providers again before the next request.
     Reset,
 }
@@ -407,9 +414,13 @@ enum Message {
 pub struct DetailFetch {
     requests: mpsc::Sender<Message>,
     answers: mpsc::Receiver<(u64, DetailAnswer)>,
-    /// Requests asked for and not answered yet.
-    outstanding: Mutex<HashSet<QueueItemKey>>,
-    generation: AtomicU64,
+    /// Requests asked for and not answered yet, with how many of each key are open. Only the
+    /// owner touches them: the type is not `Sync`, since it holds a `Receiver`.
+    outstanding: RefCell<HashMap<QueueItemKey, usize>>,
+    /// How many times [`Self::reset`] was called. The thread stamps each answer with how many
+    /// resets it had read when it read the request, so an answer is from before a reset
+    /// exactly when it was read with the providers that reset replaced.
+    generation: Cell<u64>,
     notify: Option<WorkerNotify>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -430,7 +441,11 @@ impl DetailFetch {
         let spawned = thread::Builder::new()
             .name("glintdiff-pr-detail".to_string())
             .spawn(move || {
-                let _alive = Alive(thread_alive);
+                let _alive = Alive {
+                    alive: thread_alive,
+                    stopped: Arc::clone(&stopped),
+                    notify: thread_notify.clone(),
+                };
                 let send = |generation: u64, answer: DetailAnswer| -> bool {
                     if outbox.send((generation, answer)).is_err() {
                         return false;
@@ -443,13 +458,18 @@ impl DetailFetch {
                 let mut slots: Option<ProviderSlots> = None;
                 // Hosts that said they will not answer for now, until when.
                 let mut held: HashMap<String, DateTime<Utc>> = HashMap::new();
+                // The resets read so far: the generation of the providers in `slots`.
+                let mut generation: u64 = 0;
                 while let Ok(first) = inbox.recv() {
                     let mut reset = false;
-                    let mut read: Vec<(DetailRequest, u64)> = Vec::new();
+                    let mut read: Vec<DetailRequest> = Vec::new();
                     for message in std::iter::once(first).chain(inbox.try_iter()) {
                         match message {
-                            Message::Read(request, generation) => read.push((request, generation)),
-                            Message::Reset => reset = true,
+                            Message::Read(request) => read.push(request),
+                            Message::Reset => {
+                                reset = true;
+                                generation += 1;
+                            }
                         }
                     }
                     if stopped.load(Ordering::Relaxed) {
@@ -460,10 +480,10 @@ impl DetailFetch {
                         held.clear();
                     }
                     // The latest request wins over every one that waited behind it.
-                    let Some((request, generation)) = read.pop() else {
+                    let Some(request) = read.pop() else {
                         continue;
                     };
-                    for (skipped, generation) in read {
+                    for skipped in read {
                         if skipped.key != request.key {
                             let answer = DetailAnswer {
                                 key: skipped.key,
@@ -519,8 +539,8 @@ impl DetailFetch {
         Self {
             requests,
             answers,
-            outstanding: Mutex::new(HashSet::new()),
-            generation: AtomicU64::new(0),
+            outstanding: RefCell::new(HashMap::new()),
+            generation: Cell::new(0),
             notify,
             alive,
             stop,
@@ -529,16 +549,12 @@ impl DetailFetch {
 
     /// Asks for `request`; it replaces any request not yet started.
     pub fn request(&self, request: DetailRequest) {
-        if let Ok(mut outstanding) = self.outstanding.lock() {
-            outstanding.insert(request.key.clone());
-        }
-        let generation = self.generation.load(Ordering::Relaxed);
-        if !self.is_alive()
-            || self
-                .requests
-                .send(Message::Read(request, generation))
-                .is_err()
-        {
+        *self
+            .outstanding
+            .borrow_mut()
+            .entry(request.key.clone())
+            .or_default() += 1;
+        if !self.is_alive() || self.requests.send(Message::Read(request)).is_err() {
             // `poll` answers it.
             if let Some(notify) = &self.notify {
                 notify();
@@ -549,7 +565,7 @@ impl DetailFetch {
     /// Builds the providers again before the next request, and forgets the hosts that said
     /// they would not answer: the accounts or the `[github]` settings changed.
     pub fn reset(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.set(self.generation.get() + 1);
         let _ = self.requests.send(Message::Reset);
     }
 
@@ -564,7 +580,10 @@ impl DetailFetch {
         // Read before the answers: the thread is marked gone only after its last answer was
         // sent, so once it is gone every answer it sent is already waiting.
         let gone = !self.is_alive();
-        let current = self.generation.load(Ordering::Relaxed);
+        let current = self.generation.get();
+        // Details read with the providers a reset replaced are kept: they are what the host
+        // said, and the next look at the row asks again if it changed. Only a failure from
+        // then is put aside, since the new accounts may not fail.
         let mut out: Vec<DetailAnswer> = self
             .answers
             .try_iter()
@@ -575,15 +594,21 @@ impl DetailFetch {
                 answer
             })
             .collect();
-        if let Ok(mut outstanding) = self.outstanding.lock() {
-            for answer in &out {
-                outstanding.remove(&answer.key);
+        let mut outstanding = self.outstanding.borrow_mut();
+        for answer in &out {
+            if let Some(open) = outstanding.get_mut(&answer.key) {
+                *open -= 1;
+                if *open == 0 {
+                    outstanding.remove(&answer.key);
+                }
             }
-            if gone {
-                for key in outstanding.drain() {
+        }
+        if gone {
+            for (key, open) in outstanding.drain() {
+                for _ in 0..open {
                     out.push(DetailAnswer {
                         outcome: DetailOutcome::Read(Err(stopped_error(&key.host))),
-                        key,
+                        key: key.clone(),
                     });
                 }
             }
@@ -598,12 +623,23 @@ impl Drop for DetailFetch {
     }
 }
 
-/// Marks the fetch as gone when the thread ends, however it ends.
-struct Alive(Arc<AtomicBool>);
+/// Marks the fetch as gone when the thread ends, however it ends, and wakes its owner, whose
+/// next [`DetailFetch::poll`] answers what the thread left. A fetch that was dropped has no
+/// owner left to wake.
+struct Alive {
+    alive: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    notify: Option<WorkerNotify>,
+}
 
 impl Drop for Alive {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.alive.store(false, Ordering::Release);
+        if !self.stopped.load(Ordering::Relaxed)
+            && let Some(notify) = &self.notify
+        {
+            notify();
+        }
     }
 }
 
@@ -1235,6 +1271,33 @@ mod tests {
     }
 
     #[test]
+    fn a_change_of_the_row_that_was_never_read_is_asked_about_at_once() {
+        let mut cache = DetailCache::default();
+        let mut r = row(1);
+        cache.apply(loaded(&r), now());
+        r.item.updated_at += Duration::minutes(5);
+        for outcome in [
+            DetailOutcome::Skipped,
+            DetailOutcome::Read(Err(error(ProviderErrorKind::Other, Some(now())))),
+        ] {
+            cache.mark_loading(&r);
+            cache.apply(
+                DetailAnswer {
+                    key: r.item.key.clone(),
+                    outcome,
+                },
+                now(),
+            );
+            // A failure waits for its retry time, unless the accounts changed.
+            cache.forget_failures();
+            assert!(
+                cache.wants(&r, now() + Duration::seconds(1)),
+                "the host was never asked about this change"
+            );
+        }
+    }
+
+    #[test]
     fn a_later_hold_is_not_shortened() {
         let mut cache = DetailCache::default();
         let (a, b) = (row(1), row(2));
@@ -1493,12 +1556,14 @@ mod tests {
         until("the request read", || !s.calls.lock().unwrap().is_empty());
         cache.mark_loading(&row(2));
         s.fetch.request(request(2));
+        s.fetch.request(request(2));
         open(&s.gate);
         until("the fetch to be gone", || !s.fetch.is_alive());
+        until("the owner woken", || *s.notified.lock().unwrap() >= 1);
         let answers = s.fetch.poll();
         let mut keys: Vec<u64> = answers.iter().map(|a| a.key.number).collect();
         keys.sort_unstable();
-        assert_eq!(keys, [2, 66], "each request answered once");
+        assert_eq!(keys, [2, 2, 66], "each request answered once");
         for answer in answers {
             assert!(matches!(answer.outcome, DetailOutcome::Read(Err(_))));
             cache.apply(answer, now());
@@ -1526,6 +1591,25 @@ mod tests {
         open(&s.gate);
         let answers = wait_for(&s.fetch, 1);
         assert_eq!(answers[0].outcome, DetailOutcome::Skipped);
+    }
+
+    #[test]
+    fn a_request_queued_before_a_reset_is_read_with_the_new_accounts() {
+        let s = start();
+        s.fetch.request(request(1));
+        until("the first request read", || {
+            !s.calls.lock().unwrap().is_empty()
+        });
+        s.fetch.request(request(13));
+        s.fetch.reset();
+        open(&s.gate);
+        let answers = wait_for(&s.fetch, 2);
+        let gone = answers.iter().find(|a| a.key.number == 13).unwrap();
+        let DetailOutcome::Read(Err(error)) = &gone.outcome else {
+            panic!("the failure of the new accounts, not {:?}", gone.outcome);
+        };
+        assert_eq!(error.kind, ProviderErrorKind::NotFound);
+        assert_eq!(*s.builds.lock().unwrap(), 2);
     }
 
     #[test]
