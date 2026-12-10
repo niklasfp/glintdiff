@@ -384,10 +384,10 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 )),
         );
     }
-    // A request of the agent that waits takes the place of the question box, and the
-    // keyboard with it: a key meant for the box never answers the agent.
+    // A request of the agent that waits shows above the question box, which keeps the
+    // keyboard if it has it: a key meant for the box never answers the agent.
     if code && let Some(prompt) = chat.waiting_permission() {
-        return stack.child(crate::code_mode_ui::render_permission_card(
+        stack = stack.child(crate::code_mode_ui::render_permission_card(
             s, prompt, theme, kit,
         ));
     }

@@ -785,6 +785,14 @@ pub struct AppState {
     pub code_assistant: AssistantChat,
     /// The worktree whose trust for Code Mode is being asked about, while the question is open.
     pub code_trust: Option<PathBuf>,
+    /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
+    /// thread of its own while Repo View shows ([`AppState::poll_code_disk`]).
+    pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
+    /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
+    /// being read: the answer decides, when it comes.
+    pub code_wanted: bool,
+    /// When the card of the request that waits appeared: its keys count only a moment later.
+    pub permission_arming: glintdiff_core::assistant::code_mode::PermissionArming,
 
     pub settings: GuiSettingsState,
     /// Font picker inputs, installed-font list and the families applied to Rune.
@@ -1106,6 +1114,9 @@ impl AppState {
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
             code_trust: None,
+            code_disk: Default::default(),
+            code_wanted: false,
+            permission_arming: Default::default(),
             settings: GuiSettingsState::default(),
             fonts_ui: FontSettingsUi::default(),
             patterns_ui: PatternsUi::default(),
@@ -7175,6 +7186,8 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     // Streamed assistant output arrives from a background thread and never blocks the UI.
     changed |= s.poll_assistant();
     changed |= s.keep_code_mode_valid();
+    // What Code Mode needs from the disk is read on a thread of its own.
+    changed |= s.poll_code_disk();
     // A pull request being fetched for review reports back from its own thread.
     changed |= s.poll_open_pull_request();
     // An import of issue tracker patterns asked GitHub from its own thread.

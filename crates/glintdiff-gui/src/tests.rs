@@ -28004,14 +28004,15 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
 }
 
 #[test]
-fn a_permission_request_takes_the_keyboard_from_the_question_box_and_is_answered_by_key_and_button()
-{
+fn a_permission_request_leaves_the_keyboard_where_it_is_and_is_answered_by_key_and_button() {
     use crate::code_mode_ui::{
         PERMISSION_ALLOW_EDITS_KEY, PERMISSION_CARD_KEY, PERMISSION_REJECT_KEY,
     };
     use glintdiff_core::assistant::ChatEntry;
     use glintdiff_core::assistant::RunnerUpdate;
-    use glintdiff_core::assistant::code_mode::PermissionDecision;
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, PermissionDecision, TOO_SOON_MESSAGE,
+    };
 
     let decision_of = |s: &AppState, id: u64| {
         s.code_assistant
@@ -28021,6 +28022,11 @@ fn a_permission_request_takes_the_keyboard_from_the_question_box_and_is_answered
                 ChatEntry::Permission { prompt, decision } if prompt.id == id => Some(*decision),
                 _ => None,
             })
+    };
+    // The card has shown long enough for its keys to count.
+    let armed = |s: &mut AppState, id: u64| {
+        s.permission_arming =
+            PermissionArming::shown_since(id, std::time::Instant::now() - PERMISSION_ARMING);
     };
 
     let fx = create_fixture();
@@ -28038,27 +28044,52 @@ fn a_permission_request_takes_the_keyboard_from_the_question_box_and_is_answered
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    // The question box's own field has the keyboard.
     assert_eq!(focused_element(&rt).as_deref(), Some("input"));
     rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(1, true))));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    // The card takes the box's place and the keyboard: `y` answers, nothing is typed.
+    // The card shows above the box, which keeps the keyboard: what is typed stays text, the
+    // session allowance's `Y` included, and nothing is answered.
     assert!(rt.find(PERMISSION_CARD_KEY).is_some());
-    assert!(rt.find(crate::ASSISTANT_INPUT_KEY).is_none());
+    assert!(rt.find(crate::ASSISTANT_INPUT_KEY).is_some());
+    assert_eq!(focused_element(&rt).as_deref(), Some("input"));
+    rt.update(|s, _| armed(s, 1));
+    window_key(&mut rt, Key::Text("Y".into()), shift());
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    window_key(&mut rt, Key::Text("n".into()), plain());
+    assert_eq!(decision_of(&rt.state, 1), Some(None));
+    assert_eq!(rt.state.assistant_input.text, "Yyn");
+    assert_eq!(focused_element(&rt).as_deref(), Some("input"));
+
+    // Given the keyboard, the card answers with its keys, but not just as it appears.
+    rt.update(|s, _| {
+        s.permission_arming = PermissionArming::default();
+        s.permission_arming.show(1, std::time::Instant::now());
+        s.pending_focus = Some(PERMISSION_CARD_KEY);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
     assert_eq!(focused_element(&rt).as_deref(), Some(PERMISSION_CARD_KEY));
+    window_key(&mut rt, Key::Text("Y".into()), shift());
+    assert_eq!(decision_of(&rt.state, 1), Some(None));
+    assert_eq!(rt.state.status_message.as_deref(), Some(TOO_SOON_MESSAGE));
+    rt.update(|s, _| armed(s, 1));
     window_key(&mut rt, Key::Text("y".into()), plain());
     assert_eq!(
         decision_of(&rt.state, 1),
         Some(Some(PermissionDecision::AllowOnce))
     );
-    assert!(rt.state.assistant_input.text.is_empty());
+    assert_eq!(rt.state.assistant_input.text, "Yyn");
     assert!(rt.find(PERMISSION_CARD_KEY).is_none());
 
-    // The next is rejected with its button.
+    // The next is rejected with its button, at once: a press is never held back.
     rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(2, true))));
-    rt.frame(1.0 / 60.0);
+    // Once the card has settled above the box.
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
     click(&mut rt, PERMISSION_REJECT_KEY);
     rt.frame(1.0 / 60.0);
     assert_eq!(
@@ -28072,7 +28103,10 @@ fn a_permission_request_takes_the_keyboard_from_the_question_box_and_is_answered
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
+    rt.update(|s, _| armed(s, 3));
     assert!(rt.find(PERMISSION_ALLOW_EDITS_KEY).is_none());
+    rt.update(|s, _| s.pending_focus = Some(PERMISSION_CARD_KEY));
+    rt.frame(1.0 / 60.0);
     window_key(&mut rt, Key::Text("Y".into()), shift());
     assert_eq!(decision_of(&rt.state, 3), Some(None));
 
@@ -28081,7 +28115,7 @@ fn a_permission_request_takes_the_keyboard_from_the_question_box_and_is_answered
     rt.frame(1.0 / 60.0);
     window_key(&mut rt, Key::Text("y".into()), plain());
     assert_eq!(decision_of(&rt.state, 3), Some(None));
-    // `n` in the side panel rejects it.
+    // `n` in the side panel, with nothing in it focused, rejects it.
     rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
     rt.frame(1.0 / 60.0);
     window_key(&mut rt, Key::Text("n".into()), plain());
@@ -28089,6 +28123,61 @@ fn a_permission_request_takes_the_keyboard_from_the_question_box_and_is_answered
         decision_of(&rt.state, 3),
         Some(Some(PermissionDecision::Reject))
     );
+}
+
+#[test]
+fn code_mode_reads_the_worktree_off_the_ui_thread_and_the_toggle_says_so() {
+    use crate::code_mode_ui::{CODE_MODE_CHECKING_KEY, CODE_MODE_CODE_KEY, CODE_TRUST_KEY};
+    use glintdiff_core::assistant::code_mode::CHECKING_WORKTREE;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.inspector_tab = InspectorTab::Assistant;
+    // The window: nothing waits for an answer.
+    let mut state = state.load_in_background();
+    let workdir = state.workspace.as_ref().unwrap().context.workdir.clone();
+    // Repo View starts the look on a thread of its own; until its answer is taken (no poll
+    // runs yet), the toggle says it checks.
+    let trust_file = state
+        .config_paths
+        .code_mode_trust_file()
+        .map(std::path::Path::to_path_buf);
+    state
+        .code_disk
+        .keep(Some(&workdir), trust_file.as_deref(), || {});
+    let mut rt = window_runtime(state);
+    frames(&mut rt);
+    assert!(
+        drawn_text(&rt).contains(CHECKING_WORKTREE),
+        "{}",
+        drawn_text(&rt)
+    );
+    assert!(rt.find(CODE_MODE_CHECKING_KEY).is_some());
+    // Asked for meanwhile, Code Mode waits for the answer and says why.
+    click(&mut rt, CODE_MODE_CODE_KEY);
+    frames(&mut rt);
+    assert!(rt.state.code_wanted);
+    assert_eq!(rt.state.status_message.as_deref(), Some(CHECKING_WORKTREE));
+    assert!(rt.find(CODE_TRUST_KEY).is_none());
+    // The poll takes the answer when it is there.
+    rt.poll = Some(crate::poll_state);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rt.find(CODE_TRUST_KEY).is_none() && std::time::Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The answer arrived off the UI thread: the scratch state trusts nothing, so the trust
+    // question opens, and the toggle no longer says it checks.
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
+    assert!(rt.find(CODE_MODE_CHECKING_KEY).is_none());
+    assert_ne!(rt.state.status_message.as_deref(), Some(CHECKING_WORKTREE));
+    // Leaving Repo View forgets what was read.
+    window_key(&mut rt, Key::Escape, plain());
+    rt.update(|s, tx| s.switch_workspace_view(WorkspaceView::Review, Some(tx)));
+    frames(&mut rt);
+    assert_eq!(rt.state.code_disk.facts(&workdir), None);
 }
 
 #[test]
