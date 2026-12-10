@@ -811,7 +811,7 @@ mod tests {
         // What was kept of a session whose directory is gone again, as every directory is
         // when its question has been answered.
         let kept = KeptSession {
-            dir_name: format!("glintdiff-assistant-{}", "0123456789abcdef".repeat(2)),
+            dir_name: crate::test_support::gone_private_dir_name(),
             id: "gone".to_string(),
         };
         let mut session = Some(kept.stored());

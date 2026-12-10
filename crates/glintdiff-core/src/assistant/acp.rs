@@ -2060,10 +2060,11 @@ done
     }
 
     /// What GlintDiff kept of a session with this id from an earlier question, in a directory
-    /// that is gone again, as every directory is when its question has been answered.
+    /// that is gone again, as every directory is when its question has been answered. The
+    /// directory's name is one of GlintDiff's own, and no other test can have taken it.
     fn kept_session(id: &str) -> Option<String> {
         let kept = KeptSession {
-            dir_name: format!("glintdiff-assistant-{}", "0123456789abcdef".repeat(2)),
+            dir_name: crate::test_support::gone_private_dir_name(),
             id: id.to_string(),
         };
         Some(kept.stored())

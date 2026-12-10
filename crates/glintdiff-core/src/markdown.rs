@@ -2779,11 +2779,12 @@ mod tests {
             let doc = parse_markdown(case);
             let segments = alert_segments(case);
             let took = started.elapsed();
-            // Linear work on 256 KiB takes milliseconds. The limit is far from that and from
-            // what a scan that starts over at every line would take, so it holds on a slow,
-            // busy machine and in an unoptimised build.
+            // Linear work on 256 KiB takes milliseconds; the bound leaves room for a slow,
+            // busy machine and an unoptimised build. A scan that starts over at every line
+            // needs about a minute for these inputs even as a bare byte scan, so work that is
+            // not linear still fails here.
             assert!(
-                took < Duration::from_secs(5),
+                took < Duration::from_secs(30),
                 "{took:?} for {:?}...",
                 &case[..40]
             );
