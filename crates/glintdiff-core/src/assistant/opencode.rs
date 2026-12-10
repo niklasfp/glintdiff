@@ -21,15 +21,20 @@ pub(crate) const OPENCODE_PROGRAMS: &[&str] = &["opencode", "opencode-ai"];
 /// Variables that put configuration or permissions over what `OPENCODE_CONFIG_CONTENT` sets:
 /// another switch for the project's configuration, which opencode reads before
 /// `OPENCODE_DISABLE_PROJECT_CONFIG` and so could let the repository's files back in, a
-/// permission set of their own, another configuration file or directory, and sharing a
-/// session without asking. Taken out of the environment of every opencode GlintDiff starts
-/// with its own agent ([`strip_opencode_overrides`]).
+/// permission set of their own, another configuration file or directory, sharing a session
+/// without asking, features switched on by name (`OPENCODE_FLAGS`), another home and another
+/// managed configuration directory (read for tests, honoured by every build), and the terminal
+/// client's own configuration, which can name plugins. Taken out of the environment of every
+/// opencode GlintDiff starts with its own agent ([`strip_opencode_overrides`]).
 pub(crate) const OPENCODE_OVERRIDING_VARIABLES: &[&str] = &[
     "OPENCODE_CONFIG_PROJECT_DISABLE",
     "OPENCODE_PERMISSION",
     "OPENCODE_CONFIG",
     "OPENCODE_CONFIG_DIR",
     "OPENCODE_AUTO_SHARE",
+    "OPENCODE_FLAGS",
+    "OPENCODE_TEST_HOME",
+    "OPENCODE_CLI_CONFIG_CONTENT",
 ];
 
 /// opencode's built-in agents that work on files: `build` and `plan`, which a session can be
@@ -42,17 +47,50 @@ const QUIET_AGENTS: &[&str] = &["compaction", "title", "summary"];
 /// An agent of GlintDiff's own that a session runs in: its name is the prefix and 16 random
 /// hexadecimal digits, new for every launch, so no configuration of the reviewer's can name it
 /// beforehand.
+///
+/// It holds the name the review tools' MCP server is given for the same launch ([`Self::server`])
+/// for the same reason. opencode names an MCP tool `<server>_<tool>`, one tool per name, so
+/// under a fixed server name a server of the reviewer's own (`glintdiff`, or `glintdiff_get`
+/// with a tool `file_diff`) could give a tool the name of a review tool, and the permission
+/// that allows the review tools would allow it too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OwnedAgent {
     pub(crate) name: String,
+    server: String,
 }
+
+/// What the review tools' MCP server is named before its random part ([`OwnedAgent::server`]).
+const SERVER_PREFIX: &str = "glintdiff-";
 
 impl OwnedAgent {
     pub(crate) fn new(prefix: &str) -> Self {
         let random = super::private_dir::random_name();
+        let server = super::private_dir::random_name();
         Self {
             name: format!("{prefix}{}", &random[..16]),
+            server: format!("{SERVER_PREFIX}{}", &server[..16]),
         }
+    }
+
+    /// The name of the review tools' MCP server for this launch: `glintdiff-` and 16 random
+    /// lowercase hexadecimal digits, characters opencode keeps as they are when it makes a tool
+    /// name of it. It is the name given to the agent over ACP, and the only server whose tools
+    /// the permission block allows.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The review tool a tool call's label names, when the label is exactly
+    /// `<server>_<tool>` for this launch's server and a review tool. Nothing else counts: not
+    /// another prefix, not the bare tool name, not anything around it.
+    pub(crate) fn server_tool(&self, label: &str) -> Option<&'static str> {
+        let tool = label
+            .strip_prefix(self.server.as_str())?
+            .strip_prefix('_')?;
+        super::tools::review_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .find(|name| *name == tool)
     }
 
     /// Whether a session mode the agent offers is this agent. opencode names a mode by its
@@ -190,6 +228,63 @@ mod tests {
         assert!(!one.is_mode("build", "Build"));
     }
 
+    /// What opencode makes of an MCP server's name in a tool's name.
+    fn sanitised(name: &str) -> String {
+        name.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_mcp_server_gets_a_new_name_that_opencode_keeps_as_it_is() {
+        let one = OwnedAgent::new("glintdiff-code-");
+        let two = OwnedAgent::new("glintdiff-code-");
+        assert_ne!(one.server(), two.server());
+        for agent in [&one, &two] {
+            let random = agent.server().strip_prefix("glintdiff-").unwrap();
+            assert_eq!(random.len(), 16);
+            assert!(
+                random
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+            );
+            assert_eq!(sanitised(agent.server()), agent.server());
+            assert_ne!(agent.server(), agent.name);
+        }
+
+        let server = one.server();
+        assert_eq!(
+            one.server_tool(&format!("{server}_get_file_diff")),
+            Some("get_file_diff")
+        );
+        for near in [
+            // A server of the reviewer's named `glintdiff`, or `glintdiff_get` with a tool
+            // `file_diff`: both give `glintdiff_get_file_diff`.
+            "glintdiff_get_file_diff".to_string(),
+            "get_file_diff".to_string(),
+            "mcp__glintdiff__get_file_diff".to_string(),
+            format!("{}_get_file_diff", two.server()),
+            format!("{server}_run_shell"),
+            format!("{server}_get_file_diff "),
+            format!(" {server}_get_file_diff"),
+            format!("{server}__get_file_diff"),
+            format!("{server}-get_file_diff"),
+            format!("{server}_get_file_diff: src/lib.rs"),
+            format!("x{server}_get_file_diff"),
+            format!("{}_get_file_diff", server.to_uppercase()),
+            format!("{server}_"),
+            server.to_string(),
+        ] {
+            assert_eq!(one.server_tool(&near), None, "{near}");
+        }
+    }
+
     #[test]
     fn the_owned_agent_is_defined_here_alone_with_deny_first() {
         let agent = OwnedAgent::new("glintdiff-test-");
@@ -243,6 +338,10 @@ mod tests {
             // Read before `OPENCODE_DISABLE_PROJECT_CONFIG`: set off, it lets the project's
             // configuration back in.
             .env("OPENCODE_CONFIG_PROJECT_DISABLE", "false")
+            .env("OPENCODE_FLAGS", "all")
+            .env("OPENCODE_TEST_HOME", "/elsewhere")
+            .env("OPENCODE_TEST_MANAGED_CONFIG_DIR", "/elsewhere/managed")
+            .env("OPENCODE_CLI_CONFIG_CONTENT", r#"{"plugin":["tool"]}"#)
             .env("OPENCODE_MODEL", "p/m");
         strip_opencode_overrides(&mut command);
         let envs: Vec<(String, Option<String>)> = command
@@ -266,6 +365,10 @@ mod tests {
             "OPENCODE_CONFIG",
             "OPENCODE_CONFIG_DIR",
             "OPENCODE_AUTO_SHARE",
+            "OPENCODE_FLAGS",
+            "OPENCODE_TEST_HOME",
+            "OPENCODE_TEST_MANAGED_CONFIG_DIR",
+            "OPENCODE_CLI_CONFIG_CONTENT",
         ] {
             assert!(OPENCODE_OVERRIDING_VARIABLES.contains(&name), "{name}");
         }

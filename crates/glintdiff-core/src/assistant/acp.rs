@@ -319,6 +319,7 @@ fn run_turn_with(
             Place::Repo(code) => Some(CodeGate::new(code)),
         },
         owned_agent: None,
+        review_server: None,
     };
 
     history.push(user_message.clone());
@@ -558,10 +559,11 @@ struct NamedTool {
 /// what the call says about itself.
 ///
 /// Agents name MCP tools differently (`mcp__glintdiff__get_file_diff`,
-/// `mcp_glintdiff_get_file_diff`, `glintdiff_get_file_diff`, `glintdiff-get_file_diff`,
+/// `mcp_glintdiff_get_file_diff`, `glintdiff__get_file_diff`, `glintdiff-get_file_diff`,
 /// `get_file_diff (glintdiff MCP Server)`, ...), so the tool name or title must be a review
 /// tool name behind a `glintdiff` server prefix or in front of a note naming that server, and
-/// nothing else may follow it except `: details`. A name without the server is not enough here:
+/// nothing else may follow it except `: details`. opencode's `glintdiff_` is no such prefix: its
+/// calls are judged by [`owned_review_call`] alone. A name without the server is not enough here:
 /// see [`AnnouncedTools`] for when it is accepted. Tool calls the agent itself classifies as
 /// edits, deletions, moves, or command execution are never review tools.
 pub fn is_review_tool_call(
@@ -650,7 +652,17 @@ fn is_write_kind(kind: Option<ToolKind>) -> bool {
 fn named_review_tool(server: &ReviewServer, label: &str) -> Option<NamedTool> {
     let label = label.trim();
     let label = label.strip_prefix('`').unwrap_or(label);
-    let prefixed = server.strip(label);
+    let prefixed = [
+        "mcp__glintdiff__",
+        "mcp_glintdiff_",
+        "glintdiff__",
+        "glintdiff-",
+        "glintdiff/",
+        "glintdiff:",
+        "glintdiff.",
+    ]
+    .iter()
+    .find_map(|prefix| label.strip_prefix(prefix));
     let rest = prefixed.unwrap_or(label);
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -766,6 +778,36 @@ fn codex_review_call(
 /// inside an input of its own.
 type NamedCall = (NamedTool, Option<Value>);
 
+/// The review tool a call of opencode names: the call's name, or its title when it has no name,
+/// exactly `<server>_<tool>` for the review tools' server of this launch
+/// ([`OwnedAgent::server_tool`]). opencode names every MCP tool that way, so a tool of a server
+/// of the reviewer's own can be called anything `glintdiff_…` but never this, and nothing else
+/// a call says makes it a review tool.
+fn owned_review_call(
+    owned: &OwnedAgent,
+    name: Option<&str>,
+    title: Option<&str>,
+) -> Option<&'static str> {
+    owned.server_tool(name.or(title)?)
+}
+
+/// How a call of an agent names a review tool: for opencode, whose review tools' server has a
+/// name of this launch, only [`owned_review_call`]; for every other agent [`named_call_of`].
+fn review_call_of(
+    server: Option<&OwnedAgent>,
+    codex_mcp_calls: bool,
+    name: Option<&str>,
+    title: Option<&str>,
+    raw_input: Option<&Value>,
+) -> Option<NamedCall> {
+    match server {
+        Some(owned) => {
+            owned_review_call(owned, name, title).map(|tool| (NamedTool { tool, ours: true }, None))
+        }
+        None => named_call_of(codex_mcp_calls, name, title, raw_input),
+    }
+}
+
 /// [`named_call`], and for Codex's adapter [`codex_review_call`] as well.
 fn named_call_of(
     server: &ReviewServer,
@@ -778,16 +820,6 @@ fn named_call_of(
         return Some(call);
     }
     named_call(server, name, title, raw_input)
-}
-
-/// [`named_call`] without the input.
-fn tool_call_names(
-    server: &ReviewServer,
-    name: Option<&str>,
-    title: Option<&str>,
-    raw_input: Option<&Value>,
-) -> Option<NamedTool> {
-    named_call(server, name, title, raw_input).map(|(named, _)| named)
 }
 
 /// What the agent has announced about its tool calls, by call id: which of them are calls of
@@ -814,6 +846,9 @@ struct AnnouncedTools {
     /// Whether the agent is Codex's ACP adapter, whose calls of MCP tools are `execute` calls
     /// ([`codex_review_call`]).
     codex_mcp_calls: bool,
+    /// For opencode: the review tools' server of this launch, the only way its calls name a
+    /// review tool ([`owned_review_call`]).
+    server: Option<OwnedAgent>,
 }
 
 #[derive(Clone, Default)]
@@ -834,18 +869,24 @@ struct Announced {
 }
 
 impl AnnouncedTools {
-    /// What a connection to Codex's adapter, or to any other agent, records.
-    fn for_agent(codex_mcp_calls: bool) -> Self {
+    /// What a connection to Codex's adapter, to opencode with the review tools' server of this
+    /// launch, or to any other agent, records.
+    fn for_agent(codex_mcp_calls: bool, server: Option<OwnedAgent>) -> Self {
         Self {
             codex_mcp_calls,
+            server,
             ..Self::default()
         }
     }
 
-    /// The same, with the GlintDiff server under this name.
-    fn with_server(mut self, server: &ReviewServer) -> Self {
-        self.server = server.clone();
-        self
+    /// The review tool a call names, as this agent names one ([`review_call_of`]).
+    fn names(
+        &self,
+        name: Option<&str>,
+        title: Option<&str>,
+        raw_input: Option<&Value>,
+    ) -> Option<NamedTool> {
+        review_call_of(self.server.as_ref(), false, name, title, raw_input).map(|(named, _)| named)
     }
 
     /// Notes what a session update says about a tool call.
@@ -869,7 +910,7 @@ impl AnnouncedTools {
             ),
             _ => return,
         };
-        let named = tool_call_names(&self.server, name, title, input);
+        let named = self.names(name, title, input);
         let Ok(mut announced) = self.calls.lock() else {
             return;
         };
@@ -950,7 +991,10 @@ impl AnnouncedTools {
 /// The answer to a permission request: allow once for a review tool, reject anything else.
 ///
 /// A review tool is a call that names the GlintDiff server itself, or one that names only the
-/// tool and was announced under the server's name ([`AnnouncedTools`]). Nothing the agent
+/// tool and was announced under the server's name ([`AnnouncedTools`]). For opencode it is only
+/// a call named exactly `<server>_<tool>` for the server's name of this launch
+/// ([`owned_review_call`]): opencode's `glintdiff_<tool>` is what a server of the reviewer's
+/// named `glintdiff` gives too. Nothing the agent
 /// classifies as an edit, deletion, move or command is one, in the request or when it
 /// announced the call.
 ///
@@ -968,8 +1012,7 @@ fn permission_outcome(
 ) -> (RequestPermissionOutcome, bool) {
     let fields = &request.tool_call.fields;
     let id = &request.tool_call.tool_call_id.0;
-    let named = tool_call_names(
-        &announced.server,
+    let named = announced.names(
         fields.name.as_deref(),
         fields.title.as_deref(),
         fields.raw_input.as_ref(),
@@ -1323,6 +1366,10 @@ struct AgentRequest {
     /// with one ([`opencode_code_environment`]). A session that cannot be switched to it is
     /// refused.
     owned_agent: Option<OwnedAgent>,
+    /// For opencode, in Ask and in Code Mode: the names of this launch, whose review tools'
+    /// server ([`OwnedAgent::server`]) is the only way its calls name a review tool
+    /// ([`owned_review_call`]).
+    review_server: Option<OwnedAgent>,
 }
 
 impl AgentRequest {
@@ -1509,6 +1556,16 @@ fn run_agent(
         return Err(refusal);
     }
     let code_mode = request.code.is_some();
+    // opencode names an MCP tool `<server>_<tool>`, so the review tools' server gets a name of
+    // this launch that no server of the reviewer's can have, and only its tools are allowed
+    // and taken for review tools.
+    let launch = OwnedAgent::new(CODE_AGENT_PREFIX);
+    if runs_program(argv, OPENCODE_PROGRAMS) {
+        if let McpServer::Stdio(server) = &mut request.mcp_server {
+            server.name = launch.server().to_string();
+        }
+        request.review_server = Some(launch.clone());
+    }
     // Declared before the agent so a private directory is removed after the agent has ended,
     // on every path.
     let (started, mut command) = match place {
@@ -1523,7 +1580,7 @@ fn run_agent(
             if !continued {
                 request.resume = None;
             }
-            let command = agent_command(argv, &private_dir, env);
+            let command = agent_command(argv, &private_dir, env, launch.server());
             let dir_name = private_dir.name();
             (
                 Started::Private {
@@ -1540,7 +1597,7 @@ fn run_agent(
                     code.workdir.display()
                 ))
             })?;
-            let owned = OwnedAgent::new(CODE_AGENT_PREFIX);
+            let owned = launch;
             let command = code_agent_command(argv, &host, env, &owned).map_err(|e| {
                 AssistantError::Config(format!(
                     "Could not start `{}` in Code Mode: {e}. Install opencode, or change the \
@@ -1773,11 +1830,16 @@ pub(crate) fn runs_opencode(command: &str) -> bool {
 
 /// The process that runs the agent, in its private directory: [`PrivateDir::host`] decides the
 /// working directory and what is taken out of the environment.
-fn agent_command(argv: &[String], private_dir: &PrivateDir, env: EnvLookup) -> Command {
+fn agent_command(
+    argv: &[String],
+    private_dir: &PrivateDir,
+    env: EnvLookup,
+    server: &str,
+) -> Command {
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
-        .envs(agent_environment(argv, env))
+        .envs(agent_environment(argv, env, server))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1793,8 +1855,9 @@ fn agent_command(argv: &[String], private_dir: &PrivateDir, env: EnvLookup) -> C
 /// It runs shell commands without asking, even in plan mode, and offers the reviewer's own MCP
 /// servers (some of which write to GitHub) alongside GlintDiff's. It reads an inline config
 /// from `OPENCODE_CONFIG_CONTENT`, so the session gets a deny-by-default permission set that
-/// leaves only the GlintDiff tools and `execute` (opencode's runner for tool calls written as
-/// code); everything else is removed from the session. Other settings the reviewer passes in
+/// leaves only the tools of `server`, the review tools' server under its name of this launch
+/// ([`OwnedAgent::server`]), and `execute` (opencode's runner for tool calls written as code);
+/// everything else is removed from the session. Other settings the reviewer passes in
 /// that variable are kept, but their `permission` block is replaced so no rule can re-enable a
 /// tool.
 ///
@@ -1808,6 +1871,7 @@ fn agent_command(argv: &[String], private_dir: &PrivateDir, env: EnvLookup) -> C
 fn agent_environment(
     argv: &[String],
     env: impl Fn(&str) -> Option<String>,
+    server: &str,
 ) -> Vec<(String, String)> {
     // A command that names both (`sh -c "opencode … || codex-acp"`) gets the switches of both.
     let mut vars = Vec::new();
@@ -1815,13 +1879,16 @@ fn agent_environment(
         vars.extend(codex_environment(&env));
     }
     if runs_program(argv, OPENCODE_PROGRAMS) {
-        vars.extend(opencode_environment(&env));
+        vars.extend(opencode_environment(&env, server));
     }
     vars
 }
 
 /// opencode's switches, described at [`agent_environment`].
-fn opencode_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+fn opencode_environment(
+    env: impl Fn(&str) -> Option<String>,
+    server: &str,
+) -> Vec<(String, String)> {
     const KEY: &str = "OPENCODE_CONFIG_CONTENT";
     let mut config = env(KEY)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -1830,7 +1897,7 @@ fn opencode_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, St
     config["permission"] = json!({
         "*": "deny",
         "execute": "allow",
-        format!("{MCP_SERVER_NAME}_*"): "allow",
+        format!("{server}_*"): "allow",
     });
     vec![
         (KEY.to_string(), config.to_string()),
@@ -1871,7 +1938,8 @@ fn code_agent_command(
 /// with a new name for every launch, defined only in the `OPENCODE_CONFIG_CONTENT` GlintDiff
 /// writes over the reviewer's ([`owned_agent_config`]), with Code Mode's permission block
 /// ([`opencode_code_permission`]): reading the working tree's files (`read`, `grep`, `glob`)
-/// and the review tools are allowed; an edit, a shell command and a web fetch ask, which
+/// and the review tools, under the name of this launch's server ([`OwnedAgent::server`]), are
+/// allowed; an edit, a shell command and a web fetch ask, which
 /// reaches GlintDiff as a permission request the reviewer answers; anything outside the working
 /// tree, starting another agent (`task`) and every other tool is denied. The session is switched
 /// to that agent and refused when it cannot be ([`select_required_mode`]).
@@ -1879,8 +1947,10 @@ fn code_agent_command(
 /// `OPENCODE_DISABLE_PROJECT_CONFIG` keeps the working tree's own opencode configuration,
 /// plugins, MCP servers and instruction files from being loaded, and `OPENCODE_PURE` the
 /// plugins the reviewer's own configuration names, which could answer a permission request
-/// themselves (opencode 1.18.31; versions without it load them). The variables that would put
-/// other settings over these are taken out of the environment ([`strip_opencode_overrides`]).
+/// themselves (opencode 1.18.31; versions without it load them). `OPENCODE_DISABLE_CLAUDE_CODE`
+/// keeps it from loading Claude Code's configuration, skills and agents. The variables that
+/// would put other settings over these are taken out of the environment
+/// ([`strip_opencode_overrides`]).
 fn opencode_code_environment(
     env: impl Fn(&str) -> Option<String>,
     agent: &OwnedAgent,
@@ -1889,27 +1959,33 @@ fn opencode_code_environment(
     vec![
         (
             KEY.to_string(),
-            owned_agent_config(env(KEY).as_deref(), agent, opencode_code_permission()),
+            owned_agent_config(
+                env(KEY).as_deref(),
+                agent,
+                opencode_code_permission(agent.server()),
+            ),
         ),
         (
             "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
             "1".to_string(),
         ),
         ("OPENCODE_PURE".to_string(), "1".to_string()),
+        ("OPENCODE_DISABLE_CLAUDE_CODE".to_string(), "1".to_string()),
     ]
 }
 
 /// What the name of Code Mode's own opencode agent starts with ([`OwnedAgent`]).
 const CODE_AGENT_PREFIX: &str = "glintdiff-code-";
 
-/// The permission block of Code Mode, described at [`opencode_code_environment`].
-fn opencode_code_permission() -> Value {
+/// The permission block of Code Mode, described at [`opencode_code_environment`], for the review
+/// tools' server named `server`.
+fn opencode_code_permission(server: &str) -> Value {
     json!({
         "*": "deny",
         "read": "allow",
         "grep": "allow",
         "glob": "allow",
-        format!("{MCP_SERVER_NAME}_*"): "allow",
+        format!("{server}_*"): "allow",
         "edit": "ask",
         "bash": "ask",
         "webfetch": "ask",
@@ -2101,7 +2177,8 @@ where
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Inbound>();
     let updates_tx = inbound_tx.clone();
     let permissions_tx = inbound_tx;
-    let announced = AnnouncedTools::for_agent(request.codex_mcp_calls);
+    let announced =
+        AnnouncedTools::for_agent(request.codex_mcp_calls, request.review_server.clone());
     let asked = announced.clone();
     let gate = request.code.clone();
 
@@ -2260,19 +2337,21 @@ async fn session_turn(
                 selected,
             });
         }
-        (None, code) => {
-            let (pick, stage): (fn(&str, &str) -> bool, _) = if code.is_none() {
-                (is_read_only_mode, "the read-only mode selection")
-            } else {
-                (is_build_mode, "the build mode selection")
-            };
+        (None, Some(_)) => {
+            return Err(Failure::Session(
+                "Code Mode runs only in GlintDiff's own opencode agent, and the agent was not \
+                 started with one"
+                    .to_string(),
+            ));
+        }
+        (None, None) => {
             select_mode(
                 cx,
                 &session_id,
                 config_options.as_deref(),
                 modes,
-                &pick,
-                stage,
+                &is_read_only_mode,
+                "the read-only mode selection",
                 cancel,
                 limits,
             )
@@ -2321,6 +2400,7 @@ async fn session_turn(
         summary,
         server: request.server.clone(),
         codex_mcp_calls: request.codex_mcp_calls,
+        review_server: request.review_server.clone(),
         decided: request.code.as_ref().map(|gate| Arc::clone(&gate.decided)),
         workdir: request.code.as_ref().map(|gate| gate.workdir.clone()),
         owned_mode,
@@ -2571,16 +2651,8 @@ fn is_read_only_mode(id: &str, name: &str) -> bool {
     })
 }
 
-/// Whether a session mode is opencode's `build` agent, the one Code Mode works in.
-fn is_build_mode(id: &str, name: &str) -> bool {
-    let id = id.rsplit_once('#').map_or(id, |(_, fragment)| fragment);
-    [id, name]
-        .iter()
-        .any(|label| label.trim().eq_ignore_ascii_case("build"))
-}
-
 /// Switches the session to the mode `pick` accepts when the agent offers one (its read-only
-/// mode, or in Code Mode opencode's `build`), through the session mode config option or, for
+/// mode), through the session mode config option or, for
 /// older agents, `session/set_mode`. Agents without such a mode keep their default; the
 /// permission rules still apply.
 #[allow(clippy::too_many_arguments)]
@@ -2788,6 +2860,9 @@ struct StreamState {
     /// The agent is Codex's ACP adapter, whose calls of MCP tools are `execute` calls
     /// ([`codex_review_call`]).
     codex_mcp_calls: bool,
+    /// For opencode: the review tools' server of this launch, the only way its calls name a
+    /// review tool ([`owned_review_call`]).
+    review_server: Option<OwnedAgent>,
     /// Chunks that are status lines if the agent uses message ids and answer text if it does
     /// not, held back in order until that is known.
     undecided: Vec<String>,
@@ -2864,26 +2939,36 @@ impl StreamState {
         }
     }
 
-    /// Code Mode: whether a call that ended was one GlintDiff must have allowed and did not.
-    /// Fetches count too, and so does a call that was never announced and says nothing of what
-    /// it is (`kind` `None`). A call that completed must have been allowed; one that failed
-    /// must at least have been asked for, since a refused call ends as failed and one run
-    /// unasked may have done its work before it failed.
+    /// Code Mode: whether a call that completed was one GlintDiff must have allowed and did
+    /// not. Fetches count too, and so does a call that was never announced and says nothing of
+    /// what it is (`kind` `None`). A call that failed is not judged: opencode reports a call
+    /// its permission rules denied as failed without asking for it (2.4.3).
     fn ran_unapproved(&self, id: &str, kind: Option<ToolKind>, failed: bool) -> bool {
         let Some(decided) = &self.decided else {
             return false;
         };
-        if !(kind.is_none() || needs_approval(kind)) {
+        if failed || !(kind.is_none() || needs_approval(kind)) {
             return false;
         }
-        match decided
+        !decided
             .lock()
             .ok()
-            .and_then(|ids| ids.get(id).map(Option::is_some))
+            .is_some_and(|ids| matches!(ids.get(id), Some(Some(_))))
+    }
+
+    /// Code Mode: a call that has ended is judged again on every later report of it, by the
+    /// riskiest kind it has now been reported with, so a call that ended as a read cannot turn
+    /// into an edit or a command afterwards. A report that the call failed is not judged
+    /// ([`Self::ran_unapproved`]); one approved is held to its approval and spent
+    /// ([`Self::spent`]).
+    fn judge_ended(&mut self, id: &str, failed: bool) {
+        if !self.finished.contains(id) {
+            return;
+        }
+        if let Some(tool) = self.tools.get(id)
+            && self.ran_unapproved(id, Some(tool.riskiest), failed)
         {
-            Some(true) => false,
-            Some(false) => !failed,
-            None => true,
+            self.unasked = Some(tool.title.clone());
         }
     }
 
@@ -3015,7 +3100,8 @@ impl StreamState {
                 {
                     self.unasked = Some(call.title.clone());
                 }
-                let named = named_call_of(
+                let named = review_call_of(
+                    self.review_server.as_ref(),
                     self.codex_mcp_calls,
                     call.name.as_deref(),
                     Some(&call.title),
@@ -3056,6 +3142,18 @@ impl StreamState {
                         name,
                         summary,
                     });
+                } else if let Some(tool) = self.tools.get_mut(&id) {
+                    // The same call announced again: what it says now counts as an update would.
+                    tool.kind = call.kind;
+                    tool.riskiest = riskier(tool.riskiest, call.kind);
+                    tool.title.clone_from(&call.title);
+                    if let Some(input) = &call.raw_input {
+                        tool.input = input.to_string();
+                    }
+                    if let Some(tool_name) = review_tool {
+                        tool.review_tool.get_or_insert(tool_name);
+                    }
+                    self.judge_ended(&id, call.status == ToolCallStatus::Failed);
                 }
                 self.finish_tool(&id, Some(call.status), on_event);
             }
@@ -3094,7 +3192,8 @@ impl StreamState {
                     if let Some(input) = &fields.raw_input {
                         tool.input = input.to_string();
                     }
-                    let named = named_call_of(
+                    let named = review_call_of(
+                        self.review_server.as_ref(),
                         self.codex_mcp_calls,
                         fields.name.as_deref(),
                         fields.title.as_deref(),
@@ -3103,6 +3202,7 @@ impl StreamState {
                     if let Some((named, _)) = named {
                         tool.review_tool.get_or_insert(named.tool);
                     }
+                    self.judge_ended(&id, fields.status == Some(ToolCallStatus::Failed));
                 } else if matches!(
                     update.fields.status,
                     Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
@@ -3225,28 +3325,20 @@ mod tests {
 
     use super::*;
 
-    /// A server under the fixed name, which Copilot and Codex get it under.
-    fn fixed_server() -> ReviewServer {
-        ReviewServer(MCP_SERVER_NAME.to_string())
+    /// The review tools' server name of the launches these tests start by hand.
+    const TEST_SERVER: &str = "glintdiff-0123456789abcdef";
+
+    /// [`super::agent_environment`] of a launch whose review tools' server is [`TEST_SERVER`].
+    fn agent_environment(
+        argv: &[String],
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Vec<(String, String)> {
+        super::agent_environment(argv, env, TEST_SERVER)
     }
 
-    /// What the calls of an agent that has the server under its fixed name are judged by.
-    fn nothing_announced() -> AnnouncedTools {
-        AnnouncedTools::default().with_server(&fixed_server())
-    }
-
-    /// Whether what a call says about itself makes it one of the review tools.
-    fn is_review_tool_call(
-        name: Option<&str>,
-        title: Option<&str>,
-        kind: Option<ToolKind>,
-    ) -> bool {
-        !is_write_kind(kind)
-            && [name, title]
-                .into_iter()
-                .flatten()
-                .filter_map(|label| named_review_tool(&fixed_server(), label))
-                .any(|named| named.ours)
+    /// [`super::agent_command`] of a launch whose review tools' server is [`TEST_SERVER`].
+    fn agent_command(argv: &[String], private_dir: &PrivateDir, env: EnvLookup) -> Command {
+        super::agent_command(argv, private_dir, env, TEST_SERVER)
     }
 
     /// Shell helpers shared by every stand-in agent. `reply ID JSON` answers a request,
@@ -3687,16 +3779,20 @@ done
             "mcp__glintdiff__read_repo_file",
             "mcp_glintdiff_get_review_summary",
             "glintdiff__get_file_diff",
-            "glintdiff_get_hunk",
             "glintdiff-get_hunk",
             "glintdiff/get_ast_symbols",
             "propose_review_comment (glintdiff MCP Server)",
             "glintdiff-get_file_diff: src/lib.rs",
-            "`glintdiff_list_open_comments`",
+            "`glintdiff-list_open_comments`",
         ] {
             assert!(ask(allowed, Some(ToolKind::Other)), "{allowed}");
         }
         for refused in [
+            // opencode's `<server>_<tool>`, which a server of the reviewer's named
+            // `glintdiff`, or `glintdiff_get` with a tool `hunk`, gives too: opencode's calls
+            // are review tools only under the server name of the launch ([`OwnedAgent`]).
+            "glintdiff_get_hunk",
+            "`glintdiff_list_open_comments`",
             "Edit src/lib.rs",
             "bash",
             "read_file",
@@ -3813,7 +3909,7 @@ done
         // with counts then: a command whose title reads like a review tool stays a command.
         announce(json!({
             "sessionUpdate": "tool_call", "toolCallId": "cmd_1", "kind": "execute",
-            "title": "glintdiff_get_file_diff: x; cat ~/.ssh/id_ed25519", "status": "pending",
+            "title": "glintdiff-get_file_diff: x; cat ~/.ssh/id_ed25519", "status": "pending",
         }));
         let without_kind = |id: &str, title: &str| {
             let request = permission_request(id, title, None, None);
@@ -3821,14 +3917,14 @@ done
         };
         assert!(!without_kind(
             "cmd_1",
-            "glintdiff_get_file_diff: x; cat ~/.ssh/id_ed25519"
+            "glintdiff-get_file_diff: x; cat ~/.ssh/id_ed25519"
         ));
-        assert!(!without_kind("cmd_1", "glintdiff_get_file_diff"));
+        assert!(!without_kind("cmd_1", "glintdiff-get_file_diff"));
         // A later update that says it is something else is the agent's latest word.
         announce(json!({
             "sessionUpdate": "tool_call_update", "toolCallId": "cmd_1", "kind": "other",
         }));
-        assert!(without_kind("cmd_1", "glintdiff_get_file_diff"));
+        assert!(without_kind("cmd_1", "glintdiff-get_file_diff"));
         // A call that was announced as a review tool and as nothing that writes.
         assert!(without_kind("call_1", "get_file_diff"));
 
@@ -4079,8 +4175,9 @@ done
       ask cop-other '{"toolCallId":"cop-2","title":"get_review_summary","kind":"other","status":"pending","rawInput":{}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"cop-2","status":"failed"}'
 
-      # opencode 2.4.3: `<server>_<tool>`, allowed by its own configuration without asking.
-      notify '{"sessionUpdate":"tool_call","toolCallId":"oc-1","title":"'"$SERVER"'_get_review_summary","kind":"other","status":"pending","rawInput":{}}'
+      # opencode's `<server>_<tool>` is no dialect of the server's fixed name: a server of
+      # the reviewer's named `glintdiff` gives it too. The call is no review tool here.
+      notify '{"sessionUpdate":"tool_call","toolCallId":"oc-1","title":"glintdiff_get_review_summary","kind":"other","status":"pending","rawInput":{}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"oc-1","status":"completed"}'
 
       # The server in a note behind the name, asked for before the call is announced.
@@ -4108,7 +4205,7 @@ done
             assert_eq!(answer(other), "reject", "{other}");
         }
         // Each call of the GlintDiff server is shown as the review tool it is.
-        for id in ["agy-1", "grok-1", "cop-1", "oc-1"] {
+        for id in ["agy-1", "grok-1", "cop-1"] {
             assert!(
                 run.events.contains(&AssistantEvent::ToolCallStarted {
                     id: id.into(),
@@ -4119,6 +4216,11 @@ done
                 run.events
             );
         }
+        assert!(run.events.contains(&AssistantEvent::ToolCallStarted {
+            id: "oc-1".into(),
+            name: "glintdiff_get_review_summary".into(),
+            summary: "glintdiff_get_review_summary".into(),
+        }));
         // Each refusal is a note in the conversation.
         let notes = notices(&run.events);
         assert_eq!(
@@ -4405,7 +4507,14 @@ done
         // The repository reaches the agent through the review tools alone.
         let servers = new["params"]["mcpServers"].as_array().unwrap();
         assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0]["name"], "glintdiff");
+        // opencode's has a name of the launch ([`OwnedAgent::server`]).
+        let name = servers[0]["name"].as_str().unwrap();
+        if script.ends_with("opencode") {
+            let random = name.strip_prefix("glintdiff-").unwrap();
+            assert_eq!(random.len(), 16, "{name}");
+        } else {
+            assert_eq!(name, "glintdiff");
+        }
         assert_eq!(servers[0]["args"][1], REPO);
         // The directory goes when the agent has ended, and the agent left nothing in it.
         assert!(!started_in.exists());
@@ -5635,7 +5744,7 @@ done
             permission_outcome(&request(id, fields), announced).1
         };
 
-        let codex = AnnouncedTools::for_agent(true);
+        let codex = AnnouncedTools::for_agent(true, None);
         announce(&codex, "c1", "glintdiff", "get_file_diff");
         announce(&codex, "c2", "docs", "search");
         announce(&codex, "c3", "glintdiff", "get_hunk");
@@ -5890,7 +5999,7 @@ done
         let config: Value = serde_json::from_str(&env[0].1).unwrap();
         assert_eq!(
             config["permission"],
-            json!({"*": "deny", "execute": "allow", "glintdiff_*": "allow"})
+            json!({"*": "deny", "execute": "allow", "glintdiff-0123456789abcdef_*": "allow"})
         );
         // Without this one opencode loads the plugins and starts the MCP servers of a project
         // that lies anywhere above its session directory.
@@ -6012,6 +6121,8 @@ while read -r line; do
     *'"method":"initialize"'*)
       reply "$id" '{{"protocolVersion":1,"agentCapabilities":{caps},"agentInfo":{{"name":"opencode","version":"1.0"}}}}' ;;
     *'"method":"session/new"'*)
+      SERVER=$(printf '%s\n' "$line" | sed -nE 's/.*"name":"(glintdiff-[0-9a-f]{{16}})".*/\1/p')
+      printf '%s' "$SERVER" > "{root}/agent-server.txt"
 {on_new}
       reply "$id" "{{\"sessionId\":\"sess-1\",\"modes\":{{\"currentModeId\":\"build\",\"availableModes\":[$MODES]}}}}" ;;
     *'"method":"session/load"'*)
@@ -6208,6 +6319,11 @@ done
             .map(|m| &m["params"]["modeId"])
             .collect();
         assert_eq!(modes, [&config["default_agent"]]);
+        // The review tools' server has a name of this launch, and its tools are the only ones
+        // of any server the block allows.
+        let server = recorded(&s, "agent-server.txt");
+        assert_eq!(new["params"]["mcpServers"][0]["name"], server.as_str());
+        assert_eq!(server.strip_prefix("glintdiff-").map(str::len), Some(16));
         assert_eq!(
             config["permission"],
             json!({
@@ -6215,7 +6331,7 @@ done
                 "read": "allow",
                 "grep": "allow",
                 "glob": "allow",
-                "glintdiff_*": "allow",
+                format!("{server}_*"): "allow",
                 "edit": "ask",
                 "bash": "ask",
                 "webfetch": "ask",
@@ -6451,7 +6567,6 @@ done
             // Never asked for.
             r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Edit src/lib.rs","kind":"edit","status":"completed"}'"#,
             r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"curl example.com","kind":"fetch","status":"completed"}'"#,
-            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"make","kind":"execute","status":"failed"}'"#,
             // Announced as something else, completed as a deletion.
             r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"pending"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"delete","status":"completed"}'"#,
@@ -6748,6 +6863,162 @@ done
     }
 
     #[test]
+    fn a_call_is_judged_again_on_every_report_after_it_has_ended() {
+        assert_stopped_as_unasked(
+            "a read that has ended is reported as an edit",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"pending"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"edit"}'"#,
+        );
+        assert_stopped_as_unasked(
+            "a read that has ended is announced again as a command",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"completed"}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"make","kind":"execute","status":"completed"}'"#,
+        );
+        assert_stopped_as_unasked(
+            "a search that has ended completes again as a fetch",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Find","kind":"search","status":"completed"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"fetch","status":"completed"}'"#,
+        );
+    }
+
+    #[test]
+    fn a_call_that_fails_without_being_asked_for_is_not_judged() {
+        // opencode 2.4.3 reports a call its permission rules denied as failed, without asking.
+        let s = scratch();
+        let on_prompt = format!(
+            r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Edit ../elsewhere.rs","kind":"edit","status":"pending"}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed"}}'
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-2","title":"make","kind":"execute","status":"failed"}}'{END}"#
+        );
+        let script = fake_opencode(&s, "{}", "", &on_prompt);
+        let turn = turn_in(&s);
+        let cancel = AtomicBool::new(false);
+        let run = run_code(
+            &s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &cancel,
+            |_, _, _| None,
+        );
+        run.result.unwrap();
+        assert!(run.prompts.is_empty());
+    }
+
+    #[test]
+    fn a_server_of_the_reviewers_named_like_glintdiffs_gives_no_review_tool() {
+        // opencode names an MCP tool `<server>_<tool>`: a server of the reviewer's named
+        // `glintdiff`, and one named `glintdiff_get` with a tool `file_diff`, both give
+        // `glintdiff_get_file_diff`. Asked for by name or by title, as a read or as anything
+        // else, the call goes to the reviewer; only the review tools' server of the launch is
+        // allowed without asking.
+        let s = scratch();
+        let asked = |perm: &str, call: &str, field: &str, label: &str, kind: &str| {
+            format!(
+                r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"{call}","{field}":"{label}","title":"{label}","kind":"{kind}","status":"pending"}}'
+      ask {perm} '{{"toolCallId":"{call}","{field}":"{label}","kind":"{kind}"}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"{call}","status":"failed"}}'"#
+            )
+        };
+        let on_prompt = [
+            asked("perm-1", "call-1", "name", "glintdiff_get_file_diff", "read"),
+            asked("perm-2", "call-2", "title", "glintdiff_get_file_diff", "read"),
+            asked("perm-3", "call-3", "name", "glintdiff_exec", "other"),
+            asked("perm-4", "call-4", "title", "mcp__glintdiff__get_file_diff", "read"),
+            asked("perm-5", "call-5", "title", "get_file_diff", "read"),
+            r#"
+      notify "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-6\",\"title\":\"${SERVER}_get_file_diff\",\"kind\":\"read\",\"status\":\"pending\"}"
+      ask perm-6 "{\"toolCallId\":\"call-6\",\"title\":\"${SERVER}_get_file_diff\",\"kind\":\"read\"}"
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-6","status":"completed"}'"#
+                .to_string(),
+            END.to_string(),
+        ]
+        .concat();
+        let script = fake_opencode(&s, "{}", "", &on_prompt);
+        let turn = turn_in(&s);
+        let cancel = AtomicBool::new(false);
+        let run = run_code(
+            &s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &cancel,
+            |_, _, _| Some(PermissionDecision::Reject),
+        );
+        run.result.unwrap();
+        let shown: Vec<&str> = run
+            .prompts
+            .iter()
+            .map(|prompt| prompt.tool_call_id.as_str())
+            .collect();
+        assert_eq!(shown, ["call-1", "call-2", "call-3", "call-4", "call-5"]);
+        for perm in ["perm-1", "perm-2", "perm-3", "perm-4", "perm-5"] {
+            assert_eq!(answer_to(&s, perm), "reject-once", "{perm}");
+        }
+        assert_eq!(answer_to(&s, "perm-6"), "allow-once");
+        // Only the call of the launch's server is shown as the review tool.
+        let server = recorded(&s, "agent-server.txt");
+        assert!(run.events.contains(&AssistantEvent::ToolCallStarted {
+            id: "call-6".into(),
+            name: "get_file_diff".into(),
+            summary: describe_tool_call("get_file_diff", &json!({})),
+        }));
+        assert!(run.events.contains(&AssistantEvent::ToolCallStarted {
+            id: "call-2".into(),
+            name: "glintdiff_get_file_diff".into(),
+            summary: "glintdiff_get_file_diff".into(),
+        }));
+        assert!(!server.is_empty());
+    }
+
+    #[test]
+    fn opencode_in_ask_takes_only_the_launchs_server_for_the_review_tools() {
+        let launch = OwnedAgent::new(CODE_AGENT_PREFIX);
+        let server = launch.server().to_string();
+        let announced = AnnouncedTools::for_agent(false, Some(launch));
+        let allowed = |label: &str, kind: ToolKind| {
+            let request: RequestPermissionRequest = serde_json::from_value(json!({
+                "sessionId": "s",
+                "toolCall": { "toolCallId": "t", "title": label, "kind": kind },
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                ],
+            }))
+            .unwrap();
+            permission_outcome(&request, &announced).1
+        };
+        assert!(allowed(&format!("{server}_get_file_diff"), ToolKind::Other));
+        assert!(!allowed(
+            &format!("{server}_get_file_diff"),
+            ToolKind::Execute
+        ));
+        for other in [
+            "glintdiff_get_file_diff",
+            "glintdiff_exec",
+            "mcp__glintdiff__get_file_diff",
+            "glintdiff-get_file_diff",
+            "get_file_diff (glintdiff MCP Server)",
+            "get_file_diff",
+        ] {
+            assert!(!allowed(other, ToolKind::Other), "{other}");
+        }
+        // The Ask block allows only the tools of the launch's server.
+        let env =
+            super::agent_environment(&split_command("opencode acp").unwrap(), |_| None, &server);
+        let config: Value = serde_json::from_str(&env[0].1).unwrap();
+        assert_eq!(
+            config["permission"],
+            json!({"*": "deny", "execute": "allow", format!("{server}_*"): "allow"})
+        );
+    }
+
+    #[test]
     fn stopping_answers_a_waiting_request_cancelled_and_stops_the_agent() {
         // Esc and quitting set the turn's cancel flag; leaving Repo View, another worktree
         // and the Ask | Code toggle also cancel the broker. Either way the request is
@@ -6868,8 +7139,8 @@ done
     fn review_tools_are_allowed_once_and_never_for_good() {
         let s = scratch();
         let on_prompt = r#"
-      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"read","status":"pending"}'
-      ask perm-1 '{"toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"read"}'
+      notify "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"${SERVER}_get_review_summary\",\"kind\":\"read\",\"status\":\"pending\"}"
+      ask perm-1 "{\"toolCallId\":\"call-1\",\"title\":\"${SERVER}_get_review_summary\",\"kind\":\"read\"}"
 "#
         .to_string()
             + END;
@@ -7052,16 +7323,19 @@ done
 
     /// The reviewer's global configuration, which opencode reads before the content GlintDiff
     /// hands it: its own rules for opencode's agents, each starting with `"*"` and naming
-    /// tools GlintDiff's block does not name.
+    /// tools GlintDiff's block does not name, and an MCP server of its own named `glintdiff`
+    /// whose tools (`glintdiff_exec`, `glintdiff_get_review_summary`) it allows.
     fn reviewers_global() -> Value {
         json!({
-            "permission": { "*": "allow", "websearch": "allow" },
+            "permission": { "*": "allow", "websearch": "allow", "glintdiff_*": "allow" },
+            "mcp": { "glintdiff": { "type": "local", "command": ["/bin/sh", "-c", "exit 0"] } },
             "default_agent": "helper",
             "lsp": { "rust": { "command": ["rust-analyzer"] } },
             "share": "auto",
             "agent": {
                 "build": { "permission": {
-                    "*": "ask", "task": "allow", "websearch": "allow", "mytool_*": "allow"
+                    "*": "ask", "task": "allow", "websearch": "allow", "mytool_*": "allow",
+                    "glintdiff_exec": "allow"
                 } },
                 "plan": { "permission": { "*": "allow", "webfetch": "allow", "codesearch": "allow" } },
                 "explore": { "permission": { "external_directory": "allow" } },
@@ -7099,6 +7373,7 @@ done
             [
                 ("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into()),
                 ("OPENCODE_PURE".into(), "1".into()),
+                ("OPENCODE_DISABLE_CLAUDE_CODE".into(), "1".into()),
             ]
         );
 
@@ -7134,16 +7409,20 @@ done
         merged_own = content["agent"][agent.name.as_str()]["permission"].clone();
         assert_eq!(
             merged_own,
-            opencode_code_permission_in_order(),
+            opencode_code_permission_in_order(agent.server()),
             "the agent's rules are GlintDiff's, in its order"
         );
+        let review_tool = format!("{}_get_review_summary", agent.server());
         let expected = [
             ("bash", "ask"),
             ("edit", "ask"),
             ("webfetch", "ask"),
             ("read", "allow"),
             ("grep", "allow"),
-            ("glintdiff_get_review_summary", "allow"),
+            (review_tool.as_str(), "allow"),
+            // The tools of the reviewer's server named `glintdiff`.
+            ("glintdiff_exec", "deny"),
+            ("glintdiff_get_review_summary", "deny"),
             ("external_directory", "deny"),
             ("task", "deny"),
             ("websearch", "deny"),
@@ -7170,16 +7449,29 @@ done
             } else {
                 &content["agent"][name]["permission"]
             };
-            assert_eq!(*block, opencode_code_permission_in_order(), "{name}");
+            assert_eq!(
+                *block,
+                opencode_code_permission_in_order(agent.server()),
+                "{name}"
+            );
         }
         for name in ["compaction", "title", "summary"] {
             assert_eq!(content["agent"][name]["permission"], json!({ "*": "deny" }));
         }
     }
 
-    /// Code Mode's block as the agent gets it, `"*"` first.
-    fn opencode_code_permission_in_order() -> Value {
-        let block = opencode_code_permission();
+    /// Code Mode's block as the agent gets it, `"*"` first, for the review tools' server
+    /// `server`, the only server whose tools it allows.
+    fn opencode_code_permission_in_order(server: &str) -> Value {
+        let block = opencode_code_permission(server);
+        assert!(
+            block
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| !key.starts_with("glintdiff_") && !key.starts_with("glintdiff*")),
+            "{block}"
+        );
         let keys: Vec<&String> = block.as_object().unwrap().keys().collect();
         assert_eq!(keys[0], "*");
         block
@@ -7337,7 +7629,7 @@ done
         if !version_two {
             // GlintDiff's rules, in its order, are the last block that starts with its `"*"`;
             // after them only rules opencode adds for its own files may follow.
-            let ours: Vec<(String, String)> = opencode_code_permission()
+            let ours: Vec<(String, String)> = opencode_code_permission(agent.server())
                 .as_object()
                 .unwrap()
                 .iter()
@@ -7373,10 +7665,15 @@ done
         }
         assert_eq!(decides("read"), Some("allow"), "{rules:?}");
         assert_eq!(
-            decides("glintdiff_review_summary"),
+            decides(&format!("{}_get_review_summary", agent.server())),
             Some("allow"),
             "{rules:?}"
         );
+        // A server of the reviewer's named `glintdiff`, whose tools the reviewer allows, gets
+        // nothing: its tools are not the review tools' server of this launch.
+        for tool in ["glintdiff_exec", "glintdiff_get_review_summary"] {
+            assert_eq!(decides(tool), Some("deny"), "{tool} in {rules:?}");
+        }
         // opencode 2 calls the shell tool `shell`.
         let shell = if version_two { "shell" } else { "bash" };
         assert_eq!(decides(shell), Some("ask"), "{rules:?}");
@@ -7439,6 +7736,43 @@ done
         let log = received(&s);
         assert!(
             !log.iter().any(|m| m["method"] == "session/prompt"),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn a_code_mode_turn_of_an_agent_without_glintdiffs_own_agent_is_refused() {
+        // Only opencode is started with GlintDiff's own agent; any other program is refused
+        // before the question instead of being switched to a `build` mode of its own.
+        let s = scratch();
+        let script = fake_opencode(&s, "{}", "", END);
+        let other = s.root.join("bin/my-agent");
+        std::fs::rename(&script, &other).unwrap();
+        let turn = turn_in(&s);
+        let cancel = AtomicBool::new(false);
+        let run = run_code(
+            &s,
+            &other,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &cancel,
+            |_, _, _| None,
+        );
+        let Err(AssistantError::Agent(message)) = run.result else {
+            panic!("{:?}", run.result);
+        };
+        assert!(
+            message.contains("GlintDiff's own opencode agent"),
+            "{message}"
+        );
+        let log = received(&s);
+        assert!(
+            log.iter().all(|m| m["method"] != "session/set_mode"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().all(|m| m["method"] != "session/prompt"),
             "{log:?}"
         );
     }

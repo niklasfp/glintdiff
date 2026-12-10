@@ -797,14 +797,15 @@ fn part_inside(root: &Path, path: &Path) -> Option<PathBuf> {
 /// another program runs or reads it later: an edit of it is asked for every time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeptFromSession {
-    /// The name of the file, compared without regard to case.
+    /// The name of the file or folder, compared without regard to case. A `*` in it stands
+    /// for any text of at least one character (`mise.*.toml`).
     pub name: &'static str,
     /// Why, as the reviewer is told.
     pub reason: &'static str,
 }
 
-/// The files the session allowance never covers by name, besides every name that starts with
-/// a dot ([`kept_from_session`]).
+/// The files and folders the session allowance never covers by name, besides every name that
+/// starts with a dot ([`kept_from_session`]).
 pub const KEPT_FROM_SESSION: &[KeptFromSession] = &[
     KeptFromSession {
         name: "opencode.json",
@@ -823,6 +824,15 @@ pub const KEPT_FROM_SESSION: &[KeptFromSession] = &[
         reason: "mise runs the tasks and hooks in it when a shell enters the folder",
     },
     KeptFromSession {
+        name: "mise.*.toml",
+        reason: "mise runs the tasks and hooks in it when a shell enters the folder",
+    },
+    KeptFromSession {
+        name: "mise",
+        reason: "mise runs the tasks and hooks of the configuration in it when a shell enters \
+                 the folder",
+    },
+    KeptFromSession {
         name: "lefthook.yml",
         reason: "lefthook runs the commands in it as Git hooks",
     },
@@ -831,7 +841,31 @@ pub const KEPT_FROM_SESSION: &[KeptFromSession] = &[
         reason: "lefthook runs the commands in it as Git hooks",
     },
     KeptFromSession {
+        name: "lefthook.json",
+        reason: "lefthook runs the commands in it as Git hooks",
+    },
+    KeptFromSession {
+        name: "lefthook.jsonc",
+        reason: "lefthook runs the commands in it as Git hooks",
+    },
+    KeptFromSession {
+        name: "lefthook.toml",
+        reason: "lefthook runs the commands in it as Git hooks",
+    },
+    KeptFromSession {
+        name: "lefthook-local.yml",
+        reason: "lefthook runs the commands in it as Git hooks",
+    },
+    KeptFromSession {
+        name: "lefthook-local.yaml",
+        reason: "lefthook runs the commands in it as Git hooks",
+    },
+    KeptFromSession {
         name: "AGENTS.md",
+        reason: "coding agents read their instructions from it",
+    },
+    KeptFromSession {
+        name: "AGENT.md",
         reason: "coding agents read their instructions from it",
     },
     KeptFromSession {
@@ -862,7 +896,7 @@ const LINKED_REASON: &str = "the file has other names, which an edit of it chang
 ///   `.envrc`, `.mcp.json`),
 /// - the directory `core.hooksPath` names inside the working tree and anything below it,
 ///   compared without regard to case, also while it does not exist,
-/// - a file of [`KEPT_FROM_SESSION`] as any part of the path, without regard to case,
+/// - a file or folder of [`KEPT_FROM_SESSION`] as any part of the path, without regard to case,
 /// - an existing file with more than one hard link, whose other names may lie anywhere (checked
 ///   on Unix only).
 ///
@@ -892,7 +926,7 @@ fn kept_from_session_in(root: &Path, hooks: Option<&Path>, path: &Path) -> Optio
     for kept in KEPT_FROM_SESSION {
         if inside
             .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case(kept.name))
+            .any(|c| name_matches(&c.as_os_str().to_string_lossy(), kept.name))
         {
             return Some(kept.reason);
         }
@@ -901,6 +935,19 @@ fn kept_from_session_in(root: &Path, hooks: Option<&Path>, path: &Path) -> Optio
         return Some(LINKED_REASON);
     }
     None
+}
+
+/// Whether the name of a part of a path is `kept`, without regard to case, where a `*` in
+/// `kept` stands for any text of at least one character.
+fn name_matches(name: &str, kept: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let kept = kept.to_ascii_lowercase();
+    match kept.split_once('*') {
+        None => name == kept,
+        Some((head, tail)) => {
+            name.len() > head.len() + tail.len() && name.starts_with(head) && name.ends_with(tail)
+        }
+    }
 }
 
 /// Whether `path` is `prefix` or lies below it, each part compared without regard to case.
@@ -1487,8 +1534,25 @@ mod tests {
             "opencode.jsonc",
             "mise.toml",
             "tools/mise.toml",
+            "mise.local.toml",
+            "mise.production.toml",
+            "MISE.Local.Dev.TOML",
+            "mise/config.toml",
+            "tools/Mise/config.toml",
+            ".mise/config.toml",
+            ".config/mise/config.toml",
             "lefthook.yml",
+            "lefthook.yaml",
+            "lefthook.json",
+            "lefthook.jsonc",
+            "lefthook.toml",
+            "lefthook-local.yml",
+            "lefthook-local.yaml",
+            "LEFTHOOK-LOCAL.YML",
+            "web/Lefthook.Toml",
             "AGENTS.md",
+            "AGENT.md",
+            "docs/agent.md",
             "docs/AGENTS.md",
             "CLAUDE.md",
             "GEMINI.md",
@@ -1517,6 +1581,11 @@ mod tests {
             "Cargo.toml",
             "web/app.config.ts",
             "docs/guide.md",
+            "src/mise.rs",
+            "promise.toml",
+            "mise..toml",
+            "lefthook.md",
+            "docs/agents-guide.md",
         ] {
             assert!(covers(&[covered]), "{covered}");
             assert_eq!(
