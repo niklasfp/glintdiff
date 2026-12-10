@@ -11,6 +11,7 @@ pub mod anthropic;
 pub mod backend;
 pub mod chat;
 pub mod claude_code;
+pub mod code_mode;
 pub mod message;
 pub mod openai;
 pub(crate) mod opencode;

@@ -12,6 +12,7 @@ use crate::store::ReviewStore;
 
 use super::anthropic::INVALID_JSON_KEY;
 use super::backend::{AssistantBackend, BackendEvent, TurnRequest, build_backend};
+use super::code_mode::{PermissionDecision, PermissionPrompt};
 use super::message::{AssistantError, ChatMessage, ContentPart, Role, StopReason, Usage};
 use super::tools::{ReviewTools, describe_tool_call};
 use crate::comment_labels::LabelSet;
@@ -72,6 +73,17 @@ pub enum AssistantEvent {
     Notice(String),
     /// A message joined the conversation history.
     MessageAppended(ChatMessage),
+    /// Code Mode: the agent asks to do something only the reviewer can allow. Answered through
+    /// [`super::runner::AssistantRunners::respond_permission`] with the prompt's id.
+    PermissionRequested(PermissionPrompt),
+    /// Code Mode: the request `id` was answered, by the reviewer or because the turn ended.
+    PermissionResolved {
+        id: u64,
+        decision: PermissionDecision,
+    },
+    /// Code Mode: the turn changed this many files of the working tree. Sent after the turn,
+    /// also one that failed or was stopped, when any file changed.
+    FilesModified(usize),
 }
 
 /// Outcome of a completed turn.
@@ -84,6 +96,8 @@ pub struct TurnSummary {
     /// The assistant replied to a comment or marked one addressed.
     pub comments_changed: bool,
     pub model: Option<String>,
+    /// Code Mode: how many files of the working tree the turn changed, when that was looked at.
+    pub files_modified: Option<usize>,
 }
 
 /// Answers one reviewer question with whichever backend `[assistant]` selects.
@@ -368,6 +382,13 @@ pub fn persist_message(
     session_id: i64,
     message: &ChatMessage,
 ) -> CoreResult<()> {
+    let encoded = serde_json::to_string(&stored_form(message))?;
+    store.append_assistant_message(session_id, message.role.as_str(), &encoded)?;
+    Ok(())
+}
+
+/// A message as it is stored: tool results cut to [`MAX_PERSISTED_TOOL_RESULT_CHARS`].
+fn stored_form(message: &ChatMessage) -> ChatMessage {
     let mut stored = message.clone();
     for part in &mut stored.parts {
         if let ContentPart::ToolResult { content, .. } = part
@@ -382,9 +403,29 @@ pub fn persist_message(
                 .push_str("\n[stored result truncated; call the tool again for the full output]");
         }
     }
-    let encoded = serde_json::to_string(&stored)?;
-    store.append_assistant_message(session_id, message.role.as_str(), &encoded)?;
+    stored
+}
+
+/// [`persist_message`] for the Code Mode conversation, which is kept apart
+/// (`assistant_code_messages`).
+pub fn persist_code_message(
+    store: &ReviewStore,
+    session_id: i64,
+    message: &ChatMessage,
+) -> CoreResult<()> {
+    let encoded = serde_json::to_string(&stored_form(message))?;
+    store.append_assistant_code_message(session_id, message.role.as_str(), &encoded)?;
     Ok(())
+}
+
+/// [`load_history`] for the Code Mode conversation.
+pub fn load_code_history(store: &ReviewStore, session_id: i64) -> CoreResult<Vec<ChatMessage>> {
+    let stored = store.list_assistant_code_messages(session_id, MAX_PERSISTED_MESSAGES)?;
+    let messages: Vec<ChatMessage> = stored
+        .iter()
+        .filter_map(|m| serde_json::from_str(&m.content_json).ok())
+        .collect();
+    Ok(sanitize_history(messages))
 }
 
 /// Restores the persisted conversation for `session_id`, repaired so that it starts at a

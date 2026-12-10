@@ -1,0 +1,291 @@
+//! The worktrees the reviewer trusted for the assistant's Code Mode.
+//!
+//! Code Mode starts an agent in a worktree's working tree, where it can read every file and
+//! asks before it changes anything. Each worktree is trusted on its own, by the canonical path
+//! of its working tree: another worktree can have another branch checked out, with other
+//! files for the agent to read. The list is state, not configuration, and it is the user's:
+//! it lives in the file [`crate::config_paths::ConfigPaths::code_mode_trust_file`] names, in
+//! the per-user state directory next to `recent.json`, never in `config.toml`, never in a
+//! repository and never in `.git/glintdiff.db`, so nothing a branch carries can trust itself.
+//!
+//! - A path from the file is data: never expanded or run, and an entry that is not an absolute
+//!   path is not an entry.
+//! - Reading is tolerant: a file that is missing, too large, damaged or of another version
+//!   trusts nothing.
+//! - A change reads the file again, changes that entry, and writes a temporary file next to it
+//!   that is renamed over it, readable by its owner only.
+
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, Result};
+use crate::recent::write_owner_only;
+
+/// A file larger than this was not written by GlintDiff and is not read.
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+
+/// The most worktrees the file keeps; trusting one more drops the one trusted longest ago.
+pub const MAX_TRUSTED_WORKTREES: usize = 200;
+
+/// The version of the file format. A file of another version trusts nothing.
+const FILE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct StoredTrust {
+    version: u32,
+    worktrees: Vec<StoredWorktree>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredWorktree {
+    path: String,
+    trusted_at: DateTime<Utc>,
+}
+
+/// One trusted worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedWorktree {
+    /// The working tree, canonical.
+    pub path: PathBuf,
+    pub trusted_at: DateTime<Utc>,
+}
+
+/// The worktrees trusted for Code Mode, the most recently trusted first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeModeTrust {
+    worktrees: Vec<TrustedWorktree>,
+}
+
+/// The key a worktree is trusted under: its working tree's canonical path. `None` when the
+/// directory cannot be resolved (it is gone), which is never trusted.
+pub fn trust_key(workdir: &Path) -> Option<PathBuf> {
+    workdir.canonicalize().ok()
+}
+
+impl CodeModeTrust {
+    /// Reads the list from `file`. Whatever cannot be used is left out.
+    pub fn load(file: &Path) -> Self {
+        let Ok(meta) = std::fs::metadata(file) else {
+            return Self::default();
+        };
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            return Self::default();
+        }
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return Self::default();
+        };
+        let Ok(stored) = serde_json::from_str::<StoredTrust>(&text) else {
+            return Self::default();
+        };
+        if stored.version != FILE_VERSION {
+            return Self::default();
+        }
+        let mut worktrees: Vec<TrustedWorktree> = Vec::new();
+        for entry in stored.worktrees {
+            let path = PathBuf::from(entry.path);
+            if !path.is_absolute() || worktrees.iter().any(|w| w.path == path) {
+                continue;
+            }
+            worktrees.push(TrustedWorktree {
+                path,
+                trusted_at: entry.trusted_at,
+            });
+            if worktrees.len() == MAX_TRUSTED_WORKTREES {
+                break;
+            }
+        }
+        Self { worktrees }
+    }
+
+    pub fn worktrees(&self) -> &[TrustedWorktree] {
+        &self.worktrees
+    }
+
+    /// Whether the worktree whose working tree is `workdir` is trusted.
+    pub fn is_trusted(&self, workdir: &Path) -> bool {
+        trust_key(workdir).is_some_and(|key| self.worktrees.iter().any(|w| w.path == key))
+    }
+
+    /// Whether `workdir` is trusted in the list kept in `file`; no file trusts nothing.
+    pub fn is_trusted_in(file: Option<&Path>, workdir: &Path) -> bool {
+        file.is_some_and(|file| Self::load(file).is_trusted(workdir))
+    }
+
+    /// Trusts the worktree whose working tree is `workdir`, as of `now`, in the list kept in
+    /// `file`, and returns the list as written.
+    pub fn trust(file: &Path, workdir: &Path, now: DateTime<Utc>) -> Result<Self> {
+        let Some(key) = trust_key(workdir) else {
+            return Err(CoreError::InvalidOperation(format!(
+                "{} is not a directory that can be trusted",
+                workdir.display()
+            )));
+        };
+        if key.to_str().is_none() {
+            return Err(CoreError::InvalidOperation(format!(
+                "{} cannot be written to the trust file",
+                key.display()
+            )));
+        }
+        let mut list = Self::load(file);
+        list.worktrees.retain(|w| w.path != key);
+        list.worktrees.insert(
+            0,
+            TrustedWorktree {
+                path: key,
+                trusted_at: now,
+            },
+        );
+        list.worktrees.truncate(MAX_TRUSTED_WORKTREES);
+        list.write(file)?;
+        Ok(list)
+    }
+
+    /// Takes the worktree whose working tree is `workdir` out of the list kept in `file`.
+    pub fn revoke(file: &Path, workdir: &Path) -> Result<Self> {
+        let mut list = Self::load(file);
+        let key = trust_key(workdir).unwrap_or_else(|| workdir.to_path_buf());
+        let before = list.worktrees.len();
+        list.worktrees.retain(|w| w.path != key);
+        if list.worktrees.len() != before {
+            list.write(file)?;
+        }
+        Ok(list)
+    }
+
+    fn write(&self, file: &Path) -> Result<()> {
+        let stored = StoredTrust {
+            version: FILE_VERSION,
+            worktrees: self
+                .worktrees
+                .iter()
+                .filter_map(|w| {
+                    Some(StoredWorktree {
+                        path: w.path.to_str()?.to_string(),
+                        trusted_at: w.trusted_at,
+                    })
+                })
+                .collect(),
+        };
+        let mut text = serde_json::to_string_pretty(&stored)?;
+        text.push('\n');
+        write_owner_only(file, &text)
+    }
+}
+
+/// What the trust question says before a worktree's first Code Mode turn: exactly what
+/// starting opencode there does, and nothing the code does not hold to.
+pub fn trust_question(workdir: &Path) -> Vec<String> {
+    vec![
+        format!("Start opencode in Code Mode in {}?", workdir.display()),
+        "The agent runs in this worktree and can read its files without asking.".to_string(),
+        "It asks you before every file edit, command and web fetch, and only what you allow runs."
+            .to_string(),
+        "The repository's own opencode configuration, plugins and MCP servers are not loaded. \
+         Instruction files in the worktree, such as AGENTS.md, may still be read by the agent."
+            .to_string(),
+        "You are asked once per worktree.".to_string(),
+    ]
+}
+
+/// The trust question's buttons.
+pub const TRUST_CONFIRM_LABEL: &str = "Trust and start Code Mode";
+pub const TRUST_CANCEL_LABEL: &str = "Cancel";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_paths::{ConfigPaths, PathEnv, Platform};
+
+    /// The trust file of a scratch home directory, never the real one.
+    fn scratch_paths(home: &Path) -> ConfigPaths {
+        ConfigPaths::from_env(&PathEnv {
+            platform: Platform::Unix,
+            home: Some(home.to_path_buf()),
+            ..PathEnv::default()
+        })
+    }
+
+    #[test]
+    fn trust_round_trips_per_worktree_by_canonical_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let paths = scratch_paths(&scratch.path().join("home"));
+        let file = paths.code_mode_trust_file().unwrap().to_path_buf();
+        assert!(file.starts_with(scratch.path()));
+        let main = scratch.path().join("repo");
+        let linked = scratch.path().join("repo-linked");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+
+        assert!(!CodeModeTrust::is_trusted_in(Some(&file), &main));
+        assert!(!CodeModeTrust::is_trusted_in(None, &main));
+        let now = Utc::now();
+        CodeModeTrust::trust(&file, &main, now).unwrap();
+        // The same directory written another way is the same worktree.
+        let spelled = main.join(".").join("..").join("repo");
+        assert!(CodeModeTrust::is_trusted_in(Some(&file), &spelled));
+        // Each worktree is trusted on its own.
+        assert!(!CodeModeTrust::is_trusted_in(Some(&file), &linked));
+        CodeModeTrust::trust(&file, &linked, now).unwrap();
+        let list = CodeModeTrust::load(&file);
+        assert_eq!(list.worktrees().len(), 2);
+        assert_eq!(list.worktrees()[0].path, linked.canonicalize().unwrap());
+
+        CodeModeTrust::revoke(&file, &main).unwrap();
+        assert!(!CodeModeTrust::is_trusted_in(Some(&file), &main));
+        assert!(CodeModeTrust::is_trusted_in(Some(&file), &linked));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A directory that is gone is never trusted, and cannot be.
+        let gone = scratch.path().join("gone");
+        assert!(!CodeModeTrust::is_trusted_in(Some(&file), &gone));
+        assert!(CodeModeTrust::trust(&file, &gone, now).is_err());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_used_trusts_nothing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("code_mode_trust.json");
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let canonical = repo.canonicalize().unwrap().display().to_string();
+        let entry = |version: u32| {
+            format!(
+                r#"{{"version":{version},"worktrees":[{{"path":{},"trusted_at":"2026-12-01T00:00:00Z"}}]}}"#,
+                serde_json::to_string(&canonical).unwrap()
+            )
+        };
+        std::fs::write(&file, entry(1)).unwrap();
+        assert!(CodeModeTrust::is_trusted_in(Some(&file), &repo));
+        for text in [
+            entry(2),
+            "not json".to_string(),
+            r#"{"version":1,"worktrees":[{"path":"relative/repo","trusted_at":"2026-12-01T00:00:00Z"}]}"#
+                .to_string(),
+            " ".repeat(300 * 1024),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            assert!(!CodeModeTrust::is_trusted_in(Some(&file), &repo));
+        }
+        // A change over a damaged file writes a good one.
+        CodeModeTrust::trust(&file, &repo, Utc::now()).unwrap();
+        assert!(CodeModeTrust::is_trusted_in(Some(&file), &repo));
+    }
+
+    #[test]
+    fn the_question_says_what_starting_the_agent_permits() {
+        let lines = trust_question(Path::new("/work/repo")).join(" ");
+        assert!(lines.contains("/work/repo"));
+        assert!(lines.contains("read its files without asking"));
+        assert!(lines.contains("asks you before every file edit, command and web fetch"));
+        assert!(lines.contains("opencode configuration, plugins and MCP servers are not loaded"));
+        assert!(lines.contains("may still be read"));
+        assert!(!lines.contains("docs/"));
+    }
+}

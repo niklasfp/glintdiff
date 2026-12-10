@@ -472,6 +472,149 @@ impl Drop for PrivateDir {
     }
 }
 
+/// The working tree a Code Mode agent is started in, the one exception to the private
+/// directory (Core Invariant #8): only after [`super::code_mode::code_mode_refusal`] found
+/// nothing to refuse. The reviewer chose to have the agent work there, so it is started in the
+/// worktree's canonical working tree; everything else is as strict as [`PrivateDir::host`]:
+///
+/// - the variables that point `git` at another repository are removed, and `PWD` names the
+///   working tree while `OLDPWD` is removed, so nothing inherited can send the agent's `git`
+///   to another repository or worktree than the one it runs in;
+/// - a relative command is refused, as [`super::agent_process::AgentProcess`] refuses it, and
+///   so is an absolute one that lies inside the working tree;
+/// - a bare program name is looked up on `PATH` here, before the process starts, with every
+///   entry that is not an absolute path or lies inside the working tree skipped: the system
+///   would look such an entry up from the working tree, which could then supply the program.
+#[derive(Debug)]
+pub(crate) struct RepoHost {
+    workdir: PathBuf,
+}
+
+impl RepoHost {
+    /// The host for the working tree `workdir`, which must be a directory.
+    pub(crate) fn new(workdir: &Path) -> io::Result<Self> {
+        let workdir = workdir.canonicalize()?;
+        if !workdir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "the working tree is not a directory",
+            ));
+        }
+        Ok(Self { workdir })
+    }
+
+    /// The working tree, canonical.
+    pub(crate) fn path(&self) -> &Path {
+        &self.workdir
+    }
+
+    /// The process for `argv`, started in the working tree: the program resolved as described
+    /// above, and [`RepoHost::host`] applied. The caller adds the arguments' environment and
+    /// pipes, and starts it through [`super::agent_process::AgentProcess::spawn`].
+    pub(crate) fn command(&self, argv: &[String]) -> io::Result<Command> {
+        self.command_with_path(argv, std::env::var_os("PATH"))
+    }
+
+    fn command_with_path(
+        &self,
+        argv: &[String],
+        path_var: Option<std::ffi::OsString>,
+    ) -> io::Result<Command> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command"));
+        };
+        let program = self.resolve_program(program, path_var)?;
+        let mut command = Command::new(program);
+        command.args(args);
+        self.host(&mut command);
+        Ok(command)
+    }
+
+    /// Makes `command` start in the working tree, with nothing in its environment that leads
+    /// to another repository.
+    pub(crate) fn host(&self, command: &mut Command) {
+        command.current_dir(&self.workdir);
+        for variable in REDIRECTING_GIT_VARIABLES {
+            command.env_remove(variable);
+        }
+        command.env("PWD", &self.workdir).env_remove("OLDPWD");
+    }
+
+    fn resolve_program(
+        &self,
+        program: &str,
+        path_var: Option<std::ffi::OsString>,
+    ) -> io::Result<PathBuf> {
+        let path = Path::new(program);
+        if super::agent_process::is_relative_path(path.as_os_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the command is a relative path, which would be looked up in the directory \
+                 GlintDiff was started in; give the program's name or its absolute path",
+            ));
+        }
+        if path.is_absolute() {
+            // The program the working tree holds is never the one started, however it is
+            // named: a link inside it that leads out is inside it too.
+            if path.starts_with(&self.workdir) || self.lies_inside(path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the command lies inside the working tree the agent would change; give a \
+                     program installed outside it",
+                ));
+            }
+            return Ok(path.to_path_buf());
+        }
+        let entries = path_var.map(|value| std::env::split_paths(&value).collect::<Vec<_>>());
+        for dir in entries.unwrap_or_default() {
+            if !dir.is_absolute() || self.lies_inside(&dir) {
+                continue;
+            }
+            for name in program_file_names(program) {
+                let candidate = dir.join(&name);
+                if is_program_file(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("`{program}` was not found on PATH outside the working tree"),
+        ))
+    }
+
+    /// Whether `dir` is the working tree or lies inside it, also when written another way.
+    fn lies_inside(&self, dir: &Path) -> bool {
+        let resolved = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        resolved.starts_with(&self.workdir)
+    }
+}
+
+/// The file names a program name stands for: itself, and on Windows with the extensions the
+/// system runs.
+fn program_file_names(program: &str) -> Vec<String> {
+    if cfg!(windows) && Path::new(program).extension().is_none() {
+        [".exe", ".cmd", ".bat", ".com"]
+            .iter()
+            .map(|ext| format!("{program}{ext}"))
+            .collect()
+    } else {
+        vec![program.to_string()]
+    }
+}
+
+#[cfg(unix)]
+fn is_program_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program_file(path: &Path) -> bool {
+    path.is_file()
+}
+
 /// The directory the private directories are created in: the system's temporary directory
 /// when nobody else can put anything in it or in a directory above it, else
 /// `$XDG_RUNTIME_DIR` (`/run/user/<uid>` on Linux) when that is closed in the same way, else
@@ -1247,5 +1390,207 @@ mod tests {
     fn names_do_not_repeat() {
         let names: std::collections::HashSet<String> = (0..64).map(|_| random_name()).collect();
         assert_eq!(names.len(), 64);
+    }
+}
+
+/// [`RepoHost`], the working tree a Code Mode agent is started in.
+#[cfg(test)]
+mod repo_host_tests {
+    use super::*;
+
+    #[test]
+    fn a_hosted_command_starts_in_the_canonical_working_tree_without_the_way_elsewhere() {
+        let scratch = tempfile::tempdir().unwrap();
+        let workdir = scratch.path().join("repo");
+        std::fs::create_dir(&workdir).unwrap();
+        // The working tree as written with a detour is the same directory.
+        let spelled = workdir.join(".").join("..").join("repo");
+        let host = RepoHost::new(&spelled).unwrap();
+        assert_eq!(host.path(), workdir.canonicalize().unwrap());
+
+        let mut command = Command::new("agent");
+        command
+            .current_dir(scratch.path())
+            .env("GIT_DIR", "/elsewhere/.git")
+            .env("GIT_WORK_TREE", "/elsewhere")
+            .env("GIT_CONFIG_PARAMETERS", "'core.worktree=/elsewhere'")
+            .env("OLDPWD", "/elsewhere")
+            .env("PWD", "/elsewhere");
+        host.host(&mut command);
+        assert_eq!(command.get_current_dir(), Some(host.path()));
+        let value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.map(|v| v.to_os_string()))
+        };
+        for variable in REDIRECTING_GIT_VARIABLES {
+            assert_eq!(value(variable), Some(None), "{variable}");
+        }
+        assert_eq!(value("OLDPWD"), Some(None));
+        assert_eq!(
+            value("PWD"),
+            Some(Some(host.path().as_os_str().to_os_string()))
+        );
+
+        // A working tree that is not there has no host.
+        assert!(RepoHost::new(&scratch.path().join("gone")).is_err());
+    }
+
+    #[test]
+    fn a_relative_command_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let host = RepoHost::new(scratch.path()).unwrap();
+        for relative in ["./opencode", "bin/opencode", "../opencode"] {
+            let error = host
+                .command_with_path(&[relative.to_string()], Some("/usr/bin".into()))
+                .expect_err("a relative path must not be started");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{relative}");
+            assert!(error.to_string().contains("relative path"), "{error}");
+        }
+        assert!(host.command_with_path(&[], None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_name_is_found_on_path_outside_the_working_tree_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let workdir = scratch.path().join("repo");
+        let planted = workdir.join("node_modules").join(".bin");
+        let tools = scratch.path().join("tools");
+        for dir in [&planted, &tools] {
+            std::fs::create_dir_all(dir).unwrap();
+            let program = dir.join("opencode");
+            std::fs::write(&program, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let host = RepoHost::new(&workdir).unwrap();
+        // Relative entries, and entries inside the working tree written either way, are
+        // skipped: the program the working tree holds is never the one started.
+        let path_var = std::env::join_paths([
+            PathBuf::from("node_modules/.bin"),
+            PathBuf::from("."),
+            planted.clone(),
+            workdir
+                .join("node_modules")
+                .join("..")
+                .join("node_modules/.bin"),
+            tools.clone(),
+        ])
+        .unwrap();
+        let command = host
+            .command_with_path(&["opencode".to_string(), "acp".to_string()], Some(path_var))
+            .unwrap();
+        assert_eq!(Path::new(command.get_program()), tools.join("opencode"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("acp")]
+        );
+        assert_eq!(command.get_current_dir(), Some(host.path()));
+
+        // Only inside the working tree: not found.
+        let only_inside = std::env::join_paths([planted.clone()]).unwrap();
+        let error = host
+            .command_with_path(&["opencode".to_string()], Some(only_inside))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        // A file that is not executable is not a program.
+        std::fs::set_permissions(
+            tools.join("opencode"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let tools_only = std::env::join_paths([tools.clone()]).unwrap();
+        assert!(
+            host.command_with_path(&["opencode".to_string()], Some(tools_only))
+                .is_err()
+        );
+        // An absolute path is taken as it is.
+        let absolute = tools.join("opencode").display().to_string();
+        let command = host
+            .command_with_path(std::slice::from_ref(&absolute), None)
+            .unwrap();
+        assert_eq!(command.get_program(), std::ffi::OsStr::new(&absolute));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_started_agent_runs_in_the_working_tree_without_git_redirections() {
+        use std::process::Stdio;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let workdir = scratch.path().join("repo");
+        std::fs::create_dir(&workdir).unwrap();
+        let host = RepoHost::new(&workdir).unwrap();
+        let mut command = host
+            .command_with_path(
+                &[
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "pwd -P > where.txt; env > env.txt".to_string(),
+                ],
+                Some("/bin:/usr/bin".into()),
+            )
+            .unwrap();
+        // What the agent's own switches add comes after the host and is hosted again, as the
+        // launch does.
+        command
+            .env("GIT_DIR", "/elsewhere/.git")
+            .env("OLDPWD", "/elsewhere")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        host.host(&mut command);
+        let mut process =
+            crate::assistant::agent_process::AgentProcess::spawn(&mut command).unwrap();
+        assert!(process.wait().unwrap().success());
+        let here = std::fs::read_to_string(workdir.join("where.txt")).unwrap();
+        assert_eq!(Path::new(here.trim()), host.path());
+        let env = std::fs::read_to_string(workdir.join("env.txt")).unwrap();
+        for line in env.lines() {
+            let name = line.split('=').next().unwrap_or_default();
+            assert!(!REDIRECTING_GIT_VARIABLES.contains(&name), "{line}");
+            assert_ne!(name, "OLDPWD", "{line}");
+        }
+        assert!(
+            env.lines()
+                .any(|line| line == format!("PWD={}", host.path().display())),
+            "{env}"
+        );
+    }
+
+    #[test]
+    fn a_program_inside_the_working_tree_is_refused_by_its_absolute_path_too() {
+        let scratch = tempfile::tempdir().unwrap();
+        let workdir = scratch.path().join("tree");
+        let bin = workdir.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let planted = bin.join("opencode");
+        std::fs::write(&planted, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let host = RepoHost::new(&workdir).unwrap();
+        for spelled in [
+            planted.clone(),
+            host.path().join("node_modules/.bin/opencode"),
+        ] {
+            let error = host
+                .command_with_path(&[spelled.display().to_string()], None)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{spelled:?}");
+        }
+        // A program outside it is started as named.
+        let outside = scratch.path().join("opencode");
+        std::fs::write(&outside, "#!/bin/sh\n").unwrap();
+        assert!(
+            host.command_with_path(&[outside.display().to_string()], None)
+                .is_ok()
+        );
     }
 }

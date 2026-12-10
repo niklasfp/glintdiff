@@ -3,6 +3,7 @@
 
 use crate::store::{CommentProposal, DiffSide};
 
+use super::code_mode::{PermissionDecision, PermissionPrompt};
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::session::AssistantEvent;
 use super::tools::describe_tool_call;
@@ -46,6 +47,17 @@ pub enum ChatEntry {
     },
     Error {
         text: String,
+    },
+    /// Code Mode: a request of the agent's for the reviewer to allow or reject, answered once
+    /// `decision` is set.
+    Permission {
+        prompt: PermissionPrompt,
+        decision: Option<PermissionDecision>,
+    },
+    /// Code Mode: the turn changed files of the working tree
+    /// ([`super::code_mode::files_modified_chip`]).
+    FilesModified {
+        count: usize,
     },
 }
 
@@ -199,7 +211,56 @@ impl AssistantChat {
                     self.close_streaming();
                 }
             }
+            AssistantEvent::PermissionRequested(prompt) => {
+                self.thinking = false;
+                self.close_streaming();
+                self.entries.push(ChatEntry::Permission {
+                    prompt: prompt.clone(),
+                    decision: None,
+                });
+            }
+            AssistantEvent::PermissionResolved { id, decision } => {
+                self.resolve_permission(*id, *decision);
+            }
+            AssistantEvent::FilesModified(count) => {
+                self.close_streaming();
+                self.entries
+                    .push(ChatEntry::FilesModified { count: *count });
+            }
         }
+    }
+
+    /// Records the answer to the permission request `id`, if it still waits.
+    pub fn resolve_permission(&mut self, id: u64, answer: PermissionDecision) {
+        for entry in self.entries.iter_mut().rev() {
+            if let ChatEntry::Permission { prompt, decision } = entry
+                && prompt.id == id
+            {
+                decision.get_or_insert(answer);
+                return;
+            }
+        }
+    }
+
+    /// The oldest permission request that still waits for the reviewer.
+    pub fn waiting_permission(&self) -> Option<&PermissionPrompt> {
+        self.entries.iter().find_map(|entry| match entry {
+            ChatEntry::Permission {
+                prompt,
+                decision: None,
+            } => Some(prompt),
+            _ => None,
+        })
+    }
+
+    /// The count of the last files-modified chip, when it is the newest thing in the transcript
+    /// after the reviewer's last question.
+    pub fn files_modified(&self) -> Option<usize> {
+        self.entries.iter().rev().find_map(|entry| match entry {
+            ChatEntry::FilesModified { count } => Some(Some(*count)),
+            ChatEntry::User { .. } => Some(None),
+            _ => None,
+        })?
     }
 
     /// Marks the turn finished, recording a failure or cancellation in the transcript.
@@ -208,10 +269,15 @@ impl AssistantChat {
         self.thinking = false;
         self.close_streaming();
         for entry in &mut self.entries {
-            if let ChatEntry::Tool { status, .. } = entry
-                && *status == ToolStatus::Running
-            {
-                *status = ToolStatus::Failed;
+            match entry {
+                ChatEntry::Tool { status, .. } if *status == ToolStatus::Running => {
+                    *status = ToolStatus::Failed;
+                }
+                // Nobody can answer a request of a turn that has ended.
+                ChatEntry::Permission { decision, .. } if decision.is_none() => {
+                    *decision = Some(PermissionDecision::Cancelled);
+                }
+                _ => {}
             }
         }
         match error {
@@ -245,6 +311,9 @@ impl AssistantChat {
     pub fn activity(&self) -> Option<&'static str> {
         if !self.busy {
             return None;
+        }
+        if self.waiting_permission().is_some() {
+            return Some("Waiting for your answer…");
         }
         let running_tool = self.entries.iter().rev().any(|e| {
             matches!(
