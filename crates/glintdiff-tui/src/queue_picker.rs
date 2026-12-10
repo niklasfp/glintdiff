@@ -15,6 +15,7 @@ use glintdiff_core::activity::Activity;
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::pull_request::{OpenStage, OpenedPullRequest};
 use glintdiff_core::review_queue::QueueItemKey;
+use glintdiff_core::review_queue::detail::DetailRequest;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueRequest};
 
 use glintdiff_core::review_queue::view_settings::{SavedViews, ViewForm};
@@ -38,6 +39,8 @@ pub enum PickerMsg {
         row: u16,
     },
     Wheel {
+        column: u16,
+        row: u16,
         down: bool,
     },
     /// The settings file was asked to turn the queue on: the sentence the save reports, or
@@ -59,6 +62,8 @@ pub enum PickerEffect {
     /// Keep the snoozes in their file.
     SaveSnoozes,
     FindRepository(QueueItemKey),
+    /// Read a row's pull request details from its host, on a thread of its own.
+    ReadDetail(DetailRequest),
     /// Fetch `key`'s pull request in `clone`.
     Open {
         key: QueueItemKey,
@@ -161,15 +166,11 @@ impl QueuePicker {
                     None => Vec::new(),
                 }
             }
-            PickerMsg::Wheel { down } => {
-                let step = if down {
-                    QueueMsg::MoveDown
-                } else {
-                    QueueMsg::MoveUp
-                };
+            PickerMsg::Wheel { column, row, down } => {
+                let hits = self.hits.at(column, row);
                 let mut effects = Vec::new();
-                for _ in 0..3 {
-                    effects.extend(self.update(PickerMsg::Queue(step.clone())));
+                for msg in queue_view::wheel(&hits, down) {
+                    effects.extend(self.update(PickerMsg::Queue(msg)));
                 }
                 effects
             }
@@ -177,7 +178,10 @@ impl QueuePicker {
                 // While a pull request is fetched, `Esc` stops the fetch and the rows stay
                 // where they are; the runs' events still arrive.
                 if self.opening.is_some()
-                    && !matches!(msg, QueueMsg::Event { .. } | QueueMsg::Found { .. })
+                    && !matches!(
+                        msg,
+                        QueueMsg::Event { .. } | QueueMsg::Found { .. } | QueueMsg::Detail(_)
+                    )
                 {
                     if matches!(msg, QueueMsg::Close) {
                         self.opening = None;
@@ -201,6 +205,7 @@ impl QueuePicker {
                 QueueEffect::SaveSnapshot => out.push(PickerEffect::SaveSnapshot),
                 QueueEffect::SaveSnoozes => out.push(PickerEffect::SaveSnoozes),
                 QueueEffect::FindRepository(key) => out.push(PickerEffect::FindRepository(key)),
+                QueueEffect::ReadDetail(request) => out.push(PickerEffect::ReadDetail(request)),
                 // On only once the settings file says so: see `PickerMsg::TurnedOn`.
                 QueueEffect::TurnOn => out.push(PickerEffect::TurnOn),
                 QueueEffect::SaveView(form) => out.push(PickerEffect::SaveView(Box::new(form))),
@@ -242,6 +247,7 @@ impl QueuePicker {
         }
         self.panel.looking_up = None;
         self.panel.queue.cancel_refresh();
+        self.panel.details.cancel_loading();
         if std::mem::take(&mut self.panel.snapshot_dirty) {
             out.push(PickerEffect::SaveSnapshot);
         }
@@ -268,6 +274,7 @@ pub fn render(picker: &QueuePicker, frame: &mut Frame<'_>) {
         &picker.config.review_queue,
         &picker.theme,
         &picker.hits,
+        None,
         frame,
         area,
         QueueFrame::Picker,

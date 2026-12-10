@@ -10,6 +10,12 @@
 //! [`QueueEffect`]s, and the runtime (or the picker loop) starts runs, reads the recent
 //! repositories, looks a clone up and saves the snapshot and the snoozes.
 //!
+//! The selected pull request's details are beside the rows on a wide terminal and below them
+//! on a narrow one (`p` hides and shows them, `Tab` gives them the keyboard to scroll). They
+//! are read from the host alone, through `glintdiff_core::review_queue::detail`: the panel keeps
+//! the [`DetailCache`], asks for a row with [`QueueEffect::ReadDetail`] when the cache wants
+//! it, and builds the [`DetailView`] it draws when the selection, the rows or an answer change.
+//!
 //! Snoozing (`z`, then until it changes or until tomorrow) and bringing a row back (`u`) change
 //! the queue in memory and ask for [`QueueEffect::SaveSnoozes`]; neither asks a host. "Next in
 //! Review Queue" ([`QueuePanel::next_in_queue`], `N` in a review) opens the row after the one
@@ -31,6 +37,7 @@ use unicode_width::UnicodeWidthStr;
 use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::ReviewQueueConfig;
 use glintdiff_core::pull_request::PullRequestKey;
+use glintdiff_core::review_queue::detail::{DetailAnswer, DetailCache, DetailRequest, DetailView};
 use glintdiff_core::review_queue::query::{Source, ViewQuery};
 use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
 use glintdiff_core::review_queue::text::{
@@ -46,7 +53,9 @@ use glintdiff_core::review_queue::{
 };
 
 use crate::activity_view::Spin;
+use crate::links::LinkState;
 use crate::mouse::{Action, Hit, HitMap};
+use crate::queue_detail_view::DetailPane;
 use crate::theme::TuiTheme;
 use crate::view::{border_track, fill_row, render_scrollbar, wrap_words};
 
@@ -119,6 +128,16 @@ pub enum QueueMsg {
     SnoozeCancel,
     /// `u`: bring the snoozed row under the cursor back into its views.
     Unsnooze,
+    /// `Tab` while the details show: the keyboard goes from the rows to the details (where
+    /// the moving keys scroll them) and back.
+    SwitchFocus,
+    /// A turn of the wheel over the details: they scroll by that many rows, and the keyboard
+    /// stays where it is.
+    ScrollDetail(isize),
+    /// `p`: hide or show the details.
+    ToggleDetail,
+    /// The answer of a pull request's details.
+    Detail(Box<DetailAnswer>),
     /// `Esc` or `q`: close the overlay, or leave the picker.
     Close,
 }
@@ -150,7 +169,10 @@ pub enum QueueEffect {
     SaveView(ViewForm),
     /// Open the views in Settings.
     EditViews,
-    /// Leave the overlay or the picker; the runs are dropped.
+    /// Read a pull request's details from its host, on a thread of its own, and answer with
+    /// [`QueueMsg::Detail`].
+    ReadDetail(DetailRequest),
+    /// Leave the overlay or the picker; the runs and the reading of details are dropped.
     Close,
 }
 
@@ -233,6 +255,18 @@ pub struct QueuePanel {
     pub snapshot_dirty: bool,
     /// Where "updated 4m ago" and a row's age are read against.
     pub clock: Clock,
+    /// The details read so far, in memory only.
+    pub details: DetailCache,
+    /// The details of the row under the cursor, as they are drawn.
+    pub detail: Option<DetailView>,
+    /// The description of `detail`, laid out, and where the details are scrolled to.
+    pub detail_pane: DetailPane,
+    /// The details have the keyboard: the moving keys scroll them.
+    pub detail_focus: bool,
+    /// The details are hidden (`p`).
+    pub detail_hidden: bool,
+    /// The last frame drew the details: only then can `Tab` give them the keyboard.
+    detail_drawn: Cell<bool>,
 }
 
 impl Default for QueuePanel {
@@ -268,6 +302,13 @@ impl QueuePanel {
             opened: None,
             snapshot_dirty: false,
             clock: Clock::default(),
+            details: DetailCache::default(),
+            detail: None,
+            detail_pane: DetailPane::default(),
+            detail_focus: false,
+            detail_hidden: false,
+            // A panel not drawn yet will draw them, unless they are hidden.
+            detail_drawn: Cell::new(true),
         };
         panel.configure(config);
         panel
@@ -322,6 +363,7 @@ impl QueuePanel {
             effects.push(QueueEffect::StartLocal(request));
         }
         effects.extend(self.refresh(config, false));
+        effects.extend(self.sync_detail());
         effects
     }
 
@@ -423,6 +465,8 @@ impl QueuePanel {
         self.notice = None;
         self.said = None;
         self.looking_up = Some(next.clone());
+        // The details follow the cursor to the row that is looked up.
+        effects.extend(self.sync_detail());
         effects.push(QueueEffect::FindRepository(next));
         Ok((effects, sentence))
     }
@@ -499,11 +543,97 @@ impl QueuePanel {
     /// Answers `msg`. `config` is the `[review_queue]` in use.
     pub fn handle(&mut self, msg: QueueMsg, config: &ReviewQueueConfig) -> Vec<QueueEffect> {
         let mut effects = self.expire_snoozes();
+        // Details a terminal no longer draws gave the keyboard back for good.
+        if !self.detail_shown() {
+            self.detail_focus = false;
+        }
         effects.extend(self.answer(msg, config));
+        // A panel that is left asks for nothing more. Opening a row can leave it or ask a
+        // question over it; the host drops what is asked once the queue is gone.
+        let leaves = effects
+            .iter()
+            .any(|effect| matches!(effect, QueueEffect::Close | QueueEffect::EditViews));
+        if config.enabled && !leaves {
+            effects.extend(self.sync_detail());
+        }
         effects
     }
 
+    /// Whether the details are drawn, so `Tab` can give them the keyboard.
+    pub fn detail_shown(&self) -> bool {
+        self.detail_drawn.get() && !self.detail_hidden && self.detail.is_some()
+    }
+
+    /// Whether the details have the keyboard: given it with `Tab`, and still drawn. Details a
+    /// smaller terminal no longer draws give it back to the rows, for good at the next
+    /// message.
+    pub fn details_focused(&self) -> bool {
+        self.detail_focus && self.detail_shown()
+    }
+
+    /// Builds the details of the row under the cursor again from what is known, and asks for
+    /// them when the cache wants them and they are not hidden. Cheap: one row, no request
+    /// unless the cache says so. A terminal too small to draw them still asks, since a frame
+    /// cannot ask and the next one may have the room.
+    fn sync_detail(&mut self) -> Vec<QueueEffect> {
+        let now = self.clock.now();
+        let selected = self.rows().get(self.cursor).map(|row| row.row.clone());
+        let Some(row) = selected else {
+            self.detail = None;
+            self.detail_focus = false;
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        if !self.detail_hidden && self.details.wants(&row, now) {
+            self.details.mark_loading(&row);
+            effects.push(QueueEffect::ReadDetail(DetailRequest {
+                key: row.item.key.clone(),
+                node_id: row.item.node_id.clone(),
+            }));
+        }
+        let viewer = self
+            .view_query()
+            .map(|view| self.queue.accounts(view))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|account| account.host.eq_ignore_ascii_case(&row.item.key.host))
+            .and_then(|account| account.login)
+            .unwrap_or_default();
+        let view = DetailView::build(&row, &self.details, &viewer, now);
+        if self.detail.as_ref().map(|detail| &detail.key) != Some(&view.key) {
+            self.detail_pane.to_top();
+        }
+        self.detail_pane.set_description(&view.description);
+        self.detail = Some(view);
+        effects
+    }
+
+    /// The details on their way, as an activity of the app: the selected row's when they are,
+    /// else the first of the others.
+    pub fn detail_activity(&self) -> Option<glintdiff_core::activity::Activity> {
+        let selected = self
+            .selected_key()
+            .filter(|key| self.details.get(key).is_some_and(|entry| entry.loading));
+        let key = selected.or_else(|| {
+            self.details
+                .loading()
+                .min_by(|a, b| (&a.repo_path, a.number).cmp(&(&b.repo_path, b.number)))
+                .cloned()
+        })?;
+        Some(glintdiff_core::activity::Activity::reading_details(
+            &format!("{}#{}", key.repo_path, key.number),
+        ))
+    }
+
     fn answer(&mut self, msg: QueueMsg, config: &ReviewQueueConfig) -> Vec<QueueEffect> {
+        // Details arrive under any question, like a run's events.
+        let msg = match msg {
+            QueueMsg::Detail(answer) => {
+                self.details.apply(*answer, self.clock.now());
+                return Vec::new();
+            }
+            msg => msg,
+        };
         if let Some(pending) = &mut self.snooze {
             return match msg {
                 QueueMsg::SnoozeToggle => {
@@ -575,6 +705,17 @@ impl QueuePanel {
             return Vec::new();
         }
         match msg {
+            QueueMsg::MoveDown if self.details_focused() => self.detail_pane.scroll_by(1),
+            QueueMsg::MoveUp if self.details_focused() => self.detail_pane.scroll_by(-1),
+            QueueMsg::PageDown if self.details_focused() => {
+                self.detail_pane.scroll_by(self.detail_pane.page() as isize);
+            }
+            QueueMsg::PageUp if self.details_focused() => {
+                self.detail_pane
+                    .scroll_by(-(self.detail_pane.page() as isize));
+            }
+            QueueMsg::Top if self.details_focused() => self.detail_pane.to_top(),
+            QueueMsg::Bottom if self.details_focused() => self.detail_pane.to_bottom(),
             QueueMsg::MoveDown => self.step(1),
             QueueMsg::MoveUp => self.step(-1),
             QueueMsg::PageDown => self.step(self.page.get().max(1) as isize),
@@ -591,12 +732,16 @@ impl QueuePanel {
             QueueMsg::NextView | QueueMsg::PrevView => {}
             QueueMsg::SelectView(view) => return self.select_view(view, config),
             QueueMsg::ClickRow(row) => {
+                self.detail_focus = false;
                 if row == self.cursor && !self.filter_editing {
                     return self.handle(QueueMsg::Activate, config);
                 }
                 self.cursor = row.min(self.rows().len().saturating_sub(1));
             }
-            QueueMsg::FilterFocus => self.filter_editing = true,
+            QueueMsg::FilterFocus => {
+                self.filter_editing = true;
+                self.detail_focus = false;
+            }
             QueueMsg::FilterChar(ch) => {
                 let mut text = std::mem::take(&mut self.filter);
                 text.push(ch);
@@ -667,13 +812,22 @@ impl QueuePanel {
                     one_line(&key.label())
                 ));
             }
+            QueueMsg::SwitchFocus => {
+                self.detail_focus = !self.details_focused() && self.detail_shown();
+            }
+            QueueMsg::ScrollDetail(rows) => self.detail_pane.scroll_by(rows),
+            QueueMsg::ToggleDetail => {
+                self.detail_hidden = !self.detail_hidden;
+                self.detail_focus = false;
+            }
             QueueMsg::ConfirmToggle
             | QueueMsg::ConfirmAnswer
             | QueueMsg::ConfirmStay
             | QueueMsg::SnoozeToggle
             | QueueMsg::SnoozeAnswer
             | QueueMsg::SnoozeUntil(_)
-            | QueueMsg::SnoozeCancel => {}
+            | QueueMsg::SnoozeCancel
+            | QueueMsg::Detail(_) => {}
             QueueMsg::Close => {
                 self.looking_up = None;
                 return vec![QueueEffect::Close];
@@ -917,6 +1071,10 @@ pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<Queue
         };
     }
     match key.code {
+        // The details give the keyboard back to the rows first.
+        KeyCode::Esc if panel.details_focused() => Some(QueueMsg::SwitchFocus),
+        KeyCode::Tab | KeyCode::BackTab if panel.detail_shown() => Some(QueueMsg::SwitchFocus),
+        KeyCode::Char('p') => Some(QueueMsg::ToggleDetail),
         KeyCode::Esc | KeyCode::Char('q') => Some(QueueMsg::Close),
         KeyCode::Down | KeyCode::Char('j') => Some(QueueMsg::MoveDown),
         KeyCode::Up | KeyCode::Char('k') => Some(QueueMsg::MoveUp),
@@ -935,6 +1093,27 @@ pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<Queue
         KeyCode::Enter => Some(QueueMsg::Activate),
         _ => None,
     }
+}
+
+/// Rows a turn of the wheel moves.
+const WHEEL_ROWS: isize = 3;
+
+/// What a turn of the wheel over the cells `hits` does in the panel: the details under the
+/// pointer scroll, anywhere else the cursor moves through the rows.
+pub fn wheel(hits: &[Hit], down: bool) -> Vec<QueueMsg> {
+    if hits.contains(&Hit::QueueDetail) {
+        return vec![QueueMsg::ScrollDetail(if down {
+            WHEEL_ROWS
+        } else {
+            -WHEEL_ROWS
+        })];
+    }
+    let step = if down {
+        QueueMsg::MoveDown
+    } else {
+        QueueMsg::MoveUp
+    };
+    vec![step; WHEEL_ROWS as usize]
 }
 
 /// What a click on the cells `hits` does in the panel.
@@ -957,14 +1136,77 @@ pub enum QueueFrame {
     Picker,
 }
 
+/// From this width of the panel on, the details are beside the rows; narrower, below them.
+pub const SIDE_BY_SIDE_WIDTH: u16 = 110;
+/// The least height of the rows' area that has room for the details below the rows.
+const STACKED_MIN_HEIGHT: u16 = 12;
+
+/// Where the rows and the details go in `area`, and the line between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailLayout {
+    /// No details: hidden, none selected, or no room.
+    None,
+    /// The details right of the rows, past a vertical line.
+    Beside { divider: Rect, detail: Rect },
+    /// The details below the rows, past a horizontal line.
+    Below { divider: Rect, detail: Rect },
+}
+
+fn detail_layout(panel: &QueuePanel, area: Rect) -> (Rect, DetailLayout) {
+    if panel.detail_hidden || panel.detail.is_none() {
+        return (area, DetailLayout::None);
+    }
+    if area.width >= SIDE_BY_SIDE_WIDTH {
+        let list_width = u16::try_from(u32::from(area.width) * 11 / 20).unwrap_or(area.width);
+        let list = Rect {
+            width: list_width,
+            ..area
+        };
+        let divider = Rect {
+            x: area.x + list_width,
+            width: 1,
+            ..area
+        };
+        let detail = Rect {
+            x: divider.x + 1,
+            width: area.width - list_width - 1,
+            ..area
+        };
+        return (list, DetailLayout::Beside { divider, detail });
+    }
+    if area.height >= STACKED_MIN_HEIGHT {
+        let detail_height = area.height / 2;
+        let list_height = area.height - detail_height - 1;
+        let list = Rect {
+            height: list_height,
+            ..area
+        };
+        let divider = Rect {
+            y: area.y + list_height,
+            height: 1,
+            ..area
+        };
+        let detail = Rect {
+            y: divider.y + 1,
+            height: detail_height,
+            ..area
+        };
+        return (list, DetailLayout::Below { divider, detail });
+    }
+    (area, DetailLayout::None)
+}
+
 /// Draws `panel` in `area`: the view tabs with their counts, the filter, the account's error
-/// above the rows, the rows in view, and the status line with the account's login. Only the
-/// rows that fit are built.
+/// above the rows, the rows in view, the selected pull request's details beside or below them,
+/// and the status line with the account's login. Only the rows that fit are built. `links` is
+/// where the terminal's links are kept while it shows them.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     panel: &QueuePanel,
     config: &ReviewQueueConfig,
     t: &TuiTheme,
     hits: &HitMap,
+    links: Option<&LinkState>,
     frame: &mut Frame<'_>,
     area: Rect,
     kind: QueueFrame,
@@ -1085,12 +1327,50 @@ pub fn render(
             ..body
         },
     );
-    let list = Rect {
+    let below_header = Rect {
         y: body.y + header,
         height: body.height - header,
         ..body
     };
     let rows = panel.rows();
+    let (list, layout) = if rows.is_empty() {
+        (below_header, DetailLayout::None)
+    } else {
+        detail_layout(panel, below_header)
+    };
+    panel.detail_drawn.set(layout != DetailLayout::None);
+    let divider_style = Style::default().fg(if panel.details_focused() {
+        t.border_focus
+    } else {
+        t.border
+    });
+    let mut list_track = border_track(area, list);
+    match layout {
+        DetailLayout::None => {}
+        DetailLayout::Beside { divider, detail } => {
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::styled("│", divider_style);
+                    usize::from(divider.height)
+                ]),
+                divider,
+            );
+            list_track = divider;
+            hits.add(detail, Hit::QueueDetail);
+            render_detail(panel, t, links, frame, detail, area);
+        }
+        DetailLayout::Below { divider, detail } => {
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    "─".repeat(usize::from(divider.width)),
+                    divider_style,
+                )),
+                divider,
+            );
+            hits.add(detail, Hit::QueueDetail);
+            render_detail(panel, t, links, frame, detail, area);
+        }
+    }
     if rows.is_empty() {
         let count = view.and_then(|view| panel.queue.count(view, None));
         let snoozed = panel.shows_snoozed();
@@ -1103,7 +1383,7 @@ pub fn render(
             list,
         );
     } else {
-        render_rows(panel, &rows, &accounts, t, hits, frame, list, area);
+        render_rows(panel, &rows, &accounts, t, hits, frame, list, list_track);
     }
     let selected = rows.get(panel.cursor).map(|row| &row.row.item.key);
     render_footer(
@@ -1123,6 +1403,31 @@ pub fn render(
     if let Some(form) = &panel.save_view {
         render_save_view(form, config, t, frame, area);
     }
+}
+
+fn render_detail(
+    panel: &QueuePanel,
+    t: &TuiTheme,
+    links: Option<&LinkState>,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    block_area: Rect,
+) {
+    let Some(detail) = &panel.detail else {
+        return;
+    };
+    crate::queue_detail_view::render(
+        detail,
+        &panel.detail_pane,
+        &panel.clock,
+        panel.spin,
+        t,
+        links,
+        panel.details_focused(),
+        frame,
+        area,
+        block_area,
+    );
 }
 
 /// The second line of a row: what the clone knows and how long it is snoozed.
@@ -1362,7 +1667,7 @@ fn render_rows(
     hits: &HitMap,
     frame: &mut Frame<'_>,
     list: Rect,
-    block_area: Rect,
+    track: Rect,
 ) {
     let height = usize::from(list.height);
     if height == 0 {
@@ -1438,7 +1743,7 @@ fn render_rows(
     render_scrollbar(
         frame,
         t,
-        border_track(block_area, list),
+        track,
         Style::default().fg(t.border_focus),
         rows.len(),
         shown,
@@ -1459,42 +1764,66 @@ fn row_line(
 ) -> Line<'static> {
     let item = &row.row.item;
     let muted = Style::default().fg(t.muted);
-    let mut right: Vec<Span<'static>> = Vec::new();
-    let mut push = |text: String, style: Style| {
-        if !text.is_empty() {
-            right.push(Span::raw("  "));
-            right.push(Span::styled(text, style));
-        }
-    };
+    // Each fact with how readily it is left out where the row is narrow (beside the
+    // details): the highest first, so a row is never cut in the middle of a word.
+    let mut facts: Vec<(u8, String, Style)> = Vec::new();
     if item.is_draft {
-        push("draft".to_string(), Style::default().fg(t.status_question));
+        facts.push((
+            0,
+            "draft".to_string(),
+            Style::default().fg(t.status_question),
+        ));
     }
     let bot = if item.author.is_bot { " (bot)" } else { "" };
-    push(
+    facts.push((
+        3,
         format!("@{}{bot}", clipped_line(&item.author.login, 24)),
         Style::default().fg(t.ink_secondary),
-    );
-    push(size_text(item.size.as_ref()), muted);
+    ));
+    facts.push((4, size_text(item.size.as_ref()), muted));
     let ci_color = match item.ci {
         Known::Known(CiRollup::Passing) => t.good,
         Known::Known(CiRollup::Failing) => t.crit,
         Known::Known(CiRollup::Pending) => t.warn,
         _ => t.muted,
     };
-    push(
+    facts.push((
+        1,
         ci_badge(&item.ci).to_string(),
         Style::default().fg(ci_color),
-    );
+    ));
     let threads_color = match &item.threads {
         Known::Known(threads) if threads.unresolved > 0 => t.warn,
         _ => t.muted,
     };
-    push(
+    facts.push((
+        2,
         threads_text(&item.threads),
         Style::default().fg(threads_color),
-    );
-    push(why_text(item, viewer), Style::default().fg(t.info));
-    push(clock.short(item.updated_at), muted);
+    ));
+    facts.push((6, why_text(item, viewer), Style::default().fg(t.info)));
+    facts.push((5, clock.short(item.updated_at), muted));
+    facts.retain(|(_, text, _)| !text.is_empty());
+
+    let lead_width = 3 + 2 + clipped_line(&item.key.label(), 32).width() + 2;
+    let facts_width = |facts: &[(u8, String, Style)]| -> usize {
+        facts.iter().map(|(_, t, _)| 2 + t.width()).sum()
+    };
+    while lead_width + facts_width(&facts) + 12 > width
+        && let Some(drop) = facts
+            .iter()
+            .enumerate()
+            .filter(|(_, (rank, ..))| *rank > 0)
+            .max_by_key(|(_, (rank, ..))| *rank)
+            .map(|(at, _)| at)
+    {
+        facts.remove(drop);
+    }
+    let mut right: Vec<Span<'static>> = Vec::new();
+    for (_, text, style) in facts {
+        right.push(Span::raw("  "));
+        right.push(Span::styled(text, style));
+    }
 
     let lead = if selected { " ▸ " } else { "   " };
     let mark = if row.uncertain { "? " } else { "  " };
@@ -1549,16 +1878,33 @@ fn row_keys(
     if panel.save_view.is_some() {
         return vec![(" Enter: save the view · Esc: cancel ", None)];
     }
+    if panel.details_focused() {
+        return vec![
+            (" ↑↓ scroll the details · Tab back to the rows · ", None),
+            ("Enter: open", Some(Action::Confirm)),
+            (" · p hide them · ", None),
+            (close, Some(Action::Cancel)),
+            (" ", None),
+        ];
+    }
+    let details: &'static str = if panel.detail_hidden {
+        "p details · "
+    } else if panel.detail_shown() {
+        "Tab details · p hide · "
+    } else {
+        ""
+    };
     let snoozed = match selected {
         Some(key) => panel.queue.snooze_of(key).is_some(),
         None => panel.shows_snoozed(),
     };
-    let keys = |moves: &'static str, snooze: &'static str| -> FooterKeys {
+    let keys = |moves: &'static str, snooze: &'static str, details: &'static str| -> FooterKeys {
         vec![
             (moves, None),
             ("Enter: open", Some(Action::Confirm)),
             (" · [ ] view · f filter · S save · E views · ", None),
             (snooze, None),
+            (details, None),
             ("r: refresh", Some(Action::QueueRefresh)),
             (" · ", None),
             (close, Some(Action::Cancel)),
@@ -1576,14 +1922,19 @@ fn row_keys(
     } else {
         ("z snooze · ", "z snooze · ")
     };
+    // The details' keys go before anything else, where there is no room for all.
     [
-        keys(" ↑↓ move · ", snooze),
-        keys(" ", snooze),
-        keys(" ↑↓ move · ", short),
+        keys(" ↑↓ move · ", snooze, details),
+        keys(" ", snooze, details),
+        keys(" ↑↓ move · ", short, details),
+        keys(" ", short, details),
+        keys(" ↑↓ move · ", snooze, ""),
+        keys(" ", snooze, ""),
+        keys(" ↑↓ move · ", short, ""),
     ]
     .into_iter()
     .find(fits)
-    .unwrap_or_else(|| keys(" ", short))
+    .unwrap_or_else(|| keys(" ", short, ""))
 }
 
 fn off_keys(kind: QueueFrame) -> FooterKeys {
@@ -1828,9 +2179,12 @@ mod tests {
         }
     }
 
+    /// A panel over the sample `state` whose details are hidden, so nothing is read: the
+    /// tests of the details show them.
     fn panel(state: SampleQueue) -> QueuePanel {
         let mut panel = QueuePanel::new(sample_queue(state), &enabled());
         panel.clock = sample_clock();
+        panel.detail_hidden = true;
         panel
     }
 

@@ -2774,6 +2774,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
             &model.config.review_queue,
             &model.tui_theme,
             &model.hits,
+            model.links.enabled.then_some(&model.links),
             frame,
             centered_rect(92, 86, area),
             crate::queue_view::QueueFrame::Overlay,
@@ -2957,6 +2958,9 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     "               z Snooze (until it changes or tomorrow)   u Bring back   N Next in the queue (in a review)",
+                ),
+                Line::raw(
+                    "               Tab Details (j/k scroll them, Tab or Esc back to the rows)   p Hide or show the details",
                 ),
                 Line::raw(
                     " Worktrees:   gw Main and linked worktrees   Enter Switch   c Compare with base   y Copy path",

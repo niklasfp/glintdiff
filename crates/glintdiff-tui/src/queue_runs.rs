@@ -19,6 +19,7 @@ use glintdiff_core::providers::github_queue::queue_providers;
 use glintdiff_core::pull_request::RepositorySearch;
 use glintdiff_core::recent::RecentRepositories;
 use glintdiff_core::review_queue::QueueItemKey;
+use glintdiff_core::review_queue::detail::{DetailFetch, DetailRequest};
 use glintdiff_core::review_queue::local::LocalScan;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest, ReviewQueueRun};
 use glintdiff_core::review_queue::view_settings::{self, SavedViews, ViewForm};
@@ -35,6 +36,9 @@ pub(crate) struct QueueRuns {
     /// The row whose clone is looked for, whether the recent repositories are among those
     /// looked in, and the search.
     search: Option<(QueueItemKey, bool, RepositorySearch)>,
+    /// The reading of pull request details, started on the first request. It builds its
+    /// providers from the settings it started with, and is dropped with the runs.
+    detail: Option<DetailFetch>,
 }
 
 impl QueueRuns {
@@ -45,7 +49,19 @@ impl QueueRuns {
             network: None,
             local: None,
             search: None,
+            detail: None,
         }
+    }
+
+    /// Asks for the details of one pull request; the answer comes back from [`Self::poll`].
+    pub(crate) fn read_detail(&mut self, request: DetailRequest, config: &AppConfig) {
+        let config = config.clone();
+        let notify = Arc::clone(&self.notify);
+        self.detail
+            .get_or_insert_with(|| {
+                DetailFetch::start(move || queue_providers(&config), Some(notify))
+            })
+            .request(request);
     }
 
     /// Starts the network run of `request`, dropping the one on its way: the queue's
@@ -86,11 +102,12 @@ impl QueueRuns {
         self.search = Some((key, recent, search));
     }
 
-    /// Drops every run and the search.
+    /// Drops every run, the search and the reading of details.
     pub(crate) fn stop(&mut self) {
         self.network = None;
         self.local = None;
         self.search = None;
+        self.detail = None;
     }
 
     /// What arrived since the last call, as messages for the panel. A run is dropped once its
@@ -123,6 +140,20 @@ impl QueueRuns {
                 recent: *recent,
             });
             self.search = None;
+        }
+        if let Some(fetch) = &self.detail {
+            // Read before the answers: once it is gone, `poll` answers what it left, and the
+            // next request starts another.
+            let alive = fetch.is_alive();
+            out.extend(
+                fetch
+                    .poll()
+                    .into_iter()
+                    .map(|answer| QueueMsg::Detail(Box::new(answer))),
+            );
+            if !alive {
+                self.detail = None;
+            }
         }
         out
     }

@@ -495,6 +495,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::SaveQueueSnoozes
             | Effect::FindQueueRepository(_)
             | Effect::StopQueueRuns
+            | Effect::ReadQueueDetail(_)
             | Effect::TurnQueueOn
             | Effect::SaveQueueView(_)
             | Effect::Quit => {}
@@ -15443,6 +15444,8 @@ mod review_queue {
         let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
         model.queue = QueuePanel::new(queue, &model.config.review_queue);
         model.queue.clock = sample_clock();
+        // The tests of the details show them; the others read none.
+        model.queue.detail_hidden = true;
         (dir, model)
     }
 
@@ -16409,6 +16412,7 @@ mod review_queue {
         let config = queue_on();
         let mut panel = QueuePanel::new(sample_queue(state), &config.review_queue);
         panel.clock = sample_clock();
+        panel.detail_hidden = true;
         let theme = glintdiff_tui::theme::TuiTheme::from_core(
             &glintdiff_core::theme::Theme::dark(),
             ColorSupport::TrueColor,
@@ -17290,6 +17294,614 @@ query = "is:snoozed"
             Some(glintdiff_core::review_queue::text::HELD_VIEW_REFRESH_NOTE)
         );
     }
+
+    /// A review whose queue shows the details of its rows, as the sample host answered them
+    /// or, with `loading`, while they are on their way.
+    fn model_with_details(loading: bool) -> (tempfile::TempDir, AppModel) {
+        let (dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let rows: Vec<_> = model.queue.rows().iter().map(|s| s.row.clone()).collect();
+        model.queue.details =
+            glintdiff_core::review_queue::sample::sample_details(rows.iter(), loading);
+        model.queue.detail_hidden = false;
+        (dir, model)
+    }
+
+    fn read_details(effects: &[Effect]) -> Vec<QueueItemKey> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::ReadQueueDetail(request) => Some(request.key.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn failure(
+        key: &QueueItemKey,
+        kind: glintdiff_core::providers::error::ProviderErrorKind,
+    ) -> Box<glintdiff_core::review_queue::detail::DetailAnswer> {
+        use glintdiff_core::review_queue::detail::{DetailAnswer, DetailOutcome};
+        Box::new(DetailAnswer {
+            key: key.clone(),
+            outcome: DetailOutcome::Read(Err(glintdiff_core::providers::error::ProviderError {
+                provider: "github".to_string(),
+                host: Some(key.host.clone()),
+                kind,
+                retry_at: None,
+                message: "GitHub could not be reached: offline?".to_string(),
+            })),
+        })
+    }
+
+    #[test]
+    fn a_wide_terminal_shows_the_details_beside_the_rows_and_a_narrow_one_below_them() {
+        let (_dir, mut model) = model_with_details(false);
+        let effects = open(&mut model);
+        // What the sample host answered is newer than the rows: nothing is asked again.
+        assert!(read_details(&effects).is_empty(), "{effects:?}");
+
+        let buf = draw(&mut model, 160, 40);
+        let (reviews_x, reviews_y) = word_position(&buf, "REVIEWS", "REVIEWS");
+        let (row_x, row_y) = word_position(&buf, "acme/infra #77", "acme/infra");
+        assert!(reviews_x > row_x + 60, "the details are right of the rows");
+        assert!(reviews_y > 0 && row_y > 0);
+        let screen = render_to_string(&mut model, 160, 40);
+        for part in [
+            "Fix token refresh race",
+            "@maria · main ← maria/pr-412",
+            "CHECKS",
+            "DESCRIPTION",
+            "Two requests that both find the token expired",
+        ] {
+            assert!(screen.contains(part), "{part}:\n{screen}");
+        }
+        assert!(model.queue.detail_shown());
+
+        // Narrower than the two columns need: the details go below the rows.
+        let buf = draw(&mut model, 100, 40);
+        let (reviews_x, reviews_y) = word_position(&buf, "REVIEWS", "REVIEWS");
+        let (row_x, row_y) = word_position(&buf, "acme/infra #77", "acme/infra");
+        assert!(reviews_y > row_y, "the details are below the rows");
+        assert!(reviews_x <= row_x + 4);
+        assert!(model.queue.detail_shown());
+
+        // Too low for both: the rows alone, and Tab picks the next view again.
+        let _ = draw(&mut model, 100, 16);
+        assert!(!model.queue.detail_shown());
+        assert!(matches!(
+            map_key(key(KeyCode::Tab), &model, 10),
+            Some(Msg::Queue(QueueMsg::NextView))
+        ));
+    }
+
+    #[test]
+    fn tab_gives_the_details_the_keyboard_and_j_scrolls_them_while_the_cursor_stays() {
+        let (_dir, mut model) = model_with_details(false);
+        let _ = open(&mut model);
+        let _ = draw(&mut model, 160, 24);
+        assert!(matches!(
+            map_key(key(KeyCode::Tab), &model, 10),
+            Some(Msg::Queue(QueueMsg::SwitchFocus))
+        ));
+        let _ = queue(&mut model, QueueMsg::SwitchFocus);
+        assert!(model.queue.detail_focus);
+        let screen = render_to_string(&mut model, 160, 24);
+        assert!(screen.contains("Tab back to the rows"), "{screen}");
+
+        for _ in 0..3 {
+            let _ = queue(&mut model, QueueMsg::MoveDown);
+        }
+        assert_eq!(model.queue.cursor, 0, "the rows' cursor stays");
+        assert_eq!(model.queue.detail_pane.scroll(), 3);
+        let screen = render_to_string(&mut model, 160, 24);
+        assert!(!screen.contains("Fix token refresh race"), "{screen}");
+        let _ = queue(&mut model, QueueMsg::Bottom);
+        let bottom = model.queue.detail_pane.scroll();
+        assert!(bottom > 3);
+        let _ = queue(&mut model, QueueMsg::MoveDown);
+        assert_eq!(
+            model.queue.detail_pane.scroll(),
+            bottom,
+            "no further than the end"
+        );
+
+        // Esc gives the keyboard back before it closes anything.
+        assert!(matches!(
+            map_key(key(KeyCode::Esc), &model, 10),
+            Some(Msg::Queue(QueueMsg::SwitchFocus))
+        ));
+        let _ = queue(&mut model, QueueMsg::SwitchFocus);
+        assert!(!model.queue.detail_focus);
+        assert!(matches!(
+            map_key(key(KeyCode::Esc), &model, 10),
+            Some(Msg::Queue(QueueMsg::Close))
+        ));
+
+        // j moves the rows again, and another row's details start at their top.
+        let _ = queue(&mut model, QueueMsg::MoveDown);
+        assert_eq!(model.queue.cursor, 1);
+        assert_eq!(model.queue.detail_pane.scroll(), 0);
+        let screen = render_to_string(&mut model, 160, 24);
+        assert!(screen.contains("New onboarding"), "{screen}");
+    }
+
+    #[test]
+    fn p_hides_the_details_and_nothing_is_read_while_they_are_hidden() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let first = row_key("acme/app", 412);
+        let second = row_key("acme/web", 1203);
+        model.queue.detail_hidden = false;
+        let effects = open(&mut model);
+        assert_eq!(read_details(&effects), [first]);
+        // Asked once: the row's details are on their way.
+        assert!(read_details(&queue(&mut model, QueueMsg::Top)).is_empty());
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(
+            screen.contains("Reading the pull request from the host…"),
+            "{screen}"
+        );
+
+        assert!(matches!(
+            map_key(key(KeyCode::Char('p')), &model, 10),
+            Some(Msg::Queue(QueueMsg::ToggleDetail))
+        ));
+        let _ = queue(&mut model, QueueMsg::ToggleDetail);
+        assert!(!model.queue.detail_shown());
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(!screen.contains("REVIEWS"), "{screen}");
+        assert!(screen.contains("p details"), "{screen}");
+        assert!(read_details(&queue(&mut model, QueueMsg::MoveDown)).is_empty());
+
+        // Shown again, the row under the cursor is read.
+        assert_eq!(
+            read_details(&queue(&mut model, QueueMsg::ToggleDetail)),
+            [second]
+        );
+    }
+
+    #[test]
+    fn closing_the_overlay_stops_the_reading_and_an_answer_still_lands_in_the_cache() {
+        use glintdiff_core::review_queue::detail::{DetailAnswer, DetailOutcome, PreparedDetail};
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        model.queue.detail_hidden = false;
+        let first = row_key("acme/app", 412);
+        let _ = open(&mut model);
+        assert_eq!(model.queue.details.loading().count(), 1);
+        let effects = queue(&mut model, QueueMsg::Close);
+        assert!(read_details(&effects).is_empty(), "{effects:?}");
+        assert!(effects.contains(&Effect::StopQueueRuns));
+        assert_eq!(model.queue.details.loading().count(), 0);
+
+        // An answer that was already on its way when the overlay closed is kept.
+        let row = model.queue.rows()[0].row.clone();
+        let detail = glintdiff_core::review_queue::sample::sample_detail(&row.item);
+        let effects = queue(
+            &mut model,
+            QueueMsg::Detail(Box::new(DetailAnswer {
+                key: first.clone(),
+                outcome: DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(detail)))),
+            })),
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(model.queue.details.detail(&first).is_some());
+        // Opened again, the row is not asked about.
+        assert!(read_details(&open(&mut model)).is_empty());
+    }
+
+    #[test]
+    fn a_host_the_details_found_out_of_reach_holds_its_link_cards_and_the_reverse() {
+        use glintdiff_core::link_preview::FetchOutcome;
+        use glintdiff_core::providers::error::ProviderErrorKind;
+        let now = std::time::Instant::now();
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        model.queue.detail_hidden = false;
+        let first = row_key("acme/app", 412);
+        let target = |model: &AppModel, url: &str| {
+            glintdiff_tui::link_card::target_for(model, url).expect("a link a card is for")
+        };
+
+        // Signed out for the details is not signed out for the cards: a public repository
+        // answers them without a login.
+        let _ = open(&mut model);
+        let _ = queue(
+            &mut model,
+            QueueMsg::Detail(failure(&first, ProviderErrorKind::Unauthenticated)),
+        );
+        let pr = target(&model, "https://github.com/acme/web/pull/9");
+        model.link_card.previews.peek(pr.clone(), None, now);
+        assert_eq!(model.link_card.previews.due(now), Some(pr.clone()));
+
+        // Out of reach for the details is out of reach for the cards.
+        model.queue.details.forget_failures();
+        let _ = queue(&mut model, QueueMsg::Top);
+        let _ = queue(
+            &mut model,
+            QueueMsg::Detail(failure(&first, ProviderErrorKind::Unreachable)),
+        );
+        assert_eq!(model.link_card.previews.due(now), None);
+
+        // The reverse: a link card that found the host out of reach holds the next row.
+        model.link_card.previews = Default::default();
+        model.queue.details.forget_failures();
+        let issue = target(&model, "https://github.com/acme/web/issues/10");
+        model.link_card.previews.peek(issue.clone(), None, now);
+        assert_eq!(model.link_card.previews.due(now), Some(issue.clone()));
+        let _ = update(
+            &mut model,
+            Msg::LinkCardFetched {
+                url: issue.url.clone(),
+                outcome: FetchOutcome::Failed {
+                    kind: ProviderErrorKind::Unreachable,
+                    retry_at: None,
+                },
+            },
+        );
+        let effects = queue(&mut model, QueueMsg::MoveDown);
+        assert!(
+            read_details(&effects).is_empty(),
+            "the host is held: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn the_details_of_a_row_without_a_clone_say_so_and_link_to_the_pull_request() {
+        let (_dir, mut model) = model_with_details(false);
+        model.links.enabled = true;
+        let _ = open(&mut model);
+        let _ = queue(&mut model, QueueMsg::Bottom);
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("Bump base image"), "{screen}");
+        assert!(screen.contains("Here     not cloned"), "{screen}");
+        assert!(
+            model
+                .links
+                .frame
+                .iter()
+                .any(|link| link.url == "https://github.com/acme/infra/pull/77"),
+            "{:?}",
+            model.links.frame
+        );
+
+        // Its link shows the card at once, from the details already read.
+        let link = model
+            .links
+            .frame
+            .iter()
+            .find(|link| link.url == "https://github.com/acme/infra/pull/77")
+            .cloned()
+            .unwrap();
+        let _ = update(
+            &mut model,
+            Msg::PointerMoved {
+                column: link.x,
+                row: link.y,
+            },
+        );
+        let screen = render_to_string(&mut model, 160, 40);
+        assert!(screen.contains("Preview · Esc"), "{screen}");
+    }
+
+    #[test]
+    fn a_key_the_review_links_by_its_text_never_takes_over_a_link_of_the_details() {
+        use glintdiff_tui::links::LinkState;
+        let (_dir, mut model) = model_with_details(false);
+        let _ = open(&mut model);
+        let detail = model
+            .queue
+            .detail
+            .clone()
+            .expect("the details of the first row");
+        let mut links = LinkState::default();
+        links.enabled = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                links.begin_frame();
+                // The review underneath links `#381` of another repository by its text.
+                links.register("#381", "https://github.com/acme/web/issues/381");
+                let area = ratatui::layout::Rect::new(0, 0, 80, 40);
+                glintdiff_tui::queue_detail_view::render(
+                    &detail,
+                    &model.queue.detail_pane,
+                    &model.queue.clock,
+                    glintdiff_tui::activity_view::Spin::default(),
+                    &model.tui_theme,
+                    Some(&links),
+                    false,
+                    frame,
+                    area,
+                    area,
+                );
+            })
+            .unwrap();
+        links.end_frame(terminal.backend().buffer());
+        let issue: Vec<&str> = links
+            .frame
+            .iter()
+            .filter(|link| link.text() == "#381")
+            .map(|link| link.url.as_str())
+            .collect();
+        assert_eq!(issue, ["https://github.com/acme/app/issues/381"]);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_details_under_the_pointer_and_moves_the_rows_elsewhere() {
+        let (_dir, mut model) = model_with_details(false);
+        let _ = open(&mut model);
+        let buf = draw(&mut model, 160, 24);
+        let (x, y) = word_position(&buf, "REVIEWS", "REVIEWS");
+        let _ = update(
+            &mut model,
+            Msg::Wheel {
+                column: x,
+                row: y,
+                down: true,
+            },
+        );
+        assert_eq!(model.queue.detail_pane.scroll(), 3);
+        assert_eq!(model.queue.cursor, 0, "the rows stay");
+        assert!(
+            !model.queue.detail_focus,
+            "the keyboard stays with the rows"
+        );
+
+        let (x, y) = word_position(&buf, "acme/web #1203", "acme/web");
+        let _ = update(
+            &mut model,
+            Msg::Wheel {
+                column: x,
+                row: y,
+                down: true,
+            },
+        );
+        assert_eq!(model.queue.cursor, 3);
+    }
+
+    #[test]
+    fn the_picker_scrolls_the_details_under_the_wheel() {
+        let mut picker = picker(SampleQueue::Rows);
+        let rows: Vec<_> = picker.panel.rows().iter().map(|s| s.row.clone()).collect();
+        picker.panel.details =
+            glintdiff_core::review_queue::sample::sample_details(rows.iter(), false);
+        picker.panel.detail_hidden = false;
+        let _ = picker.shown();
+        let screen = render_picker(&picker, 160, 24);
+        let (x, y) = screen
+            .lines()
+            .enumerate()
+            .find_map(|(y, line)| {
+                line.find("REVIEWS")
+                    .map(|at| (line[..at].chars().count() as u16, y as u16))
+            })
+            .expect("the details show");
+        let _ = picker.update(PickerMsg::Wheel {
+            column: x,
+            row: y,
+            down: true,
+        });
+        assert_eq!(picker.panel.detail_pane.scroll(), 3);
+        assert_eq!(picker.panel.cursor, 0);
+    }
+
+    #[test]
+    fn leaving_the_queue_for_settings_or_a_review_reads_no_details() {
+        use glintdiff_core::providers::error::ProviderErrorKind;
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        model.queue.detail_hidden = false;
+        let first = row_key("acme/app", 412);
+        let _ = open(&mut model);
+        let _ = queue(
+            &mut model,
+            QueueMsg::Detail(failure(&first, ProviderErrorKind::Other)),
+        );
+        // The failure may be asked about again: the next message that leaves asks nothing.
+        model.queue.details.forget_failures();
+        let effects = queue(&mut model, QueueMsg::EditViews);
+        assert!(read_details(&effects).is_empty(), "{effects:?}");
+        assert!(effects.contains(&Effect::StopQueueRuns), "{effects:?}");
+        assert_eq!(model.queue.details.loading().count(), 0);
+
+        // Opening a row in the repository on screen leaves the queue too.
+        let (dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        model.queue.detail_hidden = false;
+        let _ = open(&mut model);
+        let _ = queue(
+            &mut model,
+            QueueMsg::Detail(failure(&first, ProviderErrorKind::Other)),
+        );
+        let _ = queue(&mut model, QueueMsg::Activate);
+        model.queue.details.forget_failures();
+        let effects = queue(
+            &mut model,
+            QueueMsg::Found {
+                key: first.clone(),
+                clone: Some(dir.path().to_path_buf()),
+                recent: true,
+            },
+        );
+        assert!(effects.contains(&Effect::StopQueueRuns), "{effects:?}");
+        assert!(read_details(&effects).is_empty(), "{effects:?}");
+    }
+
+    #[test]
+    fn details_a_smaller_terminal_no_longer_draws_give_the_keyboard_back() {
+        let (_dir, mut model) = model_with_details(false);
+        let _ = open(&mut model);
+        let _ = draw(&mut model, 160, 40);
+        let _ = queue(&mut model, QueueMsg::SwitchFocus);
+        assert!(model.queue.details_focused());
+        let screen = render_to_string(&mut model, 100, 16);
+        assert!(!model.queue.details_focused());
+        assert!(!screen.contains("scroll the details"), "{screen}");
+        assert!(matches!(
+            map_key(key(KeyCode::Esc), &model, 10),
+            Some(Msg::Queue(QueueMsg::Close))
+        ));
+        let _ = queue(&mut model, QueueMsg::MoveDown);
+        assert_eq!(model.queue.cursor, 1, "j moves the rows");
+        // Room again: the rows keep the keyboard until Tab gives it to the details.
+        let _ = draw(&mut model, 160, 40);
+        assert!(!model.queue.details_focused());
+        let _ = queue(&mut model, QueueMsg::MoveDown);
+        assert_eq!(model.queue.cursor, 2, "j still moves the rows");
+        assert_eq!(model.queue.detail_pane.scroll(), 0);
+    }
+
+    #[test]
+    fn n_shows_the_details_of_the_row_it_looks_up() {
+        let (_dir, mut model) = model_with_details(false);
+        let pr_key = PullRequestKey::new("origin", 412).unwrap();
+        model.queue.opened(
+            row_key("acme/app", 412),
+            pr_key,
+            model.context.workdir.clone(),
+        );
+        let _ = update(&mut model, Msg::NextInReviewQueue);
+        assert_eq!(model.queue.selected_key(), Some(row_key("acme/web", 1203)));
+        assert_eq!(
+            model.queue.detail.as_ref().map(|detail| detail.key.clone()),
+            Some(row_key("acme/web", 1203))
+        );
+    }
+
+    #[test]
+    fn a_link_the_pane_edge_cuts_stays_a_link_to_where_it_went() {
+        use glintdiff_tui::links::LinkState;
+        let (_dir, mut model) = model_with_details(false);
+        let _ = open(&mut model);
+        let detail = model
+            .queue
+            .detail
+            .clone()
+            .expect("the details of the first row");
+        let mut links = LinkState::default();
+        links.enabled = true;
+        // Ten columns of body: `acme/app #412` does not fit.
+        let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
+        terminal
+            .draw(|frame| {
+                links.begin_frame();
+                let area = ratatui::layout::Rect::new(0, 0, 12, 20);
+                glintdiff_tui::queue_detail_view::render(
+                    &detail,
+                    &model.queue.detail_pane,
+                    &model.queue.clock,
+                    glintdiff_tui::activity_view::Spin::default(),
+                    &model.tui_theme,
+                    Some(&links),
+                    false,
+                    frame,
+                    area,
+                    area,
+                );
+            })
+            .unwrap();
+        links.end_frame(terminal.backend().buffer());
+        let label = links
+            .frame
+            .iter()
+            .find(|link| link.url == "https://github.com/acme/app/pull/412")
+            .expect("the cut label is still a link");
+        assert!(label.text().ends_with('…'), "{:?}", label.text());
+        assert!("acme/app #412".starts_with(label.text().trim_end_matches('…')));
+    }
+
+    #[test]
+    fn the_wheel_over_the_details_does_nothing_under_a_question() {
+        let (_dir, mut model) = model_with_details(false);
+        let _ = open(&mut model);
+        let buf = draw(&mut model, 160, 24);
+        let (x, y) = word_position(&buf, "REVIEWS", "REVIEWS");
+        let _ = queue(&mut model, QueueMsg::Snooze);
+        assert!(model.queue.snooze.is_some());
+        let _ = update(
+            &mut model,
+            Msg::Wheel {
+                column: x,
+                row: y,
+                down: true,
+            },
+        );
+        assert_eq!(model.queue.detail_pane.scroll(), 0);
+        assert!(model.queue.snooze.is_some(), "the question stays");
+        let _ = queue(&mut model, QueueMsg::SnoozeCancel);
+        // Save as view asks for a name only over a filter.
+        for ch in "repo:acme/app".chars() {
+            let _ = queue(&mut model, QueueMsg::FilterChar(ch));
+        }
+        let _ = queue(&mut model, QueueMsg::FilterDone);
+        let _ = queue(&mut model, QueueMsg::SaveViewStart);
+        assert!(model.queue.save_view.is_some());
+        let _ = draw(&mut model, 160, 24);
+        let _ = update(
+            &mut model,
+            Msg::Wheel {
+                column: x,
+                row: y,
+                down: true,
+            },
+        );
+        assert_eq!(model.queue.detail_pane.scroll(), 0);
+    }
+
+    #[test]
+    fn the_details_are_drawn_on_any_terminal_size_without_a_panic() {
+        let (_dir, mut model) = model_with_details(false);
+        let _ = open(&mut model);
+        for width in [1, 4, 8, 12, 20, 40, 60, 111, 121, 122, 200] {
+            for height in [1, 4, 8, 11, 12, 13, 15, 16, 20, 40] {
+                let _ = draw(&mut model, width, height);
+            }
+        }
+    }
+
+    #[test]
+    fn the_details_on_their_way_are_an_activity_of_the_app() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        model.queue.detail_hidden = false;
+        let _ = open(&mut model);
+        let texts: Vec<String> = model.activities().iter().map(|a| a.text()).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Reading the details of acme/app#412")),
+            "{texts:?}"
+        );
+        let _ = queue(&mut model, QueueMsg::Close);
+        assert!(
+            !model
+                .activities()
+                .iter()
+                .any(|a| a.text().contains("Reading the details")),
+        );
+    }
+
+    #[test]
+    fn the_picker_reads_the_details_of_the_row_it_shows() {
+        let mut picker = picker(SampleQueue::Rows);
+        picker.panel.detail_hidden = false;
+        let effects = picker.shown();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                PickerEffect::ReadDetail(request) if request.key == row_key("acme/app", 412)
+            )),
+            "{effects:?}"
+        );
+        let screen = render_picker(&picker, 160, 40);
+        assert!(
+            screen.contains("Reading the pull request from the host…"),
+            "{screen}"
+        );
+        let effects = picker.update(PickerMsg::Queue(QueueMsg::MoveDown));
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                PickerEffect::ReadDetail(request) if request.key == row_key("acme/web", 1203)
+            )),
+            "{effects:?}"
+        );
+    }
 }
 
 mod activity_indicators {
@@ -17468,6 +18080,8 @@ mod activity_indicators {
             &model.config.review_queue,
         );
         model.queue.clock = sample_clock();
+        // The details read nothing here: only the run's activity is counted.
+        model.queue.detail_hidden = true;
         let line = footer(&mut model);
         assert!(
             line.contains("Fetching checks and threads on github.com 20/45 ████░░░░░░"),
