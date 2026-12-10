@@ -1035,13 +1035,13 @@ fn copy_setting(
         SettingId::EditorCommand => draft.editor.command = from.editor.command.clone(),
         SettingId::CommentLabels => draft.comments.labels = from.comments.labels.clone(),
         SettingId::ReviewQueueViews => {
-            // Home's view goes along, as it does with an edit of the list: a view the copy
-            // renames back is followed, one it takes away is let go of.
+            // Home's view goes along: a view the copy renames back is followed, one it takes
+            // away is let go of.
             let before = std::mem::replace(
                 &mut draft.review_queue.views,
                 from.review_queue.views.clone(),
             );
-            crate::review_queue::view_settings::follow_home_view(
+            crate::review_queue::view_settings::keep_home_view(
                 &mut draft.review_queue.home_view,
                 &before,
                 &draft.review_queue.views,
@@ -1051,7 +1051,16 @@ fn copy_setting(
             draft.review_queue.home_suggestions = from.review_queue.home_suggestions;
         }
         SettingId::ReviewQueueHomeView => {
-            draft.review_queue.home_view = from.review_queue.home_view.clone();
+            // A name the draft's views do not have would only leave a warning behind.
+            let name = from.review_queue.home_view.trim();
+            let known = crate::review_queue::view_settings::rows(&draft.review_queue.views)
+                .iter()
+                .any(|row| row.name.trim() == name);
+            draft.review_queue.home_view = if known {
+                from.review_queue.home_view.clone()
+            } else {
+                String::new()
+            };
         }
         SettingId::ReviewQueueHomeFilter => {
             draft.review_queue.home_filter = from.review_queue.home_filter.clone();
@@ -1217,6 +1226,27 @@ mod tests {
         draft.review_queue.home_view = "Re-review".to_string();
         tracker.revert_to_saved(&mut draft, &mut providers, SettingId::ReviewQueueViews);
         assert_eq!(draft.review_queue.home_view, "");
+
+        // A view added and the saved one beside it removed, Home on the new one: reverting
+        // the list does not hand Home the view the new one took the place of.
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+        draft.review_queue.views = vec![
+            view("Mine", "author:@me"),
+            view("Security", "label:security"),
+        ];
+        draft.review_queue.home_view = "Security".to_string();
+        tracker.revert_to_saved(&mut draft, &mut providers, SettingId::ReviewQueueViews);
+        assert_eq!(draft.review_queue.home_view, "");
+
+        // Reverting Home's view alone to a view the draft's list no longer has: the first view.
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+        draft.review_queue.views = vec![view("Mine", "author:@me")];
+        draft.review_queue.home_view = "Mine".to_string();
+        tracker.revert_to_saved(&mut draft, &mut providers, SettingId::ReviewQueueHomeView);
+        assert_eq!(draft.review_queue.home_view, "");
+        draft.review_queue.views = saved.review_queue.views.clone();
+        tracker.revert_to_saved(&mut draft, &mut providers, SettingId::ReviewQueueHomeView);
+        assert_eq!(draft.review_queue.home_view, "Bugs");
     }
 
     fn state_of(

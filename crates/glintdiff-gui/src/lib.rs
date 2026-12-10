@@ -6078,7 +6078,8 @@ pub const SCENES: &[SceneDef] = &[
     }),
     (HOME_QUEUE_SNOOZE_SCENE, |s| {
         review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
-        if let Some(key) = s.queue.rows().first().map(|r| r.row.item.key.clone()) {
+        if let Some(key) = s.queue.home_rows().first().map(|r| r.row.item.key.clone()) {
+            s.set_start_cursor(start_ui::StartRow::Queue(0));
             s.ask_snooze_review_queue_row(&key);
         }
     }),

@@ -360,11 +360,24 @@ pub fn step_home_view(current: &str, views: &[QueueView], forward: bool) -> Stri
     choices.swap_remove(next)
 }
 
-/// Keeps `home_view` naming the same view after the views changed from `before` to `after`
-/// (both the configured views): a view edited under another name is followed to it (one
-/// change at a time, so a list as long as before with the name gone is that edit), and a
-/// name no view has any more is cleared, so Home shows the first view and no warning is left behind.
+/// Keeps `home_view` naming the same view after one change of the views form, from `before`
+/// to `after` (both the configured views): a view edited under another name is followed to
+/// it, and a name no view has any more is cleared, so Home shows the first view and no
+/// warning is left behind. A view is followed only when it is the one place where the two
+/// lists differ: a list replaced as a whole (the built-ins restored) lets the name go rather
+/// than hand it to whatever view took its place.
 pub fn follow_home_view(home_view: &mut String, before: &[QueueView], after: &[QueueView]) {
+    follow(home_view, before, after, false);
+}
+
+/// [`follow_home_view`] for a views list copied in whole (a revert or a reset of the views
+/// setting), which says nothing about which view became which: a view is followed only when
+/// its query stayed and its name is the one difference between the lists.
+pub fn keep_home_view(home_view: &mut String, before: &[QueueView], after: &[QueueView]) {
+    follow(home_view, before, after, true);
+}
+
+fn follow(home_view: &mut String, before: &[QueueView], after: &[QueueView], same_query: bool) {
     let name = home_view.trim().to_string();
     if name.is_empty() {
         return;
@@ -374,13 +387,23 @@ pub fn follow_home_view(home_view: &mut String, before: &[QueueView], after: &[Q
         return;
     }
     let before_rows = rows(before);
-    let renamed = before_rows
+    let differ = |a: &ViewRow, b: &ViewRow| {
+        a.name.trim() != b.name.trim() || a.query.trim() != b.query.trim()
+    };
+    let followed = before_rows
         .iter()
         .position(|row| row.name.trim() == name)
         .filter(|_| before_rows.len() == after_rows.len())
-        .and_then(|at| after_rows.get(at))
-        .map(|row| row.name.trim().to_string());
-    *home_view = renamed.unwrap_or_default();
+        .filter(|&at| {
+            before_rows
+                .iter()
+                .zip(&after_rows)
+                .enumerate()
+                .all(|(i, (a, b))| i == at || !differ(a, b))
+        })
+        .filter(|&at| !same_query || before_rows[at].query.trim() == after_rows[at].query.trim())
+        .map(|at| after_rows[at].name.trim().to_string());
+    *home_view = followed.unwrap_or_default();
 }
 
 /// The view being added or edited.
@@ -825,6 +848,41 @@ mod tests {
         let mut home = String::new();
         follow_home_view(&mut home, &before, &removed);
         assert_eq!(home, "");
+
+        // Six views of one's own put back to the six built-ins: as long a list, but not an
+        // edit of the view Home names, which is let go of rather than handed to Re-review.
+        let own: Vec<QueueView> = ["A", "Bugs", "C", "D", "E", "F"]
+            .iter()
+            .map(|name| view(name, "label:bug"))
+            .collect();
+        assert_eq!(own.len(), rows(&[]).len());
+        let mut home = "Bugs".to_string();
+        follow_home_view(&mut home, &own, &[]);
+        assert_eq!(home, "");
+    }
+
+    #[test]
+    fn a_views_list_copied_in_whole_follows_only_a_rename() {
+        let saved = vec![
+            view("Needs review", "review-requested:@me"),
+            view("Mine", "author:@me"),
+        ];
+        // A view added and another removed: the one Home names is not the one saved there.
+        let mut home = "Security".to_string();
+        let draft = vec![
+            view("Needs review", "review-requested:@me"),
+            view("Security", "label:security"),
+        ];
+        keep_home_view(&mut home, &draft, &saved);
+        assert_eq!(home, "");
+        // A rename taken back: the same view under its saved name.
+        let mut home = "Authored".to_string();
+        let draft = vec![
+            view("Needs review", "review-requested:@me"),
+            view("Authored", "author:@me"),
+        ];
+        keep_home_view(&mut home, &draft, &saved);
+        assert_eq!(home, "Mine");
     }
 
     #[test]

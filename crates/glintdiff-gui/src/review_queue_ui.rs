@@ -1107,8 +1107,7 @@ impl AppState {
         self.refresh_review_queue_view(false);
     }
 
-    /// Suggested reviews' Open Review Queue, the line under their rows and the figures of
-    /// Home's summary: the page, on the view they come from, with their filter in the filter
+    /// The line under Suggested reviews' rows and the figures of Home's summary: the page, on the view they come from, with their filter in the filter
     /// line and `extra` (a term such as `local:changed`) after it, so the page lists what Home
     /// counted.
     pub fn open_home_view_on_page(&mut self, extra: Option<&str>) {
@@ -2009,7 +2008,9 @@ pub fn render_suggested_reviews(s: &AppState, cursor: StartRow, theme: &GuiTheme
             "The whole Review Queue, with the details of a pull request (Q)",
             theme,
             kit,
-            |st| st.open_home_view_on_page(None),
+            // The page as it was left, as Home's Review Queue action opens it; the line under
+            // the rows and the figures open it on what they count.
+            |st| st.open_review_queue_page(),
         ));
 
     let mut card = home_card(QUEUE_SECTION_KEY, theme).child(heading);

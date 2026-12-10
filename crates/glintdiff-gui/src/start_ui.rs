@@ -116,12 +116,30 @@ pub struct StartUi {
     pub(crate) cursor: usize,
     /// How wide the page was laid out, in points: 0 before its first layout.
     pub(crate) width: f32,
+    /// How many of the listed repositories have a review under way, as far as they were
+    /// looked at: counted when the list or a glance changes, never in a frame.
+    under_way: usize,
 }
 
 impl StartUi {
     /// What is known about the listed repository at `path`. `None` until it was looked at.
     pub fn glance(&self, path: &Path) -> Option<&RepositoryGlance> {
         self.glances.get(path)
+    }
+
+    /// Counts the reviews under way again, after the list or the glances changed.
+    fn glances_changed(&mut self) {
+        self.under_way = self
+            .list
+            .entries()
+            .iter()
+            .filter(|entry| {
+                self.glances
+                    .get(&entry.path)
+                    .and_then(RepositoryGlance::progress)
+                    .is_some()
+            })
+            .count();
     }
 }
 
@@ -227,6 +245,7 @@ impl AppState {
             .glances
             .retain(|path, _| list.entries().iter().any(|e| &e.path == path));
         self.start.list = list;
+        self.start.glances_changed();
         // The command palette lists the repositories too.
         self.nav_values_changed();
         let last = self.start_rows().len().saturating_sub(1);
@@ -387,6 +406,7 @@ impl AppState {
         let run = GlanceRun::start(paths, self.repository.waker());
         if self.background.waits() {
             self.start.glances.extend(run.wait());
+            self.start.glances_changed();
             self.start.run = None;
         } else {
             self.start.run = Some(run);
@@ -411,6 +431,7 @@ impl AppState {
             return false;
         }
         self.start.glances.extend(answers);
+        self.start.glances_changed();
         if self
             .start
             .list
@@ -451,6 +472,7 @@ impl AppState {
         self.start.cursor = 0;
         self.start.glances.clear();
         self.start.list = RecentRepositories::default();
+        self.start.glances_changed();
         self.nav_values_changed();
         // The scenes of the page show the queue as a first start has it: off.
         self.review_queue_scene(false, |_| {});
@@ -505,6 +527,7 @@ impl AppState {
         for (name, glance) in demo {
             self.start.glances.insert(root.join(name), glance);
         }
+        self.start.glances_changed();
         // The cursor on the repository opened last, as after moving down to it.
         self.set_start_cursor(StartRow::Recent(0));
     }
@@ -544,17 +567,7 @@ impl AppState {
     /// How many of the recent repositories have a review under way, as far as they were
     /// looked at.
     pub fn reviews_under_way(&self) -> usize {
-        self.start
-            .list
-            .entries()
-            .iter()
-            .filter(|entry| {
-                self.start
-                    .glance(&entry.path)
-                    .and_then(RepositoryGlance::progress)
-                    .is_some()
-            })
-            .count()
+        self.start.under_way
     }
 
     /// The summary's figure of reviews under way: the cursor on the first of them.
@@ -853,6 +866,8 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     };
     let queue_keys = if !s.review_queue_enabled() {
         ""
+    } else if !s.shows_suggested_reviews() {
+        "Q queue · r refresh · "
     } else if selected_snoozed {
         "Q queue · r refresh · u bring back · "
     } else {

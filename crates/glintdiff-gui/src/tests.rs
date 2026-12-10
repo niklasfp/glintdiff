@@ -22486,6 +22486,48 @@ mod review_queue {
     }
 
     #[test]
+    fn open_review_queue_keeps_the_page_as_it_was_left_and_the_rest_line_opens_homes_view() {
+        use crate::review_queue_ui::{QUEUE_HOME_MORE_KEY, QUEUE_OPEN_PAGE_KEY};
+
+        let mut state = AppState::from_config(create_fixture().config, false);
+        state.start_page_scene(false);
+        let now = state.clock.now();
+        state.review_queue_scene(true, |queue| {
+            fill(queue, items(&[1, 2, 3, 4, 5, 6, 7]), now)
+        });
+        set_home_filter(&mut state, "-is:draft");
+        let mut rt = window_runtime(state);
+        settle(&mut rt);
+
+        // A view and a filter chosen on the page, which is then closed.
+        rt.update(|s, _| {
+            s.open_review_queue_page();
+            s.select_review_queue_view(1);
+            s.set_review_queue_filter("Change 3");
+            s.close_review_queue_page();
+        });
+        settle(&mut rt);
+
+        click(&mut rt, QUEUE_OPEN_PAGE_KEY);
+        settle(&mut rt);
+        assert!(rt.state.queue.page.open);
+        assert_eq!(rt.state.queue.view_index(), 1);
+        assert_eq!(rt.state.queue.filter.text, "Change 3");
+
+        // The line that counts the rest opens the page on what it counts.
+        rt.update(|s, _| s.close_review_queue_page());
+        settle(&mut rt);
+        click(&mut rt, QUEUE_HOME_MORE_KEY);
+        settle(&mut rt);
+        assert!(rt.state.queue.page.open);
+        assert_eq!(
+            rt.state.queue.view_index(),
+            rt.state.queue.home_view_index()
+        );
+        assert_eq!(rt.state.queue.filter.text, "-is:draft");
+    }
+
+    #[test]
     fn home_stands_its_cards_side_by_side_only_where_it_is_wide_enough() {
         use crate::start_ui::{HOME_COLUMNS_WIDTH, START_RECENT_LIST_KEY};
 
