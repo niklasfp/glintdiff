@@ -20825,7 +20825,7 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
         "{screen}"
     );
     assert!(screen.contains("Trust and start Code Mode"), "{screen}");
-    assert!(screen.contains("Instruction files"), "{screen}");
+    assert!(screen.contains("AGENTS.md"), "{screen}");
 
     // `Esc` keeps Code Mode off; `Enter` records the trust and checks once more.
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -20879,7 +20879,7 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     // then is held back.
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use glintdiff_core::assistant::code_mode::{
-        PERMISSION_ARMING, PermissionArming, TOO_SOON_MESSAGE,
+        HELD_KEY_GAP, PERMISSION_ARMING, PermissionArming, TOO_SOON_MESSAGE,
     };
     let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
     let msg = glintdiff_tui::runtime::map_key(key, &model, 10).unwrap();
@@ -20896,6 +20896,7 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     // A moment later it answers.
     model.permission_arming =
         PermissionArming::shown_since(1, std::time::Instant::now() - PERMISSION_ARMING);
+    model.permission_key_at = Some(std::time::Instant::now() - HELD_KEY_GAP);
     let msg = glintdiff_tui::runtime::map_key(key, &model, 10).unwrap();
     assert_eq!(
         update(&mut model, msg),
@@ -20960,6 +20961,94 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     assert!(
         !matches!(msg, Some(Msg::AnswerPermission(_) | Msg::PermissionKey(_))),
         "{msg:?}"
+    );
+}
+
+#[test]
+fn a_permission_card_counts_from_when_it_is_seen_and_a_held_key_answers_nothing() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        HELD_KEY_GAP, PERMISSION_ARMING, PermissionArming, PermissionDecision,
+    };
+    use glintdiff_core::workspace_view::InspectorTab;
+    use std::time::Instant;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.focus = glintdiff_tui::state::FocusPane::Inspector;
+
+    // The request arrives while another tab shows: its card is not seen, and it does not count.
+    model.inspector_tab = InspectorTab::AstSymbols;
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(1, true))),
+    );
+    let _ = render_to_string(&mut model, 160, 36);
+    assert_eq!(model.permission_arming, PermissionArming::default());
+    assert!(
+        !model
+            .permission_arming
+            .armed(1, Instant::now() + PERMISSION_ARMING * 10)
+    );
+    // It counts from the frame that shows it.
+    model.inspector_tab = InspectorTab::Assistant;
+    let before = Instant::now();
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("Edit src/calc.rs"), "{screen}");
+    assert!(!model.permission_arming.armed(1, before));
+    assert!(
+        model
+            .permission_arming
+            .armed(1, Instant::now() + PERMISSION_ARMING)
+    );
+    // Hidden again, and shown again: from then.
+    model.inspector_tab = InspectorTab::AstSymbols;
+    let _ = render_to_string(&mut model, 160, 36);
+    assert_eq!(model.permission_arming, PermissionArming::default());
+
+    // A held key answers nothing: a repeat the terminal marks as one is no card key, and
+    // without such marks a key that comes as soon as a repeat does is taken for one.
+    model.inspector_tab = InspectorTab::Assistant;
+    model.permission_arming = PermissionArming::shown_since(1, Instant::now() - PERMISSION_ARMING);
+    let repeat = KeyEvent {
+        code: KeyCode::Char('y'),
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Repeat,
+        state: KeyEventState::NONE,
+    };
+    assert!(
+        !matches!(
+            glintdiff_tui::runtime::map_key(repeat, &model, 10),
+            Some(Msg::PermissionKey(_))
+        ),
+        "a repeat answers"
+    );
+    model.permission_key_at = Some(Instant::now());
+    assert!(
+        update(
+            &mut model,
+            Msg::PermissionKey(PermissionDecision::AllowOnce)
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        model.code_assistant.waiting_permission().map(|p| p.id),
+        Some(1)
+    );
+    // After a pause the key answers.
+    model.permission_key_at = Some(Instant::now() - HELD_KEY_GAP);
+    assert_eq!(
+        update(
+            &mut model,
+            Msg::PermissionKey(PermissionDecision::AllowOnce)
+        ),
+        vec![Effect::RespondPermission {
+            id: 1,
+            decision: PermissionDecision::AllowOnce
+        }]
     );
 }
 

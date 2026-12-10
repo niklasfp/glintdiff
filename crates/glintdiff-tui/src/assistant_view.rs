@@ -139,6 +139,7 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     if model.code_mode()
         && let Some(prompt) = chat.waiting_permission()
     {
+        model.permission_card_drawn.set(Some(prompt.id));
         for (line, action) in crate::code_mode_view::permission_card(model, prompt, width) {
             if let Some(action) = action {
                 card_actions.push((bottom.len(), action));

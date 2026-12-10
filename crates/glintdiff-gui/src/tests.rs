@@ -27959,11 +27959,7 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("c".into()), plain());
     assert!(rt.find(CODE_TRUST_KEY).is_some());
-    assert!(
-        drawn_text(&rt).contains("Instruction files"),
-        "{}",
-        drawn_text(&rt)
-    );
+    assert!(drawn_text(&rt).contains("AGENTS.md"), "{}", drawn_text(&rt));
     assert_eq!(focused_element(&rt).as_deref(), Some(CODE_TRUST_KEY));
     window_key(&mut rt, Key::Escape, plain());
     assert!(rt.find(CODE_TRUST_KEY).is_none());
@@ -28004,6 +28000,96 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
 }
 
 #[test]
+fn a_permission_card_counts_from_when_it_is_seen_and_a_held_key_answers_nothing() {
+    use crate::code_mode_ui::PERMISSION_CARD_KEY;
+    use glintdiff_core::assistant::ChatEntry;
+    use glintdiff_core::assistant::RunnerUpdate;
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, PermissionDecision,
+    };
+    use std::time::Instant;
+
+    let decision_of = |s: &AppState| {
+        s.code_assistant
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ChatEntry::Permission { prompt, decision } if prompt.id == 1 => Some(*decision),
+                _ => None,
+            })
+    };
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Rename the function.");
+    state.inspector_tab = InspectorTab::AstSymbols;
+    let mut rt = polled_window(state);
+
+    // The request arrives while another tab shows: its card is not seen and does not count.
+    rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(1, true))));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none());
+    assert_eq!(
+        rt.state.permission_arming.get(),
+        PermissionArming::default()
+    );
+    // It counts from the frame that shows it.
+    let before = Instant::now();
+    rt.update(|s, _| s.inspector_tab = InspectorTab::Assistant);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find(PERMISSION_CARD_KEY).is_some());
+    let arming = rt.state.permission_arming.get();
+    assert!(!arming.armed(1, before));
+    assert!(arming.armed(1, Instant::now() + PERMISSION_ARMING));
+    // Covered by a dialog, it counts again from when it is seen.
+    rt.update(|s, _| s.about_open = true);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.state.permission_arming.get(),
+        PermissionArming::default()
+    );
+    rt.update(|s, _| s.about_open = false);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // A held key's repeat answers nothing; a press does.
+    rt.update(|s, tx| {
+        s.permission_arming.set(PermissionArming::shown_since(
+            1,
+            Instant::now() - PERMISSION_ARMING,
+        ));
+        s.focus_pane(FocusPane::Inspector, tx);
+        s.pending_focus = Some(PERMISSION_CARD_KEY);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(focused_element(&rt).as_deref(), Some(PERMISSION_CARD_KEY));
+    rt.repeat_key(KeyEvent {
+        key: Key::Text("y".into()),
+        mods: plain(),
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(decision_of(&rt.state), Some(None));
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert_eq!(
+        decision_of(&rt.state),
+        Some(Some(PermissionDecision::AllowOnce))
+    );
+}
+
+#[test]
 fn a_permission_request_leaves_the_keyboard_where_it_is_and_is_answered_by_key_and_button() {
     use crate::code_mode_ui::{
         PERMISSION_ALLOW_EDITS_KEY, PERMISSION_CARD_KEY, PERMISSION_REJECT_KEY,
@@ -28025,8 +28111,10 @@ fn a_permission_request_leaves_the_keyboard_where_it_is_and_is_answered_by_key_a
     };
     // The card has shown long enough for its keys to count.
     let armed = |s: &mut AppState, id: u64| {
-        s.permission_arming =
-            PermissionArming::shown_since(id, std::time::Instant::now() - PERMISSION_ARMING);
+        s.permission_arming.set(PermissionArming::shown_since(
+            id,
+            std::time::Instant::now() - PERMISSION_ARMING,
+        ));
     };
 
     let fx = create_fixture();
@@ -28064,8 +28152,8 @@ fn a_permission_request_leaves_the_keyboard_where_it_is_and_is_answered_by_key_a
 
     // Given the keyboard, the card answers with its keys, but not just as it appears.
     rt.update(|s, _| {
-        s.permission_arming = PermissionArming::default();
-        s.permission_arming.show(1, std::time::Instant::now());
+        s.permission_arming
+            .set(PermissionArming::shown_since(1, std::time::Instant::now()));
         s.pending_focus = Some(PERMISSION_CARD_KEY);
     });
     for _ in 0..3 {

@@ -936,8 +936,15 @@ pub struct AppModel {
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
     pub code_wanted: bool,
-    /// When the card of the request that waits appeared: its keys count only a moment later.
+    /// When the card of the request that waits became visible: its keys count only a moment
+    /// later. Kept by the frames that draw it ([`crate::code_mode_view::card_drawn`]).
     pub permission_arming: glintdiff_core::assistant::code_mode::PermissionArming,
+    /// The request whose card the frame being drawn shows, if any.
+    pub permission_card_drawn: std::cell::Cell<Option<u64>>,
+    /// When the last key of a permission card came, answered or not: a key that comes before
+    /// [`glintdiff_core::assistant::code_mode::HELD_KEY_GAP`] has passed is a held key's
+    /// repeat and answers nothing.
+    pub permission_key_at: Option<std::time::Instant>,
 
     pub overlay: Overlay,
     pub dirty_banner: bool,
@@ -1646,6 +1653,8 @@ impl AppModel {
             code_disk: Default::default(),
             code_wanted: false,
             permission_arming: Default::default(),
+            permission_card_drawn: Default::default(),
+            permission_key_at: None,
             overlay: Overlay::None,
             dirty_banner: false,
             crash: None,
@@ -5108,9 +5117,6 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::CodeEvent(event) => {
             if let AssistantEvent::PermissionRequested(prompt) = &event {
                 model.status_message = Some(crate::code_mode_view::waiting_status(model, prompt));
-                model
-                    .permission_arming
-                    .show(prompt.id, std::time::Instant::now());
             }
             model.code_assistant.apply(&event);
             return effects;

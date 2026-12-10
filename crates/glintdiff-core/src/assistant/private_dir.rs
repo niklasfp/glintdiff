@@ -614,9 +614,28 @@ impl RepoHost {
         ))
     }
 
-    /// Whether `dir` is the working tree or lies inside it, also when written another way.
+    /// Whether `dir` is the working tree or lies inside it, also when written another way. A
+    /// path that does not exist yet is judged by its nearest existing parent with the rest
+    /// added, so a directory created later inside the working tree counts as inside now; a
+    /// path that cannot be judged that way (a link that leads nowhere, a `..` below what
+    /// exists) counts as inside.
     fn lies_inside(&self, dir: &Path) -> bool {
-        let resolved = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut existing = dir;
+        let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+        while std::fs::symlink_metadata(existing).is_err() {
+            // A path that ends in `..` has no name to add back.
+            let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                return true;
+            };
+            missing.push(name);
+            existing = parent;
+        }
+        let Ok(mut resolved) = existing.canonicalize() else {
+            return true;
+        };
+        for name in missing.iter().rev() {
+            resolved.push(name);
+        }
         resolved.starts_with(&self.workdir)
     }
 }
@@ -1687,6 +1706,38 @@ mod repo_host_tests {
             .into_string()
             .unwrap();
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_path_entry_that_does_not_exist_yet_is_judged_by_its_nearest_existing_parent() {
+        let scratch = tempfile::tempdir().unwrap();
+        let workdir = scratch.path().join("tree");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let outside = scratch.path().join("tools/bin");
+        std::fs::create_dir_all(&outside).unwrap();
+        let host = RepoHost::new(&workdir).unwrap();
+        // Written through the scratch directory as it was given, which may not be the
+        // canonical form (`/tmp` and `/private/tmp`).
+        let later = workdir.join("node_modules/.bin");
+        let elsewhere = scratch.path().join("tools/later/bin");
+        let mut entries = vec![later.clone(), outside.clone(), elsewhere.clone()];
+        #[cfg(unix)]
+        {
+            // A link that leads nowhere yet, into the working tree.
+            let link = scratch.path().join("tools/link");
+            std::os::unix::fs::symlink(workdir.join("vendor/bin"), &link).unwrap();
+            entries.push(link);
+        }
+        let mut command = Command::new("agent");
+        command.env("PATH", std::env::join_paths(&entries).unwrap());
+        host.host(&mut command);
+        let path = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+            .unwrap();
+        let kept: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(kept, [outside, elsewhere]);
     }
 
     #[test]

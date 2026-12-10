@@ -70,6 +70,8 @@ pub fn render_app(
     s.main_view_begins();
     // What is built from here on is of the repository that is open now.
     s.repository_drawn();
+    // The permission card of Code Mode counts from the first frame that shows it.
+    s.permission_card_built.set(None);
 
     let mut root = col()
         .key("glintdiff-root")
@@ -190,6 +192,12 @@ pub fn render_app(
     crate::worktree_ui::mount(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
+    // A dialog over the permission card hides it; the start page does too.
+    crate::code_mode_ui::card_built(
+        s,
+        overlays.is_empty() && !s.start_page_open,
+        std::time::Instant::now(),
+    );
     // A link's preview card floats over whatever the link is in.
     crate::link_card_ui::mount_link_card(s, theme, kit, &mut overlays);
 

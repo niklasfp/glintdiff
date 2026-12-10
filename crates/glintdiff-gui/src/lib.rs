@@ -791,8 +791,11 @@ pub struct AppState {
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
     pub code_wanted: bool,
-    /// When the card of the request that waits appeared: its keys count only a moment later.
-    pub permission_arming: glintdiff_core::assistant::code_mode::PermissionArming,
+    /// When the card of the request that waits became visible: its keys count only a moment
+    /// later. Kept by the frames that build it ([`code_mode_ui::card_built`]).
+    pub permission_arming: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
+    /// The request whose card the frame being built shows, if any.
+    pub permission_card_built: std::cell::Cell<Option<u64>>,
 
     pub settings: GuiSettingsState,
     /// Font picker inputs, installed-font list and the families applied to Rune.
@@ -1117,6 +1120,7 @@ impl AppState {
             code_disk: Default::default(),
             code_wanted: false,
             permission_arming: Default::default(),
+            permission_card_built: Default::default(),
             settings: GuiSettingsState::default(),
             fonts_ui: FontSettingsUi::default(),
             patterns_ui: PatternsUi::default(),
@@ -4921,7 +4925,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // `y`, `Y` and `n` answer the request of the Code Mode agent while the side panel's `AI`
     // tab has the keyboard.
-    if code_mode_ui::permission_key(s, e) {
+    if code_mode_ui::permission_key(s, e, tx.key_repeat()) {
         return true;
     }
 

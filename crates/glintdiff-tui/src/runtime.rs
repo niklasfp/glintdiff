@@ -1335,8 +1335,9 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
         return Some(Msg::PeekLinkCard);
     }
     // While a Code Mode request waits and the side panel has the keyboard, `y`, `Y` and `n`
-    // answer it.
+    // answer it; a held key's repeat, where the terminal marks one, never does.
     if crate::code_mode_view::takes_permission_keys(model)
+        && key.kind == KeyEventKind::Press
         && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
         && let KeyCode::Char(ch) = key.code
         && let Some(decision) = crate::code_mode_view::permission_key(ch)

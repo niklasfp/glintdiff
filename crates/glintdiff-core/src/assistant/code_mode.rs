@@ -528,6 +528,15 @@ impl PermissionKind {
             Self::Other => "Tool",
         }
     }
+
+    /// Whether Code Mode runs a call of this kind only with an approval: one that changes
+    /// files, runs a command or fetches.
+    pub fn needs_approval(self) -> bool {
+        matches!(
+            self,
+            Self::Edit | Self::Delete | Self::Move | Self::Execute | Self::Fetch
+        )
+    }
 }
 
 /// A request of the agent's that waits for the reviewer.
@@ -660,8 +669,10 @@ impl PermissionBroker {
 /// back.
 pub const PERMISSION_ARMING: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// When the card of the request that waits appeared, for [`PERMISSION_ARMING`]. One per
-/// frontend.
+/// When the card of the request that waits became visible, for [`PERMISSION_ARMING`]. One per
+/// frontend, kept by what draws the card: [`Self::show`] for every frame the card is visible in,
+/// [`Self::hide`] for every frame it is not (another tab, a dialog over it), so a card that
+/// arrived out of sight, or is shown again, counts from when it is seen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PermissionArming {
     shown: Option<(u64, std::time::Instant)>,
@@ -683,12 +694,22 @@ impl PermissionArming {
         }
     }
 
+    /// The card is not visible: the next time it shows, it counts from then.
+    pub fn hide(&mut self) {
+        self.shown = None;
+    }
+
     /// Whether a key answers the card of the request `id` at `now`.
     pub fn armed(&self, id: u64, now: std::time::Instant) -> bool {
         matches!(self.shown, Some((shown, at)) if shown == id
             && now.saturating_duration_since(at) >= PERMISSION_ARMING)
     }
 }
+
+/// In a terminal that does not say which key events are a held key's auto-repeat, the longest
+/// gap between two of them the terminal app takes for one: a card's key that comes sooner after
+/// the last key of a card answers nothing, so holding `y` does not answer the next request too.
+pub const HELD_KEY_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// What the status line says when a key comes before the card is armed.
 pub const TOO_SOON_MESSAGE: &str =
@@ -772,28 +793,19 @@ fn part_inside(root: &Path, path: &Path) -> Option<PathBuf> {
     .then(|| inside.to_path_buf())
 }
 
-/// A file or directory the session allowance never covers, wherever in the working tree it
-/// is, because another program runs or reads it later: an edit of it is asked for every time.
+/// A file the session allowance never covers, wherever in the working tree it is, because
+/// another program runs or reads it later: an edit of it is asked for every time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeptFromSession {
-    /// The name of the file or directory (a directory covers everything below it).
+    /// The name of the file, compared without regard to case.
     pub name: &'static str,
     /// Why, as the reviewer is told.
     pub reason: &'static str,
 }
 
-/// The files and directories the session allowance never covers, by name. The Git hooks
-/// directory a repository's `core.hooksPath` names inside the working tree is never covered
-/// either ([`kept_from_session`]).
+/// The files the session allowance never covers by name, besides every name that starts with
+/// a dot ([`kept_from_session`]).
 pub const KEPT_FROM_SESSION: &[KeptFromSession] = &[
-    KeptFromSession {
-        name: ".husky",
-        reason: "Git runs the hooks in it on the next commit",
-    },
-    KeptFromSession {
-        name: ".envrc",
-        reason: "direnv runs it when a shell enters the folder",
-    },
     KeptFromSession {
         name: "opencode.json",
         reason: "opencode loads it when it is started in the folder outside Code Mode",
@@ -803,9 +815,20 @@ pub const KEPT_FROM_SESSION: &[KeptFromSession] = &[
         reason: "opencode loads it when it is started in the folder outside Code Mode",
     },
     KeptFromSession {
-        name: ".opencode",
-        reason: "opencode loads its agents, commands and plugins when it is started in the \
-                 folder outside Code Mode",
+        name: "mise.toml",
+        reason: "mise runs the tasks and hooks in it when a shell enters the folder",
+    },
+    KeptFromSession {
+        name: "mise.local.toml",
+        reason: "mise runs the tasks and hooks in it when a shell enters the folder",
+    },
+    KeptFromSession {
+        name: "lefthook.yml",
+        reason: "lefthook runs the commands in it as Git hooks",
+    },
+    KeptFromSession {
+        name: "lefthook.yaml",
+        reason: "lefthook runs the commands in it as Git hooks",
     },
     KeptFromSession {
         name: "AGENTS.md",
@@ -815,7 +838,15 @@ pub const KEPT_FROM_SESSION: &[KeptFromSession] = &[
         name: "CLAUDE.md",
         reason: "Claude Code reads its instructions from it",
     },
+    KeptFromSession {
+        name: "GEMINI.md",
+        reason: "Gemini CLI reads its instructions from it",
+    },
 ];
+
+/// The reason a path with a part whose name starts with a dot is never covered.
+const DOT_REASON: &str = "a name that starts with a dot is where tools keep their configuration, \
+                          hooks and settings";
 
 /// The reason the hooks directory is never covered.
 const HOOKS_REASON: &str = "Git runs the hooks in it (core.hooksPath) on the next commit";
@@ -824,10 +855,18 @@ const HOOKS_REASON: &str = "Git runs the hooks in it (core.hooksPath) on the nex
 const LINKED_REASON: &str = "the file has other names, which an edit of it changes too";
 
 /// Why the session allowance does not cover an edit of `path` inside the working tree
-/// `workdir`, or `None` when it may: a name of [`KEPT_FROM_SESSION`] anywhere in the path, the
-/// directory `core.hooksPath` names inside the working tree or anything below it, and an
-/// existing file with more than one hard link (on Unix), whose other names may lie anywhere.
-/// A path that is not inside the working tree ([`edit_paths_inside`]) is not covered either.
+/// `workdir`, or `None` when it may. The rule, in this order:
+///
+/// - a path that is not inside the working tree ([`edit_paths_inside`]),
+/// - a path with any part whose name starts with a dot (`.husky/`, `.vscode/tasks.json`,
+///   `.envrc`, `.mcp.json`),
+/// - the directory `core.hooksPath` names inside the working tree and anything below it,
+///   compared without regard to case, also while it does not exist,
+/// - a file of [`KEPT_FROM_SESSION`] as any part of the path, without regard to case,
+/// - an existing file with more than one hard link, whose other names may lie anywhere (checked
+///   on Unix only).
+///
+/// Each answer is the reason the reviewer is told.
 pub fn kept_from_session(workdir: &Path, path: &Path) -> Option<&'static str> {
     const OUTSIDE: &str = "it is not inside the working tree";
     let Ok(root) = workdir.canonicalize() else {
@@ -841,6 +880,15 @@ fn kept_from_session_in(root: &Path, hooks: Option<&Path>, path: &Path) -> Optio
     let Some(inside) = part_inside(root, path) else {
         return Some("it is not inside the working tree");
     };
+    if inside
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    {
+        return Some(DOT_REASON);
+    }
+    if hooks.is_some_and(|hooks| starts_with_ignoring_case(&inside, hooks)) {
+        return Some(HOOKS_REASON);
+    }
     for kept in KEPT_FROM_SESSION {
         if inside
             .components()
@@ -849,13 +897,20 @@ fn kept_from_session_in(root: &Path, hooks: Option<&Path>, path: &Path) -> Optio
             return Some(kept.reason);
         }
     }
-    if hooks.is_some_and(|hooks| inside.starts_with(hooks)) {
-        return Some(HOOKS_REASON);
-    }
     if has_other_links(&root.join(&inside)) {
         return Some(LINKED_REASON);
     }
     None
+}
+
+/// Whether `path` is `prefix` or lies below it, each part compared without regard to case.
+fn starts_with_ignoring_case(path: &Path, prefix: &Path) -> bool {
+    let mut parts = path.components();
+    prefix.components().all(|want| {
+        parts
+            .next()
+            .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(want.as_os_str()))
+    })
 }
 
 #[cfg(unix)]
@@ -897,6 +952,104 @@ pub fn session_covers(workdir: &Path, paths: &[PathBuf]) -> bool {
         && paths
             .iter()
             .all(|path| kept_from_session_in(&root, hooks.as_deref(), path).is_none())
+}
+
+/// What one tool call was approved for, by the reviewer or by the session allowance: the kind
+/// it was asked for as, the paths it named and, for a command or a fetch, what it runs or
+/// fetches. An approval holds only for that ([`Approval::exceeded_by`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    kind: PermissionKind,
+    /// The paths of an edit, deletion or move, each resolved as [`edit_paths_inside`] resolves
+    /// it, or made absolute from the working tree when it does not resolve.
+    paths: BTreeSet<PathBuf>,
+    /// The command or address of a command or fetch, as the card showed it.
+    targets: BTreeSet<String>,
+}
+
+impl Approval {
+    /// The approval of a call of `kind` that named `paths` and showed `targets` on its card,
+    /// in the working tree `workdir`.
+    pub fn new(
+        workdir: &Path,
+        kind: PermissionKind,
+        paths: &[PathBuf],
+        targets: &[String],
+    ) -> Self {
+        let root = workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf());
+        let mut approval = Self {
+            kind,
+            paths: BTreeSet::new(),
+            targets: BTreeSet::new(),
+        };
+        if approval.binds_paths() {
+            approval.paths = paths
+                .iter()
+                .map(|path| approved_path(&root, path))
+                .collect();
+        } else {
+            approval.targets = targets.iter().cloned().collect();
+        }
+        approval
+    }
+
+    /// The approval of a call approved twice: it holds for what either holds for.
+    pub fn merge(&mut self, other: Approval) {
+        if self.kind == other.kind {
+            self.paths.extend(other.paths);
+            self.targets.extend(other.targets);
+        }
+    }
+
+    /// Whether this approval holds for paths (an edit, deletion or move) rather than for a
+    /// command or an address.
+    fn binds_paths(&self) -> bool {
+        matches!(
+            self.kind,
+            PermissionKind::Edit | PermissionKind::Delete | PermissionKind::Move
+        )
+    }
+
+    /// Whether what the agent reports for the approved call after the approval goes beyond
+    /// it: a kind that needs approval other than the one approved, a path the approval of an
+    /// edit, deletion or move did not name, or a command or address other than the approved
+    /// one. `kind` is `None` and `paths` and `targets` are empty when the report does not say.
+    pub fn exceeded_by(
+        &self,
+        workdir: &Path,
+        kind: Option<PermissionKind>,
+        paths: &[PathBuf],
+        targets: &[String],
+    ) -> bool {
+        if let Some(kind) = kind
+            && kind != self.kind
+            && kind.needs_approval()
+        {
+            return true;
+        }
+        if self.binds_paths() {
+            let root = workdir
+                .canonicalize()
+                .unwrap_or_else(|_| workdir.to_path_buf());
+            paths
+                .iter()
+                .any(|path| !self.paths.contains(&approved_path(&root, path)))
+        } else {
+            targets.iter().any(|target| !self.targets.contains(target))
+        }
+    }
+}
+
+/// A path an approval names, compared as [`edit_paths_inside`] resolves it, or made absolute
+/// from the working tree `root` when it does not resolve inside.
+fn approved_path(root: &Path, path: &Path) -> PathBuf {
+    match part_inside(root, path) {
+        Some(inside) => root.join(inside),
+        None if path.is_absolute() => path.to_path_buf(),
+        None => root.join(path),
+    }
 }
 
 /// The most uncommitted paths a snapshot keeps; more are counted as one change.
@@ -1322,12 +1475,24 @@ mod tests {
             ".husky/pre-commit",
             ".envrc",
             "web/.envrc",
+            ".claude/settings.json",
+            ".mcp.json",
+            ".vscode/tasks.json",
+            ".pre-commit-config.yaml",
+            ".cargo/config.toml",
+            ".github/workflows/ci.yml",
+            ".opencode/plugin/tool.ts",
+            "src/.hidden/lib.rs",
             "opencode.json",
             "opencode.jsonc",
-            ".opencode/plugin/tool.ts",
+            "mise.toml",
+            "tools/mise.toml",
+            "lefthook.yml",
             "AGENTS.md",
             "docs/AGENTS.md",
             "CLAUDE.md",
+            "GEMINI.md",
+            "pkg/gemini.md",
             "agents.md",
         ] {
             assert!(!covers(&[kept]), "{kept}");
@@ -1337,28 +1502,51 @@ mod tests {
                 "{kept}"
             );
         }
+        assert_eq!(
+            kept_from_session(&repo, Path::new(".mcp.json")),
+            Some(DOT_REASON)
+        );
         // Each name has its reason.
         for kept in KEPT_FROM_SESSION {
             assert!(!kept.reason.is_empty(), "{}", kept.name);
         }
-        assert_eq!(kept_from_session(&repo, Path::new("src/lib.rs")), None);
+        // Ordinary source files stay covered, a dot inside a name included.
+        for covered in [
+            "src/lib.rs",
+            "src/main.rs",
+            "Cargo.toml",
+            "web/app.config.ts",
+            "docs/guide.md",
+        ] {
+            assert!(covers(&[covered]), "{covered}");
+            assert_eq!(
+                kept_from_session(&repo, Path::new(covered)),
+                None,
+                "{covered}"
+            );
+        }
 
         // A hooks directory the repository's configuration names inside the working tree,
-        // and everything below it, wherever the path is written from.
-        assert!(covers(&[".githooks/pre-commit"]));
+        // and everything below it, wherever the path is written from and whatever its case,
+        // also before the directory exists.
+        assert!(covers(&["githooks/pre-commit"]));
         let config = repo.join(".git/config");
         let mut text = std::fs::read_to_string(&config).unwrap();
-        text.push_str("[core]\n\thooksPath = .githooks\n");
+        text.push_str("[core]\n\thooksPath = githooks\n");
         std::fs::write(&config, text).unwrap();
-        assert!(!covers(&[".githooks/pre-commit"]));
-        assert!(!covers(&[".githooks"]));
-        let absolute = repo.canonicalize().unwrap().join(".githooks/post-merge");
+        assert!(!repo.join("githooks").exists());
+        assert!(!covers(&["githooks/pre-commit"]));
+        assert!(!covers(&["githooks"]));
+        assert!(!covers(&["GitHooks/pre-commit"]));
+        let absolute = repo.canonicalize().unwrap().join("githooks/post-merge");
         assert!(!covers(&[absolute.to_str().unwrap()]));
         assert_eq!(
-            kept_from_session(&repo, Path::new(".githooks/pre-push")),
+            kept_from_session(&repo, Path::new("githooks/pre-push")),
             Some(HOOKS_REASON)
         );
-        assert!(covers(&["src/.githooks.rs"]));
+        std::fs::create_dir_all(repo.join("githooks")).unwrap();
+        assert!(!covers(&["GITHOOKS/pre-commit"]));
+        assert!(covers(&["src/githooks.rs"]));
     }
 
     #[cfg(unix)]
@@ -1486,6 +1674,12 @@ mod tests {
         // Shown again: not from the start.
         arming.show(1, start + PERMISSION_ARMING);
         assert!(arming.armed(1, start + PERMISSION_ARMING));
+        // Out of sight and shown again: from then.
+        arming.hide();
+        assert!(!arming.armed(1, start + PERMISSION_ARMING * 2));
+        arming.show(1, start + PERMISSION_ARMING * 2);
+        assert!(!arming.armed(1, start + PERMISSION_ARMING * 2));
+        assert!(arming.armed(1, start + PERMISSION_ARMING * 3));
         // The next request's card is new.
         arming.show(2, start + PERMISSION_ARMING);
         assert!(!arming.armed(2, start + PERMISSION_ARMING));

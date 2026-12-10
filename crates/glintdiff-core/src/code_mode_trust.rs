@@ -183,12 +183,13 @@ pub fn trust_question(workdir: &Path) -> Vec<String> {
         "It asks you before every file edit, command and web fetch. GlintDiff knows what a call \
          does only from what the agent reports."
             .to_string(),
-        "The repository's own opencode configuration, plugins and MCP servers are not loaded, \
-         and opencode's language servers and formatters are off. Instruction files in the \
-         worktree, such as AGENTS.md, may still be read by the agent."
+        "The repository's own opencode configuration, plugins, MCP servers and instruction \
+         files are not loaded, and opencode's language servers and formatters are off. The \
+         agent may still read a file such as AGENTS.md."
             .to_string(),
-        "Your own opencode configuration still applies: the MCP servers and plugins it names \
-         start with the agent, without asking."
+        "Your own opencode configuration still applies: the MCP servers it names start with \
+         the agent, without asking, and so do its plugins with an opencode that cannot leave \
+         them out. A managed or organisation opencode configuration can override these rules."
             .to_string(),
         "Trust belongs to this folder's path: you are asked once per worktree, and again if \
          its folder moves."
@@ -292,10 +293,13 @@ mod tests {
         assert!(lines.contains("read its files without asking"));
         assert!(lines.contains("asks you before every file edit, command and web fetch"));
         assert!(lines.contains("only from what the agent reports"));
-        assert!(lines.contains("opencode configuration, plugins and MCP servers are not loaded"));
+        assert!(lines.contains(
+            "opencode configuration, plugins, MCP servers and instruction files are not loaded"
+        ));
         assert!(lines.contains("language servers and formatters are off"));
-        assert!(lines.contains("may still be read"));
-        assert!(lines.contains("MCP servers and plugins it names start with the agent"));
+        assert!(lines.contains("may still read a file such as AGENTS.md"));
+        assert!(lines.contains("MCP servers it names start with the agent"));
+        assert!(lines.contains("managed or organisation opencode configuration"));
         assert!(lines.contains("again if its folder moves"));
         // Nothing it cannot hold to.
         assert!(!lines.contains("only what you allow runs"));

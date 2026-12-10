@@ -315,11 +315,10 @@ impl AppState {
                 if let glintdiff_core::assistant::AssistantEvent::PermissionRequested(prompt) =
                     &event
                 {
-                    self.status_message = Some(waiting_status(self, prompt));
                     // The keyboard stays where it is: a key meant for the question box is
-                    // typed into it, and the card's keys count only a moment after it appears.
-                    self.permission_arming
-                        .show(prompt.id, std::time::Instant::now());
+                    // typed into it, and the card's keys count only a moment after it is seen
+                    // ([`card_built`]).
+                    self.status_message = Some(waiting_status(self, prompt));
                 }
                 self.code_assistant.apply(&event);
             }
@@ -419,11 +418,23 @@ fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> String {
     )
 }
 
+/// After the view is built: the card it showed counts from the first frame that showed it, and
+/// one it did not show, or that a dialog or the start page covers (`uncovered` false), counts
+/// again from when it is seen.
+pub fn card_built(s: &AppState, uncovered: bool, now: std::time::Instant) {
+    let mut arming = s.permission_arming.get();
+    match s.permission_card_built.get().filter(|_| uncovered) {
+        Some(id) => arming.show(id, now),
+        None => arming.hide(),
+    }
+    s.permission_arming.set(arming);
+}
+
 /// The keys of a waiting request: `y` allows it once, `Y` allows edits in the worktree for the
 /// session, `n` rejects it, once the card has shown for a moment. Asked from the card, while it
 /// has the keyboard, and from `handle_key`, while nothing in the side panel does; a key typed
-/// into the question box stays text.
-pub fn permission_key(s: &mut AppState, e: &KeyEvent) -> bool {
+/// into the question box stays text. A held key's auto-repeat (`repeat`) answers nothing.
+pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
     if e.mods.cmd || e.mods.ctrl || e.mods.alt || !s.takes_permission_keys() {
         return false;
     }
@@ -436,8 +447,13 @@ pub fn permission_key(s: &mut AppState, e: &KeyEvent) -> bool {
         "n" | "N" => PermissionDecision::Reject,
         _ => return false,
     };
+    // Taken, so a held answer key types nothing elsewhere either.
+    if repeat {
+        return true;
+    }
     let armed = s.code_assistant.waiting_permission().is_some_and(|prompt| {
         s.permission_arming
+            .get()
             .armed(prompt.id, std::time::Instant::now())
     });
     if !armed {
@@ -587,6 +603,7 @@ pub fn render_permission_card(
     theme: &GuiTheme,
     kit: &Kit,
 ) -> El {
+    s.permission_card_built.set(Some(prompt.id));
     let small = theme.small(kit);
     let mut details: Vec<String> = prompt.targets.clone();
     if details.is_empty() || !details.iter().any(|target| prompt.title.contains(target)) {
@@ -603,7 +620,9 @@ pub fn render_permission_card(
         .radius(6.0)
         .fill(theme.warn.alpha(0.10))
         .border(1.0, theme.warn)
-        .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| permission_key(st, e))
+        .on_key_preview(|st: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
+            permission_key(st, e, tx.key_repeat())
+        })
         .child(
             row()
                 .gap(6.0)

@@ -12,9 +12,9 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
-    CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision, PermissionKind,
-    PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE, WorktreePresence,
-    code_mode_state, files_modified_chip,
+    CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, HELD_KEY_GAP, PermissionDecision,
+    PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
+    WorktreePresence, code_mode_state, files_modified_chip,
 };
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
 use glintdiff_core::git::DiffTarget;
@@ -193,8 +193,27 @@ pub fn answer(model: &mut AppModel, decision: PermissionDecision, effects: &mut 
     });
 }
 
+/// After a frame: the card it showed counts from the first frame that showed it, and one it did
+/// not show (another tab, a dialog over it) counts again from when it is seen.
+pub fn card_drawn(model: &mut AppModel, now: std::time::Instant) {
+    let visible = model.permission_card_drawn.get().filter(|_| {
+        matches!(
+            model.overlay,
+            Overlay::None | Overlay::AssistantPrompt { .. }
+        )
+    });
+    match visible {
+        Some(id) => model.permission_arming.show(id, now),
+        None => model.permission_arming.hide(),
+    }
+}
+
 /// `y`, `Y` or `n` on the card: the answer, once the card has shown for a moment; before that
 /// the key is held back, so a key typed for something else as the card appears never answers.
+/// A key held down answers nothing either: the terminal reports only presses
+/// (`KeyEventKind::Press`), and without a protocol that marks repeats a held key's repeats are
+/// presses too, so a card's key that comes within [`HELD_KEY_GAP`] of the last one is taken
+/// for one.
 pub fn key_answer(
     model: &mut AppModel,
     decision: PermissionDecision,
@@ -208,6 +227,13 @@ pub fn key_answer(
     else {
         return answer(model, decision, effects);
     };
+    let held = model
+        .permission_key_at
+        .is_some_and(|at| now.saturating_duration_since(at) < HELD_KEY_GAP);
+    model.permission_key_at = Some(now);
+    if held {
+        return;
+    }
     if !model.permission_arming.armed(id, now) {
         model.status_message = Some(TOO_SOON_MESSAGE.to_string());
         return;

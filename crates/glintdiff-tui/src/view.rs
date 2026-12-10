@@ -43,6 +43,8 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
     model.links.begin_frame();
     // And what the mouse can reach.
     model.hits.begin_frame(area);
+    // And the permission card of Code Mode, which counts from the first frame that shows it.
+    model.permission_card_drawn.set(None);
 
     // Paint the base canvas so light, high-contrast, and custom themes stay legible
     // regardless of the host terminal's default background color.
@@ -76,6 +78,7 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
 
     // The frame is complete: note which of its cells are links.
     model.links.end_frame(frame.buffer_mut());
+    crate::code_mode_view::card_drawn(model, std::time::Instant::now());
 }
 
 fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
