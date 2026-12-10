@@ -30,6 +30,7 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use crate::comment_time::Clock;
 use crate::config::{AppConfig, GitHubBackend, GitHubConfig};
 use crate::error::CoreError;
+use crate::issues::{IssueState, StateCategory};
 use crate::providers::github::{GitHubRepoRef, GitHubRestProvider, resolve_github_token};
 use crate::providers::github_queue::{home_host, normalize_host, queue_token};
 use crate::providers::{
@@ -299,6 +300,17 @@ impl CardState {
         })
     }
 
+    /// Reads the state of a cached issue: by the tracker's name for it, else by its category
+    /// alone; `None` when neither says anything.
+    pub fn from_issue_state(state: &IssueState) -> Option<Self> {
+        Self::from_word(&state.name).or_else(|| match state.category {
+            StateCategory::Open => Some(Self::Open),
+            StateCategory::Done | StateCategory::Canceled => Some(Self::Closed),
+            StateCategory::Started => Some(Self::Status("Started".to_string())),
+            StateCategory::Unknown => None,
+        })
+    }
+
     /// "Open", "Draft", "Merged", "Closed", or the tracker's word.
     pub fn label(&self) -> &str {
         match self {
@@ -398,23 +410,19 @@ impl CardDetails {
 
     /// Details of an issue as the review's cache keeps it.
     pub fn from_issue(issue: &IssueInfo) -> Self {
-        let kind = if issue.provider == "github" {
-            Some(if issue.is_pull_request() {
-                CardKind::PullRequest
-            } else {
-                CardKind::Issue
-            })
+        let kind = if issue.is_pull_request() {
+            CardKind::PullRequest
         } else {
-            Some(CardKind::Issue)
+            CardKind::Issue
         };
         Self::from_host(
-            kind,
-            CardState::from_word(&issue.status),
+            Some(kind),
+            CardState::from_issue_state(&issue.state),
             &issue.title,
-            None,
-            &[],
-            &[],
-            None,
+            issue.author.as_deref(),
+            &issue.assignees,
+            &issue.labels,
+            issue.updated_at,
             &issue.description_md,
         )
     }
@@ -784,7 +792,7 @@ pub fn local_card(
         same_url(&i.url)
             || key
                 .as_deref()
-                .is_some_and(|k| i.key.eq_ignore_ascii_case(k))
+                .is_some_and(|k| i.display_key.eq_ignore_ascii_case(k))
     }) {
         return Some(CardDetails::from_issue(issue));
     }
@@ -1956,7 +1964,7 @@ mod tests {
         let context = crate::providers::sample_review_context();
         let foreign = target("https://evil.example/browse/PROJ-1234").unwrap();
         assert_eq!(foreign.route, TargetRoute::LinkOnly);
-        assert!(context.issues.iter().any(|i| i.key == "PROJ-1234"));
+        assert!(context.issues.iter().any(|i| i.display_key == "PROJ-1234"));
         assert_eq!(local_card(&foreign, &context, None), None);
     }
 

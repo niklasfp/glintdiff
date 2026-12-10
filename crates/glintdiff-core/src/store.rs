@@ -2033,38 +2033,7 @@ impl ReviewStore {
     /// recently fetched of the issues that are, or the row an older version cached in
     /// `issue_cache` when that one was fetched later or is the only one.
     pub fn get_issue_cache(&self, display_key: &str) -> Result<Option<IssueInfo>> {
-        let row = self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {ISSUE_COLUMNS} FROM issues
-                     WHERE display_key = ?1 COLLATE NOCASE
-                     ORDER BY fetched_at DESC LIMIT 1"
-                ),
-                params![display_key],
-                issue_from_row,
-            )
-            .optional()?;
-        // An older version of GlintDiff on the same database writes only `issue_cache`; what
-        // it fetched after this row was written is the fresher answer.
-        let github_host = self.github_remote_host()?;
-        let legacy = self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {LEGACY_ISSUE_COLUMNS} FROM issue_cache
-                     WHERE issue_key = ?1 COLLATE NOCASE
-                     ORDER BY fetched_at DESC LIMIT 1"
-                ),
-                params![display_key],
-                |row| legacy_issue_from_row(row, github_host.as_deref()),
-            )
-            .optional()?;
-        Ok(match (row, legacy) {
-            (Some(issue), Some(older)) if older.fetched_at > issue.fetched_at => Some(older),
-            (Some(issue), _) => Some(issue),
-            (None, legacy) => legacy,
-        })
+        cached_issue(&self.conn, display_key)
     }
 
     /// Every stored autolink pattern of the repository, valid or not, sorted by prefix.
@@ -2525,6 +2494,47 @@ const ISSUE_COLUMNS: &str = "tracker, host, scope, issue_key, display_key, url, 
 /// The columns of `issue_cache` [`legacy_issue_from_row`] reads, in its order.
 const LEGACY_ISSUE_COLUMNS: &str = "issue_key, provider, url, title, status, description_md, \
     acceptance_criteria_md, linked_docs_json, fetched_at";
+
+/// The cached details of the issue shown as `display_key` (see
+/// [`ReviewStore::get_issue_cache`]), read through `conn`, which may be read-only.
+fn cached_issue(conn: &Connection, display_key: &str) -> Result<Option<IssueInfo>> {
+    let row = conn
+        .query_row(
+            &format!(
+                "SELECT {ISSUE_COLUMNS} FROM issues
+                 WHERE display_key = ?1 COLLATE NOCASE
+                 ORDER BY fetched_at DESC LIMIT 1"
+            ),
+            params![display_key],
+            issue_from_row,
+        )
+        .optional()?;
+    // An older version of GlintDiff on the same database writes only `issue_cache`; what
+    // it fetched after this row was written is the fresher answer.
+    let github_host: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'github_remote_host'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let legacy = conn
+        .query_row(
+            &format!(
+                "SELECT {LEGACY_ISSUE_COLUMNS} FROM issue_cache
+                 WHERE issue_key = ?1 COLLATE NOCASE
+                 ORDER BY fetched_at DESC LIMIT 1"
+            ),
+            params![display_key],
+            |row| legacy_issue_from_row(row, github_host.as_deref()),
+        )
+        .optional()?;
+    Ok(match (row, legacy) {
+        (Some(issue), Some(older)) if older.fetched_at > issue.fetched_at => Some(older),
+        (Some(issue), _) => Some(issue),
+        (None, legacy) => legacy,
+    })
+}
 
 /// Writes `issue` to `issues` under its id.
 fn upsert_issue_in(conn: &Connection, issue: &IssueInfo) -> Result<()> {
@@ -3074,38 +3084,7 @@ impl ReviewStore {
     /// read right now. For a preview card, off the UI thread.
     pub fn peek_issue_cache(db_path: &Path, issue_key: &str) -> Option<IssueInfo> {
         let conn = open_for_glance(db_path)?;
-        let (key, provider, url, title, status, description_md, criteria, docs, fetched_at) = conn
-            .query_row(
-                "SELECT issue_key, provider, url, title, status, description_md,
-                        acceptance_criteria_md, linked_docs_json, fetched_at
-                 FROM issue_cache WHERE issue_key = ?1",
-                params![issue_key],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, String>(8)?,
-                    ))
-                },
-            )
-            .ok()?;
-        Some(IssueInfo {
-            key,
-            provider,
-            url,
-            title,
-            status,
-            description_md,
-            acceptance_criteria_md: criteria,
-            linked_docs: serde_json::from_str(&docs).unwrap_or_default(),
-            fetched_at: parse_ts(&fetched_at),
-        })
+        cached_issue(&conn, issue_key).ok().flatten()
     }
 }
 
@@ -3359,17 +3338,16 @@ mod tests {
         let db_path = dir.path().join("glintdiff.db");
         assert_eq!(ReviewStore::peek_issue_cache(&db_path, "#37"), None);
         assert!(!db_path.exists());
-        let issue = IssueInfo {
-            key: "#37".into(),
-            provider: "github".into(),
-            url: "https://github.com/acme/app/issues/37".into(),
-            title: "Render images".into(),
-            status: "open".into(),
-            description_md: "Pictures.".into(),
-            acceptance_criteria_md: None,
-            linked_docs: Vec::new(),
-            fetched_at: Utc::now(),
-        };
+        let mut issue = IssueInfo::new(
+            IssueId::github("github.com", "acme/app", 37),
+            "#37",
+            "github",
+            "https://github.com/acme/app/issues/37",
+            "Render images",
+            crate::issues::state::github_issue_state("open", None),
+        );
+        issue.description_md = "Pictures.".into();
+        issue.labels = vec!["ui".into()];
         {
             let store = ReviewStore::open(&db_path).unwrap();
             store.upsert_issue_cache(&issue).unwrap();
@@ -3377,6 +3355,9 @@ mod tests {
         let peeked = ReviewStore::peek_issue_cache(&db_path, "#37").unwrap();
         assert_eq!(peeked.title, "Render images");
         assert_eq!(peeked.url, issue.url);
+        assert_eq!(peeked.id, issue.id);
+        assert_eq!(peeked.state.category, StateCategory::Open);
+        assert_eq!(peeked.labels, ["ui"]);
         assert_eq!(ReviewStore::peek_issue_cache(&db_path, "#38"), None);
     }
 
