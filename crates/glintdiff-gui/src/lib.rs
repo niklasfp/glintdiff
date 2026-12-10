@@ -71,6 +71,7 @@ use glintdiff_core::providers::{ExternalReviewContext, PublishDefaults, ReviewVe
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::review_threads::{CommentFilter, CommentKey, ThreadFolds};
+use glintdiff_core::search::{InFileFind, SearchEvent, SearchQuery, SearchRequest, SearchView};
 use glintdiff_core::store::{
     AnchorKind, CommentEdit, DerivedStatus, DiffSide, EditOutcome, NewComment, ReviewComment,
     ReviewStatus,
@@ -80,8 +81,8 @@ use glintdiff_core::theme::{Theme, ThemeAppearance, ThemeRegistry};
 use glintdiff_core::watch::DirtyWatcher;
 use glintdiff_core::worker::NavTarget;
 pub use glintdiff_core::workspace_view::{
-    InspectorTab, MainViewMode, SourceDiffGutter, SourceGutterChange, TreeBadge, WorkspaceView,
-    WorkspaceViews,
+    InspectorTab, MainViewMode, RepoFileInfo, SourceDiffGutter, SourceGutterChange, TreeBadge,
+    TreeFilters, WorkspaceView, WorkspaceViews,
 };
 use glintdiff_core::{
     FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
@@ -100,7 +101,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g... (g: top, d: go to definition, b: open the blamed commit, p: blame its parent, t / T: next / previous side panel tab, c: commits, w: worktrees, v: review/repo)";
+const G_CHORD_HINT: &str = "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: filter files)";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -110,6 +111,14 @@ pub const MIN_INSPECTOR_WIDTH: f32 = 220.0;
 pub const MAX_INSPECTOR_WIDTH: f32 = 560.0;
 
 pub const PALETTE_INPUT_KEY: &str = "palette-input";
+/// Element key of the repository search dialog's query field.
+pub const SEARCH_INPUT_KEY: &str = "search-input";
+/// Element key of the find bar's query field.
+pub const FIND_INPUT_KEY: &str = "find-input";
+/// Element key of the search dialog's list.
+pub const SEARCH_SCROLL_KEY: &str = "search-scroll";
+/// Element key of the sidebar's repository path filter field.
+pub const TREE_FILTER_INPUT_KEY: &str = "tree-filter-input";
 /// Element key of the scroll view around the command palette's rows.
 pub const PALETTE_SCROLL_KEY: &str = "palette-scroll";
 pub const COMPOSER_INPUT_KEY: &str = "composer-input";
@@ -324,6 +333,8 @@ pub fn palette_row_key(index: usize) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteGroup {
     Files,
+    /// Repo View's own commands, which come before the rest there.
+    RepoView,
     Symbols,
     Commands,
 }
@@ -332,6 +343,7 @@ impl PaletteGroup {
     pub fn heading(self) -> &'static str {
         match self {
             Self::Files => "FILES",
+            Self::RepoView => "REPO VIEW",
             Self::Symbols => "CHANGED AST SYMBOLS",
             Self::Commands => "COMMANDS",
         }
@@ -385,6 +397,77 @@ pub enum PaletteAction {
     PeekDefinition,
     /// Switch between Review View and Repo View.
     SwitchWorkspaceView(WorkspaceView),
+    /// Search the whole repository (`⇧⌘F`).
+    SearchRepository,
+    /// Find in the file the Source view shows (`⌘F`).
+    FindInFile,
+    /// The textual references of the symbol under the cursor (`gr`).
+    FindReferences,
+    /// Put the keyboard in the sidebar's repository path filter (`gF`).
+    FilterFilesByPath,
+    /// The next language of the repository tree.
+    CycleFileLanguage,
+    /// Show or hide the generated and vendored files of the tree.
+    ToggleGeneratedFiles,
+    /// Show the whole repository tree again.
+    ClearFileFilters,
+}
+
+/// The commands Repo View's palette lists first, in its own group.
+fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction); 8] {
+    [
+        (
+            "Search Repository…",
+            Some("⇧⌘F"),
+            PaletteAction::SearchRepository,
+        ),
+        ("Find in File…", Some("⌘F"), PaletteAction::FindInFile),
+        (
+            "Find Textual References",
+            Some("gr"),
+            PaletteAction::FindReferences,
+        ),
+        (
+            "Filter Files by Path",
+            Some("gF"),
+            PaletteAction::FilterFilesByPath,
+        ),
+        (
+            "Filter Files by Language",
+            Some("chip"),
+            PaletteAction::CycleFileLanguage,
+        ),
+        (
+            "Show or Hide Generated and Vendored Files",
+            Some("chip"),
+            PaletteAction::ToggleGeneratedFiles,
+        ),
+        (
+            "Show All Files Again",
+            None,
+            PaletteAction::ClearFileFilters,
+        ),
+        (
+            "Switch to Review View",
+            Some("\\ / gv"),
+            PaletteAction::SwitchWorkspaceView(WorkspaceView::Review),
+        ),
+    ]
+}
+
+/// Whether `action` is one of the commands Repo View's palette lists in its own group.
+fn repo_view_palette_action(action: &PaletteAction) -> bool {
+    matches!(
+        action,
+        PaletteAction::SearchRepository
+            | PaletteAction::FindInFile
+            | PaletteAction::FindReferences
+            | PaletteAction::FilterFilesByPath
+            | PaletteAction::CycleFileLanguage
+            | PaletteAction::ToggleGeneratedFiles
+            | PaletteAction::ClearFileFilters
+            | PaletteAction::SwitchWorkspaceView(WorkspaceView::Review)
+    )
 }
 
 /// Visual grouping for the theme picker popover.
@@ -542,9 +625,32 @@ pub struct AppState {
     pub collapsed_buckets: HashSet<TriageBucket>,
     pub collapsed_dirs: HashSet<String>,
     pub repo_files: Vec<String>,
+    /// What the tree knows about each listed file: its language, and whether it is generated
+    /// or vendored. Read on the worker thread once per listing.
+    pub repo_file_info: Vec<RepoFileInfo>,
     pub repo_files_loaded: bool,
     /// The repository file listing stopped at its cap, so the tree is incomplete.
     pub repo_files_truncated: bool,
+    /// Repo View's tree filters: path substring, one language, hide generated and vendored.
+    pub tree_filters: TreeFilters,
+    /// The listed files the filters show, and how many of the listing they are, worked out
+    /// when the listing or a filter changed: never while a frame is drawn.
+    pub repo_files_shown: Vec<String>,
+    pub repo_files_summary: Option<String>,
+    /// The sidebar's path filter field.
+    pub tree_filter_path: TextEdit,
+    /// The repository search or references list, while its dialog is open.
+    pub search: Option<SearchView>,
+    /// The number of the next search run.
+    pub search_seq: u64,
+    /// The search dialog's query field.
+    pub search_input: TextEdit,
+    /// Whether the search dialog is open.
+    pub search_open: bool,
+    /// In-file find over the Source view, while its bar is open.
+    pub find: Option<InFileFind>,
+    /// The find bar's query field.
+    pub find_input: TextEdit,
 
     pub diff_layout: DiffLayoutMode,
     /// The side a selection of code in the Split layout started on, while there is one: the
@@ -895,8 +1001,19 @@ impl AppState {
             collapsed_buckets,
             collapsed_dirs: HashSet::new(),
             repo_files: Vec::new(),
+            repo_file_info: Vec::new(),
             repo_files_loaded: false,
             repo_files_truncated: false,
+            tree_filters: TreeFilters::default(),
+            repo_files_shown: Vec::new(),
+            repo_files_summary: None,
+            tree_filter_path: TextEdit::default(),
+            search: None,
+            search_seq: 0,
+            search_input: TextEdit::default(),
+            search_open: false,
+            find: None,
+            find_input: TextEdit::default(),
             diff_layout: DiffLayoutMode::SideBySide,
             code_selection_side: None,
             pending_selection_clear: false,
@@ -1274,6 +1391,462 @@ impl AppState {
         self.source_view = None;
         self.source_gutter = None;
         self.file_info.clear();
+    }
+
+    /// The listed repository files the tree filters show, in path order, as worked out when
+    /// the listing or a filter changed. Without a classified listing (an older answer, a test)
+    /// only the path filter applies.
+    pub fn repo_files_shown(&self) -> &[String] {
+        &self.repo_files_shown
+    }
+
+    /// How many files the filters show, while they show fewer than all of them.
+    pub fn tree_filter_summary(&self) -> Option<&str> {
+        self.repo_files_summary.as_deref()
+    }
+
+    /// Works out what the tree shows and how many files that is. Called when the listing or a
+    /// filter changes, never while a frame is drawn.
+    pub(crate) fn refresh_repo_files_shown(&mut self) {
+        let shown: Vec<String> = if self.repo_file_info.is_empty() {
+            self.repo_files
+                .iter()
+                .filter(|path| {
+                    self.tree_filters.path.is_empty()
+                        || path
+                            .to_lowercase()
+                            .contains(&self.tree_filters.path.to_lowercase())
+                })
+                .cloned()
+                .collect()
+        } else {
+            self.tree_filters
+                .matching(&self.repo_file_info)
+                .map(|info| info.path.clone())
+                .collect()
+        };
+        let total = if self.repo_file_info.is_empty() {
+            self.repo_files.len()
+        } else {
+            self.repo_file_info.len()
+        };
+        self.repo_files_summary = self
+            .tree_filters
+            .summary(shown.len(), total)
+            .map(|summary| summary.to_string());
+        self.repo_files_shown = shown;
+    }
+
+    /// The languages the tree holds, for the language chip.
+    pub fn tree_languages(&self) -> Vec<String> {
+        TreeFilters::languages(&self.repo_file_info)
+    }
+
+    /// Applies the path typed into the sidebar's filter field.
+    pub fn sync_tree_filter_path(&mut self) {
+        let typed = self.tree_filter_path.text.clone();
+        if self.tree_filters.path == typed {
+            return;
+        }
+        self.tree_filters.path = typed;
+        self.nav_rows_changed();
+    }
+
+    /// Moves the language filter to the next language of the tree, or to all of them.
+    pub fn cycle_tree_language(&mut self) {
+        let languages = self.tree_languages();
+        let current = self
+            .tree_filters
+            .language
+            .as_ref()
+            .and_then(|language| languages.iter().position(|known| known == language));
+        let next = match current {
+            None if !languages.is_empty() => Some(0),
+            Some(index) if index + 1 < languages.len() => Some(index + 1),
+            _ => None,
+        };
+        self.tree_filters.language = next.map(|index| languages[index].clone());
+        self.nav_rows_changed();
+    }
+
+    /// Shows or hides the generated and vendored files of the tree.
+    pub fn toggle_hide_generated(&mut self) {
+        self.tree_filters.hide_generated = !self.tree_filters.hide_generated;
+        self.nav_rows_changed();
+    }
+
+    /// Puts the keyboard in Repo View's path filter field (`gF`).
+    pub fn focus_tree_filter(&mut self) {
+        if self.view() != WorkspaceView::Repo {
+            self.switch_workspace_view(WorkspaceView::Repo, None);
+        }
+        self.nav_open = true;
+        self.focus = FocusPane::Files;
+        self.pending_focus = Some(TREE_FILTER_INPUT_KEY);
+    }
+
+    /// Shows the whole repository tree again.
+    pub fn clear_tree_filters(&mut self) {
+        self.tree_filters = TreeFilters::default();
+        self.tree_filter_path = TextEdit::default();
+        self.nav_rows_changed();
+    }
+
+    /// The identifier under the cursor in the file the main pane shows, for `gr`.
+    fn identifier_at_cursor(
+        &mut self,
+    ) -> Option<(String, Option<glintdiff_core::ast::AstLanguage>)> {
+        let (side, line, col) = self.active_diff_cursor?;
+        let pick = |identifiers: &[LineIdentifier], col: Option<usize>| {
+            if let Some(col) = col
+                && let Some(found) = identifiers
+                    .iter()
+                    .find(|id| id.start_byte <= col && col < id.end_byte)
+            {
+                return Some(found.name.clone());
+            }
+            identifiers
+                .iter()
+                .find(|id| !id.is_definition && (id.is_call || id.is_member_access))
+                .or_else(|| identifiers.iter().find(|id| id.is_definition))
+                .or_else(|| identifiers.iter().find(|id| !id.is_definition))
+                .or_else(|| identifiers.first())
+                .map(|id| id.name.clone())
+        };
+        let (path, name) = if self.main_view_mode == MainViewMode::Source {
+            let source = self.source_view.as_ref()?;
+            if self.source_identifiers.is_empty()
+                && !source.blob.is_binary
+                && !source.blob.truncated
+            {
+                self.source_identifiers = extract_line_identifiers(&source.path, &source.blob.text);
+            }
+            let identifiers = self
+                .source_identifiers
+                .get(line.saturating_sub(1) as usize)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            (source.path.clone(), pick(identifiers, col)?)
+        } else {
+            self.ensure_focused_identifiers();
+            let focused = self.focused.as_ref()?;
+            let identifiers = match side {
+                DiffSide::Old => self.old_identifiers.get(line.saturating_sub(1) as usize),
+                DiffSide::New => self.new_identifiers.get(line.saturating_sub(1) as usize),
+            }
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+            (focused.stat.path.clone(), pick(identifiers, col)?)
+        };
+        Some((name, glintdiff_core::ast::AstLanguage::from_path(&path)))
+    }
+
+    /// Opens the repository-wide search (`⇧⌘F`). Nothing is scanned until `Enter`.
+    pub fn open_repo_search(&mut self) {
+        if self.search_open {
+            return;
+        }
+        self.search_seq += 1;
+        self.search = Some(SearchView::text(self.search_seq, SearchQuery::default()));
+        self.search_input = TextEdit::default();
+        self.search_open = true;
+        self.pending_focus = Some(crate::SEARCH_INPUT_KEY);
+        self.palette_open = false;
+    }
+
+    /// Opens `gr`: the textual references of the symbol under the cursor, scanned at once.
+    pub fn open_references(&mut self, tx: Option<&mut Tx>) {
+        let Some((name, language)) = self.identifier_at_cursor() else {
+            self.status_message =
+                Some("No symbol under the cursor to find references of.".to_string());
+            return;
+        };
+        self.search_seq += 1;
+        let search = SearchView::references(self.search_seq, name, language);
+        let (seq, request) = (search.seq, search.request.clone());
+        self.search = Some(search);
+        self.search_input = TextEdit::default();
+        self.search_open = true;
+        self.palette_open = false;
+        self.start_search(seq, request, tx);
+    }
+
+    /// Closes the search or references list and stops its run.
+    pub fn close_search(&mut self) {
+        let was_running = self.search.as_ref().is_some_and(|search| search.running);
+        self.search = None;
+        self.search_open = false;
+        if was_running {
+            self.background.cancel_search();
+        }
+    }
+
+    /// Keeps the dialog's query in step with its field. A changed query drops the old rows:
+    /// they answer a question that is no longer asked.
+    pub fn sync_search_input(&mut self) {
+        let typed = self.search_input.text.clone();
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.query().is_some_and(|query| query.text == typed) {
+            return;
+        }
+        let mut query = search.query().cloned().unwrap_or_default();
+        query.text = typed;
+        search.set_query(query);
+        self.background.cancel_search();
+    }
+
+    /// Starts the query of the search dialog, as run `seq`.
+    pub fn start_search(&mut self, seq: u64, request: SearchRequest, _tx: Option<&mut Tx>) {
+        if request.is_empty() {
+            self.status_message = Some("Type what to search for first.".to_string());
+            return;
+        }
+        if self.search.as_ref().is_none_or(|search| search.seq != seq) {
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.restart(seq);
+        }
+        let (repo, context) = match &self.workspace {
+            Some(ws) => (ws.git.clone(), ws.context.clone()),
+            None => return,
+        };
+        // On the search's own threads, also in a test or a headless render: the dialog fills
+        // in as its answers arrive.
+        self.background.start_search(
+            repo,
+            context,
+            self.config.target.clone(),
+            DiffSide::New,
+            request,
+            seq,
+        );
+    }
+
+    /// Starts the dialog's query again as a new run.
+    pub fn restart_search(&mut self, tx: Option<&mut Tx>) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        let request = search.request.clone();
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        if let Some(search) = &mut self.search {
+            search.restart(seq);
+        }
+        self.start_search(seq, request, tx);
+    }
+
+    /// One event of a search run.
+    pub fn apply_search_event(&mut self, seq: u64, event: SearchEvent) {
+        if !self.search_open {
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.apply(seq, event);
+        }
+    }
+
+    /// Selects the result of `path:line:column` and opens it: what a press on a result row
+    /// does. The row names the match, not its place in the list.
+    pub fn select_search_result(&mut self, path: &str, line: u32, column: usize) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let Some(index) = search
+            .results
+            .iter()
+            .position(|found| found.path == path && found.line == line && found.column == column)
+        else {
+            return;
+        };
+        search.selected = index;
+        self.jump_to_search_match(None);
+    }
+
+    /// Opens the match the search list's cursor is on in Repo View's Source view, through the
+    /// jump history.
+    pub fn jump_to_search_match(&mut self, tx: Option<&mut Tx>) {
+        let Some(found) = self
+            .search
+            .as_ref()
+            .and_then(SearchView::selected_match)
+            .cloned()
+        else {
+            return;
+        };
+        // Where the reviewer was is recorded before the switch, so `Ctrl-o` goes back to the
+        // review and not to the Repo View that is opening.
+        let record = self.view() == WorkspaceView::Repo;
+        if !record {
+            if let Some(current) = self.current_jump_location() {
+                self.jump_history.push(current);
+            }
+            self.switch_workspace_view(WorkspaceView::Repo, None);
+            self.pending_repo_handoff = None;
+        }
+        self.close_search();
+        self.expand_parents_of(&found.path);
+        // The jump, not the load, puts the cursor on the line: a file that still has to be
+        // read finishes through `continue_jump_after_load`, as a symbol's jump does. A match
+        // is an exact line, so this is the exact jump (`nearest: false`), never the nearest
+        // line the Review <-> Repo handoff takes, and its column is kept.
+        let status_before = self.status_message.clone();
+        self.navigate_to_target_at(
+            found.path.clone(),
+            found.line,
+            Some(found.column),
+            DiffSide::New,
+            record,
+            tx,
+        );
+        // The jump says why it could not land ("line not there", "the review is being
+        // reloaded"); the match's place is only for a jump that did not.
+        if self.status_message == status_before {
+            self.status_message = Some(format!("{}:{}", found.path, found.line));
+        }
+    }
+
+    /// Opens in-file find (`⌘F` / `Ctrl-f`) over the Source view.
+    pub fn open_find_in_file(&mut self) {
+        if self.main_view_mode != MainViewMode::Source || self.source_view.is_none() {
+            self.status_message =
+                Some("In-file find works in Source view: press O to show it.".to_string());
+            return;
+        }
+        self.find = Some(InFileFind::default());
+        self.find_input = TextEdit::default();
+        self.palette_open = false;
+        // The bar is in the main pane: its field takes the keyboard there.
+        self.focus = FocusPane::Diff;
+        self.pending_focus = Some(crate::FIND_INPUT_KEY);
+    }
+
+    /// Closes the find bar and forgets its matches.
+    pub fn close_find(&mut self) {
+        self.find = None;
+        self.find_input = TextEdit::default();
+    }
+
+    /// Finds the query of the bar in the Source view again, after a key typed into it.
+    pub fn recompute_find(&mut self) {
+        let query = self.find.as_ref().map(|find| find.query.clone());
+        let Some(query) = query else {
+            return;
+        };
+        let Some(source) = &self.source_view else {
+            self.find = None;
+            return;
+        };
+        // The text is borrowed, not cloned: a key typed into the bar reads the file again.
+        let mut find = std::mem::take(&mut self.find).unwrap_or_default();
+        find.query = query;
+        find.refind(&source.blob.text);
+        self.find = Some(find);
+        self.reveal_find_match();
+    }
+
+    /// Keeps the bar's query in step with its field.
+    pub fn sync_find_input(&mut self) {
+        let typed = self.find_input.text.clone();
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        if find.query.text == typed {
+            return;
+        }
+        find.query.text = typed;
+        self.recompute_find();
+    }
+
+    /// Shows the line of the match the bar is on, and scrolls it into view.
+    pub fn reveal_find_match(&mut self) {
+        let Some(found) = self.find.as_ref().and_then(InFileFind::current_match) else {
+            return;
+        };
+        self.active_diff_cursor = Some((DiffSide::New, found.line, Some(found.column)));
+        self.pending_scroll_key = Some(self.source_line_key(found.line));
+        self.highlighted_line = self
+            .source_view
+            .as_ref()
+            .map(|source| (source.path.clone(), found.line, DiffSide::New));
+    }
+
+    /// Keys of the search and references dialog: `Esc` closes, `Enter` searches or opens,
+    /// `↑` / `↓`, `Tab` / `Shift-Tab` move the selection, and `Alt-r` / `Alt-c` switch the
+    /// regular expression and matching case. The query field keeps its own keys.
+    pub fn search_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
+        if let Some(regex) = search_setting_key(e) {
+            toggle_search_option(self, regex);
+            return true;
+        }
+        let Some(key) = ListKey::from_event(e) else {
+            return false;
+        };
+        match key {
+            ListKey::Dismiss => self.close_search(),
+            ListKey::Next | ListKey::Previous => {
+                let delta = if key == ListKey::Next { 1 } else { -1 };
+                let mut revealed = None;
+                if let Some(search) = &mut self.search {
+                    search.move_selection(delta);
+                    revealed = search.selected_match().map(crate::rows::search_result_key);
+                }
+                if let Some(key) = revealed {
+                    tx.scroll_into_view_in(crate::SEARCH_SCROLL_KEY, key);
+                }
+            }
+            ListKey::Accept => {
+                let has_match = self
+                    .search
+                    .as_ref()
+                    .is_some_and(|search| search.selected_match().is_some());
+                if has_match {
+                    self.jump_to_search_match(Some(tx));
+                } else {
+                    self.restart_search(Some(tx));
+                }
+            }
+        }
+        true
+    }
+
+    /// Keys of the find bar: `Esc` closes, `Enter` / `Tab` go to the next match and
+    /// `Shift-Tab` to the previous one, and `Alt-r` / `Alt-c` switch the regular expression and
+    /// matching case.
+    pub fn find_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
+        if let Some(regex) = search_setting_key(e) {
+            toggle_find_option(self, regex);
+            return true;
+        }
+        match e.key {
+            Key::Escape => self.close_find(),
+            Key::Enter => {
+                if let Some(find) = &mut self.find {
+                    find.next_match();
+                }
+                self.reveal_find_match();
+                self.apply_pending_scroll(tx);
+            }
+            Key::Tab if e.mods.shift => {
+                if let Some(find) = &mut self.find {
+                    find.previous_match();
+                }
+                self.reveal_find_match();
+                self.apply_pending_scroll(tx);
+            }
+            Key::Tab => {
+                if let Some(find) = &mut self.find {
+                    find.next_match();
+                }
+                self.reveal_find_match();
+                self.apply_pending_scroll(tx);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Shows `view` with what it remembered, without opening a file: a jump restores its own
@@ -2529,6 +3102,12 @@ impl AppState {
             if prev.main_view_mode == MainViewMode::Source {
                 match prev.source_rev.clone() {
                     Some(rev) => self.open_repo_file_at_rev(&prev.path, &rev, prev.line),
+                    // Repo View reads one text: the jump's own machinery keeps the line when
+                    // the file still has to be loaded, as it does for a symbol. A pane on
+                    // another commit's version reads the file on disk again below.
+                    None if self.view() == WorkspaceView::Repo && self.source_rev.is_none() => {
+                        self.navigate_to_target(prev.path, prev.line, prev.side, false, tx);
+                    }
                     None => {
                         self.open_repo_file(&prev.path, true);
                         self.active_diff_cursor = Some((prev.side, prev.line, None));
@@ -2558,6 +3137,12 @@ impl AppState {
             if next.main_view_mode == MainViewMode::Source {
                 match next.source_rev.clone() {
                     Some(rev) => self.open_repo_file_at_rev(&next.path, &rev, next.line),
+                    // Repo View reads one text: the jump's own machinery keeps the line when
+                    // the file still has to be loaded, as it does for a symbol. A pane on
+                    // another commit's version reads the file on disk again below.
+                    None if self.view() == WorkspaceView::Repo && self.source_rev.is_none() => {
+                        self.navigate_to_target(next.path, next.line, next.side, false, tx);
+                    }
                     None => {
                         self.open_repo_file(&next.path, true);
                         self.active_diff_cursor = Some((next.side, next.line, None));
@@ -2601,34 +3186,73 @@ impl AppState {
     pub fn filtered_palette_entries(&self) -> Vec<PaletteEntry> {
         let q = self.palette_query.text.trim().to_ascii_lowercase();
         let mut out = Vec::new();
+        // Repo View jumps through the repository first, and its own commands come before
+        // both: the reviewer there is browsing files, not reviewing changes.
+        let repo_view = self.view() == WorkspaceView::Repo;
+        if repo_view {
+            // The same caps as the terminal's fuzzy list: 100 files before anything is typed,
+            // 4,000 for a query, so the palette never builds a row for a whole monorepo.
+            let mut added = 0usize;
+            let repo_cap = if q.is_empty() { 100 } else { 4_000 };
+            for path in &self.repo_files_shown {
+                if q.is_empty() || path.to_ascii_lowercase().contains(&q) {
+                    out.push(PaletteEntry {
+                        group: PaletteGroup::Files,
+                        label: path.clone(),
+                        hint: Some("source".to_string()),
+                        action: PaletteAction::SelectFile(path.clone()),
+                    });
+                    added += 1;
+                    if added >= repo_cap {
+                        break;
+                    }
+                }
+            }
+            for (label, hint, action) in repo_view_commands() {
+                if q.is_empty() || label.to_ascii_lowercase().contains(&q) {
+                    out.push(PaletteEntry {
+                        group: PaletteGroup::RepoView,
+                        label: label.to_string(),
+                        hint: hint.map(ToString::to_string),
+                        action,
+                    });
+                }
+            }
+        }
 
         let mut seen_paths = HashSet::new();
-        for e in &self.entries {
-            seen_paths.insert(e.stat.path.as_str());
-            if q.is_empty() || e.stat.path.to_ascii_lowercase().contains(&q) {
-                out.push(PaletteEntry {
-                    group: PaletteGroup::Files,
-                    label: e.stat.path.clone(),
-                    hint: Some(if !e.stat.has_counts() {
-                        // The line counts have not arrived yet.
-                        format!("{} …", e.stat.kind.badge())
-                    } else {
-                        format!(
-                            "{} +{} -{}",
-                            e.stat.kind.badge(),
-                            e.stat.additions,
-                            e.stat.deletions
-                        )
-                    }),
-                    action: PaletteAction::SelectFile(e.stat.path.clone()),
-                });
+        if !repo_view {
+            for e in &self.entries {
+                seen_paths.insert(e.stat.path.as_str());
+                if q.is_empty() || e.stat.path.to_ascii_lowercase().contains(&q) {
+                    out.push(PaletteEntry {
+                        group: PaletteGroup::Files,
+                        label: e.stat.path.clone(),
+                        hint: Some(if !e.stat.has_counts() {
+                            // The line counts have not arrived yet.
+                            format!("{} …", e.stat.kind.badge())
+                        } else {
+                            format!(
+                                "{} +{} -{}",
+                                e.stat.kind.badge(),
+                                e.stat.additions,
+                                e.stat.deletions
+                            )
+                        }),
+                        action: PaletteAction::SelectFile(e.stat.path.clone()),
+                    });
+                }
             }
         }
 
         // Also allow fuzzy quick-open across unchanged repository files (capped when query is empty).
         let mut repo_added = 0usize;
         let repo_cap = if q.is_empty() { 20 } else { 80 };
-        for path in &self.repo_files {
+        for path in if repo_view {
+            &[][..]
+        } else {
+            self.repo_files.as_slice()
+        } {
             if seen_paths.contains(path.as_str()) {
                 continue;
             }
@@ -2646,7 +3270,24 @@ impl AppState {
             }
         }
 
-        if let Some(focused) = &self.focused {
+        if repo_view {
+            if let Some(source) = &self.source_view {
+                for sym in &source.symbols {
+                    let label = format!("{} ({})", sym.name, sym.kind.short_label());
+                    if q.is_empty() || label.to_ascii_lowercase().contains(&q) {
+                        out.push(PaletteEntry {
+                            group: PaletteGroup::Symbols,
+                            label,
+                            hint: Some(format!("L{}", sym.start_line)),
+                            action: PaletteAction::JumpToSymbol {
+                                path: source.path.clone(),
+                                line: sym.start_line,
+                            },
+                        });
+                    }
+                }
+            }
+        } else if let Some(focused) = &self.focused {
             for sym in &focused.changed_symbols {
                 let label = format!(
                     "{} {} ({})",
@@ -2721,6 +3362,37 @@ impl AppState {
                     "Switch Worktree…",
                     Some("gw"),
                     PaletteAction::SwitchWorktree,
+                ),
+                (
+                    "Search Repository…",
+                    Some("⇧⌘F"),
+                    PaletteAction::SearchRepository,
+                ),
+                ("Find in File…", Some("⌘F"), PaletteAction::FindInFile),
+                (
+                    "Find Textual References",
+                    Some("gr"),
+                    PaletteAction::FindReferences,
+                ),
+                (
+                    "Filter Files by Path",
+                    Some("gF"),
+                    PaletteAction::FilterFilesByPath,
+                ),
+                (
+                    "Filter Files by Language",
+                    Some("chip"),
+                    PaletteAction::CycleFileLanguage,
+                ),
+                (
+                    "Show or Hide Generated and Vendored Files",
+                    Some("chip"),
+                    PaletteAction::ToggleGeneratedFiles,
+                ),
+                (
+                    "Show All Files Again",
+                    None,
+                    PaletteAction::ClearFileFilters,
                 ),
             ]);
         }
@@ -2801,6 +3473,9 @@ impl AppState {
         ));
 
         for (label, hint, action) in commands {
+            if repo_view && repo_view_palette_action(&action) {
+                continue;
+            }
             if q.is_empty() || label.to_ascii_lowercase().contains(&q) {
                 out.push(PaletteEntry {
                     group: PaletteGroup::Commands,
@@ -3022,6 +3697,13 @@ impl AppState {
                     self.trigger_code_nav_at_cursor(true, None);
                 }
             }
+            PaletteAction::SearchRepository => self.open_repo_search(),
+            PaletteAction::FindInFile => self.open_find_in_file(),
+            PaletteAction::FindReferences => self.open_references(None),
+            PaletteAction::FilterFilesByPath => self.focus_tree_filter(),
+            PaletteAction::CycleFileLanguage => self.cycle_tree_language(),
+            PaletteAction::ToggleGeneratedFiles => self.toggle_hide_generated(),
+            PaletteAction::ClearFileFilters => self.clear_tree_filters(),
         }
     }
 
@@ -3362,6 +4044,68 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 ///
 /// [`handle_key`] calls it while nothing has focus, and the palette dialog installs it as its
 /// key preview, so it also gets these keys before the focused search field does.
+/// `Alt-r` asks for `Some(true)` (regular expression), `Alt-c` for `Some(false)` (matching
+/// case); any other key is `None`. Shared by the search dialog and the find bar.
+pub fn search_setting_key(e: &KeyEvent) -> Option<bool> {
+    if !e.mods.alt || e.mods.cmd || e.mods.ctrl {
+        return None;
+    }
+    let letter = match &e.key {
+        Key::Text(text) if text.chars().count() == 1 => {
+            text.chars().next().map(|c| c.to_ascii_lowercase())
+        }
+        Key::Command(c) => Some(c.to_ascii_lowercase()),
+        _ => None,
+    };
+    match letter? {
+        'r' => Some(true),
+        'c' => Some(false),
+        _ => None,
+    }
+}
+
+/// Flips one setting of the search dialog's query (`regex` or case) and stops the run its old
+/// rows came from.
+pub fn toggle_search_option(s: &mut AppState, regex: bool) {
+    let Some(search) = &mut s.search else {
+        return;
+    };
+    let Some(mut query) = search.query().cloned() else {
+        return;
+    };
+    if regex {
+        query.options.regex = !query.options.regex;
+    } else {
+        query.options.case_sensitive = !query.options.case_sensitive;
+    }
+    search.set_query(query);
+    s.background.cancel_search();
+}
+
+/// Flips one setting of the find bar's query and finds its matches again.
+pub fn toggle_find_option(s: &mut AppState, regex: bool) {
+    let Some(find) = &mut s.find else {
+        return;
+    };
+    if regex {
+        find.query.options.regex = !find.query.options.regex;
+    } else {
+        find.query.options.case_sensitive = !find.query.options.case_sensitive;
+    }
+    s.recompute_find();
+}
+
+/// The keys of the repository search and references dialog, for its `on_key_preview` and for
+/// [`handle_key`], exactly as [`palette_key`] is.
+pub fn search_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    s.search_key(e, tx)
+}
+
+/// The keys of the find bar, for its `on_key_preview` and for [`handle_key`].
+pub fn find_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    s.find_key(e, tx)
+}
+
 pub fn palette_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // While an input method composes, the keys that walk its candidates are its own.
     if s.palette_query.preedit().is_some() {
@@ -3499,7 +4243,9 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     if chord_char == Some('k') {
         s.pending_g = false;
-        if s.palette_open {
+        if s.search_open {
+            s.close_search();
+        } else if s.palette_open {
             s.palette_open = false;
         } else {
             s.open_palette();
@@ -3626,6 +4372,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => false,
         };
+    }
+
+    if s.search_open {
+        s.pending_g = false;
+        return s.search_key(e, tx);
     }
 
     if s.palette_open {
@@ -3774,6 +4525,32 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // `⌘F` / `Ctrl-F` finds in the file the Source view shows; with Shift it searches the
+    // whole repository. A dialog that holds text of its own keeps the key.
+    let dialog_holds_text = s.palette_open
+        || s.composer_open
+        || s.publish_open
+        || s.theme_picker_open
+        || s.about_open
+        || s.search_open;
+    if chord_char == Some('f') && !dialog_holds_text {
+        s.pending_g = false;
+        if e.mods.shift {
+            s.open_repo_search();
+            tx.focus_when_shown(crate::SEARCH_INPUT_KEY, false);
+        } else if s.find.is_some() {
+            // The bar is open and its field lost the keyboard: the key asks for it back.
+            s.pending_focus = Some(crate::FIND_INPUT_KEY);
+            tx.focus_when_shown(crate::FIND_INPUT_KEY, false);
+        } else {
+            s.open_find_in_file();
+            if s.find.is_some() {
+                tx.focus_when_shown(crate::FIND_INPUT_KEY, false);
+            }
+        }
+        return true;
+    }
+
     // Ctrl-] (go to definition), Ctrl-o (jump back), Ctrl-i (jump forward).
     if chord_char == Some(']') {
         s.pending_g = false;
@@ -3846,6 +4623,31 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         if t == "c" && s.pending_g {
             s.end_g_chord();
             s.toggle_history_subview();
+            return true;
+        }
+        if t == "r" && s.pending_g {
+            s.end_g_chord();
+            s.open_references(Some(tx));
+            return true;
+        }
+        if t == "/" && s.pending_g {
+            s.end_g_chord();
+            s.open_repo_search();
+            tx.focus_when_shown(crate::SEARCH_INPUT_KEY, false);
+            return true;
+        }
+        if t == "f" && s.pending_g {
+            s.end_g_chord();
+            s.open_find_in_file();
+            if s.find.is_some() {
+                tx.focus_when_shown(crate::FIND_INPUT_KEY, false);
+            }
+            return true;
+        }
+        if t == "F" && s.pending_g {
+            s.end_g_chord();
+            s.focus_tree_filter();
+            tx.focus_when_shown(TREE_FILTER_INPUT_KEY, false);
             return true;
         }
         if t == "\\" {
@@ -5482,6 +6284,45 @@ pub const SCENES: &[SceneDef] = &[
     ("repo-view-preview", |s| repo_view_scene(s, true)),
     ("repo-commits", |s| repo_commits_scene(s)),
     ("repo-blame", |s| repo_blame_scene(s)),
+    ("repo-search", |s| {
+        repo_view_scene(s, false);
+        s.status_message = None;
+        s.open_repo_search();
+        s.search_input = TextEdit::new("SourceDiffGutter");
+        s.search = Some(finished_search(SearchView::text(
+            1,
+            SearchQuery::new("SourceDiffGutter"),
+        )));
+    }),
+    ("repo-references", |s| {
+        repo_view_scene(s, false);
+        s.status_message = None;
+        s.search = Some(finished_search(SearchView::references(
+            1,
+            "SourceDiffGutter",
+            Some(glintdiff_core::ast::AstLanguage::Rust),
+        )));
+        s.search_open = true;
+    }),
+    ("find-in-file", |s| {
+        repo_view_scene(s, false);
+        s.status_message = None;
+        s.open_find_in_file();
+        s.find_input = TextEdit::new("resolve");
+        if let Some(find) = &mut s.find {
+            find.query.text = "resolve".to_string();
+        }
+        s.recompute_find();
+    }),
+    ("repo-tree-filters", |s| {
+        repo_view_scene(s, false);
+        s.status_message = None;
+        s.tree_filter_path = TextEdit::new("workspace");
+        s.tree_filters.path = "workspace".to_string();
+        s.tree_filters.language = Some("Rust".to_string());
+        s.tree_filters.hide_generated = true;
+        s.nav_rows_changed();
+    }),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
     // the file it shows and names the one it waits for. Last, because the state is held: the
     // scenes above expect a pane that shows the selected file.
@@ -5805,6 +6646,69 @@ fn repo_blame_scene(s: &mut AppState) {
     s.focus = FocusPane::Diff;
     s.status_message = None;
     s.main_rows_changed();
+}
+
+/// The search list the search scene shows: sample matches of a query, as a finished run of
+/// `files` files would have found them. Drawn from this rather than from a scan of the
+/// repository the screenshot is taken in, so the picture does not depend on it.
+fn finished_search(mut search: SearchView) -> SearchView {
+    let found = |path: &str, line: u32, column: usize, line_text: &str| {
+        glintdiff_core::search::SearchMatch {
+            path: path.to_string(),
+            line,
+            column,
+            length: 16,
+            line_text: line_text.to_string(),
+            is_definition: false,
+        }
+    };
+    let seq = search.seq;
+    let _ = search.apply(
+        seq,
+        SearchEvent::Batch {
+            matches: vec![
+                found(
+                    "crates/glintdiff-core/src/workspace_view.rs",
+                    303,
+                    5,
+                    "impl SourceDiffGutter {",
+                ),
+                found(
+                    "crates/glintdiff-gui/src/lib.rs",
+                    498,
+                    30,
+                    "    pub source_gutter: Option<SourceDiffGutter>,",
+                ),
+                found(
+                    "crates/glintdiff-tui/src/state.rs",
+                    676,
+                    30,
+                    "    pub source_gutter: Option<SourceDiffGutter>,",
+                ),
+                found(
+                    "crates/glintdiff-core/src/worker.rs",
+                    211,
+                    50,
+                    "        gutter: Option<Box<crate::workspace_view::SourceDiffGutter>>,",
+                ),
+            ],
+            scanned: 312,
+            total: 312,
+        },
+    );
+    let _ = search.apply(
+        seq,
+        SearchEvent::Finished {
+            scanned: 312,
+            total: 312,
+            capped: false,
+            files_cut: false,
+            listing_capped: false,
+            limited: false,
+            elapsed_ms: 42,
+        },
+    );
+    search
 }
 
 /// The application's `poll` hook: takes what background threads have finished since the last

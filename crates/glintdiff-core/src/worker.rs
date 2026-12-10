@@ -30,6 +30,7 @@ use crate::nav::{DefinitionMatch, NavSource, PeekSnippet};
 use crate::providers::{ExternalReviewContext, PublishReviewRequest, SyncReport};
 use crate::pull_request::{OpenedPullRequest, PullRequestOpening, PullRequestRef};
 use crate::references::LinkResolver;
+use crate::search::{SearchEvent, SearchRequest, SearchRun};
 use crate::store::{DiffSide, ReviewComment, ReviewSession};
 use crate::thread_actions::{ThreadAction, ThreadOutcome};
 use crate::{
@@ -251,7 +252,9 @@ pub enum WorkerResp<F: WorkerFrontend> {
         error: Option<String>,
     },
     RepoFilesLoaded {
-        files: Vec<String>,
+        /// Every listed file with what Repo View's tree filters need: its language and
+        /// whether it is generated or vendored, worked out once here.
+        files: Vec<crate::workspace_view::RepoFileInfo>,
         /// The listing stopped at the repository's file-count cap.
         truncated: bool,
     },
@@ -342,6 +345,9 @@ pub struct WorkerHandle<F: WorkerFrontend> {
     /// A pull request being looked up and fetched. It runs on its own thread, not the worker's,
     /// so file loads are not held up by the network.
     opening: RefCell<Option<PullRequestOpening>>,
+    /// The repository search on its way. It runs on threads of its own, never on the worker's,
+    /// so no file load waits behind a scan of the repository.
+    search: RefCell<Option<SearchRun>>,
 }
 
 /// Lists the changes of the review `ws` is resolved to, with what a frontend shows next to
@@ -448,7 +454,7 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             ws.target = target;
             match ws.list_repo_files_bounded() {
                 Ok(listing) => WorkerResp::RepoFilesLoaded {
-                    files: listing.paths,
+                    files: crate::workspace_view::RepoFileInfo::classify(listing.paths, &ws.attrs),
                     truncated: listing.truncated,
                 },
                 Err(e) => failed(0, WorkerTask::RepoFiles, e),
@@ -670,6 +676,7 @@ impl<F: WorkerFrontend> WorkerHandle<F> {
             join: Some(join),
             notify,
             opening: RefCell::new(None),
+            search: RefCell::new(None),
         }
     }
 
@@ -712,6 +719,63 @@ impl<F: WorkerFrontend> WorkerHandle<F> {
         let outcome = self.opening.borrow().as_ref()?.poll()?;
         *self.opening.borrow_mut() = None;
         Some(outcome)
+    }
+
+    /// Starts a repository search in the background as run `seq`, replacing (and stopping) one
+    /// still on its way. The search reads `repo`'s files of `(target, side)` on threads of its
+    /// own: it never occupies the worker, so a file load asked for meanwhile is answered while
+    /// it runs.
+    pub fn start_search(
+        &self,
+        repo: crate::git::GitRepository,
+        context: crate::git::RepoContext,
+        target: DiffTarget,
+        side: DiffSide,
+        request: SearchRequest,
+        seq: u64,
+    ) {
+        *self.search.borrow_mut() = None;
+        let notify = self.notify.get().cloned();
+        *self.search.borrow_mut() = Some(SearchRun::start(
+            repo, context, target, side, request, seq, notify,
+        ));
+    }
+
+    /// Every event of the search on its way, with the sequence number of its run: empty when no
+    /// search runs or nothing arrived since the last call. A caller that polls late gets all of
+    /// them, `Finished` included, and not only the first.
+    pub fn poll_search(&self) -> Vec<(u64, SearchEvent)> {
+        let mut search = self.search.borrow_mut();
+        let Some(run) = search.as_ref() else {
+            return Vec::new();
+        };
+        let seq = run.seq();
+        let events = run.poll();
+        if events.last().is_some_and(SearchEvent::is_finished) {
+            // The run is over: its threads have ended, and no event follows.
+            search.take();
+        }
+        events.into_iter().map(|event| (seq, event)).collect()
+    }
+
+    /// Stops the search on its way, if any, and lets go of it: its remaining events,
+    /// `Finished` included, are dropped with it.
+    pub fn cancel_search(&self) {
+        self.search.borrow_mut().take();
+    }
+
+    /// Whether a search is still on its way.
+    pub fn searching(&self) -> bool {
+        self.search.borrow().is_some()
+    }
+
+    /// Whether the search on its way has sent its last event. Its events are still there to
+    /// poll; a caller that waits for this before polling takes the whole run at once.
+    pub fn search_finished(&self) -> bool {
+        self.search
+            .borrow()
+            .as_ref()
+            .is_some_and(SearchRun::is_finished)
     }
 
     pub fn send(&self, req: WorkerReq<F>) {

@@ -29,6 +29,7 @@ use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::pull_request::PullRequestKey;
 use glintdiff_core::review_queue::sample::{SampleQueue, sample_clock, sample_queue};
+use glintdiff_core::search::{SearchEvent, SearchMatch, SearchQuery, SearchView};
 use glintdiff_core::theme::Theme;
 use glintdiff_tui::queue_picker::QueuePicker;
 use glintdiff_tui::queue_view::{QueueMsg, QueuePanel};
@@ -127,11 +128,88 @@ const SCENES: &[&str] = &[
     "worktrees-confirm",
     "repo-commits",
     "repo-blame",
+    "repo-search",
+    "repo-references",
+    "find-in-file",
+    "tree-filters",
 ];
 
 /// The clock the blame scene's ages are read against, so a render does not change with the
 /// day it was made.
 const REPO_BLAME_NOW: i64 = 1_796_600_000;
+/// The search list the search scenes show: sample matches of a query, as a finished run of
+/// `files` files would have found them. The scenes are drawn from this rather than from a scan of
+/// the repository the screenshot is taken in, so the picture does not depend on it.
+fn finished_search(mut search: SearchView, files: usize) -> SearchView {
+    let matches = [
+        (
+            "crates/glintdiff-core/src/workspace_view.rs",
+            303u32,
+            5usize,
+            16usize,
+            "impl SourceDiffGutter {",
+            false,
+        ),
+        (
+            "crates/glintdiff-gui/src/lib.rs",
+            498u32,
+            30usize,
+            16usize,
+            "    pub source_gutter: Option<SourceDiffGutter>,",
+            false,
+        ),
+        (
+            "crates/glintdiff-tui/src/state.rs",
+            676u32,
+            30usize,
+            16usize,
+            "    pub source_gutter: Option<SourceDiffGutter>,",
+            false,
+        ),
+        (
+            "crates/glintdiff-core/src/worker.rs",
+            211u32,
+            50usize,
+            16usize,
+            "        gutter: Option<Box<crate::workspace_view::SourceDiffGutter>>,",
+            false,
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(path, line, column, length, line_text, is_definition)| SearchMatch {
+            path: path.to_string(),
+            line,
+            column,
+            length,
+            line_text: line_text.to_string(),
+            is_definition,
+        },
+    )
+    .collect();
+    let seq = search.seq;
+    let _ = search.apply(
+        seq,
+        SearchEvent::Batch {
+            matches,
+            scanned: files,
+            total: files,
+        },
+    );
+    let _ = search.apply(
+        seq,
+        SearchEvent::Finished {
+            scanned: files,
+            total: files,
+            capped: false,
+            files_cut: false,
+            listing_capped: false,
+            limited: false,
+            elapsed_ms: 42,
+        },
+    );
+    search
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut repo = PathBuf::from(".");
@@ -376,10 +454,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.focus = glintdiff_tui::FocusPane::Diff;
             model.status_message = None;
         }
-        "repo-view" | "repo-view-preview" => {
+        "repo-view" | "repo-view-preview" | "repo-search" | "repo-references" | "find-in-file"
+        | "tree-filters" => {
             model.enter_workspace_view(WorkspaceView::Repo);
             model.nav_scope = NavScope::AllFiles;
-            model.repo_files = ws.list_repo_files()?;
+            let listed = ws.list_repo_files()?;
+            model.repo_file_info =
+                glintdiff_core::workspace_view::RepoFileInfo::classify(listed.clone(), &ws.attrs);
+            model.repo_files = listed;
             model.repo_files_loaded = true;
             model.rebuild_nav_rows();
             // A changed source file shows the gutter; the preview scene shows a Markdown file
@@ -422,6 +504,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.focus = glintdiff_tui::FocusPane::Diff;
             if scene == "repo-view-preview" {
                 let _ = update(&mut model, Msg::TogglePreview);
+            }
+            if matches!(
+                scene.as_str(),
+                "repo-search" | "repo-references" | "find-in-file" | "tree-filters"
+            ) {
+                model.status_message = None;
+            }
+            if scene == "repo-search" {
+                model.open_repo_search();
+                model.search = Some(finished_search(
+                    SearchView::text(1, SearchQuery::new("SourceDiffGutter")),
+                    312,
+                ));
+            }
+            if scene == "repo-references" {
+                model.overlay = glintdiff_tui::state::Overlay::References;
+                model.search = Some(finished_search(
+                    SearchView::references(
+                        1,
+                        "SourceDiffGutter",
+                        Some(glintdiff_core::ast::AstLanguage::Rust),
+                    ),
+                    312,
+                ));
+            }
+            if scene == "find-in-file" {
+                let _ = update(&mut model, Msg::OpenFindInFile);
+                if let Some(find) = &mut model.find {
+                    find.query.text = "resolve".to_string();
+                }
+                model.recompute_find(true);
+            }
+            if scene == "tree-filters" {
+                model.tree_filters.path = "workspace".to_string();
+                model.tree_filters.language = Some("Rust".to_string());
+                model.tree_filter_row = glintdiff_tui::state::TreeFilterRow::Language;
+                model.rebuild_nav_rows();
+                model.overlay = glintdiff_tui::state::Overlay::TreeFilters;
             }
             model.status_message = None;
         }

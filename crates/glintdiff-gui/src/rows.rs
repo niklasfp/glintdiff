@@ -26,6 +26,7 @@ use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::{FlatTreeRow, flatten_directory_tree};
 use glintdiff_core::providers::PrReviewThread;
 use glintdiff_core::review_threads::{PlacedThread, ThreadPlace};
+use glintdiff_core::search::SearchMatch;
 use glintdiff_core::store::{AnchorKind, DerivedStatus, DiffSide, ReviewComment};
 use glintdiff_core::workspace_view::{TreeBadge, WorkspaceView};
 use glintdiff_core::{FocusedFileView, ReviewedFileEntry};
@@ -1041,6 +1042,35 @@ type NavKey = (
     usize,
 );
 type PaletteKey = (String, String, usize, u64, u64, u64);
+/// The run and the number of matches its list holds.
+type SearchKey = (u64, usize);
+
+/// The key of a search result's row: what the match is, never where it is in the list, so a
+/// row keeps its key when a match arrives above it.
+pub fn search_result_key(found: &SearchMatch) -> String {
+    format!(
+        "search-result-{}:{}:{}",
+        found.path, found.line, found.column
+    )
+}
+
+/// The rows of the search and references list, by their keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchRows {
+    keys: Vec<String>,
+}
+
+impl SearchRows {
+    pub fn build(results: &[SearchMatch]) -> Self {
+        Self {
+            keys: results.iter().map(search_result_key).collect(),
+        }
+    }
+
+    pub fn key(&self, row: usize) -> Option<&str> {
+        self.keys.get(row).map(String::as_str)
+    }
+}
 
 /// The row models of the application state, each kept until its data changes.
 #[derive(Default)]
@@ -1056,6 +1086,7 @@ pub struct RowCache {
     source: Slot<u64, SourceLines>,
     nav: Slot<NavKey, NavRows>,
     palette: Slot<PaletteKey, PaletteRows>,
+    search: Slot<SearchKey, SearchRows>,
     /// The navigator rows in view, as last reported by the list.
     nav_in_view: Range<usize>,
     /// The rows of the main pane in view, as last reported by its list.
@@ -1162,6 +1193,9 @@ impl AppState {
     /// updated. A row reads what it shows from `entries` when it is drawn, so a change that
     /// neither adds, removes nor moves a row needs no call.
     pub fn nav_rows_changed(&mut self) {
+        // What the tree shows is worked out here, when the listing or a filter changes, and
+        // not by every frame that draws its header.
+        self.refresh_repo_files_shown();
         self.rows.nav_rev += 1;
     }
 
@@ -1312,9 +1346,16 @@ impl AppState {
             key,
             &self.rows.builds,
             || {
+                // The tree shows the files Repo View's filters leave; Review View's All Files
+                // list is the whole repository.
+                let repo_files = if self.view() == WorkspaceView::Repo {
+                    self.repo_files_shown.as_slice()
+                } else {
+                    self.repo_files.as_slice()
+                };
                 NavRows::build(&NavInputs {
                     entries: &self.entries,
-                    repo_files: &self.repo_files,
+                    repo_files,
                     view: self.view(),
                     scope: self.nav_scope,
                     mode: self.nav_mode,
@@ -1358,6 +1399,18 @@ impl AppState {
     /// The entries the palette's query matches and their rows.
     pub fn palette_rows(&self) -> Rc<PaletteRows> {
         self.palette_rows_versioned().0
+    }
+
+    /// The rows of the search or references list, with the number that changes when they do.
+    pub fn search_rows_versioned(&self) -> Option<(Rc<SearchRows>, u64)> {
+        let search = self.search.as_ref()?;
+        let key = (search.seq, search.results.len());
+        Some(self.rows.search.get(
+            key,
+            &self.rows.builds,
+            || SearchRows::build(&search.results),
+            |held, fresh| held == fresh,
+        ))
     }
 
     /// The navigator list reports which of its rows are in view.

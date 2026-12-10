@@ -31,7 +31,7 @@ use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::crash::CrashNotice;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::pull_request::{OpenedPullRequest, PullRequestOpening};
-use glintdiff_core::store::EditOutcome;
+use glintdiff_core::store::{DiffSide, EditOutcome};
 use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_core::watch::DirtyWatcher;
 
@@ -858,6 +858,17 @@ fn event_loop(
             }
         }
 
+        // 1b2. The repository search on its way, on threads of its own.
+        for (seq, event) in worker.poll_search() {
+            let effects = update(model, Msg::SearchEvent { seq, event });
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
         // 1c. The Review Queue's runs and the search for a row's clone.
         for queue_msg in queue_runs.poll() {
             let effects = update(model, Msg::Queue(queue_msg));
@@ -924,6 +935,7 @@ fn event_loop(
             || model.changes_loading
             || model.blame.loading
             || model.preview.in_flight > 0
+            || worker.searching()
             || debounce_until.is_some();
         if let Some(msg) = next_input(
             terminal,
@@ -1293,6 +1305,17 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
     if model.overlay == Overlay::None && key.code == KeyCode::Char('\\') {
         return Some(Msg::ToggleWorkspaceView);
     }
+    // The `g` chord's find keys: `g/` searches the repository, `gf` finds in the file,
+    // `gr` the textual references of the symbol, `gF` filters the file tree.
+    if model.overlay == Overlay::None && model.pending_g {
+        match key.code {
+            KeyCode::Char('/') => return Some(Msg::OpenRepoSearch),
+            KeyCode::Char('f') => return Some(Msg::OpenFindInFile),
+            KeyCode::Char('r') => return Some(Msg::OpenReferences),
+            KeyCode::Char('F') => return Some(Msg::OpenTreeFilters),
+            _ => {}
+        }
+    }
     // `H` cycles the filter of the Comments tab, and means nothing while that tab is hidden.
     if key.code == KeyCode::Char('H')
         && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
@@ -1307,6 +1330,17 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
 
 /// Maps a raw `crossterm` key press into an MVU `Msg`.
 pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Option<Msg> {
+    // The two query settings of search and find: `Alt-r` regular expression, `Alt-c`
+    // matching case.
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(overlay, Overlay::RepositorySearch | Overlay::FindInFile)
+    {
+        return match key.code {
+            KeyCode::Char('r') => Some(Msg::ToggleSearchRegex),
+            KeyCode::Char('c') => Some(Msg::ToggleSearchCase),
+            _ => None,
+        };
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
             KeyCode::Char('c') => Some(Msg::Quit),
@@ -1354,7 +1388,7 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
                 _ => None,
             };
         }
-        Overlay::ModeSwitcher { .. } | Overlay::ThemePicker { .. } | Overlay::Help => {
+        Overlay::ModeSwitcher { .. } | Overlay::ThemePicker { .. } => {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
                 KeyCode::Char('?') => Some(Msg::ToggleHelp),
@@ -1384,9 +1418,61 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
                 _ => None,
             };
         }
+        Overlay::Help { .. } => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Char('?') => Some(Msg::ToggleHelp),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Down | KeyCode::Char('j') => Some(Msg::MoveDown),
+                KeyCode::Up | KeyCode::Char('k') => Some(Msg::MoveUp),
+                KeyCode::PageDown => Some(Msg::HalfPageDown(half_page * 2)),
+                KeyCode::PageUp => Some(Msg::HalfPageUp(half_page * 2)),
+                KeyCode::Home | KeyCode::Char('g') => Some(Msg::JumpTop),
+                KeyCode::End | KeyCode::Char('G') => Some(Msg::JumpBottom),
+                _ => None,
+            };
+        }
         Overlay::CrashReport { .. } => return crate::crash_view::map_key(key, half_page),
         // Its keys depend on the panel's state: `map_key` routes them.
         Overlay::ReviewQueue => return None,
+        Overlay::RepositorySearch | Overlay::FindInFile => {
+            return match key.code {
+                KeyCode::Esc => Some(Msg::OverlayCancel),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Backspace => Some(Msg::OverlayBackspace),
+                KeyCode::Tab => Some(Msg::OverlayTab),
+                KeyCode::BackTab => Some(Msg::OverlayBackTab),
+                KeyCode::Down => Some(Msg::MoveDown),
+                KeyCode::Up => Some(Msg::MoveUp),
+                KeyCode::Char(c) => Some(Msg::OverlayChar(c)),
+                _ => None,
+            };
+        }
+        Overlay::References => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => Some(Msg::MoveDown),
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => Some(Msg::MoveUp),
+                _ => None,
+            };
+        }
+        Overlay::TreeFilters => {
+            // The letters are the path filter's: the rows move with `Tab` and the arrows, and
+            // the language with the left and right keys.
+            return match key.code {
+                KeyCode::Esc | KeyCode::Enter => Some(Msg::OverlayCancel),
+                KeyCode::Down => Some(Msg::MoveDown),
+                KeyCode::Up => Some(Msg::MoveUp),
+                KeyCode::Left => Some(Msg::MoveLeft),
+                KeyCode::Right => Some(Msg::MoveRight),
+                KeyCode::Tab => Some(Msg::OverlayTab),
+                KeyCode::BackTab => Some(Msg::OverlayBackTab),
+                KeyCode::Backspace => Some(Msg::OverlayBackspace),
+                KeyCode::Char(c) => Some(Msg::OverlayChar(c)),
+                _ => None,
+            };
+        }
         Overlay::DefinitionPicker { .. } | Overlay::DefinitionPeek { .. } => {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
@@ -1558,6 +1644,15 @@ fn execute_effects(
             }
             Effect::CancelOpenPullRequest => worker.cancel_pull_request(),
             Effect::ListWorktrees { seq } => worker.send(WorkerReq::ListWorktrees { seq }),
+            Effect::StartSearch { seq, request } => worker.start_search(
+                workspace.git.clone(),
+                workspace.context.clone(),
+                model.target.clone(),
+                DiffSide::New,
+                request,
+                seq,
+            ),
+            Effect::CancelSearch => worker.cancel_search(),
             Effect::SwitchReview {
                 target,
                 notice,

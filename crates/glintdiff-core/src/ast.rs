@@ -223,6 +223,24 @@ pub enum AstLanguage {
 }
 
 impl AstLanguage {
+    /// The language's name as a reader knows it, for a filter chip in Repo View's tree.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::TypeScript => "TypeScript",
+            Self::Tsx => "TSX",
+            Self::JavaScript => "JavaScript",
+            Self::Python => "Python",
+            Self::Go => "Go",
+            Self::C => "C",
+            Self::Cpp => "C++",
+            Self::Java => "Java",
+            Self::CSharp => "C#",
+            Self::Ruby => "Ruby",
+            Self::Bash => "Bash",
+        }
+    }
+
     /// Detects the `tree-sitter` language from a file's name or extension.
     ///
     /// A name with no extension (or a dotfile, whose name starts with the dot) is matched by

@@ -47,6 +47,7 @@ pub mod references;
 pub mod refs;
 pub mod review_queue;
 pub mod review_threads;
+pub mod search;
 pub mod settings_changes;
 pub mod stats_fill;
 pub mod store;
