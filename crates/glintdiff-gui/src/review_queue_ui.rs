@@ -30,7 +30,6 @@
 //!
 //! [`ReviewQueueConfig::usable_views`]: glintdiff_core::config::ReviewQueueConfig::usable_views
 
-use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -49,14 +48,14 @@ use glintdiff_core::review_queue::text::{
 };
 
 use glintdiff_core::review_queue::view_settings::{
-    EDIT_VIEWS, QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, ViewForm, save_views,
+    QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, ViewForm, combined_query, save_views,
 };
 use glintdiff_core::review_queue::{
     AccountStatus, QueueItemKey, QueueRow, QueueView, ReviewQueue, SnoozeChanges, SnoozeUntil,
     Snoozes,
 };
 use glintdiff_core::worker::WorkerNotify;
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::AppState;
@@ -64,37 +63,39 @@ use crate::queue_page_ui::QueuePage;
 use crate::start_ui::StartRow;
 use crate::theme::GuiTheme;
 
-/// Rune key of the Review Queue section on Home.
+/// Rune key of Home's Suggested reviews card.
 pub const QUEUE_SECTION_KEY: &str = "start-queue";
+/// Rune key of the name of the view (and the filter) Suggested reviews come from.
+pub const QUEUE_HOME_VIEW_KEY: &str = "start-queue-home-view";
+/// Rune key of the line under Suggested reviews that says how many more the view has.
+pub const QUEUE_HOME_MORE_KEY: &str = "start-queue-more";
 /// Rune key of the card Home shows while the queue is off.
 pub const QUEUE_OFF_KEY: &str = "start-queue-off";
 /// Rune key of the card's button that turns the queue on.
 pub const QUEUE_TURN_ON_KEY: &str = "start-queue-turn-on";
 /// Rune key of the button that opens the Review Queue page.
 pub const QUEUE_OPEN_PAGE_KEY: &str = "start-queue-open-page";
-/// Rune key of the filter line's text field.
-pub const QUEUE_FILTER_KEY: &str = "start-queue-filter";
-/// Rune key of the button that saves the chosen view and the filter as a view.
-pub const QUEUE_SAVE_VIEW_KEY: &str = "start-queue-save-view";
-/// Rune key of the button that shows the views in Settings.
-pub const QUEUE_EDIT_VIEWS_KEY: &str = "start-queue-edit-views";
+/// Rune key of the page's filter line's text field.
+pub const QUEUE_FILTER_KEY: &str = "queue-page-filter";
+/// Rune key of the page's button that saves the chosen view and the filter as a view.
+pub const QUEUE_SAVE_VIEW_KEY: &str = "queue-page-save-view";
+/// Rune key of the page's button that shows the views in Settings.
+pub const QUEUE_EDIT_VIEWS_KEY: &str = "queue-page-edit-views";
 /// Rune key of the card that asks for the name of the view Save as view keeps.
-pub const QUEUE_SAVE_VIEW_CARD_KEY: &str = "start-queue-save-view-card";
+pub const QUEUE_SAVE_VIEW_CARD_KEY: &str = "queue-page-save-view-card";
 /// Rune key of the name input of that card.
-pub const QUEUE_SAVE_VIEW_NAME_KEY: &str = "start-queue-save-view-name";
+pub const QUEUE_SAVE_VIEW_NAME_KEY: &str = "queue-page-save-view-name";
 /// Rune key of what Save as view says about the filter line when it cannot start.
-pub const QUEUE_SAVE_VIEW_NOTICE_KEY: &str = "start-queue-save-view-notice";
+pub const QUEUE_SAVE_VIEW_NOTICE_KEY: &str = "queue-page-save-view-notice";
 /// Rune key of what the filter line says when what was typed does not parse.
-pub const QUEUE_FILTER_ERROR_KEY: &str = "start-queue-filter-error";
+pub const QUEUE_FILTER_ERROR_KEY: &str = "queue-page-filter-error";
 /// Rune key of the refresh button.
 pub const QUEUE_REFRESH_KEY: &str = "start-queue-refresh";
 /// Rune key of the status line.
 pub const QUEUE_STATUS_KEY: &str = "start-queue-status";
-/// Rune key of the scroll view the rows are in.
-pub const QUEUE_SCROLL_KEY: &str = "start-queue-scroll";
-/// Rune key of the list of rows, built by index.
+/// Rune key of Suggested reviews' rows.
 pub const QUEUE_ROWS_KEY: &str = "start-queue-rows";
-/// Rune key of what the section says in place of rows.
+/// Rune key of what Suggested reviews say in place of rows.
 pub const QUEUE_EMPTY_KEY: &str = "start-queue-empty";
 /// Rune key of the question how long to snooze a row.
 pub const QUEUE_SNOOZE_KEY: &str = "start-queue-snooze";
@@ -105,13 +106,11 @@ pub const QUEUE_SNOOZE_TOMORROW_KEY: &str = "start-queue-snooze-tomorrow";
 /// Rune key of the question's Cancel.
 pub const QUEUE_SNOOZE_CANCEL_KEY: &str = "start-queue-snooze-cancel";
 
-/// How many rows the list shows before it scrolls.
-const VISIBLE_ROWS: usize = 6;
+/// How many rows Home's Suggested reviews show at most; the page shows them all.
+pub const HOME_ROWS: usize = 5;
 
-/// Rune key of the tab of the view at `index`.
-pub fn queue_view_key(index: usize) -> String {
-    format!("start-queue-view-{index}")
-}
+/// What the button that opens the page says.
+pub const OPEN_QUEUE_PAGE: &str = "Open Review Queue ›";
 
 /// Rune key of the sentence of the account error at `index`.
 pub fn queue_error_key(index: usize) -> String {
@@ -168,6 +167,21 @@ pub struct OpenedFrom {
     /// The review it was opened as, and the repository it was fetched in.
     pub review: PullRequestKey,
     pub clone: PathBuf,
+    /// It was opened from Home's Suggested reviews: the next row is the next of those, under
+    /// their filter, not under the page's filter line.
+    pub home: bool,
+}
+
+/// Where a row of the Review Queue was opened from, which says the view "Next in Review
+/// Queue" goes on in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowOrigin {
+    /// The Review Queue page, or "Next in Review Queue" going on from one of its rows.
+    Page,
+    /// Home's Suggested reviews, or the next of them.
+    Home,
+    /// A suggestion of the "Open pull request" prompt, which come from the first view.
+    Prompt,
 }
 
 /// Ordered file operations executed by the single background queue persistence thread so
@@ -328,6 +342,8 @@ pub struct QueueUi {
     pub(crate) snooze: Option<PendingSnooze>,
     /// The row being opened from the queue, and the name of the view it is opened from.
     pub(crate) opening: Option<(String, QueueItemKey)>,
+    /// The row being opened came from Home's Suggested reviews.
+    pub(crate) opening_home: bool,
     /// The row last opened from the queue.
     pub(crate) opened: Option<OpenedFrom>,
     pub(crate) queue: ReviewQueue,
@@ -364,6 +380,22 @@ pub struct QueueUi {
     pub(crate) counts: Vec<Option<usize>>,
     /// The accounts of the chosen view as its header says; worked out with the rows.
     pub(crate) accounts: Vec<AccountStatus>,
+    /// Home's Suggested reviews: the view they come from (`[review_queue] home_view`), as its
+    /// place among the views.
+    pub(crate) home_view: usize,
+    /// The filter over them (`[review_queue] home_filter`), when it can be read.
+    home_filter: Option<ViewQuery>,
+    /// Their rows, the first [`HOME_ROWS`] of the view under that filter; worked out with the
+    /// rows of the chosen view.
+    pub(crate) home: Vec<ShownRow>,
+    /// How many rows the view has under that filter, all of them, once it was listed.
+    pub(crate) home_count: Option<usize>,
+    /// How many of those are known to have moved on at their host since they were last
+    /// opened here. The page that figure opens (`local:changed`) also lists, marked, the
+    /// rows it cannot tell about yet.
+    pub(crate) home_changed: usize,
+    /// The accounts of that view, as Home's summary says.
+    pub(crate) home_accounts: Vec<AccountStatus>,
     /// A refresh was asked for before the snapshot was read: it is forced once it has been.
     pending_force: bool,
     /// The rows of the first view that the "Open pull request" prompt suggests.
@@ -415,6 +447,26 @@ impl QueueUi {
 
     pub(crate) fn chosen(&self) -> Option<&ViewQuery> {
         self.views.get(self.view_index()).map(|(_, query)| query)
+    }
+
+    /// The rows of Home's Suggested reviews, at most [`HOME_ROWS`].
+    pub fn home_rows(&self) -> &[ShownRow] {
+        &self.home
+    }
+
+    /// The view Home's Suggested reviews come from, as its place among the views.
+    pub fn home_view_index(&self) -> usize {
+        self.home_view.min(self.views.len().saturating_sub(1))
+    }
+
+    /// The view Home's Suggested reviews come from, with its query.
+    pub(crate) fn home_view(&self) -> Option<&(QueueView, ViewQuery)> {
+        self.views.get(self.home_view_index())
+    }
+
+    /// The filter over Home's Suggested reviews.
+    pub(crate) fn home_filter(&self) -> Option<&ViewQuery> {
+        self.home_filter.as_ref()
     }
 }
 
@@ -498,6 +550,9 @@ impl AppState {
     fn sync_queue_views_returning_dropped(&mut self) -> bool {
         let views = self.app_config.review_queue.usable_views();
         if views == self.queue.views {
+            if self.sync_home_suggestions() {
+                self.queue_rows_changed();
+            }
             return false;
         }
         let keep: Vec<&ViewQuery> = views.iter().map(|(_, query)| query).collect();
@@ -520,8 +575,23 @@ impl AppState {
         if now_chosen != chosen.as_ref() {
             self.queue_page_view_changing();
         }
+        self.sync_home_suggestions();
         self.queue_rows_changed();
         dropped
+    }
+
+    /// Reads which view and filter Home's Suggested reviews show from the settings again.
+    /// Returns whether either changed.
+    fn sync_home_suggestions(&mut self) -> bool {
+        let config = &self.app_config.review_queue;
+        let view = config.home_view_index(&self.queue.views);
+        let filter = config.home_filter_query();
+        if view == self.queue.home_view && filter == self.queue.home_filter {
+            return false;
+        }
+        self.queue.home_view = view;
+        self.queue.home_filter = filter;
+        true
     }
 
     /// Attaches the window waker to runs and the file writer that started before `setup`.
@@ -654,12 +724,13 @@ impl AppState {
         }
     }
 
-    /// Asks for what the chosen view needs: when it is stale, or always with `force`.
+    /// Asks for what the view on screen needs (the page's chosen view, or the view of Home's
+    /// Suggested reviews): when it is stale, or always with `force`.
     pub(crate) fn refresh_review_queue_view(&mut self, force: bool) {
         if !self.review_queue_enabled() || self.queue.providers.is_none() || !self.queue.loaded {
             return;
         }
-        let Some(view) = self.queue.chosen().cloned() else {
+        let Some(view) = self.queue_view_on_screen().cloned() else {
             return;
         };
         if force && matches!(view.source(), Ok(Source::Held)) {
@@ -1036,6 +1107,24 @@ impl AppState {
         self.refresh_review_queue_view(false);
     }
 
+    /// The line under Suggested reviews' rows and the figures of Home's summary: the page, on the view they come from, with their filter in the filter
+    /// line and `extra` (a term such as `local:changed`) after it, so the page lists what Home
+    /// counted.
+    pub fn open_home_view_on_page(&mut self, extra: Option<&str>) {
+        if self.review_queue_enabled() && !self.queue.views.is_empty() {
+            let home_filter = if self.queue.home_filter().is_some() {
+                self.app_config.review_queue.home_filter.trim().to_string()
+            } else {
+                String::new()
+            };
+            let filter = combined_query(&home_filter, extra.unwrap_or_default());
+            let index = self.queue.home_view_index();
+            self.choose_review_queue_view(index, true);
+            self.set_review_queue_filter(&filter);
+        }
+        self.open_review_queue_page();
+    }
+
     /// `[` and `]`: the view before or after the chosen one, wrapping around.
     pub fn step_review_queue_view(&mut self, forward: bool) {
         let count = self.queue.views.len();
@@ -1089,7 +1178,8 @@ impl AppState {
     ///
     /// The start page's cursor stays on what it was on: the same repository or action, or
     /// the same pull request wherever its row is now. A row that is gone leaves it on the
-    /// row that took its place, or on "Open pull request" when the view has no rows left.
+    /// row that took its place, or on the Review Queue button above Suggested reviews when
+    /// they have no rows left.
     pub(crate) fn queue_rows_changed(&mut self) {
         if self.queue.queue.expire_snoozes(self.clock.now()) {
             let _ = self.save_queue_snoozes();
@@ -1114,6 +1204,30 @@ impl AppState {
                 ui.accounts.clear();
             }
         }
+        match ui
+            .views
+            .get(ui.home_view.min(ui.views.len().saturating_sub(1)))
+        {
+            Some((_, view)) => {
+                let mut home = shown_rows(&ui.queue, view, ui.home_filter.as_ref());
+                ui.home_count = ui.queue.count(view, ui.home_filter.as_ref());
+                ui.home_changed = home
+                    .iter()
+                    .filter(|shown| {
+                        glintdiff_core::review_queue::changed_since_opened(&shown.row) == Some(true)
+                    })
+                    .count();
+                home.truncate(HOME_ROWS);
+                ui.home = home;
+                ui.home_accounts = ui.queue.accounts(view);
+            }
+            None => {
+                ui.home.clear();
+                ui.home_count = None;
+                ui.home_changed = 0;
+                ui.home_accounts.clear();
+            }
+        }
         self.restore_start_anchor(anchor);
         self.restore_queue_page_anchor(page_anchor);
     }
@@ -1121,7 +1235,7 @@ impl AppState {
     /// What the start page's cursor is on, in terms that outlast the rows moving.
     fn start_anchor(&self) -> StartAnchor {
         match self.start_cursor() {
-            StartRow::Queue(at) => match self.queue.shown.get(at) {
+            StartRow::Queue(at) => match self.queue.home.get(at) {
                 Some(shown) => StartAnchor::Queue {
                     key: shown.row.item.key.clone(),
                     at,
@@ -1138,7 +1252,9 @@ impl AppState {
         let has_queue_rows = rows.iter().any(|row| matches!(row, StartRow::Queue(_)));
         let nearest_queue_row = |at: usize| {
             if has_queue_rows {
-                StartRow::Queue(at.min(self.queue.shown.len().saturating_sub(1)))
+                StartRow::Queue(at.min(self.queue.home.len().saturating_sub(1)))
+            } else if rows.contains(&StartRow::ReviewQueue) {
+                StartRow::ReviewQueue
             } else {
                 StartRow::OpenPullRequest
             }
@@ -1146,7 +1262,7 @@ impl AppState {
         let row = match anchor {
             StartAnchor::Queue { key, at } => self
                 .queue
-                .shown
+                .home
                 .iter()
                 .position(|shown| shown.row.item.key == key)
                 .filter(|_| has_queue_rows)
@@ -1163,23 +1279,31 @@ impl AppState {
 
     // ----- Opening a row ------------------------------------------------------------------
 
-    /// Opens the pull request of a row the way "Open pull request" opens `owner/repo#N`: the
-    /// clone that has its repository as a remote is opened and the pull request fetched
-    /// there. With no clone the prompt offers "Choose its folder…".
+    /// Opens the pull request of a row of the Review Queue page the way "Open pull request"
+    /// opens `owner/repo#N`: the clone that has its repository as a remote is opened and the
+    /// pull request fetched there. With no clone the prompt offers "Choose its folder…".
     pub fn open_review_queue_row(&mut self, key: &QueueItemKey) {
+        self.open_review_queue_row_from(key, RowOrigin::Page);
+    }
+
+    /// [`Self::open_review_queue_row`] for a row of `origin`, which is what "Next in Review
+    /// Queue" goes on in: a row of the page in its chosen view (the first view when the row
+    /// is not among its rows), one of Home's Suggested reviews in their view, and a
+    /// suggestion of the "Open pull request" prompt in the first view.
+    pub(crate) fn open_review_queue_row_from(&mut self, key: &QueueItemKey, origin: RowOrigin) {
         if self.open_pull_request_is_busy() {
             return;
         }
-        // A row of the chosen view goes on in that view; a suggestion is of the first.
-        let view = if self
+        let in_page = self
             .queue
             .shown
             .iter()
-            .any(|shown| shown.row.item.key == *key)
-        {
-            self.queue.views.get(self.queue.view_index())
-        } else {
-            self.queue.views.first()
+            .any(|shown| shown.row.item.key == *key);
+        let from_home = origin == RowOrigin::Home;
+        let view = match origin {
+            RowOrigin::Home => self.queue.home_view(),
+            RowOrigin::Page if in_page => self.queue.views.get(self.queue.view_index()),
+            RowOrigin::Page | RowOrigin::Prompt => self.queue.views.first(),
         }
         .map(|(view, _)| view.name.clone())
         .unwrap_or_default();
@@ -1195,12 +1319,14 @@ impl AppState {
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
         self.queue.opening = Some((view, key.clone()));
+        self.queue.opening_home = from_home;
         self.find_repository_for(reference);
     }
 
     /// A pull request was fetched for review: when it is the row being opened from the queue,
     /// it is what "Next in Review Queue" goes on from.
     pub(crate) fn queue_pull_request_fetched(&mut self, review: &PullRequestKey) {
+        let home = std::mem::take(&mut self.queue.opening_home);
         let Some((view, key)) = self.queue.opening.take() else {
             return;
         };
@@ -1210,6 +1336,7 @@ impl AppState {
                 key,
                 review: review.clone(),
                 clone: self.config.repo_path.clone(),
+                home,
             });
         }
     }
@@ -1217,6 +1344,7 @@ impl AppState {
     /// Opening a pull request ended without a review: no row of the queue is being opened.
     pub(crate) fn queue_opening_ended(&mut self) {
         self.queue.opening = None;
+        self.queue.opening_home = false;
     }
 
     /// No clone of `reference` was found here: when it is the row being opened from the
@@ -1284,6 +1412,16 @@ impl AppState {
                 return;
             }
         }
+        // After a suggestion, and on Home before anything was opened from the queue, it goes
+        // on in Home's Suggested reviews.
+        let on_home = self.queue.opened.is_none()
+            && !self.queue.page.open
+            && self.shows_start_page()
+            && self.shows_suggested_reviews();
+        if on_home || self.queue.opened.as_ref().is_some_and(|opened| opened.home) {
+            self.next_in_home_suggestions();
+            return;
+        }
         if let Some(opened) = &self.queue.opened {
             let Some(index) = self.resolve_opened_view() else {
                 self.status_message = Some(format!(
@@ -1320,14 +1458,60 @@ impl AppState {
             return;
         };
         self.status_message = Some(next_sentence(&view.name, &next));
-        if let Some(at) = self.queue.shown.iter().position(|r| r.row.item.key == next) {
-            if self.queue.page.open {
-                self.select_queue_page_row_in_view(at);
-            } else if self.shows_start_page() {
-                self.set_start_cursor(StartRow::Queue(at));
-            }
+        if self.queue.page.open
+            && let Some(at) = self.queue.shown.iter().position(|r| r.row.item.key == next)
+        {
+            self.select_queue_page_row_in_view(at);
         }
-        self.open_review_queue_row(&next);
+        self.open_review_queue_row_from(&next, RowOrigin::Page);
+    }
+
+    /// "Next in Review Queue" after a row opened from Home's Suggested reviews: the next row
+    /// of their view under their filter, which the page's choice of view and filter line
+    /// leave alone.
+    fn next_in_home_suggestions(&mut self) {
+        let opened = self
+            .queue
+            .opened
+            .as_ref()
+            .map(|opened| (opened.view.clone(), opened.key.clone()));
+        let Some((view, query)) = self.queue.home_view() else {
+            self.status_message = Some("The Review Queue has no view to go on in.".to_string());
+            return;
+        };
+        if let Some((opened_view, _)) = &opened
+            && view.name.trim() != opened_view.trim()
+        {
+            self.status_message = Some(format!(
+                "Home's suggestions no longer come from the view {}.",
+                one_line(opened_view)
+            ));
+            return;
+        }
+        let (name, query) = (view.name.clone(), query.clone());
+        if self.queue.queue.expire_snoozes(self.clock.now()) {
+            let _ = self.save_queue_snoozes();
+            self.queue_rows_changed();
+        }
+        let after = opened.map(|(_, key)| key);
+        let next = self
+            .queue
+            .queue
+            .next_after(&query, self.queue.home_filter.as_ref(), after.as_ref())
+            .map(|row| row.item.key.clone());
+        let Some(next) = next else {
+            self.status_message = Some(nothing_next_sentence(&name, after.as_ref()));
+            return;
+        };
+        self.status_message = Some(next_sentence(&name, &next));
+        if self.shows_start_page()
+            && !self.queue.page.open
+            && self.shows_suggested_reviews()
+            && let Some(at) = self.queue.home.iter().position(|r| r.row.item.key == next)
+        {
+            self.set_start_cursor(StartRow::Queue(at));
+        }
+        self.open_review_queue_row_from(&next, RowOrigin::Home);
     }
 
     // ----- Snoozing -----------------------------------------------------------------------
@@ -1338,6 +1522,7 @@ impl AppState {
             .queue
             .shown
             .iter()
+            .chain(&self.queue.home)
             .any(|shown| shown.row.item.key == *key)
         {
             return;
@@ -1392,7 +1577,29 @@ impl AppState {
 
     /// The row the start page's cursor is on, when it is on one of the queue.
     pub(crate) fn queue_row_at(&self, index: usize) -> Option<&ShownRow> {
-        self.queue.shown.get(index)
+        self.queue.home.get(index)
+    }
+
+    /// Whether Home's Suggested reviews list snoozed rows: their view or their filter asks
+    /// for them.
+    pub(crate) fn home_shows_snoozed(&self) -> bool {
+        self.queue
+            .home_view()
+            .is_some_and(|(_, query)| query.shows_snoozed())
+            || self
+                .queue
+                .home_filter()
+                .is_some_and(ViewQuery::shows_snoozed)
+    }
+
+    /// The view the queue on screen shows: the page's chosen view while the page shows, else
+    /// the view of Home's Suggested reviews.
+    pub(crate) fn queue_view_on_screen(&self) -> Option<&ViewQuery> {
+        if self.queue.page.open {
+            self.queue.chosen()
+        } else {
+            self.queue.home_view().map(|(_, query)| query)
+        }
     }
 
     // ----- The "Open pull request" prompt -------------------------------------------------
@@ -1626,6 +1833,11 @@ impl AppState {
         fill: impl FnOnce(&mut ReviewQueue),
     ) {
         self.app_config.review_queue.enabled = enabled;
+        // Suggested reviews as they start, whatever the settings of whoever renders.
+        let queue_config = &mut self.app_config.review_queue;
+        queue_config.home_suggestions = true;
+        queue_config.home_view.clear();
+        queue_config.home_filter.clear();
         self.queue = QueueUi::default();
         self.sync_queue_views();
         self.queue.loaded = true;
@@ -1668,10 +1880,26 @@ fn shown_rows(queue: &ReviewQueue, view: &ViewQuery, filter: Option<&ViewQuery>)
 
 // ----- Layout --------------------------------------------------------------------------------
 
-/// The height of a row: two lines and their padding. Every row has it, with or without its
-/// second line, so no row moves when what it says arrives.
+/// The height of a row of the page: two lines and their padding. Every row has it, with or
+/// without its second line, so no row moves when what it says arrives.
 pub(crate) fn row_height(theme: &GuiTheme) -> f32 {
     theme.fonts.ui.line_height + theme.fonts.small.line_height + 2.0 * 6.0 + 2.0
+}
+
+/// The height of a row of Suggested reviews: the page's, with the line of facts it has
+/// apart.
+pub(crate) fn home_row_height(theme: &GuiTheme) -> f32 {
+    row_height(theme) + facts_line_height(theme) + 2.0
+}
+
+/// The height of the line of facts of a row of Suggested reviews, which mixes small and
+/// small code text.
+fn facts_line_height(theme: &GuiTheme) -> f32 {
+    theme
+        .fonts
+        .small
+        .line_height
+        .max(theme.fonts.mono_small.line_height)
 }
 
 /// The card Home shows while the queue is off.
@@ -1730,61 +1958,36 @@ pub fn render_queue_off(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
 }
 
-/// The Review Queue section: the view tabs, the filter line, the status, and the rows.
-pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, kit: &Kit) -> El {
+/// Home's Suggested reviews: the first rows of the view `[review_queue] home_view` names
+/// under `home_filter`, with the button that opens the whole queue on its page there.
+/// Choosing a view and filtering the rows happen on the page.
+pub fn render_suggested_reviews(s: &AppState, cursor: StartRow, theme: &GuiTheme, kit: &Kit) -> El {
     let ui = &s.queue;
-    let view = ui.chosen();
+    let view_name = ui
+        .home_view()
+        .map(|(view, _)| clipped_line(&view.name, 40))
+        .unwrap_or_default();
 
-    // The heading, the account, the status line and the refresh button.
     let mut heading = row().w_full().gap(8.0).center_y().child(
-        text("REVIEW QUEUE")
+        text("SUGGESTED REVIEWS")
             .font(theme.section_heading(kit))
             .color(theme.muted),
     );
-    let accounts = &ui.accounts;
-    let logins: Vec<String> = accounts
-        .iter()
-        .filter_map(|account| account.login.as_deref())
-        .map(|login| format!("@{}", one_line(login)))
-        .collect();
-    if !logins.is_empty() {
-        heading = heading.child(
-            text(logins.join(" · "))
-                .font(theme.small(kit))
-                .color(theme.ink_secondary),
-        );
-    }
-    let status = view
-        .map(|view| ui.queue.status_line(view, &s.clock))
-        .unwrap_or_default();
-    heading = heading.child(el().grow(1.0));
-    // The run on its way: what it asks, and how many rows it has enriched.
-    if let Some(activity) = ui.queue.activity() {
-        heading = heading.child(crate::activity_ui::indicator(
-            crate::activity_ui::QUEUE_ACTIVITY_KEY,
-            &activity,
-            0,
-            theme,
-            kit,
-        ));
+    let mut from = view_name.clone();
+    let filter = s.app_config.review_queue.home_filter.trim();
+    if ui.home_filter().is_some() {
+        from = format!("{from} · {}", clipped_line(filter, 40));
     }
     heading = heading
         .child(
-            text(status)
-                .key(QUEUE_STATUS_KEY)
+            text(from)
+                .key(QUEUE_HOME_VIEW_KEY)
                 .truncate()
                 .min_w(0.0)
                 .font(theme.small(kit))
-                .color(theme.muted),
+                .color(theme.ink_secondary),
         )
-        .child(queue_button(
-            QUEUE_OPEN_PAGE_KEY,
-            "Open page",
-            "The Review Queue on the whole window, with the details of a pull request (Q)",
-            theme,
-            kit,
-            |st| st.open_review_queue_page(),
-        ))
+        .child(el().grow(1.0))
         .child(
             row()
                 .key(QUEUE_REFRESH_KEY)
@@ -1794,132 +1997,28 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
                 .px(8.0)
                 .py(3.0)
                 .radius(5.0)
-                .fill(theme.panel)
+                .fill(theme.bg)
+                .border(1.0, theme.border_subtle)
                 .on_press(|st: &mut AppState| st.refresh_review_queue())
-                .child(text("↻ Refresh").font(theme.small(kit)).color(theme.muted)),
-        );
+                .child(text("↻").font(theme.small(kit)).color(theme.muted)),
+        )
+        .child(queue_button(
+            QUEUE_OPEN_PAGE_KEY,
+            OPEN_QUEUE_PAGE,
+            "The whole Review Queue, with the details of a pull request (Q)",
+            theme,
+            kit,
+            // The page as it was left, as Home's Review Queue action opens it; the line under
+            // the rows and the figures open it on what they count.
+            |st| st.open_review_queue_page(),
+        ));
 
-    // The view tabs, each with its count once its listing was fetched.
-    let mut tabs = row().key("start-queue-views").w_full().gap(6.0).flex_wrap();
-    let chosen = ui.view_index();
-    for (index, (queue_view, _)) in ui.views.iter().enumerate() {
-        let on = index == chosen;
-        let count = ui.counts.get(index).copied().flatten();
-        let name = clipped_line(&queue_view.name, 40);
-        let label = match count {
-            Some(count) => format!("{name} {count}"),
-            None => name.clone(),
-        };
-        tabs = tabs.child(
-            row()
-                .key(queue_view_key(index))
-                .role("tab")
-                .label(label.clone())
-                .checked(on)
-                .help(if on {
-                    "The view shown ([ and ] change it)".to_string()
-                } else {
-                    format!("Show {name} ([ and ] change the view)")
-                })
-                .px(9.0)
-                .py(3.0)
-                .gap(6.0)
-                .radius(5.0)
-                .center_y()
-                .fill(if on { theme.selected_bg } else { theme.panel })
-                .border(
-                    1.0,
-                    if on {
-                        theme.accent
-                    } else {
-                        theme.border_subtle
-                    },
-                )
-                .on_press(move |st: &mut AppState| st.select_review_queue_view(index))
-                .child(text(name).font(theme.small(kit)).color(if on {
-                    theme.accent
-                } else {
-                    theme.ink
-                }))
-                .child(
-                    text(count.map(|count| count.to_string()).unwrap_or_default())
-                        .font(theme.mono_small(kit))
-                        .color(theme.muted),
-                ),
-        );
-    }
-
-    let filter = TextInput::new(&ui.filter)
-        .label("Filter the Review Queue")
-        .placeholder("Filter: words, author:, repo:, ci:failing, threads:unresolved… (f)")
-        .width(None)
-        .invalid(ui.filter_error.is_some())
-        .on_edit(|st: &mut AppState| &mut st.queue.filter)
-        .on_change(|st: &mut AppState, _| st.queue_filter_edited())
-        .on_submit(|st: &mut AppState, tx: &mut Tx| tx.focus_when_shown(st.queue_keys_key(), false))
-        .build(kit);
-
-    let mut section = col()
-        .key(QUEUE_SECTION_KEY)
-        .w_full()
-        .gap(8.0)
-        .child(heading)
-        .child(tabs)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    col()
-                        .key(QUEUE_FILTER_KEY)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(filter),
-                )
-                .child(queue_button(
-                    QUEUE_SAVE_VIEW_KEY,
-                    SAVE_AS_VIEW,
-                    "Keep the view with the filter as a view of its own",
-                    theme,
-                    kit,
-                    |st| st.begin_save_queue_view(),
-                ))
-                .child(queue_button(
-                    QUEUE_EDIT_VIEWS_KEY,
-                    EDIT_VIEWS,
-                    "Add, rename, reorder and remove views in Settings",
-                    theme,
-                    kit,
-                    |st| st.edit_queue_views(),
-                )),
-        );
-    if let Some(notice) = ui.save_view_notice {
-        section = section.child(
-            text(notice)
-                .key(QUEUE_SAVE_VIEW_NOTICE_KEY)
-                .wrap()
-                .font(theme.small(kit))
-                .color(theme.warn),
-        );
-    }
-    if let Some(form) = &ui.save_view {
-        section = section.child(save_view_card(s, form, theme, kit));
-    }
-    if let Some(error) = &ui.filter_error {
-        section = section.child(
-            text(error.clone())
-                .key(QUEUE_FILTER_ERROR_KEY)
-                .wrap()
-                .font(theme.small(kit))
-                .color(theme.crit),
-        );
-    }
+    let mut card = home_card(QUEUE_SECTION_KEY, theme).child(heading);
 
     // What went wrong for an account: above the rows it still has.
-    for (index, account) in accounts.iter().enumerate() {
+    for (index, account) in ui.home_accounts.iter().enumerate() {
         if let Some(error) = &account.error {
-            section = section.child(
+            card = card.child(
                 text(error.to_string())
                     .key(queue_error_key(index))
                     .wrap()
@@ -1929,79 +2028,98 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
         }
     }
 
-    let count = ui.counts.get(chosen).copied().flatten();
-    if ui.shown.is_empty() {
-        let refreshing = accounts.iter().any(|account| account.refreshing) || ui.run.is_some();
+    if ui.home.is_empty() {
+        let refreshing =
+            ui.home_accounts.iter().any(|account| account.refreshing) || ui.run.is_some();
         let says = glintdiff_core::review_queue::text::empty_view_sentence(
             refreshing,
-            count,
-            accounts.iter().any(|account| account.error.is_some()),
-            s.queue_view_shows_snoozed(),
+            ui.home_count,
+            ui.home_accounts
+                .iter()
+                .any(|account| account.error.is_some()),
+            s.home_shows_snoozed(),
         );
-        return section.child(
+        return card.child(
             text(says)
                 .key(QUEUE_EMPTY_KEY)
+                .wrap()
                 .font(theme.small(kit))
                 .color(theme.muted),
         );
     }
 
-    let height = row_height(theme);
-    let shown = ui.shown.len();
-    let visible = shown.min(VISIBLE_ROWS) as f32;
-    let selected = match cursor {
-        StartRow::Queue(index) => Some(index),
-        _ => None,
-    };
-    let (row_theme, row_kit) = (theme.clone(), kit.clone());
-    let list = col()
+    // At most HOME_ROWS rows, so they are laid out whole: no list to scroll inside the page.
+    let height = home_row_height(theme);
+    let mut rows = col()
         .key(QUEUE_ROWS_KEY)
         .w_full()
-        .gap(0.0)
-        .growth(crate::views::rows_land_at_once())
-        .virtual_rows(
-            shown,
+        .radius(8.0)
+        .border(1.0, theme.border_subtle)
+        .clip_rounded(8.0);
+    for index in 0..ui.home.len() {
+        rows = rows.child(queue_row(
+            s,
+            index,
+            cursor == StartRow::Queue(index),
+            RowPlace::Home,
             height,
-            |st: &AppState, index| match st.queue.shown.get(index) {
-                Some(shown) => Cow::Owned(queue_row_key(&shown.row.item.key)),
-                None => Cow::Borrowed(""),
-            },
-            move |st: &AppState, index| {
-                queue_row(
-                    st,
-                    index,
-                    selected == Some(index),
-                    RowPlace::Home,
-                    height,
-                    &row_theme,
-                    &row_kit,
-                )
-            },
-        )
-        .virtual_rows_version((ui.revision, selected));
-    section.child(
-        kit.scroll_bar(
-            col()
-                .key(QUEUE_SCROLL_KEY)
-                .w_full()
-                .h(visible * height)
-                .radius(8.0)
-                .border(1.0, theme.border_subtle)
-                .clip_rounded(8.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
-        ),
-    )
+            theme,
+            kit,
+        ));
+    }
+    card = card.child(rows);
+    if let Some(total) = ui.home_count.filter(|total| *total > ui.home.len()) {
+        card = card.child(
+            row()
+                .key(QUEUE_HOME_MORE_KEY)
+                .role("button")
+                .label(format!("All {total} on the Review Queue page"))
+                .on_press(|st: &mut AppState| st.open_home_view_on_page(None))
+                .child(
+                    text(format!(
+                        "{} of {total} · the rest are on the Review Queue page",
+                        ui.home.len()
+                    ))
+                    .font(theme.small(kit))
+                    .color(theme.accent),
+                ),
+        );
+    }
+    card
+}
+
+/// A card of Home: Suggested reviews, the recent repositories, the queue while it is off.
+pub(crate) fn home_card(key: &'static str, theme: &GuiTheme) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(theme.panel)
+        .border(1.0, theme.border_subtle)
 }
 
 /// Where a row of the queue is drawn: what a press on it does differs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowPlace {
-    /// Home: a press moves the start page's cursor to the row and opens it.
+    /// Home's Suggested reviews: a press moves the start page's cursor to the row and opens
+    /// it.
     Home,
     /// The Review Queue page: a press selects the row and shows its details, a double press
     /// opens it.
     Page,
+}
+
+impl RowPlace {
+    /// The rows drawn there: Home's Suggested reviews, or the page's chosen view.
+    pub(crate) fn rows(self, s: &AppState) -> &[ShownRow] {
+        match self {
+            Self::Home => &s.queue.home,
+            Self::Page => &s.queue.shown,
+        }
+    }
 }
 
 /// One pull request: its repository and number, title, author, size, CI, threads, why the
@@ -2015,7 +2133,7 @@ pub(crate) fn queue_row(
     theme: &GuiTheme,
     kit: &Kit,
 ) -> El {
-    let Some(shown) = s.queue.shown.get(index) else {
+    let Some(shown) = place.rows(s).get(index) else {
         return el().h(height);
     };
     let item = &shown.row.item;
@@ -2054,39 +2172,63 @@ pub(crate) fn queue_row(
                 .min_w(0.0)
                 .font(theme.ui(kit))
                 .color(theme.ink),
-        )
-        .child(
-            text(format!("@{}", clipped_line(&item.author.login, 40)))
-                .font(small)
-                .color(theme.ink_secondary),
         );
+    // Who wrote it, its size, CI, threads and why the reviewer is on it: after the title on
+    // the page, on a line of their own on Home, whose column is narrower.
+    let mut facts = vec![
+        text(format!("@{}", clipped_line(&item.author.login, 40)))
+            .font(small)
+            .color(theme.ink_secondary),
+    ];
     let size = size_text(item.size.as_ref());
     if !size.is_empty() {
-        first = first.child(text(size).font(mono).color(theme.muted));
+        facts.push(text(size).font(mono).color(theme.muted));
     }
     let ci = ci_badge(&item.ci);
     if !ci.is_empty() {
-        first = first.child(text(ci).font(mono).color(match ci {
+        facts.push(text(ci).font(mono).color(match ci {
             "✓" => theme.good,
             "✗" => theme.crit,
             "?" => theme.muted,
             _ => theme.warn,
         }));
     }
-    first = first.child(
+    facts.push(
         text(threads_text(&item.threads))
             .font(small)
             .color(theme.muted),
     );
     let why = why_text(item, &shown.viewer);
     if !why.is_empty() {
-        first = first.child(text(why).font(small).color(theme.accent));
+        facts.push(
+            text(why)
+                .truncate()
+                .min_w(0.0)
+                .font(small)
+                .color(theme.accent),
+        );
     }
-    first = first.child(
-        text(s.clock.short(item.updated_at))
-            .font(small)
-            .color(theme.muted),
-    );
+    let updated = text(s.clock.short(item.updated_at))
+        .font(small)
+        .color(theme.muted);
+    let facts_row = match place {
+        RowPlace::Page => {
+            first = first.children(facts).child(updated);
+            None
+        }
+        RowPlace::Home => {
+            first = first.child(updated);
+            Some(
+                row()
+                    .w_full()
+                    .h(facts_line_height(theme))
+                    .gap(8.0)
+                    .center_y()
+                    .clip_rounded(0.0)
+                    .children(facts),
+            )
+        }
+    };
 
     // What the clone knows and how long the row is snoozed; a pull request that moved on
     // since it was opened here says so first, in the accent colour.
@@ -2136,9 +2278,8 @@ pub(crate) fn queue_row(
             .px(6.0)
             .radius(4.0)
             .on_press(move |st: &mut AppState| {
-                if let Some(at) = st
-                    .queue
-                    .shown
+                if let Some(at) = place
+                    .rows(st)
                     .iter()
                     .position(|r| r.row.item.key == action_key)
                 {
@@ -2179,10 +2320,10 @@ pub(crate) fn queue_row(
                 one_line(&item.title)
             ))
             .on_press(move |st: &mut AppState| {
-                if let Some(at) = st.queue.shown.iter().position(|r| r.row.item.key == key) {
+                if let Some(at) = st.queue.home.iter().position(|r| r.row.item.key == key) {
                     st.set_start_cursor(StartRow::Queue(at));
                 }
-                st.open_review_queue_row(&key);
+                st.open_review_queue_row_from(&key, RowOrigin::Home);
             }),
         RowPlace::Page => {
             let opens = key.clone();
@@ -2200,7 +2341,11 @@ pub(crate) fn queue_row(
                 .on_double_press(move |st: &mut AppState| st.open_review_queue_row(&opens))
         }
     };
-    card.child(first).child(second_row)
+    let card = card.child(first);
+    match facts_row {
+        Some(facts) => card.child(facts).child(second_row),
+        None => card.child(second_row),
+    }
 }
 
 /// Mounts the question how long to snooze a row, while it is asked: a dialog over Home, so
@@ -2356,7 +2501,9 @@ pub fn render_suggestions(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<E
                         theme.border_subtle
                     },
                 )
-                .on_press(move |st: &mut AppState| st.open_review_queue_row(&key))
+                .on_press(move |st: &mut AppState| {
+                    st.open_review_queue_row_from(&key, RowOrigin::Prompt);
+                })
                 .child(text(item.key.label()).font(theme.small(kit)).color(if on {
                     theme.accent
                 } else {
@@ -2459,7 +2606,7 @@ pub(crate) fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, ki
         .child(name)
         .child(
             text(form.draft.query.clone())
-                .key("start-queue-save-view-query")
+                .key("queue-page-save-view-query")
                 .wrap()
                 .font(theme.mono_small(kit))
                 .color(theme.ink_secondary),
@@ -2472,7 +2619,7 @@ pub(crate) fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, ki
         };
         card = card.child(
             text(check.sentence().to_string())
-                .key("start-queue-save-view-check")
+                .key("queue-page-save-view-check")
                 .wrap()
                 .font(theme.small(kit))
                 .color(color),
@@ -2487,7 +2634,7 @@ pub(crate) fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, ki
     if let Some(problem) = problem {
         card = card.child(
             text(problem)
-                .key("start-queue-save-view-problem")
+                .key("queue-page-save-view-problem")
                 .wrap()
                 .font(theme.small(kit))
                 .color(theme.crit),
@@ -2497,7 +2644,7 @@ pub(crate) fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, ki
         row()
             .gap(8.0)
             .child(queue_button(
-                "start-queue-save-view-save",
+                "queue-page-save-view-save",
                 "Save",
                 "Save the view to the settings file",
                 theme,
@@ -2505,7 +2652,7 @@ pub(crate) fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, ki
                 |st| st.save_queue_view(),
             ))
             .child(queue_button(
-                "start-queue-save-view-cancel",
+                "queue-page-save-view-cancel",
                 "Cancel",
                 "Close without saving a view",
                 theme,

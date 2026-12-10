@@ -5,13 +5,19 @@
 //! `[[review_queue.views]]` of the Settings draft: every action here changes the draft, Save
 //! writes it and Cancel drops it. A view is added or edited in two prompts, its name and then
 //! its query; the query prompt says as it is typed what the query does or what is wrong with
-//! it, with the term it is about marked.
+//! it, with the term it is about marked. After the views, three rows set Home's Suggested
+//! reviews in the desktop app: shown or not, the view they come from, and their filter.
 
 use glintdiff_core::config::ReviewQueueConfig;
+use glintdiff_core::review_queue::QueueView;
 use glintdiff_core::review_queue::view_settings::{
-    ABOUT, ADD_VIEW, BUILTIN_NOTE, HEADING, NAME_HINT, QUERY_HINT, QueryCheck, RESTORE_BUILTINS,
-    ViewForm, ViewRow, check_query, rows, uses_builtins,
+    ABOUT, ADD_VIEW, BUILTIN_NOTE, HEADING, HOME_FILTER_EMPTY, HOME_FILTER_HINT, HOME_FILTER_READ,
+    HOME_FILTER_TITLE, HOME_HEADING, HOME_SHOW_HINT, HOME_SHOW_TITLE, HOME_VIEW_HINT,
+    HOME_VIEW_TITLE, NAME_HINT, QUERY_HINT, QueryCheck, RESTORE_BUILTINS, ViewForm, ViewRow,
+    check_home_filter, check_query, follow_home_view, home_view_label, rows, step_home_view,
+    uses_builtins,
 };
+use glintdiff_core::settings_changes::SettingId;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -20,20 +26,53 @@ use super::{
 };
 use crate::theme::TuiTheme;
 
-/// What the cursor rests on in the section: a view, or one of the two actions after them.
+/// What the cursor rests on in the section: a view, one of the two actions after them, or a
+/// row of Home's Suggested reviews.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewCursor {
     Row(usize),
     Add,
     Restore,
+    /// Whether Home shows Suggested reviews.
+    HomeSuggestions,
+    /// The view they come from.
+    HomeView,
+    /// Their filter.
+    HomeFilter,
+}
+
+impl ViewCursor {
+    /// The setting of a row of Home's Suggested reviews.
+    pub fn home_setting(self) -> Option<SettingId> {
+        match self {
+            Self::HomeSuggestions => Some(SettingId::ReviewQueueHomeSuggestions),
+            Self::HomeView => Some(SettingId::ReviewQueueHomeView),
+            Self::HomeFilter => Some(SettingId::ReviewQueueHomeFilter),
+            _ => None,
+        }
+    }
 }
 
 /// The keys of the section, under the views.
 const KEYS: &str = "Enter: edit · J/K: move · d: remove";
 
-/// Rows the cursor can rest on: every view, then Add and Restore.
+/// Rows the cursor can rest on: every view, then Add and Restore, then the three rows of
+/// Home's Suggested reviews.
 pub(super) fn row_count(queue: &ReviewQueueConfig) -> usize {
-    rows(&queue.views).len() + 2
+    rows(&queue.views).len() + 5
+}
+
+/// The setting shown at `index` of the section: the views as one setting on the Add row, and
+/// each row of Home's Suggested reviews.
+pub(super) fn setting_at(queue: &ReviewQueueConfig, index: usize) -> Option<SettingId> {
+    let count = rows(&queue.views).len();
+    match index.checked_sub(count)? {
+        0 => Some(SettingId::ReviewQueueViews),
+        2 => Some(SettingId::ReviewQueueHomeSuggestions),
+        3 => Some(SettingId::ReviewQueueHomeView),
+        4 => Some(SettingId::ReviewQueueHomeFilter),
+        _ => None,
+    }
 }
 
 impl SettingsOverlayState {
@@ -47,6 +86,9 @@ impl SettingsOverlayState {
             index if index < count => Some(ViewCursor::Row(index)),
             index if index == count => Some(ViewCursor::Add),
             index if index == count + 1 => Some(ViewCursor::Restore),
+            index if index == count + 2 => Some(ViewCursor::HomeSuggestions),
+            index if index == count + 3 => Some(ViewCursor::HomeView),
+            index if index == count + 4 => Some(ViewCursor::HomeFilter),
             _ => None,
         }
     }
@@ -76,14 +118,60 @@ impl SettingsOverlayState {
                 false
             }
             Some(ViewCursor::Restore) => {
+                let before = self.draft.review_queue.views.clone();
                 let restored = self
                     .views
                     .restore_builtins(&mut self.draft.review_queue.views);
-                self.clamp_field_index();
+                self.views_changed_from(&before);
+                // The rows after the views moved with the list: the cursor stays on Restore.
+                self.field_index = rows(&self.draft.review_queue.views).len() + 1;
                 restored
+            }
+            Some(ViewCursor::HomeSuggestions | ViewCursor::HomeView) => self.step_home(1),
+            Some(ViewCursor::HomeFilter) => {
+                self.editing = Some(SettingsTextEdit {
+                    label: format!("{HOME_HEADING} · {HOME_FILTER_TITLE}"),
+                    hint: HOME_FILTER_HINT.to_string(),
+                    buffer: self.draft.review_queue.home_filter.clone(),
+                    target: SettingsEditTarget::HomeFilter,
+                });
+                false
             }
             None => false,
         }
+    }
+
+    /// `←` / `→` (and `Enter`) on the switch or the view of Home's Suggested reviews: shown or
+    /// hidden, the view before or after. Returns whether the draft changed.
+    pub fn step_home(&mut self, delta: i32) -> bool {
+        let cursor = self.view_cursor();
+        let queue = &mut self.draft.review_queue;
+        match cursor {
+            Some(ViewCursor::HomeSuggestions) => {
+                queue.home_suggestions = !queue.home_suggestions;
+                true
+            }
+            Some(ViewCursor::HomeView) => {
+                let next = step_home_view(&queue.home_view, &queue.views, delta >= 0);
+                let changed = next != queue.home_view;
+                queue.home_view = next;
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    /// `Enter` in the filter prompt of Suggested reviews: written as typed but trimmed, since
+    /// one that cannot be read is left out by Home and said under its row.
+    pub(super) fn commit_home_filter(&mut self, value: String) {
+        self.draft.review_queue.home_filter = value.trim().to_string();
+    }
+
+    /// The views of the draft changed from `before`: the view Suggested reviews come from
+    /// follows a rename and is let go of with its view.
+    fn views_changed_from(&mut self, before: &[QueueView]) {
+        let queue = &mut self.draft.review_queue;
+        follow_home_view(&mut queue.home_view, before, &queue.views);
     }
 
     /// `J` / `K` on a view: moves it down or up, and the cursor with it. Returns whether the
@@ -105,7 +193,9 @@ impl SettingsOverlayState {
     /// where `d` does nothing (`D` resets the section and Restore brings the built-in views back).
     pub fn remove_view(&mut self) -> Option<bool> {
         let index = self.view_under_cursor()?;
+        let before = self.draft.review_queue.views.clone();
         let removed = self.views.remove(&mut self.draft.review_queue.views, index);
+        self.views_changed_from(&before);
         // After the last view the cursor goes to the one above it, not onto Add.
         let count = rows(&self.draft.review_queue.views).len();
         if removed && index >= count {
@@ -156,7 +246,9 @@ impl SettingsOverlayState {
     pub(super) fn commit_view_query(&mut self, edit: SettingsTextEdit, value: String) {
         self.views.draft.query = value.clone();
         let adding = self.views.draft.editing.is_none();
+        let before = self.draft.review_queue.views.clone();
         if self.views.submit(&mut self.draft.review_queue.views) {
+            self.views_changed_from(&before);
             if adding {
                 self.field_index = rows(&self.draft.review_queue.views).len() - 1;
             }
@@ -274,6 +366,46 @@ pub(super) fn push_lines<'a>(
         } else {
             "your views are removed from the draft"
         },
+    ));
+
+    // Home's Suggested reviews, in the desktop app.
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("   {HOME_HEADING}"), heading));
+    lines.push(field_row(
+        rows.len() + 2,
+        HOME_SHOW_TITLE,
+        if queue.home_suggestions {
+            "[✓] On".to_string()
+        } else {
+            "[ ] Off".to_string()
+        },
+        HOME_SHOW_HINT,
+    ));
+    lines.push(field_row(
+        rows.len() + 3,
+        HOME_VIEW_TITLE,
+        format!("‹ {} ›", home_view_label(&queue.home_view, &queue.views)),
+        HOME_VIEW_HINT,
+    ));
+    let filter = queue.home_filter.trim();
+    lines.push(field_row(
+        rows.len() + 4,
+        HOME_FILTER_TITLE,
+        if filter.is_empty() {
+            "none".to_string()
+        } else {
+            filter.to_string()
+        },
+        HOME_FILTER_HINT,
+    ));
+    let (check, color) = match check_home_filter(filter) {
+        None => (HOME_FILTER_EMPTY.to_string(), theme.muted),
+        Some(Ok(())) => (HOME_FILTER_READ.to_string(), theme.muted),
+        Some(Err(problem)) => (problem.message, theme.crit),
+    };
+    lines.push(Line::styled(
+        format!("     {check}"),
+        Style::default().fg(color),
     ));
 
     if let Some(notice) = &form.notice {

@@ -186,6 +186,17 @@ pub struct ReviewQueueConfig {
     pub enabled: bool,
     /// Minutes between refreshes while the queue is on.
     pub refresh_after_minutes: u32,
+    /// Whether the desktop app's Home shows the Suggested reviews card.
+    #[serde(skip_serializing_if = "is_true")]
+    pub home_suggestions: bool,
+    /// The view Home's Suggested reviews come from, by name. Empty, or a name no view has, is
+    /// the first view.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub home_view: String,
+    /// A filter over that view, written like a view's query. Empty is none; one that cannot
+    /// be read is left out.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub home_filter: String,
     /// `[[review_queue.views]]` entries, in the order the tabs show them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<QueueView>,
@@ -196,9 +207,16 @@ impl Default for ReviewQueueConfig {
         Self {
             enabled: false,
             refresh_after_minutes: DEFAULT_REVIEW_QUEUE_REFRESH_MINUTES,
+            home_suggestions: true,
+            home_view: String::new(),
+            home_filter: String::new(),
             views: Vec::new(),
         }
     }
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl ReviewQueueConfig {
@@ -226,6 +244,30 @@ impl ReviewQueueConfig {
         } else {
             views
         }
+    }
+}
+
+impl ReviewQueueConfig {
+    /// The place among [`Self::usable_views`] of the view Home's Suggested reviews come from:
+    /// the usable view named [`Self::home_view`], else the first.
+    pub fn home_view_index(&self, usable: &[(QueueView, ViewQuery)]) -> usize {
+        let name = self.home_view.trim();
+        if name.is_empty() {
+            return 0;
+        }
+        usable
+            .iter()
+            .position(|(view, _)| view.name.trim() == name)
+            .unwrap_or(0)
+    }
+
+    /// The filter over Home's Suggested reviews, when one is set and can be read.
+    pub fn home_filter_query(&self) -> Option<ViewQuery> {
+        let filter = self.home_filter.trim();
+        if filter.is_empty() {
+            return None;
+        }
+        ViewQuery::parse(filter).ok()
     }
 }
 
@@ -1407,6 +1449,34 @@ impl AppConfig {
                 format!(
                     "refresh_after_minutes must be between {MIN_REVIEW_QUEUE_REFRESH_MINUTES} \
                      and {MAX_REVIEW_QUEUE_REFRESH_MINUTES}."
+                ),
+            ));
+        }
+        let home_view = queue.home_view.trim();
+        if !home_view.is_empty()
+            && !queue
+                .usable_views()
+                .iter()
+                .any(|(view, _)| view.name.trim() == home_view)
+        {
+            let shown = crate::review_queue::text::clipped_line(home_view, 60);
+            issues.push(ValidationIssue::new(
+                "review_queue.home_view",
+                format!(
+                    "Home's suggestions name the view \"{shown}\", which no usable view is \
+                     called: they show the first view."
+                ),
+            ));
+        }
+        let home_filter = queue.home_filter.trim();
+        if !home_filter.is_empty()
+            && let Err(error) = ViewQuery::parse(home_filter)
+        {
+            issues.push(ValidationIssue::new(
+                "review_queue.home_filter",
+                format!(
+                    "The filter of Home's suggestions could not be read, so it is left out: {}",
+                    error.message
                 ),
             ));
         }
@@ -2896,6 +2966,75 @@ line_height = 1.5
     }
 
     #[test]
+    fn home_suggestions_settings_round_trip_and_pick_their_view() {
+        let defaults = ReviewQueueConfig::default();
+        assert!(defaults.home_suggestions);
+        let usable = defaults.usable_views();
+        assert_eq!(defaults.home_view_index(&usable), 0);
+        assert!(defaults.home_filter_query().is_none());
+
+        let cfg: AppConfig = toml::from_str(
+            r#"
+            [review_queue]
+            enabled = true
+            home_suggestions = false
+            home_view = "Re-review"
+            home_filter = "repo:acme/app"
+            "#,
+        )
+        .unwrap();
+        let queue = &cfg.review_queue;
+        assert!(!queue.home_suggestions);
+        let usable = queue.usable_views();
+        assert_eq!(usable[queue.home_view_index(&usable)].0.name, "Re-review");
+        assert!(queue.home_filter_query().is_some());
+        assert!(cfg.validate(None).is_empty(), "{:?}", cfg.validate(None));
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(saved.contains("home_suggestions = false"), "{saved}");
+        let back: AppConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(back.review_queue, cfg.review_queue);
+
+        // The defaults write nothing of their own.
+        let on = AppConfig {
+            review_queue: ReviewQueueConfig {
+                enabled: true,
+                ..ReviewQueueConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        let saved = toml::to_string(&on).unwrap();
+        assert!(!saved.contains("home_"), "{saved}");
+    }
+
+    #[test]
+    fn home_suggestions_that_cannot_be_used_warn_and_fall_back() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+            [review_queue]
+            home_view = "Gone"
+            home_filter = "milestone:done"
+            "#,
+        )
+        .unwrap();
+        let queue = &cfg.review_queue;
+        let usable = queue.usable_views();
+        assert_eq!(queue.home_view_index(&usable), 0);
+        assert!(queue.home_filter_query().is_none());
+        let fields: Vec<String> = cfg.validate(None).into_iter().map(|i| i.field).collect();
+        assert_eq!(
+            fields,
+            ["review_queue.home_view", "review_queue.home_filter"]
+        );
+        // Reported at start, never blocking a save.
+        assert_eq!(review_queue_startup_warnings(&cfg).len(), 2);
+        assert!(
+            cfg.validate(None)
+                .iter()
+                .all(|issue| !blocks_settings_save(issue))
+        );
+    }
+
+    #[test]
     fn review_queue_validation_reports_every_problem_without_failing() {
         let cfg: AppConfig = toml::from_str(
             r#"
@@ -3024,6 +3163,7 @@ line_height = 1.5
             enabled: true,
             refresh_after_minutes: DEFAULT_REVIEW_QUEUE_REFRESH_MINUTES,
             views,
+            ..ReviewQueueConfig::default()
         };
         let view = |name: &str, query: &str| QueueView {
             name: name.to_string(),
