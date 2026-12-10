@@ -3654,16 +3654,12 @@ fn render_issue_rows(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         );
         if let Some(details) = issue.details {
             head = head.child(
-                text(format!("[{}]", details.status))
+                text(format!("[{}]", details.state.label()))
                     .font(theme.mono_small(kit))
                     .color(theme.warn),
             );
-            if details.provider == "github" {
-                head = head.child(
-                    text(details.kind_label())
-                        .font(theme.small(kit))
-                        .color(theme.muted),
-                );
+            if let Some(kind) = details.kind_badge() {
+                head = head.child(text(kind).font(theme.small(kit)).color(theme.muted));
             }
         }
         head = head.child(el().grow(1.0)).child(if issue.pinned {

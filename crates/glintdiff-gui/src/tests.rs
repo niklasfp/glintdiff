@@ -362,11 +362,6 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
             .unwrap();
         ws.store
             .upsert_issue_cache(&IssueInfo {
-                key: "PROJ-55".into(),
-                provider: "atlassian-mcp".into(),
-                url: "https://acme.atlassian.net/browse/PROJ-55".into(),
-                title: "Clamp discount percentages".into(),
-                status: "In Review".into(),
                 description_md: "Never allow negative prices.".into(),
                 acceptance_criteria_md: Some("- Clamp pct to 0..=100".into()),
                 linked_docs: vec![LinkedDocument {
@@ -375,6 +370,23 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
                     excerpt_md: Some("Saturating math required.".into()),
                 }],
                 fetched_at: Utc::now(),
+                ..IssueInfo::new(
+                    glintdiff_core::issues::IssueId::from_legacy(
+                        "atlassian-mcp",
+                        "https://acme.atlassian.net/browse/PROJ-55",
+                        "PROJ-55",
+                        None,
+                    ),
+                    "PROJ-55",
+                    "atlassian-mcp",
+                    "https://acme.atlassian.net/browse/PROJ-55",
+                    "Clamp discount percentages",
+                    glintdiff_core::issues::state::jira_state(
+                        Some("indeterminate"),
+                        "In Review",
+                        None,
+                    ),
+                )
             })
             .unwrap();
     }
@@ -8335,15 +8347,20 @@ fn create_issue_fixture() -> Fixture {
         .unwrap();
     ws.store
         .upsert_issue_cache(&IssueInfo {
-            key: "#37".into(),
-            provider: "github".into(),
-            url: "https://github.com/acme/widgets/issues/37".into(),
-            title: "Login loops on an expired session".into(),
-            status: "open".into(),
-            description_md: String::new(),
-            acceptance_criteria_md: None,
-            linked_docs: Vec::new(),
             fetched_at: Utc::now(),
+            ..IssueInfo::new(
+                glintdiff_core::issues::IssueId::from_legacy(
+                    "github",
+                    "https://github.com/acme/widgets/issues/37",
+                    "#37",
+                    None,
+                ),
+                "#37",
+                "github",
+                "https://github.com/acme/widgets/issues/37",
+                "Login loops on an expired session",
+                glintdiff_core::issues::state::github_issue_state("open", None),
+            )
         })
         .unwrap();
     fx

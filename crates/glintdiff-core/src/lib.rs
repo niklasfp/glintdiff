@@ -29,6 +29,7 @@ pub mod font_settings;
 pub mod front_matter;
 pub mod git;
 pub mod image_diff;
+pub mod issues;
 pub mod markdown;
 pub mod mcp_client;
 pub mod nav;

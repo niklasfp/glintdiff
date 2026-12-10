@@ -1761,15 +1761,15 @@ mod tests {
         ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
         ws.store
             .upsert_issue_cache(&crate::providers::IssueInfo {
-                key: "PROJ-12".into(),
-                provider: "jira".into(),
-                url: "https://jira.example.com/browse/PROJ-12".into(),
-                title: "Tools".into(),
-                status: "Open".into(),
-                description_md: String::new(),
                 acceptance_criteria_md: Some("- Every tool answers in bounded output".into()),
-                linked_docs: Vec::new(),
-                fetched_at: chrono::Utc::now(),
+                ..crate::providers::IssueInfo::new(
+                    crate::issues::IssueId::jira("jira.example.com", "PROJ-12"),
+                    "PROJ-12",
+                    "jira",
+                    "https://jira.example.com/browse/PROJ-12",
+                    "Tools",
+                    crate::issues::state::jira_state(Some("new"), "Open", None),
+                )
             })
             .unwrap();
         ws.store

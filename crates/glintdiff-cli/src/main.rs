@@ -197,7 +197,7 @@ fn reference_line(
         line.push_str(&format!(
             "  {} [{}] ({})",
             issue.title,
-            issue.status,
+            issue.state.label(),
             issue.kind_label()
         ));
     }

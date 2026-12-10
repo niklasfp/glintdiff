@@ -201,7 +201,7 @@ fn reference_lines(external: &ExternalReviewContext) -> Vec<String> {
         ));
     }
     let details = |key: &str| match external.issue(key) {
-        Some(issue) => format!(" {} [{}]", issue.title, issue.status),
+        Some(issue) => format!(" {} [{}]", issue.title, issue.state.label()),
         None => String::new(),
     };
     if let Some(primary) = &external.primary_issue {

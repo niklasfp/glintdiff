@@ -129,8 +129,21 @@ All state is in `.git/glintdiff.db`, found through the Git common dir, in WAL mo
 timeout, so the TUI, the desktop app, the MCP server and every linked worktree share one review
 at the same time. The tables are `meta` (schema version), `review_sessions`, `file_reviews`,
 `hunk_reviews`, `review_comments`, `comment_replies`, `comment_proposals`, `assistant_messages`,
-`pr_cache`, `issue_cache`, `autolinks`, `session_issue_pins` and `diff_stat_cache`; the migration
-in `store.rs` is the source of truth for their columns.
+`pr_cache`, `issues`, `issue_cache`, `autolinks`, `session_issue_pins` and `diff_stat_cache`; the
+migration in `store.rs` is the source of truth for their columns.
+
+Fetched issue details live in `issues`, keyed by the issue's id (tracker, host, scope, key) with
+its display key (`#37`, `PROJ-1234`) indexed beside it; the provider-neutral model they follow is
+`glintdiff-core::issues`. Schema version 5 added the table and copied every `issue_cache` row
+into it: a row is attributed from its address and provider (a GitHub row without an address gets
+the host the repository is known to use, else `github.com`), its state is uncategorized until it
+is fetched again, and a row that cannot be attributed is kept under its display key.
+`issue_cache` stays and is still written, because an older version may use the same database at
+the same time; a row it writes there later is read at once when it is the fresher one, and copied
+on the next open. `session_issue_pins`
+gained nullable `tracker`, `host` and `scope`, noted when the pinned issue is cached, and
+`noted_key`, the key they were noted for: they hold only while it equals `issue_key`, since an
+older version that pins again changes the key alone. A pin is still resolved by its key.
 
 Comments are anchored to a branch, a file, a hunk, a line or a line range, and move through
 `Open -> Addressed -> Resolved`. Agents may reply and mark a comment addressed; only the

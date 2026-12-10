@@ -8,13 +8,17 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
 use crate::config::{AtlassianConfig, McpServerConfig, resolve_secret_spec};
 use crate::error::{CoreError, Result};
+use crate::issues::state::jira_state;
+use crate::issues::{
+    IssueId, IssueLink, extract_acceptance_criteria_section, parse_tasks, url_host,
+};
 use crate::mcp_client::{McpClient, McpToolInfo};
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::{IssueInfo, IssueTrackerProvider, LinkedDocument};
@@ -426,12 +430,21 @@ pub(crate) fn normalize_jira_issue(
         .unwrap_or("(untitled issue)")
         .to_string();
 
-    let status = fields
+    let status_name = fields
         .pointer("/status/name")
         .or_else(|| fields.get("status"))
         .and_then(Value::as_str)
-        .unwrap_or("Unknown")
-        .to_string();
+        .unwrap_or("Unknown");
+    let state = jira_state(
+        fields
+            .pointer("/status/statusCategory/key")
+            .and_then(Value::as_str),
+        status_name,
+        fields
+            .pointer("/resolution/name")
+            .or_else(|| fields.get("resolution"))
+            .and_then(Value::as_str),
+    );
 
     let description_md = match fields.get("description") {
         Some(Value::String(s)) => s.trim().to_string(),
@@ -461,17 +474,78 @@ pub(crate) fn normalize_jira_issue(
         merge_linked_docs(&mut linked_docs, parse_remote_links(links));
     }
 
-    IssueInfo {
-        key,
-        provider: provider.to_string(),
-        url,
-        title,
-        status,
-        description_md,
-        acceptance_criteria_md,
-        linked_docs,
-        fetched_at: Utc::now(),
+    let host = url_host(&url)
+        .or_else(|| base_url.and_then(url_host))
+        .unwrap_or_default()
+        .to_string();
+    let name_of = |v: &Value| {
+        v.get("displayName")
+            .or_else(|| v.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let time = |key: &str| {
+        fields
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(parse_jira_time)
+    };
+    let mut issue = IssueInfo::new(IssueId::jira(&host, &key), key, provider, url, title, state);
+    issue.type_name = fields
+        .pointer("/issuetype/name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    issue.tasks = parse_tasks(&description_md);
+    issue.description_md = description_md;
+    issue.acceptance_criteria_md = acceptance_criteria_md;
+    issue.linked_docs = linked_docs;
+    issue.labels = fields
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    issue.assignees = fields
+        .get("assignee")
+        .and_then(name_of)
+        .into_iter()
+        .collect();
+    issue.author = fields.get("reporter").and_then(name_of);
+    if let Some(parent) = fields.get("parent")
+        && let Some(parent_key) = parent.get("key").and_then(Value::as_str)
+    {
+        issue.parent = Some(IssueLink {
+            display_key: parent_key.to_string(),
+            url: base_url
+                .map(|b| format!("{}/browse/{parent_key}", b.trim_end_matches('/')))
+                .unwrap_or_default(),
+            title: parent
+                .pointer("/fields/summary")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            state: None,
+        });
     }
+    issue.comment_count = fields.pointer("/comment/total").and_then(Value::as_u64);
+    // No comment is read here; any the issue has are left out.
+    issue.comment_cut = issue.comment_count.is_some_and(|n| n > 0);
+    issue.created_at = time("created");
+    issue.updated_at = time("updated");
+    issue
+}
+
+/// Jira's timestamps: RFC 3339, or its own `2026-01-02T03:04:05.000+0000`.
+fn parse_jira_time(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 /// Converts Atlassian Document Format (ADF) JSON into clean Markdown text.
@@ -601,31 +675,6 @@ fn render_adf_node(node: &Value, out: &mut String, list_depth: usize) {
                 }
             }
         }
-    }
-}
-
-fn extract_acceptance_criteria_section(desc: &str) -> Option<String> {
-    let mut collecting = false;
-    let mut lines = Vec::new();
-    for line in desc.lines() {
-        let lower = line.trim().to_ascii_lowercase();
-        let clean_heading = lower.trim_start_matches('#').trim_end_matches(':').trim();
-        if clean_heading == "acceptance criteria" || clean_heading == "ac" {
-            collecting = true;
-            continue;
-        }
-        if collecting {
-            if line.trim_start().starts_with('#') && !lines.is_empty() {
-                break;
-            }
-            lines.push(line);
-        }
-    }
-    let joined = lines.join("\n").trim().to_string();
-    if joined.is_empty() {
-        None
-    } else {
-        Some(joined)
     }
 }
 
@@ -810,7 +859,14 @@ mod tests {
                         "key": "PROJ-10",
                         "fields": {
                             "summary": "Cloud auth hardening",
-                            "status": { "name": "In Progress" },
+                            "status": {
+                                "name": "In Progress",
+                                "statusCategory": { "key": "indeterminate" }
+                            },
+                            "issuetype": { "name": "Story" },
+                            "labels": ["auth"],
+                            "assignee": { "displayName": "Dana Doe" },
+                            "created": "2026-01-02T03:04:05.000+0000",
                             "description": {
                                 "type": "doc",
                                 "content": [{
@@ -859,16 +915,25 @@ mod tests {
             JiraRestProvider::cloud(base_url.clone(), "dev@acme.com".into(), "api-tok".into())
                 .unwrap();
         let issue = cloud.fetch_issue("PROJ-10").unwrap().expect("cloud issue");
-        assert_eq!(issue.provider, "jira-cloud-rest");
+        assert_eq!(issue.backend, "jira-cloud-rest");
+        assert_eq!(
+            issue.id,
+            crate::issues::IssueId::jira(&addr.ip().to_string(), "PROJ-10")
+        );
+        assert_eq!(issue.state.category, crate::issues::StateCategory::Started);
+        assert_eq!(issue.type_name.as_deref(), Some("Story"));
+        assert_eq!(issue.labels, ["auth"]);
+        assert_eq!(issue.assignees, ["Dana Doe"]);
+        assert!(issue.created_at.is_some());
         assert_eq!(issue.title, "Cloud auth hardening");
-        assert_eq!(issue.status, "In Progress");
+        assert_eq!(issue.state.label(), "In Progress");
         assert_eq!(issue.description_md, "Cloud ADF description.");
         assert_eq!(issue.linked_docs.len(), 1);
         assert_eq!(issue.linked_docs[0].title, "Auth Design Spec");
 
         let dc = JiraRestProvider::data_center(base_url, "pat-secret".into()).unwrap();
         let dc_issue = dc.fetch_issue("DC-5").unwrap().expect("dc issue");
-        assert_eq!(dc_issue.provider, "jira-dc-rest");
+        assert_eq!(dc_issue.backend, "jira-dc-rest");
         assert_eq!(
             dc_issue.acceptance_criteria_md.as_deref(),
             Some("- Passes CI")
@@ -1032,7 +1097,7 @@ mod tests {
             Path::new("/acme/platform"),
         );
         let issue = provider.fetch_issue("PROJ-42").unwrap().expect("MCP issue");
-        assert_eq!(issue.provider, "atlassian-mcp");
+        assert_eq!(issue.backend, "atlassian-mcp");
         assert_eq!(issue.title, "MCP Jira spec");
         assert_eq!(issue.url, "https://acme.atlassian.net/browse/PROJ-42");
         assert_eq!(issue.linked_docs.len(), 1);
