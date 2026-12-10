@@ -484,6 +484,11 @@ fn render_toolbar(
                 ),
         );
     }
+    bar = bar.child(
+        text(format!("{branch} -> {base}"))
+            .font(theme.ui_semibold(kit))
+            .color(theme.ink),
+    );
     // The worktree this window shows, when the repository has linked ones: a press opens the
     // Worktree Switcher.
     if let Some(badge) = s.worktree_badge() {
@@ -499,11 +504,6 @@ fn render_toolbar(
                 .child(text(badge).font(theme.small(kit)).color(theme.accent)),
         );
     }
-    bar = bar.child(
-        text(format!("{branch} -> {base}"))
-            .font(theme.ui_semibold(kit))
-            .color(theme.ink),
-    );
     // The review's pull request and primary issue, each a link.
     if let Some(pr) = &s.external.pull_request {
         bar = bar.child(
