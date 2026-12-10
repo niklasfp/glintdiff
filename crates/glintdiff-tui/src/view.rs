@@ -2066,12 +2066,28 @@ fn folded_summary(comment: &ReviewComment, t: &TuiTheme) -> Vec<Span<'static>> {
 fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     let t = &model.tui_theme;
     let active = model.focus == FocusPane::Inspector;
-    let tab_title = format!(" Side panel: [{}] ", model.inspector_tab.title());
+    // Code Mode sets its tab apart: an amber border and its badge in the title.
+    let code = model.code_mode() && model.inspector_tab == InspectorTab::Assistant;
+    let tab_title = if code {
+        // The badge first, so a narrow panel cuts the tab's name and not the mode.
+        format!(
+            " {} · Side panel: [{}] ",
+            glintdiff_core::assistant::code_mode::CODE_MODE_BADGE,
+            model.inspector_tab.title()
+        )
+    } else {
+        format!(" Side panel: [{}] ", model.inspector_tab.title())
+    };
+    let border_style = if code {
+        Style::default().fg(t.warn)
+    } else {
+        t.border_style(active)
+    };
     let block = Block::default()
         .title(tab_title)
         .borders(Borders::ALL)
         .style(t.panel_style())
-        .border_style(t.border_style(active));
+        .border_style(border_style);
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -2825,6 +2841,11 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         return;
     }
 
+    if let Overlay::CodeModeTrust { workdir } = &model.overlay {
+        crate::code_mode_view::render_trust_dialog(model, frame, area, workdir);
+        return;
+    }
+
     // The question has its own box: the generic dialog rectangle would leave a blank halo
     // around it.
     if let Overlay::SwitchReviewConfirm {
@@ -2882,6 +2903,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         | Overlay::OpenPullRequest { .. }
         | Overlay::WorktreeSwitcher { .. }
         | Overlay::SwitchReviewConfirm { .. }
+        | Overlay::CodeModeTrust { .. }
         | Overlay::ReviewQueue
         | Overlay::RepositorySearch
         | Overlay::References
@@ -3017,6 +3039,9 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     " Assistant:  A Ask (Tab: quick actions)   Enter Accept draft / jump to citation   x Dismiss draft  Esc Stop  C Clear",
+                ),
+                Line::raw(
+                    " Code Mode:    gc Ask / Code   y Allow once   Y Allow edits in repo (session)   n Reject   (Repo View, AI tab)",
                 ),
                 Line::raw(
                     " In Settings:  d Reset setting to default   u Revert to saved   D Reset section   R Reset all   s Save",

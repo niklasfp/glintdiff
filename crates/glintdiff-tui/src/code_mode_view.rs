@@ -1,0 +1,478 @@
+//! Code Mode in Repo View's `AI` tab, as the terminal draws it: the `[Ask | Code]` toggle and
+//! the `Read-only` badge, the question before a worktree's first use, the permission card the
+//! agent's requests wait on, and the files-modified chip. The same parts and keys as the
+//! desktop app's `code_mode_ui.rs`; what is allowed and why comes from
+//! `glintdiff_core::assistant::code_mode`.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+
+use glintdiff_core::assistant::code_mode::{
+    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CODE_MODE_BADGE, CodeModeRefusal,
+    PermissionDecision, PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL,
+    files_modified_chip,
+};
+use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
+use glintdiff_core::git::DiffTarget;
+
+use crate::mouse::Action;
+use crate::state::{AppModel, Effect, FocusPane, InspectorTab, Overlay, WorkspaceView};
+
+/// The keys of a permission card, in the order its buttons are drawn.
+pub const ALLOW_ONCE_KEY: char = 'y';
+pub const ALLOW_EDITS_KEY: char = 'Y';
+pub const REJECT_KEY: char = 'n';
+
+/// `gc` or the toggle: Ask → Code once nothing refuses it, Code → Ask at once.
+pub fn toggle(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    if model.code_mode() {
+        leave(model, effects);
+        model.status_message = Some("Ask: the read-only assistant.".to_string());
+        return;
+    }
+    if !model.config.assistant.allow_code_mode {
+        model.status_message = Some(CodeModeRefusal::NotAllowed.sentence().to_string());
+        return;
+    }
+    if model.view() != WorkspaceView::Repo {
+        model.status_message = Some(CodeModeRefusal::ReviewView.sentence().to_string());
+        return;
+    }
+    if model.assistant.busy {
+        model.status_message = Some(
+            "The assistant is still answering in Ask mode. Wait for it, or stop it with Esc, \
+             first."
+                .to_string(),
+        );
+        return;
+    }
+    effects.push(Effect::CheckCodeMode);
+}
+
+/// What the runtime found about starting Code Mode here.
+pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
+    // The view may have changed while the check ran: only Repo View gets Code Mode.
+    if model.view() != WorkspaceView::Repo {
+        return;
+    }
+    match refusal {
+        None => {
+            model.assistant_mode = AssistantMode::Code;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Assistant;
+            model.inspector_cursor = 0;
+            model.assistant_scroll = 0;
+            model.status_message = Some(
+                "Code Mode: the agent works in this worktree and asks before every edit, \
+                 command and web fetch."
+                    .to_string(),
+            );
+        }
+        Some(CodeModeRefusal::Untrusted) => {
+            model.overlay = Overlay::CodeModeTrust {
+                workdir: model.context.workdir.clone(),
+            };
+        }
+        Some(refusal) => model.status_message = Some(refusal.sentence().to_string()),
+    }
+}
+
+/// Code Mode is left: back to Ask, and the runtime stops what Code Mode started.
+pub fn leave(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    if !model.code_mode() {
+        return;
+    }
+    model.assistant_mode = AssistantMode::ReviewReadOnly;
+    model.inspector_cursor = 0;
+    model.assistant_scroll = 0;
+    effects.push(Effect::LeaveCodeMode);
+}
+
+/// `y`, `Y`, `n` or a button of the card: the answer to the request that waits.
+pub fn answer(model: &mut AppModel, decision: PermissionDecision, effects: &mut Vec<Effect>) {
+    let Some(prompt) = model.code_assistant.waiting_permission().cloned() else {
+        model.status_message = Some("No request of the agent waits for an answer.".to_string());
+        return;
+    };
+    if decision == PermissionDecision::AllowEditsInRepo && !prompt.session_eligible {
+        model.status_message = Some(
+            "Allowing edits for the session covers only edits of files inside this worktree. \
+             Allow this one once, or reject it."
+                .to_string(),
+        );
+        return;
+    }
+    model.code_assistant.resolve_permission(prompt.id, decision);
+    model.status_message = Some(format!("{}: {}", decision.outcome_label(), prompt.title));
+    effects.push(Effect::RespondPermission {
+        id: prompt.id,
+        decision,
+    });
+}
+
+/// "Review changes →": Review View, with the mode that shows what the agent changed.
+pub fn review_changes(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    let target = match model.target {
+        DiffTarget::CommittedOnly | DiffTarget::SingleCommit { .. } | DiffTarget::Range { .. } => {
+            DiffTarget::BranchAndWorkingTree
+        }
+        _ => DiffTarget::UncommittedOnly,
+    };
+    model.switch_workspace_view(WorkspaceView::Review, effects);
+    if model.target == target {
+        model.reload_seq += 1;
+        effects.push(Effect::RequestReload);
+    } else {
+        model.request_review_switch(
+            target,
+            None,
+            Some("Showing what the Code Mode agent changed.".to_string()),
+            None,
+            effects,
+        );
+    }
+}
+
+/// What the status line says when a request starts to wait: the keys of the answers it may
+/// get, "Allow edits in repo (session)" only where the call may be allowed for the session.
+pub fn waiting_status(model: &AppModel, prompt: &PermissionPrompt) -> String {
+    let what = prompt.kind.label();
+    let answerable = model.focus == FocusPane::Inspector
+        && model.inspector_open
+        && model.inspector_tab == InspectorTab::Assistant;
+    if !answerable {
+        return format!(
+            "The agent asks: {what}. Answer it in the side panel's AI tab (i, then Tab)."
+        );
+    }
+    let session = if prompt.session_eligible {
+        format!(" · {ALLOW_EDITS_KEY}: {ALLOW_EDITS_LABEL}")
+    } else {
+        String::new()
+    };
+    format!(
+        "The agent asks: {what}. {ALLOW_ONCE_KEY}: {ALLOW_ONCE_LABEL}{session} · {REJECT_KEY}: \
+         {REJECT_LABEL}"
+    )
+}
+
+/// Whether a permission key reaches the card: Code Mode, a request waiting, and the side
+/// panel's `AI` tab has the keyboard.
+pub fn takes_permission_keys(model: &AppModel) -> bool {
+    model.overlay == Overlay::None
+        && model.code_mode()
+        && model.inspector_open
+        && model.focus == FocusPane::Inspector
+        && model.inspector_tab == InspectorTab::Assistant
+        && model.code_assistant.waiting_permission().is_some()
+}
+
+/// A piece of a row as wide as its text, and what a press on it does.
+pub type Segment = (String, Option<Action>);
+
+/// The decision a key gives, when [`takes_permission_keys`].
+pub fn permission_key(ch: char) -> Option<PermissionDecision> {
+    match ch {
+        ALLOW_ONCE_KEY => Some(PermissionDecision::AllowOnce),
+        ALLOW_EDITS_KEY => Some(PermissionDecision::AllowEditsInRepo),
+        REJECT_KEY => Some(PermissionDecision::Reject),
+        _ => None,
+    }
+}
+
+/// The first row of the `AI` tab: the `[Ask | Code]` toggle in Repo View, the `Read-only`
+/// badge in Review View, while Code Mode is allowed. `None` while it is not.
+pub fn mode_row(model: &AppModel) -> Option<(Line<'static>, Vec<Segment>)> {
+    if !model.config.assistant.allow_code_mode {
+        return None;
+    }
+    let t = &model.tui_theme;
+    if model.view() != WorkspaceView::Repo {
+        let badge = format!(" {READ_ONLY_BADGE} ");
+        return Some((
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(badge.clone(), t.badge_style()),
+            ]),
+            vec![(" ".to_string(), None), (badge, None)],
+        ));
+    }
+    let code = model.code_mode();
+    let segment = |mode: AssistantMode| {
+        let label = format!(" {} ", mode.label());
+        let style = match (mode, model.assistant_mode == mode) {
+            (AssistantMode::Code, true) => Style::default()
+                .fg(t.warn)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            (_, true) => t.badge_style(),
+            (_, false) => Style::default().fg(t.muted),
+        };
+        (label, style)
+    };
+    let (ask, ask_style) = segment(AssistantMode::ReviewReadOnly);
+    let (code_label, code_style) = segment(AssistantMode::Code);
+    let mut spans = vec![
+        Span::styled(" [", Style::default().fg(t.muted)),
+        Span::styled(ask.clone(), ask_style),
+        Span::styled("|", Style::default().fg(t.muted)),
+        Span::styled(code_label.clone(), code_style),
+        Span::styled("]", Style::default().fg(t.muted)),
+    ];
+    let mut segments = vec![
+        (" [".to_string(), None),
+        (ask, code.then_some(Action::ToggleAssistantMode)),
+        ("|".to_string(), None),
+        (code_label, (!code).then_some(Action::ToggleAssistantMode)),
+        ("]".to_string(), None),
+    ];
+    if code {
+        let badge = format!(" {CODE_MODE_BADGE} ");
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            badge.clone(),
+            Style::default()
+                .fg(t.warn)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        ));
+        segments.push((" ".to_string(), None));
+        segments.push((badge, None));
+    } else {
+        spans.push(Span::styled("  gc", Style::default().fg(t.muted)));
+        segments.push(("  gc".to_string(), None));
+    }
+    Some((Line::from(spans), segments))
+}
+
+/// The chip row a Code Mode turn that changed files leaves: the first row the cursor can rest
+/// on, `Enter` opens Review View on the changes.
+pub fn chip_line(model: &AppModel, count: usize) -> Line<'static> {
+    let t = &model.tui_theme;
+    Line::from(vec![
+        Span::styled(" ◆ ", Style::default().fg(t.warn)),
+        Span::styled(
+            files_modified_chip(count),
+            Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
+/// The rows of the card of the request that waits, pinned above the status line, with the
+/// action each row is.
+pub fn permission_card(
+    model: &AppModel,
+    prompt: &PermissionPrompt,
+    width: usize,
+) -> Vec<(Line<'static>, Option<Action>)> {
+    let t = &model.tui_theme;
+    let mut rows: Vec<(Line<'static>, Option<Action>)> = Vec::new();
+    rows.push((
+        Line::from(vec![
+            Span::styled(" ⚠ The agent asks: ", Style::default().fg(t.warn)),
+            Span::styled(
+                prompt.kind.label().to_string(),
+                Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        None,
+    ));
+    let mut details: Vec<String> = prompt.targets.clone();
+    if details.is_empty() || !details.iter().any(|target| prompt.title.contains(target)) {
+        details.insert(0, prompt.title.clone());
+    }
+    // A path keeps its file name when it is cut, a command or an address its start.
+    let paths = matches!(
+        prompt.kind,
+        PermissionKind::Edit
+            | PermissionKind::Delete
+            | PermissionKind::Move
+            | PermissionKind::Read
+            | PermissionKind::Search
+    );
+    let room = width.saturating_sub(3);
+    for (i, detail) in details.iter().take(3).enumerate() {
+        let is_title = i == 0 && !prompt.targets.iter().any(|target| target == detail);
+        let shown = if paths && !is_title {
+            glintdiff_core::comment_location::shorten_path(detail, room).into_owned()
+        } else {
+            clip(detail, room)
+        };
+        rows.push((
+            Line::styled(format!("   {shown}"), Style::default().fg(t.ink)),
+            None,
+        ));
+    }
+    let button = |key: char, label: &str, decision: PermissionDecision| {
+        (
+            Line::from(vec![
+                Span::raw("   "),
+                Span::styled(
+                    format!("[{key}]"),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    clip(&format!(" {label}"), width.saturating_sub(6)),
+                    Style::default().fg(t.ink),
+                ),
+            ]),
+            Some(Action::Permission(decision)),
+        )
+    };
+    rows.push(button(
+        ALLOW_ONCE_KEY,
+        ALLOW_ONCE_LABEL,
+        PermissionDecision::AllowOnce,
+    ));
+    if prompt.session_eligible {
+        rows.push(button(
+            ALLOW_EDITS_KEY,
+            ALLOW_EDITS_LABEL,
+            PermissionDecision::AllowEditsInRepo,
+        ));
+    }
+    rows.push(button(REJECT_KEY, REJECT_LABEL, PermissionDecision::Reject));
+    if model.focus != FocusPane::Inspector {
+        rows.push((
+            Line::styled(
+                clip("   Tab to the side panel to answer with the keys.", width),
+                Style::default().fg(t.muted),
+            ),
+            None,
+        ));
+    }
+    rows
+}
+
+/// A permission request in the transcript: what was asked and, once answered, the answer.
+pub fn permission_entry(
+    model: &AppModel,
+    prompt: &PermissionPrompt,
+    decision: Option<PermissionDecision>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let t = &model.tui_theme;
+    let (mark, style, outcome) = match decision {
+        None => (
+            " ⚠ ",
+            Style::default().fg(t.warn),
+            "waiting for you".to_string(),
+        ),
+        Some(decision) if decision.allows() => (
+            " ✓ ",
+            Style::default().fg(t.good),
+            decision.outcome_label().to_string(),
+        ),
+        Some(decision) => (
+            " ✗ ",
+            Style::default().fg(t.muted),
+            decision.outcome_label().to_string(),
+        ),
+    };
+    vec![Line::styled(
+        clip(
+            &format!(
+                "{mark}{}: {} · {outcome}",
+                prompt.kind.label(),
+                prompt.title
+            ),
+            width,
+        ),
+        style,
+    )]
+}
+
+/// The question before Code Mode first starts in a worktree.
+pub fn render_trust_dialog(
+    model: &AppModel,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    workdir: &std::path::Path,
+) {
+    let t = &model.tui_theme;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (i, sentence) in trust_question(workdir).into_iter().enumerate() {
+        let style = if i == 0 {
+            Style::default().fg(t.ink).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.ink)
+        };
+        lines.push(Line::styled(sentence, style));
+        lines.push(Line::raw(""));
+    }
+    let confirm = format!("Enter: {TRUST_CONFIRM_LABEL}");
+    let cancel = format!("Esc: {TRUST_CANCEL_LABEL}");
+    lines.push(Line::from(vec![
+        Span::styled(
+            confirm.clone(),
+            Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("    "),
+        Span::styled(cancel.clone(), Style::default().fg(t.ink_secondary)),
+    ]));
+    let width = area.width.saturating_mul(70) / 100;
+    let width = width.max(40).min(area.width);
+    let inner_width = usize::from(width.saturating_sub(4)).max(1);
+    let wrapped: usize = lines
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(inner_width))
+        .sum();
+    let height = u16::try_from(wrapped)
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(area.height);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Trust this worktree for Code Mode? ")
+        .borders(Borders::ALL)
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .style(t.surface_style())
+        .border_style(Style::default().fg(t.warn));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(t.surface_style())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+    model.hits.add(popup, crate::mouse::Hit::Dialog);
+    let y = inner.bottom().saturating_sub(1);
+    model.hits.add_segments(
+        inner.x,
+        y,
+        inner.right(),
+        &[
+            (confirm.as_str(), Some(Action::Confirm)),
+            ("    ", None),
+            (cancel.as_str(), Some(Action::Cancel)),
+        ],
+    );
+}
+
+/// Cuts `text` to `max` columns with an ellipsis.
+fn clip(text: &str, max: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if text.width() <= max {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w + 1 > max {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}

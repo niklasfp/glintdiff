@@ -490,6 +490,12 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::AssistantSend { .. }
             | Effect::AssistantCancel
             | Effect::AssistantClear
+            | Effect::CodeSend { .. }
+            | Effect::CodeClear
+            | Effect::CheckCodeMode
+            | Effect::TrustWorktree { .. }
+            | Effect::LeaveCodeMode
+            | Effect::RespondPermission { .. }
             | Effect::StartQueueRun(_)
             | Effect::StartQueueLocal(_)
             | Effect::SaveQueueSnapshot
@@ -20687,4 +20693,292 @@ mod browsing_writes {
             "the note's row does not push the newest line out: {screen}"
         );
     }
+}
+
+
+/// A model in Repo View with Code Mode allowed and opencode as the agent.
+fn code_mode_model(ws: &ReviewWorkspace) -> AppModel {
+    use glintdiff_core::config::{AcpAssistantConfig, AssistantBackend};
+    let mut config = AppConfig::default();
+    config.assistant.backend = AssistantBackend::Acp;
+    config.assistant.acp = AcpAssistantConfig {
+        command: "opencode acp".to_string(),
+        model: None,
+    };
+    config.assistant.allow_code_mode = true;
+    let mut model = AppModel::from_workspace(ws, config, None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Assistant;
+    model
+}
+
+fn edit_prompt(
+    id: u64,
+    session_eligible: bool,
+) -> glintdiff_core::assistant::code_mode::PermissionPrompt {
+    use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
+    PermissionPrompt {
+        id,
+        tool_call_id: format!("call-{id}"),
+        kind: PermissionKind::Edit,
+        title: "Edit src/calc.rs".to_string(),
+        targets: vec!["src/calc.rs".to_string()],
+        session_eligible,
+    }
+}
+
+#[test]
+fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
+    use glintdiff_core::assistant::code_mode::{AssistantMode, CodeModeRefusal};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+
+    // Off by default: no toggle, no badge, and `gc` explains why.
+    let mut off = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    off.enter_workspace_view(WorkspaceView::Repo);
+    off.inspector_open = true;
+    off.inspector_tab = InspectorTab::Assistant;
+    let screen = render_to_string(&mut off, 160, 30);
+    assert!(!screen.contains("[ Ask | Code ]"), "{screen}");
+    assert!(!screen.contains("Read-only"), "{screen}");
+    assert!(update(&mut off, Msg::ToggleAssistantMode).is_empty());
+    assert_eq!(
+        off.status_message.as_deref(),
+        Some(CodeModeRefusal::NotAllowed.sentence())
+    );
+
+    // Review View shows the static `Read-only` badge, and the toggle refuses there.
+    let mut model = code_mode_model(&ws);
+    let mut effects = Vec::new();
+    model.switch_workspace_view(WorkspaceView::Review, &mut effects);
+    model.inspector_tab = InspectorTab::Assistant;
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(screen.contains("Read-only"), "{screen}");
+    assert!(!screen.contains("[Ask"), "{screen}");
+    assert!(update(&mut model, Msg::ToggleAssistantMode).is_empty());
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+
+    // Repo View: the toggle asks the runtime to check, and only its answer enters Code Mode.
+    let mut model = code_mode_model(&ws);
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(screen.contains("Ask"), "{screen}");
+    assert!(screen.contains("Code"), "{screen}");
+    assert_eq!(
+        update(&mut model, Msg::ToggleAssistantMode),
+        vec![Effect::CheckCodeMode]
+    );
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+    let _ = update(
+        &mut model,
+        Msg::CodeModeChecked(Some(CodeModeRefusal::Agent)),
+    );
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(CodeModeRefusal::Agent.sentence())
+    );
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    assert_eq!(model.assistant_mode, AssistantMode::Code);
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(screen.contains("CODE MODE"), "{screen}");
+    assert!(
+        screen.contains("CODE MODE · Side panel: [Assistant]"),
+        "{screen}"
+    );
+
+    // `gc` is the key of the toggle.
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+    let g = glintdiff_tui::runtime::map_key(key('g'), &model, 10).unwrap();
+    let _ = update(&mut model, g);
+    let c = glintdiff_tui::runtime::map_key(key('c'), &model, 10).unwrap();
+    // Toggling back to Ask leaves Code Mode at once and stops what it started.
+    assert_eq!(update(&mut model, c), vec![Effect::LeaveCodeMode]);
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+}
+
+#[test]
+fn an_untrusted_worktree_asks_before_code_mode_starts() {
+    use glintdiff_core::assistant::code_mode::{AssistantMode, CodeModeRefusal};
+    use glintdiff_tui::runtime::map_key_event;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::ToggleAssistantMode);
+    let _ = update(
+        &mut model,
+        Msg::CodeModeChecked(Some(CodeModeRefusal::Untrusted)),
+    );
+    let workdir = model.context.workdir.clone();
+    assert_eq!(
+        model.overlay,
+        Overlay::CodeModeTrust {
+            workdir: workdir.clone()
+        }
+    );
+    let screen = render_to_string(&mut model, 160, 40);
+    assert!(
+        screen.contains("Trust this worktree for Code Mode?"),
+        "{screen}"
+    );
+    assert!(screen.contains("Trust and start Code Mode"), "{screen}");
+    assert!(screen.contains("Instruction files"), "{screen}");
+
+    // `Esc` keeps Code Mode off; `Enter` records the trust and checks once more.
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert!(matches!(
+        map_key_event(press(KeyCode::Esc), &model.overlay, 10),
+        Some(Msg::OverlayCancel)
+    ));
+    assert!(matches!(
+        map_key_event(press(KeyCode::Enter), &model.overlay, 10),
+        Some(Msg::OverlayConfirm)
+    ));
+    assert_eq!(
+        update(&mut model, Msg::OverlayConfirm),
+        vec![Effect::TrustWorktree { workdir }]
+    );
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+
+    let _ = update(&mut model, Msg::ToggleAssistantMode);
+    let _ = update(
+        &mut model,
+        Msg::CodeModeChecked(Some(CodeModeRefusal::Untrusted)),
+    );
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+}
+
+#[test]
+fn a_permission_request_is_answered_by_key_and_by_button() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::PermissionDecision;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.focus = glintdiff_tui::state::FocusPane::Inspector;
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(1, true))),
+    );
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("Edit src/calc.rs"), "{screen}");
+    assert!(screen.contains("Allow once"), "{screen}");
+    assert!(screen.contains("Allow edits in repo (session)"), "{screen}");
+    assert!(screen.contains("Reject"), "{screen}");
+
+    // `y` allows it once.
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    let msg = glintdiff_tui::runtime::map_key(key, &model, 10).unwrap();
+    assert!(matches!(
+        msg,
+        Msg::AnswerPermission(PermissionDecision::AllowOnce)
+    ));
+    assert_eq!(
+        update(&mut model, msg),
+        vec![Effect::RespondPermission {
+            id: 1,
+            decision: PermissionDecision::AllowOnce
+        }]
+    );
+    assert!(model.code_assistant.waiting_permission().is_none());
+
+    // The next one is rejected with a press on its button.
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(2, true))),
+    );
+    let screen = render_to_string(&mut model, 160, 36);
+    let at = cell_of(&screen, "Reject", Some("[n]"));
+    assert_eq!(
+        click(&mut model, at),
+        vec![Effect::RespondPermission {
+            id: 2,
+            decision: PermissionDecision::Reject
+        }]
+    );
+
+    // A call that may not be allowed for the session refuses `Y` and keeps waiting.
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(3, false))),
+    );
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(
+        !screen.contains("Allow edits in repo (session)"),
+        "{screen}"
+    );
+    assert!(
+        update(
+            &mut model,
+            Msg::AnswerPermission(PermissionDecision::AllowEditsInRepo)
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        model.code_assistant.waiting_permission().map(|p| p.id),
+        Some(3)
+    );
+
+    // The keys are the side panel's: in the diff, `y` keeps its meaning.
+    model.focus = glintdiff_tui::state::FocusPane::Diff;
+    let msg = glintdiff_tui::runtime::map_key(key, &model, 10);
+    assert!(!matches!(msg, Some(Msg::AnswerPermission(_))), "{msg:?}");
+}
+
+#[test]
+fn leaving_repo_view_leaves_code_mode_and_the_chip_opens_the_changes_in_review() {
+    use glintdiff_core::assistant::code_mode::AssistantMode;
+    use glintdiff_core::assistant::{AssistantEvent, TurnSummary};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+
+    // Leaving Repo View answers what waits and stops the agent.
+    let effects = update(&mut model, Msg::ToggleWorkspaceView);
+    assert!(effects.contains(&Effect::LeaveCodeMode), "{effects:?}");
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+
+    // A turn that changed files shows the chip; Enter on it goes to Review View with the
+    // working tree's changes.
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.focus = glintdiff_tui::state::FocusPane::Inspector;
+    model.code_assistant.busy = true;
+    let _ = update(&mut model, Msg::CodeEvent(AssistantEvent::FilesModified(2)));
+    let _ = update(
+        &mut model,
+        Msg::CodeFinished(Ok(TurnSummary {
+            files_modified: Some(2),
+            ..TurnSummary::default()
+        })),
+    );
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(
+        screen.contains("2 files modified · Review changes →"),
+        "{screen}"
+    );
+    let effects = update(&mut model, Msg::ReviewCodeChanges);
+    assert_eq!(model.view(), WorkspaceView::Review);
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::SwitchReview {
+                target: DiffTarget::UncommittedOnly,
+                ..
+            }
+        )),
+        "{effects:?}"
+    );
 }

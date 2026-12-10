@@ -23,9 +23,14 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use glintdiff_core::ReviewWorkspace;
-use glintdiff_core::assistant::{
-    AssistantChat, AssistantRunner, RunnerUpdate, TurnLaunch, mcp_server_command,
+use glintdiff_core::assistant::code_mode::{
+    AssistantMode, CodeModeFacts, CodeModeRefusal, WorktreePresence, code_mode_refusal,
 };
+use glintdiff_core::assistant::runner::{AssistantRunners, CodeLaunch};
+use glintdiff_core::assistant::{
+    AssistantChat, ChatMessage, RunnerUpdate, TurnLaunch, mcp_server_command,
+};
+use glintdiff_core::code_mode_trust::CodeModeTrust;
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::crash::CrashNotice;
@@ -91,7 +96,7 @@ struct ReviewUi {
     images: ImageWorker,
     worker_ready: Arc<AtomicBool>,
     watcher: Option<DirtyWatcher>,
-    assistant: AssistantRunner,
+    assistant: AssistantRunners,
     /// The Review Queue's runs and clone search, which wake the loop through `worker_ready`.
     queue_runs: QueueRuns,
 }
@@ -169,10 +174,12 @@ impl ReviewUi {
         );
 
         // Restore the persisted assistant conversation (shared with the GUI through SQLite).
-        let assistant = AssistantRunner::load(&workspace, &model.config.assistant);
+        let assistant = AssistantRunners::load(&workspace, &model.config.assistant);
         let proposals = std::mem::take(&mut model.assistant.proposals);
-        model.assistant = AssistantChat::from_history(assistant.history());
+        model.assistant = AssistantChat::from_history(assistant.ask.history());
         model.assistant.proposals = proposals;
+        // The Code Mode conversation is its own, in a table of its own.
+        model.code_assistant = AssistantChat::from_history(assistant.code.history());
 
         let watcher = DirtyWatcher::start(
             workspace.git.workdir(),
@@ -667,9 +674,12 @@ fn event_loop(
         worker_ready.store(false, Ordering::Release);
 
         // 0. Drain streamed assistant progress (never blocks typing, scrolling, or navigation).
-        for update_msg in assistant.poll() {
+        for (mode, update_msg) in assistant.poll() {
+            let code = mode == AssistantMode::Code;
             let (msg, finished) = match update_msg {
+                RunnerUpdate::Event(event) if code => (Msg::CodeEvent(event), false),
                 RunnerUpdate::Event(event) => (Msg::AssistantEvent(event), false),
+                RunnerUpdate::Finished(result) if code => (Msg::CodeFinished(result), true),
                 RunnerUpdate::Finished(result) => (Msg::AssistantFinished(result), true),
             };
             if finished {
@@ -1314,6 +1324,15 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
     {
         return Some(Msg::PeekLinkCard);
     }
+    // While a Code Mode request waits and the side panel has the keyboard, `y`, `Y` and `n`
+    // answer it.
+    if crate::code_mode_view::takes_permission_keys(model)
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        && let KeyCode::Char(ch) = key.code
+        && let Some(decision) = crate::code_mode_view::permission_key(ch)
+    {
+        return Some(Msg::AnswerPermission(decision));
+    }
     if key.code == KeyCode::Esc && model.symbol_list_focused() && model.symbols.is_filtered() {
         return Some(Msg::SymbolFilter(SymbolFilterMsg::Clear));
     }
@@ -1393,7 +1412,7 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
 
     // Text-entry overlays capture printable keys directly.
     match overlay {
-        Overlay::ThreadActionConfirm { .. } => {
+        Overlay::ThreadActionConfirm { .. } | Overlay::CodeModeTrust { .. } => {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Some(Msg::OverlayCancel),
                 KeyCode::Enter | KeyCode::Char('y') => Some(Msg::OverlayConfirm),
@@ -1619,6 +1638,43 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
     }
 }
 
+/// What a turn of the assistant is started with, in either mode.
+fn turn_launch(model: &AppModel, workspace: &ReviewWorkspace, message: ChatMessage) -> TurnLaunch {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "glintdiff".into());
+    TurnLaunch {
+        repo_path: workspace.context.workdir.clone(),
+        cli_base: model.cli_base.clone(),
+        target: model.target.clone(),
+        config: model.config.assistant.clone(),
+        labels: model.config.comments.labels(),
+        mcp_command: mcp_server_command(
+            &exe,
+            &workspace.context.workdir,
+            model.cli_base.as_deref(),
+            &model.target,
+            "mcp",
+        ),
+        user_message: message,
+    }
+}
+
+/// Whether Code Mode may start here: the one check of the core, with the trust file read and
+/// the worktree's directory looked at (a handful of small reads, bounded).
+fn code_mode_check(model: &AppModel, workspace: &ReviewWorkspace) -> Option<CodeModeRefusal> {
+    let workdir = workspace.context.workdir.as_path();
+    let trust_file = model.config_paths.code_mode_trust_file();
+    code_mode_refusal(&CodeModeFacts {
+        allow_code_mode: model.config.assistant.allow_code_mode,
+        view: model.view(),
+        target: &model.target,
+        browsing_rev: None,
+        workdir: Some(workdir),
+        worktree: WorktreePresence::check(workdir),
+        config: &model.config.assistant,
+        trusted: CodeModeTrust::is_trusted_in(trust_file, workdir),
+    })
+}
+
 /// Re-reads pending draft comments (agents may add them through the assistant or MCP).
 fn refresh_proposals(model: &mut AppModel, workspace: &ReviewWorkspace) {
     if let Ok(proposals) = workspace
@@ -1658,7 +1714,7 @@ fn execute_effects(
     workspace: &mut ReviewWorkspace,
     worker: &WorkerHandle,
     watcher: Option<&DirtyWatcher>,
-    assistant: &mut AssistantRunner,
+    assistant: &mut AssistantRunners,
     queue_runs: &mut QueueRuns,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> Result<Flow> {
@@ -2065,29 +2121,80 @@ fn execute_effects(
                 }
             }
             Effect::AssistantSend { message } => {
-                let exe = std::env::current_exe().unwrap_or_else(|_| "glintdiff".into());
-                let launch = TurnLaunch {
-                    repo_path: workspace.context.workdir.clone(),
-                    cli_base: model.cli_base.clone(),
-                    target: model.target.clone(),
-                    config: model.config.assistant.clone(),
-                    labels: model.config.comments.labels(),
-                    mcp_command: mcp_server_command(
-                        &exe,
-                        &workspace.context.workdir,
-                        model.cli_base.as_deref(),
-                        &model.target,
-                        "mcp",
-                    ),
-                    user_message: *message,
-                };
-                if let Err(e) = assistant.start(launch) {
+                let launch = turn_launch(model, workspace, *message);
+                if let Err(e) = assistant.start(AssistantMode::ReviewReadOnly, launch, None) {
                     let _ = update(model, Msg::AssistantFinished(Err(e)));
+                }
+            }
+            Effect::CodeSend { message } => {
+                let launch = turn_launch(model, workspace, *message);
+                let code = CodeLaunch {
+                    view: model.view(),
+                    // The TUI browses no revision in Repo View: its files are the working tree.
+                    browsing_rev: None,
+                    trust_file: model
+                        .config_paths
+                        .code_mode_trust_file()
+                        .map(Path::to_path_buf),
+                };
+                if let Err(e) = assistant.start(AssistantMode::Code, launch, Some(code)) {
+                    let _ = update(model, Msg::CodeFinished(Err(e)));
                 }
             }
             Effect::AssistantCancel => assistant.cancel(),
             Effect::AssistantClear => {
-                assistant.clear(&workspace.store, model.session_id);
+                assistant.ask.clear(&workspace.store, model.session_id);
+            }
+            Effect::CodeClear => {
+                assistant.code.clear(&workspace.store, model.session_id);
+            }
+            Effect::CheckCodeMode => {
+                let refusal = code_mode_check(model, workspace);
+                let more = update(model, Msg::CodeModeChecked(refusal));
+                let flow = execute_effects(
+                    more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+                )?;
+                if !matches!(flow, Flow::Continue) {
+                    return Ok(flow);
+                }
+            }
+            Effect::TrustWorktree { workdir } => {
+                let Some(file) = model
+                    .config_paths
+                    .code_mode_trust_file()
+                    .map(Path::to_path_buf)
+                else {
+                    model.status_message = Some(
+                        "There is no state directory to keep the trust in, so Code Mode stays off."
+                            .to_string(),
+                    );
+                    continue;
+                };
+                match CodeModeTrust::trust(&file, &workdir, chrono::Utc::now()) {
+                    Ok(_) => {
+                        let refusal = code_mode_check(model, workspace);
+                        let more = update(model, Msg::CodeModeChecked(refusal));
+                        let flow = execute_effects(
+                            more, model, workspace, worker, watcher, assistant, queue_runs,
+                            terminal,
+                        )?;
+                        if !matches!(flow, Flow::Continue) {
+                            return Ok(flow);
+                        }
+                    }
+                    Err(e) => {
+                        model.status_message = Some(format!(
+                            "Could not record the trust, so Code Mode stays off: {e}"
+                        ));
+                    }
+                }
+            }
+            Effect::LeaveCodeMode => assistant.leave_code_mode(),
+            Effect::RespondPermission { id, decision } => {
+                if !assistant.respond_permission(id, decision) {
+                    model.status_message =
+                        Some("That request is no longer waiting for an answer.".to_string());
+                }
             }
             Effect::AcceptProposal { id } => {
                 match workspace.store.accept_comment_proposal(id) {

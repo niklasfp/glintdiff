@@ -18,6 +18,7 @@ pub mod activity_view;
 pub mod assistant_view;
 pub mod blame_view;
 pub mod branches_view;
+pub mod code_mode_view;
 pub mod comment_view;
 pub mod crash_view;
 pub mod graphics;

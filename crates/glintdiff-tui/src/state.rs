@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
 use glintdiff_core::activity::Activity;
+use glintdiff_core::assistant::code_mode::{AssistantMode, CodeModeRefusal, PermissionDecision};
 use glintdiff_core::assistant::{
     AssistantChat, AssistantError, AssistantEvent, ChatMessage, Citation, PromptContext,
     QuickAction, TurnSummary,
@@ -468,6 +469,11 @@ pub enum Overlay {
         input: String,
         quick: Option<usize>,
     },
+    /// The question before Code Mode first starts in a worktree: what the agent may do there.
+    /// `Enter` / `y` trusts the worktree, `Esc` / `n` leaves it untrusted.
+    CodeModeTrust {
+        workdir: PathBuf,
+    },
     /// Prompt for a pull request to review without checking it out (`#`).
     OpenPullRequest {
         /// The number, `owner/repo#123` or URL typed so far.
@@ -688,6 +694,28 @@ pub enum Effect {
     },
     AssistantCancel,
     AssistantClear,
+    /// Code Mode: start answering in the working tree, every edit, command and fetch asked
+    /// for first.
+    CodeSend {
+        message: Box<ChatMessage>,
+    },
+    /// Code Mode: forget the conversation, including its stored copy.
+    CodeClear,
+    /// Code Mode: work out whether it may start here (the trust file and the worktree's
+    /// directory are read by the runtime) and answer with [`Msg::CodeModeChecked`].
+    CheckCodeMode,
+    /// Code Mode: record that the reviewer trusted the worktree, then check again.
+    TrustWorktree {
+        workdir: PathBuf,
+    },
+    /// Code Mode is left: waiting requests are answered `Cancelled`, a running turn and its
+    /// agent are stopped, and the session's allowance for edits is forgotten.
+    LeaveCodeMode,
+    /// Code Mode: the reviewer's answer to the permission request `id`.
+    RespondPermission {
+        id: u64,
+        decision: PermissionDecision,
+    },
     /// Promote an agent's draft comment to a local review comment (human decision).
     AcceptProposal {
         id: i64,
@@ -895,6 +923,11 @@ pub struct AppModel {
     pub assistant: AssistantChat,
     /// Lines the assistant transcript is scrolled up from its end (0 follows new output).
     pub assistant_scroll: usize,
+    /// Ask or Code in Repo View's `AI` tab. Code only in Repo View, while `[assistant]
+    /// allow_code_mode` is on, and only after the checks of Code Mode found nothing to refuse.
+    pub assistant_mode: AssistantMode,
+    /// The Code Mode conversation, apart from the read-only assistant's.
+    pub code_assistant: AssistantChat,
 
     pub overlay: Overlay,
     pub dirty_banner: bool,
@@ -1598,6 +1631,8 @@ impl AppModel {
             symbol_filter_focused: false,
             assistant,
             assistant_scroll: 0,
+            assistant_mode: AssistantMode::default(),
+            code_assistant: AssistantChat::default(),
             overlay: Overlay::None,
             dirty_banner: false,
             crash: None,
@@ -3299,7 +3334,40 @@ impl AppModel {
         if self.assistant.busy {
             drafts.push("The answer the assistant is still writing");
         }
+        if self.code_assistant.busy {
+            drafts.push("The change the Code Mode agent is still making");
+        }
         drafts
+    }
+
+    /// Whether the `AI` tab shows Code Mode.
+    pub fn code_mode(&self) -> bool {
+        self.assistant_mode == AssistantMode::Code
+    }
+
+    /// The conversation the `AI` tab shows: Code Mode's while it is on, else the read-only
+    /// assistant's.
+    pub fn shown_assistant(&self) -> &AssistantChat {
+        if self.code_mode() {
+            &self.code_assistant
+        } else {
+            &self.assistant
+        }
+    }
+
+    /// Whether the `[Ask | Code]` toggle is offered: in Repo View while `[assistant]
+    /// allow_code_mode` is on.
+    pub fn code_mode_offered(&self) -> bool {
+        self.config.assistant.allow_code_mode && self.view() == WorkspaceView::Repo
+    }
+
+    /// Whether the files-modified chip is a row of the `AI` tab, before the drafts.
+    pub fn files_chip(&self) -> Option<usize> {
+        if self.code_mode() {
+            self.code_assistant.files_modified()
+        } else {
+            None
+        }
     }
 
     /// The worktree the app has open, once the worker has listed them.
@@ -4036,6 +4104,17 @@ pub enum Msg {
     ToggleSearchCase,
     /// The regular-expression setting of the search or find query flipped (`Alt-r`).
     ToggleSearchRegex,
+    /// Switch the `AI` tab between Ask and Code Mode (`gc`, or the toggle).
+    ToggleAssistantMode,
+    /// What the runtime found about starting Code Mode here: `None` when nothing refuses it.
+    CodeModeChecked(Option<CodeModeRefusal>),
+    /// Answer the Code Mode permission request that waits (`y`, `Y`, `n`, or a button).
+    AnswerPermission(PermissionDecision),
+    /// A Code Mode turn's progress.
+    CodeEvent(AssistantEvent),
+    CodeFinished(Result<TurnSummary, AssistantError>),
+    /// "Review changes →": the files a Code Mode turn changed, in Review View.
+    ReviewCodeChanges,
     Quit,
     /// A press of the left mouse button on the cell at `column`, `row`.
     Click {
@@ -4213,6 +4292,16 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
         }
     }
+    // Code Mode exists only in Repo View, on the checked-out working tree, while it is
+    // allowed: whatever took the workspace elsewhere leaves it, and its agent with it.
+    if model.code_mode()
+        && (model.view() != WorkspaceView::Repo
+            || !model.target.is_checked_out()
+            || !model.config.assistant.allow_code_mode)
+    {
+        crate::code_mode_view::leave(model, &mut effects);
+    }
+
     // A pull request is read from Git, not from the files on disk: the working tree holds the
     // checked-out branch. Opening "the file" in an editor would show and edit the wrong one.
     if !model.target.is_checked_out() {
@@ -4998,6 +5087,36 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.assistant.apply(&event);
             return effects;
         }
+        Msg::CodeEvent(event) => {
+            if let AssistantEvent::PermissionRequested(prompt) = &event {
+                model.status_message = Some(crate::code_mode_view::waiting_status(model, prompt));
+            }
+            model.code_assistant.apply(&event);
+            return effects;
+        }
+        Msg::CodeFinished(result) => {
+            model.code_assistant.finish(result.as_ref().err());
+            model.status_message = Some(match &result {
+                Ok(summary) => match summary.files_modified.filter(|n| *n > 0) {
+                    Some(count) => format!(
+                        "Code Mode answered. {}",
+                        glintdiff_core::assistant::code_mode::files_modified_chip(count)
+                    ),
+                    None => "Code Mode answered.".to_string(),
+                },
+                Err(AssistantError::Cancelled) => "Code Mode stopped.".to_string(),
+                Err(e) => format!("Code Mode: {e}"),
+            });
+            if result.is_ok_and(|summary| summary.comments_changed) {
+                model.reload_seq += 1;
+                effects.push(Effect::RequestReload);
+            }
+            return effects;
+        }
+        Msg::CodeModeChecked(refusal) => {
+            crate::code_mode_view::checked(model, refusal);
+            return effects;
+        }
         Msg::AssistantFinished(result) => {
             model.assistant.finish(result.as_ref().err());
             match result {
@@ -5039,7 +5158,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 model.pending_g = true;
                 model.status_message = Some(
-                    "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: file filters)"
+                    "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: file filters, a: ask/code)"
                         .to_string(),
                 );
                 return effects;
@@ -5082,6 +5201,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::OpenCommentComposer if model.pending_g => {
             model.pending_g = false;
             Msg::History(crate::history_view::HistoryMsg::ToggleSubView)
+        }
+        Msg::ToggleNavScope if model.pending_g => {
+            model.pending_g = false;
+            Msg::ToggleAssistantMode
         }
         other => {
             model.pending_g = false;
@@ -5191,9 +5314,16 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     "The assistant is off. Press , and choose a backend under Assistant."
                         .to_string(),
                 );
-            } else if model.assistant.busy {
-                model.status_message =
-                    Some("The assistant is still answering. Press Esc to stop it.".to_string());
+            } else if model.assistant.busy || model.code_assistant.busy {
+                let mode = if model.code_assistant.busy {
+                    AssistantMode::Code
+                } else {
+                    AssistantMode::ReviewReadOnly
+                };
+                model.status_message = Some(format!(
+                    "The assistant is still answering in {} mode. Press Esc to stop it.",
+                    mode.label()
+                ));
             } else {
                 model.overlay = Overlay::AssistantPrompt {
                     input: String::new(),
@@ -5202,7 +5332,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::AssistantCancel => {
-            if model.assistant.busy {
+            if model.assistant.busy || model.code_assistant.busy {
                 model.status_message = Some("Stopping the assistant...".to_string());
                 effects.push(Effect::AssistantCancel);
             }
@@ -5210,14 +5340,27 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::AssistantClear => {
             if model.focus == FocusPane::Inspector
                 && model.inspector_tab == InspectorTab::Assistant
-                && !model.assistant.busy
+                && !model.shown_assistant().busy
             {
-                model.assistant.clear();
                 model.assistant_scroll = 0;
-                model.status_message = Some("Cleared the assistant conversation.".to_string());
-                effects.push(Effect::AssistantClear);
+                if model.code_mode() {
+                    let proposals = std::mem::take(&mut model.code_assistant.proposals);
+                    model.code_assistant.clear();
+                    model.code_assistant.proposals = proposals;
+                    model.status_message = Some("Cleared the Code Mode conversation.".to_string());
+                    effects.push(Effect::CodeClear);
+                } else {
+                    model.assistant.clear();
+                    model.status_message = Some("Cleared the assistant conversation.".to_string());
+                    effects.push(Effect::AssistantClear);
+                }
             }
         }
+        Msg::ToggleAssistantMode => crate::code_mode_view::toggle(model, &mut effects),
+        Msg::AnswerPermission(decision) => {
+            crate::code_mode_view::answer(model, decision, &mut effects);
+        }
+        Msg::ReviewCodeChanges => crate::code_mode_view::review_changes(model, &mut effects),
         Msg::NextPane => {
             model.focus = model.focus.next(model.nav_open, model.inspector_open);
         }
@@ -5640,8 +5783,15 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     }
                 }
                 InspectorTab::Assistant => {
-                    let cursor = model.inspector_cursor;
-                    if model.changes_loading && cursor < model.assistant.proposals.len() {
+                    let mut cursor = model.inspector_cursor;
+                    if model.files_chip().is_some() {
+                        if cursor == 0 {
+                            crate::code_mode_view::review_changes(model, &mut effects);
+                            return effects;
+                        }
+                        cursor -= 1;
+                    }
+                    if model.changes_loading && cursor < model.shown_assistant().proposals.len() {
                         // Whether the draft's file is a change is not known yet.
                         model.status_message = Some(
                             "The changes are still being listed. Accept the draft when they are."
@@ -5650,7 +5800,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     } else if model.is_read_only_browse() {
                         model.status_message =
                             Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
-                    } else if let Some(proposal) = model.assistant.proposals.get(cursor) {
+                    } else if let Some(proposal) = model.shown_assistant().proposals.get(cursor) {
                         // A draft whose file the review no longer changes becomes no comment.
                         match comment_location::new_comment_refusal(proposal.path.as_deref(), |p| {
                             model.entries.iter().any(|e| e.stat.path == p)
@@ -5661,7 +5811,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     } else if let Some(citation) = model
                         .assistant_citations()
                         .into_iter()
-                        .nth(cursor - model.assistant.proposals.len())
+                        .nth(cursor - model.shown_assistant().proposals.len())
                     {
                         navigate_to_location(
                             model,
@@ -7757,12 +7907,28 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 _ => {}
             }
         }
+        Overlay::CodeModeTrust { workdir } => match msg {
+            Msg::OverlayCancel | Msg::Quit => {
+                model.overlay = Overlay::None;
+                model.status_message =
+                    Some("Code Mode stays off: this worktree is not trusted for it.".to_string());
+            }
+            Msg::OverlayConfirm | Msg::SelectOrActivate => {
+                let workdir = workdir.clone();
+                model.overlay = Overlay::None;
+                effects.push(Effect::TrustWorktree { workdir });
+            }
+            _ => {}
+        },
         Overlay::AssistantPrompt { input, quick } => match msg {
             Msg::OverlayCancel => model.overlay = Overlay::None,
             Msg::OverlayChar(ch) => input.push(ch),
             Msg::OverlayBackspace => {
                 input.pop();
             }
+            // The quick actions are about the review: Code Mode has none.
+            Msg::OverlayTab | Msg::MoveDown | Msg::OverlayBackTab | Msg::MoveUp
+                if model.assistant_mode == AssistantMode::Code => {}
             Msg::OverlayTab | Msg::MoveDown | Msg::OverlayBackTab | Msg::MoveUp => {
                 // Step through the quick actions that apply to what is focused, filling the
                 // question box with the selected one.
@@ -7787,6 +7953,19 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         input: prompt,
                         quick: Some(index),
                     };
+                }
+            }
+            Msg::OverlayConfirm if model.assistant_mode == AssistantMode::Code => {
+                let question = input.trim().to_string();
+                if !question.is_empty() {
+                    let message = model.assistant_context().question(&question);
+                    model.overlay = Overlay::None;
+                    model.code_assistant.begin_turn(&question);
+                    model.assistant_scroll = 0;
+                    model.status_message = Some("Asking the Code Mode agent...".to_string());
+                    effects.push(Effect::CodeSend {
+                        message: Box::new(message),
+                    });
                 }
             }
             Msg::OverlayConfirm => {
@@ -8222,7 +8401,9 @@ fn inspector_len(model: &AppModel) -> usize {
         InspectorTab::PrAndIssues => model.pr_tab_items().len(),
         InspectorTab::FileInfo => model.file_info.len(),
         InspectorTab::Assistant => {
-            model.assistant.proposals.len() + model.assistant_citations().len()
+            usize::from(model.files_chip().is_some())
+                + model.shown_assistant().proposals.len()
+                + model.assistant_citations().len()
         }
     }
 }

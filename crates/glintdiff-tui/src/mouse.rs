@@ -97,6 +97,10 @@ pub enum Action {
     DiscardSwitch,
     /// `r` in the Review Queue.
     QueueRefresh,
+    /// `gc`, from the `AI` tab's `[Ask | Code]` toggle.
+    ToggleAssistantMode,
+    /// A button of the Code Mode permission card (`y`, `Y`, `n`).
+    Permission(glintdiff_core::assistant::code_mode::PermissionDecision),
 }
 
 impl Action {
@@ -117,6 +121,8 @@ impl Action {
             Self::OpenWorktrees => Msg::OpenWorktreeSwitcher,
             Self::DiscardSwitch => Msg::DiscardReviewSwitch,
             Self::QueueRefresh => Msg::Queue(crate::queue_view::QueueMsg::Refresh),
+            Self::ToggleAssistantMode => Msg::ToggleAssistantMode,
+            Self::Permission(decision) => Msg::AnswerPermission(decision),
         }
     }
 }

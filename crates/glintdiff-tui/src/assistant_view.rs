@@ -26,11 +26,41 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
         return;
     }
     let active = model.focus == FocusPane::Inspector;
-    let chat = &model.assistant;
+    let chat = model.shown_assistant();
 
-    // Selectable rows: pending drafts first, then citations from the latest answer.
+    // The `[Ask | Code]` toggle, or the `Read-only` badge, pinned above the transcript.
+    let mut area = area;
+    let mut height = height;
+    if let Some((line, segments)) = crate::code_mode_view::mode_row(model) {
+        frame.render_widget(
+            Paragraph::new(vec![line]).style(t.panel_style()),
+            Rect { height: 1, ..area },
+        );
+        let segments: Vec<(&str, Option<crate::mouse::Action>)> = segments
+            .iter()
+            .map(|(text, action)| (text.as_str(), *action))
+            .collect();
+        model
+            .hits
+            .add_segments(area.x, area.y, area.right(), &segments);
+        area = Rect {
+            y: area.y.saturating_add(1),
+            height: area.height.saturating_sub(1),
+            ..area
+        };
+        height = area.height as usize;
+        if height == 0 {
+            return;
+        }
+    }
+
+    // Selectable rows: the files-modified chip of Code Mode, pending drafts, then citations
+    // from the latest answer.
     let citations = model.assistant_citations();
     let mut selectable: Vec<Line<'static>> = Vec::new();
+    if let Some(count) = model.files_chip() {
+        selectable.push(crate::code_mode_view::chip_line(model, count));
+    }
     for proposal in &chat.proposals {
         selectable.push(Line::from(vec![
             Span::styled(" ● ", Style::default().fg(t.tag_color(&proposal.label))),
@@ -70,7 +100,9 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     // The drafts and citations shown, under the header row.
     let mut selectable_rows = 0..0;
     if !selectable.is_empty() {
-        let header = if chat.proposals.is_empty() {
+        let header = if chat.proposals.is_empty() && model.files_chip().is_some() {
+            " Enter: open".to_string()
+        } else if chat.proposals.is_empty() {
             " Jump to (Enter)".to_string()
         } else {
             format!(
@@ -102,6 +134,18 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
             });
         }
     }
+    // The request that waits for the reviewer, with its buttons, above the status line.
+    let mut card_actions: Vec<(usize, crate::mouse::Action)> = Vec::new();
+    if model.code_mode()
+        && let Some(prompt) = chat.waiting_permission()
+    {
+        for (line, action) in crate::code_mode_view::permission_card(model, prompt, width) {
+            if let Some(action) = action {
+                card_actions.push((bottom.len(), action));
+            }
+            bottom.push(line);
+        }
+    }
     bottom.push(status_line(model, width));
 
     // The browsing note takes a row of its own, so the newest line stays in view; a tab with
@@ -112,6 +156,14 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
         .filter(|_| height > bottom.len());
     let note_row = usize::from(note.is_some());
     let transcript_height = height.saturating_sub(bottom.len() + note_row);
+    for (row, action) in &card_actions {
+        let y = area
+            .y
+            .saturating_add((transcript_height + note_row + row) as u16);
+        model
+            .hits
+            .add_row(area, y, 1, crate::mouse::Hit::Action(*action));
+    }
     // The header row comes first, after the transcript and the note, then a row per draft or
     // citation.
     let first = area
@@ -159,7 +211,7 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
 
 fn status_line(model: &AppModel, width: usize) -> Line<'static> {
     let t = &model.tui_theme;
-    let (text, style) = match model.assistant.activity() {
+    let (text, style) = match model.shown_assistant().activity() {
         Some(activity) => (
             format!(" {activity}  Esc: stop"),
             Style::default().fg(t.warn),
@@ -167,6 +219,10 @@ fn status_line(model: &AppModel, width: usize) -> Line<'static> {
         None if !model.config.assistant.is_enabled() => (
             " Assistant off · , Settings → Assistant".to_string(),
             Style::default().fg(t.muted),
+        ),
+        None if model.code_mode() => (
+            " A ask the agent · C clear · gc Ask · ^u/^d scroll".to_string(),
+            Style::default().fg(t.warn),
         ),
         None => (
             " A ask · C clear · ^u/^d scroll".to_string(),
@@ -184,7 +240,20 @@ fn empty_state(model: &AppModel, width: usize) -> Vec<Line<'static>> {
             lines.push(Line::styled(format!(" {row}"), style));
         }
     };
-    if model.config.assistant.is_enabled() {
+    if model.code_mode() {
+        push(
+            "Code Mode: ask the agent to change code in this worktree.",
+            Style::default().fg(t.warn),
+        );
+        push(
+            "It reads files without asking and asks you before every edit, command and web fetch. Press A to ask, gc to go back to Ask.",
+            Style::default().fg(t.muted),
+        );
+        push(
+            &format!("Agent: {}", model.config.assistant.summary()),
+            Style::default().fg(t.muted),
+        );
+    } else if model.config.assistant.is_enabled() {
         push(
             "Ask the review assistant about this diff.",
             Style::default().fg(t.ink),
@@ -309,6 +378,20 @@ fn entry_lines(model: &AppModel, entry: &ChatEntry, width: usize) -> Vec<Line<'s
         }
         ChatEntry::Notice { text } => prefixed(text, " · ", Style::default().fg(t.warn)),
         ChatEntry::Error { text } => prefixed(text, " ✗ ", Style::default().fg(t.crit)),
+        ChatEntry::Permission { prompt, decision } => {
+            crate::code_mode_view::permission_entry(model, prompt, *decision, width)
+        }
+        ChatEntry::FilesModified { count } => vec![Line::styled(
+            clip(
+                &if *count == 1 {
+                    " ◆ 1 file modified".to_string()
+                } else {
+                    format!(" ◆ {count} files modified")
+                },
+                width,
+            ),
+            Style::default().fg(t.muted),
+        )],
     }
 }
 
@@ -322,6 +405,10 @@ pub fn render_assistant_prompt(
 ) {
     let t = &model.tui_theme;
     let ctx = model.assistant_context();
+    if model.code_mode() {
+        render_code_prompt(model, frame, popup, input);
+        return;
+    }
     let block = Block::default()
         .title(" Ask the review assistant (Enter: send · Tab: quick action · Esc: cancel) ")
         .borders(Borders::ALL)
@@ -392,6 +479,63 @@ pub fn render_assistant_prompt(
         Style::default().fg(t.muted),
     ));
 
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(t.surface_style())
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+/// The question box in Code Mode: amber, with the Code Mode placeholder and no quick actions.
+fn render_code_prompt(model: &AppModel, frame: &mut Frame<'_>, popup: Rect, input: &str) {
+    use glintdiff_core::assistant::code_mode::{CODE_MODE_BADGE, CODE_MODE_PLACEHOLDER};
+    let t = &model.tui_theme;
+    let block = Block::default()
+        .title(format!(
+            " {CODE_MODE_BADGE} · ask the agent to change code (Enter: send · Esc: cancel) "
+        ))
+        .borders(Borders::ALL)
+        .style(t.surface_style())
+        .border_style(Style::default().fg(t.warn));
+    let input_span = if input.is_empty() {
+        Span::styled(
+            format!("▏{CODE_MODE_PLACEHOLDER}"),
+            Style::default().fg(t.muted),
+        )
+    } else {
+        Span::styled(
+            format!("{input}▏"),
+            Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+        )
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(" Worktree: ", Style::default().fg(t.muted)),
+            Span::styled(
+                model.context.workdir.display().to_string(),
+                Style::default().fg(t.info),
+            ),
+            Span::styled(
+                format!("   ({})", model.config.assistant.summary()),
+                Style::default().fg(t.muted),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                " > ",
+                Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+            ),
+            input_span,
+        ]),
+        Line::raw(""),
+        Line::styled(
+            " The agent runs in this worktree and reads its files without asking. Every edit, command and web fetch waits for your answer in the AI tab.",
+            Style::default().fg(t.warn),
+        ),
+    ];
     frame.render_widget(
         Paragraph::new(lines)
             .style(t.surface_style())
