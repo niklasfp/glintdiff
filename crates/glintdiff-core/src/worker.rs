@@ -150,6 +150,18 @@ pub enum WorkerReq<F: WorkerFrontend> {
     ListWorktrees {
         seq: u64,
     },
+    /// List local branches, remote branches and tags, read-only from the refs and the object
+    /// database. Answered by [`WorkerResp::RefsLoaded`].
+    ListRefs {
+        seq: u64,
+    },
+    /// Count how far each tip is from the default branch the base cascade resolves. Bounded
+    /// and lazy: the frontend asks for the rows in view first. Answered by
+    /// [`WorkerResp::AheadBehindLoaded`].
+    AheadBehind {
+        seq: u64,
+        tips: Vec<crate::refs::AheadBehindTip>,
+    },
     ResolveDefinition {
         seq: u64,
         document: NavTarget,
@@ -287,6 +299,21 @@ pub enum WorkerResp<F: WorkerFrontend> {
     WorktreesLoaded {
         seq: u64,
         worktrees: Vec<crate::refs::WorktreeInfo>,
+        error: Option<String>,
+    },
+    /// The repository's local branches, remote branches and tags. `error` says why the list is
+    /// empty or shorter than the refs Git holds, when it is.
+    RefsLoaded {
+        seq: u64,
+        refs: crate::refs::RefList,
+        error: Option<String>,
+    },
+    /// Ahead/behind counts of the tips a frontend named, against the default branch the base
+    /// cascade resolved (`base`, its name). `error` says why none could be counted.
+    AheadBehindLoaded {
+        seq: u64,
+        base: Option<String>,
+        counts: Vec<(String, crate::refs::AheadBehind)>,
         error: Option<String>,
     },
     DefinitionResolved {
@@ -446,6 +473,43 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                 },
             }
         }
+        WorkerReq::ListRefs { seq } => {
+            let now = chrono::Utc::now().timestamp();
+            match crate::refs::list_refs(&ws.git, now) {
+                Ok(refs) => WorkerResp::RefsLoaded {
+                    seq,
+                    refs,
+                    error: None,
+                },
+                Err(e) => WorkerResp::RefsLoaded {
+                    seq,
+                    refs: crate::refs::RefList::default(),
+                    error: Some(e.to_string()),
+                },
+            }
+        }
+        WorkerReq::AheadBehind { seq, tips } => match ws.git.default_base() {
+            Some((base, _oid)) => match crate::refs::ahead_behind(&ws.git, &base, &tips) {
+                Ok(counts) => WorkerResp::AheadBehindLoaded {
+                    seq,
+                    base: Some(base),
+                    counts,
+                    error: None,
+                },
+                Err(e) => WorkerResp::AheadBehindLoaded {
+                    seq,
+                    base: Some(base),
+                    counts: Vec::new(),
+                    error: Some(e.to_string()),
+                },
+            },
+            None => WorkerResp::AheadBehindLoaded {
+                seq,
+                base: None,
+                counts: Vec::new(),
+                error: None,
+            },
+        },
         WorkerReq::CompleteStats { seq, mut stats } => {
             let error = ws.complete_stats(&mut stats).err().map(|e| e.to_string());
             WorkerResp::StatsCompleted { seq, stats, error }

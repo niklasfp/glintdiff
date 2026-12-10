@@ -201,7 +201,7 @@ fn request(model: &mut AppModel, effects: &mut Vec<Effect>, line: u32) {
         seq: model.blame.seq,
         request: BlameRequest { path, rev, range },
         context: Box::new(model.context.clone()),
-        target: model.target.clone(),
+        target: model.repo_target(),
     });
 }
 

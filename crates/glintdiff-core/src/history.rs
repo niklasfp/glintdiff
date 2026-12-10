@@ -66,6 +66,8 @@ pub enum HistorySubView {
     #[default]
     Files,
     Commits,
+    /// The repository's worktrees, local and remote branches, and tags.
+    Branches,
 }
 
 impl HistorySubView {
@@ -73,13 +75,16 @@ impl HistorySubView {
         match self {
             Self::Files => "Files",
             Self::Commits => "Commits",
+            Self::Branches => "Branches",
         }
     }
 
+    /// The next sub-view `H` (or `gc`) goes to: `Files`, then `Commits`, then `Branches`.
     pub fn toggled(self) -> Self {
         match self {
             Self::Files => Self::Commits,
-            Self::Commits => Self::Files,
+            Self::Commits => Self::Branches,
+            Self::Branches => Self::Files,
         }
     }
 }

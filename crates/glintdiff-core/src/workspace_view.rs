@@ -186,6 +186,10 @@ pub struct ViewMemory {
     pub last_line: u32,
     /// The main pane's mode in this view.
     pub main_view_mode: MainViewMode,
+    /// The branch, tag or commit Repo View browses, when it is not the working tree. Its tree,
+    /// Source view, symbols, previews and blame are read at that revision, and everything that
+    /// would write into the working tree is refused.
+    pub browse_ref: Option<crate::refs::BrowseRef>,
 }
 
 /// Per-view state kept while the workspace runs: which view is active and what each one

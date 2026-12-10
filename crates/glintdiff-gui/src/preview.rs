@@ -680,7 +680,7 @@ impl AppState {
             let within = usize::try_from(budget).unwrap_or(usize::MAX);
             let Ok(blob) =
                 ws.git
-                    .read_repo_file_within(&ws.context, &ws.target, &repo_path, within)
+                    .read_repo_file_within(&ws.context, &self.repo_target(), &repo_path, within)
             else {
                 continue;
             };

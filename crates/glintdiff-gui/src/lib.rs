@@ -7,6 +7,7 @@
 pub mod activity_ui;
 pub mod assistant_ui;
 pub mod blame_ui;
+pub mod branches_ui;
 pub mod cli;
 pub mod comments_ui;
 pub mod compare_ui;
@@ -412,6 +413,14 @@ pub enum PaletteAction {
     ToggleGeneratedFiles,
     /// Show the whole repository tree again.
     ClearFileFilters,
+    /// Browse the selected branch or tag read-only in Repo View.
+    BrowseAtRef,
+    /// Compare the selected branch or tag with the review's base, in Review View.
+    CompareRef,
+    /// Show the commits of the selected branch or tag.
+    ViewBranchCommits,
+    /// Leave Browse-at-Ref and show the working tree again.
+    ReturnToWorkingTree,
 }
 
 /// The commands Repo View's palette lists first, in its own group.
@@ -586,6 +595,9 @@ pub struct AppState {
     pub views: WorkspaceViews,
     /// Repo View's `Commits` navigator, the commit inspector and the `File Info` dossier.
     pub history: history_ui::HistoryUi,
+    /// Repo View's `Branches` navigator: the worktrees, local and remote branches and tags,
+    /// with their filter and lazily counted ahead/behind.
+    pub branches: branches_ui::BranchUi,
     pub file_dossier: history_ui::FileInfoUi,
     pub main_view_mode: MainViewMode,
     pub source_view: Option<SourceFileView>,
@@ -975,6 +987,7 @@ impl AppState {
             },
             views,
             history: history_ui::HistoryUi::new(),
+            branches: branches_ui::BranchUi::new(),
             file_dossier: history_ui::FileInfoUi::default(),
             source_view: None,
             source_rev: None,
@@ -2442,6 +2455,10 @@ impl AppState {
     /// Why the focused file cannot be opened in an editor, when it cannot: a pull request is
     /// read from Git, and the files on disk are the checked-out branch.
     fn editor_unavailable(&mut self) -> bool {
+        if self.view() == WorkspaceView::Repo && self.browse_ref().is_some() {
+            self.status_message = Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
+            return true;
+        }
         if self.config.target.is_checked_out() {
             return false;
         }
@@ -3351,6 +3368,23 @@ impl AppState {
                     PaletteAction::ToggleInspector,
                 ),
                 (
+                    "Browse at Ref", Some("Enter"), PaletteAction::BrowseAtRef),
+                (
+                    "Compare Ref with Base",
+                    Some("c"),
+                    PaletteAction::CompareRef,
+                ),
+                (
+                    "View Branch Commits",
+                    Some("v"),
+                    PaletteAction::ViewBranchCommits,
+                ),
+                (
+                    "Return to Working Tree",
+                    Some("Esc"),
+                    PaletteAction::ReturnToWorkingTree,
+                ),
+                (
                     "Switch to Repo View",
                     Some("\\ / gv"),
                     PaletteAction::SwitchWorkspaceView(WorkspaceView::Repo),
@@ -3682,6 +3716,37 @@ impl AppState {
             PaletteAction::Reload => self.reload_repo(),
             PaletteAction::OpenRepository => self.choose_repository(),
             PaletteAction::SwitchWorktree => self.open_worktree_switcher(),
+            PaletteAction::BrowseAtRef => {
+                if self.branches_shown() {
+                    self.branch_activate();
+                } else {
+                    self.status_message =
+                        Some("Open the Branches navigator to browse a ref.".to_string());
+                }
+            }
+            PaletteAction::CompareRef => {
+                if self.branches_shown() {
+                    self.branch_compare();
+                } else {
+                    self.status_message =
+                        Some("Open the Branches navigator to compare a ref.".to_string());
+                }
+            }
+            PaletteAction::ViewBranchCommits => {
+                if self.branches_shown() {
+                    self.branch_view_commits();
+                } else {
+                    self.status_message =
+                        Some("Open the Branches navigator to show a branch's commits.".to_string());
+                }
+            }
+            PaletteAction::ReturnToWorkingTree => {
+                if self.browse_ref().is_some() {
+                    self.return_to_working_tree();
+                } else {
+                    self.status_message = Some("The working tree is already shown.".to_string());
+                }
+            }
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
@@ -4676,6 +4741,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     s.end_g_chord();
 
     // Repo View's history surfaces have keys of their own while they are shown.
+    // `Esc` is the one step back from Browse-at-Ref the banner promises.
+    if e.key == Key::Escape && s.view() == WorkspaceView::Repo && s.browse_ref().is_some() {
+        s.return_to_working_tree();
+        return true;
+    }
     // The commit inspector owns its keys while it is open and the main pane has the
     // keyboard, whatever the navigator shows.
     if s.history.inspector.is_some() && s.focused_pane() == FocusPane::Diff && e.key == Key::Escape
@@ -4709,6 +4779,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => {}
         }
+    }
+
+    // The Branches navigator's own keys: filter, compare and branch commits.
+    if crate::branches_ui::branch_key(s, e, tx) {
+        return true;
     }
 
     // The keys that move a cursor go to the pane that has the keyboard: `j` / `k` and the
@@ -6430,6 +6505,8 @@ pub const SCENES: &[SceneDef] = &[
         s.tree_filters.hide_generated = true;
         s.nav_rows_changed();
     }),
+    ("repo-branches", |s| repo_branches_scene(s, false)),
+    ("repo-browse-ref", |s| repo_branches_scene(s, true)),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
     // the file it shows and names the one it waits for. Last, because the state is held: the
     // scenes above expect a pane that shows the selected file.
@@ -6713,6 +6790,50 @@ fn repo_commits_scene(s: &mut AppState) {
     s.inspector_open = true;
     s.inspector_tab = InspectorTab::FileInfo;
     s.focus = FocusPane::Diff;
+    s.status_message = None;
+}
+
+/// The Branches navigator, filled synchronously from the samples so the scene shows the
+/// sections, the filter and the counts in one frame; with `browse`, the banner and tree of a
+/// read-only ref.
+fn repo_branches_scene(s: &mut AppState, browse: bool) {
+    s.switch_workspace_view(WorkspaceView::Repo, None);
+    s.ensure_repo_files_loaded();
+    if let Some(path) = s
+        .repo_files
+        .iter()
+        .find(|path| path.ends_with(".rs"))
+        .cloned()
+    {
+        s.open_repo_file(&path, true);
+    }
+    s.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
+    s.worktrees = glintdiff_core::refs::sample_worktrees();
+    s.branches = crate::branches_ui::sample_ui();
+    s.branch_rows_changed();
+    let rows = s.branch_rows();
+    if let Some(position) = (0..rows.len()).find(|index| {
+        matches!(
+            rows.get(*index),
+            Some(crate::rows::BranchRow::Ref(at))
+                if s.branches.refs.rows.get(*at).is_some_and(|entry| entry.short_name == "feat/repo-view")
+        )
+    }) {
+        s.branches.cursor = position;
+    }
+    if browse {
+        let head = s
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.context.head_oid.clone())
+            .unwrap_or_default();
+        s.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(head, "main"));
+        s.repo_files.clear();
+        s.repo_files_loaded = false;
+        s.ensure_repo_files_loaded();
+    }
+    s.inspector_open = false;
+    s.focus = FocusPane::Files;
     s.status_message = None;
 }
 

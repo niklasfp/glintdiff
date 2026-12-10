@@ -27,6 +27,7 @@ below.
 | `nav` | Building and flattening the directory tree for 5,000 and 100,000 paths; go-to-definition with an empty and a filled symbol index |
 | `blame` | Repo View's blame on the generated `history` fixture: the lines of a viewport window and the whole file |
 | `history` | A page of the commit log, one file's history across renames and its dossier, on the generated `history` fixture |
+| `refs` | Listing the branches and tags of the generated `history` fixture, and one bounded ahead/behind walk against its default branch |
 | `classify` | Parsing `.gitattributes`, and bucketing 5,000 paths with 0, 10 and 200 attribute rules |
 | `description` | Preparing a pull request description for display (HTML removed, references and URLs linked) and parsing the result, at 1 KiB, 15 KiB and 122 KiB |
 | `front_matter` | Finding and reading the front matter of a Markdown file into preview rows, YAML and TOML, at 2, 16 and 64 keys, and parsing a file with its block |
@@ -96,7 +97,7 @@ without that variable reads the user's file for that one phase and then ignores 
 | Scenario | Processes | What is recorded |
 | --- | --- | --- |
 | `startup` | `core`, `tui`, `gui`, `gui-app` | Start of `main` to first frame, by phase, over several launches |
-| `interactions` | `tui`, `gui` | Frame times in both layouts; input-to-frame latency for opening the largest diff, scrolling by wheel and by cursor line, hunk navigation, layout, whitespace, context expansion, go to definition, "load anyway" on a file over the cap, file switching, navigator modes and folders, the whole-repository tree with source views, toggling the blame gutter and reading it to the end of the file, and the palette; memory at checkpoints |
+| `interactions` | `tui`, `gui` | Frame times in both layouts; input-to-frame latency for opening the largest diff, scrolling by wheel and by cursor line, hunk navigation, layout, whitespace, context expansion, go to definition, "load anyway" on a file over the cap, file switching, navigator modes and folders, the whole-repository tree with source views, toggling the blame gutter and reading it to the end of the file, the Branches navigator's filter and Browse-at-Ref, and the palette; memory at checkpoints |
 | `session` | `tui`, `gui` | Three passes over up to 300 files, opening and scrolling each, with memory after every 100 files |
 | `watch` | `core` | Starting the file watcher on the working tree, its memory, false reports while idle, and the time from a file being created to the watcher reporting it |
 

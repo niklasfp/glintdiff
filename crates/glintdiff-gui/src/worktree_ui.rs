@@ -228,6 +228,7 @@ impl AppState {
         self.worktrees_loading = false;
         self.worktrees = worktrees;
         self.worktrees_error = error;
+        self.branch_rows_changed();
         if self.worktree_ui.open {
             self.worktree_ui.selected = keep
                 .and_then(|key| {

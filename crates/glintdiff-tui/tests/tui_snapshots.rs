@@ -498,6 +498,8 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::ReadQueueDetail(_)
             | Effect::TurnQueueOn
             | Effect::SaveQueueView(_)
+            | Effect::ListRefs { .. }
+            | Effect::AheadBehind { .. }
             | Effect::Quit => {}
         }
     }
@@ -19318,4 +19320,248 @@ fn handing_back_to_the_review_says_when_there_is_no_changed_file() {
         model.status_message.as_deref(),
         Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE)
     );
+}
+mod branches {
+    use super::*;
+    use glintdiff_core::refs::{AHEAD_BEHIND_BATCH, AheadBehind};
+    use glintdiff_tui::branches_view::{BranchMsg, BranchRow};
+
+    fn model() -> (tempfile::TempDir, AppModel) {
+        let dir = super::setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        (dir, model)
+    }
+
+    fn branches_model() -> (tempfile::TempDir, AppModel) {
+        let (dir, mut model) = model();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.worktrees = glintdiff_core::refs::sample_worktrees();
+        model.branches.refs = glintdiff_core::refs::sample_refs();
+        model.branches.now = glintdiff_core::refs::SAMPLE_NOW;
+        model.branches.base = Some("main".to_string());
+        model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+        model.focus = FocusPane::Files;
+        model.branches.rebuild(&model.worktrees);
+        (dir, model)
+    }
+
+    fn select_short(model: &mut AppModel, short: &str) {
+        let position = model
+            .branches
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    BranchRow::Ref(index)
+                        if model
+                            .branches
+                            .refs
+                            .rows
+                            .get(*index)
+                            .is_some_and(|entry| entry.short_name == short)
+                )
+            })
+            .expect("the row is listed");
+        model.branches.cursor = position;
+    }
+
+    #[test]
+    fn the_branches_navigator_lists_the_sections_and_keeps_the_counts_of_tags_out() {
+        let (_dir, mut model) = branches_model();
+        let screen = render_to_string(&mut model, 156, 40);
+        for section in ["Worktrees", "Local Branches", "Remote Branches", "Tags"] {
+            assert!(screen.contains(section), "{section} is missing:\n{screen}");
+        }
+        for name in ["feat/repo-view", "origin/feat/repo-view", "v1.0.0"] {
+            assert!(screen.contains(name), "{name} is missing:\n{screen}");
+        }
+        assert!(!screen.contains("Browsing"));
+        // Tags have no ahead/behind walk at all.
+        assert!(
+            model
+                .branches
+                .refs
+                .rows
+                .iter()
+                .filter(|row| row.is_tag())
+                .all(|row| row.ahead.is_none() && row.tip_oid.is_some())
+        );
+    }
+
+    #[test]
+    fn a_filter_narrows_the_sections_and_enter_browses_a_ref_read_only() {
+        let (_dir, mut model) = branches_model();
+        let _ = update(&mut model, Msg::Branch(BranchMsg::FocusFilter));
+        for ch in "repo-view".chars() {
+            let _ = update(&mut model, Msg::Branch(BranchMsg::FilterChar(ch)));
+        }
+        let _ = update(&mut model, Msg::Branch(BranchMsg::FilterDone));
+        let names: Vec<String> = model
+            .branches
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                BranchRow::Ref(index) => model
+                    .branches
+                    .refs
+                    .rows
+                    .get(*index)
+                    .map(|entry| entry.short_name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["feat/repo-view", "origin/feat/repo-view"]);
+        assert!(
+            !model
+                .branches
+                .rows
+                .iter()
+                .any(|row| matches!(row, BranchRow::Worktree(_))),
+            "a worktree that does not match stays out"
+        );
+
+        select_short(&mut model, "feat/repo-view");
+        let effects = update(&mut model, Msg::SelectOrActivate);
+        assert!(
+            matches!(effects.as_slice(), [Effect::RequestRepoFiles]),
+            "{effects:?}"
+        );
+        let browse = model.browse_ref().expect("browsing").clone();
+        assert_eq!(browse.label, "feat/repo-view");
+        assert_eq!(
+            model.repo_target(),
+            DiffTarget::SingleCommit {
+                rev: "refs/heads/feat/repo-view".to_string()
+            }
+        );
+        let screen = render_to_string(&mut model, 156, 40);
+        assert!(
+            screen.contains("Browsing feat/repo-view · read-only"),
+            "{screen}"
+        );
+        // The editor opens the working tree's file only.
+        model.focused_path = Some("src/lib.rs".to_string());
+        let effects = update(&mut model, Msg::OpenInEditor);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL)
+        );
+        // One step back to the working tree.
+        let _ = update(&mut model, Msg::ReturnToWorkingTree);
+        assert!(model.browse_ref().is_none());
+        assert!(matches!(
+            model.repo_target(),
+            DiffTarget::BranchAndWorkingTree
+        ));
+    }
+
+    #[test]
+    fn c_compares_a_branch_with_the_base_in_review_view() {
+        let (_dir, mut model) = branches_model();
+        select_short(&mut model, "feat/repo-view");
+        let effects = update(&mut model, Msg::Branch(BranchMsg::Compare));
+        let switch = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SwitchReview { target, .. } => Some(target.clone()),
+                _ => None,
+            })
+            .expect("a switch");
+        assert_eq!(
+            switch,
+            DiffTarget::Range {
+                base: model.review_base(),
+                head: "refs/heads/feat/repo-view".to_string(),
+                name: Some("feat/repo-view (ref feat/repo-view)".to_string()),
+            }
+        );
+        assert_eq!(model.views.active(), WorkspaceView::Review);
+    }
+
+    #[test]
+    fn v_shows_the_commits_of_the_selected_branch() {
+        let (_dir, mut model) = branches_model();
+        select_short(&mut model, "feat/repo-view");
+        let effects = update(&mut model, Msg::Branch(BranchMsg::ViewCommits));
+        assert_eq!(model.history.sub_view, glintdiff_tui::NavSubView::Commits);
+        assert_eq!(
+            model.history.log.query.scope,
+            glintdiff_core::history::CommitScope::Ref("refs/heads/feat/repo-view".to_string())
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RequestCommitLog { .. })),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn ahead_and_behind_are_asked_in_bounded_batches_that_fill_rows_in_place() {
+        let (_dir, mut model) = branches_model();
+        // A branch whose count has not arrived yet.
+        model.branches.refs.rows[1].ahead = None;
+        let before = model.branches.rows.clone();
+        let effects = glintdiff_tui::branches_view::after_update(&mut model);
+        let (seq, tips) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::AheadBehind { seq, tips } => Some((*seq, tips.clone())),
+                _ => None,
+            })
+            .expect("a batch");
+        assert!(!tips.is_empty() && tips.len() <= AHEAD_BEHIND_BATCH);
+        assert!(
+            tips.iter()
+                .all(|tip| tip.key.starts_with("refs/heads/")
+                    || tip.key.starts_with("refs/remotes/")),
+            "tags are never counted: {tips:?}"
+        );
+        let counts = vec![(
+            tips[0].key.clone(),
+            AheadBehind {
+                ahead: 2,
+                behind: 1,
+                ..AheadBehind::default()
+            },
+        )];
+        let _ = update(
+            &mut model,
+            Msg::Branch(BranchMsg::CountsLoaded {
+                seq,
+                base: Some("main".to_string()),
+                counts,
+                error: None,
+            }),
+        );
+        // No row moved, appeared or disappeared.
+        assert_eq!(model.branches.rows, before);
+        assert_eq!(model.branches.base.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn the_cursor_skips_section_headings() {
+        let (_dir, mut model) = branches_model();
+        model
+            .branches
+            .move_to(glintdiff_tui::branches_view::Edge::Top);
+        let first = model.branches.cursor;
+        assert!(matches!(model.branches.rows[first], BranchRow::Worktree(_)));
+        model.branches.move_cursor(1);
+        assert!(matches!(
+            model.branches.rows[model.branches.cursor],
+            BranchRow::Worktree(_)
+        ));
+        // Four worktrees, then the local section heading is stepped over.
+        for _ in 0..4 {
+            model.branches.move_cursor(1);
+        }
+        assert!(matches!(
+            model.branches.rows[model.branches.cursor],
+            BranchRow::Ref(_)
+        ));
+    }
 }

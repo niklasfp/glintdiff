@@ -332,6 +332,7 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             error,
         },
         WorkerResp::Error { task, message, .. } => Msg::WorkerError { task, message },
+        WorkerResp::RefsLoaded { .. } | WorkerResp::AheadBehindLoaded { .. } => Msg::RequestReload,
     }
 }
 
@@ -349,6 +350,8 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         WorkerResp::CommitDetailLoaded { .. } => "commit_detail",
         WorkerResp::FileHistoryLoaded { .. } => "file_history",
         WorkerResp::FileDossierLoaded { .. } => "file_dossier",
+        WorkerResp::RefsLoaded { .. } => "refs_loaded",
+        WorkerResp::AheadBehindLoaded { .. } => "ahead_behind",
         WorkerResp::JobDone(_) => "image_prepared",
         WorkerResp::ExternalSynced { .. }
         | WorkerResp::ReviewPublished { .. }
@@ -834,6 +837,50 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
         app.input(&mut rec, "close_tree_filters", Msg::OverlayCancel)?;
     }
 
+    // Repo View's branches: the list, its filter, the movement keys and Browse-at-Ref.
+    app.input(
+        &mut rec,
+        "open_branches",
+        Msg::History(glintdiff_tui::history_view::HistoryMsg::ToggleSubView),
+    )?;
+    app.settle(&mut rec)?;
+    app.input(&mut rec, "branch_move", Msg::MoveDown)?;
+    app.input(
+        &mut rec,
+        "branch_filter",
+        Msg::Branch(glintdiff_tui::branches_view::BranchMsg::FocusFilter),
+    )?;
+    for ch in "main".chars() {
+        app.input(
+            &mut rec,
+            "branch_filter_type",
+            Msg::Branch(glintdiff_tui::branches_view::BranchMsg::FilterChar(ch)),
+        )?;
+    }
+    app.input(
+        &mut rec,
+        "branch_filter_done",
+        Msg::Branch(glintdiff_tui::branches_view::BranchMsg::FilterDone),
+    )?;
+    app.settle(&mut rec)?;
+    if app.model.branches_shown() {
+        let rows = app.model.branches.rows.clone();
+        if let Some(index) = rows
+            .iter()
+            .position(|row| matches!(row, glintdiff_tui::branches_view::BranchRow::Ref(_)))
+        {
+            app.model.branches.cursor = index;
+            app.input(
+                &mut rec,
+                "branch_browse",
+                Msg::Branch(glintdiff_tui::branches_view::BranchMsg::Activate),
+            )?;
+            app.settle(&mut rec)?;
+            app.frames(&mut rec, "browse_ref_source", 10);
+            app.input(&mut rec, "branch_return", Msg::ReturnToWorkingTree)?;
+            app.settle(&mut rec)?;
+        }
+    }
     app.input(&mut rec, "switch_to_review_view", Msg::ToggleWorkspaceView)?;
     app.settle(&mut rec)?;
 

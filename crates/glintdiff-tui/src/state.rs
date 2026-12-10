@@ -505,6 +505,9 @@ pub enum Overlay {
         /// The Review Queue row this switch finishes opening, when it came from there: the row
         /// is remembered as opened only once the review is actually shown.
         queue_open: Option<PullRequestKey>,
+        /// The view the review opens in, when it is not the one that asked (a comparison
+        /// asked from Repo View opens in Review View).
+        switch_to_view: Option<WorkspaceView>,
     },
     /// The report of a crash of an earlier run (`!`), scrolled by `scroll` lines.
     CrashReport {
@@ -739,6 +742,15 @@ pub enum Effect {
     ListWorktrees {
         seq: u64,
     },
+    /// Read the repository's branches and tags.
+    ListRefs {
+        seq: u64,
+    },
+    /// Count how far these refs are from the default branch.
+    AheadBehind {
+        seq: u64,
+        tips: Vec<glintdiff_core::refs::AheadBehindTip>,
+    },
     Quit,
 }
 
@@ -824,6 +836,9 @@ pub struct AppModel {
     /// Repo View's `Commits` navigator and the commit inspector, and the `File Info` tab's
     /// dossier.
     pub history: crate::history_view::HistoryPane,
+    /// Repo View's `Branches` navigator: the worktrees, local and remote branches and tags,
+    /// with their filter and lazily counted ahead/behind.
+    pub branches: crate::branches_view::BranchPane,
     /// A commit's review is being resolved: the marks still belong to the review on screen.
     pub switching_review: bool,
     pub file_dossier: crate::history_view::FileInfoPane,
@@ -1547,6 +1562,7 @@ impl AppModel {
             main_view_mode: MainViewMode::Diff,
             views: WorkspaceViews::new(),
             history: crate::history_view::HistoryPane::new(),
+            branches: crate::branches_view::BranchPane::new(),
             switching_review: false,
             file_dossier: crate::history_view::FileInfoPane::default(),
             source_gutter: None,
@@ -2099,6 +2115,80 @@ impl AppModel {
         }
     }
 
+    /// Whether the `Branches` navigator is the one shown.
+    pub fn branches_shown(&self) -> bool {
+        self.view() == WorkspaceView::Repo && self.history.sub_view == NavSubView::Branches
+    }
+
+    /// The ref Repo View browses, when it is not the working tree.
+    pub fn browse_ref(&self) -> Option<&glintdiff_core::refs::BrowseRef> {
+        self.views.memory().browse_ref.as_ref()
+    }
+
+    /// The target Repo View's tree, Source view, symbols, previews and blame read: the
+    /// reviewed target, or the branch, tag or commit being browsed.
+    pub fn repo_target(&self) -> DiffTarget {
+        if self.view() != WorkspaceView::Repo {
+            return self.target.clone();
+        }
+        match self.browse_ref() {
+            Some(browse) => browse.target(),
+            None => self.target.clone(),
+        }
+    }
+
+    /// The base a comparison can resolve: the ref of a checked-out review, else the commit the
+    /// app's cascade landed on (a pull request's display base branch may not exist here).
+    pub fn review_base(&self) -> String {
+        if self.target.is_checked_out() {
+            self.context.base_ref.clone()
+        } else {
+            self.context
+                .base_oid
+                .clone()
+                .unwrap_or_else(|| self.context.base_ref.clone())
+        }
+    }
+
+    /// Browses `browse` in Repo View, or returns to the working tree with `None`: the tree,
+    /// Source view, symbols, previews and blame read that revision, and everything that would
+    /// write into the working tree is refused. The file the reader was in is kept when it
+    /// exists there; another file is opened when it does not.
+    pub fn set_browse_ref(
+        &mut self,
+        browse: Option<glintdiff_core::refs::BrowseRef>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let keep = self.shown_path().map(str::to_string);
+        let browsing = browse.is_some();
+        self.views.memory_mut().browse_ref = browse;
+        // Nothing in the pane belongs to the revision any more.
+        self.source_view = None;
+        self.source_syntax.clear();
+        self.source_rev = None;
+        self.source_rev_pending = None;
+        self.source_gutter = None;
+        self.blame.ready();
+        self.file_dossier.requested = None;
+        self.file_dossier.dossier = None;
+        self.file_info.clear();
+        self.repo_files.clear();
+        self.repo_files_loaded = false;
+        self.repo_files_truncated = false;
+        self.pending_jump = None;
+        self.pending_repo_handoff = keep.map(|path| (path, 1));
+        if browsing {
+            self.history.sub_view = NavSubView::Files;
+            self.main_view_mode = MainViewMode::Source;
+            self.focus = FocusPane::Files;
+            self.nav_scope = NavScope::AllFiles;
+        }
+        self.rebuild_nav_rows();
+        if self.view() == WorkspaceView::Repo {
+            effects.push(Effect::RequestRepoFiles);
+        }
+    }
+
     /// Opens the file a switch from Review View left to hand over, once the repository listing
     /// is there. A path the listing does not hold (a file beyond the cap, or one deleted in the
     /// review) leaves Repo View with no file and says why.
@@ -2127,6 +2217,9 @@ impl AppModel {
                 ));
             }
             self.diff_rows.clear();
+            self.source_view = None;
+            self.source_syntax.clear();
+            self.blame.ready();
             self.loading_file = false;
             return;
         }
@@ -3170,10 +3263,47 @@ impl AppModel {
         queue_open: Option<PullRequestKey>,
         effects: &mut Vec<Effect>,
     ) {
+        self.request_review_switch_with(target, None, repository, notice, queue_open, effects);
+    }
+
+    /// [`Self::request_review_switch`] that also shows `view` once the review starts: a
+    /// comparison opens in Review View, whichever view asked for it.
+    pub fn request_review_switch_in_view(
+        &mut self,
+        target: DiffTarget,
+        view: WorkspaceView,
+        repository: Option<PathBuf>,
+        notice: Option<String>,
+        queue_open: Option<PullRequestKey>,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.request_review_switch_with(
+            target,
+            Some(view),
+            repository,
+            notice,
+            queue_open,
+            effects,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_review_switch_with(
+        &mut self,
+        target: DiffTarget,
+        switch_to_view: Option<WorkspaceView>,
+        repository: Option<PathBuf>,
+        notice: Option<String>,
+        queue_open: Option<PullRequestKey>,
+        effects: &mut Vec<Effect>,
+    ) {
         let drafts = self.unsaved_drafts();
         if drafts.is_empty() {
             if let Some(key) = &queue_open {
                 self.queue.finish_open(key);
+            }
+            if let Some(view) = switch_to_view {
+                self.views.set_active(view);
             }
             self.overlay = Overlay::None;
             effects.push(Effect::SwitchReview {
@@ -3197,6 +3327,7 @@ impl AppModel {
                 discard_selected: false,
                 previous,
                 queue_open,
+                switch_to_view,
             };
         }
     }
@@ -3716,6 +3847,10 @@ pub enum Msg {
     OpenFuzzyJump,
     /// The filter field of the AST Symbols tab: focus it, type into it, clear it, confirm it.
     SymbolFilter(SymbolFilterMsg),
+    /// The `Branches` navigator: moving its cursor, its filter and what a row opens.
+    Branch(crate::branches_view::BranchMsg),
+    /// Leave Browse-at-Ref and show the working tree again.
+    ReturnToWorkingTree,
     OpenThemePicker,
     OpenSettings,
     ToggleHelp,
@@ -3935,6 +4070,16 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 .to_string(),
         );
     }
+    // Browse-at-Ref shows another revision: `e` would open a file of the working tree under the
+    // name of a file of the revision.
+    if model.browse_ref().is_some()
+        && effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::OpenInEditor { .. }))
+    {
+        effects.retain(|effect| !matches!(effect, Effect::OpenInEditor { .. }));
+        model.status_message = Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
+    }
     // A pull request is read from Git, not from the files on disk: the working tree holds the
     // checked-out branch. Opening "the file" in an editor would show and edit the wrong one.
     if !model.target.is_checked_out() {
@@ -4030,6 +4175,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     }
     if let Some(history_msg) = crate::history_view::from_nav_msg(model, &msg) {
         return crate::history_view::update(model, history_msg);
+    }
+    // The Branches navigator takes the movement keys while it has the keyboard.
+    if let Some(branch_msg) = crate::branches_view::from_nav_msg(model, &msg) {
+        return crate::branches_view::update(model, branch_msg);
     }
     // Background worker messages and watcher dirty signals are always processed cleanly
     // without disrupting active modals or scroll position!
@@ -4570,6 +4719,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.worktrees_loading = false;
             model.worktrees = worktrees;
             model.worktrees_error = error;
+            model.branches.rebuild(&model.worktrees);
             if let Overlay::WorktreeSwitcher { selected } = &mut model.overlay {
                 *selected = keep
                     .and_then(|key| {
@@ -4617,10 +4767,24 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return effects;
         }
         Msg::WorkerRepoFilesLoaded { files, truncated } => {
+            // Browse-at-Ref opens a file of the revision when the one the reader was in is not
+            // there, so the Source view shows the ref rather than the file it replaced.
+            let handoff_missing = model
+                .pending_repo_handoff
+                .as_ref()
+                .is_some_and(|(path, _)| !files.iter().any(|listed| &listed.path == path));
             model.repo_files = files.iter().map(|info| info.path.clone()).collect();
             model.repo_file_info = files;
+            let first_browse_file = (model.browse_ref().is_some()
+                && (model.pending_repo_handoff.is_none() || handoff_missing)
+                && model.source_view.is_none())
+            .then(|| model.repo_files.first().cloned())
+            .flatten();
             model.repo_files_loaded = true;
             model.repo_files_truncated = truncated;
+            if let Some(path) = first_browse_file {
+                model.pending_repo_handoff = Some((path, 1));
+            }
             if let Some(notice) = glintdiff_core::workspace_view::repo_files_notice(
                 truncated,
                 glintdiff_core::git::MAX_REPO_FILES,
@@ -4775,6 +4939,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     if let Some(history_msg) = crate::history_view::from_nav_msg(model, &msg) {
         return crate::history_view::update(model, history_msg);
     }
+    // The Branches navigator takes the movement keys while it has the keyboard.
+    if let Some(branch_msg) = crate::branches_view::from_nav_msg(model, &msg) {
+        return crate::branches_view::update(model, branch_msg);
+    }
 
     // A showing preview scrolls instead of the text cursor, and owns its own toggle.
     if crate::preview::intercept(model, &msg) {
@@ -4792,6 +4960,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::History(history_msg) => return crate::history_view::update(model, history_msg),
         Msg::Blame(blame_msg) => return crate::blame_view::update(model, blame_msg),
+        Msg::Branch(branch_msg) => return crate::branches_view::update(model, branch_msg),
+        Msg::ReturnToWorkingTree => {
+            model.set_browse_ref(None, &mut effects);
+            model.status_message = Some("Back to the working tree.".to_string());
+            return effects;
+        }
         Msg::Quit => effects.push(Effect::Quit),
         Msg::ToggleHelp => model.overlay = Overlay::Help { scroll: 0 },
         Msg::OpenCrashReport => effects.extend(crate::crash_view::open(model)),
@@ -5929,6 +6103,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.dirty_banner = false;
             model.status_message = Some("Reloading repository...".to_string());
             effects.push(Effect::RequestReload);
+            // A ref can be moved by another program while the review is open.
+            if model.branches_shown() || !model.branches.refs.is_empty() {
+                effects.push(model.branches.request_refs());
+            }
         }
         Msg::SyncExternal => {
             model.syncing_external = true;
@@ -6604,6 +6782,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             discard_selected,
             previous,
             queue_open,
+            switch_to_view,
             ..
         } => match msg {
             Msg::OverlayCancel | Msg::Quit => {
@@ -6624,6 +6803,9 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.queue.finish_open(&key);
                 }
                 previous.take();
+                if let Some(view) = *switch_to_view {
+                    model.views.set_active(view);
+                }
                 model.overlay = Overlay::None;
                 effects.push(Effect::SwitchReview {
                     target,
@@ -6641,6 +6823,9 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         model.queue.finish_open(&key);
                     }
                     previous.take();
+                    if let Some(view) = *switch_to_view {
+                        model.views.set_active(view);
+                    }
                     model.overlay = Overlay::None;
                     effects.push(Effect::SwitchReview {
                         target,

@@ -50,7 +50,9 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
         frame.render_widget(Block::default().style(t.surface_style()), area);
     }
 
-    let header_height = 1 + u16::from(model.dirty_banner) + u16::from(model.crash.is_some());
+    let browsing = model.view() == WorkspaceView::Repo && model.browse_ref().is_some();
+    let header_height =
+        1 + u16::from(model.dirty_banner) + u16::from(model.crash.is_some()) + u16::from(browsing);
     let v_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -296,6 +298,27 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         );
         lines.push(unlink_clipped(banner, area.width));
     }
+    if let Some(browse) = model
+        .browse_ref()
+        .filter(|_| model.view() == WorkspaceView::Repo)
+    {
+        let banner = format!(" {} ", browse.banner());
+        let hint = " Esc returns to the working tree ";
+        let y = area.y.saturating_add(lines.len() as u16);
+        model.hits.add_segments(
+            area.x,
+            y,
+            area.right(),
+            &[
+                (banner.as_str(), Some(Action::ReturnToWorkingTree)),
+                (hint, None),
+            ],
+        );
+        lines.push(Line::from(vec![
+            Span::styled(banner, t.banner_style()),
+            Span::styled(hint, Style::default().fg(t.muted)),
+        ]));
+    }
     if model.dirty_banner {
         let text = " Changes detected — press r to reload ";
         let y = area.y.saturating_add(lines.len() as u16);
@@ -476,6 +499,12 @@ fn nav_title(model: &AppModel) -> String {
 fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     if model.view() == WorkspaceView::Repo && model.history.is_commits() {
         crate::history_view::render_navigator(model, frame, area);
+        return;
+    }
+    if model.view() == WorkspaceView::Repo
+        && model.history.sub_view == crate::state::NavSubView::Branches
+    {
+        crate::branches_view::render_navigator(model, frame, area);
         return;
     }
     let t = model.tui_theme.clone();
@@ -2885,7 +2914,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel   \\ / gv Review / Repo",
                 ),
                 Line::raw(
-                    " Repo commits: gc Commits   a Scope   f Filter   m Merges   H File history   Enter Open   Esc Back",
+                    " Repo lists:   gc Files / Commits / Branches   Commits: a Scope  f Filter  m Merges  H File history  Enter Open",
                 ),
                 Line::from(format!(
                     "               1-4 Side panel tab, Review View: {review_tabs}"
@@ -2964,6 +2993,9 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     " Worktrees:   gw Main and linked worktrees   Enter Switch   c Compare with base   y Copy path",
+                ),
+                Line::raw(
+                    " Repo refs:    Enter Browse read-only   c Compare   v Commits   f Filter   Esc Working tree   gw Worktrees",
                 ),
                 Line::raw(
                     " AST Symbols:  Enter Jump to symbol   / Filter the list (fn: struct: by kind)   Esc Clear filter",

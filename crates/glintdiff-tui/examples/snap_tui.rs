@@ -137,6 +137,8 @@ const SCENES: &[&str] = &[
     "worktrees-confirm",
     "repo-commits",
     "repo-blame",
+    "repo-branches",
+    "repo-browse-ref",
     "repo-search",
     "repo-references",
     "find-in-file",
@@ -408,6 +410,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.inspector_open = true;
             model.inspector_tab = InspectorTab::FileInfo;
             model.focus = glintdiff_tui::FocusPane::Diff;
+            model.status_message = None;
+        }
+        "repo-branches" | "repo-browse-ref" => {
+            model.enter_workspace_view(WorkspaceView::Repo);
+            model.nav_scope = NavScope::AllFiles;
+            model.repo_files = ws.list_repo_files()?;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            if let Some(path) = model
+                .repo_files
+                .iter()
+                .find(|path| path.ends_with(".rs"))
+                .cloned()
+            {
+                model.load_source_sync(&ws, &path, false)?;
+            }
+            model.worktrees = glintdiff_core::refs::sample_worktrees();
+            model.worktrees_loading = false;
+            model.branches = glintdiff_tui::branches_view::sample_pane();
+            model.branches.rebuild(&model.worktrees);
+            if let Some(position) = model.branches.rows.iter().position(|row| {
+                matches!(
+                    row,
+                    glintdiff_tui::branches_view::BranchRow::Ref(index)
+                        if model
+                            .branches
+                            .refs
+                            .rows
+                            .get(*index)
+                            .is_some_and(|entry| entry.short_name == "feat/repo-view")
+                )
+            }) {
+                model.branches.cursor = position;
+            }
+            model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+            model.focus = glintdiff_tui::FocusPane::Files;
+            if scene == "repo-browse-ref" {
+                let head = model.context.head_oid.clone().unwrap_or_default();
+                model.views.memory_mut().browse_ref =
+                    Some(glintdiff_core::refs::BrowseRef::new(head, "main"));
+                let target = model.repo_target();
+                model.repo_files = ws.git.list_repo_files(&ws.context, &target)?;
+                model.repo_files_loaded = true;
+                model.rebuild_nav_rows();
+            }
             model.status_message = None;
         }
         "repo-blame" => {

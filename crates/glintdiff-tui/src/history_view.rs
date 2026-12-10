@@ -483,8 +483,8 @@ pub fn update(model: &mut AppModel, msg: HistoryMsg) -> Vec<Effect> {
                 model.switch_workspace_view(WorkspaceView::Repo, &mut effects);
                 model.history.sub_view = NavSubView::Files;
             }
-            match model.history.sub_view {
-                NavSubView::Files => {
+            match model.history.sub_view.toggled() {
+                NavSubView::Commits => {
                     model.history.sub_view = NavSubView::Commits;
                     model.nav_scope = NavScope::AllFiles;
                     model.history.cursor = 0;
@@ -494,7 +494,21 @@ pub fn update(model: &mut AppModel, msg: HistoryMsg) -> Vec<Effect> {
                         effects.push(commit_log_effect(model));
                     }
                 }
-                NavSubView::Commits => {
+                NavSubView::Branches => {
+                    model.history.sub_view = NavSubView::Branches;
+                    model.history.file = None;
+                    model.history.filter_focused = false;
+                    model.history.inspector = None;
+                    model.history.inspector_seq += 1;
+                    model.nav_scope = NavScope::AllFiles;
+                    model.focus = FocusPane::Files;
+                    model.branches.scroll = 0;
+                    model.branches.rebuild(&model.worktrees);
+                    if model.branches.refs.is_empty() && !model.branches.loading {
+                        effects.push(model.branches.request_refs());
+                    }
+                }
+                NavSubView::Files => {
                     model.history.sub_view = NavSubView::Files;
                     model.history.file = None;
                     model.history.filter_focused = false;

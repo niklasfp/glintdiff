@@ -766,7 +766,7 @@ impl AppState {
             MainViewMode::Source => WorkerReq::LoadSource {
                 seq,
                 path: load.path.clone(),
-                target,
+                target: self.repo_target(),
                 allow_large,
                 rev: load.rev.clone(),
                 gutter: (self.view() == WorkspaceView::Repo)
@@ -908,7 +908,7 @@ impl AppState {
             // Asked for when the reload is answered.
             return;
         }
-        let target = self.config.target.clone();
+        let target = self.repo_target();
         self.send_worker(WorkerReq::ListRepoFiles { target });
     }
 
@@ -1019,7 +1019,7 @@ impl AppState {
         self.background.nav_seq += 1;
         let seq = self.background.nav_seq;
         let changed_stats = self.entries.iter().map(|e| e.stat.clone()).collect();
-        let target = self.config.target.clone();
+        let target = self.repo_target();
         self.send_worker(WorkerReq::ResolveDefinition {
             seq,
             document,
@@ -1043,7 +1043,7 @@ impl AppState {
         };
         self.background.nav_seq += 1;
         let seq = self.background.nav_seq;
-        let target_mode = self.config.target.clone();
+        let target_mode = self.repo_target();
         self.send_worker(WorkerReq::LoadPeekSnippet {
             seq,
             document,
@@ -1713,9 +1713,22 @@ impl AppState {
                     // reload is answered.
                     return;
                 }
+                let handoff_missing = self
+                    .pending_repo_handoff
+                    .as_ref()
+                    .is_some_and(|(path, _)| !files.iter().any(|listed| &listed.path == path));
                 self.repo_files = files.iter().map(|info| info.path.clone()).collect();
                 self.repo_file_info = files;
+                // Browsing a ref with nothing open lands on the ref's first file.
+                let first_browse_file = (self.browse_ref().is_some()
+                    && (self.pending_repo_handoff.is_none() || handoff_missing)
+                    && self.source_view.is_none())
+                .then(|| self.repo_files.first().cloned())
+                .flatten();
                 self.repo_files_truncated = truncated;
+                if let Some(path) = first_browse_file {
+                    self.pending_repo_handoff = Some((path, 1));
+                }
                 if let Some(notice) = glintdiff_core::workspace_view::repo_files_notice(
                     truncated,
                     glintdiff_core::git::MAX_REPO_FILES,
@@ -1781,6 +1794,15 @@ impl AppState {
                 worktrees,
                 error,
             } => self.apply_worktrees(seq, worktrees, error),
+            WorkerResp::RefsLoaded { seq, refs, error } => {
+                self.apply_branches_loaded(seq, refs, error)
+            }
+            WorkerResp::AheadBehindLoaded {
+                seq,
+                base,
+                counts,
+                error,
+            } => self.apply_branch_counts(seq, base, counts, error),
             WorkerResp::DefinitionResolved {
                 seq,
                 query_name,
@@ -2000,6 +2022,10 @@ impl AppState {
             self.repo_files_loaded = false;
             self.background.repo_files_requested = false;
             self.ensure_repo_files_loaded();
+        }
+        // A ref can be moved by another program while the review is open.
+        if self.branches_shown() || !self.branches.refs.is_empty() {
+            self.request_branches();
         }
 
         match pending.then {

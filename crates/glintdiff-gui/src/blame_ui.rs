@@ -297,7 +297,7 @@ impl AppState {
             seq,
             git: workspace.git.clone(),
             context: workspace.context.clone(),
-            target: workspace.target.clone(),
+            target: self.repo_target(),
             request: BlameRequest { path, rev, range },
             now: self
                 .blame
