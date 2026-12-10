@@ -776,6 +776,29 @@ fn event_loop(
             }
         }
 
+        // 1d. A link's preview card: its details fetched on threads of their own, and the
+        // link the pointer rested on long enough to fetch.
+        for (url, outcome) in model.link_card.fetches.poll() {
+            let _ = update(model, Msg::LinkCardFetched { url, outcome });
+        }
+        if !model.link_card.fetches.is_full()
+            && let Some(target) = model.link_card.previews.due(Instant::now())
+        {
+            match execute_effects(
+                vec![Effect::FetchLinkCard(target)],
+                model,
+                workspace,
+                worker,
+                watcher,
+                assistant,
+                queue_runs,
+                terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
         // 2. Poll debounced dirty watcher (banner-only, never shifts viewport!).
         if let Some(w) = watcher
             && w.is_dirty()
@@ -833,8 +856,9 @@ fn drop_superseded_image_jobs(model: &mut AppModel, dropped: Vec<ImageKey>) {
 }
 
 /// Waits up to one tick for input that means something and returns its message. Events that
-/// mean nothing (the pointer moving, a drag, a released button or key) are read and dropped
-/// within the same tick, so moving the mouse never wakes a redraw. A resize records its
+/// mean nothing (the pointer moving within or between cells that are no link, a drag, a
+/// released button or key) are read and dropped within the same tick, so moving the mouse
+/// wakes a redraw only when it moves onto another link or off one. A resize records its
 /// timestamp and returns at once with no message, so the next frame is drawn (and any
 /// already-uploaded Kitty images are re-placed immediately), while per-size worker decodes
 /// wait out [`RESIZE_DEBOUNCE`].
@@ -881,12 +905,23 @@ fn next_input(
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 model.status_message = None;
                 let viewport_half = (terminal.size()?.height / 2).max(5) as usize;
-                return Ok(map_key(key, model, viewport_half));
+                let msg = map_key(key, model, viewport_half);
+                // Any other key takes a link's card down too, and does what it does.
+                if !matches!(msg, Some(Msg::DismissLinkCard | Msg::PeekLinkCard)) {
+                    crate::link_card::dismiss(model);
+                }
+                return Ok(msg);
             }
             Event::Mouse(mouse) => {
                 let Some(msg) = crate::mouse::map_mouse_event(mouse) else {
                     continue;
                 };
+                // A move counts only when it takes the pointer onto another link or off one.
+                if let Msg::PointerMoved { column, row } = msg
+                    && !crate::link_card::hover_changes(model, column, row)
+                {
+                    continue;
+                }
                 // The regions are of the frame on the screen: a click on a screen of another
                 // size waits for the frame that size draws.
                 let size = terminal.size()?;
@@ -1132,6 +1167,17 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
         }
         let enabled = model.config.review_queue.enabled;
         return crate::queue_view::map_key(key, &model.queue, enabled).map(Msg::Queue);
+    }
+    // `Esc` takes a link's preview card down before it does anything else.
+    if key.code == KeyCode::Esc && crate::link_card::is_shown(model, Instant::now()) {
+        return Some(Msg::DismissLinkCard);
+    }
+    // `K` in the `PR & Jira` tab shows the card of the row under the cursor.
+    if key.code == KeyCode::Char('K')
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        && crate::link_card::peeks_here(model)
+    {
+        return Some(Msg::PeekLinkCard);
     }
     if key.code == KeyCode::Esc && model.symbol_list_focused() && model.symbols.is_filtered() {
         return Some(Msg::SymbolFilter(SymbolFilterMsg::Clear));
@@ -1721,6 +1767,18 @@ fn execute_effects(
                     Err(e) => model.status_message = Some(format!("Dismiss failed: {e}")),
                 }
                 refresh_proposals(model, workspace);
+            }
+            Effect::FetchLinkCard(target) => {
+                let setup =
+                    workspace.link_fetch_setup(&model.config, model.external.links.github());
+                model
+                    .link_card
+                    .fetches
+                    .push(glintdiff_core::link_preview::LinkCardFetch::start(
+                        target,
+                        setup,
+                        || {},
+                    ));
             }
             Effect::OpenUrl(url) => {
                 model.status_message = Some(match open_in_browser(&url) {

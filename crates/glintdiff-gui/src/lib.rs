@@ -15,6 +15,7 @@ pub mod description_ui;
 pub mod focus_ui;
 pub mod front_matter_ui;
 pub mod github_ui;
+pub mod link_card_ui;
 pub mod links_ui;
 pub mod login_env;
 pub mod markdown_ui;
@@ -61,6 +62,7 @@ use glintdiff_core::error::CoreError;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow, GitRepository, flatten_directory_tree};
+use glintdiff_core::link_preview::sample::SampleCard;
 use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
 use glintdiff_core::providers::{ExternalReviewContext, PublishDefaults, ReviewVerdict};
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
@@ -494,6 +496,8 @@ pub struct AppState {
     /// The Review Queue on Home: its rows, the chosen view and filter, and the runs that
     /// fill it. Session-wide, like the start page.
     pub queue: review_queue_ui::QueueUi,
+    /// The preview card of the issue or pull request link under the pointer.
+    pub link_card: link_card_ui::LinkCardUi,
     /// The notice about a crash of an earlier run, and the dialog with its report.
     pub crash: crash_ui::CrashUi,
     /// What opens, replaces and closes the repository in this window: the question asked
@@ -826,6 +830,7 @@ impl AppState {
             start_page_open: false,
             start: start_ui::StartUi::default(),
             queue: review_queue_ui::QueueUi::default(),
+            link_card: Default::default(),
             crash: crash_ui::CrashUi::default(),
             repository: repository_ui::RepositoryUi::default(),
             entries: Vec::new(),
@@ -1250,6 +1255,8 @@ impl AppState {
         let threads_changed = self.external.pull_request.as_ref().map(|pr| &pr.threads)
             != external.pull_request.as_ref().map(|pr| &pr.threads);
         self.external = external;
+        // A sync can answer links that had no details before.
+        self.link_card.previews.clear_cache();
         self.refresh_comment_bodies();
         // A dialog about a thread that is no longer there closes; its reply is kept.
         self.thread_dialog_follows_context();
@@ -2886,6 +2893,8 @@ impl AppState {
                 let queue_changed = queue_was != to_save.review_queue;
                 self.app_config = to_save;
                 self.comment_labels = self.app_config.comments.labels();
+                // A sign-in or another backend can answer what could not be fetched.
+                self.link_card.previews.clear_cache();
                 self.apply_settings_live_preview(system_dark);
                 self.settings.open = false;
                 self.status_message = Some(saved.message());
@@ -3039,6 +3048,10 @@ pub fn settings_search_key(s: &mut AppState, e: &KeyEvent) -> bool {
 /// Global keyboard handler for Vim-native shortcuts, `⌘K`/`Ctrl+K` palette, `⌘,`/`Ctrl+,` settings,
 /// code navigation (`gd`, `Ctrl-]`, `K`, `Ctrl-o`, `Ctrl-i`), and modals.
 pub fn handle_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // `Esc` takes a link's preview card down before it does anything else.
+    if e.key == Key::Escape && s.dismiss_link_card() {
+        return true;
+    }
     // A pane that was hidden since the last key no longer has the keyboard.
     s.settle_focus();
     let held = s.pane_focus_held();
@@ -3947,6 +3960,22 @@ fn discussion_clock(context: &ExternalReviewContext) -> glintdiff_core::comment_
     }
 }
 
+/// The `PR & Jira` tab of the canned review with the preview card of one of its links: the
+/// pointer is taken to rest on the link's line box where the tab draws it at 1320 × 820.
+fn link_card_scene(s: &mut AppState, which: SampleCard) {
+    s.set_external(glintdiff_core::providers::sample_review_context());
+    show_pr_tab(s);
+    s.clock = glintdiff_core::comment_time::sample_clock();
+    let (previews, _) = glintdiff_core::link_preview::sample::previews(which);
+    let rect = match which {
+        SampleCard::Issue => [1026.0, 492.0, 22.0, 17.0],
+        SampleCard::Offline => [1026.0, 635.0, 66.0, 17.0],
+        SampleCard::PullRequest | SampleCard::Loading => [1026.0, 573.0, 110.0, 17.0],
+    };
+    s.link_card.previews = previews;
+    s.link_card.rect = Some(rect);
+}
+
 fn show_pr_tab(s: &mut AppState) {
     s.inspector_open = true;
     s.inspector_tab = InspectorTab::PrAndIssues;
@@ -4179,6 +4208,16 @@ pub const SCENES: &[SceneDef] = &[
         // a synced repository.
         s.set_external(glintdiff_core::providers::sample_review_context());
         show_pr_tab(s);
+    }),
+    ("link-card-pr", |s| {
+        link_card_scene(s, SampleCard::PullRequest)
+    }),
+    ("link-card-issue", |s| link_card_scene(s, SampleCard::Issue)),
+    ("link-card-loading", |s| {
+        link_card_scene(s, SampleCard::Loading)
+    }),
+    ("link-card-offline", |s| {
+        link_card_scene(s, SampleCard::Offline)
     }),
     ("pr-description", |s| {
         // A canned pull request whose description is Markdown.
@@ -5148,6 +5187,8 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_review_queue();
     // Reports of an earlier crash are looked for on a thread of their own.
     changed |= s.poll_crash_check();
+    // A link's preview card: its details are fetched on threads of their own.
+    changed |= s.poll_link_cards(tx);
     // Open Repository was asked for: the folder picker is shown from here.
     changed |= s.poll_repository(tx);
     // The File menu follows what can act now and the list of recent repositories.

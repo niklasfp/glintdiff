@@ -116,6 +116,10 @@ const SCENES: &[&str] = &[
     "queue-enriching",
     "activity",
     "activity-static",
+    "link-card-pr",
+    "link-card-issue",
+    "link-card-loading",
+    "link-card-offline",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1094,6 +1098,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        "link-card-pr" | "link-card-issue" | "link-card-loading" | "link-card-offline" => {
+            // The PR & Jira tab of the canned review; the card goes on after the first frame,
+            // under the link it is for.
+            model.set_external(glintdiff_core::providers::sample_review_context());
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::PrAndIssues;
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+        }
         other => {
             return Err(format!("unknown scene '{other}' (use --list-scenes)").into());
         }
@@ -1108,6 +1120,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => {
             terminal.draw(|frame| render(&mut model, frame))?;
         }
+    }
+    if let Some(which) = scene.strip_prefix("link-card-") {
+        use glintdiff_core::link_preview::sample::{SampleCard, previews};
+        let which = match which {
+            "pr" => SampleCard::PullRequest,
+            "issue" => SampleCard::Issue,
+            "loading" => SampleCard::Loading,
+            _ => SampleCard::Offline,
+        };
+        let (previews, _) = previews(which);
+        let url = previews
+            .hovered()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        model.link_card.at = model
+            .links
+            .frame
+            .iter()
+            .find(|link| link.url == url)
+            .map(|link| (link.x, link.y));
+        model.link_card.previews = previews;
+        terminal.draw(|frame| render(&mut model, frame))?;
     }
     if scene.starts_with("compare-") {
         // The worker's answers for the pictures that frame asked for: what comparing them

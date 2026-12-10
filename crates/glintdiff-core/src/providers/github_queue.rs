@@ -380,7 +380,7 @@ fn queue_providers_with(
 }
 
 /// The host the configuration's own login belongs to: `[github] host`, or `github.com`.
-fn home_host(cfg: &GitHubConfig) -> String {
+pub(crate) fn home_host(cfg: &GitHubConfig) -> String {
     cfg.host
         .as_deref()
         .map(normalize_host)
@@ -392,7 +392,7 @@ fn home_host(cfg: &GitHubConfig) -> String {
 /// ([`home_host`]) gets what every GitHub request uses ([`resolve_github_token`]: `token_env`,
 /// then `gh`, then `GITHUB_TOKEN` / `GH_TOKEN`); any other host only the login `gh` keeps for
 /// it ([`gh_stored_token`]), so a token meant for one host is never sent to another.
-fn queue_token(host: &str, cfg: &GitHubConfig) -> Option<String> {
+pub(crate) fn queue_token(host: &str, cfg: &GitHubConfig) -> Option<String> {
     queue_token_with(host, cfg, resolve_github_token, |host| {
         gh_stored_token(OsStr::new("gh"), host, GH_STATUS_LIMIT)
     })
@@ -551,7 +551,7 @@ fn parse_gh_auth_hosts(text: &str) -> Option<Vec<String>> {
     )
 }
 
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     host.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 

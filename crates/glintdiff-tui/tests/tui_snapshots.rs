@@ -300,6 +300,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             Effect::ImportPatterns
             | Effect::OpenInEditor { .. }
             | Effect::OpenUrl(_)
+            | Effect::FetchLinkCard(_)
             | Effect::OpenPullRequest { .. }
             | Effect::CancelOpenPullRequest
             | Effect::SwitchReview { .. }
@@ -11203,7 +11204,7 @@ fn the_mouse_is_on_by_default_and_a_setting_turns_it_off() {
 }
 
 #[test]
-fn only_a_left_press_and_the_wheel_become_messages() {
+fn only_a_left_press_the_wheel_and_a_move_become_messages() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use glintdiff_tui::mouse::map_mouse_event;
 
@@ -11225,10 +11226,14 @@ fn only_a_left_press_and_the_wheel_become_messages() {
         map_mouse_event(event(MouseEventKind::ScrollUp)),
         Some(Msg::Wheel { down: false, .. })
     ));
-    // Moving the pointer, dragging and releasing mean nothing, so they never reach the
-    // reducer or wake a redraw.
+    // A move is mapped for a link's preview card; the runtime keeps it only when it takes the
+    // pointer onto another link or off one (`link_card::hover_changes`).
+    assert!(matches!(
+        map_mouse_event(event(MouseEventKind::Moved)),
+        Some(Msg::PointerMoved { column: 7, row: 3 })
+    ));
+    // Dragging and releasing mean nothing, so they never reach the reducer or wake a redraw.
     for kind in [
-        MouseEventKind::Moved,
         MouseEventKind::Drag(MouseButton::Left),
         MouseEventKind::Up(MouseButton::Left),
         MouseEventKind::Down(MouseButton::Right),
@@ -15540,4 +15545,116 @@ mod activity_indicators {
         let _ = update(&mut model, Msg::OverlayCancel);
         assert!(model.activities().is_empty());
     }
+}
+
+/// The model of the canned review with the PR & Jira tab shown and the keyboard in the side
+/// panel, drawn once so the frame's links are known.
+fn link_card_model() -> (tempfile::TempDir, AppModel) {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.set_external(glintdiff_core::providers::sample_review_context());
+    model.clock = glintdiff_core::comment_time::sample_clock();
+    let _ = update(&mut model, Msg::ToggleInspector);
+    model.inspector_tab = glintdiff_tui::InspectorTab::PrAndIssues;
+    while model.focus != FocusPane::Inspector {
+        let _ = update(&mut model, Msg::NextPane);
+    }
+    let _ = render_to_string(&mut model, 156, 48);
+    (dir, model)
+}
+
+#[test]
+fn k_in_the_pr_tab_shows_the_card_of_the_row_and_esc_takes_it_down() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_tui::runtime::map_key;
+
+    let (_dir, mut model) = link_card_model();
+    // Row 2 is `#37`, whose details the review's sync fetched: shown at once, no request.
+    model.inspector_cursor = 2;
+    let k = KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT);
+    let msg = map_key(k, &model, 10).unwrap();
+    assert!(matches!(msg, Msg::PeekLinkCard));
+    assert!(update(&mut model, msg).is_empty());
+    let screen = render_to_string(&mut model, 156, 48);
+    assert!(screen.contains("acme/widgets#37"), "{screen}");
+    assert!(screen.contains("Redirect loop on an expired session"));
+    assert!(screen.contains("Preview · Esc"));
+    assert_eq!(
+        model.link_card.previews.due(std::time::Instant::now()),
+        None
+    );
+    // The mouse moving over text that is no link leaves a card asked for with `K` up.
+    assert!(!glintdiff_tui::link_card::hover_changes(&model, 0, 47));
+    let _ = update(&mut model, Msg::PointerMoved { column: 0, row: 47 });
+    assert!(render_to_string(&mut model, 156, 48).contains("Preview · Esc"));
+
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let msg = map_key(esc, &model, 10).unwrap();
+    assert!(matches!(msg, Msg::DismissLinkCard));
+    let _ = update(&mut model, msg);
+    assert!(!render_to_string(&mut model, 156, 48).contains("Preview · Esc"));
+
+    // Outside the PR & Jira tab `K` keeps its meaning.
+    model.focus = FocusPane::Diff;
+    assert!(matches!(map_key(k, &model, 10), Some(Msg::PeekDefinition)));
+}
+
+#[test]
+fn a_hovered_link_without_details_is_fetched_after_the_dwell_and_falls_back_when_offline() {
+    use glintdiff_core::link_preview::{DWELL, FetchOutcome};
+    use glintdiff_core::providers::ProviderErrorKind;
+
+    let (_dir, mut model) = link_card_model();
+    let link = model
+        .links
+        .frame
+        .iter()
+        .find(|l| l.url == "https://jira.example.com/browse/PROJ-1180")
+        .cloned()
+        .expect("PROJ-1180 is a link of the frame");
+    assert!(glintdiff_tui::link_card::hover_changes(
+        &model, link.x, link.y
+    ));
+    let _ = update(
+        &mut model,
+        Msg::PointerMoved {
+            column: link.x,
+            row: link.y,
+        },
+    );
+    // Resting on the same link is no news.
+    assert!(!glintdiff_tui::link_card::hover_changes(
+        &model,
+        link.x + 1,
+        link.y
+    ));
+    // Nothing known: no card until the dwell, then one fetch.
+    assert!(!render_to_string(&mut model, 156, 48).contains("Preview · Esc"));
+    let later = std::time::Instant::now() + DWELL;
+    let target = model
+        .link_card
+        .previews
+        .due(later)
+        .expect("due after the dwell");
+    assert_eq!(target.reference, "PROJ-1180");
+    assert_eq!(model.link_card.previews.due(later), None);
+    let _ = update(
+        &mut model,
+        Msg::LinkCardFetched {
+            url: target.url.clone(),
+            outcome: FetchOutcome::Failed {
+                kind: ProviderErrorKind::Unreachable,
+                retry_at: None,
+            },
+        },
+    );
+    let screen = render_to_string(&mut model, 156, 48);
+    assert!(screen.contains("Issue · PROJ-1180"), "{screen}");
+    assert!(screen.contains("Jira could not be reached: offline?"));
+    assert!(screen.contains("https://jira.example.com/browse/PROJ-1180"));
+
+    // The pointer leaving the link takes the card down; a click does too.
+    let _ = update(&mut model, Msg::PointerMoved { column: 0, row: 0 });
+    assert!(!render_to_string(&mut model, 156, 48).contains("Preview · Esc"));
 }

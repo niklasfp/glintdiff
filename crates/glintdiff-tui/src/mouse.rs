@@ -182,13 +182,17 @@ impl HitMap {
     }
 }
 
-/// Maps a `crossterm` mouse event to a message. Only a press of the left button and the wheel
-/// mean anything: moving the pointer, dragging and releasing a button are dropped here, so
-/// they neither reach the reducer nor wake a redraw.
+/// Maps a `crossterm` mouse event to a message. A press of the left button, the wheel and a
+/// move mean anything; dragging and releasing a button are dropped here, so they neither
+/// reach the reducer nor wake a redraw. A move becomes a message only when the runtime sees
+/// it take the pointer onto another link or off one, for the link's preview card.
 pub fn map_mouse_event(event: MouseEvent) -> Option<Msg> {
     let (column, row) = (event.column, event.row);
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => Some(Msg::Click { column, row }),
+        // The runtime keeps a move only when it takes the pointer onto another link or off
+        // one (`link_card::hover_changes`), for the link's preview card.
+        MouseEventKind::Moved => Some(Msg::PointerMoved { column, row }),
         MouseEventKind::ScrollDown => Some(Msg::Wheel {
             column,
             row,

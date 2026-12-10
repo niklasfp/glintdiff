@@ -19,6 +19,7 @@ pub mod assistant_view;
 pub mod comment_view;
 pub mod crash_view;
 pub mod graphics;
+pub mod link_card;
 pub mod links;
 pub mod markdown_view;
 pub mod mouse;

@@ -65,6 +65,7 @@ has them. `?` shows the key map inside the terminal UI.
 | `Enter` on a thread in the `PR & Jira` tab | Go to the thread's line on its side of the diff, as `Enter` on it in the `Comments` tab does (in `glintdiff-gui`: click the thread). A thread on a file that is not among the changes is not guessed at: the status line says so. One that has no line in the diff (outdated, or its line reads otherwise here) shows its card at the top of its file's diff with the reason |
 | `y` on a comment published to GitHub (`glintdiff`) | Copy its link on GitHub: the comment itself once a sync has read it, else the review it went out in (in `glintdiff-gui`: click `published to GitHub` on its card) |
 | `Enter` / `y` in the `PR & Jira` tab (`glintdiff`) | Open the pull request or issue under the cursor in the browser / copy its link (in `glintdiff-gui`: click a link, secondary-click for Copy Link) |
+| `K` in the `PR & Jira` tab (`glintdiff`) | Show the preview card of the pull request or issue under the cursor; `Esc` or any other key takes it down. A link under the mouse shows its card too, in both apps (in `glintdiff-gui` resting the pointer on any issue or pull request link, `Esc` takes it down); see [Features](features.md#preview-cards-of-issue-and-pull-request-links) |
 | `*` / `-` in the `PR & Jira` tab (`glintdiff`) | Pin the issue under the cursor as the review's primary issue (again: deduce it) / say the review has no primary issue (`Pin` and `No primary issue` buttons in `glintdiff-gui`) |
 | `e` | Open focused file at exact line in `$VISUAL` / `$EDITOR` (not in a pull request review, where the file on disk is another version) |
 | `r` | Reload Git refs & working tree (clears `"Changes detected — press r"` banner) |
@@ -109,6 +110,8 @@ Every click does what a key does, and the keys work as before:
   that pane.
 - A click on a link (a pull request, an issue, a web address) opens it in the browser, as
   `Enter` on it does.
+- The pointer resting on a link to an issue or a pull request shows its preview card, which
+  goes when the pointer moves off the link, on a click, and on `Esc` or any other key.
 - The wheel scrolls the pane under the pointer and leaves the keyboard where it is. In the
   file navigator it scrolls the view and leaves the cursor, so the file in the main pane stays;
   the next key that moves the cursor brings it back into view. In the main pane the cursor line
@@ -168,6 +171,8 @@ the keyboard:
 - `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
   `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘+` / `⌘-` / `⌘0`
   (code font size), and `+` (or `=`) / `-` / `0` / `1` while an image preview shows.
+- `Esc` takes down the preview card the pointer opened over an issue or pull request link
+  before it does anything else.
 - `I`, `<` and `>` while the preview of a changed image shows, from any pane. Everywhere else
   they do nothing.
 - `⌘C` / `Ctrl+C` copies the text selected with the mouse: in the diff and the Source view the

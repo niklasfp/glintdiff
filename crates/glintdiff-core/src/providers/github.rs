@@ -22,6 +22,7 @@ use crate::config::{GitHubConfig, McpServerConfig, resolve_secret_spec};
 use crate::error::{CoreError, Result};
 use crate::issues::state as issues_state;
 use crate::issues::{IssueId, IssueKind, SubIssueProgress, parse_tasks};
+use crate::link_preview::{CardDetails, CardKind, CardState};
 use crate::mcp_client::{McpClient, McpToolInfo};
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::{
@@ -31,6 +32,7 @@ use crate::providers::{
     PullRequestInfo, PullRequestLookup, PullRequestProvider, ReviewState, ReviewVerdict,
 };
 use crate::references::{clip_at_word, github_issue_number};
+use crate::review_queue::DiffSize;
 use crate::store::DiffSide;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -895,6 +897,102 @@ impl GitHubRestProvider {
         Err(self
             .http
             .refusal_failure("GET", &url, status, &headers, &text))
+    }
+
+    /// The details of issue or pull request `number` for a preview card: one request for an
+    /// issue, a second for a pull request's branches and size, whose failure only leaves
+    /// those out. `Ok(None)` when the repository has no such number.
+    pub fn fetch_link_card(&self, number: u64) -> Result<Option<CardDetails>> {
+        let url = format!(
+            "{}/repos/{}/{}/issues/{number}",
+            self.api_base_url, self.repo.owner, self.repo.repo
+        );
+        let (status, headers, text) = self.http.get_text(&url)?;
+        if matches!(status, 404 | 410) {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(self
+                .http
+                .refusal_failure("GET", &url, status, &headers, &text));
+        }
+        let val: Value =
+            serde_json::from_str(&text).map_err(|_| self.http.not_its_api("GET", &url))?;
+        let text_at = |v: &Value, pointer: &str| {
+            v.pointer(pointer)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let names = |key: &str, field: &str| -> Vec<String> {
+            val.get(key)
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.get(field).and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let is_pull = val.get("pull_request").is_some_and(|v| !v.is_null());
+        let merged = val
+            .pointer("/pull_request/merged_at")
+            .is_some_and(|v| !v.is_null());
+        let draft = val.get("draft").and_then(Value::as_bool).unwrap_or(false);
+        let state = text_at(&val, "/state").to_ascii_lowercase();
+        let state = match (is_pull, merged, draft, state.as_str()) {
+            (true, true, _, _) => Some(CardState::Merged),
+            (true, false, true, "open") => Some(CardState::Draft),
+            _ => CardState::from_word(&state),
+        };
+        let updated_at = val
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc));
+        let author = text_at(&val, "/user/login");
+        let mut details = CardDetails::from_host(
+            Some(if is_pull {
+                CardKind::PullRequest
+            } else {
+                CardKind::Issue
+            }),
+            state,
+            &text_at(&val, "/title"),
+            Some(author.as_str()),
+            &names("assignees", "login"),
+            &names("labels", "name"),
+            updated_at,
+            &text_at(&val, "/body"),
+        );
+        if is_pull {
+            let pull_url = format!(
+                "{}/repos/{}/{}/pulls/{number}",
+                self.api_base_url, self.repo.owner, self.repo.repo
+            );
+            if let Ok(pull) = self.http.get_json(&pull_url) {
+                details = details
+                    .with_branches(&text_at(&pull, "/base/ref"), &text_at(&pull, "/head/ref"));
+                let count = |key: &str| {
+                    pull.get(key)
+                        .and_then(Value::as_u64)
+                        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                };
+                if let (Some(additions), Some(deletions), Some(changed_files)) = (
+                    count("additions"),
+                    count("deletions"),
+                    count("changed_files"),
+                ) {
+                    details.size = Some(DiffSize {
+                        additions,
+                        deletions,
+                        changed_files,
+                    });
+                }
+            }
+        }
+        Ok(Some(details))
     }
 
     fn fetch_checks(&self, head_sha: &str) -> Vec<CiCheck> {
@@ -2846,6 +2944,68 @@ mod tests {
             [
                 "GET /repos/acme/app/issues/37 HTTP/1.1",
                 "GET /repos/acme/app/issues/38 HTTP/1.1",
+                "GET /repos/acme/app/issues/39 HTTP/1.1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_card_reads_an_issue_and_a_pull_request_with_its_branches() {
+        let issue = json!({
+            "number": 37,
+            "html_url": "https://github.com/acme/app/issues/37",
+            "title": "Render\u{202e} images",
+            "state": "closed",
+            "user": { "login": "author" },
+            "assignees": [{ "login": "dev" }],
+            "labels": [{ "name": "bug" }, { "name": "ui" }],
+            "updated_at": "2026-12-03T08:00:00Z",
+            "body": "Show <b>pictures</b> in the diff."
+        });
+        let pull = json!({
+            "number": 38,
+            "title": "Add image preview",
+            "state": "open",
+            "draft": true,
+            "user": { "login": "author" },
+            "body": null,
+            "pull_request": { "merged_at": null }
+        });
+        let pull_detail = json!({
+            "base": { "ref": "main" },
+            "head": { "ref": "feature/images" },
+            "additions": 12, "deletions": 3, "changed_files": 2
+        });
+        let (base_url, server) = serve(vec![
+            (200, issue.to_string()),
+            (200, pull.to_string()),
+            (200, pull_detail.to_string()),
+            (404, r#"{"message":"Not Found"}"#.to_string()),
+        ]);
+        let provider = provider_at(&base_url);
+        let card = provider.fetch_link_card(37).unwrap().unwrap();
+        assert_eq!(card.kind, Some(CardKind::Issue));
+        assert_eq!(card.state, Some(CardState::Closed));
+        assert_eq!(card.title, "Render images");
+        assert_eq!(card.author.as_deref(), Some("author"));
+        assert_eq!(card.assignees, ["dev"]);
+        assert_eq!(card.labels, ["bug", "ui"]);
+        assert_eq!(card.excerpt, "Show pictures in the diff.");
+        let card = provider.fetch_link_card(38).unwrap().unwrap();
+        assert_eq!(card.kind, Some(CardKind::PullRequest));
+        assert_eq!(card.state, Some(CardState::Draft));
+        assert_eq!(
+            card.branches,
+            Some(("main".to_string(), "feature/images".to_string()))
+        );
+        assert_eq!(card.size.map(|s| s.additions), Some(12));
+        assert_eq!(provider.fetch_link_card(39).unwrap(), None);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "GET /repos/acme/app/issues/37 HTTP/1.1",
+                "GET /repos/acme/app/issues/38 HTTP/1.1",
+                "GET /repos/acme/app/pulls/38 HTTP/1.1",
                 "GET /repos/acme/app/issues/39 HTTP/1.1",
             ]
         );

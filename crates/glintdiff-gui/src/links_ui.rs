@@ -2,7 +2,8 @@
 //!
 //! A reference is a pressable range of ordinary text (`rune::Link`): it shows a hand, opens
 //! the system browser on click, on Enter or Space when focused, and offers Copy Link on a
-//! secondary click. Which ranges are references, and where they point, comes from the
+//! secondary click, and shows a preview card while the pointer rests on it
+//! ([`crate::link_card_ui`]). Which ranges are references, and where they point, comes from the
 //! resolver that travels with the review context (`glintdiff_core::references`), so the GUI
 //! links exactly what the TUI, the CLI and the exports link.
 
@@ -26,6 +27,8 @@ fn with_links(mut el: El, links: Vec<Link>) -> El {
         el = el.link(link);
     }
     el.on_link(|st: &mut AppState, url: &str, tx: &mut Tx| st.open_link(url, tx))
+        // An issue or pull request link shows its preview card while the pointer rests on it.
+        .on_link_hover(|st: &mut AppState, url, rect, tx: &mut Tx| st.hover_link(url, rect, tx))
 }
 
 /// `body` as text in which every issue reference is a link. The caller sets font, colour and
