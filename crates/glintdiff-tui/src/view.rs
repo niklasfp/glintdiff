@@ -16,6 +16,7 @@ use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
 use glintdiff_core::review_threads::{self, CommentFilter, CommentItem, ShownThread};
+use glintdiff_core::search::{InFileFind, TextMatch};
 use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
 use glintdiff_core::workspace_view::SourceGutterChange;
 
@@ -449,6 +450,29 @@ fn render_workspace(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     }
 }
 
+/// The navigator's title: the scope and its filters. Repo View's file filters are named here
+/// while they show fewer files; Review View's All Files list is the whole repository.
+fn nav_title(model: &AppModel) -> String {
+    match model.nav_scope {
+        NavScope::AllFiles => {
+            // The filters are Repo View's; Review View's All Files list is the whole
+            // repository and its title does not change.
+            let summary = (model.view() == WorkspaceView::Repo)
+                .then(|| model.tree_filter_summary())
+                .flatten();
+            match summary {
+                Some(summary) => format!(" Files [All Files · {summary}] "),
+                None => format!(" Files [All Files · {}] ", model.repo_files.len()),
+            }
+        }
+        NavScope::Changed => format!(
+            " Files [{}|{}] ",
+            model.nav_mode.label(),
+            model.nav_filter.label()
+        ),
+    }
+}
+
 fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     if model.view() == WorkspaceView::Repo && model.history.is_commits() {
         crate::history_view::render_navigator(model, frame, area);
@@ -456,14 +480,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     }
     let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Files;
-    let title = match model.nav_scope {
-        NavScope::AllFiles => format!(" Files [All Files · {}] ", model.repo_files.len()),
-        NavScope::Changed => format!(
-            " Files [{}|{}] ",
-            model.nav_mode.label(),
-            model.nav_filter.label()
-        ),
-    };
+    let title = nav_title(model);
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -775,8 +792,21 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         .style(t.surface_style())
         .border_style(t.border_style(active));
 
-    let inner = block.inner(area);
+    let full_inner = block.inner(area);
     frame.render_widget(block, area);
+
+    // Find is a bar at the bottom of the pane, as in vim: the lines above it do not move and
+    // the match the reader walks to stays in the rows the bar leaves.
+    let find_open =
+        model.overlay == Overlay::FindInFile && model.main_view_mode == MainViewMode::Source;
+    let inner = if find_open {
+        Rect {
+            height: full_inner.height.saturating_sub(1),
+            ..full_inner
+        }
+    } else {
+        full_inner
+    };
 
     let height = inner.height as usize;
     if height == 0 {
@@ -978,6 +1008,47 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     if let Some(line) = strip {
         frame.render_widget(Paragraph::new(line).style(t.surface_style()), strip_area);
     }
+    if find_open {
+        let bar = Rect {
+            y: full_inner.y + full_inner.height.saturating_sub(1),
+            height: 1,
+            ..full_inner
+        };
+        render_find_bar(model, frame, &t, bar);
+    }
+}
+
+/// Find's one-line bar at the bottom of the main pane.
+fn render_find_bar(model: &AppModel, frame: &mut Frame<'_>, t: &TuiTheme, area: Rect) {
+    let query = model.find_query().cloned().unwrap_or_default();
+    let flags = match (query.options.regex, query.options.case_sensitive) {
+        (true, true) => "regex · aa",
+        (true, false) => "regex · Aa",
+        (false, true) => "literal · aa",
+        (false, false) => "literal · Aa",
+    };
+    let count = model
+        .find
+        .as_ref()
+        .map(|find| find.count_label())
+        .unwrap_or_default();
+    let line = Line::from(vec![
+        Span::styled(
+            " Find ",
+            Style::default()
+                .fg(t.on_accent)
+                .bg(t.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {} ", query.text), Style::default().fg(t.ink)),
+        Span::styled("█", Style::default().fg(t.accent)),
+        Span::styled(format!("  {count}"), Style::default().fg(t.muted)),
+        Span::styled(
+            format!("  [{flags}]  Enter/Tab next · S-Tab prev · Alt-r regex · Alt-c case · Esc"),
+            Style::default().fg(t.muted),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(t.panel_style()), area);
 }
 
 /// The line of row `abs_idx` of the main pane, as drawn on the screen row `row_y` of `inner`.
@@ -1070,15 +1141,32 @@ fn diff_row_line(
                 format!("{line_no:>5} │ "),
                 Style::default().fg(t.muted),
             ));
-            spans.extend(build_highlighted_code_spans(
-                content,
-                &[],
-                syn,
-                t.bg,
-                t.bg,
-                None,
-                t,
-            ));
+            // The matches are in document order: the row asks for its line by binary search,
+            // not by walking the whole list.
+            let find_matches = model
+                .find
+                .as_ref()
+                .filter(|find| !find.query.text.is_empty())
+                .map(|find| find.matches_on_line(*line_no))
+                .unwrap_or(&[]);
+            if !find_matches.is_empty() {
+                let current = model
+                    .find
+                    .as_ref()
+                    .and_then(InFileFind::current_match)
+                    .filter(|found| found.line == *line_no);
+                spans.extend(source_find_spans(content, find_matches, current, t));
+            } else {
+                spans.extend(build_highlighted_code_spans(
+                    content,
+                    &[],
+                    syn,
+                    t.bg,
+                    t.bg,
+                    None,
+                    t,
+                ));
+            }
             Line::from(spans)
         }
         DiffVisualRow::InlineComment { comment } => card_outline(
@@ -2432,7 +2520,247 @@ fn render_footer(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(line).style(t.bar_style()), area);
 }
 
-fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
+/// The spans of a source line with in-file find's matches marked: the current one in the accent
+/// colour, the others in the selected background.
+fn source_find_spans(
+    content: &str,
+    matches: &[TextMatch],
+    current: Option<TextMatch>,
+    t: &TuiTheme,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    for found in matches {
+        let start = found.column.min(content.len());
+        let end = (start + found.length).min(content.len());
+        if start < cursor || !content.is_char_boundary(start) || !content.is_char_boundary(end) {
+            continue;
+        }
+        if start > cursor {
+            spans.push(Span::styled(
+                content[cursor..start].to_string(),
+                Style::default().fg(t.ink),
+            ));
+        }
+        let is_current = current.is_some_and(|cursor_match| {
+            cursor_match.line == found.line
+                && cursor_match.column == found.column
+                && cursor_match.length == found.length
+        });
+        let style = if is_current {
+            t.cursor_style().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.ink).bg(t.selected_bg)
+        };
+        spans.push(Span::styled(content[start..end].to_string(), style));
+        cursor = end.max(start);
+    }
+    if cursor < content.len() {
+        spans.push(Span::styled(
+            content[cursor..].to_string(),
+            Style::default().fg(t.ink),
+        ));
+    }
+    spans
+}
+
+/// The search results, the references list, in-file find and the tree filters: dialogs whose
+/// state lives in the model.
+fn render_search_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let t = &model.tui_theme;
+    match model.overlay {
+        Overlay::RepositorySearch | Overlay::References => {
+            let Some(search) = &model.search else {
+                return;
+            };
+            let is_text = search.is_text();
+            let popup = centered_rect(88, 76, area);
+            frame.render_widget(Clear, popup);
+            let hint = if is_text {
+                "Enter: search or open · Tab/Shift-Tab: select · Alt-r: regex · Alt-c: case · Esc: close"
+            } else {
+                "Enter: open · Tab/Shift-Tab: select · Esc: close"
+            };
+            let block = Block::default()
+                .title(format!(" {} · {hint} ", search.heading()))
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.border_focus));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let mut lines = Vec::new();
+            if is_text && let Some(query) = search.query() {
+                let flags = match (query.options.regex, query.options.case_sensitive) {
+                    (true, true) => "regex · aa",
+                    (true, false) => "regex · Aa",
+                    (false, true) => "literal · aa",
+                    (false, false) => "literal · Aa",
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        " > ",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(query.text.clone(), Style::default().fg(t.ink)),
+                    Span::styled("█", Style::default().fg(t.accent)),
+                    Span::styled(format!("  [{flags}]"), Style::default().fg(t.muted)),
+                ]));
+            }
+            lines.push(Line::styled(
+                format!(" {}", search.status_line()),
+                Style::default().fg(t.muted),
+            ));
+            lines.push(Line::styled(
+                format!(" {}", "─".repeat(inner.width.saturating_sub(2) as usize)),
+                Style::default().fg(t.border),
+            ));
+
+            let visible = (inner.height as usize).saturating_sub(lines.len());
+            let scroll = scroll_to_show(search.selected, visible);
+            let end = (scroll + visible).min(search.results.len());
+            for (offset, found) in search.results[scroll.min(end)..end].iter().enumerate() {
+                let index = scroll + offset;
+                let mut spans = vec![
+                    Span::raw(if index == search.selected {
+                        " ▸ "
+                    } else {
+                        "   "
+                    }),
+                    Span::styled(found.place(), Style::default().fg(t.info)),
+                ];
+                if found.is_definition {
+                    spans.push(Span::styled(" · def", Style::default().fg(t.muted)));
+                }
+                spans.push(Span::raw("  "));
+                match found.highlight() {
+                    Some((start, length))
+                        if found.line_text.is_char_boundary(start)
+                            && found.line_text.is_char_boundary(start + length) =>
+                    {
+                        spans.push(Span::styled(
+                            found.line_text[..start].to_string(),
+                            Style::default().fg(t.muted),
+                        ));
+                        spans.push(Span::styled(
+                            found.line_text[start..start + length].to_string(),
+                            t.cursor_style().add_modifier(Modifier::BOLD),
+                        ));
+                        spans.push(Span::styled(
+                            found.line_text[start + length..].to_string(),
+                            Style::default().fg(t.muted),
+                        ));
+                    }
+                    _ => spans.push(Span::styled(
+                        found.line_text.clone(),
+                        Style::default().fg(t.muted),
+                    )),
+                }
+                let mut line = Line::from(spans);
+                if index == search.selected {
+                    line = fill_row(line, t.cursor_style(), inner.width);
+                }
+                lines.push(line);
+            }
+            frame.render_widget(Paragraph::new(lines).style(t.surface_style()), inner);
+        }
+        Overlay::TreeFilters => {
+            let popup = centered_rect(64, 34, area);
+            frame.render_widget(Clear, popup);
+            let block = Block::default()
+                .title(" Repo View Filters · Tab: row · ←/→: change · Enter: done ")
+                .borders(Borders::ALL)
+                .style(t.surface_style())
+                .border_style(Style::default().fg(t.border_focus));
+            let row = model.tree_filter_row;
+            let pointer = |current: crate::state::TreeFilterRow| {
+                if current == row { " ▸ " } else { "   " }
+            };
+            let field_style = |current: crate::state::TreeFilterRow| {
+                if current == row {
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(t.ink)
+                }
+            };
+            let language = model
+                .tree_filters
+                .language
+                .clone()
+                .unwrap_or_else(|| "All languages".to_string());
+            let summary = model
+                .tree_filter_summary()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{} files", model.repo_files_shown().len()));
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        pointer(crate::state::TreeFilterRow::Path),
+                        Style::default().fg(t.accent),
+                    ),
+                    Span::styled("Path      ", Style::default().fg(t.muted)),
+                    Span::styled(
+                        model.tree_filters.path.clone(),
+                        field_style(crate::state::TreeFilterRow::Path),
+                    ),
+                    Span::styled(
+                        if row == crate::state::TreeFilterRow::Path {
+                            "█"
+                        } else {
+                            ""
+                        },
+                        Style::default().fg(t.accent),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(
+                        pointer(crate::state::TreeFilterRow::Language),
+                        Style::default().fg(t.accent),
+                    ),
+                    Span::styled("Language  ", Style::default().fg(t.muted)),
+                    Span::styled(
+                        format!("‹ {language} ›"),
+                        field_style(crate::state::TreeFilterRow::Language),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(
+                        pointer(crate::state::TreeFilterRow::Generated),
+                        Style::default().fg(t.accent),
+                    ),
+                    Span::styled("Generated ", Style::default().fg(t.muted)),
+                    Span::styled(
+                        format!(
+                            "[{}] hide generated and vendored files",
+                            if model.tree_filters.hide_generated {
+                                "x"
+                            } else {
+                                " "
+                            }
+                        ),
+                        field_style(crate::state::TreeFilterRow::Generated),
+                    ),
+                ]),
+                Line::raw(""),
+                Line::styled(format!(" {summary}"), Style::default().fg(t.muted)),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .style(t.surface_style())
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
+    // Find is a bar in the main pane, drawn there: it takes no dialog area and no mouse.
+    if model.overlay == Overlay::FindInFile {
+        return;
+    }
     // A dialog has the mouse: nothing under it can be clicked.
     model.hits.add(area, Hit::Dialog);
     if let Overlay::Settings(ref settings) = model.overlay {
@@ -2488,6 +2816,17 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         return;
     }
 
+    if matches!(
+        model.overlay,
+        Overlay::RepositorySearch
+            | Overlay::References
+            | Overlay::FindInFile
+            | Overlay::TreeFilters
+    ) {
+        render_search_overlay(model, frame, area);
+        return;
+    }
+
     let t = &model.tui_theme;
     let popup = centered_rect(72, 65, area);
     // A thread action's confirmation clears only the rows it takes.
@@ -2495,20 +2834,27 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         frame.render_widget(Clear, popup);
     }
 
+    // The help list is the one overlay whose offset can outgrow the box when the terminal
+    // grows; its draw clamps what is kept (see below).
+    let mut keep_help_scroll: Option<usize> = None;
     match &model.overlay {
         Overlay::None
         | Overlay::Settings(_)
         | Overlay::OpenPullRequest { .. }
         | Overlay::WorktreeSwitcher { .. }
         | Overlay::SwitchReviewConfirm { .. }
-        | Overlay::ReviewQueue => {}
+        | Overlay::ReviewQueue
+        | Overlay::RepositorySearch
+        | Overlay::References
+        | Overlay::FindInFile
+        | Overlay::TreeFilters => {}
         Overlay::CrashReport { scroll } => {
             crate::crash_view::render(model, frame, centered_rect(84, 80, area), *scroll);
         }
         Overlay::AssistantPrompt { input, quick } => {
             render_assistant_prompt(model, frame, popup, input, *quick);
         }
-        Overlay::Help => {
+        Overlay::Help { scroll } => {
             let block = Block::default()
                 .title(" GlintDiff Keymap (? or Esc to close) ")
                 .borders(Borders::ALL)
@@ -2560,6 +2906,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     " Blame (Repo): B Gutter   gb / Enter Open the commit   gp Blame the parent commit   Ctrl-o Back",
+                ),
+                Line::raw(
+                    " Search:       g/ Repository search   gf Find in file   gr Textual references   gF Repo View file filters",
                 ),
                 Line::raw(
                     " Images:       I Compare a changed image (Side by side / Flip / Difference)   < / > Old / new in Flip",
@@ -2637,16 +2986,35 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               Review Queue views: Enter Edit / add / restore built-ins   J/K Move   d Remove",
                 ),
             ];
-            // The key list is longer than the other dialogs: it takes nearly all of the screen.
+            // The key list is longer than the other dialogs: it takes nearly all of the screen
+            // and scrolls, so every group is reachable at a small terminal too.
             let help = centered_rect(80, 96, area);
             frame.render_widget(Clear, help);
-            frame.render_widget(
-                Paragraph::new(lines)
-                    .style(t.surface_style())
-                    .block(block)
-                    .wrap(Wrap { trim: false }),
-                help,
-            );
+            let inner = block.inner(help);
+            let paragraph = Paragraph::new(lines)
+                .style(t.surface_style())
+                .wrap(Wrap { trim: false });
+            let total = paragraph.line_count(inner.width);
+            let max_scroll = total.saturating_sub(inner.height as usize);
+            // The frame is where the size is known: clamp the offset that is kept, so a key
+            // after a resize moves the list from where the reader sees it, not from a
+            // larger terminal's bottom.
+            let scroll = (*scroll).min(max_scroll);
+            keep_help_scroll = Some(scroll);
+            model.help_scroll_max = max_scroll;
+            // The hint sits in the border, so a list that does not fit loses no row to it.
+            let block = if max_scroll == 0 {
+                block
+            } else {
+                let hint = if scroll < max_scroll {
+                    " more below — j/k or the wheel to scroll "
+                } else {
+                    " more above — k or the wheel to scroll "
+                };
+                block.title_bottom(Line::styled(hint, Style::default().fg(t.muted)).centered())
+            };
+            frame.render_widget(block, help);
+            frame.render_widget(paragraph.scroll((scroll as u16, 0)), inner);
         }
         Overlay::ModeSwitcher { selected, options } => {
             let block = Block::default()
@@ -3265,6 +3633,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 popup,
             );
         }
+    }
+    if let (Some(scroll), Overlay::Help { scroll: kept }) = (keep_help_scroll, &mut model.overlay) {
+        *kept = scroll;
     }
 }
 

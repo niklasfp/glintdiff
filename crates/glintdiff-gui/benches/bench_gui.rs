@@ -99,6 +99,18 @@ struct Gui {
 /// each step as a phase. The configuration file is read (and timed) like at a real start, but
 /// the built-in defaults are what the scenario then runs with, so results do not depend on the
 /// settings of whoever runs the benchmark.
+/// A row of the search lists the benchmarks draw, as a search of the fixture would find it.
+fn sample_search_match(index: usize) -> glintdiff_core::search::SearchMatch {
+    glintdiff_core::search::SearchMatch {
+        path: format!("src/mod{}/file{index}.rs", index % 20),
+        line: (index % 400) as u32 + 1,
+        column: 4,
+        length: 9,
+        line_text: "let workspace = workspace();".to_string(),
+        is_definition: index.is_multiple_of(7),
+    }
+}
+
 fn open_gui(args: &ScenarioArgs, rec: &mut Recorder) -> Result<Gui, String> {
     rec.set_viewport(format!("{}x{}@{}", SIZE.0, SIZE.1, SCALE));
     let _user_config = rec.phase("config_load", || {
@@ -408,6 +420,85 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
         }
     });
     gui.frames(&mut rec, "commit_inspector", 10);
+    // Repository search, textual references, in-file find and the tree filters. The lists are
+    // answered with a fixed result set, so the step measures the dialogs and their rows;
+    // `glintdiff-bench --bench search` measures the scanner itself.
+    gui.act(&mut rec, "open_repo_search", |s, _| s.open_repo_search());
+    gui.act(&mut rec, "type_repo_search", |s, _| {
+        s.search_input = rune::TextEdit::new("workspace");
+        s.sync_search_input();
+    });
+    gui.act(&mut rec, "apply_repository_search_results", |s, _| {
+        if let Some(seq) = s.search.as_ref().map(|search| search.seq) {
+            s.apply_search_event(
+                seq,
+                glintdiff_core::search::SearchEvent::Batch {
+                    matches: (0..200).map(sample_search_match).collect(),
+                    scanned: 5_000,
+                    total: 5_000,
+                },
+            );
+            s.apply_search_event(
+                seq,
+                glintdiff_core::search::SearchEvent::Finished {
+                    scanned: 5_000,
+                    total: 5_000,
+                    capped: false,
+                    files_cut: false,
+                    listing_capped: false,
+                    limited: false,
+                    elapsed_ms: 20,
+                },
+            );
+        }
+    });
+    gui.frames(&mut rec, "repository_search_results_drawn", 40);
+    gui.act(&mut rec, "close_repo_search", |s, _| s.close_search());
+
+    gui.act(&mut rec, "open_references", |s, _| s.open_references(None));
+    gui.act(&mut rec, "apply_references_results", |s, _| {
+        if let Some(seq) = s.search.as_ref().map(|search| search.seq) {
+            s.apply_search_event(
+                seq,
+                glintdiff_core::search::SearchEvent::Batch {
+                    matches: (0..100).map(sample_search_match).collect(),
+                    scanned: 5_000,
+                    total: 5_000,
+                },
+            );
+            s.apply_search_event(
+                seq,
+                glintdiff_core::search::SearchEvent::Finished {
+                    scanned: 5_000,
+                    total: 5_000,
+                    capped: true,
+                    files_cut: false,
+                    listing_capped: false,
+                    limited: false,
+                    elapsed_ms: 12,
+                },
+            );
+        }
+    });
+    gui.frames(&mut rec, "references_drawn", 40);
+    gui.act(&mut rec, "close_references", |s, _| s.close_search());
+
+    gui.act(&mut rec, "open_find_in_file", |s, _| s.open_find_in_file());
+    gui.act(&mut rec, "type_find_in_file", |s, _| {
+        s.find_input = rune::TextEdit::new("workspace");
+        s.sync_find_input();
+    });
+    gui.frames(&mut rec, "find_in_file_drawn", 40);
+    gui.act(&mut rec, "close_find_in_file", |s, _| s.close_find());
+
+    gui.act(&mut rec, "filter_tree_by_path", |s, _| {
+        s.tree_filter_path = rune::TextEdit::new("src");
+        s.sync_tree_filter_path();
+        s.cycle_tree_language();
+        s.toggle_hide_generated();
+    });
+    gui.frames(&mut rec, "tree_filtered_drawn", 40);
+
     gui.text_key(&mut rec, "switch_to_review_view", "\\");
     rec.memory("after_repo_round_trip");
 

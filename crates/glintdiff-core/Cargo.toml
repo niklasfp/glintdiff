@@ -47,6 +47,7 @@ hex.workspace = true
 image.workspace = true
 notify.workspace = true
 pulldown-cmark.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true

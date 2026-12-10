@@ -127,6 +127,8 @@ struct PendingJump {
     /// `path` once it is in the pane (`review_threads::place_in_diff`), and its card is what
     /// is scrolled into view.
     thread: Option<String>,
+    /// The column to put the cursor on, when the target has one (a search match does).
+    column: Option<usize>,
     /// The line is one of the diff of a changed file, also when the file is open in Source
     /// view: a comment and a pull request thread are shown there only. A Source view that
     /// arrives in its place ends the jump.
@@ -210,6 +212,39 @@ impl Drop for Background {
             && let Some(worker) = self.worker.take()
         {
             worker.detach();
+        }
+    }
+}
+
+impl Background {
+    /// Starts a repository search on its own threads, replacing (and stopping) one still on
+    /// its way: no file load waits behind it.
+    pub fn start_search(
+        &mut self,
+        repo: glintdiff_core::git::GitRepository,
+        context: glintdiff_core::git::RepoContext,
+        target: DiffTarget,
+        side: DiffSide,
+        request: glintdiff_core::search::SearchRequest,
+        seq: u64,
+    ) {
+        if let Some(worker) = &self.worker {
+            worker.start_search(repo, context, target, side, request, seq);
+        }
+    }
+
+    /// Every event of the search on its way, with its run's number.
+    pub fn poll_search(&self) -> Vec<(u64, glintdiff_core::search::SearchEvent)> {
+        self.worker
+            .as_ref()
+            .map(|worker| worker.poll_search())
+            .unwrap_or_default()
+    }
+
+    /// Stops the search on its way, if any.
+    pub fn cancel_search(&self) {
+        if let Some(worker) = &self.worker {
+            worker.cancel_search();
         }
     }
 }
@@ -562,6 +597,12 @@ impl AppState {
         }
         while let Some(resp) = self.background.worker.as_ref().and_then(|w| w.try_recv()) {
             self.apply_worker_resp(resp);
+            changed = true;
+        }
+        // The repository search on its way runs on threads of its own; its events arrive
+        // between the worker's answers.
+        for (seq, event) in self.background.poll_search() {
+            self.apply_search_event(seq, event);
             changed = true;
         }
         if stopped && self.background.worker.is_some() {
@@ -1047,9 +1088,24 @@ impl AppState {
         record_history: bool,
         tx: Option<&mut Tx>,
     ) {
+        self.navigate_to_target_at(path, line, None, side, record_history, tx);
+    }
+
+    /// [`Self::navigate_to_target`] for a target with a column, such as a search match: the
+    /// cursor lands on that column, also after the file is loaded.
+    pub(crate) fn navigate_to_target_at(
+        &mut self,
+        path: String,
+        line: u32,
+        column: Option<usize>,
+        side: DiffSide,
+        record_history: bool,
+        tx: Option<&mut Tx>,
+    ) {
         let jump = PendingJump {
             path,
             line,
+            column,
             side,
             comment: None,
             thread: None,
@@ -1074,6 +1130,7 @@ impl AppState {
         let jump = PendingJump {
             path,
             line,
+            column: None,
             side,
             comment: None,
             thread: None,
@@ -1092,6 +1149,7 @@ impl AppState {
         let jump = PendingJump {
             path,
             line: 0,
+            column: None,
             side: DiffSide::New,
             comment: Some(id),
             thread: None,
@@ -1108,6 +1166,7 @@ impl AppState {
         let jump = PendingJump {
             path,
             line: 0,
+            column: None,
             side: DiffSide::New,
             comment: None,
             thread: Some(id),
@@ -1309,7 +1368,7 @@ impl AppState {
             return;
         }
         self.highlighted_line = Some((jump.path.clone(), jump.line, jump.side));
-        self.active_diff_cursor = Some((jump.side, jump.line, None));
+        self.active_diff_cursor = Some((jump.side, jump.line, jump.column));
         self.pending_scroll_key = Some(self.diff_line_key(jump.side, jump.line));
         self.pending_scroll_then = match (&jump.comment, &jump.thread) {
             (Some(id), _) => self.diff_comment_key(*id),
@@ -1380,7 +1439,7 @@ impl AppState {
             return;
         }
         self.highlighted_line = Some((jump.path.clone(), jump.line, DiffSide::New));
-        self.active_diff_cursor = Some((DiffSide::New, jump.line, None));
+        self.active_diff_cursor = Some((DiffSide::New, jump.line, jump.column));
         self.pending_scroll_key = Some(self.source_line_key(jump.line));
         self.status_message = Some(format!("Jumped to {}:{}", jump.path, jump.line));
     }
@@ -1624,7 +1683,13 @@ impl AppState {
                 self.rebuild_file_info();
                 if same_file {
                     self.main_rows_changed();
+                    if self.find.is_some() {
+                        // The same file read again: the bar finds its matches in the new text.
+                        self.recompute_find();
+                    }
                 } else {
+                    // The bar found its matches in the file that left the pane.
+                    self.close_find();
                     self.main_file_changed();
                 }
                 // `⌘`/`Ctrl`+click keeps working on the file that just arrived.
@@ -1648,7 +1713,8 @@ impl AppState {
                     // reload is answered.
                     return;
                 }
-                self.repo_files = files;
+                self.repo_files = files.iter().map(|info| info.path.clone()).collect();
+                self.repo_file_info = files;
                 self.repo_files_truncated = truncated;
                 if let Some(notice) = glintdiff_core::workspace_view::repo_files_notice(
                     truncated,

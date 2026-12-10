@@ -219,7 +219,10 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 let next = update(
                     model,
                     Msg::WorkerRepoFilesLoaded {
-                        files: listing.paths,
+                        files: glintdiff_core::workspace_view::RepoFileInfo::classify(
+                            listing.paths,
+                            &ws.attrs,
+                        ),
                         truncated: listing.truncated,
                     },
                 );
@@ -451,6 +454,8 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                     apply_effects_sync(vec![Effect::RequestReload], model, ws);
                 }
             }
+            Effect::StartSearch { seq, request } => run_search(ws, model, seq, request),
+            Effect::CancelSearch => {}
             // A network request on the worker thread: never run by a test.
             Effect::ListWorktrees { seq } => {
                 let resolver = ws.link_resolver(None, None).unwrap_or_default();
@@ -494,6 +499,49 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::SaveQueueView(_)
             | Effect::Quit => {}
         }
+    }
+}
+
+/// Runs a repository search as the app does, on the scan's own threads, and waits for the
+/// run to finish before returning: `start_search` and `poll_search` are the paths a search
+/// takes, so a test sees what the app sees.
+fn run_search(
+    ws: &mut ReviewWorkspace,
+    model: &mut AppModel,
+    seq: u64,
+    request: glintdiff_core::search::SearchRequest,
+) {
+    let worker = glintdiff_tui::worker::WorkerHandle::spawn(
+        ws.context.workdir.clone(),
+        None,
+        model.target.clone(),
+    );
+    worker.start_search(
+        ws.git.clone(),
+        ws.context.clone(),
+        model.target.clone(),
+        glintdiff_core::store::DiffSide::New,
+        request,
+        seq,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let events = worker.poll_search();
+        let mut finished = false;
+        for (seq, event) in events {
+            let done = event.is_finished();
+            let effects = update(model, Msg::SearchEvent { seq, event });
+            apply_effects_sync(effects, model, ws);
+            finished |= done;
+        }
+        if finished {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the search did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -2969,7 +3017,7 @@ fn hunk_review_expand_context_whitespace_and_keymap_mapping() {
     assert!(matches!(
         map_key_event(
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &Overlay::Help,
+            &Overlay::Help { scroll: 0 },
             10
         ),
         Some(Msg::OverlayCancel)
@@ -5614,7 +5662,7 @@ fn assistant_tab_streams_answers_tool_pills_drafts_and_citations_without_moving_
     ] {
         assert!(update(&mut model, Msg::AssistantEvent(event)).is_empty());
     }
-    assert_eq!(model.overlay, Overlay::Help);
+    assert!(matches!(model.overlay, Overlay::Help { .. }));
     let _ = update(&mut model, Msg::OverlayCancel);
     let working = render_to_string(&mut model, 220, 36);
     assert!(working.contains("… get_file_diff src/calc.rs"), "{working}");
@@ -8646,6 +8694,8 @@ fn the_help_overlay_lists_the_open_pull_request_key() {
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
     let _ = update(&mut model, Msg::ToggleHelp);
+    // The first frame measures the list, then the last groups are reached by scrolling.
+    let _ = render_to_string(&mut model, 150, 40);
     let help = render_to_string(&mut model, 150, 40);
     assert!(
         help.contains("# Open a pull request by number or URL (reviewed without checking it out)"),
@@ -8658,10 +8708,161 @@ fn the_help_overlay_lists_the_open_pull_request_key() {
         ),
         "{help}"
     );
-    // The last group of keys still fits.
+    // The box is the one every other dialog uses, so at this size the list is one row past
+    // it and the hint says there is more.
+    assert!(help.contains("more below"), "{help}");
+    assert!(
+        !help.contains("Review Queue views: Enter Edit / add / restore built-ins"),
+        "the last group waits below the box:\n{help}"
+    );
+    let _ = update(&mut model, Msg::JumpBottom);
+    let help = render_to_string(&mut model, 150, 40);
     assert!(
         help.contains("Comment labels: Enter Rename / add"),
-        "{help}"
+        "the last group is reached by scrolling:\n{help}"
+    );
+    assert!(
+        help.contains("more above"),
+        "the hint follows the scroll:\n{help}"
+    );
+}
+
+/// The scroll of the open help overlay.
+fn help_scroll(model: &AppModel) -> usize {
+    match model.overlay {
+        Overlay::Help { scroll } => scroll,
+        _ => panic!("the help overlay is not open"),
+    }
+}
+
+#[test]
+fn every_help_group_is_reachable_by_scrolling_at_every_size() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let groups = [
+        "Navigation:",
+        "Code nav:",
+        "Panes:",
+        "Mouse:",
+        "Review:",
+        "Diff view:",
+        "File view:",
+        "Search:",
+        "Images:",
+        "Navigator:",
+        "Actions:",
+        "Comments tab:",
+        "Fuzzy jump:",
+        "Providers:",
+        "Review Queue:",
+        "AST Symbols:",
+        "PR & issues:",
+        "Assistant:",
+        "In Settings:",
+        "Review Queue views:",
+    ];
+    for (cols, rows) in [(156u16, 40u16), (156, 36), (140, 40), (120, 30), (100, 24)] {
+        let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        let _ = update(&mut model, Msg::ToggleHelp);
+        // The first frame measures what the size leaves for scrolling.
+        let _ = render_to_string(&mut model, cols, rows);
+        let mut seen: Vec<&str> = Vec::new();
+        loop {
+            let screen = render_to_string(&mut model, cols, rows);
+            for group in groups {
+                if screen.contains(group) && !seen.contains(&group) {
+                    seen.push(group);
+                }
+            }
+            let before = help_scroll(&model);
+            let _ = update(&mut model, Msg::HalfPageDown(5));
+            if help_scroll(&model) == before {
+                break;
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            groups.len(),
+            "{cols}x{rows} could not reach every group: missing {:?}",
+            groups
+                .iter()
+                .filter(|group| !seen.contains(group))
+                .collect::<Vec<_>>()
+        );
+        // The hint says there is more exactly when the list does not fit, and the overlay
+        // still closes.
+        let screen = render_to_string(&mut model, cols, rows);
+        let fits = model.help_scroll_max == 0;
+        assert_eq!(
+            screen.contains("more above") || screen.contains("more below"),
+            !fits,
+            "{cols}x{rows}: the hint:\n{screen}"
+        );
+        let _ = update(&mut model, Msg::OverlayCancel);
+        assert_eq!(model.overlay, Overlay::None);
+    }
+}
+
+#[test]
+fn the_wheel_scrolls_the_help_overlay() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::ToggleHelp);
+    // The frame measures the list and records the dialog as what the wheel is over.
+    let _ = render_to_string(&mut model, 100, 24);
+    assert!(
+        model.help_scroll_max > 0,
+        "the list is taller than the box at 100x24"
+    );
+
+    let _ = update(
+        &mut model,
+        Msg::Wheel {
+            column: 50,
+            row: 12,
+            down: true,
+        },
+    );
+    assert!(help_scroll(&model) > 0, "a wheel down scrolls the key list");
+
+    let _ = render_to_string(&mut model, 100, 24);
+    let _ = update(
+        &mut model,
+        Msg::Wheel {
+            column: 50,
+            row: 12,
+            down: false,
+        },
+    );
+    assert_eq!(help_scroll(&model), 0, "a wheel up brings the list back");
+}
+
+#[test]
+fn a_grown_terminal_leaves_the_help_scroll_at_its_new_bottom() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let _ = render_to_string(&mut model, 100, 24);
+    assert!(model.help_scroll_max > 1, "a small terminal scrolls far");
+
+    let _ = update(&mut model, Msg::JumpBottom);
+    assert_eq!(help_scroll(&model), model.help_scroll_max);
+
+    // The next frame measures the list in the grown terminal and keeps the offset it can
+    // still show; one `k` then moves the list from where the reader sees it.
+    let _ = render_to_string(&mut model, 156, 60);
+    assert!(
+        model.help_scroll_max < 2,
+        "the grown terminal shows almost the whole list"
+    );
+    let before = help_scroll(&model);
+    let _ = update(&mut model, Msg::MoveUp);
+    assert_eq!(
+        help_scroll(&model),
+        0,
+        "k moves a list at {before} to its top"
     );
 }
 
@@ -12547,10 +12748,7 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     // `g` says what may follow it, `t` and `T` among them.
     press(&mut model, &mut ws, KeyCode::Char('g'));
     let hint = model.status_message.clone().unwrap_or_default();
-    assert!(
-        hint.contains("t / T: next / previous side panel tab"),
-        "{hint}"
-    );
+    assert!(hint.contains("t/T: side panel tab"), "{hint}");
     press(&mut model, &mut ws, KeyCode::Char('t'));
     assert!(model.inspector_open, "gt opens the side panel");
     assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
@@ -17948,6 +18146,347 @@ fn the_repo_gutter_follows_the_whitespace_toggle() {
         "with whitespace ignored the gutter is empty: {:?}",
         model.source_gutter
     );
+}
+
+/// A key with modifiers, mapped by the real key map.
+fn press_with(
+    model: &mut AppModel,
+    ws: &mut ReviewWorkspace,
+    code: crossterm::event::KeyCode,
+    modifiers: crossterm::event::KeyModifiers,
+) {
+    use crossterm::event::KeyEvent;
+    let key = KeyEvent::new(code, modifiers);
+    if let Some(msg) = glintdiff_tui::runtime::map_key(key, model, 10) {
+        let effects = update(model, msg);
+        apply_effects_sync(effects, model, ws);
+    }
+}
+
+#[test]
+fn g_slash_searches_the_repository_and_a_result_opens_in_repo_view_source() {
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // `g` says what may follow it, `/` among them.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    let hint = model.status_message.clone().unwrap_or_default();
+    assert!(hint.contains("/: search"), "{hint}");
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    assert_eq!(model.overlay, Overlay::RepositorySearch);
+    assert!(model.search.as_ref().unwrap().is_text());
+    assert!(model.search.as_ref().unwrap().results.is_empty());
+
+    type_text(&mut model, &mut ws, "saturating_add");
+    assert_eq!(
+        model
+            .search
+            .as_ref()
+            .unwrap()
+            .query()
+            .map(|q| q.text.as_str()),
+        Some("saturating_add")
+    );
+    press(&mut model, &mut ws, KeyCode::Enter);
+    let search = model.search.as_ref().unwrap();
+    assert!(
+        !search.running,
+        "the test run finishes at once: {:?}",
+        search
+    );
+    assert!(
+        search.status_line().contains("match"),
+        "{}",
+        search.status_line()
+    );
+    assert!(
+        search
+            .results
+            .iter()
+            .any(|found| found.path == "src/calc.rs" && found.line == 2),
+        "{:?}",
+        search.results
+    );
+
+    // Enter opens the selected result in Repo View's Source view, through the jump history.
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(model.search.is_none());
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+    assert_eq!(model.shown_path(), Some("src/calc.rs"));
+    assert_eq!(model.current_cursor_line().1, Some(2));
+
+    // `Ctrl-o` goes back to where the review was.
+    press_with(
+        &mut model,
+        &mut ws,
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    );
+    assert_eq!(model.view(), WorkspaceView::Review);
+}
+
+#[test]
+fn a_search_that_is_edited_starts_over_and_drops_the_old_runs_answers() {
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.open_repo_search();
+    let first_seq = model.search.as_ref().unwrap().seq;
+
+    // An answer of the first run arrives while it runs.
+    let effects = update(
+        &mut model,
+        Msg::SearchEvent {
+            seq: first_seq,
+            event: glintdiff_core::search::SearchEvent::Batch {
+                matches: vec![glintdiff_core::search::SearchMatch {
+                    path: "old.txt".into(),
+                    line: 1,
+                    column: 0,
+                    length: 3,
+                    line_text: "old".into(),
+                    is_definition: false,
+                }],
+                scanned: 1,
+                total: 10,
+            },
+        },
+    );
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.search.as_ref().unwrap().results.len(), 1);
+
+    // Typing another character asks another question: the old rows go, and so does the run.
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('x'));
+    assert!(model.search.as_ref().unwrap().results.is_empty());
+    assert!(!model.search.as_ref().unwrap().running);
+
+    // A new run starts with a new number.
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let second_seq = model.search.as_ref().unwrap().seq;
+    assert!(second_seq > first_seq);
+
+    // A late answer of the first run is not an answer to this one.
+    let effects = update(
+        &mut model,
+        Msg::SearchEvent {
+            seq: first_seq,
+            event: glintdiff_core::search::SearchEvent::Batch {
+                matches: vec![glintdiff_core::search::SearchMatch {
+                    path: "stale.txt".into(),
+                    line: 1,
+                    column: 0,
+                    length: 5,
+                    line_text: "stale".into(),
+                    is_definition: false,
+                }],
+                scanned: 2,
+                total: 10,
+            },
+        },
+    );
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(
+        model
+            .search
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .all(|found| found.path != "stale.txt")
+    );
+}
+
+#[test]
+fn g_r_lists_the_textual_references_of_the_symbol_under_the_cursor() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.diff_cursor = 0;
+
+    let (symbol, _) = model
+        .identifier_at_cursor()
+        .expect("a symbol under the cursor");
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('r'));
+    assert_eq!(model.overlay, Overlay::References);
+    let search = model.search.as_ref().unwrap();
+    assert!(search.heading().contains("Textual references"));
+    assert!(search.heading().contains("same language family"));
+    assert!(
+        search.heading().contains(&symbol),
+        "the list names the symbol: {}",
+        search.heading()
+    );
+    assert!(!search.running);
+    assert!(
+        search
+            .results
+            .iter()
+            .any(|found| found.path == "src/calc.rs" && found.line == 1),
+        "{:?}",
+        search.results
+    );
+
+    // A result opens in the Source view, as a repository search's does.
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+}
+
+#[test]
+fn g_f_finds_in_the_source_file_and_enter_walks_its_matches() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('f'));
+    assert_eq!(model.overlay, Overlay::FindInFile);
+    type_text(&mut model, &mut ws, "a");
+    let find = model.find.as_ref().unwrap();
+    assert!(find.matches.len() > 2, "{:?}", find.matches);
+    assert!(find.count_label().contains("of"));
+    let first = find.current_match().unwrap();
+
+    press(&mut model, &mut ws, KeyCode::Enter);
+    let second = model.find.as_ref().unwrap().current_match().unwrap();
+    assert_ne!((first.line, first.column), (second.line, second.column));
+
+    // The source pane shows the cursor on the match it is on.
+    assert_eq!(model.current_cursor_line().1, Some(second.line));
+
+    press(&mut model, &mut ws, KeyCode::Esc);
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(model.find.is_none());
+}
+
+#[test]
+fn g_shift_f_filters_the_repo_tree_by_path_language_and_generated_files() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    let paths = ws.list_repo_files().unwrap();
+    model.repo_files = paths.clone();
+    model.repo_file_info = glintdiff_core::workspace_view::RepoFileInfo::classify(paths, &ws.attrs);
+    model.repo_files_loaded = true;
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.rebuild_nav_rows();
+
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('F'));
+    assert_eq!(model.overlay, Overlay::TreeFilters);
+    assert_eq!(
+        model.tree_filter_row,
+        glintdiff_tui::state::TreeFilterRow::Path
+    );
+
+    type_text(&mut model, &mut ws, "calc");
+    assert_eq!(
+        model.repo_files_shown(),
+        ["src/calc.rs", "tests/calc_test.rs"].map(str::to_string)
+    );
+    assert_eq!(model.tree_filter_summary(), Some("2 of 3 files"));
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("Repo View Filters"), "{screen}");
+
+    // `Tab` reaches the language row, `→` picks the one language the tree holds.
+    press(&mut model, &mut ws, KeyCode::Tab);
+    assert_eq!(
+        model.tree_filter_row,
+        glintdiff_tui::state::TreeFilterRow::Language
+    );
+    press(&mut model, &mut ws, KeyCode::Right);
+    assert_eq!(model.tree_filters.language.as_deref(), Some("Rust"));
+
+    // `Tab` reaches the generated toggle, `Space` flips it. Cargo.lock is hidden with the path
+    // filter cleared.
+    press(&mut model, &mut ws, KeyCode::Tab);
+    press(&mut model, &mut ws, KeyCode::Char(' '));
+    assert!(model.tree_filters.hide_generated);
+    press(&mut model, &mut ws, KeyCode::BackTab);
+    press(&mut model, &mut ws, KeyCode::BackTab);
+    for _ in 0.."calc".len() {
+        press(&mut model, &mut ws, KeyCode::Backspace);
+    }
+    assert!(!model.repo_files_shown().iter().any(|p| p == "Cargo.lock"));
+    assert!(model.repo_files_shown().iter().any(|p| p == "src/calc.rs"));
+
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(
+        model
+            .nav_rows
+            .iter()
+            .filter(|row| matches!(row, NavRow::RepoFile { .. }))
+            .all(|row| match row {
+                NavRow::RepoFile { path, .. } => !path.ends_with("Cargo.lock"),
+                _ => true,
+            })
+    );
+}
+
+#[test]
+fn the_fuzzy_jump_puts_repository_files_and_commands_first_in_repo_view() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+
+    press(&mut model, &mut ws, KeyCode::Char('/'));
+    let Overlay::FuzzyJump { items, .. } = &model.overlay else {
+        panic!("the fuzzy jump is open");
+    };
+    assert_eq!(
+        items.first().map(|item| item.label.as_str()),
+        Some("Search Repository…")
+    );
+    assert!(
+        items.iter().take(5).all(|item| item.command.is_some()),
+        "{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .skip(5)
+            .take_while(|item| item.command.is_none())
+            .any(|item| item.path == "src/calc.rs"),
+        "the repository's files follow the commands"
+    );
+
+    // Enter on the first row opens the repository search.
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.overlay, Overlay::RepositorySearch);
 }
 
 #[test]

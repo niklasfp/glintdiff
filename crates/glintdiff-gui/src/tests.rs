@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use glintdiff_core::comment_labels::{LabelSet, SystemLabel};
 use glintdiff_core::description::Description;
@@ -19205,10 +19206,7 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     // `g` says what may follow it, `t` and `T` among them.
     window_key(&mut rt, Key::Text("g".into()), plain());
     let hint = rt.state.status_message.clone().unwrap_or_default();
-    assert!(
-        hint.contains("t / T: next / previous side panel tab"),
-        "{hint}"
-    );
+    assert!(hint.contains("t/T: side panel tab"), "{hint}");
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert!(rt.state.inspector_open, "gt opens the side panel");
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
@@ -24422,6 +24420,36 @@ fn sync_in_repo_view_does_not_move_the_side_panel_tab() {
     assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
 }
 
+/// Waits for the threaded search on its way and applies every event it sent, as the window's
+/// poll does.
+fn wait_for_search(rt: &mut Runtime<AppState>) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let events = rt.state.background.poll_search();
+        let mut finished = false;
+        for (seq, event) in events {
+            let done = event.is_finished();
+            rt.state.apply_search_event(seq, event);
+            finished |= done;
+        }
+        if finished {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the search did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn alt() -> Mods {
+    Mods {
+        alt: true,
+        ..Mods::default()
+    }
+}
+
 #[test]
 fn every_source_line_number_in_repo_view_starts_at_the_same_x() {
     let fx = create_fixture();
@@ -24832,5 +24860,484 @@ fn handing_back_to_the_review_says_when_there_is_no_changed_file() {
     assert_eq!(
         rt.state.status_message.as_deref(),
         Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE)
+    );
+}
+
+/// `⇧⌘F` on macOS, `Ctrl+Shift+F` elsewhere: the same chord `handle_key` reads.
+fn command_shift() -> Mods {
+    Mods {
+        ctrl: true,
+        shift: true,
+        ..Mods::default()
+    }
+}
+
+#[test]
+fn find_in_file_finds_matches_and_enter_walks_them_from_the_field() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("src/pricing.rs");
+    state.toggle_diff_source_mode();
+    assert_eq!(state.main_view_mode, MainViewMode::Source);
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    window_key(&mut rt, Key::Text("f".into()), command());
+    settle(&mut rt);
+    assert!(rt.state.find.is_some(), "⌘F opens the bar");
+
+    assert!(
+        rt.find(crate::FIND_INPUT_KEY).is_some(),
+        "the find bar is drawn"
+    );
+    assert_eq!(rt.state.focus, FocusPane::Diff);
+    assert!(
+        field_has_focus(&rt, crate::FIND_INPUT_KEY),
+        "the find field has the keyboard"
+    );
+
+    window_key(&mut rt, Key::Text("price".into()), plain());
+    settle(&mut rt);
+    let find = rt.state.find.as_ref().unwrap();
+    assert!(find.matches.len() >= 2, "{:?}", find.matches);
+    assert!(find.count_label().contains("of"), "{}", find.count_label());
+    let first = find.current_match().unwrap();
+
+    // `Alt-r` switches the regular expression on, from the field.
+    window_key(&mut rt, Key::Text("r".into()), alt());
+    settle(&mut rt);
+    assert!(rt.state.find.as_ref().unwrap().query.options.regex);
+    window_key(&mut rt, Key::Text("r".into()), alt());
+    settle(&mut rt);
+
+    window_key(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    let second = rt.state.find.as_ref().unwrap().current_match().unwrap();
+    assert_ne!((first.line, first.column), (second.line, second.column));
+
+    // The bar takes its place in the layout above the panes: it covers no line.
+    let bar = rect_of_key(&rt, crate::FIND_INPUT_KEY);
+    let header = rect_of_key(&rt, "source-file-header");
+    assert!(
+        bar[1] + bar[3] <= header[1] + 0.5,
+        "the bar is laid out above the file, not over it: {bar:?} {header:?}"
+    );
+
+    // With the focus elsewhere the keys are the window's again: `j` moves the cursor and
+    // `⌘K` opens the palette, as they do without a find bar.
+    rt.update(|_, tx| tx.blur());
+    settle(&mut rt);
+    let typed = rt.state.find_input.text.clone();
+    window_key(&mut rt, Key::Text("j".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.find_input.text, typed, "j is not a find key here");
+    window_key(&mut rt, Key::Command('k'), command());
+    settle(&mut rt);
+    assert!(rt.state.palette_open, "⌘K opens the palette");
+    rt.state.palette_open = false;
+
+    // With the field blurred, `⌘F` gives it the keyboard back.
+    rt.update(|_, tx| tx.blur());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("f".into()), command());
+    settle(&mut rt);
+    assert!(
+        field_has_focus(&rt, crate::FIND_INPUT_KEY),
+        "⌘F refocuses an open find bar"
+    );
+
+    rt.state.close_find();
+    assert!(rt.state.find.is_none(), "the bar closes");
+}
+
+#[test]
+fn command_shift_f_searches_the_repository_and_a_result_opens_in_repo_view() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    window_key(&mut rt, Key::Text("f".into()), command_shift());
+    settle(&mut rt);
+    assert!(rt.state.search_open);
+    window_key(&mut rt, Key::Text("p".into()), plain());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Enter, plain());
+    wait_for_search(&mut rt);
+    settle(&mut rt);
+    let search = rt.state.search.as_ref().unwrap();
+    assert!(!search.running);
+    assert!(search.results.len() >= 3, "{:?}", search.results);
+    assert!(
+        search
+            .results
+            .iter()
+            .any(|found| found.path == "src/pricing.rs"),
+        "{:?}",
+        search.results
+    );
+
+    // The list keys move the selection while the query field keeps the keyboard.
+    assert!(
+        field_has_focus(&rt, crate::SEARCH_INPUT_KEY),
+        "the query field has the keyboard: {:?}",
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.focused && !e.exiting)
+            .map(|e| e.path)
+            .collect::<Vec<_>>()
+    );
+    window_key(&mut rt, Key::Down, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.search.as_ref().unwrap().selected, 1);
+    window_key(&mut rt, Key::Tab, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.search.as_ref().unwrap().selected, 2);
+
+    window_key(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(!rt.state.search_open);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+
+    // `Ctrl-o` goes back to the review the search started in.
+    window_key(&mut rt, Key::Text("o".into()), ctrl());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+}
+
+#[test]
+fn g_r_lists_the_textual_references_of_the_symbol_under_the_cursor() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("src/pricing.rs");
+    state.toggle_diff_source_mode();
+    state.active_diff_cursor = Some((DiffSide::New, 1, None));
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("r".into()), plain());
+    settle(&mut rt);
+    wait_for_search(&mut rt);
+    settle(&mut rt);
+    assert!(rt.state.search_open);
+    let search = rt.state.search.as_ref().unwrap();
+    assert!(search.heading().contains("Textual references"));
+    assert!(search.heading().contains("same language family"));
+    assert!(
+        search.heading().contains("discount"),
+        "the list names the symbol: {}",
+        search.heading()
+    );
+    assert!(
+        search
+            .results
+            .iter()
+            .any(|found| found.path == "src/pricing.rs"),
+        "{:?}",
+        search.results
+    );
+}
+
+#[test]
+fn the_sidebar_filters_the_repository_tree_and_the_palette_does_the_rest() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.ensure_repo_files_loaded();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    assert!(rt.state.repo_files_loaded);
+
+    // Typing into the field filters the tree.
+    rt.state.tree_filter_path = rune::TextEdit::new("tests/");
+    rt.update(|s, _| s.sync_tree_filter_path());
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.repo_files_shown(),
+        ["tests/pricing_test.rs"].map(str::to_string)
+    );
+    assert_eq!(rt.state.tree_filter_summary(), Some("1 of 2 files"));
+
+    // The chips' commands are in the palette too, so the filters work without the mouse.
+    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ClearFileFilters));
+    settle(&mut rt);
+    assert!(!rt.state.tree_filters.is_active());
+    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::CycleFileLanguage));
+    settle(&mut rt);
+    assert_eq!(rt.state.tree_filters.language.as_deref(), Some("Rust"));
+    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ToggleGeneratedFiles));
+    settle(&mut rt);
+    assert!(rt.state.tree_filters.hide_generated);
+
+    // `gF` puts the keyboard in the filter field.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("F".into()), plain());
+    settle(&mut rt);
+    assert!(
+        field_has_focus(&rt, crate::TREE_FILTER_INPUT_KEY)
+            || rt.state.pending_focus == Some(crate::TREE_FILTER_INPUT_KEY),
+        "pending {:?} focused {}",
+        rt.state.pending_focus,
+        field_has_focus(&rt, crate::TREE_FILTER_INPUT_KEY)
+    );
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+}
+
+#[test]
+fn an_overtaken_search_and_a_cancelled_one_do_not_answer_the_next() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    // A run starts and is not awaited: the query is changed underneath it.
+    window_key(&mut rt, Key::Text("f".into()), command_shift());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("price".into()), plain());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Enter, plain());
+    let first = rt.state.search.as_ref().unwrap().seq;
+    // The new query replaces the run through the worker, before any answer was taken.
+    rt.state.search_input = rune::TextEdit::new("clamp");
+    rt.update(|s, _| s.sync_search_input());
+    window_key(&mut rt, Key::Enter, plain());
+    let second = rt.state.search.as_ref().unwrap().seq;
+    assert!(second > first, "a new run takes a new number");
+    wait_for_search(&mut rt);
+    settle(&mut rt);
+    let search = rt.state.search.as_ref().unwrap();
+    assert!(!search.running);
+    assert!(!search.results.is_empty(), "{:?}", search.results);
+    assert!(
+        search
+            .results
+            .iter()
+            .all(|found| found.line_text.to_lowercase().contains("clamp")),
+        "the answers are the second query's: {:?}",
+        search.results
+    );
+
+    // A late answer of the first run is dropped by its number.
+    rt.state.apply_search_event(
+        first,
+        glintdiff_core::search::SearchEvent::Batch {
+            matches: vec![glintdiff_core::search::SearchMatch {
+                path: "stale.txt".into(),
+                line: 1,
+                column: 0,
+                length: 5,
+                line_text: "stale".into(),
+                is_definition: false,
+            }],
+            scanned: 2,
+            total: 10,
+        },
+    );
+    assert!(
+        rt.state
+            .search
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .all(|found| found.path != "stale.txt")
+    );
+
+    // Closing the dialog stops the run on its way: nothing of it is left to poll.
+    rt.state.close_search();
+    assert!(rt.state.background.poll_search().is_empty());
+
+    // A new search after that still answers.
+    window_key(&mut rt, Key::Text("f".into()), command_shift());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("discount".into()), plain());
+    window_key(&mut rt, Key::Enter, plain());
+    wait_for_search(&mut rt);
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .search
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .any(|found| found.path == "src/pricing.rs")
+    );
+    rt.state.close_search();
+}
+
+#[test]
+fn the_palette_puts_repository_files_and_repo_view_commands_first_in_repo_view() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.ensure_repo_files_loaded();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    rt.state.palette_query = rune::TextEdit::new("pricing");
+    let entries = rt.state.filtered_palette_entries();
+    assert_eq!(
+        entries.first().map(|entry| entry.group),
+        Some(crate::PaletteGroup::Files)
+    );
+    assert_eq!(
+        entries.first().map(|entry| entry.label.as_str()),
+        Some("src/pricing.rs"),
+        "a repository file comes first"
+    );
+
+    rt.state.palette_query = rune::TextEdit::new("search repository");
+    let entries = rt.state.filtered_palette_entries();
+    assert_eq!(
+        entries.first().map(|entry| entry.group),
+        Some(crate::PaletteGroup::RepoView)
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.label == "Search Repository…")
+            .count(),
+        1,
+        "the command is not listed twice"
+    );
+}
+
+/// Frames until the background worker has answered every load the jump asked for.
+fn wait_until_settled(rt: &mut Runtime<AppState>) {
+    rt.update(|s, _| s.settle());
+    settle(rt);
+}
+
+#[test]
+fn a_search_jump_to_a_file_that_is_not_loaded_lands_on_its_line() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    // The source shows `src/pricing.rs`; the match is in `tests/pricing_test.rs`.
+    window_key(&mut rt, Key::Text("f".into()), command_shift());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("clamps_pct".into()), plain());
+    window_key(&mut rt, Key::Enter, plain());
+    wait_for_search(&mut rt);
+    settle(&mut rt);
+    let search = rt.state.search.as_ref().unwrap();
+    let found = search.results.first().cloned().expect("a match");
+    assert_eq!(found.path, "tests/pricing_test.rs", "{:?}", search.results);
+    assert!(found.column > 0, "the fixture's match is past the indent");
+
+    window_key(&mut rt, Key::Enter, plain());
+    wait_until_settled(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("tests/pricing_test.rs"));
+    assert_eq!(
+        rt.state.active_diff_cursor,
+        Some((DiffSide::New, found.line, Some(found.column))),
+        "the jump's line and column, not the first line of the file"
+    );
+    let line = rt.state.source_line_key(2);
+    assert!(
+        row_is_visible(&rt, rt.state.main_scroll_key(), &line),
+        "the jumped-to row is in view"
+    );
+}
+
+#[test]
+fn a_search_jump_to_the_file_in_the_pane_keeps_the_match_column() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    // The pane shows `src/pricing.rs`; "clamp" is on its line 2, past the indent.
+    window_key(&mut rt, Key::Text("f".into()), command_shift());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("clamp".into()), plain());
+    window_key(&mut rt, Key::Enter, plain());
+    wait_for_search(&mut rt);
+    settle(&mut rt);
+    let found = rt
+        .state
+        .search
+        .as_ref()
+        .unwrap()
+        .results
+        .first()
+        .cloned()
+        .expect("a match");
+    assert_eq!(found.path, "src/pricing.rs");
+    assert!(found.column > 0, "the match is past the indent");
+
+    window_key(&mut rt, Key::Enter, plain());
+    wait_until_settled(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+    assert_eq!(
+        rt.state.active_diff_cursor,
+        Some((DiffSide::New, found.line, Some(found.column))),
+        "a jump to the file already in the pane keeps the match column"
+    );
+}
+
+#[test]
+fn a_search_jump_inside_repo_view_comes_back_with_ctrl_o_and_goes_on_with_ctrl_i() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.ensure_repo_files_loaded();
+    let mut rt = window_runtime(state);
+    // The startup listing and the handoff's file are answered before the test's own file is
+    // asked for, or the handoff would open over it.
+    wait_until_settled(&mut rt);
+    rt.update(|s, _| s.open_repo_file("tests/pricing_test.rs", true));
+    wait_until_settled(&mut rt);
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 2, None)));
+    settle(&mut rt);
+
+    // The match is in another file, `src/pricing.rs`.
+    window_key(&mut rt, Key::Text("f".into()), command_shift());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("clamp".into()), plain());
+    window_key(&mut rt, Key::Enter, plain());
+    wait_for_search(&mut rt);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .search
+            .as_ref()
+            .unwrap()
+            .results
+            .first()
+            .map(|found| found.path.as_str()),
+        Some("src/pricing.rs")
+    );
+    window_key(&mut rt, Key::Enter, plain());
+    wait_until_settled(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+    assert_eq!(
+        rt.state.active_diff_cursor.map(|(_, line, _)| line),
+        Some(2)
+    );
+
+    // The jump is in the history: back to the file and line the reviewer was on.
+    window_key(&mut rt, Key::Text("o".into()), ctrl());
+    wait_until_settled(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("tests/pricing_test.rs"));
+    assert_eq!(
+        rt.state.active_diff_cursor.map(|(_, line, _)| line),
+        Some(2),
+        "the line the reviewer came from"
+    );
+
+    // And forward again to the match.
+    window_key(&mut rt, Key::Text("i".into()), ctrl());
+    wait_until_settled(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+    assert_eq!(
+        rt.state.active_diff_cursor.map(|(_, line, _)| line),
+        Some(2)
     );
 }

@@ -539,6 +539,7 @@ fn scrolls_with_keys(overlay: &Overlay) -> bool {
             | Overlay::CrashReport { .. }
             | Overlay::Settings(_)
             | Overlay::ReviewQueue
+            | Overlay::Help { .. }
     )
 }
 

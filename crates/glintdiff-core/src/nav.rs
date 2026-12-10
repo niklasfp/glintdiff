@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
@@ -75,14 +76,15 @@ impl<'a> NavSource<'a> {
 const MAX_CACHED_SYMBOL_FILES: usize = 2_048;
 
 /// Maximum number of unchanged repository files scanned per navigation query to keep latency
-/// predictable even on huge monorepos.
-const MAX_REPO_SCAN_FILES: usize = 4_000;
+/// predictable even on huge monorepos. `search` keeps the same bound for `gr`.
+pub(crate) const MAX_REPO_SCAN_FILES: usize = 4_000;
 
 /// Maximum number of candidate matches returned to the UI disambiguation picker.
 const MAX_DEFINITION_MATCHES: usize = 32;
 
-/// Maximum number of reference matches returned by `SymbolNavigator::references`.
-const MAX_REFERENCE_MATCHES: usize = 100;
+/// Maximum number of reference matches returned by `SymbolNavigator::references`. `search`
+/// keeps the same cap for `gr`.
+pub(crate) const MAX_REFERENCE_MATCHES: usize = 100;
 
 /// Default maximum depth of the `Ctrl-o` / `Ctrl-i` jump history stack.
 pub const DEFAULT_JUMP_HISTORY_LIMIT: usize = 100;
@@ -696,7 +698,7 @@ impl SymbolNavigator for TreeSitterNavigator<'_> {
         let source_lang = AstLanguage::from_path(&query.source_path);
         let mut refs = Vec::new();
 
-        // Scan focused file first.
+        // The file the query started in comes first, whatever the scan of the repository finds.
         collect_file_references(
             &query.source_path,
             self.focused_source(query.side),
@@ -704,41 +706,46 @@ impl SymbolNavigator for TreeSitterNavigator<'_> {
             &mut refs,
         );
 
-        let snapshot_files =
-            self.git
-                .list_snapshot_files(self.context, self.target, query.side, &[])?;
-        let mut scanned = 0usize;
-        for entry in snapshot_files {
-            if refs.len() >= MAX_REFERENCE_MATCHES || scanned >= MAX_REPO_SCAN_FILES {
-                break;
-            }
-            if entry.path == query.source_path {
-                continue;
-            }
-            if let (Some(sl), Some(el)) = (source_lang, AstLanguage::from_path(&entry.path))
-                && !sl.same_family(el)
-            {
-                continue;
-            }
-            scanned += 1;
-            let Some((_key, bytes, trunc)) = self.git.read_snapshot_file(
-                self.context,
-                self.target,
-                &entry.path,
-                query.side,
-                false,
-            )?
-            else {
-                continue;
+        // The rest of the repository is read by the shared bounded, parallel scanner, on the
+        // caller's thread: [search::SearchRun] is what the two apps use to keep that off the
+        // UI thread, and this call is the synchronous, capped form of the same scan. The
+        // scan skips the focused file, which was read above, and returns its matches in path
+        // order, so a capped result is the same on every run.
+        let remaining = MAX_REFERENCE_MATCHES.saturating_sub(refs.len());
+        if remaining > 0 {
+            let request = crate::search::SearchRequest::References {
+                name: name.to_string(),
+                language: source_lang,
             };
-            if trunc || bytes.len() > MAX_SYNTAX_HIGHLIGHT_BYTES || is_binary_bytes(&bytes) {
-                continue;
+            let stop = AtomicBool::new(false);
+            let mut found = Vec::new();
+            crate::search::scan_snapshot(
+                crate::search::ScanRequest {
+                    repo: self.git,
+                    context: self.context,
+                    target: self.target,
+                    side: query.side,
+                    request: &request,
+                    matcher: None,
+                    limits: request.limits(),
+                    skip_path: Some(&query.source_path),
+                },
+                &stop,
+                |_| {},
+                |matches, _| found.extend(matches),
+            )?;
+            for found_match in found {
+                if refs.len() >= MAX_REFERENCE_MATCHES {
+                    break;
+                }
+                refs.push(ReferenceMatch {
+                    path: found_match.path,
+                    line: found_match.line,
+                    col: found_match.column,
+                    line_text: found_match.line_text,
+                    is_definition: found_match.is_definition,
+                });
             }
-            let text = String::from_utf8_lossy(&bytes);
-            if !text.contains(name) {
-                continue;
-            }
-            collect_file_references(&entry.path, &text, name, &mut refs);
         }
 
         refs.truncate(MAX_REFERENCE_MATCHES);
@@ -1072,6 +1079,7 @@ mod tests {
         run_git(dir.path(), &["init", "-b", "main"]);
         run_git(dir.path(), &["config", "user.name", "Test"]);
         run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_git(dir.path(), &["config", "commit.gpgsign", "false"]);
 
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         // Unchanged repo file containing helper definition.
@@ -1302,5 +1310,120 @@ mod tests {
         assert_eq!(hist.go_forward(a.clone()).unwrap(), b);
         assert_eq!(hist.go_forward(b.clone()).unwrap(), c);
         assert!(!hist.can_go_forward());
+    }
+
+    #[test]
+    fn references_count_only_their_language_family_against_the_scan_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]);
+        run_git(dir.path(), &["config", "user.name", "Test"]);
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("README.md"), "# Fixture\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "initial"]);
+        // More other-language files than the scan bound, all sorting before the Rust one.
+        for index in 0..=MAX_REPO_SCAN_FILES {
+            std::fs::write(dir.path().join(format!("aaa{index:04}.ts")), "alpha(1);\n").unwrap();
+        }
+        std::fs::write(
+            dir.path().join("focused.rs"),
+            "pub fn alpha() -> u64 { alpha() }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("zzz.rs"),
+            "pub fn use_it() -> u64 { alpha() }\n",
+        )
+        .unwrap();
+
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let focused_text = std::fs::read_to_string(dir.path().join("focused.rs")).unwrap();
+        let nav = TreeSitterNavigator::new(
+            &ws.git,
+            &ws.context,
+            &ws.target,
+            &ws.symbol_cache,
+            "focused.rs",
+            &focused_text,
+            &focused_text,
+            &[],
+        );
+        let query = nav
+            .build_query(1, None, DiffSide::New)
+            .expect("alpha on the line");
+        let found = nav.references(&query).unwrap();
+        assert!(
+            found.iter().any(|reference| reference.path == "zzz.rs"),
+            "the Rust file past the other language's 4,000 paths is scanned: {:?}",
+            found
+                .iter()
+                .map(|reference| &reference.path)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn references_are_the_same_on_every_run_when_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]);
+        run_git(dir.path(), &["config", "user.name", "Test"]);
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/focused.rs"),
+            "pub fn alpha(amount: u64) -> u64 {\n    alpha(amount)\n}\n",
+        )
+        .unwrap();
+        for file in 0..3 {
+            let body: String = (0..60).map(|_| "    alpha(1);\n").collect();
+            std::fs::write(
+                dir.path().join(format!("src/many{file}.rs")),
+                format!("pub fn go() {{\n{body}}}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.path().join("notes.md"), "alpha\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "initial"]);
+
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let focused_text = std::fs::read_to_string(dir.path().join("src/focused.rs")).unwrap();
+        let nav = TreeSitterNavigator::new(
+            &ws.git,
+            &ws.context,
+            &ws.target,
+            &ws.symbol_cache,
+            "src/focused.rs",
+            &focused_text,
+            &focused_text,
+            &[],
+        );
+        let query = nav
+            .build_query(2, None, DiffSide::New)
+            .expect("alpha on line 2");
+
+        let first = nav.references(&query).unwrap();
+        assert_eq!(first.len(), MAX_REFERENCE_MATCHES);
+        assert_eq!(
+            first[0].path, "src/focused.rs",
+            "the focused file comes first"
+        );
+        for _ in 0..4 {
+            assert_eq!(
+                nav.references(&query).unwrap(),
+                first,
+                "a capped reference list is the same on every run"
+            );
+        }
+        // The capped list is the first matches by path, not whichever thread finished first.
+        let paths: Vec<&str> = first.iter().map(|found| found.path.as_str()).collect();
+        let mut sorted = paths.clone();
+        sorted.sort_unstable();
+        let tail = &paths[1..];
+        let mut tail_sorted = tail.to_vec();
+        tail_sorted.sort_unstable();
+        assert_eq!(tail, tail_sorted, "{paths:?}");
     }
 }

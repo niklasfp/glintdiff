@@ -51,6 +51,9 @@ notify = "9"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 rayon = "1.10"
+# Repository search patterns. The compiled program is capped in `search.rs` because the
+# pattern is user input.
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 rusqlite = { version = "=0.43.0", features = ["bundled", "functions", "limits"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

@@ -83,6 +83,10 @@ pub fn render_app(
     if s.dirty_banner && !s.start_page_open {
         root = root.child(render_dirty_banner(theme, kit));
     }
+    // Find takes its place in the layout, under the toolbar: it never covers a line.
+    if s.find.is_some() && s.main_view_mode == MainViewMode::Source && s.workspace.is_some() {
+        root = root.child(render_find_bar(s, theme, kit));
+    }
 
     if s.workspace.is_some() {
         // The workspace stays mounted under the start page: unmounting it would drop the
@@ -131,6 +135,7 @@ pub fn render_app(
 
     let mut overlays = Vec::new();
     mount_palette(s, theme, kit, &mut overlays);
+    mount_search(s, theme, kit, &mut overlays);
     mount_composer(s, theme, kit, &mut overlays);
     mount_publish_modal(s, theme, kit, &mut overlays);
     crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
@@ -845,6 +850,78 @@ fn render_dirty_banner(theme: &GuiTheme, kit: &Kit) -> El {
         )
 }
 
+/// Repo View's navigator header: the file count, the path filter and the language and
+/// generated chips. It lives in one function so the `Files | Commits` sub-view can sit beside
+/// it without reworking this header.
+fn repo_tree_filter_header(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let summary = s
+        .tree_filter_summary()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} files", s.repo_files_shown().len()));
+    let language = s
+        .tree_filters
+        .language
+        .clone()
+        .unwrap_or_else(|| "All languages".to_string());
+    let chip = |key: &'static str, label: String, active: bool| {
+        row()
+            .key(key)
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .cursor(Cursor::Pointer)
+            .fill(if active { theme.selected_bg } else { theme.bar })
+            .border(
+                1.0,
+                if active {
+                    theme.accent
+                } else {
+                    theme.border_subtle
+                },
+            )
+            .child(text(label).font(theme.small(kit)).color(if active {
+                theme.accent
+            } else {
+                theme.muted
+            }))
+    };
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text(summary).font(theme.mono_small(kit)).color(theme.muted)),
+        )
+        .child(
+            col().key(crate::TREE_FILTER_INPUT_KEY).w_full().child(
+                TextInput::new(&s.tree_filter_path)
+                    .label("Filter repository files by path")
+                    .placeholder("Filter paths…")
+                    .width(None)
+                    .on_edit(|st: &mut AppState| &mut st.tree_filter_path)
+                    .on_change(|st: &mut AppState, _| st.sync_tree_filter_path())
+                    .build(kit),
+            ),
+        )
+        .child(
+            wrap_when_enlarged(row().w_full().gap(4.0), theme)
+                .child(
+                    chip("chip-language", language, s.tree_filters.language.is_some())
+                        .on_press(|st: &mut AppState| st.cycle_tree_language()),
+                )
+                .child(
+                    chip(
+                        "chip-generated",
+                        "Hide generated".to_string(),
+                        s.tree_filters.hide_generated,
+                    )
+                    .on_press(|st: &mut AppState| st.toggle_hide_generated()),
+                ),
+        )
+}
+
 fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     if s.history_is_commits() {
         return crate::history_ui::render_navigator(s, theme, kit);
@@ -950,11 +1027,7 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .color(theme.muted)
             })
     } else {
-        row().w_full().center_y().child(
-            text(format!("{} files", s.repo_files.len()))
-                .font(theme.mono_small(kit))
-                .color(theme.muted),
-        )
+        repo_tree_filter_header(s, theme, kit)
     });
 
     if s.nav_scope == NavScope::Changed {
@@ -1608,6 +1681,110 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     pane_region(pane, FocusPane::Diff, "Diff", s, theme)
 }
 
+/// The find bar above the Source view: its query, how many matches there are, and the
+/// buttons that walk them. The field keeps the keyboard; `find_key` answers `Enter` and `Esc`
+/// from the field as well.
+fn render_find_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let input = TextInput::new(&s.find_input)
+        .label("Find in file")
+        .placeholder("Find in file…")
+        .width(None)
+        .on_edit(|st: &mut AppState| &mut st.find_input)
+        .on_change(|st: &mut AppState, _| st.sync_find_input())
+        .build(kit);
+    let count = s
+        .find
+        .as_ref()
+        .map(|find| find.count_label())
+        .unwrap_or_default();
+    let options = s
+        .find
+        .as_ref()
+        .map(|find| find.query.options)
+        .unwrap_or_default();
+    let chip = |key: &'static str, label: &'static str, on: bool| {
+        row()
+            .key(key)
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .cursor(Cursor::Pointer)
+            .fill(if on { theme.selected_bg } else { theme.bar })
+            .border(
+                1.0,
+                if on {
+                    theme.accent
+                } else {
+                    theme.border_subtle
+                },
+            )
+            .child(text(label).font(theme.mono_small(kit)).color(if on {
+                theme.accent
+            } else {
+                theme.muted
+            }))
+    };
+    let button = |key: &'static str, label: &'static str, previous: bool| {
+        row()
+            .key(key)
+            .px(7.0)
+            .py(2.0)
+            .radius(4.0)
+            .cursor(Cursor::Pointer)
+            .fill(theme.bar)
+            .border(1.0, theme.border_subtle)
+            .on_press(move |st: &mut AppState| {
+                if let Some(find) = &mut st.find {
+                    if previous {
+                        find.previous_match();
+                    } else {
+                        find.next_match();
+                    }
+                }
+                st.reveal_find_match();
+            })
+            .child(text(label).font(theme.small(kit)).color(theme.ink))
+    };
+    row()
+        .w_full()
+        .px(12.0)
+        .py(5.0)
+        .gap(8.0)
+        .center_y()
+        .fill(theme.panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .on_key_preview(crate::find_key)
+        .child(text("⌕").font(theme.ui_semibold(kit)).color(theme.muted))
+        .child(
+            col()
+                .key(crate::FIND_INPUT_KEY)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(input),
+        )
+        .child(text(count).font(theme.mono_small(kit)).color(theme.muted))
+        .child(
+            chip("find-regex", ".*", options.regex)
+                .on_press(|st: &mut AppState| crate::toggle_find_option(st, true)),
+        )
+        .child(
+            chip("find-case", "Aa", options.case_sensitive)
+                .on_press(|st: &mut AppState| crate::toggle_find_option(st, false)),
+        )
+        .child(button("find-prev", "↑", true))
+        .child(button("find-next", "↓", false))
+        .child(
+            row()
+                .key("find-close")
+                .px(7.0)
+                .py(2.0)
+                .radius(4.0)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState| st.close_find())
+                .child(text("×").font(theme.small(kit)).color(theme.muted)),
+        )
+}
+
 fn render_source_pane(
     s: &AppState,
     sv: &glintdiff_core::SourceFileView,
@@ -2190,12 +2367,23 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
     let line_no = ln as u32;
     // The line a jump landed on (a symbol of the AST Symbols tab, `Ctrl-o`).
     // The Source view is the new version: a line marked on the old side is not one of its.
+    // The line of the match in-file find is on, and the lines it found: the bar names the
+    // one, the pane marks them.
+    // The matches are in document order: the row asks for its line by binary search, not by
+    // walking the whole list.
+    let find_match = s.find.as_ref().and_then(|find| {
+        find.matches_on_line(line_no).first().map(|found| {
+            find.current_match()
+                .is_some_and(|current| current.line == found.line && current.column == found.column)
+        })
+    });
     let is_highlighted = s
         .highlighted_line
         .as_ref()
         .is_some_and(|(path, line, side)| {
             path == &sv.path && *side == DiffSide::New && *line == line_no
-        });
+        })
+        || find_match == Some(true);
     let hl = s
         .source_highlights
         .get(index)
@@ -2222,6 +2410,8 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
         line_row = line_row
             .fill(theme.accent.alpha(0.18))
             .border_sides([0.0, 0.0, 0.0, 2.0], theme.accent);
+    } else if find_match == Some(false) {
+        line_row = line_row.fill(theme.accent.alpha(0.08));
     } else if cursor != CursorMark::Off {
         line_row = line_row.fill(theme.cursor_bg);
     }
@@ -3586,6 +3776,280 @@ fn palette_row_el(
         );
     }
     r
+}
+
+/// The repository search and the textual references list: one dialog, whose rows and status
+/// line come from [`glintdiff_core::search::SearchView`].
+fn mount_search(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
+    if !s.search_open {
+        return;
+    }
+    let Some(search) = &s.search else {
+        return;
+    };
+    let is_text = search.is_text();
+    let scrim = el()
+        .key("search-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(theme.scrim)
+        .on_press(|st: &mut AppState| st.close_search());
+
+    let heading = if is_text {
+        "Search Repository".to_string()
+    } else {
+        search.request.title().to_string()
+    };
+
+    let mut card = col()
+        .key("repo-search")
+        .role("dialog")
+        .label(heading.clone())
+        .w(760.0)
+        .h(470.0)
+        .radius(9.0)
+        .fill(theme.bg)
+        .border(1.0, theme.border)
+        .clip_rounded(9.0)
+        .on_press(|_: &mut AppState| {})
+        .on_key_preview(crate::search_key)
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+                .child(text(heading).font(theme.ui_semibold(kit)).color(theme.ink)),
+        );
+
+    if is_text {
+        let input = TextInput::new(&s.search_input)
+            .label("Repository search query")
+            .placeholder("Search the repository…")
+            .width(None)
+            .on_edit(|st: &mut AppState| &mut st.search_input)
+            .on_change(|st: &mut AppState, _| st.sync_search_input())
+            .build(kit);
+        card = card.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+                .child(text("›").font(theme.ui_semibold(kit)).color(theme.muted))
+                .child(
+                    col()
+                        .key(crate::SEARCH_INPUT_KEY)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(input),
+                ),
+        );
+    }
+
+    let status = search.status_line();
+    let hint = if is_text {
+        "Enter: search or open · Tab/Shift-Tab or ↑/↓: select · Alt-r: regex · Alt-c: case · Esc: close"
+    } else {
+        "Enter: open · Tab/Shift-Tab or ↑/↓: select · Esc: close"
+    };
+    let mut status_row = row()
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(10.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .child(
+            col().grow(1.0).min_w(0.0).gap(2.0).child(
+                text(status)
+                    .truncate()
+                    .font(theme.small(kit))
+                    .color(theme.muted),
+            ),
+        );
+    if is_text {
+        // The two query settings, as chips: a press asks the query again with the other
+        // setting, as `Alt-c` and `Alt-r` do in the terminal app.
+        let options = search.query().cloned().unwrap_or_default().options;
+        let chip = |key: &'static str, label: &'static str, on: bool| {
+            row()
+                .key(key)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .cursor(Cursor::Pointer)
+                .fill(if on { theme.selected_bg } else { theme.bar })
+                .border(
+                    1.0,
+                    if on {
+                        theme.accent
+                    } else {
+                        theme.border_subtle
+                    },
+                )
+                .child(text(label).font(theme.mono_small(kit)).color(if on {
+                    theme.accent
+                } else {
+                    theme.muted
+                }))
+        };
+        status_row = status_row
+            .child(
+                chip("search-regex", ".*", options.regex)
+                    .on_press(|st: &mut AppState| crate::toggle_search_option(st, true)),
+            )
+            .child(
+                chip("search-case", "Aa", options.case_sensitive)
+                    .on_press(|st: &mut AppState| crate::toggle_search_option(st, false)),
+            );
+    }
+    card = card.child(
+        col()
+            .w_full()
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+            .child(status_row.border_sides([0.0, 0.0, 0.0, 0.0], theme.border_subtle))
+            .child(
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .pb(6.0)
+                    .child(text(hint).font(theme.mono_small(kit)).color(theme.muted)),
+            ),
+    );
+
+    let count = search.results.len();
+    let list = match s.search_rows_versioned() {
+        Some((rows, version)) if count > 0 => {
+            let estimate = theme.fonts.ui.line_height + 12.0;
+            let (theme, kit) = (theme.clone(), kit.clone());
+            let keys = rows.clone();
+            col()
+                .w_full()
+                .py(4.0)
+                .gap(2.0)
+                .key("search-rows")
+                .growth(rows_land_at_once())
+                .virtual_rows(
+                    count,
+                    estimate,
+                    move |_: &AppState, index| {
+                        Cow::Owned(keys.key(index).unwrap_or("").to_string())
+                    },
+                    move |st: &AppState, index| search_row_el(st, &rows, index, &theme, &kit),
+                )
+                .virtual_rows_version(version)
+        }
+        _ => col().w_full().padding(12.0).child(
+            text(if search.running {
+                "Searching…"
+            } else {
+                "No matches."
+            })
+            .font(theme.small(kit))
+            .color(theme.muted),
+        ),
+    };
+
+    card = card.child(
+        kit.scroll_bar(
+            col()
+                .key(crate::SEARCH_SCROLL_KEY)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        ),
+    );
+
+    let layer = col()
+        .key("search-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pt(52.0)
+        .items_center()
+        .child(card);
+
+    overlays.push(scrim);
+    overlays.push(layer);
+}
+
+/// One row of the search list: `path:line`, the match marked, and the line it is on. The row
+/// is keyed by the match, and its press names that match, never the row's place in the list.
+fn search_row_el(
+    s: &AppState,
+    rows: &crate::rows::SearchRows,
+    index: usize,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let Some(search) = &s.search else {
+        return el();
+    };
+    let Some(found) = search.results.get(index) else {
+        return el();
+    };
+    let selected = index == search.selected;
+    let (path, line, column) = (found.path.clone(), found.line, found.column);
+    let mut spans: Vec<El> = Vec::new();
+    spans.push(
+        text(found.place())
+            .font(theme.mono_small(kit))
+            .color(theme.info),
+    );
+    if found.is_definition {
+        spans.push(text("def").font(theme.mono_small(kit)).color(theme.muted));
+    }
+    let (before, matched, after) = match found.highlight() {
+        Some((start, length))
+            if found.line_text.is_char_boundary(start)
+                && found.line_text.is_char_boundary(start + length) =>
+        {
+            (
+                found.line_text[..start].to_string(),
+                found.line_text[start..start + length].to_string(),
+                found.line_text[start + length..].to_string(),
+            )
+        }
+        _ => (found.line_text.clone(), String::new(), String::new()),
+    };
+    // The line is one run of text with the match inside it: no gaps around the match.
+    let mut line_text: Vec<El> = Vec::new();
+    line_text.push(text(before).font(theme.mono_small(kit)).color(theme.muted));
+    if !matched.is_empty() {
+        line_text.push(
+            text(matched)
+                .font(theme.mono_small(kit))
+                .color(theme.on_accent)
+                .fill(theme.accent),
+        );
+    }
+    line_text.push(text(after).font(theme.mono_small(kit)).color(theme.muted));
+    spans.push(row().gap(0.0).center_y().children(line_text));
+    row()
+        .key(rows.key(index).unwrap_or_default())
+        .w_full()
+        .px(10.0)
+        .py(4.0)
+        .gap(8.0)
+        .center_y()
+        .fill(if selected {
+            theme.selected_bg
+        } else {
+            theme.bg
+        })
+        .cursor(Cursor::Pointer)
+        .on_press(move |st: &mut AppState| {
+            st.select_search_result(&path, line, column);
+        })
+        .children(spans)
 }
 
 fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {

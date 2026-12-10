@@ -435,6 +435,99 @@ impl SourceDiffGutter {
     }
 }
 
+/// What Repo View's tree knows about one repository file besides its path: its language and
+/// whether it is generated or vendored. Worked out once per listing on the worker thread, never
+/// while a frame is drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoFileInfo {
+    pub path: String,
+    /// The language the file is read as, when it has an AST language.
+    pub language: Option<&'static str>,
+    pub generated: bool,
+    pub vendored: bool,
+}
+
+impl RepoFileInfo {
+    /// Classifies a repository listing. Only paths are read: no file is opened, so this stays
+    /// cheap even for [`crate::git::MAX_REPO_FILES`] paths.
+    pub fn classify(
+        paths: impl IntoIterator<Item = String>,
+        attrs: &crate::classify::GitAttributes,
+    ) -> Vec<Self> {
+        paths
+            .into_iter()
+            .map(|path| Self {
+                language: crate::ast::AstLanguage::from_path(&path).map(|lang| lang.name()),
+                generated: crate::classify::is_generated_path(&path, attrs),
+                vendored: crate::classify::is_vendored_path(&path, attrs),
+                path,
+            })
+            .collect()
+    }
+}
+
+/// The filters of Repo View's file tree: a path substring, one language, and whether generated
+/// and vendored files are hidden. Both frontends apply them through [`Self::matches`], so the
+/// tree shows the same files in each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreeFilters {
+    /// A substring of the path, matched without case.
+    pub path: String,
+    /// One language's name from [`RepoFileInfo::language`].
+    pub language: Option<String>,
+    /// Hide files that are generated or vendored.
+    pub hide_generated: bool,
+}
+
+impl TreeFilters {
+    /// Whether any filter is set.
+    pub fn is_active(&self) -> bool {
+        !self.path.is_empty() || self.language.is_some() || self.hide_generated
+    }
+
+    /// Whether the tree shows `info`.
+    pub fn matches(&self, info: &RepoFileInfo) -> bool {
+        self.matches_with(info, &self.path.to_lowercase())
+    }
+
+    /// The files of `files` the tree shows. The path filter is lowered once for the listing,
+    /// not once per file.
+    pub fn matching<'a>(
+        &'a self,
+        files: &'a [RepoFileInfo],
+    ) -> impl Iterator<Item = &'a RepoFileInfo> + 'a {
+        let needle = self.path.to_lowercase();
+        files
+            .iter()
+            .filter(move |info| self.matches_with(info, &needle))
+    }
+
+    fn matches_with(&self, info: &RepoFileInfo, path_filter: &str) -> bool {
+        !(self.hide_generated && (info.generated || info.vendored))
+            && !self
+                .language
+                .as_deref()
+                .is_some_and(|language| info.language != Some(language))
+            && (path_filter.is_empty() || info.path.to_lowercase().contains(path_filter))
+    }
+
+    /// The languages the tree holds, sorted, for the language picker.
+    pub fn languages(files: &[RepoFileInfo]) -> Vec<String> {
+        let mut languages: Vec<String> = files
+            .iter()
+            .filter_map(|info| info.language.map(str::to_string))
+            .collect();
+        languages.sort();
+        languages.dedup();
+        languages
+    }
+
+    /// `12 of 480 files` while a filter is set; `None` when the whole tree shows.
+    pub fn summary(&self, shown: usize, total: usize) -> Option<String> {
+        (self.is_active() && shown != total).then(|| format!("{shown} of {total} files"))
+    }
+}
+
 /// The status badge a repository tree row shows for a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeBadge {
@@ -857,5 +950,95 @@ mod tests {
             views.memory_of(WorkspaceView::Repo).inspector_tab,
             Some(InspectorTab::FileInfo)
         );
+    }
+
+    #[test]
+    fn repository_files_are_classified_once_for_the_tree_filters() {
+        let attrs = crate::classify::GitAttributes::parse(
+            "vendor/** linguist-vendored\nassets/** linguist-generated\n",
+        );
+        let files = RepoFileInfo::classify(
+            [
+                "src/main.rs",
+                "web/app.ts",
+                "Cargo.lock",
+                "assets/logo.png",
+                "vendor/lib.rs",
+                "docs/readme.md",
+            ]
+            .map(str::to_string),
+            &attrs,
+        );
+        let info = |path: &str| files.iter().find(|file| file.path == path).unwrap();
+        assert_eq!(info("src/main.rs").language, Some("Rust"));
+        assert_eq!(info("web/app.ts").language, Some("TypeScript"));
+        assert_eq!(info("docs/readme.md").language, None);
+        assert!(info("Cargo.lock").generated);
+        assert!(info("assets/logo.png").generated);
+        assert!(info("vendor/lib.rs").vendored);
+        assert!(!info("src/main.rs").generated);
+        assert_eq!(
+            TreeFilters::languages(&files),
+            ["Rust", "TypeScript"].map(str::to_string)
+        );
+    }
+
+    #[test]
+    fn the_tree_filters_apply_path_language_and_generated_together() {
+        let files = [
+            RepoFileInfo {
+                path: "src/main.rs".into(),
+                language: Some("Rust"),
+                generated: false,
+                vendored: false,
+            },
+            RepoFileInfo {
+                path: "src/parse.rs".into(),
+                language: Some("Rust"),
+                generated: false,
+                vendored: false,
+            },
+            RepoFileInfo {
+                path: "Cargo.lock".into(),
+                language: None,
+                generated: true,
+                vendored: false,
+            },
+            RepoFileInfo {
+                path: "web/app.ts".into(),
+                language: Some("TypeScript"),
+                generated: false,
+                vendored: false,
+            },
+        ];
+        let mut filters = TreeFilters::default();
+        assert!(!filters.is_active());
+        assert!(files.iter().all(|file| filters.matches(file)));
+
+        filters.path = "PARSE".into();
+        assert_eq!(
+            files
+                .iter()
+                .filter(|file| filters.matches(file))
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["src/parse.rs"]
+        );
+
+        filters.path.clear();
+        filters.language = Some("TypeScript".into());
+        assert_eq!(
+            files
+                .iter()
+                .filter(|file| filters.matches(file))
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["web/app.ts"]
+        );
+
+        filters.language = None;
+        filters.hide_generated = true;
+        assert_eq!(files.iter().filter(|file| filters.matches(file)).count(), 3);
+        assert_eq!(filters.summary(3, 4), Some("3 of 4 files".to_string()));
     }
 }

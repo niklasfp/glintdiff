@@ -10,7 +10,9 @@ use glintdiff_core::assistant::{
     AssistantChat, AssistantError, AssistantEvent, ChatMessage, Citation, PromptContext,
     QuickAction, TurnSummary,
 };
-use glintdiff_core::ast::{AstSymbol, ChangedSymbol, SyntaxSpan, tokenize_lines};
+use glintdiff_core::ast::{
+    AstLanguage, AstSymbol, ChangedSymbol, SyntaxSpan, extract_identifier_at, tokenize_lines,
+};
 use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange};
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_fold;
@@ -42,6 +44,7 @@ use glintdiff_core::review_threads::{
     self, CommentFilter, CommentItem, CommentKey, PlacedThread, ShownThread, ThreadFolds,
     ThreadPlace,
 };
+use glintdiff_core::search::{InFileFind, SearchMatch, SearchQuery, SearchRequest, SearchView};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, all_counts_known, keep_known_stats, later_batch_size,
 };
@@ -57,7 +60,7 @@ use glintdiff_core::thread_actions::{
 };
 use glintdiff_core::whole_files::WholeFiles;
 use glintdiff_core::worker::{NavTarget, WorkerTask};
-use glintdiff_core::workspace_view::{SourceDiffGutter, WorkspaceViews};
+use glintdiff_core::workspace_view::{RepoFileInfo, SourceDiffGutter, TreeFilters, WorkspaceViews};
 use glintdiff_core::{
     FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
 };
@@ -187,6 +190,32 @@ impl NavScope {
         match self {
             Self::Changed => "Changed",
             Self::AllFiles => "All Files",
+        }
+    }
+}
+
+/// The row of Repo View's tree filter dialog that has the keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TreeFilterRow {
+    /// The path substring, typed in place.
+    #[default]
+    Path,
+    /// One language, cycled with the left and right keys.
+    Language,
+    /// Whether generated and vendored files are hidden.
+    Generated,
+}
+
+impl TreeFilterRow {
+    /// The row `j` / `k` goes to.
+    pub fn next(self, forward: bool) -> Self {
+        match (self, forward) {
+            (Self::Path, true) => Self::Language,
+            (Self::Language, true) => Self::Generated,
+            (Self::Generated, true) => Self::Path,
+            (Self::Path, false) => Self::Generated,
+            (Self::Language, false) => Self::Path,
+            (Self::Generated, false) => Self::Language,
         }
     }
 }
@@ -365,7 +394,10 @@ fn submodule_rows(stat: &FileChangeStat) -> Vec<DiffVisualRow> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Overlay {
     None,
-    Help,
+    Help {
+        /// The first key row shown.
+        scroll: usize,
+    },
     ModeSwitcher {
         selected: usize,
         options: Vec<(String, DiffTarget)>,
@@ -478,15 +510,42 @@ pub enum Overlay {
     CrashReport {
         scroll: usize,
     },
+    /// Repository-wide search (`g/`): the query and its results are in [`AppModel::search`].
+    RepositorySearch,
+    /// The textual references of the symbol under the cursor (`gr`).
+    References,
+    /// In-file find over the Source view (`gf`): the query and matches are in
+    /// [`AppModel::find`].
+    FindInFile,
+    /// Repo View's file tree filters (`gF`).
+    TreeFilters,
 }
 
-/// Searchable entry inside the `/` fuzzy jump modal (files + changed AST symbols).
+/// A Repo View command the `/` fuzzy jump offers beside files and symbols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuzzyCommand {
+    /// `g/`: search the whole repository.
+    RepoSearch,
+    /// `gf`: find in the file the Source view shows.
+    FindInFile,
+    /// `gr`: the textual references of the symbol under the cursor.
+    References,
+    /// `gF`: Repo View's file tree filters.
+    TreeFilters,
+    /// `\\` / `gv`: the other view.
+    SwitchView,
+}
+
+/// Searchable entry inside the `/` fuzzy jump modal (files, changed AST symbols and, in Repo
+/// View, its commands).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuzzyItem {
     pub label: String,
     pub detail: String,
     pub path: String,
     pub line: Option<u32>,
+    /// The Repo View command this row is, when it is not a file or a symbol.
+    pub command: Option<FuzzyCommand>,
 }
 
 /// Side-effect returned by `update()` for the runtime (or test harness) to execute.
@@ -638,6 +697,14 @@ pub enum Effect {
     },
     /// Stop the fetch started by [`Effect::OpenPullRequest`].
     CancelOpenPullRequest,
+    /// Start (or restart) the repository search `seq` with `request`, on the search's own
+    /// threads: the worker is not held up by it.
+    StartSearch {
+        seq: u64,
+        request: SearchRequest,
+    },
+    /// Stop the search on its way, if any.
+    CancelSearch,
     /// Leave this review for another one: a fetched pull request, or back to the checked-out
     /// branch. `notice` is shown in the status line of the review that opens. With
     /// `repository`, the review that opens is of that repository.
@@ -715,9 +782,26 @@ pub struct AppModel {
     pub collapsed_buckets: HashSet<TriageBucket>,
     pub collapsed_dirs: HashSet<String>,
     pub repo_files: Vec<String>,
+    /// What the tree knows about each listed file: its language, and whether it is generated
+    /// or vendored. Read on the worker thread once per listing.
+    pub repo_file_info: Vec<RepoFileInfo>,
     pub repo_files_loaded: bool,
     /// The repository file listing stopped at its cap, so the tree is incomplete.
     pub repo_files_truncated: bool,
+    /// Repo View's tree filters: path substring, one language, hide generated and vendored.
+    pub tree_filters: TreeFilters,
+    /// The listed files the filters show, and how many of the listing they are, worked out
+    /// when the listing or a filter changed: never while a frame is drawn.
+    pub repo_files_shown: Vec<String>,
+    pub repo_files_summary: Option<String>,
+    /// The row of the tree filter dialog that has the keyboard.
+    pub tree_filter_row: TreeFilterRow,
+    /// The repository search or references list, while its dialog is open.
+    pub search: Option<SearchView>,
+    /// The number of the next search run.
+    pub search_seq: u64,
+    /// In-file find over the Source view, while its dialog is open.
+    pub find: Option<InFileFind>,
     pub nav_rows: Vec<NavRow>,
     pub nav_cursor: usize,
     pub nav_scroll: usize,
@@ -726,6 +810,8 @@ pub struct AppModel {
     pub nav_wheel_anchor: Option<usize>,
     /// Rows of the navigator's list in the last frame.
     pub nav_viewport: usize,
+    /// How far the help overlay can scroll at the size it was last drawn at.
+    pub help_scroll_max: usize,
 
     pub focused_path: Option<String>,
     pub focused: Option<FocusedFileView>,
@@ -1434,8 +1520,16 @@ impl AppModel {
             collapsed_buckets,
             collapsed_dirs: HashSet::new(),
             repo_files: Vec::new(),
+            repo_file_info: Vec::new(),
             repo_files_loaded: false,
             repo_files_truncated: false,
+            tree_filters: TreeFilters::default(),
+            repo_files_shown: Vec::new(),
+            repo_files_summary: None,
+            tree_filter_row: TreeFilterRow::default(),
+            search: None,
+            search_seq: 0,
+            find: None,
             nav_rows: Vec::new(),
             nav_cursor: 0,
             nav_scroll: 0,
@@ -1507,6 +1601,7 @@ impl AppModel {
             worktrees_seq: 0,
             nav_wheel_anchor: None,
             nav_viewport: 0,
+            help_scroll_max: 0,
             diff_viewport: 0,
         };
 
@@ -1633,7 +1728,228 @@ impl AppModel {
         };
     }
 
-    /// The navigator cursor's row, by the file path or folder the row stands for.
+    /// The listed files the tree filters show, in path order, as worked out when the listing
+    /// or a filter last changed. Without a classified listing (an older answer, a test) only
+    /// the path filter applies.
+    pub fn repo_files_shown(&self) -> &[String] {
+        &self.repo_files_shown
+    }
+
+    /// The sentence that says how many files the filters show, while they show fewer.
+    pub fn tree_filter_summary(&self) -> Option<&str> {
+        self.repo_files_summary.as_deref()
+    }
+
+    /// Works out what the tree shows and how many files that is. Called when the listing or a
+    /// filter changes, never while a frame is drawn.
+    fn refresh_repo_files_shown(&mut self) {
+        let shown: Vec<String> = if self.repo_file_info.is_empty() {
+            self.repo_files
+                .iter()
+                .filter(|path| {
+                    self.tree_filters.path.is_empty()
+                        || path
+                            .to_lowercase()
+                            .contains(&self.tree_filters.path.to_lowercase())
+                })
+                .cloned()
+                .collect()
+        } else {
+            self.tree_filters
+                .matching(&self.repo_file_info)
+                .map(|info| info.path.clone())
+                .collect()
+        };
+        let total = if self.repo_file_info.is_empty() {
+            self.repo_files.len()
+        } else {
+            self.repo_file_info.len()
+        };
+        self.repo_files_summary = self
+            .tree_filters
+            .summary(shown.len(), total)
+            .map(|summary| summary.to_string());
+        self.repo_files_shown = shown;
+    }
+
+    /// The languages the tree holds, for the language row of [`Overlay::TreeFilters`].
+    pub fn tree_languages(&self) -> Vec<String> {
+        TreeFilters::languages(&self.repo_file_info)
+    }
+
+    /// The file and language the identifier under the cursor belongs to, for `gr`.
+    pub fn identifier_at_cursor(&self) -> Option<(String, Option<AstLanguage>)> {
+        let (side, line) = self.current_cursor_line();
+        let line = line?;
+        match self.nav_target()? {
+            NavTarget::Focused(view) => {
+                let text = match side {
+                    DiffSide::Old => &view.blobs.old_text,
+                    DiffSide::New => &view.blobs.new_text,
+                };
+                let identifier = extract_identifier_at(&view.stat.path, text, line, None)?;
+                Some((identifier.name, AstLanguage::from_path(&view.stat.path)))
+            }
+            NavTarget::Source(view) => {
+                let identifier = extract_identifier_at(&view.path, &view.blob.text, line, None)?;
+                Some((identifier.name, AstLanguage::from_path(&view.path)))
+            }
+        }
+    }
+
+    /// Opens the repository-wide search (`g/`). Nothing is scanned until `Enter`: the query is
+    /// typed first.
+    pub fn open_repo_search(&mut self) {
+        if self.overlay != Overlay::None {
+            return;
+        }
+        self.search_seq += 1;
+        self.search = Some(SearchView::text(self.search_seq, SearchQuery::default()));
+        self.overlay = Overlay::RepositorySearch;
+    }
+
+    /// Starts the repository search's query again as a new run.
+    pub fn start_search_run(&mut self, effects: &mut Vec<Effect>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.request.is_empty() {
+            self.status_message = Some("Type what to search for first.".to_string());
+            return;
+        }
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        search.restart(seq);
+        effects.push(Effect::StartSearch {
+            seq,
+            request: search.request.clone(),
+        });
+    }
+
+    /// Opens `gr`: the textual references of the symbol under the cursor, scanned at once.
+    pub fn open_references(&mut self, effects: &mut Vec<Effect>) {
+        if self.overlay != Overlay::None {
+            return;
+        }
+        let Some((name, language)) = self.identifier_at_cursor() else {
+            self.status_message =
+                Some("No symbol under the cursor to find references of.".to_string());
+            return;
+        };
+        self.search_seq += 1;
+        let search = SearchView::references(self.search_seq, name, language);
+        effects.push(Effect::StartSearch {
+            seq: search.seq,
+            request: search.request.clone(),
+        });
+        self.search = Some(search);
+        self.overlay = Overlay::References;
+    }
+
+    /// Closes the search or references list and stops its run.
+    pub fn close_search(&mut self, effects: &mut Vec<Effect>) {
+        let was_running = self.search.as_ref().is_some_and(|search| search.running);
+        self.search = None;
+        self.overlay = Overlay::None;
+        if was_running {
+            effects.push(Effect::CancelSearch);
+        }
+    }
+
+    /// Opens in Repo View's Source view the match the list's cursor is on, through the jump
+    /// history.
+    pub fn jump_to_search_match(&mut self, effects: &mut Vec<Effect>) {
+        let Some(found) = self
+            .search
+            .as_ref()
+            .and_then(SearchView::selected_match)
+            .cloned()
+        else {
+            return;
+        };
+        self.close_search(effects);
+        self.jump_to_repo_location(&found, effects);
+    }
+
+    /// Shows `found` in Repo View's Source view, switching to Repo View first when the review
+    /// is what is shown. Where the reviewer was is recorded before the switch, so `Ctrl-o`
+    /// goes back to the review and not to the Repo View that is opening.
+    fn jump_to_repo_location(&mut self, found: &SearchMatch, effects: &mut Vec<Effect>) {
+        let record = self.view() == WorkspaceView::Repo;
+        if !record {
+            if let Some(current) = self.current_jump_location() {
+                self.jump_history.push(current);
+            }
+            self.switch_workspace_view(WorkspaceView::Repo, effects);
+            // The switch hands the review's file over; the jump names the file it opens.
+            self.pending_repo_handoff = None;
+        }
+        self.open_parents_of(&found.path);
+        navigate_to_location(
+            self,
+            found.path.clone(),
+            found.line,
+            DiffSide::New,
+            None,
+            record,
+            effects,
+        );
+    }
+
+    /// Opens in-file find (`gf`) over the Source view. It finds nothing until something is
+    /// typed.
+    pub fn open_find_in_file(&mut self) {
+        if self.overlay != Overlay::None {
+            return;
+        }
+        if self.main_view_mode != MainViewMode::Source || self.source_view.is_none() {
+            self.status_message =
+                Some("In-file find works in Source view: press O to show it.".to_string());
+            return;
+        }
+        self.find = Some(InFileFind::default());
+        self.overlay = Overlay::FindInFile;
+    }
+
+    /// Finds the query of [`AppModel::find`] in the Source view again, after a key typed into
+    /// it or a setting flipped.
+    pub fn recompute_find(&mut self, reveal: bool) {
+        let query = self.find.as_ref().map(|find| find.query.clone());
+        let Some(query) = query else {
+            return;
+        };
+        let Some(source) = &self.source_view else {
+            self.find = None;
+            return;
+        };
+        // The text is borrowed, not cloned: a key typed into the bar reads the file again.
+        let mut find = std::mem::take(&mut self.find).unwrap_or_default();
+        find.query = query;
+        find.refind(&source.blob.text);
+        self.find = Some(find);
+        if reveal {
+            self.reveal_find_match();
+        }
+    }
+
+    /// Shows the line of the match in-file find is on.
+    pub fn reveal_find_match(&mut self) {
+        let Some(line) = self.find.as_ref().and_then(InFileFind::current_match) else {
+            return;
+        };
+        if self.jump_to_line_on_side(line.line, DiffSide::New, None) {
+            self.focus = FocusPane::Diff;
+        } else {
+            self.status_message = Some(format!("Line {} is not shown.", line.line));
+        }
+    }
+
+    /// The query of the find bar, for its field.
+    pub fn find_query(&self) -> Option<&SearchQuery> {
+        self.find.as_ref().map(|find| &find.query)
+    }
+
+    /// The navigation cursor's row, by the file path or folder the row stands for.
     fn nav_cursor_key(&self) -> Option<String> {
         match self.nav_rows.get(self.nav_cursor) {
             Some(NavRow::File { .. } | NavRow::RepoFile { .. }) => {
@@ -1857,6 +2173,7 @@ impl AppModel {
     /// Rebuilds the visible `nav_rows` from `entries`, `nav_mode`, `nav_filter`, and collapsed
     /// state.
     pub fn rebuild_nav_rows(&mut self) {
+        self.refresh_repo_files_shown();
         let prev_selected_path = self.selected_path().map(ToString::to_string);
         let prev_selected_dir = match self.nav_rows.get(self.nav_cursor) {
             Some(NavRow::DirHeader { dir_path, .. }) => Some(dir_path.clone()),
@@ -1865,12 +2182,17 @@ impl AppModel {
 
         let mut rows = Vec::new();
         if self.nav_scope == NavScope::AllFiles {
-            let tree = (self.view() == WorkspaceView::Repo).then(|| {
-                glintdiff_core::workspace_view::RepoTree::build(&self.repo_files, &self.entries)
-            });
+            // A slice, not a copy: a rebuild of the navigator does not clone the listing.
+            let listed: &[String] = if self.view() == WorkspaceView::Repo {
+                &self.repo_files_shown
+            } else {
+                &self.repo_files
+            };
+            let tree = (self.view() == WorkspaceView::Repo)
+                .then(|| glintdiff_core::workspace_view::RepoTree::build(listed, &self.entries));
             let path_refs: Vec<&str> = match &tree {
                 Some(tree) => tree.paths.iter().map(String::as_str).collect(),
-                None => self.repo_files.iter().map(String::as_str).collect(),
+                None => listed.iter().map(String::as_str).collect(),
             };
             let changed_map: std::collections::HashMap<&str, usize> = self
                 .entries
@@ -2187,6 +2509,18 @@ impl AppModel {
 
     /// Applies freshly loaded read-only source file data into the main viewer pane.
     pub fn apply_loaded_source(&mut self, source: SourceFileView, syntax: Vec<Vec<SyntaxSpan>>) {
+        // Find's matches are lines of the file that was in the pane: another file closes the
+        // bar rather than let `Enter` walk lines that no longer mean what they did.
+        let find_is_of_another_file = self
+            .source_view
+            .as_ref()
+            .is_some_and(|old| old.path != source.path);
+        if self.find.is_some() && find_is_of_another_file {
+            self.find = None;
+            if self.overlay == Overlay::FindInFile {
+                self.overlay = Overlay::None;
+            }
+        }
         self.source_gutter = None;
         self.blame.ready();
         if self.file_dossier.path.as_deref() != Some(source.path.as_str()) {
@@ -3090,45 +3424,114 @@ impl AppModel {
         let q = query.trim().to_ascii_lowercase();
         let mut items = Vec::new();
 
-        let mut seen = HashSet::new();
-        for e in &self.entries {
-            seen.insert(e.stat.path.as_str());
-            if q.is_empty() || fuzzy_match(&e.stat.path.to_ascii_lowercase(), &q) {
-                items.push(FuzzyItem {
-                    label: e.stat.path.clone(),
-                    detail: format!(
-                        "{} +{} -{}",
-                        e.stat.kind.badge(),
-                        e.stat.additions,
-                        e.stat.deletions
-                    ),
-                    path: e.stat.path.clone(),
-                    line: None,
-                });
-            }
-        }
-
-        let mut repo_added = 0usize;
-        let repo_cap = if q.is_empty() { 25 } else { 100 };
-        for p in &self.repo_files {
-            if seen.contains(p.as_str()) {
-                continue;
-            }
-            if q.is_empty() || fuzzy_match(&p.to_ascii_lowercase(), &q) {
-                items.push(FuzzyItem {
-                    label: p.clone(),
-                    detail: "source".to_string(),
-                    path: p.clone(),
-                    line: None,
-                });
-                repo_added += 1;
-                if repo_added >= repo_cap {
-                    break;
+        // Repo View jumps through the repository first, and its own commands come before
+        // both: the reviewer there is browsing files, not reviewing changes.
+        let repo_view = self.view() == WorkspaceView::Repo;
+        let commands = |items: &mut Vec<FuzzyItem>| {
+            for (label, detail, command) in [
+                ("Search Repository…", "g/", FuzzyCommand::RepoSearch),
+                ("Find in File…", "gf", FuzzyCommand::FindInFile),
+                ("Find Textual References", "gr", FuzzyCommand::References),
+                ("Filter Files…", "gF", FuzzyCommand::TreeFilters),
+                ("Switch to Review View", "\\ / gv", FuzzyCommand::SwitchView),
+            ] {
+                let haystack = format!("{label} {detail}").to_ascii_lowercase();
+                if q.is_empty() || fuzzy_match(&haystack, &q) {
+                    items.push(FuzzyItem {
+                        label: label.to_string(),
+                        detail: detail.to_string(),
+                        path: String::new(),
+                        line: None,
+                        command: Some(command),
+                    });
                 }
             }
+        };
+
+        let mut seen = HashSet::new();
+        let changed = |items: &mut Vec<FuzzyItem>, seen: &mut HashSet<String>| {
+            for e in &self.entries {
+                seen.insert(e.stat.path.clone());
+                if q.is_empty() || fuzzy_match(&e.stat.path.to_ascii_lowercase(), &q) {
+                    items.push(FuzzyItem {
+                        label: e.stat.path.clone(),
+                        detail: format!(
+                            "{} +{} -{}",
+                            e.stat.kind.badge(),
+                            e.stat.additions,
+                            e.stat.deletions
+                        ),
+                        path: e.stat.path.clone(),
+                        line: None,
+                        command: None,
+                    });
+                }
+            }
+        };
+        let repo_files: &[String] = if repo_view {
+            self.repo_files_shown()
+        } else {
+            &self.repo_files
+        };
+        let repository = |items: &mut Vec<FuzzyItem>, seen: &mut HashSet<String>| {
+            let mut repo_added = 0usize;
+            let repo_cap = if q.is_empty() {
+                if repo_view { 100 } else { 25 }
+            } else if repo_view {
+                4_000
+            } else {
+                100
+            };
+            for p in repo_files {
+                if seen.contains(p) {
+                    continue;
+                }
+                // A listed path is in the repository's rows: the changed-file rows below do
+                // not repeat it.
+                seen.insert(p.clone());
+                if q.is_empty() || fuzzy_match(&p.to_ascii_lowercase(), &q) {
+                    items.push(FuzzyItem {
+                        label: p.clone(),
+                        detail: "source".to_string(),
+                        path: p.clone(),
+                        line: None,
+                        command: None,
+                    });
+                    repo_added += 1;
+                    if repo_added >= repo_cap {
+                        break;
+                    }
+                }
+            }
+        };
+
+        if repo_view {
+            commands(&mut items);
+            repository(&mut items, &mut seen);
+            changed(&mut items, &mut seen);
+        } else {
+            changed(&mut items, &mut seen);
+            repository(&mut items, &mut seen);
         }
 
-        if let Some(focused) = &self.focused {
+        if repo_view {
+            // Repo View has the whole outline of the file in the pane, not only what the
+            // review changes.
+            if let Some(source) = &self.source_view {
+                for symbol in &source.symbols {
+                    let haystack = format!("{} {}", symbol.name, source.path).to_ascii_lowercase();
+                    if q.is_empty() || fuzzy_match(&haystack, &q) {
+                        items.push(FuzzyItem {
+                            label: format!("{} ({})", symbol.name, symbol.kind.short_label()),
+                            detail: source.path.clone(),
+                            path: source.path.clone(),
+                            line: Some(symbol.start_line),
+                            command: None,
+                        });
+                    }
+                }
+            }
+        } else if let Some(focused) = &self.focused {
             for sym in &focused.changed_symbols {
                 let haystack = format!("{} {}", sym.name, focused.stat.path).to_ascii_lowercase();
                 if q.is_empty() || fuzzy_match(&haystack, &q) {
@@ -3142,6 +3545,7 @@ impl AppModel {
                         detail: focused.stat.path.clone(),
                         path: focused.stat.path.clone(),
                         line: sym.new_line.or(sym.old_line),
+                        command: None,
                     });
                 }
             }
@@ -3395,6 +3799,23 @@ pub enum Msg {
     AssistantClear,
     AssistantEvent(AssistantEvent),
     AssistantFinished(Result<TurnSummary, AssistantError>),
+    /// `g/`: search the whole repository.
+    OpenRepoSearch,
+    /// `gr`: the textual references of the symbol under the cursor.
+    OpenReferences,
+    /// `gf`: find in the file the Source view shows.
+    OpenFindInFile,
+    /// `gF`: the filters of Repo View's file tree.
+    OpenTreeFilters,
+    /// One event of the search run `seq`.
+    SearchEvent {
+        seq: u64,
+        event: glintdiff_core::search::SearchEvent,
+    },
+    /// The case setting of the search or find query flipped (`Alt-c`).
+    ToggleSearchCase,
+    /// The regular-expression setting of the search or find query flipped (`Alt-r`).
+    ToggleSearchRegex,
     Quit,
     /// A press of the left mouse button on the cell at `column`, `row`.
     Click {
@@ -3443,7 +3864,7 @@ pub enum Msg {
         new_syntax: Vec<Vec<SyntaxSpan>>,
     },
     WorkerRepoFilesLoaded {
-        files: Vec<String>,
+        files: Vec<RepoFileInfo>,
         truncated: bool,
     },
     WorkerSourceLoaded {
@@ -4188,7 +4609,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return effects;
         }
         Msg::WorkerRepoFilesLoaded { files, truncated } => {
-            model.repo_files = files;
+            model.repo_files = files.iter().map(|info| info.path.clone()).collect();
+            model.repo_file_info = files;
             model.repo_files_loaded = true;
             model.repo_files_truncated = truncated;
             if let Some(notice) = glintdiff_core::workspace_view::repo_files_notice(
@@ -4291,7 +4713,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 model.pending_g = true;
                 model.status_message = Some(
-                    "g... (g: top, d: go to definition, b: open the blamed commit, p: blame its parent, t / T: next / previous side panel tab, c: commits, w: worktrees, v: review/repo)"
+                    "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: file filters)"
                         .to_string(),
                 );
                 return effects;
@@ -4363,7 +4785,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::History(history_msg) => return crate::history_view::update(model, history_msg),
         Msg::Blame(blame_msg) => return crate::blame_view::update(model, blame_msg),
         Msg::Quit => effects.push(Effect::Quit),
-        Msg::ToggleHelp => model.overlay = Overlay::Help,
+        Msg::ToggleHelp => model.overlay = Overlay::Help { scroll: 0 },
         Msg::OpenCrashReport => effects.extend(crate::crash_view::open(model)),
         Msg::ToggleNavPane => {
             model.nav_open = !model.nav_open;
@@ -5403,6 +5825,56 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 items,
             };
         }
+        Msg::OpenRepoSearch => model.open_repo_search(),
+        Msg::OpenReferences => model.open_references(&mut effects),
+        Msg::OpenFindInFile => model.open_find_in_file(),
+        Msg::OpenTreeFilters => {
+            if model.view() == WorkspaceView::Repo {
+                model.tree_filter_row = TreeFilterRow::default();
+                model.overlay = Overlay::TreeFilters;
+            } else {
+                model.status_message = Some(
+                    "Repo View's file filters are there: press \\ or gv to show it.".to_string(),
+                );
+            }
+        }
+        Msg::SearchEvent { seq, event } => {
+            let open = matches!(
+                model.overlay,
+                Overlay::RepositorySearch | Overlay::References
+            );
+            if open && let Some(search) = &mut model.search {
+                search.apply(seq, event);
+            }
+        }
+        Msg::ToggleSearchCase => {
+            if model.overlay == Overlay::FindInFile {
+                if let Some(find) = &mut model.find {
+                    find.query.options.case_sensitive = !find.query.options.case_sensitive;
+                }
+                model.recompute_find(false);
+            } else if let Some(search) = &mut model.search
+                && let Some(mut query) = search.query().cloned()
+            {
+                query.options.case_sensitive = !query.options.case_sensitive;
+                search.set_query(query);
+                effects.push(Effect::CancelSearch);
+            }
+        }
+        Msg::ToggleSearchRegex => {
+            if model.overlay == Overlay::FindInFile {
+                if let Some(find) = &mut model.find {
+                    find.query.options.regex = !find.query.options.regex;
+                }
+                model.recompute_find(false);
+            } else if let Some(search) = &mut model.search
+                && let Some(mut query) = search.query().cloned()
+            {
+                query.options.regex = !query.options.regex;
+                search.set_query(query);
+                effects.push(Effect::CancelSearch);
+            }
+        }
         Msg::OpenThemePicker => {
             let auto_target = if model.terminal_dark { "dark" } else { "light" };
             let mut options = vec![(
@@ -5696,13 +6168,251 @@ fn open_queue_row(
     });
 }
 
+/// The help overlay's keys: the list scrolls, and nothing else reacts.
+fn handle_help_overlay(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
+    let max = model.help_scroll_max;
+    let Overlay::Help { scroll } = &mut model.overlay else {
+        return Vec::new();
+    };
+    // A key acts on the offset that is on screen: a terminal that grew since the last frame
+    // leaves the stored offset past what the list can show.
+    *scroll = (*scroll).min(max);
+    match msg {
+        Msg::OverlayCancel | Msg::ToggleHelp | Msg::Quit | Msg::OverlayConfirm => {
+            model.overlay = Overlay::None;
+        }
+        Msg::MoveDown => *scroll = (*scroll + 1).min(max),
+        Msg::MoveUp => *scroll = scroll.saturating_sub(1),
+        Msg::HalfPageDown(step) => *scroll = (*scroll + step).min(max),
+        Msg::HalfPageUp(step) => *scroll = scroll.saturating_sub(step),
+        Msg::JumpTop => *scroll = 0,
+        Msg::JumpBottom => *scroll = max,
+        _ => {}
+    }
+    Vec::new()
+}
+
+/// The keys of the search, references, find and tree filter dialogs. Their state lives in the
+/// model (`search`, `find`, `tree_filters`), so the dialogs themselves hold no fields.
+fn handle_search_overlay(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    // The run's events and the two query settings are the dialog's own state, whichever of the
+    // four dialogs is open.
+    match msg {
+        Msg::SearchEvent { seq, event } => {
+            if let Some(search) = &mut model.search {
+                search.apply(seq, event);
+            }
+            return effects;
+        }
+        Msg::ToggleSearchCase | Msg::ToggleSearchRegex => {
+            let case = matches!(msg, Msg::ToggleSearchCase);
+            if model.overlay == Overlay::FindInFile {
+                if let Some(find) = &mut model.find {
+                    if case {
+                        find.query.options.case_sensitive = !find.query.options.case_sensitive;
+                    } else {
+                        find.query.options.regex = !find.query.options.regex;
+                    }
+                }
+                model.recompute_find(false);
+            } else if let Some(search) = &mut model.search
+                && let Some(mut query) = search.query().cloned()
+            {
+                if case {
+                    query.options.case_sensitive = !query.options.case_sensitive;
+                } else {
+                    query.options.regex = !query.options.regex;
+                }
+                search.set_query(query);
+                effects.push(Effect::CancelSearch);
+            }
+            return effects;
+        }
+        _ => {}
+    }
+    match model.overlay {
+        Overlay::RepositorySearch => match msg {
+            Msg::OverlayCancel | Msg::Quit => model.close_search(&mut effects),
+            Msg::OverlayConfirm | Msg::SelectOrActivate => {
+                let has_match = model
+                    .search
+                    .as_ref()
+                    .is_some_and(|search| search.selected_match().is_some());
+                if has_match {
+                    model.jump_to_search_match(&mut effects);
+                } else {
+                    model.start_search_run(&mut effects);
+                }
+            }
+            Msg::MoveDown => {
+                if let Some(search) = &mut model.search {
+                    search.move_selection(1);
+                }
+            }
+            Msg::MoveUp => {
+                if let Some(search) = &mut model.search {
+                    search.move_selection(-1);
+                }
+            }
+            Msg::OverlayTab => {
+                if let Some(search) = &mut model.search {
+                    search.move_selection(1);
+                }
+            }
+            Msg::OverlayBackTab => {
+                if let Some(search) = &mut model.search {
+                    search.move_selection(-1);
+                }
+            }
+            Msg::OverlayChar(c) => {
+                if let Some(search) = &mut model.search
+                    && let Some(mut query) = search.query().cloned()
+                {
+                    query.text.push(c);
+                    search.set_query(query);
+                    effects.push(Effect::CancelSearch);
+                }
+            }
+            Msg::OverlayBackspace => {
+                if let Some(search) = &mut model.search
+                    && let Some(mut query) = search.query().cloned()
+                {
+                    query.text.pop();
+                    search.set_query(query);
+                    effects.push(Effect::CancelSearch);
+                }
+            }
+            _ => {}
+        },
+        Overlay::References => match msg {
+            Msg::OverlayCancel | Msg::Quit => model.close_search(&mut effects),
+            Msg::OverlayConfirm | Msg::SelectOrActivate => model.jump_to_search_match(&mut effects),
+            Msg::MoveDown => {
+                if let Some(search) = &mut model.search {
+                    search.move_selection(1);
+                }
+            }
+            Msg::MoveUp => {
+                if let Some(search) = &mut model.search {
+                    search.move_selection(-1);
+                }
+            }
+            _ => {}
+        },
+        Overlay::FindInFile => match msg {
+            Msg::OverlayCancel | Msg::Quit => {
+                model.find = None;
+                model.overlay = Overlay::None;
+            }
+            Msg::OverlayConfirm | Msg::OverlayTab | Msg::MoveDown => {
+                if let Some(find) = &mut model.find {
+                    find.next_match();
+                }
+                model.reveal_find_match();
+            }
+            Msg::OverlayBackTab | Msg::MoveUp => {
+                if let Some(find) = &mut model.find {
+                    find.previous_match();
+                }
+                model.reveal_find_match();
+            }
+            Msg::OverlayChar(c) => {
+                if let Some(find) = &mut model.find {
+                    find.query.text.push(c);
+                }
+                model.recompute_find(true);
+            }
+            Msg::OverlayBackspace => {
+                if let Some(find) = &mut model.find {
+                    find.query.text.pop();
+                }
+                model.recompute_find(true);
+            }
+            _ => {}
+        },
+        Overlay::TreeFilters => match msg {
+            Msg::OverlayCancel | Msg::OverlayConfirm | Msg::Quit => {
+                model.overlay = Overlay::None;
+                model.rebuild_nav_rows();
+            }
+            Msg::MoveDown | Msg::OverlayTab => {
+                model.tree_filter_row = model.tree_filter_row.next(true);
+            }
+            Msg::MoveUp | Msg::OverlayBackTab => {
+                model.tree_filter_row = model.tree_filter_row.next(false);
+            }
+            Msg::MoveLeft => cycle_tree_language(model, false),
+            Msg::MoveRight => cycle_tree_language(model, true),
+            Msg::OverlayChar(c) => match model.tree_filter_row {
+                TreeFilterRow::Path => {
+                    model.tree_filters.path.push(c);
+                    model.rebuild_nav_rows();
+                }
+                TreeFilterRow::Language => cycle_tree_language(model, true),
+                TreeFilterRow::Generated if c == ' ' => {
+                    model.tree_filters.hide_generated = !model.tree_filters.hide_generated;
+                    model.rebuild_nav_rows();
+                }
+                TreeFilterRow::Generated => {}
+            },
+            Msg::OverlayBackspace if model.tree_filter_row == TreeFilterRow::Path => {
+                model.tree_filters.path.pop();
+                model.rebuild_nav_rows();
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    effects
+}
+
+/// Moves the language filter to the next language of the tree, or to all of them: `None` first,
+/// then the languages in order.
+fn cycle_tree_language(model: &mut AppModel, forward: bool) {
+    let languages = model.tree_languages();
+    let current = model
+        .tree_filters
+        .language
+        .as_ref()
+        .and_then(|language| languages.iter().position(|known| known == language));
+    let next = match (current, forward) {
+        (None, true) if !languages.is_empty() => Some(0),
+        (None, false) if !languages.is_empty() => Some(languages.len() - 1),
+        (None, _) => None,
+        (Some(index), true) if index + 1 < languages.len() => Some(index + 1),
+        (Some(_), true) => None,
+        (Some(0), false) => None,
+        (Some(index), false) => Some(index - 1),
+    };
+    model.tree_filters.language = next.map(|index| languages[index].clone());
+    model.rebuild_nav_rows();
+}
+
 fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     let mut effects = Vec::new();
+    if matches!(model.overlay, Overlay::Help { .. }) {
+        return handle_help_overlay(model, msg);
+    }
+    if matches!(
+        model.overlay,
+        Overlay::RepositorySearch
+            | Overlay::References
+            | Overlay::FindInFile
+            | Overlay::TreeFilters
+    ) {
+        return handle_search_overlay(model, msg);
+    }
     if matches!(model.overlay, Overlay::CrashReport { .. }) {
         return crate::crash_view::handle(model, msg);
     }
     match &mut model.overlay {
-        Overlay::None | Overlay::CrashReport { .. } => {}
+        Overlay::None
+        | Overlay::CrashReport { .. }
+        | Overlay::RepositorySearch
+        | Overlay::References
+        | Overlay::FindInFile
+        | Overlay::TreeFilters => {}
         // Its keys arrive as `Msg::Queue`; these are the generic ones of a dialog: the wheel,
         // and the text of the footer a click presses.
         Overlay::ReviewQueue => {
@@ -5717,12 +6427,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             };
             return queue_update(model, queue_msg);
         }
-        Overlay::Help => match msg {
-            Msg::OverlayCancel | Msg::ToggleHelp | Msg::Quit | Msg::OverlayConfirm => {
-                model.overlay = Overlay::None;
-            }
-            _ => {}
-        },
+        Overlay::Help { .. } => {}
         Overlay::ModeSwitcher { selected, options } => match msg {
             Msg::OverlayCancel | Msg::Quit => model.overlay = Overlay::None,
             Msg::MoveDown => {
@@ -5951,6 +6656,22 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             Msg::OverlayConfirm | Msg::SelectOrActivate => {
                 if let Some(chosen) = items.get(*selected).cloned() {
                     model.overlay = Overlay::None;
+                    if let Some(command) = chosen.command {
+                        match command {
+                            FuzzyCommand::RepoSearch => model.open_repo_search(),
+                            FuzzyCommand::FindInFile => model.open_find_in_file(),
+                            FuzzyCommand::References => model.open_references(&mut effects),
+                            FuzzyCommand::TreeFilters => {
+                                model.tree_filter_row = TreeFilterRow::default();
+                                model.overlay = Overlay::TreeFilters;
+                            }
+                            FuzzyCommand::SwitchView => {
+                                let view = model.view().toggled();
+                                model.switch_workspace_view(view, &mut effects);
+                            }
+                        }
+                        return effects;
+                    }
                     if let Some(pos) = model.nav_rows.iter().position(|r| match r {
                         NavRow::File { entry_idx, .. } => {
                             model.entries[*entry_idx].stat.path == chosen.path

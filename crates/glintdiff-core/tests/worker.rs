@@ -8,9 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::pull_request::PullRequestKey;
+use glintdiff_core::search::{SearchEvent, SearchQuery, SearchRequest};
+use glintdiff_core::store::DiffSide;
 use glintdiff_core::worker::{
     WorkerFrontend, WorkerHandle, WorkerRecvError, WorkerReq, WorkerResp, WorkerTask,
 };
@@ -212,7 +215,11 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
     else {
         panic!("the file list");
     };
-    assert_eq!(files, vec!["blob.bin", "lib.rs"]);
+    let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["blob.bin", "lib.rs"]);
+    let lib = files.iter().find(|file| file.path == "lib.rs").unwrap();
+    assert_eq!(lib.language, Some("Rust"));
+    assert!(!lib.generated);
 
     // Nothing more arrives than was asked for.
     assert_eq!(
@@ -535,4 +542,67 @@ fn a_thread_action_is_checked_against_the_synced_thread_before_anything_is_sent(
     assert!(act("PRRT_1", ThreadAction::Resolve).contains("resolved already"));
     assert!(act("PRRT_9", ThreadAction::Reopen).contains("no longer on the pull request"));
     assert!(act("PRRT_1", ThreadAction::Reply(" ".into())).contains("empty"));
+}
+
+#[test]
+fn a_search_polled_late_delivers_every_event_and_finishes() {
+    let dir = repo();
+    let target = DiffTarget::BranchAndWorkingTree;
+    // Files the working tree holds and no commit does: the search reads the tree's listing.
+    for index in 0..40 {
+        std::fs::write(
+            dir.path().join(format!("many{index:02}.txt")),
+            format!("needle in file {index}\n"),
+        )
+        .unwrap();
+    }
+    let ws = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
+    let worker = spawn(dir.path());
+    worker.start_search(
+        ws.git.clone(),
+        ws.context.clone(),
+        target,
+        DiffSide::New,
+        SearchRequest::Text(SearchQuery::new("needle")),
+        11,
+    );
+
+    // The run is threaded: wait for its last event to be sent, then poll once and take the
+    // whole run at once, as a window that was busy elsewhere would.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !worker.search_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the search did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let events = worker.poll_search();
+
+    assert!(
+        events.iter().all(|(seq, _)| *seq == 11),
+        "every event names its run: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(_, event)| matches!(event, SearchEvent::Started { total } if *total >= 40)),
+        "the listing size arrives before the matches: {events:?}"
+    );
+    let matches: Vec<&glintdiff_core::search::SearchMatch> = events
+        .iter()
+        .flat_map(|(_, event)| match event {
+            SearchEvent::Batch { matches, .. } => matches.iter().collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(matches.len(), 40, "every matching file is in the list");
+    assert!(matches!(
+        events.last(),
+        Some((_, SearchEvent::Finished { .. }))
+    ));
+    assert!(
+        worker.poll_search().is_empty(),
+        "the finished run is let go of"
+    );
 }

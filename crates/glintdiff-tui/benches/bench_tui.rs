@@ -26,6 +26,7 @@ use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::assistant::{AssistantChat, AssistantRunner};
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::ConfigPaths;
+use glintdiff_core::search::{SearchEvent, SearchMatch};
 use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_core::watch::DirtyWatcher;
 use glintdiff_tui::graphics::GraphicsProtocol;
@@ -635,6 +636,18 @@ impl App {
     }
 }
 
+/// A row of the search lists the benchmarks draw, as a search of the fixture would find it.
+fn sample_search_match(index: usize) -> SearchMatch {
+    SearchMatch {
+        path: format!("src/mod{}/file{index}.rs", index % 20),
+        line: (index % 400) as u32 + 1,
+        column: 4,
+        length: 9,
+        line_text: "let workspace = workspace();".to_string(),
+        is_definition: index.is_multiple_of(7),
+    }
+}
+
 /// What a scenario hands back: its measurements, and the application to keep alive until exit.
 type Outcome = Result<(ScenarioReport, App), String>;
 
@@ -726,6 +739,101 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
         )?;
         app.settle(&mut rec)?;
     }
+    // Repository search, textual references, in-file find and the tree filters. The lists are
+    // answered with a fixed result set, so the step measures the dialogs and their rows;
+    // `glintdiff-bench --bench search` measures the scanner itself.
+    app.input(&mut rec, "open_repo_search", Msg::OpenRepoSearch)?;
+    for ch in "workspace".chars() {
+        app.input(&mut rec, "type_repo_search", Msg::OverlayChar(ch))?;
+    }
+    if let Some(seq) = app.model.search.as_ref().map(|search| search.seq) {
+        let matches: Vec<SearchMatch> = (0..200).map(sample_search_match).collect();
+        app.input(
+            &mut rec,
+            "repository_search_results",
+            Msg::SearchEvent {
+                seq,
+                event: SearchEvent::Batch {
+                    matches,
+                    scanned: 5_000,
+                    total: 5_000,
+                },
+            },
+        )?;
+        app.input(
+            &mut rec,
+            "repository_search_finished",
+            Msg::SearchEvent {
+                seq,
+                event: SearchEvent::Finished {
+                    scanned: 5_000,
+                    total: 5_000,
+                    capped: false,
+                    files_cut: false,
+                    listing_capped: false,
+                    limited: false,
+                    elapsed_ms: 20,
+                },
+            },
+        )?;
+        app.frames(&mut rec, "repository_search_results_drawn", 50);
+    }
+    app.input(&mut rec, "close_repo_search", Msg::OverlayCancel)?;
+
+    app.input(&mut rec, "open_references", Msg::OpenReferences)?;
+    if let Some(seq) = app.model.search.as_ref().map(|search| search.seq) {
+        let matches: Vec<SearchMatch> = (0..100).map(sample_search_match).collect();
+        app.input(
+            &mut rec,
+            "references_results",
+            Msg::SearchEvent {
+                seq,
+                event: SearchEvent::Batch {
+                    matches,
+                    scanned: 5_000,
+                    total: 5_000,
+                },
+            },
+        )?;
+        app.input(
+            &mut rec,
+            "references_finished",
+            Msg::SearchEvent {
+                seq,
+                event: SearchEvent::Finished {
+                    scanned: 5_000,
+                    total: 5_000,
+                    capped: true,
+                    files_cut: false,
+                    listing_capped: false,
+                    limited: false,
+                    elapsed_ms: 12,
+                },
+            },
+        )?;
+        app.frames(&mut rec, "references_drawn", 50);
+        app.input(&mut rec, "close_references", Msg::OverlayCancel)?;
+    }
+
+    app.input(&mut rec, "open_find_in_file", Msg::OpenFindInFile)?;
+    if app.model.find.is_some() {
+        for ch in "workspace".chars() {
+            app.input(&mut rec, "type_find_in_file", Msg::OverlayChar(ch))?;
+        }
+        app.frames(&mut rec, "find_in_file_drawn", 50);
+        app.input(&mut rec, "close_find_in_file", Msg::OverlayCancel)?;
+    }
+
+    app.input(&mut rec, "open_tree_filters", Msg::OpenTreeFilters)?;
+    if app.model.overlay == Overlay::TreeFilters {
+        for ch in "src".chars() {
+            app.input(&mut rec, "type_tree_filter", Msg::OverlayChar(ch))?;
+        }
+        app.input(&mut rec, "cycle_language_filter", Msg::MoveRight)?;
+        app.frames(&mut rec, "tree_filtered_drawn", 50);
+        app.input(&mut rec, "close_tree_filters", Msg::OverlayCancel)?;
+    }
+
     app.input(&mut rec, "switch_to_review_view", Msg::ToggleWorkspaceView)?;
     app.settle(&mut rec)?;
 
