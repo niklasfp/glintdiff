@@ -579,7 +579,7 @@ impl AppState {
         if !self.shows_start_page() {
             return;
         }
-        if self.queue.home_rows().is_empty() {
+        if self.queue.home_rows().is_empty() || !self.shows_suggested_reviews() {
             self.set_start_cursor(StartRow::ReviewQueue);
         } else {
             self.set_start_cursor(StartRow::Queue(0));
@@ -633,7 +633,7 @@ impl AppState {
             StartRow::ReviewQueue => self.open_review_queue_page(),
             StartRow::Queue(index) => {
                 if let Some(key) = self.queue_row_at(index).map(|r| r.row.item.key.clone()) {
-                    self.open_review_queue_row(&key);
+                    self.open_review_queue_row_from(&key, crate::review_queue_ui::RowOrigin::Home);
                 }
             }
             StartRow::Recent(index) => {
@@ -902,6 +902,8 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .focusable(true)
         .no_focus_ring()
         .on_key(crate::handle_key)
+        // The scroll view's own width, which its parent gives it and its content cannot
+        // change, so the cards standing side by side or stacked never feed back into it.
         .on_layout(|st: &mut AppState, [_, _, w, _]| st.home_laid_out(w))
         .w_full()
         .grow(1.0)

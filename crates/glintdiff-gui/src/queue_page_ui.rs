@@ -238,6 +238,9 @@ impl AppState {
         self.queue_details_dropped();
         if !self.queue_on_screen() {
             self.stop_review_queue();
+        } else if self.shows_start_page() {
+            // Home shows a view of its own: it is asked for when stale, as opening Home asks.
+            self.refresh_review_queue_view(false);
         }
         self.pending_focus = Some(if self.shows_start_page() {
             START_PAGE_KEY

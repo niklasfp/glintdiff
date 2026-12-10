@@ -308,13 +308,19 @@ pub fn check_home_filter(text: &str) -> Option<Result<(), QueryProblem>> {
     )
 }
 
-/// The views Home's Suggested reviews can come from: the names of the usable views of
-/// `views`, the configured views (the built-ins while there are none), each once.
+/// The views Home's Suggested reviews can come from: the names of the views the queue
+/// uses for `views`, the configured views, as Home picks from them
+/// ([`crate::config::ReviewQueueConfig::usable_views`]: the built-ins while none is
+/// configured or none of them can be used), each once.
 pub fn home_view_choices(views: &[QueueView]) -> Vec<String> {
+    let config = crate::config::ReviewQueueConfig {
+        views: views.to_vec(),
+        ..Default::default()
+    };
     let mut names: Vec<String> = Vec::new();
-    for row in rows(views) {
-        let name = row.name.trim().to_string();
-        if row.is_usable() && row.name_problem.is_none() && !names.contains(&name) {
+    for (view, _) in config.usable_views() {
+        let name = view.name.trim().to_string();
+        if !names.contains(&name) {
             names.push(name);
         }
     }
@@ -750,8 +756,12 @@ mod tests {
         assert_eq!(step_home_view("", &views, false), "Mine");
         // A name no usable view has steps as the first view does.
         assert_eq!(step_home_view("Broken", &views, true), "Needs review");
-        // The built-ins while none are configured.
+        // The built-ins while none are configured, and while none configured can be used, as
+        // Home picks from them.
         assert_eq!(home_view_choices(&[]), builtin_names());
+        let broken = vec![view("Broken", "milestone:done")];
+        assert_eq!(home_view_choices(&broken), builtin_names());
+        assert_eq!(home_view_label("", &broken), "First view (Needs review)");
     }
 
     #[test]

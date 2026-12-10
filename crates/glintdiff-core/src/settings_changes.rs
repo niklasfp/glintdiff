@@ -1035,7 +1035,17 @@ fn copy_setting(
         SettingId::EditorCommand => draft.editor.command = from.editor.command.clone(),
         SettingId::CommentLabels => draft.comments.labels = from.comments.labels.clone(),
         SettingId::ReviewQueueViews => {
-            draft.review_queue.views = from.review_queue.views.clone();
+            // Home's view goes along, as it does with an edit of the list: a view the copy
+            // renames back is followed, one it takes away is let go of.
+            let before = std::mem::replace(
+                &mut draft.review_queue.views,
+                from.review_queue.views.clone(),
+            );
+            crate::review_queue::view_settings::follow_home_view(
+                &mut draft.review_queue.home_view,
+                &before,
+                &draft.review_queue.views,
+            );
         }
         SettingId::ReviewQueueHomeSuggestions => {
             draft.review_queue.home_suggestions = from.review_queue.home_suggestions;
@@ -1175,6 +1185,38 @@ mod tests {
             saved.clone(),
             ProviderSetups::from_config(saved),
         )
+    }
+
+    #[test]
+    fn reverting_or_resetting_the_views_takes_homes_view_along() {
+        let view = |name: &str, query: &str| QueueView {
+            name: name.to_string(),
+            query: query.to_string(),
+        };
+        // Saved with the built-in views; "Mine" renamed in the draft, Home's view with it.
+        let (tracker, mut draft, mut providers) = opened_on(&AppConfig::default());
+        let mut renamed = crate::review_queue::builtin_views();
+        let mine = renamed.iter().position(|v| v.name == "Mine").unwrap();
+        renamed[mine].name = "Authored".to_string();
+        draft.review_queue.views = renamed;
+        draft.review_queue.home_view = "Authored".to_string();
+        tracker.revert_to_saved(&mut draft, &mut providers, SettingId::ReviewQueueViews);
+        assert!(draft.review_queue.views.is_empty());
+        assert_eq!(draft.review_queue.home_view, "Mine");
+
+        // Saved with two views of one's own, Home on the second: the built-in views do not
+        // have it, so Home goes back to the first view.
+        let mut saved = AppConfig::default();
+        saved.review_queue.views = vec![view("Mine", "author:@me"), view("Bugs", "label:bug")];
+        saved.review_queue.home_view = "Bugs".to_string();
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+        tracker.reset_to_default(&mut draft, &mut providers, SettingId::ReviewQueueViews);
+        assert!(draft.review_queue.views.is_empty());
+        assert_eq!(draft.review_queue.home_view, "");
+        // Reverting to the two views takes away a built-in view Home came from as well.
+        draft.review_queue.home_view = "Re-review".to_string();
+        tracker.revert_to_saved(&mut draft, &mut providers, SettingId::ReviewQueueViews);
+        assert_eq!(draft.review_queue.home_view, "");
     }
 
     fn state_of(

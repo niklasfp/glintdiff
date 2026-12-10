@@ -22418,6 +22418,9 @@ mod review_queue {
         let rows = state.start_rows();
         assert!(rows.contains(&StartRow::ReviewQueue));
         assert!(!rows.iter().any(|row| matches!(row, StartRow::Queue(_))));
+        // The palette's "Review Queue" rests on the action, the one stop of the queue left.
+        state.show_review_queue();
+        assert_eq!(state.start_cursor(), StartRow::ReviewQueue);
         let rt = runtime(state, true);
         assert!(rt.find(QUEUE_SECTION_KEY).is_none());
         assert!(rt.find(crate::start_ui::START_QUEUE_PAGE_KEY).is_some());
@@ -22589,6 +22592,99 @@ mod review_queue {
             Some(("Needs review".to_string(), home[1].clone()))
         );
         assert!(rt.state.queue.opening_home);
+    }
+
+    #[test]
+    fn next_goes_on_where_the_row_was_opened_whatever_shows_now() {
+        let fx = create_fixture();
+        let key = fetch_pull_request_locally(&fx);
+        let state = AppState::from_config(fx.config.clone(), false)
+            .with_review_queue_providers(Arc::new(|_| panic!("Next in Review Queue asks no host")));
+        let mut state = state;
+        state.clock = sample_clock();
+        let now = sample_clock().now();
+        let mut queue = ReviewQueue::default();
+        fill(&mut queue, items(&[7, 5, 3]), now);
+        let mut rt = polled_window(state);
+        rt.update(|s, _| s.fill_review_queue(queue));
+        let page: Vec<QueueItemKey> = rt
+            .state
+            .queue
+            .rows()
+            .iter()
+            .map(|shown| shown.row.item.key.clone())
+            .collect();
+        let opened = OpenedPullRequest {
+            key: key.clone(),
+            target: key.target(),
+            pull_request: rt_pull_request(&fx, &key),
+            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        // Opened from the page, then Home is shown with its suggestions under a filter of
+        // their own.
+        let first = page[0].clone();
+        rt.update(|s, _| {
+            s.queue.opening = Some(("Needs review".to_string(), first.clone()));
+            s.queue.opening_home = false;
+            s.finish_open_pull_request(Ok(opened));
+        });
+        settle_frames(&mut rt);
+        rt.update(|s, _| {
+            let only = format!("Change {}", page[2].number);
+            s.app_config.review_queue.home_filter = only;
+            s.sync_queue_views();
+            s.toggle_start_page();
+        });
+        // Showing Home joined the rows with the clones it knows, which here have none: the
+        // rows as they were, so that N has somewhere to go.
+        settle_frames(&mut rt);
+        let mut again = ReviewQueue::default();
+        fill(&mut again, items(&[7, 5, 3]), now);
+        rt.update(|s, _| s.fill_review_queue(again));
+        assert!(rt.state.shows_start_page());
+        let cursor = rt.state.start_cursor();
+
+        // N goes on in the page's view, and leaves Home's cursor where it is.
+        rt.update(|s, _| s.next_in_review_queue());
+        assert_eq!(
+            rt.state.queue.opening,
+            Some(("Needs review".to_string(), page[1].clone()))
+        );
+        assert!(!rt.state.queue.opening_home);
+        assert_eq!(rt.state.start_cursor(), cursor);
+
+        // A suggestion of the "Open pull request" prompt goes on in the first view, whatever
+        // the page has chosen.
+        rt.update(|s, _| {
+            s.close_open_pull_request();
+            s.select_review_queue_view(1);
+            s.open_review_queue_row_from(&page[2], crate::review_queue_ui::RowOrigin::Prompt);
+        });
+        assert_eq!(
+            rt.state.queue.opening,
+            Some(("Needs review".to_string(), page[2].clone()))
+        );
+        assert!(!rt.state.queue.opening_home);
+    }
+
+    #[test]
+    fn next_on_home_before_anything_was_opened_starts_at_the_first_suggestion() {
+        let mut state = AppState::from_config(create_fixture().config, false)
+            .with_review_queue_providers(Arc::new(|_| panic!("Next in Review Queue asks no host")));
+        state.start_page_scene(false);
+        let now = state.clock.now();
+        state.review_queue_scene(true, |queue| fill(queue, items(&[7, 5, 3]), now));
+        set_home_filter(&mut state, "Change 5");
+        assert_eq!(home_numbers(&state), [5]);
+        assert!(state.queue.opened.is_none());
+        let mut rt = polled_window(state);
+        rt.update(|s, _| s.next_in_review_queue());
+        let (view, key) = rt.state.queue.opening.clone().expect("a row being opened");
+        assert_eq!((view.as_str(), key.number), ("Needs review", 5));
+        assert!(rt.state.queue.opening_home);
+        assert_eq!(rt.state.start_cursor(), StartRow::Queue(0));
     }
 }
 
@@ -22858,7 +22954,7 @@ query = "is:snoozed"
         settle(&mut rt);
         assert!(rt.find(QUEUE_SAVE_VIEW_NOTICE_KEY).is_none());
         assert_eq!(
-            text_of_key(&rt, "start-queue-save-view-query"),
+            text_of_key(&rt, "queue-page-save-view-query"),
             "review-requested:@me ci:passing"
         );
 
@@ -22869,10 +22965,10 @@ query = "is:snoozed"
         });
         settle(&mut rt);
         assert_eq!(
-            text_of_key(&rt, "start-queue-save-view-problem"),
+            text_of_key(&rt, "queue-page-save-view-problem"),
             "There is a view called Mine already."
         );
-        click(&mut rt, "start-queue-save-view-save");
+        click(&mut rt, "queue-page-save-view-save");
         settle(&mut rt);
         assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_some());
         assert!(rt.find(QUEUE_SAVE_VIEW_NAME_KEY).is_some());
@@ -22881,7 +22977,7 @@ query = "is:snoozed"
             s.queue.save_view_name = rune::TextEdit::new("Passing CI");
             s.save_view_name_changed();
         });
-        click(&mut rt, "start-queue-save-view-save");
+        click(&mut rt, "queue-page-save-view-save");
         settle(&mut rt);
         assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_none());
         assert!(rt.state.queue.filter.text.is_empty());
@@ -22944,6 +23040,40 @@ query = "is:snoozed"
     }
 
     #[test]
+    fn closing_the_page_onto_home_asks_for_the_view_of_its_suggestions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
+        let (mut rt, asked) = page_window_counting(&cfg_path);
+        // Home's suggestions from a search the queue has never listed; the page stays on
+        // its first view.
+        rt.update(|s, _| {
+            s.app_config.review_queue.views = vec![
+                QueueView {
+                    name: "Needs review".to_string(),
+                    query: "review-requested:@me".to_string(),
+                },
+                QueueView {
+                    name: "Security".to_string(),
+                    query: "org:acme label:security".to_string(),
+                },
+            ];
+            s.app_config.review_queue.home_view = "Security".to_string();
+            s.sync_queue_views();
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.queue.home_view().unwrap().0.name, "Security");
+        let runs = rt.state.queue.runs_started;
+        asked.store(0, Ordering::SeqCst);
+
+        rt.update(|s, _| s.close_review_queue_page());
+        settle(&mut rt);
+        assert!(rt.state.shows_start_page());
+        assert_eq!(rt.state.queue.runs_started, runs + 1);
+        assert!(asked.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
     fn a_custom_search_saved_with_its_filter_keeps_its_rows_without_asking_the_host() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
@@ -22965,7 +23095,7 @@ query = "is:snoozed"
             s.queue.save_view_name = rune::TextEdit::new("Mine, ready");
             s.save_view_name_changed();
         });
-        click(&mut rt, "start-queue-save-view-save");
+        click(&mut rt, "queue-page-save-view-save");
         settle(&mut rt);
 
         let chosen = rt.state.queue.view_index();
@@ -23141,7 +23271,7 @@ query = "is:snoozed"
             s.queue.save_view_name = rune::TextEdit::new("Mine, ready");
             s.save_view_name_changed();
         });
-        click(&mut rt, "start-queue-save-view-save");
+        click(&mut rt, "queue-page-save-view-save");
         settle(&mut rt);
 
         assert_eq!(shown_keys(&rt), shown);

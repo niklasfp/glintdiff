@@ -139,6 +139,7 @@ impl AppState {
     pub fn toggle_home_suggestions(&mut self) {
         let queue = &mut self.settings.draft.review_queue;
         queue.home_suggestions = !queue.home_suggestions;
+        self.revalidate_settings();
     }
 
     /// ‹ / › of the view Suggested reviews come from: the first view, then each usable view.

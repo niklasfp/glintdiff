@@ -175,7 +175,7 @@ impl AppState {
             .suggestion
             .and_then(|index| self.suggestion_key(index))
         {
-            self.open_review_queue_row(&key);
+            self.open_review_queue_row_from(&key, crate::review_queue_ui::RowOrigin::Prompt);
             return;
         }
         let reference = match self.open_pr.input.text.parse::<PullRequestRef>() {
