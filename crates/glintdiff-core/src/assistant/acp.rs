@@ -726,6 +726,8 @@ enum Failure {
     /// The agent completed an edit, deletion, move, or command without asking permission, or
     /// (opencode) any call other than a review tool.
     Unasked(String),
+    /// opencode reported a call other than a review tool failed, not that it has no such tool.
+    Failed(String),
     /// The agent completed a call GlintDiff had refused.
     RanRefused(String),
     /// opencode did not offer or did not take the agent GlintDiff defined for the session.
@@ -860,6 +862,7 @@ fn run_agent(
         Ok(Ok(Ok(_))) => child.wait_or_stop(EXIT_GRACE),
         Ok(Ok(Err(
             Failure::Unasked(_)
+            | Failure::Failed(_)
             | Failure::RanRefused(_)
             | Failure::LeftOwnedAgent(_)
             | Failure::Cancelled,
@@ -1213,6 +1216,11 @@ fn describe_failure(
              The review assistant must stay read-only: configure the agent to ask before file \
              edits and commands, or pick another agent."
         )),
+        Failure::Failed(title) => AssistantError::Agent(format!(
+            "`{command}` tried to run \"{title}\", which is not one of GlintDiff's review tools. \
+             The call failed, but it may have done something before it did, so GlintDiff stopped \
+             the agent. Ask again, or pick another agent under Settings → Assistant."
+        )),
         Failure::RanRefused(title) => AssistantError::Agent(format!(
             "`{command}` ran \"{title}\" after GlintDiff refused it, so GlintDiff stopped it. \
              Pick another agent under Settings → Assistant."
@@ -1462,7 +1470,7 @@ async fn session_turn(
                 stream_state.handle(message, on_event);
                 if let Some(stop) = stream_state.take_stop() {
                     let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
-                    return Err(stop);
+                    return Err(unless_cancelled(stop, cancel));
                 }
             }
             result = &mut response => break result,
@@ -1484,7 +1492,7 @@ async fn session_turn(
     }
     stream_state.finish(on_event);
     if let Some(stop) = stream_state.take_stop() {
-        return Err(stop);
+        return Err(unless_cancelled(stop, cancel));
     }
     if cancel_deadline.is_some() {
         return Err(Failure::Cancelled);
@@ -1513,6 +1521,15 @@ async fn session_turn(
         answer: stream_state.answer,
         summary: stream_state.summary,
     })
+}
+
+/// Why a turn stops, once the reviewer may have pressed Stop: an agent reports the calls that
+/// cut off as failed, and the reviewer's Stop is then the reason.
+fn unless_cancelled(stop: Failure, cancel: &AtomicBool) -> Failure {
+    match stop {
+        Failure::Failed(_) if cancel.load(Ordering::Relaxed) => Failure::Cancelled,
+        stop => stop,
+    }
 }
 
 /// The title Codex's sessions get from GlintDiff.
@@ -1870,6 +1887,8 @@ struct StreamState {
     finished: HashSet<String>,
     /// Title of an edit, deletion, move, or command the agent completed without asking.
     unasked: Option<String>,
+    /// Title of a call of opencode's that is not a review tool and failed.
+    failed: Option<String>,
     /// Title of a call the agent completed after GlintDiff refused it.
     ran_refused: Option<String>,
     /// The agent or mode opencode switched the session to, away from GlintDiff's agent.
@@ -1897,14 +1916,15 @@ struct StreamState {
 ///
 /// Agents run a prompt that starts with `/` and a name as a command (opencode after trimming
 /// it, one of the reviewer's global commands with its own agent and its `` !`shell` ``
-/// included), which runs outside the rules of the session and shows no tool call. A question
+/// included), which runs outside the rules of the session and shows no tool call. A `$` is
+/// treated the same way, for agents that mark a command with one. A question
 /// of the apps always starts with its review context; this keeps a question that does not from
 /// being one.
 fn not_a_command(prompt: String) -> String {
     // What agents trim: white space as Unicode has it, and the byte order mark, which
     // JavaScript's `trim` takes off and Rust's does not.
     let start = prompt.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    if start.starts_with('/') {
+    if start.starts_with(['/', '$']) {
         format!("The reviewer asks:\n{prompt}")
     } else {
         prompt
@@ -1967,7 +1987,10 @@ impl StreamState {
         if let Some(title) = self.ran_refused.take() {
             return Some(Failure::RanRefused(title));
         }
-        self.left_agent.take().map(Failure::LeftOwnedAgent)
+        if let Some(mode) = self.left_agent.take() {
+            return Some(Failure::LeftOwnedAgent(mode));
+        }
+        self.failed.take().map(Failure::Failed)
     }
 
     /// A piece of the answer.
@@ -2100,9 +2123,6 @@ impl StreamState {
                         named,
                         on_event,
                     );
-                }
-                if let Some(tool) = self.tools.get_mut(&id) {
-                    tool.unavailable |= not_available(call.raw_output.as_ref());
                 }
                 self.finish_tool(&id, Some(call.status), on_event);
             }
@@ -2300,10 +2320,11 @@ impl StreamState {
         // kept from running as failed (Copilot one it does not have), and one that ran is
         // reported completed. opencode reports one it ran as failed as well when the tool
         // returns an error after it did something (another server's tool, a web request); only a
-        // tool it does not have for GlintDiff's agent, which it says, ran nothing.
+        // tool it does not have for GlintDiff's agent, which it says, ran nothing. Nor did one
+        // whose permission request GlintDiff refused, and the reviewer has been told of it.
         if !tool.completed {
             if outside_owned_agent && !tool.unavailable && !self.refused_ids.contains(id) {
-                self.unasked.get_or_insert_with(|| tool.title.clone());
+                self.failed.get_or_insert_with(|| tool.title.clone());
             }
             return;
         }
@@ -4870,6 +4891,7 @@ done
         }
         state.take_stop().map(|failure| match failure {
             Failure::Unasked(title) => format!("unasked: {title}"),
+            Failure::Failed(title) => format!("failed: {title}"),
             Failure::RanRefused(title) => format!("ran refused: {title}"),
             Failure::LeftOwnedAgent(mode) => format!("left for: {mode}"),
             _ => "other".to_string(),
@@ -5046,6 +5068,9 @@ done
       notify '{"sessionUpdate":"tool_call","toolCallId":"oc-2","name":"shell","title":"shell","kind":"execute","status":"pending","rawInput":{}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"oc-2","status":"failed","rawOutput":{"metadata":{},"error":"No tool named \"shell\" is currently available. Please use a tool from the available tool list."}}'
       ask oc-ask '{"toolCallId":"oc-3","title":"glintdiff_get_review_summary","kind":"other","status":"pending"}'
+      # A refused call fails, which is no reason to stop.
+      notify '{"sessionUpdate":"tool_call","toolCallId":"oc-3","title":"glintdiff_get_review_summary","kind":"other","status":"pending","rawInput":{}}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"oc-3","status":"failed","rawOutput":{"error":"The user rejected permission to use this specific tool call."}}'
       notify '{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"Looks fine."}}'
       reply "$id" '{"stopReason":"end_turn"}'
 "#;
@@ -5053,7 +5078,7 @@ done
         let mut session = None;
         let run = run_with(&script, &mut session, &mut Vec::new(), None, false);
         let summary = run.result.unwrap();
-        assert_eq!(summary.tool_calls, 2);
+        assert_eq!(summary.tool_calls, 3);
         assert_eq!(text_of(&run.events), "Looks fine.");
         let agent = recorded(dir.path(), "received.jsonl.agent");
         assert!(agent.starts_with("glintdiff-ask-"), "{agent}");
@@ -5174,7 +5199,7 @@ done
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"m2","status":"failed","rawOutput":{"error":"Issue created, but the label was refused."}}'
       exec sleep 30
 "#,
-                "ran \"github_create_issue\" without asking permission",
+                "tried to run \"github_create_issue\", which is not one of GlintDiff's review tools",
             ),
             // A tool of opencode's own, even one that only reads.
             (
@@ -5245,6 +5270,34 @@ done
     }
 
     #[test]
+    fn a_call_cut_off_by_the_reviewers_stop_is_no_reason_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_prompt = r#"
+      notify '{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"Let me see."}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"s1","name":"write","title":"write","kind":"edit","status":"pending","rawInput":{}}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"s1","status":"failed","rawOutput":{"error":"Tool execution interrupted"}}'
+      exec sleep 30
+"#;
+        let script = fake_opencode(dir.path(), on_prompt);
+        let run = run_with(&script, &mut None, &mut Vec::new(), None, true);
+        assert!(
+            matches!(run.result, Err(AssistantError::Cancelled)),
+            "{:?}",
+            run.result.err()
+        );
+        // A call that completed is still one, whoever stopped the answer.
+        let on_prompt = on_prompt.replace(r#""status":"failed""#, r#""status":"completed""#);
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_opencode(dir.path(), &on_prompt);
+        let run = run_with(&script, &mut None, &mut Vec::new(), None, true);
+        let message = run.result.unwrap_err().to_string();
+        assert!(
+            message.contains("ran \"write\" without asking"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn a_question_is_never_taken_for_a_command_of_the_agent() {
         for prompt in [
             "/pwn please",
@@ -5252,6 +5305,7 @@ done
             "\n\t/pwn",
             "\u{feff}/pwn",
             "\u{a0}\u{feff} /pwn",
+            "$pwn",
         ] {
             let safe = not_a_command(prompt.to_string());
             assert_eq!(safe, format!("The reviewer asks:\n{prompt}"));
