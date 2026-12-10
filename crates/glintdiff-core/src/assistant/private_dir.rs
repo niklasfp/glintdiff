@@ -703,7 +703,7 @@ fn remove_link(path: &Path) {
 /// A SHA-256 over two sources, so the name is unpredictable when either is: bytes from the
 /// operating system's random device where there is one, and two outputs of the standard
 /// library's randomly keyed hasher, whose keys the operating system seeds per process.
-fn random_name() -> String {
+pub(crate) fn random_name() -> String {
     use std::hash::{BuildHasher, Hasher};
 
     use sha2::{Digest, Sha256};
