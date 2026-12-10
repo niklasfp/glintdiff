@@ -2573,8 +2573,8 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               Review Queue views: Enter Edit / add / restore built-ins   J/K Move   d Remove",
                 ),
             ];
-            // The key list is longer than the other dialogs: it takes more of the screen.
-            let help = centered_rect(80, 90, area);
+            // The key list is longer than the other dialogs: it takes nearly all of the screen.
+            let help = centered_rect(80, 96, area);
             frame.render_widget(Clear, help);
             frame.render_widget(
                 Paragraph::new(lines)
