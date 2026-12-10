@@ -746,6 +746,10 @@ impl AppState {
         if self.selected_path.is_some() && !self.acts_on_cursor_row() {
             return;
         }
+        // Refused before the cursor moves: a file the review does not change takes no comment.
+        if self.refuses_new_comment() {
+            return;
+        }
         if self.preview.active || self.shows_submodule_path() {
             return self.open_composer_on(None, None);
         }

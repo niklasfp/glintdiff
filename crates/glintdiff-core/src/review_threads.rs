@@ -441,7 +441,7 @@ impl CommentFilter {
     /// What the tab says when the filter leaves nothing to list but there are comments.
     pub fn empty_sentence(self) -> &'static str {
         match self {
-            Self::All => "No review comments yet. Press c to add one.",
+            Self::All => "No review comments yet. Press c on a changed file to add one.",
             Self::Mine => "None of the comments are yours. Press H to show all of them.",
             Self::GitHub => "No comments from GitHub. Press H to show all of them.",
         }

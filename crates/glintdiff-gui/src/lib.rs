@@ -48,6 +48,7 @@ use glintdiff_core::assistant::{
 use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
+use glintdiff_core::comment_location;
 use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::{
     AnimationConfig, AppConfig, blocks_settings_save, review_queue_startup_warnings,
@@ -1182,6 +1183,20 @@ impl AppState {
         if !self.acts_on_drawn_repository() {
             return;
         }
+        // A draft whose file the review no longer changes becomes no comment.
+        let path = self
+            .assistant
+            .proposals
+            .iter()
+            .find(|p| p.id == proposal_id)
+            .and_then(|p| p.path.clone());
+        let entries = &self.entries;
+        if let Some(refusal) = comment_location::new_comment_refusal(path.as_deref(), |p| {
+            entries.iter().any(|e| e.stat.path == p)
+        }) {
+            self.status_message = Some(refusal);
+            return;
+        }
         let Some(ws) = &self.workspace else {
             return;
         };
@@ -1712,6 +1727,9 @@ impl AppState {
         if self.selected_path.is_some() && !self.acts_on_shown_file() {
             return;
         }
+        if self.refuses_new_comment() {
+            return;
+        }
         let hunk_hash = self
             .focused
             .as_ref()
@@ -1738,6 +1756,23 @@ impl AppState {
         self.composer_snippet = snippet;
         self.composer_body = TextEdit::default();
         self.pending_focus = Some(COMPOSER_INPUT_KEY);
+    }
+
+    /// Whether a new comment on the selected file is refused because the review does not
+    /// change it (a file browsed in All Files, any file of a review with no changes); the
+    /// status bar says why. Reading, copying and code navigation on that file stay as they are.
+    pub(crate) fn refuses_new_comment(&mut self) -> bool {
+        let entries = &self.entries;
+        let refusal = comment_location::new_comment_refusal(self.selected_path.as_deref(), |p| {
+            entries.iter().any(|e| e.stat.path == p)
+        });
+        match refusal {
+            Some(sentence) => {
+                self.status_message = Some(sentence);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Opens comment `comment_id` in the composer, on its stored label and body. A comment
@@ -1825,6 +1860,11 @@ impl AppState {
         // Nothing changes the selection while the composer is open; if it did, the draft
         // stays in the composer and is not stored against another file.
         if self.selected_path.is_some() && !self.acts_on_shown_file() {
+            return;
+        }
+        // The change list can have dropped the file while the composer was open; the draft
+        // stays in the composer.
+        if self.refuses_new_comment() {
             return;
         }
         let Some(ws) = &self.workspace else {
@@ -4616,6 +4656,25 @@ pub const SCENES: &[SceneDef] = &[
         if let Some(p) = target {
             s.open_repo_file(&p, true);
         }
+    }),
+    ("comment-refused", |s| {
+        // A file the review does not change, read in its Source view: a new comment is
+        // refused and the status bar says why.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        let target = s
+            .repo_files
+            .iter()
+            .find(|p| !s.entries.iter().any(|e| &e.stat.path == *p))
+            .cloned();
+        if let Some(p) = target {
+            s.open_repo_file(&p, true);
+        }
+        s.open_composer(None, None);
     }),
     ("preview-markdown", |s| {
         // The repository's README (or its first Markdown file), rendered.

@@ -186,6 +186,22 @@ pub fn anchor_state(c: &ReviewComment, in_changes: impl Fn(&str) -> bool) -> Anc
     }
 }
 
+/// Why a new comment cannot be written on `path` (`None`: on the branch), where `in_changes`
+/// says whether a path is among the review's changes; `None` when it can. GlintDiff reviews
+/// changes: a file the review does not change (one browsed in **All files**, any file of a
+/// review with no changes) has no hunk to anchor to and no place in a pull request review, so
+/// it gets no new comment. A comment on the branch needs no file and is always allowed.
+/// Editing, replying to and resolving a comment that exists already are not new comments.
+pub fn new_comment_refusal(
+    path: Option<&str>,
+    in_changes: impl Fn(&str) -> bool,
+) -> Option<String> {
+    match path {
+        Some(path) if !in_changes(path) => Some(unchanged_file_message(path)),
+        _ => None,
+    }
+}
+
 /// The line of the loaded `diff` of a comment's file that a jump to the comment puts the
 /// cursor on: the first line of its range, or the first changed line of its hunk. `None` when
 /// the diff does not have it: a line beyond the file's end, a hunk whose lines changed since,
@@ -244,6 +260,11 @@ pub const BRANCH_COMMENT_MESSAGE: &str = "This comment is on the branch, not on 
 /// opened, because the file may not be in the repository any more.
 pub fn not_in_changes_message(path: &str) -> String {
     format!("{path} is not among this review's changes, so its comments cannot be shown.")
+}
+
+/// Said when a new comment is asked for on `path`, which the review does not change.
+pub fn unchanged_file_message(path: &str) -> String {
+    format!("{path} is not changed in this review. Comments can only be added to changed files.")
 }
 
 /// Said when line `line` of `side` is not in `path` any more (the file is shorter now).
@@ -438,6 +459,22 @@ mod tests {
         assert_eq!(anchor_state(&c, |p| p == "gone.rs"), AnchorState::InChanges);
         let branch = comment(None, AnchorKind::Branch, DiffSide::New, None, None, None);
         assert_eq!(anchor_state(&branch, |_| false), AnchorState::InChanges);
+    }
+
+    #[test]
+    fn a_new_comment_is_refused_on_a_file_outside_the_changes() {
+        let changed = |p: &str| p == "src/lib.rs";
+        assert_eq!(new_comment_refusal(Some("src/lib.rs"), changed), None);
+        assert_eq!(
+            new_comment_refusal(Some("README.md"), changed).as_deref(),
+            Some(
+                "README.md is not changed in this review. Comments can only be added to \
+                 changed files."
+            )
+        );
+        // A review with no changes refuses every file, never the branch.
+        assert!(new_comment_refusal(Some("src/lib.rs"), |_| false).is_some());
+        assert_eq!(new_comment_refusal(None, |_| false), None);
     }
 
     #[test]

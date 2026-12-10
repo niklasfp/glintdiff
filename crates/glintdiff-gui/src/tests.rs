@@ -14167,6 +14167,118 @@ fn a_review_is_published_once_and_the_sync_runs_once() {
 }
 
 #[test]
+fn a_file_the_review_does_not_change_takes_no_new_comment() {
+    // Only uncommitted changes are under review: one file is changed, the other is not.
+    let fx = create_fixture();
+    std::fs::write(
+        fx.config.repo_path.join(PRICING_TEST),
+        "#[test]\nfn clamps_pct() {\n    assert_eq!(50, 50);\n}\n",
+    )
+    .unwrap();
+    let mut config = fx.config.clone();
+    config.target = DiffTarget::UncommittedOnly;
+    let mut rt = window_runtime(AppState::from_config(config, false));
+    let refusal = format!(
+        "{PRICING} is not changed in this review. Comments can only be added to changed files."
+    );
+
+    // The unchanged file is read in its Source view; `c` opens nothing and says why, and the
+    // cursor stays where it was.
+    rt.update(|s, _| {
+        s.open_repo_file(PRICING, true);
+        s.focus = FocusPane::Diff;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+    let cursor = rt.state.active_diff_cursor;
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    assert!(!rt.state.composer_open);
+    assert_eq!(rt.state.status_message.as_deref(), Some(refusal.as_str()));
+    assert_eq!(rt.state.active_diff_cursor, cursor);
+    // The palette's "Comment" goes the same way.
+    rt.update(|s, _| {
+        s.status_message = None;
+        s.execute_palette_action(crate::PaletteAction::OpenCommentComposer);
+    });
+    assert!(!rt.state.composer_open);
+    assert_eq!(rt.state.status_message.as_deref(), Some(refusal.as_str()));
+    // A draft on that file (written while it was changed, say) is not accepted either.
+    rt.update(|s, _| {
+        let ws = s.workspace.as_ref().unwrap();
+        let draft = glintdiff_core::store::NewComment {
+            session_id: ws.session.id,
+            path: Some(PRICING.into()),
+            anchor_kind: AnchorKind::File,
+            side: DiffSide::New,
+            start_line: None,
+            end_line: None,
+            hunk_hash: None,
+            label: "comment".into(),
+            blocking: false,
+            body: "Pin this.".into(),
+            snippet: None,
+        };
+        let proposal = ws.store.add_comment_proposal(&draft, "assistant").unwrap();
+        s.assistant.proposals = ws
+            .store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap();
+        s.status_message = None;
+        s.accept_proposal(proposal.id);
+    });
+    assert_eq!(rt.state.status_message.as_deref(), Some(refusal.as_str()));
+    let ws = rt.state.workspace.as_ref().unwrap();
+    assert!(
+        ws.store
+            .list_comments(ws.session.id, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        ws.store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap()
+            .len(),
+        1,
+        "the draft stays for the reviewer to dismiss"
+    );
+
+    // The changed file takes one in its Source view and in its diff.
+    rt.update(|s, _| s.open_repo_file(PRICING_TEST, true));
+    rt.frame(1.0 / 60.0);
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    assert!(rt.state.composer_open);
+    rt.update(|s, _| {
+        s.composer_open = false;
+        s.toggle_diff_source_mode();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
+    rt.update(|s, _| s.open_composer(None, None));
+    assert!(rt.state.composer_open);
+
+    // A review with no changes: every file is refused.
+    let clean = create_fixture();
+    let mut config = clean.config.clone();
+    config.target = DiffTarget::UncommittedOnly;
+    let mut state = AppState::from_config(config, false);
+    assert!(state.entries.is_empty());
+    state.open_repo_file(PRICING, true);
+    state.open_composer(None, None);
+    assert!(!state.composer_open);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(
+            format!(
+                "{PRICING} is not changed in this review. Comments can only be added to \
+                 changed files."
+            )
+            .as_str()
+        )
+    );
+}
+
+#[test]
 fn v_in_the_source_view_of_an_unchanged_file_marks_no_other_file() {
     use glintdiff_core::store::DerivedStatus;
 
@@ -16019,10 +16131,11 @@ fn c_comments_on_the_cursor_line_and_brings_it_into_view() {
     assert_eq!(stored, [(DiffSide::Old, Some(450), AnchorKind::Line)]);
     assert_eq!(cursor_line(&rt), Some((DiffSide::Old, 450)));
 
-    // A rendered preview has no line to see: the comment is on the file.
+    // A rendered preview has no line to see: the comment is on the file. `GUIDE.md` is
+    // changed; an unchanged file takes no new comment.
     let fx = create_preview_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
-    state.open_repo_file("NOTES.md", true);
+    state.open_repo_file("GUIDE.md", true);
     state.focus = FocusPane::Diff;
     let mut rt = window_runtime(state);
     rt.poll = Some(crate::poll_state);

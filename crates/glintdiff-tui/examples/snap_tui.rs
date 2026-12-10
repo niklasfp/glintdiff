@@ -68,6 +68,7 @@ const SCENES: &[&str] = &[
     "publish-blocking",
     "composer",
     "composer-labels",
+    "comment-refused",
     "comment-edited",
     "comment-edit",
     "comment-collapsed",
@@ -245,6 +246,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "unified" => {
             model.diff_layout = DiffLayoutPref::Unified;
             model.inspector_open = false;
+        }
+        "comment-refused" => {
+            // A file the review does not change, read in its Source view: `c` is refused and
+            // the status line says why.
+            let unchanged = ws
+                .list_repo_files()?
+                .into_iter()
+                .find(|p| !model.entries.iter().any(|e| &e.stat.path == p));
+            if let Some(path) = unchanged {
+                model.load_source_sync(&ws, &path, false)?;
+            }
+            model.inspector_open = false;
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            let _ = update(&mut model, Msg::OpenCommentComposer);
         }
         "inspector" => {
             model.inspector_open = true;

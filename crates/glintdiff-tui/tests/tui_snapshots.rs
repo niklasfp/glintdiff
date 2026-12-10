@@ -1866,6 +1866,138 @@ fn repo_browsing_collapsible_tree_and_source_view() {
     );
 }
 
+/// A file the review does not change, browsed in All Files, takes no new comment: `c` says
+/// why and opens nothing, while its Source view stays readable. A changed file shown in its
+/// Source view still takes one, and so does the branch in a review with no changes.
+#[test]
+fn a_new_comment_is_refused_on_a_file_the_review_does_not_change() {
+    let dir = setup_repo();
+    // Only the working tree is reviewed: `src/calc.rs` changes, `Cargo.lock` does not.
+    std::fs::write(
+        dir.path().join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a.checked_add(b).unwrap()\n}\n",
+    )
+    .unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::UncommittedOnly).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert!(model.entries.iter().all(|e| e.stat.path != "Cargo.lock"));
+
+    model.load_source_sync(&ws, "Cargo.lock", false).unwrap();
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(
+            "Cargo.lock is not changed in this review. Comments can only be added to changed files."
+        )
+    );
+    let screen = render_to_string(&mut model, 140, 32);
+    assert!(
+        screen.contains("Cargo.lock [Source") && screen.contains("is not changed in this review"),
+        "the Source view stays and the status line says why:\n{screen}"
+    );
+
+    // A draft on that file (written while it was changed, say) is not accepted either.
+    let draft = glintdiff_core::store::NewComment {
+        session_id: ws.session.id,
+        path: Some("Cargo.lock".into()),
+        anchor_kind: glintdiff_core::store::AnchorKind::File,
+        side: glintdiff_core::store::DiffSide::New,
+        start_line: None,
+        end_line: None,
+        hunk_hash: None,
+        label: "comment".into(),
+        blocking: false,
+        body: "Pin this.".into(),
+        snippet: None,
+    };
+    ws.store.add_comment_proposal(&draft, "assistant").unwrap();
+    model.set_assistant_proposals(
+        ws.store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap(),
+    );
+    model.inspector_open = true;
+    model.inspector_tab = glintdiff_tui::state::InspectorTab::Assistant;
+    model.focus = FocusPane::Inspector;
+    model.inspector_cursor = 0;
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Cargo.lock is not changed in this review."))
+    );
+    model.focus = FocusPane::Diff;
+
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    assert!(matches!(
+        &model.overlay,
+        Overlay::CommentComposer { path: Some(p), .. } if p == "src/calc.rs"
+    ));
+    // The change list drops the file while the composer is open: the comment is not stored
+    // and the draft stays in the composer.
+    for ch in "keep".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let kept = std::mem::take(&mut model.entries);
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::PersistNewComment { .. })),
+        "{effects:?}"
+    );
+    assert!(matches!(
+        &model.overlay,
+        Overlay::CommentComposer { body, .. } if body == "keep"
+    ));
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("src/calc.rs is not changed in this review."))
+    );
+    model.entries = kept;
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::PersistNewComment { .. }))
+    );
+
+    // A review with no changes: no file takes a comment, the branch does.
+    std::fs::write(
+        dir.path().join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+    )
+    .unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::UncommittedOnly).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert!(model.entries.is_empty());
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    assert!(matches!(
+        &model.overlay,
+        Overlay::CommentComposer {
+            path: None,
+            anchor_kind: glintdiff_core::store::AnchorKind::Branch,
+            ..
+        }
+    ));
+    model.overlay = Overlay::None;
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    assert_eq!(model.overlay, Overlay::None);
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("src/calc.rs is not changed in this review."))
+    );
+}
+
 /// The rendered Settings body between the section tab bar and the footer, right-trimmed.
 const POINTER_1: &str = "1111111111111111111111111111111111111111";
 const POINTER_2: &str = "2222222222222222222222222222222222222222";
