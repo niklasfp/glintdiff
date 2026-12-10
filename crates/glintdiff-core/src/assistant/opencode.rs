@@ -19,10 +19,13 @@ use serde_json::{Map, Value, json};
 pub(crate) const OPENCODE_PROGRAMS: &[&str] = &["opencode", "opencode-ai"];
 
 /// Variables that put configuration or permissions over what `OPENCODE_CONFIG_CONTENT` sets:
-/// a permission set of their own, another configuration file or directory, and sharing a
+/// another switch for the project's configuration, which opencode reads before
+/// `OPENCODE_DISABLE_PROJECT_CONFIG` and so could let the repository's files back in, a
+/// permission set of their own, another configuration file or directory, and sharing a
 /// session without asking. Taken out of the environment of every opencode GlintDiff starts
 /// with its own agent ([`strip_opencode_overrides`]).
 pub(crate) const OPENCODE_OVERRIDING_VARIABLES: &[&str] = &[
+    "OPENCODE_CONFIG_PROJECT_DISABLE",
     "OPENCODE_PERMISSION",
     "OPENCODE_CONFIG",
     "OPENCODE_CONFIG_DIR",
@@ -237,6 +240,9 @@ mod tests {
         command
             .env("OPENCODE_CONFIG", "/elsewhere/opencode.json")
             .env("OPENCODE_PERMISSION", r#"{"*":"allow"}"#)
+            // Read before `OPENCODE_DISABLE_PROJECT_CONFIG`: set off, it lets the project's
+            // configuration back in.
+            .env("OPENCODE_CONFIG_PROJECT_DISABLE", "false")
             .env("OPENCODE_MODEL", "p/m");
         strip_opencode_overrides(&mut command);
         let envs: Vec<(String, Option<String>)> = command
@@ -253,6 +259,15 @@ mod tests {
                 envs.contains(&(name.to_string(), None)),
                 "{name} is not removed: {envs:?}"
             );
+        }
+        for name in [
+            "OPENCODE_CONFIG_PROJECT_DISABLE",
+            "OPENCODE_PERMISSION",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_AUTO_SHARE",
+        ] {
+            assert!(OPENCODE_OVERRIDING_VARIABLES.contains(&name), "{name}");
         }
         assert!(envs.contains(&("OPENCODE_MODEL".to_string(), Some("p/m".to_string()))));
     }

@@ -1464,6 +1464,8 @@ enum Failure {
     AgentCancelled,
     /// The agent completed an edit, deletion, move, or command without asking permission.
     Unasked(String),
+    /// Code Mode: the session left GlintDiff's own agent for the mode named, mid-turn.
+    LeftOwnedAgent(String),
     /// The agent wants its user to sign in first (ACP `auth_required`). GlintDiff never signs
     /// in on the agent's behalf: that is the agent's own sign-in, done with its own command.
     SignIn(String),
@@ -1642,7 +1644,9 @@ fn run_agent(
     // at once when it ran something unasked or the reviewer pressed Stop.
     let status = match &result {
         Ok(Ok(Ok(_))) => child.wait_or_stop(EXIT_GRACE),
-        Ok(Ok(Err(Failure::Unasked(_) | Failure::Cancelled))) => child.stop_after(Duration::ZERO),
+        Ok(Ok(Err(Failure::Unasked(_) | Failure::LeftOwnedAgent(_) | Failure::Cancelled))) => {
+            child.stop_after(Duration::ZERO)
+        }
         _ => child.stop_after(EXIT_GRACE),
     }
     .and_then(|status| status.code());
@@ -1684,6 +1688,13 @@ fn run_agent(
                 "`{command_line}` ran \"{title}\" without your approval, so GlintDiff stopped \
                  it and everything it started. In Code Mode every edit, command and fetch must \
                  be asked for first."
+            )));
+        }
+        Failure::LeftOwnedAgent(mode) => {
+            return Err(AssistantError::Agent(format!(
+                "`{command_line}` switched its session from GlintDiff's own agent to \"{mode}\", \
+                 so GlintDiff stopped it and everything it started. Code Mode runs only in \
+                 GlintDiff's own agent, whose permissions GlintDiff set."
             )));
         }
         failure => failure,
@@ -2043,6 +2054,9 @@ fn describe_failure(
         .unwrap_or_default();
     match failure {
         Failure::Cancelled => AssistantError::Cancelled,
+        Failure::LeftOwnedAgent(mode) => AssistantError::Agent(format!(
+            "`{command}` switched its session to \"{mode}\", so GlintDiff stopped it."
+        )),
         Failure::Unasked(title) => AssistantError::Agent(format!(
             "`{command}` ran \"{title}\" without asking permission, so GlintDiff stopped it. \
              The review assistant must stay read-only: configure the agent to ask before file \
@@ -2228,9 +2242,10 @@ async fn session_turn(
     // is switched to the agent of GlintDiff's own whose permissions GlintDiff set
     // (`opencode_code_environment`), whatever the reviewer's configuration makes the default,
     // and refused when that is not possible.
+    let mut owned_mode = None;
     match (&request.owned_agent, &request.code) {
         (Some(owned), _) => {
-            select_required_mode(
+            let selected = select_required_mode(
                 cx,
                 &session_id,
                 config_options.as_deref(),
@@ -2240,6 +2255,10 @@ async fn session_turn(
                 limits,
             )
             .await?;
+            owned_mode = Some(OwnedMode {
+                agent: owned.clone(),
+                selected,
+            });
         }
         (None, code) => {
             let (pick, stage): (fn(&str, &str) -> bool, _) = if code.is_none() {
@@ -2304,6 +2323,7 @@ async fn session_turn(
         codex_mcp_calls: request.codex_mcp_calls,
         decided: request.code.as_ref().map(|gate| Arc::clone(&gate.decided)),
         workdir: request.code.as_ref().map(|gate| gate.workdir.clone()),
+        owned_mode,
         ..StreamState::default()
     };
     if let Some(gate) = &request.code {
@@ -2319,12 +2339,17 @@ async fn session_turn(
             biased;
             Some(message) = inbound.recv() => {
                 stream_state.handle(message, on_event);
-                if let Some(title) = stream_state.unasked.take() {
+                let failure = match (stream_state.left_mode.take(), stream_state.unasked.take()) {
+                    (Some(mode), _) => Some(Failure::LeftOwnedAgent(mode)),
+                    (None, Some(title)) => Some(Failure::Unasked(title)),
+                    (None, None) => None,
+                };
+                if let Some(failure) = failure {
                     if let Some(gate) = &request.code {
                         gate.stop();
                     }
                     let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
-                    return Err(Failure::Unasked(title));
+                    return Err(failure);
                 }
             }
             result = &mut response => break result,
@@ -2351,6 +2376,9 @@ async fn session_turn(
         stream_state.handle(message, on_event);
     }
     stream_state.finish(on_event);
+    if let Some(mode) = stream_state.left_mode.take() {
+        return Err(Failure::LeftOwnedAgent(mode));
+    }
     if let Some(title) = stream_state.unasked.take() {
         return Err(Failure::Unasked(title));
     }
@@ -2582,10 +2610,10 @@ async fn select_required_mode(
     pick: &dyn Fn(&str, &str) -> bool,
     cancel: &AtomicBool,
     limits: Timeouts,
-) -> Result<(), Failure> {
+) -> Result<String, Failure> {
     let stage = "the selection of GlintDiff's agent";
     match switch_mode(cx, session_id, options, modes, pick, stage, cancel, limits).await? {
-        ModeSwitch::Selected => Ok(()),
+        ModeSwitch::Selected(selected) => Ok(selected),
         ModeSwitch::NotOffered => Err(Failure::Session(
             "the agent did not offer GlintDiff's own agent as a session mode, and Code Mode does \
              not run in any other"
@@ -2600,8 +2628,8 @@ async fn select_required_mode(
 
 /// How a switch of the session's mode went.
 enum ModeSwitch {
-    /// The session is in the mode asked for.
-    Selected,
+    /// The session is in the mode asked for: the mode's id, or the config option's value.
+    Selected(String),
     /// The agent offers no mode `pick` accepts.
     NotOffered,
     /// The agent answered the switch with an error.
@@ -2639,7 +2667,7 @@ async fn switch_mode(
                 return Ok(ModeSwitch::Refused(error.to_string()));
             }
         }
-        return Ok(ModeSwitch::Selected);
+        return Ok(ModeSwitch::Selected(value));
     }
     let Some(modes) = modes else {
         return Ok(ModeSwitch::NotOffered);
@@ -2664,7 +2692,7 @@ async fn switch_mode(
             return Ok(ModeSwitch::Refused(error.to_string()));
         }
     }
-    Ok(ModeSwitch::Selected)
+    Ok(ModeSwitch::Selected(mode.id.0.to_string()))
 }
 
 /// Picks `model` from the session's model option. Returns the chosen model's name, or a notice
@@ -2772,6 +2800,25 @@ struct StreamState {
     spent: HashSet<String>,
     /// Code Mode: the working tree, canonical, which the paths of an approval are taken from.
     workdir: Option<PathBuf>,
+    /// Code Mode with opencode: GlintDiff's own agent, which the session was switched to. A
+    /// report that the session is now in any other mode ends the turn ([`Self::left_mode`]).
+    owned_mode: Option<OwnedMode>,
+    /// The mode the session left GlintDiff's own agent for, once that was reported.
+    left_mode: Option<String>,
+}
+
+/// GlintDiff's own agent as the session's mode: the agent, and the mode id or config value
+/// the session was switched to.
+struct OwnedMode {
+    agent: OwnedAgent,
+    selected: String,
+}
+
+impl OwnedMode {
+    /// Whether `id`, a mode id or a value of the mode config option, is GlintDiff's agent.
+    fn is(&self, id: &str) -> bool {
+        id == self.selected || self.agent.is_mode(id, "")
+    }
 }
 
 /// What is known about one tool call.
@@ -3074,6 +3121,29 @@ impl StreamState {
                     );
                 }
                 self.finish_tool(&id, update.fields.status, on_event);
+            }
+            SessionUpdate::CurrentModeUpdate(update) => {
+                let id = update.current_mode_id.0.to_string();
+                if self.owned_mode.as_ref().is_some_and(|owned| !owned.is(&id)) {
+                    self.left_mode.get_or_insert(id);
+                }
+            }
+            SessionUpdate::ConfigOptionUpdate(update) => {
+                let Some(owned) = &self.owned_mode else {
+                    return;
+                };
+                for option in &update.config_options {
+                    if option.category.as_ref() != Some(&SessionConfigOptionCategory::Mode) {
+                        continue;
+                    }
+                    let SessionConfigKind::Select(select) = &option.kind else {
+                        continue;
+                    };
+                    let current = select.current_value.0.to_string();
+                    if !owned.is(&current) {
+                        self.left_mode.get_or_insert(current);
+                    }
+                }
             }
             _ => {}
         }
@@ -7117,10 +7187,38 @@ done
         block
     }
 
-    /// opencode itself, if it is installed, merges the content GlintDiff writes over a global
-    /// configuration whose agents have rules of their own the same way: the agent GlintDiff
-    /// defines has GlintDiff's rules last and nothing of the reviewer's after them. Run in an
-    /// empty scratch directory with a scratch home, without a session.
+    /// One rule of an agent as an installed opencode resolved it: the tool, the pattern of
+    /// what it is used on, and the decision.
+    type ResolvedRule = (String, String, String);
+
+    /// Whether `pattern`, where `*` stands for any text, matches `text`.
+    fn glob_matches(pattern: &str, text: &str) -> bool {
+        let mut parts = pattern.split('*');
+        let first = parts.next().unwrap_or_default();
+        let Some(mut rest) = text.strip_prefix(first) else {
+            return false;
+        };
+        let parts: Vec<&str> = parts.collect();
+        let Some((last, middle)) = parts.split_last() else {
+            return rest.is_empty();
+        };
+        for part in middle {
+            match rest.find(part) {
+                Some(at) => rest = &rest[at + part.len()..],
+                None => return false,
+            }
+        }
+        rest.ends_with(last)
+    }
+
+    /// opencode itself, if it is installed, merges the content GlintDiff writes over a hostile
+    /// global configuration so that GlintDiff's own agent ends up with GlintDiff's rules: what
+    /// the reviewer allows and GlintDiff does not name is denied. opencode 1.18 shows one
+    /// agent with `debug agent <name>`, its rules last in the order GlintDiff wrote them;
+    /// opencode 2 lists every agent with `debug agents`, run with `--standalone` so it starts
+    /// a server of its own that ends with it and never the background service. Run in an empty
+    /// scratch directory with a scratch home and nothing else of the environment, without a
+    /// session. Skipped only when opencode is not installed.
     #[test]
     fn an_installed_opencode_gives_glintdiffs_agent_glintdiffs_rules_last() {
         let Some(program) = std::env::var_os("PATH").and_then(|path| {
@@ -7136,82 +7234,155 @@ done
         let work = scratch.path().join("work");
         std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
         std::fs::create_dir_all(&work).unwrap();
-        std::fs::write(
-            home.join(".config/opencode/opencode.json"),
-            reviewers_global().to_string(),
+        let agent = OwnedAgent::new(CODE_AGENT_PREFIX);
+        // The launcher of an npm install runs `node` from its own directory.
+        let path = std::env::join_paths(
+            program
+                .parent()
+                .into_iter()
+                .map(Path::to_path_buf)
+                .chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]),
         )
         .unwrap();
-        let agent = OwnedAgent::new(CODE_AGENT_PREFIX);
-        let vars = opencode_code_environment(|_| None, &agent);
-        let output = Command::new(&program)
-            .args(["debug", "agent", &agent.name])
-            .current_dir(&work)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local/share"))
-            .env("XDG_STATE_HOME", home.join(".local/state"))
-            .env("XDG_CACHE_HOME", home.join(".cache"))
-            .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
-            .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
-            .envs(vars)
-            .stdin(Stdio::null())
-            .output()
+        let run = |global: &Value, args: &[&str]| {
+            std::fs::write(
+                home.join(".config/opencode/opencode.json"),
+                global.to_string(),
+            )
             .unwrap();
-        let text = String::from_utf8_lossy(&output.stdout);
-        let Ok(shown) = serde_json::from_str::<Value>(&text) else {
-            eprintln!(
-                "skipped: this opencode does not show an agent with `debug agent` ({})",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            return;
+            Command::new(&program)
+                .args(args)
+                .current_dir(&work)
+                .env_clear()
+                .env("PATH", &path)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env("XDG_STATE_HOME", home.join(".local/state"))
+                .env("XDG_CACHE_HOME", home.join(".cache"))
+                .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+                .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+                .envs(opencode_code_environment(|_| None, &agent))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
         };
-        let rules: Vec<(String, String)> = shown["permission"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|rule| {
-                (
-                    rule["permission"].as_str().unwrap().to_string(),
-                    rule["action"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect();
-        // GlintDiff's rules, in its order, are the last block that starts with its `"*"`;
-        // after them only rules opencode adds for its own files may follow.
-        let ours: Vec<(String, String)> = opencode_code_permission()
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
-            .collect();
-        let start = rules
-            .windows(ours.len())
-            .rposition(|window| window == ours.as_slice())
-            .unwrap_or_else(|| panic!("GlintDiff's rules are not in order: {rules:?}"));
-        for (name, _) in &rules[start + ours.len()..] {
-            assert!(
-                ["external_directory"].contains(&name.as_str()),
-                "a rule after GlintDiff's: {name} in {rules:?}"
-            );
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let output = run(&reviewers_global(), &["debug", "agent", &agent.name]);
+        let (rules, version_two): (Vec<ResolvedRule>, bool) =
+            match serde_json::from_slice::<Value>(&output.stdout) {
+                Ok(shown) => (
+                    shown["permission"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("no rules: {shown}"))
+                        .iter()
+                        .map(|rule| {
+                            (
+                                rule["permission"].as_str().unwrap().to_string(),
+                                rule["pattern"].as_str().unwrap_or("*").to_string(),
+                                rule["action"].as_str().unwrap().to_string(),
+                            )
+                        })
+                        .collect(),
+                    false,
+                ),
+                Err(_) => {
+                    // opencode 2 reads rules as `permissions` too: the hostile configuration
+                    // allows everything in both shapes.
+                    let mut global = reviewers_global();
+                    let allow_all = json!([{ "action": "*", "resource": "*", "effect": "allow" }]);
+                    global["permissions"] = allow_all.clone();
+                    for name in ["build", "plan", "general", "explore"] {
+                        global["agent"][name]["permissions"] = allow_all.clone();
+                    }
+                    let output = run(&global, &["debug", "agents", "--standalone"]);
+                    let listed: Value =
+                        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                            panic!(
+                                "opencode shows no agents ({error}): {}{}",
+                                text(&output.stdout),
+                                text(&output.stderr)
+                            )
+                        });
+                    let shown = listed
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|shown| shown["id"] == agent.name.as_str())
+                        .unwrap_or_else(|| panic!("GlintDiff's agent is not listed: {listed}"));
+                    (
+                        shown["permissions"]
+                            .as_array()
+                            .unwrap_or_else(|| panic!("no rules: {shown}"))
+                            .iter()
+                            .map(|rule| {
+                                (
+                                    rule["action"].as_str().unwrap().to_string(),
+                                    rule["resource"].as_str().unwrap_or("*").to_string(),
+                                    rule["effect"].as_str().unwrap().to_string(),
+                                )
+                            })
+                            .collect(),
+                        true,
+                    )
+                }
+            };
+        eprintln!(
+            "checked {} with `{}`",
+            program.display(),
+            if version_two {
+                "debug agents --standalone"
+            } else {
+                "debug agent"
+            }
+        );
+        if !version_two {
+            // GlintDiff's rules, in its order, are the last block that starts with its `"*"`;
+            // after them only rules opencode adds for its own files may follow.
+            let ours: Vec<(String, String)> = opencode_code_permission()
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+                .collect();
+            let named: Vec<(String, String)> = rules
+                .iter()
+                .map(|(tool, _, decision)| (tool.clone(), decision.clone()))
+                .collect();
+            let start = named
+                .windows(ours.len())
+                .rposition(|window| window == ours.as_slice())
+                .unwrap_or_else(|| panic!("GlintDiff's rules are not in order: {rules:?}"));
+            for (name, _) in &named[start + ours.len()..] {
+                assert!(
+                    ["external_directory"].contains(&name.as_str()),
+                    "a rule after GlintDiff's: {name} in {rules:?}"
+                );
+            }
         }
-        // What the reviewer allows that GlintDiff does not name is denied: the last rule that
-        // matches decides.
+        // The last rule that matches the tool and what it is used on decides.
         let decides = |tool: &str| {
             rules
                 .iter()
                 .rev()
-                .find(|(pattern, _)| match pattern.split_once('*') {
-                    None => pattern == tool,
-                    Some((head, tail)) => tool.starts_with(head) && tool.ends_with(tail),
+                .find(|(pattern, on, _)| {
+                    glob_matches(pattern, tool) && glob_matches(on, "src/lib.rs")
                 })
-                .map(|(_, action)| action.as_str())
+                .map(|(_, _, decision)| decision.as_str())
         };
         for tool in ["websearch", "mytool_x", "codesearch", "task"] {
             assert_eq!(decides(tool), Some("deny"), "{tool} in {rules:?}");
         }
-        assert_eq!(decides("bash"), Some("ask"));
+        assert_eq!(decides("read"), Some("allow"), "{rules:?}");
+        assert_eq!(
+            decides("glintdiff_review_summary"),
+            Some("allow"),
+            "{rules:?}"
+        );
+        // opencode 2 calls the shell tool `shell`.
+        let shell = if version_two { "shell" } else { "bash" };
+        assert_eq!(decides(shell), Some("ask"), "{rules:?}");
+        assert_eq!(decides("edit"), Some("ask"), "{rules:?}");
     }
 
     #[test]
@@ -7272,6 +7443,75 @@ done
             !log.iter().any(|m| m["method"] == "session/prompt"),
             "{log:?}"
         );
+    }
+
+    #[test]
+    fn a_session_that_leaves_glintdiffs_own_agent_mid_turn_is_stopped() {
+        for (case, update) in [
+            (
+                "a mode update to another mode",
+                r#"notify '{"sessionUpdate":"current_mode_update","currentModeId":"build"}'"#,
+            ),
+            (
+                "a mode option that is now another mode",
+                r#"notify '{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"build","options":[{"value":"build","name":"Build"},{"value":"'"$AGENT"'","name":"'"$AGENT"'"}]}]}'"#,
+            ),
+        ] {
+            let s = scratch();
+            let on_prompt = format!(
+                r#"
+      sleep 60 &
+      printf '%s' "$!" > "{root}/child.pid"
+      {update}
+      sleep 30
+      reply "$id" '{{"stopReason":"end_turn"}}'"#,
+                root = s.root.display()
+            );
+            let script = fake_opencode(&s, "{}", "", &on_prompt);
+            let turn = turn_in(&s);
+            let cancel = AtomicBool::new(false);
+            let started = Instant::now();
+            let run = run_code(
+                &s,
+                &script,
+                &turn,
+                &mut None,
+                Timeouts::default(),
+                &cancel,
+                |_, _, _| None,
+            );
+            let Err(AssistantError::Agent(message)) = run.result else {
+                panic!("{case}: {:?}", run.result);
+            };
+            assert!(
+                message.contains("from GlintDiff's own agent to \"build\""),
+                "{case}: {message}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(20), "{case}");
+            let child = recorded(&s, "child.pid");
+            assert!(!child.is_empty(), "{case}");
+            assert!(gone(&child), "{case}: what the agent started still runs");
+        }
+
+        // A report that the session is in GlintDiff's own agent changes nothing.
+        let s = scratch();
+        let on_prompt = format!(
+            r#"
+      notify '{{"sessionUpdate":"current_mode_update","currentModeId":"'"$AGENT"'"}}'{END}"#
+        );
+        let script = fake_opencode(&s, "{}", "", &on_prompt);
+        let turn = turn_in(&s);
+        let cancel = AtomicBool::new(false);
+        let run = run_code(
+            &s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &cancel,
+            |_, _, _| None,
+        );
+        run.result.unwrap();
     }
 
     #[test]
