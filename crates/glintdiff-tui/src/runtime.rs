@@ -138,8 +138,6 @@ impl ReviewUi {
             seq: model.reload_seq,
             target,
         });
-        // The header's worktree badge is drawn from the first frame on: a local read.
-        worker.send(WorkerReq::ListWorktrees { seq: 0 });
 
         // Images are drawn only where the terminal has a graphics protocol.
         model.preview.graphics = GraphicsProtocol::detect();
@@ -815,12 +813,14 @@ fn event_loop(
             && w.is_dirty()
             && !model.dirty_banner
         {
-            if model.target.is_checked_out() {
-                let _ = update(model, Msg::WatcherDirty);
-            } else {
+            if glintdiff_core::pull_request::PullRequestKey::from_target(&model.target).is_some() {
                 // The working tree and the branches are not what a pull request review shows:
-                // their changes are nothing to reload for.
+                // their changes are nothing to reload for. A comparison with another
+                // worktree's branch is watched like any range read from the object database:
+                // its head can move.
                 w.clear();
+            } else {
+                let _ = update(model, Msg::WatcherDirty);
             }
         }
 
@@ -1223,10 +1223,6 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
             KeyCode::Char('b') if matches!(overlay, Overlay::CommentComposer { .. }) => {
                 Some(Msg::ComposerToggleBlocking)
             }
-            // The worktree switcher, beside the queue's `Q` and the mode switcher's `m`.
-            KeyCode::Char('w') if matches!(overlay, Overlay::None) => {
-                Some(Msg::OpenWorktreeSwitcher)
-            }
             _ => None,
         };
     }
@@ -1282,7 +1278,8 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         Overlay::SwitchReviewConfirm { .. } => {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Some(Msg::OverlayCancel),
-                KeyCode::Enter | KeyCode::Char('y') => Some(Msg::OverlayConfirm),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Char('y') => Some(Msg::DiscardReviewSwitch),
                 KeyCode::Tab | KeyCode::Left | KeyCode::Right => Some(Msg::OverlayTab),
                 _ => None,
             };

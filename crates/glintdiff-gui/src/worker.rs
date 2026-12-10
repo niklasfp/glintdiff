@@ -1351,6 +1351,11 @@ impl AppState {
                 }
                 // The stats the list came without, after the file: the rows in view first.
                 self.request_stats(FIRST_STATS_BATCH);
+                // The worktrees are local; they come after the first file and its stats so the
+                // badge never delays the diff. A later reload keeps the list it has.
+                if self.worktrees_seq == 0 {
+                    self.request_worktrees();
+                }
             }
             WorkerResp::StatsCompleted { seq, stats, error } => {
                 // In place, and only when the answer is for the list on screen: no row

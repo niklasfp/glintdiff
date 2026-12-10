@@ -337,6 +337,13 @@ impl AppState {
         self.start_probe(folder, Some(reference), true);
     }
 
+    /// A worktree of this repository is opened as its own working tree: the folder must still
+    /// be one, and the probe never walks up to a parent repository when its `.git` file is
+    /// gone (a worktree that was removed).
+    pub(crate) fn open_worktree_repository(&mut self, folder: PathBuf) {
+        self.start_probe(folder, None, true);
+    }
+
     /// Close Repository: the window goes back to the start page. The reviewer is asked first
     /// when text would be lost.
     pub fn close_repository(&mut self) {

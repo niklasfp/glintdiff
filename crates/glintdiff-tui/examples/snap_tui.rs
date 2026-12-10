@@ -211,6 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|pr| pr.base_ref())
                 .unwrap_or_default(),
             head,
+            name: None,
         },
         None => DiffTarget::BranchAndWorkingTree,
     };
@@ -386,6 +387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ],
                     discard_selected: false,
                     previous: None,
+                    queue_open: None,
                 };
             } else {
                 model.overlay = glintdiff_tui::Overlay::WorktreeSwitcher { selected: 1 };

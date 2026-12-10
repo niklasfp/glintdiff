@@ -1751,6 +1751,81 @@ impl AppConfig {
         self.gui_editor_command_with(file, line, env_editor.as_deref(), is_executable_in_path)
     }
 
+    /// Resolves a desktop-aware command + arguments to open a folder (a worktree's working
+    /// tree) in the user's editor. Unlike [`Self::gui_editor_command`] it names no line: some
+    /// editors refuse the `+<line>` a file at a line is opened with.
+    pub fn gui_editor_folder_command(&self, folder: &Path) -> (String, Vec<String>) {
+        let env_editor = std::env::var("VISUAL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("EDITOR")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        self.gui_editor_folder_command_with(folder, env_editor.as_deref(), is_executable_in_path)
+    }
+
+    /// The folder counterpart of [`Self::gui_editor_command_with`], for a test that fills in
+    /// the environment itself.
+    fn gui_editor_folder_command_with<F>(
+        &self,
+        folder: &Path,
+        env_editor: Option<&str>,
+        in_path: F,
+    ) -> (String, Vec<String>)
+    where
+        F: Fn(&str) -> bool,
+    {
+        let folder_str = folder.to_string_lossy().to_string();
+
+        if let Some(template) = self.editor.command.as_deref()
+            && !template.trim().is_empty()
+        {
+            let parts: Vec<String> = template
+                .split_whitespace()
+                .map(|part| part.replace("{path}", &folder_str).replace("{line}", ""))
+                .filter(|part| !part.is_empty())
+                .collect();
+            if let Some((cmd, args)) = parts.split_first() {
+                return (cmd.clone(), args.to_vec());
+            }
+        }
+
+        if let Some(editor) = env_editor
+            && !editor.trim().is_empty()
+        {
+            let mut parts = editor.split_whitespace();
+            let cmd = parts.next().unwrap_or("").to_string();
+            let extra: Vec<String> = parts.map(ToString::to_string).collect();
+            if !cmd.is_empty() {
+                let base = editor_basename(&cmd);
+                if is_terminal_editor(&base) {
+                    let mut term_args = extra;
+                    term_args.push(folder_str.clone());
+                    if let Some(wrapped) = wrap_in_desktop_terminal(&cmd, &term_args, &in_path) {
+                        return wrapped;
+                    }
+                } else {
+                    return format_editor_invocation(cmd, extra, &folder_str, None);
+                }
+            }
+        }
+
+        for candidate in ["zed", "cursor", "code", "code-insiders", "windsurf", "subl"] {
+            if in_path(candidate) {
+                return format_editor_invocation(
+                    candidate.to_string(),
+                    Vec::new(),
+                    &folder_str,
+                    None,
+                );
+            }
+        }
+
+        platform_fallback_editor(&folder_str)
+    }
+
     fn gui_editor_command_with<F>(
         &self,
         file: &Path,
@@ -1791,7 +1866,7 @@ impl AppConfig {
                         return wrapped;
                     }
                 } else {
-                    return format_editor_invocation(cmd, extra, &file_str, line);
+                    return format_editor_invocation(cmd, extra, &file_str, Some(line));
                 }
             }
         }
@@ -1802,7 +1877,7 @@ impl AppConfig {
                     candidate.to_string(),
                     Vec::new(),
                     &file_str,
-                    line,
+                    Some(line),
                 );
             }
         }
@@ -1840,24 +1915,23 @@ fn format_editor_invocation(
     cmd: String,
     mut args: Vec<String>,
     file_str: &str,
-    line: u32,
+    line: Option<u32>,
 ) -> (String, Vec<String>) {
     let base = editor_basename(&cmd);
-    match base.as_str() {
-        "code" | "code-insiders" | "cursor" | "windsurf" => {
+    match (base.as_str(), line) {
+        (_, None) => args.push(file_str.to_string()),
+        ("code" | "code-insiders" | "cursor" | "windsurf", Some(line)) => {
             args.push("--goto".to_string());
             args.push(format!("{file_str}:{line}"));
         }
-        "zed" | "subl" | "helix" | "hx" => {
+        ("zed" | "subl" | "helix" | "hx", Some(line)) => {
             args.push(format!("{file_str}:{line}"));
         }
-        "vim" | "nvim" | "vi" | "nano" | "emacs" | "emacsclient" => {
+        ("vim" | "nvim" | "vi" | "nano" | "emacs" | "emacsclient", Some(line)) => {
             args.push(format!("+{line}"));
             args.push(file_str.to_string());
         }
-        _ => {
-            args.push(file_str.to_string());
-        }
+        (_, Some(_)) => args.push(file_str.to_string()),
     }
     (cmd, args)
 }
@@ -2119,6 +2193,32 @@ bearer_token_env = "ATLASSIAN_MCP_TOKEN"
             |_| false,
         );
         assert_ne!(cmd, "nvim");
+    }
+
+    #[test]
+    fn a_folder_is_opened_without_a_line() {
+        let cfg = AppConfig::default();
+        let (cmd, args) =
+            cfg.gui_editor_folder_command_with(Path::new("/repos/linked"), None, |bin| {
+                bin == "code"
+            });
+        assert_eq!(cmd, "code");
+        assert_eq!(args, vec!["/repos/linked"]);
+
+        // A `$VISUAL` that is a GUI editor gets the folder, not `folder:1`.
+        let (cmd, args) =
+            cfg.gui_editor_folder_command_with(Path::new("/repos/linked"), Some("zed"), |_| false);
+        assert_eq!(cmd, "zed");
+        assert_eq!(args, vec!["/repos/linked"]);
+
+        // A configured template keeps its `{path}` and drops the line placeholder.
+        let mut with_template = AppConfig::default();
+        with_template.editor.command = Some("my-editor --folder {path} {line}".to_string());
+        let (cmd, args) =
+            with_template
+                .gui_editor_folder_command_with(Path::new("/repos/linked"), None, |_| false);
+        assert_eq!(cmd, "my-editor");
+        assert_eq!(args, vec!["--folder", "/repos/linked"]);
     }
 
     #[test]

@@ -6966,11 +6966,7 @@ fn a_late_answer_of_the_repository_before_changes_nothing() {
     assert!(state.is_listing_changes());
     assert!(state.entries.is_empty());
     assert!(state.focused.is_none() && state.pending_load().is_none());
-    assert_eq!(
-        state.outstanding_requests(),
-        2,
-        "its change list and its worktrees"
-    );
+    assert_eq!(state.outstanding_requests(), 1, "only its own change list");
 
     // Everything that arrives from here on is the other repository's.
     state.settle();
@@ -14861,11 +14857,7 @@ fn the_window_draws_before_the_change_list_and_stats_fill_in_place() {
     assert!(state.startup_error.is_none());
     assert!(state.is_listing_changes());
     assert!(state.entries.is_empty() && state.focused.is_none());
-    assert_eq!(
-        state.outstanding_requests(),
-        2,
-        "the change list and the worktrees"
-    );
+    assert_eq!(state.outstanding_requests(), 1);
     let mut rt = window_runtime(state);
     rt.poll = None;
     rt.frame(0.0);
@@ -14893,8 +14885,7 @@ fn the_window_draws_before_the_change_list_and_stats_fill_in_place() {
             .any(|t| t.starts_with('+') && t[1..].parse::<u32>().is_ok())
     );
 
-    // The worktrees, the file, then the stats. No row moves, appears or disappears.
-    assert!(rt.state.apply_next_answer(), "the worktrees");
+    // The file, then the stats, then the worktrees. No row moves, appears or disappears.
     rt.update(|s, _| assert!(s.apply_next_answer()));
     assert_eq!(focused_path(&rt.state), Some(PRICING));
     rt.update(|s, _| s.settle());
@@ -14961,14 +14952,14 @@ fn a_list_that_is_asked_for_again_gets_its_stats_again() {
     assert!(state.apply_next_answer(), "the change list");
     let pending = state.summary.pending_stats;
     assert!(pending > 0);
-    // The worktrees of this state are read in the same local pass.
-    assert!(state.apply_next_answer(), "the worktrees");
 
     // The review is listed again (a file was marked, say) while the stats of the first list
     // are on their way. They still belong to the list on screen and fill it in.
     state.refresh_entries();
     assert!(state.apply_next_answer(), "the first file");
     assert!(state.apply_next_answer(), "the stats of the first list");
+    // The worktrees come after both: the badge never delays the diff.
+    assert!(state.apply_next_answer(), "the worktrees");
     assert_eq!(state.summary.pending_stats, 0);
 
     // The new list arrives without stats again, and asks for them again.
@@ -16499,7 +16490,7 @@ fn focus_and_keys_before_the_change_list_has_arrived() {
         assert_eq!(cursor_line(&rt), None);
         assert!(rt.state.peek_snippet.is_none());
         assert!(rt.state.is_listing_changes(), "no key asked for anything");
-        assert_eq!(rt.state.outstanding_requests(), 2);
+        assert_eq!(rt.state.outstanding_requests(), 1);
         press(&mut rt, Key::Tab, plain());
     }
     assert_eq!(rt.state.focused_pane(), FocusPane::Files);
@@ -17527,6 +17518,7 @@ fn another_file_or_review_drops_the_selection() {
         s.set_target(DiffTarget::Range {
             base: "main".into(),
             head: "feat/rows".into(),
+            name: None,
         })
     });
     settle_frames(&mut rt);
@@ -18654,6 +18646,7 @@ fn another_review_forgets_the_thread_folds_and_the_filter() {
         s.set_target(DiffTarget::Range {
             base: "main".into(),
             head: "feat/rows".into(),
+            name: None,
         })
     });
     settle_frames(&mut rt);
@@ -22405,7 +22398,7 @@ fn the_worktree_scene_shows_the_switcher_with_branches_glances_and_broken_worktr
 }
 
 #[test]
-fn the_badge_shows_only_with_linked_worktrees_and_ctrl_w_or_the_palette_opens_the_switcher() {
+fn the_badge_shows_only_with_linked_worktrees_and_gw_or_the_palette_opens_the_switcher() {
     let fx = create_fixture();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
@@ -22421,6 +22414,15 @@ fn the_badge_shows_only_with_linked_worktrees_and_ctrl_w_or_the_palette_opens_th
         Some("wt:acme-platform")
     );
 
+    // `gw`, through the window's own key routing and `g` chord.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("w".into()), plain());
+    assert!(rt.state.worktree_ui.open);
+    assert!(rt.find(crate::worktree_ui::WORKTREE_DIALOG_KEY).is_some());
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.worktree_ui.open);
+
+    // `Ctrl-W` is not the binding any more.
     window_key(
         &mut rt,
         Key::Text("w".into()),
@@ -22429,9 +22431,6 @@ fn the_badge_shows_only_with_linked_worktrees_and_ctrl_w_or_the_palette_opens_th
             ..Default::default()
         },
     );
-    assert!(rt.state.worktree_ui.open);
-    assert!(rt.find(crate::worktree_ui::WORKTREE_DIALOG_KEY).is_some());
-    window_key(&mut rt, Key::Escape, Mods::default());
     assert!(!rt.state.worktree_ui.open);
 
     // The palette's entry opens it too.
@@ -22443,21 +22442,17 @@ fn the_badge_shows_only_with_linked_worktrees_and_ctrl_w_or_the_palette_opens_th
 fn switching_to_a_linked_worktree_opens_its_repository_in_place() {
     let fx = create_worktree_fixture();
     let linked = std::fs::canonicalize(fx._dir.path().join("linked")).unwrap();
-    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
     assert_eq!(rt.state.worktrees.len(), 2, "{:?}", rt.state.worktrees);
-    let index = rt
-        .state
-        .worktrees
-        .iter()
-        .position(|worktree| !worktree.is_main)
-        .expect("the linked worktree");
 
-    rt.update(|s, _| {
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = index;
-        s.switch_selected_worktree();
-    });
+    // `gw`, down to the linked worktree, `Enter`.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("w".into()), plain());
+    window_key(&mut rt, Key::Text("j".into()), plain());
+    window_key(&mut rt, Key::Text("k".into()), plain());
+    window_key(&mut rt, Key::Text("j".into()), plain());
+    window_key(&mut rt, Key::Enter, plain());
     settle(&mut rt);
     let workdir = rt
         .state
@@ -22476,33 +22471,95 @@ fn switching_to_a_linked_worktree_opens_its_repository_in_place() {
 }
 
 #[test]
-fn comparing_a_linked_worktree_sets_a_range_target_and_checks_nothing_out() {
+fn comparing_a_linked_worktree_shows_its_branch_in_a_review_of_its_own() {
     let fx = create_worktree_fixture();
-    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
-    let index = rt
+    let before = rt
         .state
-        .worktrees
-        .iter()
-        .position(|worktree| !worktree.is_main)
-        .expect("the linked worktree");
-    rt.update(|s, _| {
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = index;
-        s.compare_selected_worktree();
-    });
+        .workspace
+        .as_ref()
+        .map(|ws| ws.session.id)
+        .expect("a review is open");
+
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("w".into()), plain());
+    window_key(&mut rt, Key::Text("j".into()), plain());
+    window_key(&mut rt, Key::Text("c".into()), plain());
     settle(&mut rt);
     assert!(!rt.state.worktree_ui.open);
-    match &rt.state.config.target {
-        DiffTarget::Range { head, .. } => assert_eq!(head, "feat/linked"),
-        other => panic!("expected a range review, got {other:?}"),
-    }
+    let DiffTarget::Range { head, name, .. } = &rt.state.config.target else {
+        panic!("expected a range review, got {:?}", rt.state.config.target);
+    };
+    assert_eq!(head, "feat/linked");
+    assert_eq!(name.as_deref(), Some("feat/linked (worktree linked)"));
     assert!(!rt.state.config.target.is_checked_out());
+    let ws = rt.state.workspace.as_ref().expect("the comparison is open");
+    assert_eq!(ws.context.branch_name, "feat/linked (worktree linked)");
+    assert_ne!(ws.session.id, before, "a session of its own");
+    // What the review shows is the other branch, not the checked-out one.
+    assert_eq!(ws.context.head_oid, rt.state.worktrees[1].head_oid);
+}
+
+#[test]
+fn y_and_e_of_the_switcher_act_through_the_window() {
+    let fx = create_worktree_fixture();
+    let linked = fx._dir.path().join("linked");
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.app_config.editor.command = Some("glintdiff-no-such-editor {path}".to_string());
+    });
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("w".into()), plain());
+    window_key(&mut rt, Key::Text("j".into()), plain());
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .is_some_and(|said| said.starts_with("Copied ")),
+        "{:?}",
+        rt.state.status_message
+    );
+    window_key(&mut rt, Key::Text("e".into()), plain());
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .is_some_and(|said| said.starts_with("Failed to launch ")),
+        "{:?}",
+        rt.state.status_message
+    );
+    assert!(linked.is_dir());
+}
+
+#[test]
+fn a_listing_keeps_the_selection_by_worktree_id() {
+    let fx = create_fixture();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.worktrees = glintdiff_core::refs::sample_worktrees();
+        s.worktree_ui.open = true;
+        s.worktree_ui.selected = 2;
+        s.apply_worktrees(1, glintdiff_core::refs::sample_worktrees(), None);
+        assert_eq!(s.worktree_ui.selected, 2, "the cursor did not move");
+        // A listing that no longer holds that worktree falls back to the current one.
+        let mut fewer = glintdiff_core::refs::sample_worktrees();
+        fewer.remove(2);
+        s.apply_worktrees(2, fewer, None);
+        assert_eq!(
+            s.worktree_ui.selected, 0,
+            "the current worktree is the fallback"
+        );
+    });
 }
 
 #[test]
 fn switching_worktrees_asks_before_it_gives_up_a_comment_being_written() {
     let fx = create_worktree_fixture();
+    let repo = std::fs::canonicalize(&fx.config.repo_path).unwrap();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
     settle(&mut rt);
     let index = rt
@@ -22522,4 +22579,11 @@ fn switching_worktrees_asks_before_it_gives_up_a_comment_being_written() {
     assert!(rt.state.switch_awaits_answer());
     assert!(rt.state.composer_open);
     assert_eq!(rt.state.worktrees.len(), 2, "nothing was switched");
+    let workdir = rt
+        .state
+        .workspace
+        .as_ref()
+        .map(|ws| std::fs::canonicalize(ws.git.workdir()).unwrap())
+        .expect("a repository is open");
+    assert_eq!(workdir, repo, "the worktree on screen did not change");
 }

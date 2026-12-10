@@ -8200,13 +8200,16 @@ fn the_first_frame_comes_before_the_change_list_and_stats_fill_in_place() {
     assert!(!first.contains("calc.rs"));
 
     // The list arrives: rows with a mark where their line counts will be, the first file
-    // asked for, then the stats of the rows in view.
+    // asked for, then the stats of the rows in view, then the (local) worktrees.
     let effects = change_list_arrives(&mut model, &ws);
     assert!(!model.changes_loading);
     assert!(matches!(
-        &effects[..],
-        [Effect::RequestLoadFile { stat, .. }, Effect::RequestStats { stats, .. }]
-            if stat.path == "src/calc.rs" && stats.len() == model.entries.len()
+        &effects[..3],
+        [
+            Effect::RequestLoadFile { stat, .. },
+            Effect::RequestStats { stats, .. },
+            Effect::ListWorktrees { .. }
+        ] if stat.path == "src/calc.rs" && stats.len() == model.entries.len()
     ));
     assert_eq!(model.selected_path(), Some("src/calc.rs"));
     let listed = render_to_string(&mut model, 140, 30);
@@ -8236,7 +8239,10 @@ fn stats_of_another_list_are_dropped_and_a_failed_batch_is_not_asked_again() {
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
     let mut model = starting_model(&ws);
     let effects = change_list_arrives(&mut model, &ws);
-    let Some(Effect::RequestStats { seq, stats }) = effects.into_iter().last() else {
+    let Some(Effect::RequestStats { seq, stats }) = effects
+        .into_iter()
+        .find(|effect| matches!(effect, Effect::RequestStats { .. }))
+    else {
         panic!("the stats are asked for");
     };
     let mut done = stats.clone();
@@ -14316,6 +14322,38 @@ mod review_queue {
     }
 
     #[test]
+    fn a_confirmed_queue_open_is_not_asked_about_twice() {
+        let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
+        let _ = open(&mut model);
+        model.assistant.busy = true;
+        let elsewhere = PathBuf::from("/work/acme-app");
+        let key = row_key("acme/app", 412);
+        let _ = open_row(&mut model, &key, Some(elsewhere.clone()));
+        let _ = queue(&mut model, QueueMsg::ConfirmToggle);
+        let _ = queue(&mut model, QueueMsg::ConfirmAnswer);
+
+        let pr_key = PullRequestKey::new("origin", 412).unwrap();
+        let opened = OpenedPullRequest {
+            key: pr_key.clone(),
+            target: pr_key.target(),
+            pull_request: pull_request_info(),
+            head_oid: "0".repeat(40),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        let effects = update(&mut model, Msg::PullRequestOpened(Box::new(Ok(opened))));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::SwitchReview { repository: Some(path), .. }] if *path == elsewhere
+            ),
+            "the answer stands: {effects:?}"
+        );
+        assert_eq!(model.overlay, Overlay::None);
+        assert!(model.queue.opened.is_some(), "the row is marked opened");
+    }
+
+    #[test]
     fn a_row_without_a_clone_says_so_and_opens_nothing() {
         let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
         let _ = open(&mut model);
@@ -15681,7 +15719,7 @@ mod worktrees {
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use glintdiff_core::refs::sample_worktrees;
+    use glintdiff_core::refs::{WorktreeInfo, sample_worktrees};
     use glintdiff_tui::runtime::map_key;
 
     use super::*;
@@ -15693,12 +15731,41 @@ mod worktrees {
         (dir, model)
     }
 
-    fn ctrl_w(model: &AppModel) -> Option<Msg> {
-        map_key(
-            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+    /// The `gw` chord, as `map_key` delivers its two keys.
+    fn gw(model: &mut AppModel) -> Vec<Effect> {
+        let first = map_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
             model,
             10,
         )
+        .expect("g");
+        assert!(matches!(first, Msg::PressG), "{first:?}");
+        let _ = update(model, first);
+        let second = map_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+            model,
+            10,
+        )
+        .expect("w");
+        assert!(matches!(second, Msg::ToggleIgnoreWhitespace), "{second:?}");
+        update(model, second)
+    }
+
+    fn many_worktrees(count: usize) -> Vec<WorktreeInfo> {
+        let mut rows = sample_worktrees();
+        let template = rows[1].clone();
+        for index in 0..count {
+            let mut row = template.clone();
+            row.id = format!("wt-{index:02}");
+            row.name = if index == 40 {
+                "a-worktree-with-a-name-that-is-far-too-long-for-its-column".to_string()
+            } else {
+                format!("wt-{index:02}")
+            };
+            row.is_current = false;
+            rows.push(row);
+        }
+        rows
     }
 
     #[test]
@@ -15713,12 +15780,10 @@ mod worktrees {
     }
 
     #[test]
-    fn ctrl_w_or_a_click_on_the_badge_opens_the_switcher_and_lists_them_again() {
+    fn gw_or_a_click_on_the_badge_opens_the_switcher_and_keeps_the_cursor_it_had() {
         let (_dir, mut model) = model();
         model.worktrees = sample_worktrees();
-        assert!(matches!(ctrl_w(&model), Some(Msg::OpenWorktreeSwitcher)));
-
-        let effects = update(&mut model, Msg::OpenWorktreeSwitcher);
+        let effects = gw(&mut model);
         assert_eq!(
             effects,
             [Effect::ListWorktrees { seq: 1 }],
@@ -15729,7 +15794,10 @@ mod worktrees {
             Overlay::WorktreeSwitcher { selected: 0 }
         ));
 
-        // The answer puts the cursor on the worktree that is open.
+        // The reviewer moves the cursor before the answer arrives: it stays where it is, by
+        // worktree id, instead of snapping back to the current worktree.
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::MoveDown);
         let _ = update(
             &mut model,
             Msg::WorkerWorktrees {
@@ -15740,7 +15808,7 @@ mod worktrees {
         );
         assert!(matches!(
             model.overlay,
-            Overlay::WorktreeSwitcher { selected: 0 }
+            Overlay::WorktreeSwitcher { selected: 2 }
         ));
     }
 
@@ -15801,12 +15869,15 @@ mod worktrees {
         let [Effect::SwitchReview { target, .. }] = effects.as_slice() else {
             panic!("expected a switch, got {effects:?}");
         };
+        let DiffTarget::Range { base, head, name } = target else {
+            panic!("expected a range, got {target:?}");
+        };
+        assert_eq!(base, &model.context.base_ref);
+        assert_eq!(head, "feat/review-queue");
         assert_eq!(
-            target,
-            &DiffTarget::Range {
-                base: model.context.base_ref.clone(),
-                head: "feat/review-queue".to_string(),
-            }
+            name.as_deref(),
+            Some("feat/review-queue (worktree review-queue)"),
+            "a comparison has a session of its own"
         );
         assert!(
             !target.is_checked_out(),
@@ -15839,7 +15910,15 @@ mod worktrees {
         ));
         let effects = update(&mut model, Msg::OverlayConfirm);
         assert!(effects.is_empty(), "nothing switched yet: {effects:?}");
-        let effects = update(&mut model, Msg::OverlayChar('y'));
+        // `y` is the discard key of the question, through the same key map the runtime uses.
+        let discard = map_key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &model,
+            10,
+        )
+        .expect("y");
+        assert!(matches!(discard, Msg::DiscardReviewSwitch), "{discard:?}");
+        let effects = update(&mut model, discard);
         assert!(matches!(
             effects.as_slice(),
             [Effect::SwitchReview { repository: Some(path), .. }]
@@ -15854,6 +15933,7 @@ mod worktrees {
         model.target = DiffTarget::Range {
             base: model.context.base_ref.clone(),
             head: model.context.head_oid.clone().unwrap(),
+            name: None,
         };
         model.assistant.busy = true;
         let _ = update(&mut model, Msg::OpenModeSwitcher);
@@ -15883,6 +15963,75 @@ mod worktrees {
     }
 
     #[test]
+    fn a_click_on_the_questions_discard_hint_discards_and_switches() {
+        let (_dir, mut model) = model();
+        model.worktrees = sample_worktrees();
+        model.assistant.busy = true;
+        let _ = update(&mut model, Msg::OpenWorktreeSwitcher);
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        assert!(matches!(model.overlay, Overlay::SwitchReviewConfirm { .. }));
+
+        let screen = render_to_string(&mut model, 156, 36);
+        let (x, y) = cell_of(&screen, "y: discard and switch", None);
+        let effects = click(&mut model, (x, y));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SwitchReview { repository: Some(path), .. }]
+                if path == &PathBuf::from("/repos/review-queue")
+        ));
+        assert_eq!(model.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn the_switcher_scrolls_with_the_cursor_and_cuts_long_names() {
+        let (_dir, mut model) = model();
+        model.worktrees = many_worktrees(60);
+        // The five sample rows come first, then `wt-00` at index 5.
+        model.overlay = Overlay::WorktreeSwitcher { selected: 55 };
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(screen.contains("wt-50"), "{screen}");
+        assert!(!screen.contains("wt-00"), "{screen}");
+
+        // A name longer than its column is cut with an ellipsis, keeping the columns.
+        model.overlay = Overlay::WorktreeSwitcher { selected: 45 };
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(screen.contains("…"), "{screen}");
+        assert!(screen.contains("a-worktree-with-a"), "{screen}");
+        assert!(!screen.contains("far-too-long-for-its-column"), "{screen}");
+    }
+
+    #[test]
+    fn keeping_a_fetched_pull_request_restores_a_prompt_that_is_not_still_fetching() {
+        let (_dir, mut model) = model();
+        model.assistant.busy = true;
+        model.overlay = Overlay::OpenPullRequest {
+            input: "412".to_string(),
+            error: None,
+            fetching: Some("412".to_string()),
+            repository: None,
+            confirmed: false,
+        };
+        let key = PullRequestKey::new("origin", 412).unwrap();
+        let opened = OpenedPullRequest {
+            key: key.clone(),
+            target: key.target(),
+            pull_request: pull_request_info(),
+            head_oid: "0".repeat(40),
+            head_in_fork: false,
+            notices: Vec::new(),
+        };
+        let _ = update(&mut model, Msg::PullRequestOpened(Box::new(Ok(opened))));
+        assert!(matches!(model.overlay, Overlay::SwitchReviewConfirm { .. }));
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        match &model.overlay {
+            Overlay::OpenPullRequest { fetching, .. } => assert!(fetching.is_none()),
+            other => panic!("expected the prompt, got {other:?}"),
+        }
+        assert!(model.queue.opened.is_none(), "nothing was opened");
+    }
+
+    #[test]
     fn keeping_an_interrupted_comment_goes_back_to_it_with_its_text() {
         let (_dir, mut model) = model();
         let _ = update(&mut model, Msg::OpenCommentComposer);
@@ -15893,6 +16042,7 @@ mod worktrees {
         model.request_review_switch(
             DiffTarget::BranchAndWorkingTree,
             Some(PathBuf::from("/repos/review-queue")),
+            None,
             None,
             &mut effects,
         );

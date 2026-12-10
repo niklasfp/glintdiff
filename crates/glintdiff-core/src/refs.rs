@@ -57,17 +57,19 @@ pub struct WorktreeInfo {
 }
 
 impl WorktreeInfo {
-    /// The branch, or the detached commit as `detached @abcdef12`, or an unborn branch.
+    /// The branch, or `detached @abcdef12`, or `unborn` before the first commit.
     pub fn head_label(&self) -> String {
         match (&self.head_branch, &self.head_oid) {
-            (Some(branch), _) => branch.clone(),
+            (_, None) => "unborn".to_string(),
+            (Some(branch), Some(_)) => branch.clone(),
             (None, Some(oid)) => format!("detached @{}", short_oid(oid)),
-            (None, None) => "unborn".to_string(),
         }
     }
 
-    /// The revision a comparison reads: the branch, or the detached commit.
+    /// The revision a comparison reads: the branch, or the detached commit. `None` before the
+    /// first commit, which no range can name.
     pub fn compare_rev(&self) -> Option<String> {
+        self.head_oid.as_ref()?;
         self.head_branch.clone().or_else(|| self.head_oid.clone())
     }
 
@@ -87,6 +89,43 @@ impl WorktreeInfo {
 /// The first eight characters of a commit id, for a name that has to stay short.
 pub fn short_oid(oid: &str) -> &str {
     oid.get(..8).unwrap_or(oid)
+}
+
+/// The name a worktree's checked-out review goes by, which its glance is looked up by: its
+/// branch, `HEAD@abcdef12` when `HEAD` is detached, or `unborn` before the first commit.
+pub fn review_name(head_branch: Option<&str>, head_oid: Option<&str>) -> String {
+    match (head_branch, head_oid) {
+        (_, None) => "unborn".to_string(),
+        (Some(branch), Some(_)) => branch.to_string(),
+        (None, Some(oid)) => format!("HEAD@{}", short_oid(oid)),
+    }
+}
+
+/// The name a comparison with `worktree`'s branch goes by. It is a review of its own: the
+/// suffix keeps it out of the session the branch's checked-out review uses.
+pub fn comparison_name(worktree: &WorktreeInfo) -> String {
+    format!(
+        "{} (worktree {})",
+        review_name(
+            worktree.head_branch.as_deref(),
+            worktree.head_oid.as_deref()
+        ),
+        worktree.id
+    )
+}
+
+/// The range that compares `worktree`'s branch with `base`, read from the object database.
+/// `None` for a worktree that is already open or has no commit to compare.
+pub fn comparison_target(base: &str, worktree: &WorktreeInfo) -> Option<crate::git::DiffTarget> {
+    if worktree.is_current {
+        return None;
+    }
+    let head = worktree.compare_rev()?;
+    Some(crate::git::DiffTarget::Range {
+        base: base.to_string(),
+        head,
+        name: Some(comparison_name(worktree)),
+    })
 }
 
 /// The main worktree first, then every linked worktree by its private Git directory.
@@ -188,13 +227,7 @@ fn row(
         Ok(Some(name)) => Some(name.shorten().to_str_lossy().into_owned()),
         _ => None,
     };
-    let review_name = match &head_branch {
-        Some(branch) => branch.clone(),
-        None => match &head_oid {
-            Some(oid) => format!("HEAD@{}", short_oid(oid)),
-            None => "unborn".to_string(),
-        },
-    };
+    let review_name = review_name(head_branch.as_deref(), head_oid.as_deref());
     let glance = ReviewStore::glance(db_path, &review_name);
     let mut issue_keys: Vec<String> = Vec::new();
     if let Some(branch) = &head_branch {
@@ -477,6 +510,55 @@ mod tests {
         let gone = rows.iter().find(|r| !r.is_main).unwrap();
         assert!(gone.is_prunable);
         assert!(!gone.is_switchable());
+    }
+
+    #[test]
+    fn an_unborn_worktree_is_named_and_has_nothing_to_compare() {
+        let worktree = WorktreeInfo {
+            id: "fresh".to_string(),
+            name: "fresh".to_string(),
+            path: Some(PathBuf::from("/repos/fresh")),
+            is_main: false,
+            is_current: false,
+            head_branch: Some("feat/fresh".to_string()),
+            head_oid: None,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+            glance: None,
+            issue_keys: Vec::new(),
+        };
+        assert_eq!(worktree.head_label(), "unborn");
+        assert_eq!(worktree.compare_rev(), None);
+        assert!(!worktree.is_comparable());
+        assert!(comparison_target("main", &worktree).is_none());
+    }
+
+    #[test]
+    fn a_comparison_has_a_review_name_of_its_own() {
+        let rows = sample_worktrees();
+        let attached = &rows[1];
+        assert_eq!(
+            comparison_name(attached),
+            "feat/review-queue (worktree review-queue)"
+        );
+        let target = comparison_target("main", attached).unwrap();
+        assert_eq!(
+            target,
+            crate::git::DiffTarget::Range {
+                base: "main".to_string(),
+                head: "feat/review-queue".to_string(),
+                name: Some("feat/review-queue (worktree review-queue)".to_string()),
+            }
+        );
+        // Detached names its commit the way the glance looks it up.
+        let detached = &rows[4];
+        assert_eq!(
+            comparison_name(detached),
+            "HEAD@deadbeef (worktree old-experiment)"
+        );
+        // The worktree already open is no comparison.
+        assert!(comparison_target("main", &rows[0]).is_none());
     }
 
     #[test]

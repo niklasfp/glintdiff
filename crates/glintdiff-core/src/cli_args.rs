@@ -180,6 +180,7 @@ impl ReviewArgs {
                 target: DiffTarget::Range {
                     base,
                     head: head.clone(),
+                    name: None,
                 },
                 pr: None,
                 theme: self.theme.clone(),
@@ -426,6 +427,7 @@ pub mod conformance {
                 selects(DiffTarget::Range {
                     base: "refs/glintdiff/pr/origin/7/base".into(),
                     head: "refs/glintdiff/pr/origin/7/head".into(),
+                    name: None,
                 }),
             ),
             accept(
@@ -435,6 +437,7 @@ pub mod conformance {
                     ..selects(DiffTarget::Range {
                         base: String::new(),
                         head: "feature".into(),
+                        name: None,
                     })
                 },
             ),

@@ -262,11 +262,12 @@ fn resolve_review(
     target: &DiffTarget,
 ) -> Result<(RepoContext, ReviewSession)> {
     let context = match target {
-        DiffTarget::Range { base, head } => {
+        DiffTarget::Range { base, head, name } => {
             let key = PullRequestKey::from_head_ref(head);
-            let name = key
-                .as_ref()
-                .map_or_else(|| head.clone(), PullRequestKey::review_name);
+            let name = name.clone().unwrap_or_else(|| {
+                key.as_ref()
+                    .map_or_else(|| head.clone(), PullRequestKey::review_name)
+            });
             let existing = store.get_session_by_branch(&name)?;
             // The name of the base branch comes from the cached pull request.
             let base_name = match existing.as_ref() {

@@ -49,7 +49,15 @@ pub enum DiffTarget {
     /// `merge-base(base, head) -> head` between two revisions, read from the object database
     /// only: never `HEAD`, the index or the working tree. A pull request review uses it with
     /// the refs fetched under `refs/glintdiff/pr/` (see [`crate::pull_request`]).
-    Range { base: String, head: String },
+    Range {
+        base: String,
+        head: String,
+        /// The name the review goes by, when it is not the head itself: a comparison with
+        /// another worktree's branch has a session of its own, never the one the branch's
+        /// checked-out review uses ([`crate::refs::comparison_target`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
 }
 
 impl DiffTarget {
@@ -81,7 +89,7 @@ impl DiffTarget {
                 format!("Commit {}", rev.chars().take(8).collect::<String>())
             }
             Self::SinceLastReview => "Since Last Review Pass".to_string(),
-            Self::Range { base, head } => match PullRequestKey::from_head_ref(head) {
+            Self::Range { base, head, .. } => match PullRequestKey::from_head_ref(head) {
                 Some(pr) => format!("Pull Request #{}", pr.number()),
                 None => format!("{base}...{head}"),
             },
@@ -3311,6 +3319,7 @@ mod tests {
         let range = DiffTarget::Range {
             base: "main".to_string(),
             head: "feat/submodules".to_string(),
+            name: None,
         };
         let ranged = git_repo.list_changes(&range_ctx, &range, None).unwrap();
         assert_eq!(ranged, committed);

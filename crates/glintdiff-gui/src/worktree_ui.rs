@@ -1,18 +1,19 @@
 //! The Worktree Switcher of the desktop app: the main and linked worktrees of the repository,
 //! the badge in the toolbar that opens it, and what a row does.
 //!
-//! Switching is an ordinary repository switch ([`AppState::open_repository`]): it runs off the
-//! UI thread, asks before unsaved text is given up, and drops the review it leaves, with its
-//! worker, watcher and assistant turn. Comparing reads the other worktree's branch as a
-//! [`DiffTarget::Range`] from the object database: no checkout is touched.
+//! Switching is an ordinary repository switch ([`AppState::open_worktree_repository`], the
+//! exact-folder probe): it runs off the UI thread, asks before unsaved text is given up, and
+//! drops the review it leaves, with its worker, watcher and assistant turn. Comparing reads
+//! the other worktree's branch as a `DiffTarget::Range` from the object database: no checkout
+//! is touched, and the review is a session of its own.
 //!
 //! Discovery is in `glintdiff_core::refs` and comes from the worker; nothing here reads Git.
 
+use std::borrow::Cow;
 use std::process::{Command, Stdio};
 
-use glintdiff_core::git::DiffTarget;
 use glintdiff_core::refs::WorktreeInfo;
-use rune::{El, Key, KeyEvent, Tx, col, el, row, text};
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::AppState;
@@ -23,6 +24,15 @@ use crate::worker::WorkerReq;
 pub const WORKTREE_DIALOG_KEY: &str = "worktree-dialog";
 /// Rune key of the scrim that closes the card.
 pub const WORKTREE_SCRIM_KEY: &str = "worktree-scrim";
+/// The height one row of the switcher's list occupies, and how many of them are shown: the
+/// rows themselves are built by index for the part in view.
+const WORKTREE_ROW_HEIGHT: f32 = 52.0;
+const WORKTREE_VISIBLE_ROWS: usize = 8;
+
+/// Rune key of the row of `index` in the switcher's list.
+pub fn worktree_row_key(index: usize) -> String {
+    format!("worktree-row-{index}")
+}
 
 /// Whether the Worktree Switcher is open and which row its cursor rests on. Part of the
 /// state that belongs to the review on screen, so a switch starts over with it.
@@ -117,11 +127,12 @@ impl AppState {
             return;
         };
         self.worktree_ui.open = false;
-        self.open_repository(path);
+        self.open_worktree_repository(path);
     }
 
     /// Compares the branch of the worktree under the cursor with this review's base, read from
-    /// the object database: nothing is checked out.
+    /// the object database: nothing is checked out. The review is a session of its own, named
+    /// by `glintdiff_core::refs`, never the one the branch's checked-out review uses.
     pub fn compare_selected_worktree(&mut self) {
         let Some(worktree) = self.selected_worktree().cloned() else {
             return;
@@ -131,27 +142,35 @@ impl AppState {
                 Some("Pick another worktree to compare with this one.".to_string());
             return;
         }
-        let Some(head) = worktree.compare_rev() else {
-            self.status_message = Some(format!("{} has no commit to compare.", worktree.name));
-            return;
-        };
         let Some(workspace) = &self.workspace else {
             return;
         };
         let base = workspace.context.base_ref.clone();
+        let Some(target) = glintdiff_core::refs::comparison_target(&base, &worktree) else {
+            self.status_message = Some(format!("{} has no commit to compare.", worktree.name));
+            return;
+        };
         self.worktree_ui.open = false;
         self.status_message = Some(format!("Comparing {} with {base}.", worktree.head_label()));
-        self.set_target(DiffTarget::Range { base, head });
+        self.set_target(target);
     }
 
     /// Copies the working tree path of the worktree under the cursor.
-    pub fn copy_selected_worktree_path(&self, tx: &mut Tx) {
+    pub fn copy_selected_worktree_path(&mut self, tx: &mut Tx) {
         let Some(worktree) = self.selected_worktree() else {
             return;
         };
         match &worktree.path {
-            Some(path) => tx.copy(path.display().to_string()),
-            None => { /* Said in the card: the row has no path to copy. */ }
+            Some(path) => {
+                tx.copy(path.display().to_string());
+                self.status_message = Some(format!("Copied {}.", path.display()));
+            }
+            None => {
+                self.status_message = Some(format!(
+                    "{} has no working tree path to copy.",
+                    worktree.name
+                ));
+            }
         }
     }
 
@@ -163,7 +182,7 @@ impl AppState {
         else {
             return;
         };
-        let (cmd, args) = self.app_config.gui_editor_command(&path, 1);
+        let (cmd, args) = self.app_config.gui_editor_folder_command(&path);
         match Command::new(&cmd)
             .args(&args)
             .stdin(Stdio::null())
@@ -176,7 +195,9 @@ impl AppState {
         }
     }
 
-    /// Applies a listing from the worker, unless a newer one was asked for.
+    /// Applies a listing from the worker, unless a newer one was asked for. The cursor stays
+    /// on the worktree it was on, by id; only a listing without it falls back to the current
+    /// worktree.
     pub(crate) fn apply_worktrees(
         &mut self,
         seq: u64,
@@ -186,14 +207,21 @@ impl AppState {
         if seq < self.worktrees_seq {
             return;
         }
+        let keep = self
+            .worktrees
+            .get(self.worktree_ui.selected)
+            .map(|worktree| worktree.id.clone());
         self.worktrees_loading = false;
         self.worktrees = worktrees;
         self.worktrees_error = error;
         if self.worktree_ui.open {
-            self.worktree_ui.selected = self
-                .worktrees
-                .iter()
-                .position(|worktree| worktree.is_current)
+            self.worktree_ui.selected = keep
+                .and_then(|id| self.worktrees.iter().position(|worktree| worktree.id == id))
+                .or_else(|| {
+                    self.worktrees
+                        .iter()
+                        .position(|worktree| worktree.is_current)
+                })
                 .unwrap_or(0);
         }
     }
@@ -212,20 +240,20 @@ pub(crate) fn worktree_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool 
             true
         }
         Key::Down => {
-            s.move_worktree_cursor(1);
+            move_cursor(s, 1, tx);
             true
         }
         Key::Up => {
-            s.move_worktree_cursor(-1);
+            move_cursor(s, -1, tx);
             true
         }
         Key::Text(t) => match t.as_str() {
             "j" => {
-                s.move_worktree_cursor(1);
+                move_cursor(s, 1, tx);
                 true
             }
             "k" => {
-                s.move_worktree_cursor(-1);
+                move_cursor(s, -1, tx);
                 true
             }
             "c" => {
@@ -248,6 +276,12 @@ pub(crate) fn worktree_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool 
         },
         _ => false,
     }
+}
+
+/// Moves the switcher's cursor and brings its row into view; the rows are built by index.
+fn move_cursor(s: &mut AppState, delta: isize, tx: &mut Tx) {
+    s.move_worktree_cursor(delta);
+    tx.scroll_into_view(worktree_row_key(s.worktree_ui.selected));
 }
 
 /// The Worktree Switcher's scrim and card over the window.
@@ -284,7 +318,7 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
                 .font(theme.small(kit))
                 .color(theme.muted),
         );
-    let mut list = col().key("worktree-list").w_full().gap(2.0);
+    let mut list = col().key("worktree-list").w_full().gap(0.0);
     if s.worktrees.is_empty() {
         let message = if s.worktrees_loading {
             "Reading the worktrees…"
@@ -299,23 +333,55 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
                 .font(theme.small(kit))
                 .color(theme.muted),
         );
-    }
-    for (index, worktree) in s.worktrees.iter().enumerate() {
-        let selected = index == s.worktree_ui.selected;
-        let (details, glance) = worktree_details(worktree);
-        list = list.child(
-            worktree_row(
-                s,
-                theme,
-                kit,
-                worktree,
-                &details,
-                glance.as_deref(),
-                selected,
+    } else {
+        // Rows are built only for the part of the list in view; a repository can have a
+        // worktree per thread there is.
+        let row_theme = theme.clone();
+        let row_kit = kit.clone();
+        let rows = col()
+            .key("worktree-rows")
+            .w_full()
+            .gap(0.0)
+            .growth(crate::views::rows_land_at_once())
+            .virtual_rows(
+                s.worktrees.len(),
+                WORKTREE_ROW_HEIGHT,
+                |_st: &AppState, index| Cow::Owned(worktree_row_key(index)),
+                move |st: &AppState, index| {
+                    let selected = index == st.worktree_ui.selected;
+                    let Some(worktree) = st.worktrees.get(index) else {
+                        return el();
+                    };
+                    let (details, glance) = worktree_details(worktree);
+                    worktree_row(
+                        st,
+                        &row_theme,
+                        &row_kit,
+                        worktree,
+                        &details,
+                        glance.as_deref(),
+                        selected,
+                    )
+                    .on_press(move |st: &mut AppState| {
+                        if st.worktree_ui.selected == index {
+                            st.switch_selected_worktree();
+                        } else {
+                            st.worktree_ui.selected = index;
+                        }
+                    })
+                },
             )
-            .on_press(move |st: &mut AppState| {
-                st.worktree_ui.selected = index;
-            }),
+            .virtual_rows_version((s.worktrees_seq, s.worktree_ui.selected, s.worktrees.len()));
+        list = list.child(
+            kit.scroll_bar(
+                col()
+                    .key("worktree-scroll")
+                    .w_full()
+                    .h(WORKTREE_ROW_HEIGHT * s.worktrees.len().min(WORKTREE_VISIBLE_ROWS) as f32)
+                    .clip_rounded(5.0)
+                    .scroll(ScrollSpec::default())
+                    .child(rows),
+            ),
         );
     }
 
@@ -328,6 +394,16 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
                 .color(theme.muted),
         )
         .child(el().grow(1.0))
+        .child(
+            row()
+                .key("worktree-compare-selected")
+                .px(10.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(theme.panel)
+                .on_press(|st: &mut AppState| st.compare_selected_worktree())
+                .child(text("Compare").font(theme.small(kit)).color(theme.muted)),
+        )
         .child(
             row()
                 .key("worktree-switch-selected")
@@ -417,7 +493,7 @@ fn worktree_row(
         .fill(theme.panel)
         .cursor(rune::Cursor::Pointer);
     if selected {
-        line = line.border_sides([2.0, 0.0, 0.0, 0.0], theme.accent);
+        line = line.border_sides([0.0, 0.0, 0.0, 2.0], theme.accent);
     }
     let mut line = line
         .child(text(name).font(theme.ui_semibold(kit)).color(theme.ink))

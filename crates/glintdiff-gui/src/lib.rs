@@ -94,7 +94,7 @@ use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
 const G_CHORD_HINT: &str =
-    "g... (g: top, d: go to definition, t / T: next / previous side panel tab)";
+    "g... (g: top, d: go to definition, t / T: next / previous side panel tab, w: worktrees)";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -962,7 +962,6 @@ impl AppState {
         self.start_worker();
         self.list_changes_at_start();
         self.remember_open_repository();
-        self.request_worktrees();
     }
 
     /// Attaches a repository that was already opened (along with its watcher, assistant
@@ -977,7 +976,6 @@ impl AppState {
         self.no_repository = false;
         self.start_worker();
         self.list_changes_at_start();
-        self.request_worktrees();
         if let Some(result) = opened.recent {
             self.apply_recent_record(result);
         }
@@ -1616,11 +1614,11 @@ impl AppState {
         if self.config.target.is_checked_out() {
             return false;
         }
-        self.status_message = Some(
-            "No editor in a pull request review: the files on disk are the checked-out branch, \
-             not the reviewed commit."
-                .to_string(),
-        );
+        let noun = glintdiff_core::pull_request::review_noun(&self.config.target);
+        self.status_message = Some(format!(
+            "No editor in a {noun} review: the files on disk are the checked-out branch, not \
+             the reviewed commit."
+        ));
         true
     }
 
@@ -2335,7 +2333,7 @@ impl AppState {
                 ),
                 (
                     "Switch Worktree…",
-                    Some("Ctrl-W"),
+                    Some("gw"),
                     PaletteAction::SwitchWorktree,
                 ),
             ]);
@@ -2654,9 +2652,12 @@ impl AppState {
             && w.is_dirty()
             && !self.dirty_banner
         {
-            if !self.config.target.is_checked_out() {
+            if glintdiff_core::pull_request::PullRequestKey::from_target(&self.config.target)
+                .is_some()
+            {
                 // The working tree and the branches are not what a pull request review shows:
-                // their changes are nothing to reload for.
+                // their changes are nothing to reload for. A comparison with another
+                // worktree's branch is watched like any range read from the object database.
                 w.clear();
                 return false;
             }
@@ -3402,15 +3403,9 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         s.jump_forward(Some(tx));
         return true;
     }
-    // Ctrl-W opens the Worktree Switcher. `⌘W` is the window's own close.
-    if chord_char == Some('w') && e.mods.ctrl && !e.mods.logo {
-        s.pending_g = false;
-        s.open_worktree_switcher();
-        return true;
-    }
 
     // Two-key `g` chord (`gd` -> go to definition, `gg` -> the top of the focused pane,
-    // `gt` / `gT` -> the next / previous side panel tab).
+    // `gt` / `gT` -> the next / previous side panel tab, `gw` -> the Worktree Switcher).
     if let Key::Text(t) = &e.key
         && !cmd
     {
@@ -3427,6 +3422,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         if t == "d" && s.pending_g {
             s.end_g_chord();
             s.code_nav_at_cursor_key(false, tx);
+            return true;
+        }
+        if t == "w" && s.pending_g {
+            s.end_g_chord();
+            s.open_worktree_switcher();
             return true;
         }
         if (t == "t" || t == "T") && s.pending_g {

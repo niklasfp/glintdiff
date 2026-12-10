@@ -32,7 +32,7 @@ use glintdiff_core::providers::{
     SyncReport, build_publish_request_from_comments,
 };
 use glintdiff_core::pull_request::{
-    OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_title,
+    OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_noun, review_title,
 };
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::refs::WorktreeInfo;
@@ -492,6 +492,9 @@ pub enum Overlay {
         /// The other repository the pull request is fetched in, when it was opened from the
         /// Review Queue: the review that opens is of that repository.
         repository: Option<PathBuf>,
+        /// The reviewer already agreed to give up unsaved text before the Review Queue
+        /// opened this row: the answer is not asked twice when the fetch finishes.
+        confirmed: bool,
     },
     /// The Review Queue (`Q`). Its state is [`AppModel::queue`], which outlives the overlay.
     ReviewQueue,
@@ -512,6 +515,9 @@ pub enum Overlay {
         /// The dialog that was open when the switch was asked for, if any: "Keep editing" goes
         /// back to it, so the text it holds is never lost by the question itself.
         previous: Option<Box<Overlay>>,
+        /// The Review Queue row this switch finishes opening, when it came from there: the row
+        /// is remembered as opened only once the review is actually shown.
+        queue_open: Option<PullRequestKey>,
     },
     /// The report of a crash of an earlier run (`!`), scrolled by `scroll` lines.
     CrashReport {
@@ -2496,35 +2502,23 @@ impl AppModel {
         Some(format!("wt:{}", current.name))
     }
 
-    /// The name a comparison review of `worktree` goes by: its branch (or detached commit) and
-    /// the worktree's id, so it is a review of its own and never mixes with the branch's
-    /// checked-out review.
-    pub fn worktree_review_name(worktree: &WorktreeInfo) -> String {
-        format!("{} ({})", worktree.head_label(), worktree.id)
-    }
-
-    /// The range that compares `worktree`'s head with this review's base, read from the object
-    /// database: nothing is checked out.
-    pub fn worktree_compare_target(&self, worktree: &WorktreeInfo) -> Option<DiffTarget> {
-        let head = worktree.compare_rev()?;
-        Some(DiffTarget::Range {
-            base: self.context.base_ref.clone(),
-            head,
-        })
-    }
-
     /// Leaves this review for `target`, unless text would be lost: then the question comes
     /// first and the switch is what "Discard and switch" pushes. Every switch of review goes
-    /// through here, so no path drops a draft without asking.
+    /// through here, so no path drops a draft without asking. `queue_open` names the Review
+    /// Queue row the switch finishes opening, when it came from there.
     pub fn request_review_switch(
         &mut self,
         target: DiffTarget,
         repository: Option<PathBuf>,
         notice: Option<String>,
+        queue_open: Option<PullRequestKey>,
         effects: &mut Vec<Effect>,
     ) {
         let drafts = self.unsaved_drafts();
         if drafts.is_empty() {
+            if let Some(key) = &queue_open {
+                self.queue.finish_open(key);
+            }
             self.overlay = Overlay::None;
             effects.push(Effect::SwitchReview {
                 target,
@@ -2545,6 +2539,7 @@ impl AppModel {
                 drafts,
                 discard_selected: false,
                 previous,
+                queue_open,
             };
         }
     }
@@ -3000,7 +2995,7 @@ pub enum Msg {
     OpenPullRequestPrompt,
     /// Show the Review Queue (`Q`).
     OpenReviewQueue,
-    /// Show the Worktree Switcher (`Ctrl-W`), listing the repository's worktrees.
+    /// Show the Worktree Switcher (`gw`), listing the repository's worktrees.
     OpenWorktreeSwitcher,
     /// Compare with the branch of the worktree under the switcher's cursor (`c`): a range
     /// review read from the object database, without checking it out.
@@ -3164,14 +3159,6 @@ fn next_in_queue_view(model: &AppModel) -> Option<&str> {
 }
 
 /// What a review that is not the checked-out branch is called in a sentence.
-fn review_noun(target: &DiffTarget) -> &'static str {
-    if PullRequestKey::from_target(target).is_some() {
-        "pull request"
-    } else {
-        "revision range"
-    }
-}
-
 /// The choices of the mode switcher (`m`).
 ///
 /// For the checked-out branch: its diff modes and its commits. In a pull request review: the
@@ -3297,22 +3284,41 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     let Overlay::OpenPullRequest {
                         fetching: Some(_),
                         repository,
+                        confirmed,
                         ..
                     } = &model.overlay
                     else {
                         return effects;
                     };
                     let repository = repository.clone();
+                    let confirmed = *confirmed;
                     let notice = opened.summary();
-                    model.queue.finish_open(&opened.key);
-                    // The fetched pull request replaces the review: the reviewer is asked first
-                    // when text would be lost, as before another repository is opened.
-                    model.request_review_switch(
-                        opened.target,
-                        repository,
-                        Some(notice),
-                        &mut effects,
-                    );
+                    // A prompt that is kept returns ready for another try, not stuck on a
+                    // fetch that has already finished.
+                    if let Overlay::OpenPullRequest { fetching, .. } = &mut model.overlay {
+                        *fetching = None;
+                    }
+                    if confirmed {
+                        // The queue asked before its fetch; the answer stands.
+                        model.queue.finish_open(&opened.key);
+                        model.overlay = Overlay::None;
+                        effects.push(Effect::SwitchReview {
+                            target: opened.target,
+                            notice: Some(notice),
+                            repository,
+                        });
+                    } else {
+                        // The fetched pull request replaces the review: the reviewer is asked
+                        // first when text would be lost, as before another repository is
+                        // opened. The queue row is marked opened once the review is shown.
+                        model.request_review_switch(
+                            opened.target,
+                            repository,
+                            Some(notice),
+                            Some(opened.key),
+                            &mut effects,
+                        );
+                    }
                 }
                 Err(message) => {
                     model.queue.cancel_open();
@@ -3417,6 +3423,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             // The stats the list came without, after the file: the rows in view first.
             effects.extend(model.request_stats(FIRST_STATS_BATCH));
+            // The worktrees are local, but they come after the first file and its stats: the
+            // badge does not delay the diff. A later reload keeps the list it has.
+            if model.worktrees_seq == 0 {
+                model.worktrees_seq = 1;
+                model.worktrees_loading = true;
+                effects.push(Effect::ListWorktrees { seq: 1 });
+            }
             return effects;
         }
         Msg::WorkerStatsCompleted { seq, stats, error } => {
@@ -3616,14 +3629,32 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             if seq < model.worktrees_seq {
                 return effects;
             }
+            // The cursor stays on the worktree it was on, by id: a listing that arrives after
+            // the reviewer moved it does not snap it back to the current one.
+            let keep = match &model.overlay {
+                Overlay::WorktreeSwitcher { selected } => model
+                    .worktrees
+                    .get(*selected)
+                    .map(|worktree| worktree.id.clone()),
+                _ => None,
+            };
             model.worktrees_loading = false;
             model.worktrees = worktrees;
             model.worktrees_error = error;
             if let Overlay::WorktreeSwitcher { selected } = &mut model.overlay {
-                *selected = model
-                    .worktrees
-                    .iter()
-                    .position(|worktree| worktree.is_current)
+                *selected = keep
+                    .and_then(|id| {
+                        model
+                            .worktrees
+                            .iter()
+                            .position(|worktree| worktree.id == id)
+                    })
+                    .or_else(|| {
+                        model
+                            .worktrees
+                            .iter()
+                            .position(|worktree| worktree.is_current)
+                    })
                     .unwrap_or(0);
             }
             return effects;
@@ -3733,7 +3764,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 model.pending_g = true;
                 model.status_message = Some(
-                    "g... (g: top, d: go to definition, t / T: next / previous side panel tab)"
+                    "g... (g: top, d: go to definition, t / T: next / previous side panel tab, w: worktrees)"
                         .to_string(),
                 );
                 return effects;
@@ -3746,6 +3777,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 return effects;
             }
+        }
+        Msg::ToggleIgnoreWhitespace if model.pending_g => {
+            model.pending_g = false;
+            Msg::OpenWorktreeSwitcher
         }
         Msg::CycleNavMode if model.pending_g => {
             model.pending_g = false;
@@ -4626,6 +4661,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 error: None,
                 fetching: None,
                 repository: None,
+                confirmed: false,
             };
         }
         Msg::OpenReviewQueue => {
@@ -4962,6 +4998,7 @@ fn open_queue_row(
         error: None,
         fetching: Some(reference.to_string()),
         repository: repository.clone(),
+        confirmed: confirmed && elsewhere,
     };
     effects.push(Effect::OpenPullRequest {
         reference,
@@ -5011,7 +5048,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.overlay = Overlay::None;
                     if target.range_head() != model.target.range_head() {
                         // Another review, with its own session, comments and conversation.
-                        model.request_review_switch(target, None, None, &mut effects);
+                        model.request_review_switch(target, None, None, None, &mut effects);
                     } else {
                         model.target = target;
                         model.reload_seq += 1;
@@ -5044,6 +5081,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             DiffTarget::BranchAndWorkingTree,
                             Some(path),
                             Some(format!("Switched to worktree {}.", worktree.name)),
+                            None,
                             &mut effects,
                         );
                     }
@@ -5071,7 +5109,10 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     .get(*selected)
                     .filter(|worktree| worktree.is_comparable())
                     .and_then(|worktree| {
-                        let target = model.worktree_compare_target(worktree)?;
+                        let target = glintdiff_core::refs::comparison_target(
+                            &model.context.base_ref,
+                            worktree,
+                        )?;
                         Some((worktree.clone(), target))
                     });
                 match target {
@@ -5083,6 +5124,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             worktree.head_label(),
                             model.context.base_ref
                         )),
+                        None,
                         &mut effects,
                     ),
                     None => {
@@ -5112,19 +5154,26 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             notice,
             discard_selected,
             previous,
+            queue_open,
             ..
         } => match msg {
             Msg::OverlayCancel | Msg::Quit => {
-                // Back to the dialog the question interrupted, with its text.
+                // Back to the dialog the question interrupted, with its text. A Review Queue
+                // row that was not opened stays waiting, not recorded as opened.
+                model.queue.cancel_open();
                 model.overlay = previous.take().map_or(Overlay::None, |dialog| *dialog);
             }
             Msg::OverlayTab | Msg::MoveLeft | Msg::MoveRight => {
                 *discard_selected = !*discard_selected;
             }
-            Msg::OverlayChar('y') | Msg::DiscardReviewSwitch => {
+            Msg::OverlayChar(_) => {}
+            Msg::DiscardReviewSwitch => {
                 let target = target.clone();
                 let repository = repository.clone();
                 let notice = notice.clone();
+                if let Some(key) = queue_open.take() {
+                    model.queue.finish_open(&key);
+                }
                 previous.take();
                 model.overlay = Overlay::None;
                 effects.push(Effect::SwitchReview {
@@ -5133,12 +5182,14 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     repository,
                 });
             }
-            Msg::OverlayChar(_) => {}
             Msg::OverlayConfirm | Msg::SelectOrActivate => {
                 let target = target.clone();
                 let repository = repository.clone();
                 let notice = notice.clone();
                 if *discard_selected {
+                    if let Some(key) = queue_open.take() {
+                        model.queue.finish_open(&key);
+                    }
                     previous.take();
                     model.overlay = Overlay::None;
                     effects.push(Effect::SwitchReview {
@@ -5147,6 +5198,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         repository,
                     });
                 } else {
+                    model.queue.cancel_open();
                     model.overlay = previous.take().map_or(Overlay::None, |dialog| *dialog);
                     model.status_message = Some(
                         "The switch was not made: what you were writing is still here.".to_string(),
@@ -5794,6 +5846,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             error,
             fetching,
             repository,
+            ..
         } => {
             if fetching.is_some() {
                 // Nothing to type while it is being fetched; Esc stops it.

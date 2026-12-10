@@ -79,7 +79,7 @@ pub enum Action {
     ToggleFiles,
     /// `i`, from the header.
     ToggleSidePanel,
-    /// `Ctrl-W`, from the header's worktree badge: the Worktree Switcher.
+    /// `gw`, from the header's worktree badge: the Worktree Switcher.
     OpenWorktrees,
     /// "Discard and switch" in the question before a switch of review.
     DiscardSwitch,

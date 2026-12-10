@@ -497,6 +497,7 @@ impl PullRequestKey {
         DiffTarget::Range {
             base: self.base_ref(),
             head: self.head_ref(),
+            name: None,
         }
     }
 
@@ -544,6 +545,16 @@ pub fn review_phrase(ctx: &RepoContext) -> String {
     match PullRequestKey::from_review_name(&ctx.branch_name) {
         Some(key) => format!("pull request #{}", key.number()),
         None => format!("branch `{}`", ctx.branch_name),
+    }
+}
+
+/// What a diff target reviews, for a sentence: a pull request, or a revision range (a fetched
+/// commit, a comparison with another worktree's branch).
+pub fn review_noun(target: &DiffTarget) -> &'static str {
+    if PullRequestKey::from_target(target).is_some() {
+        "pull request"
+    } else {
+        "revision range"
     }
 }
 
@@ -1727,7 +1738,8 @@ mod tests {
         assert_eq!(
             PullRequestKey::from_target(&DiffTarget::Range {
                 base: "main".into(),
-                head: "feature".into()
+                head: "feature".into(),
+                name: None,
             }),
             None
         );
