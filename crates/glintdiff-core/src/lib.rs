@@ -9,6 +9,7 @@ pub mod assistant_setup;
 pub mod ast;
 pub mod autolink_settings;
 pub mod autolinks;
+pub mod blame;
 pub mod classify;
 #[cfg(feature = "cli")]
 pub mod cli_args;
@@ -839,6 +840,43 @@ impl ReviewWorkspace {
         Ok(crate::workspace_view::SourceDiffGutter::compute(
             &stat.path, &diff, &comments,
         ))
+    }
+
+    /// Blames `request` for the file in the pane: which commit last changed each line of the
+    /// range, with the working tree's uncommitted edits overlaid. `now` is the clock the age
+    /// buckets are judged by, so a frame reads none.
+    pub fn blame_file(
+        &self,
+        request: &crate::blame::BlameRequest,
+        now: i64,
+    ) -> Result<crate::blame::BlameFile> {
+        crate::blame::blame_file(&self.git, &self.context, &self.target, request, now)
+    }
+
+    /// Reads a read-only source file as it is at `rev`, never the working tree: the Source
+    /// view of an older version, which "Blame parent commit" shows. Comments belong to the
+    /// file in the review, so this view has none.
+    pub fn load_source_file_at_rev(
+        &self,
+        path: &str,
+        rev: &str,
+        allow_large: bool,
+    ) -> Result<SourceFileView> {
+        let blob = self.git.read_repo_file_at_rev(path, rev, allow_large)?;
+        let symbols = if blob.is_binary || blob.truncated {
+            Vec::new()
+        } else {
+            extract_symbols(path, &blob.text)
+        };
+        let cut = blob.truncated && blob.bytes.is_none();
+        let preview = inspect_blob(path, blob.bytes.as_deref(), blob.size, cut);
+        Ok(SourceFileView {
+            preview,
+            path: path.to_string(),
+            blob,
+            symbols,
+            comments: Vec::new(),
+        })
     }
 
     /// Lazily loads a read-only source file view (full text, full-file AST symbol outline, and

@@ -518,8 +518,25 @@ impl AppState {
             Move::Right if self.inspector_open => {
                 return self.focus_pane(FocusPane::Inspector, tx);
             }
-            // Nothing in the pane is activated from the keyboard: a line has no action of
-            // its own, and the gap rows are expanded with `E`.
+            // A line has no action of its own, except with the blame gutter showing: Enter
+            // opens the commit that last changed the cursor line.
+            Move::Activate
+                if self.view() == crate::WorkspaceView::Repo
+                    && self.main_view_mode == crate::MainViewMode::Source
+                    && self.history.inspector.is_none()
+                    && self.blame.shown
+                    && self
+                        .blame
+                        .file
+                        .as_ref()
+                        .and_then(|file| file.at(self.cursor_line_in_pane()))
+                        .is_some_and(|blamed| blamed.commit.is_some()) =>
+            {
+                self.blame_open_commit();
+                return;
+            }
+            // Nothing else in the pane is activated from the keyboard: a line has no action
+            // of its own, and the gap rows are expanded with `E`.
             Move::Left | Move::Right | Move::Activate => return,
             _ => {}
         }

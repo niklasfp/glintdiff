@@ -1670,6 +1670,32 @@ fn render_source_pane(
                 .child(text("Diff").font(theme.small(kit)).color(theme.accent)),
         );
     }
+    if s.view() == WorkspaceView::Repo {
+        let (label, color, fill) = if s.blame.shown {
+            ("Blame on", theme.on_accent, theme.accent)
+        } else {
+            ("Blame", theme.ink, theme.bar)
+        };
+        let mut button = row()
+            .key("btn-source-blame")
+            .px(8.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(fill)
+            .border(1.0, theme.border_subtle)
+            .cursor(Cursor::Pointer)
+            .help(if s.blame.shown {
+                "Hide the blame gutter (B)"
+            } else {
+                "Show who last changed each line (B)"
+            })
+            .on_press(|st: &mut AppState| st.toggle_blame())
+            .child(text(label).font(theme.small(kit)).color(color));
+        if !s.blame.shown {
+            button = button.fill(theme.bar);
+        }
+        header = header.child(button);
+    }
     header = header.children(crate::preview::toggle_button(s, theme, kit));
 
     if s.config.target.is_checked_out() {
@@ -1739,8 +1765,22 @@ fn render_source_pane(
                 .growth(rows_land_at_once())
                 .virtual_rows(
                     lines.len(),
-                    // The pane's padding and the row's, the line number and the gap.
-                    code_row_height(s, theme, (46.0, 5.0, 0.0), 1.0),
+                    // The pane's padding and the row's, the line number and the gap, and the
+                    // blame column when it shows.
+                    code_row_height(
+                        s,
+                        theme,
+                        (
+                            46.0 + if s.blame.shown {
+                                blame_column_width(s, theme)
+                            } else {
+                                0.0
+                            },
+                            5.0,
+                            0.0,
+                        ),
+                        1.0,
+                    ),
                     move |st: &AppState, index| {
                         if index < keys.len() {
                             Cow::Owned(st.source_line_key(index as u32 + 1))
@@ -1760,7 +1800,7 @@ fn render_source_pane(
         );
     }
 
-    let pane = col()
+    let mut pane = col()
         .key(MAIN_PANE_KEY)
         .grow(1.0)
         .min_w(0.0)
@@ -1781,6 +1821,9 @@ fn render_source_pane(
                 s,
             ))
         });
+    if let Some(strip) = blame_strip_el(s, theme, kit) {
+        pane = pane.child(strip);
+    }
     pane_region(pane, FocusPane::Diff, "Source", s, theme)
 }
 
@@ -2109,6 +2152,29 @@ fn hunk_card_slice(body: El, first: bool, last: bool, theme: &GuiTheme) -> El {
         .child(body)
 }
 
+/// The strip under the Source view naming the cursor line's commit, with its issue and pull
+/// request references linked. `None` when the gutter is off or the line's blame is not read.
+fn blame_strip_el(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    if s.view() != WorkspaceView::Repo || !s.blame.shown {
+        return None;
+    }
+    let text_value = s.blame_strip()?;
+    Some(
+        row()
+            .key("blame-strip")
+            .w_full()
+            .px(12.0)
+            .py(4.0)
+            .fill(theme.panel)
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+            .child(
+                crate::links_ui::linked_text(s, &text_value, theme)
+                    .truncate()
+                    .font(theme.mono_small(kit)),
+            ),
+    )
+}
+
 /// Row `index` of the Source view: line `index + 1` of the file.
 fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook) -> El {
     let Some(sv) = &s.source_view else {
@@ -2160,6 +2226,7 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
         line_row = line_row.fill(theme.cursor_bg);
     }
     let line_row = cursor.draw(line_row, s, theme);
+    let blame = blame_cell(s, line_no, theme, kit, stamp);
     let marker = (s.view() == WorkspaceView::Repo).then(|| {
         let mark = s
             .source_gutter
@@ -2213,6 +2280,9 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
     };
     // The row is the list's, under the list's key for it; the line keeps its own key inside.
     let mut row = line_row;
+    if let Some(blame) = blame {
+        row = row.child(blame);
+    }
     if let Some(marker) = marker {
         row = row.child(marker);
     }
@@ -2252,6 +2322,137 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
             ),
         ),
     )
+}
+
+/// How many characters of a commit's details the gutter beside a pane of `pane` pixels shows.
+/// A narrow pane shows the age bar alone; the strip under it still names the commit.
+fn blame_meta_chars(pane: f32) -> usize {
+    if pane >= 900.0 {
+        28
+    } else if pane >= 620.0 {
+        18
+    } else {
+        0
+    }
+}
+
+/// [`blame_meta_chars`] for the pane as it was laid out. Before the scroll area has reported
+/// its width, a row is taken to show the age bar alone, as `code_row_height` takes it to be one
+/// line.
+fn blame_meta_chars_for(s: &AppState) -> usize {
+    blame_meta_chars(s.preview.text_viewport_width())
+}
+
+/// The width in pixels of the blame column, for the wrap estimate of the source rows.
+fn blame_column_width(s: &AppState, theme: &GuiTheme) -> f32 {
+    let chars = blame_meta_chars_for(s);
+    if chars == 0 {
+        return 0.0;
+    }
+    let char_width = MONO_ADVANCE * theme.fonts.mono_small.size + theme.fonts.code_letter_spacing;
+    // The bar, a gap, the details and the row's gap.
+    char_width * (chars as f32 + 1.0) + 16.0
+}
+
+/// The blame cells at the start of a source line: the age bar and, where a run of one commit
+/// begins, its short id, author and age. Every line reserves the same width, so the code does
+/// not move as the reader scrolls. A press opens the commit.
+fn blame_cell(s: &AppState, line: u32, theme: &GuiTheme, kit: &Kit, stamp: u64) -> Option<El> {
+    if s.view() != WorkspaceView::Repo || !s.blame.shown {
+        return None;
+    }
+    let chars = blame_meta_chars_for(s);
+    let char_width = MONO_ADVANCE * theme.fonts.mono_small.size + theme.fonts.code_letter_spacing;
+    // While the lines are on their way the same column stays blank, with the same bar, gap
+    // and details width, so the code does not move when they arrive.
+    let blank = |chars: usize| {
+        let small = theme.mono_small(kit);
+        if chars == 0 {
+            return row()
+                .key(format!("blame-cell-{line}"))
+                .child(text(" ").font(small).w(char_width));
+        }
+        row()
+            .key(format!("blame-cell-{line}"))
+            .gap(6.0)
+            .center_y()
+            .child(text(" ").font(small).w(char_width))
+            .child(text(" ").font(small).w(char_width * chars as f32 + 2.0))
+    };
+    let Some(file) = s.blame.file.as_ref() else {
+        return Some(blank(chars));
+    };
+    let Some(blamed) = file.at(line) else {
+        return Some(blank(chars));
+    };
+    let color = theme.blame_color(blamed.age(), blamed.uncommitted);
+    let small = theme.mono_small(kit);
+    let bar = text("▌").font(small).color(color).w(char_width);
+    let oid = blamed
+        .commit
+        .as_ref()
+        .map(|commit| commit.oid.clone())
+        .filter(|_| !blamed.uncommitted);
+    let mut cell = row()
+        .key(format!("blame-cell-{line}"))
+        .gap(6.0)
+        .center_y()
+        .child(bar);
+    if chars > 0 {
+        let text_value = if file.starts_run(line) {
+            match &blamed.commit {
+                Some(commit) if chars >= 22 => format!(
+                    "{} {} · {}",
+                    commit.short_oid,
+                    commit.author_name,
+                    file.short_age_text(commit.authored_at)
+                ),
+                Some(commit) => format!(
+                    "{} · {}",
+                    commit.short_oid,
+                    file.short_age_text(commit.authored_at)
+                ),
+                None => "Not committed yet".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        let char_width =
+            MONO_ADVANCE * theme.fonts.mono_small.size + theme.fonts.code_letter_spacing;
+        let meta = text(cut_to(&text_value, chars))
+            .font(small)
+            .color(theme.muted)
+            .w(char_width * chars as f32 + 2.0);
+        cell = cell.child(meta);
+        if let Some(oid) = oid {
+            let press_oid = oid.clone();
+            cell = cell
+                .cursor(Cursor::Pointer)
+                .help("Open the commit that last changed this line (gb)")
+                .on_press(move |st: &mut AppState| {
+                    if st.main_rows_are(stamp) {
+                        st.blame_open_commit_for(&press_oid);
+                    }
+                });
+        }
+    } else if let Some(oid) = oid {
+        // The bar alone is the gutter when the pane has no room for details: it is the
+        // pressable way to the commit all the same.
+        cell = cell
+            .cursor(Cursor::Pointer)
+            .help("Open the commit that last changed this line (gb)")
+            .on_press(move |st: &mut AppState| {
+                if st.main_rows_are(stamp) {
+                    st.blame_open_commit_for(&oid);
+                }
+            });
+    }
+    Some(cell)
+}
+
+/// `text` cut to `width` characters.
+fn cut_to(text: &str, width: usize) -> String {
+    text.chars().take(width).collect()
 }
 
 fn render_expand_gap_row(
@@ -3040,27 +3241,43 @@ fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     action
                 });
             }
-            let value = match &info.commit {
-                Some(oid) => {
-                    let oid = oid.clone();
-                    crate::links_ui::linked_text(s, &info.value, theme)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(theme.small(kit))
-                        .color(theme.ink)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |st: &mut AppState| {
-                            st.file_info_cursor = index;
-                            st.open_commit(oid.clone());
-                        })
-                }
-                None => text(info.value.clone())
+            let value = if info.blame {
+                crate::links_ui::linked_text(s, &info.value, theme)
+                    .key("file-info-blame")
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate()
                     .font(theme.small(kit))
-                    .color(theme.ink),
+                    .color(theme.ink)
+                    .cursor(Cursor::Pointer)
+                    .help("Show who last changed each line (B)")
+                    .on_press(move |st: &mut AppState| {
+                        st.file_info_cursor = index;
+                        st.show_blame();
+                    })
+            } else {
+                match &info.commit {
+                    Some(oid) => {
+                        let oid = oid.clone();
+                        crate::links_ui::linked_text(s, &info.value, theme)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(theme.small(kit))
+                            .color(theme.ink)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |st: &mut AppState| {
+                                st.file_info_cursor = index;
+                                st.open_commit(oid.clone());
+                            })
+                    }
+                    None => text(info.value.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(theme.small(kit))
+                        .color(theme.ink),
+                }
             };
             let mut row = row()
                 .key(format!("file-info-row-{index}"))

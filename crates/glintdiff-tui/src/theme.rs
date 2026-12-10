@@ -396,6 +396,10 @@ pub struct TuiTheme {
     /// The outline of the card of a review thread from GitHub.
     pub github_border: Color,
     pub cursor_bg: Color,
+    /// The blame gutter's age bars, in the order of [`BlameAge::all`], and the one a line
+    /// that is not committed yet draws.
+    blame_colors: [Color; 5],
+    blame_uncommitted: Color,
 
     pub status_unreviewed: Color,
     pub status_reviewed: Color,
@@ -430,6 +434,19 @@ pub struct TuiTheme {
 }
 
 impl TuiTheme {
+    /// The colour of a blamed line's age bar: the age bucket's colour, or the working tree's
+    /// own for a line no commit has yet.
+    pub fn blame_color(&self, age: glintdiff_core::blame::BlameAge, uncommitted: bool) -> Color {
+        if uncommitted {
+            return self.blame_uncommitted;
+        }
+        let index = glintdiff_core::blame::BlameAge::all()
+            .iter()
+            .position(|bucket| *bucket == age)
+            .unwrap_or(0);
+        self.blame_colors[index]
+    }
+
     /// Builds a precomputed `TuiTheme` from a core `Theme` and terminal `ColorSupport`.
     pub fn from_core(theme: &Theme, support: ColorSupport) -> Self {
         let c = |rgb: Rgb| rgb_to_ratatui(rgb, support);
@@ -470,6 +487,9 @@ impl TuiTheme {
             comment_border: c(theme.diff.comment_border),
             github_border: c(theme.diff.github_border),
             cursor_bg: c(legible_cursor_bg(theme, support)),
+            blame_colors: glintdiff_core::blame::BlameAge::all()
+                .map(|age| c(theme.blame_color(age))),
+            blame_uncommitted: c(theme.blame.uncommitted),
 
             status_unreviewed: c(theme.status.unreviewed),
             status_reviewed: c(theme.status.reviewed),

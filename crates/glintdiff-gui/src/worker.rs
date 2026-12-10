@@ -85,6 +85,8 @@ pub struct PendingLoad {
     preview_kept: bool,
     /// The line cursor is a line of this file and stays (a diff's new side opened as source).
     cursor_carries: bool,
+    /// The commit whose version of the file to read, for a blame peeled back to a parent.
+    rev: Option<String>,
 }
 
 /// What a reload of the review ends with.
@@ -418,6 +420,7 @@ impl AppState {
             seq: None,
             preview_kept: false,
             cursor_carries: false,
+            rev: None,
         });
     }
 
@@ -724,6 +727,7 @@ impl AppState {
                 path: load.path.clone(),
                 target,
                 allow_large,
+                rev: load.rev.clone(),
                 gutter: (self.view() == WorkspaceView::Repo)
                     .then(|| {
                         self.entries
@@ -766,7 +770,29 @@ impl AppState {
             seq: None,
             preview_kept,
             cursor_carries: false,
+            rev: None,
         });
+    }
+
+    /// Opens `path` as it is at `rev`, the version "Blame parent commit" peels back to, with
+    /// the cursor on `line`. The file is read from the object database: the working tree holds
+    /// another version.
+    pub fn open_repo_file_at_rev(&mut self, path: &str, rev: &str, line: u32) {
+        if !self.has_worker() {
+            return;
+        }
+        let preview_kept = self.preview_kept(path, MainViewMode::Source);
+        self.set_selected_path(path);
+        self.request_load(PendingLoad {
+            path: path.to_string(),
+            view: MainViewMode::Source,
+            seq: None,
+            preview_kept,
+            cursor_carries: false,
+            rev: Some(rev.to_string()),
+        });
+        self.active_diff_cursor = Some((DiffSide::New, line, None));
+        self.pending_scroll_key = Some(self.source_line_key(line));
     }
 
     /// Opens any repository file (changed or unchanged). Changed files default to `Diff` view
@@ -815,6 +841,7 @@ impl AppState {
             seq: None,
             preview_kept,
             cursor_carries,
+            rev: None,
         });
     }
 
@@ -1543,6 +1570,9 @@ impl AppState {
                 let Some(load) = self.take_load(seq) else {
                     return;
                 };
+                // A diff is the checked-out file or the commit the review shows, never an
+                // older version a blame peeled back to.
+                self.source_rev = None;
                 self.old_highlights = old_syntax;
                 self.new_highlights = new_syntax;
                 self.old_identifiers.clear();
@@ -1580,6 +1610,9 @@ impl AppState {
                 let Some(load) = self.take_load(seq) else {
                     return;
                 };
+                // The version is the one this answer carries, not the one asked for: a failed
+                // load leaves the pane on the version it showed.
+                self.source_rev = load.rev.clone();
                 self.source_highlights = syntax;
                 self.source_gutter = gutter.map(|gutter| *gutter);
                 // Parsed lazily, only while `⌘` is held or the code's menu opens.
@@ -1607,6 +1640,7 @@ impl AppState {
                 self.sync_preview_after_load(load.preview_kept);
                 self.continue_jump_after_load(&load.path);
                 self.request_dossier_if_wanted();
+                self.blame_after_source_loaded();
             }
             WorkerResp::RepoFilesLoaded { files, truncated } => {
                 if self.background.reload.is_some() {

@@ -720,10 +720,12 @@ impl AppState {
             self.file_info.clear();
             return;
         };
+        // A version of the file from another commit is not the review's row of it.
         let entry = self
             .entries
             .iter()
-            .find(|entry| entry.stat.path == source.path);
+            .find(|entry| entry.stat.path == source.path)
+            .filter(|_| self.source_rev.is_none());
         let mut rows =
             glintdiff_core::workspace_view::file_info_rows(source, entry.map(|entry| &entry.stat));
         if let Some(dossier) = &self.file_dossier.dossier
@@ -753,13 +755,18 @@ impl AppState {
         }
     }
 
-    /// Opens the recent commit of the `File Info` tab under its cursor.
+    /// Opens the row of the `File Info` tab under its cursor: a recent commit in the
+    /// inspector, or the blame gutter for the row that turns it on.
     pub fn dossier_activate(&mut self) {
         let Some(row) = self.file_info.get(self.file_info_cursor) else {
             return;
         };
         if row.file_history {
             self.show_file_history();
+            return;
+        }
+        if row.blame {
+            self.show_blame();
             return;
         }
         let Some(oid) = row.commit.clone() else {

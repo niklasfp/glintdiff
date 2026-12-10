@@ -292,10 +292,12 @@ pub fn rebuild_file_info(model: &mut AppModel) {
         model.file_info.clear();
         return;
     };
+    // A version of the file from another commit is not the review's row of it.
     let entry = model
         .entries
         .iter()
-        .find(|entry| entry.stat.path == source.path);
+        .find(|entry| entry.stat.path == source.path)
+        .filter(|_| model.source_rev.is_none());
     let mut rows =
         glintdiff_core::workspace_view::file_info_rows(source, entry.map(|entry| &entry.stat));
     if let Some(dossier) = &model.file_dossier.dossier
@@ -896,6 +898,14 @@ pub fn dossier_activate(model: &mut AppModel, effects: &mut Vec<Effect>) {
     };
     if row.file_history {
         show_file_history(model, effects);
+        return;
+    }
+    if row.blame {
+        // The File Info tab's quick jump to the gutter.
+        effects.extend(crate::blame_view::update(
+            model,
+            crate::blame_view::BlameMsg::FromFileInfo,
+        ));
         return;
     }
     let Some(oid) = row.commit.clone() else {

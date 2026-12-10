@@ -225,9 +225,16 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 );
                 apply_effects_sync(next, model, ws);
             }
-            Effect::RequestLoadSource { path, allow_large } => {
+            Effect::RequestLoadSource {
+                path,
+                allow_large,
+                rev,
+            } => {
                 ws.target = model.target.clone();
-                let sv = ws.load_source_file(&path, allow_large).unwrap();
+                let sv = match &rev {
+                    Some(rev) => ws.load_source_file_at_rev(&path, rev, allow_large).unwrap(),
+                    None => ws.load_source_file(&path, allow_large).unwrap(),
+                };
                 let syn = tokenize_lines(&sv.path, &sv.blob.text);
                 let gutter = model
                     .entries
@@ -244,7 +251,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                             &focused.comments,
                         ))
                     });
-                let _ = update(
+                let next = update(
                     model,
                     Msg::WorkerSourceLoaded {
                         seq: model.file_seq,
@@ -253,6 +260,28 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                         gutter,
                     },
                 );
+                apply_effects_sync(next, model, ws);
+            }
+            Effect::RequestBlame {
+                seq,
+                request,
+                context,
+                target,
+            } => {
+                // The request carries the review the app shows, as the runtime's does.
+                let result = glintdiff_core::blame::blame_file(
+                    &ws.git,
+                    &context,
+                    &target,
+                    &request,
+                    chrono::Utc::now().timestamp(),
+                )
+                .map_err(|error| error.to_string());
+                let next = update(
+                    model,
+                    Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Loaded { seq, result }),
+                );
+                apply_effects_sync(next, model, ws);
             }
             Effect::RequestLoadFile { stat, allow_large } => {
                 ws.target = model.target.clone();
@@ -1290,6 +1319,863 @@ fn repo_view_source_shows_the_gutter_and_d_opens_the_line_in_review() {
         Some(2),
         "D lands on the source line"
     );
+}
+
+/// The clock the blame tests read ages against, so a run on another day reads the same words.
+const BLAME_NOW: i64 = 1_796_600_000;
+
+/// The id `rev` names in `dir`.
+fn head_rev(dir: &Path, rev: &str) -> String {
+    let out = Command::new("git")
+        .args(["rev-parse", rev])
+        .current_dir(dir)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `a.rs` renamed to `b.rs`, then to `c.rs`, with one line changed in each rename.
+fn rename_chain_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("a.rs"), "one\ntwo\nthree\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "start"]);
+    std::fs::rename(repo.join("a.rs"), repo.join("b.rs")).unwrap();
+    std::fs::write(repo.join("b.rs"), "one\nTWO\nthree\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "rename a to b"]);
+    std::fs::rename(repo.join("b.rs"), repo.join("c.rs")).unwrap();
+    std::fs::write(repo.join("c.rs"), "one\nTWO\nTHREE\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "rename b to c"]);
+    dir
+}
+
+/// Repo View's Source view of `src/calc.rs`, read synchronously.
+fn blame_model(dir: &Path) -> (ReviewWorkspace, AppModel) {
+    let ws = ReviewWorkspace::open(dir, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+    model.rebuild_nav_rows();
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.focus = FocusPane::Diff;
+    (ws, model)
+}
+
+#[test]
+fn b_shows_the_blame_gutter_in_repo_source_and_never_in_review_view() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    assert!(model.blame.shown, "B shows the gutter");
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    let file = model.blame.file.clone().expect("the lines are read");
+    let commit = file
+        .at(2)
+        .and_then(|line| line.commit.as_ref())
+        .expect("line 2 was changed by the feature commit")
+        .clone();
+    assert_eq!(commit.subject, "feat: saturating add");
+
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("[Source · Blame"), "{screen}");
+    assert!(
+        screen.contains(&commit.short_oid),
+        "the gutter names the commit of the run it starts:\n{screen}"
+    );
+    assert!(
+        screen.contains("feat: saturating add"),
+        "the strip names the cursor line's commit:\n{screen}"
+    );
+
+    // `B` again hides it.
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    assert!(!model.blame.shown);
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(!screen.contains("feat: saturating add"), "{screen}");
+
+    // In Review View the gutter is not drawn and `B` changes nothing.
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Review);
+    let with_gutter_wanted = render_to_string(&mut model, 150, 30);
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    assert!(model.blame.shown, "Review View's B means nothing");
+    let screen = render_to_string(&mut model, 150, 30);
+    assert_eq!(screen, with_gutter_wanted, "Review View draws no blame");
+}
+
+#[test]
+fn gb_opens_the_cursor_lines_commit_in_the_inspector() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    let oid = model
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.at(2))
+        .and_then(|line| line.commit.as_ref())
+        .map(|commit| commit.oid.clone())
+        .expect("line 2's commit");
+
+    // `gb`.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('b'));
+    let inspector = model.history.inspector.as_ref().expect("the inspector");
+    assert_eq!(inspector.detail.oid, oid);
+}
+
+#[test]
+fn the_blame_gutter_survives_a_source_reload_and_context_stays_refused() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    let before = model.blame.seq;
+    assert!(model.blame.file.is_some(), "the lines are read");
+
+    // `w` reads the source again in Repo View: the gutter is asked again with it.
+    press(&mut model, &mut ws, KeyCode::Char('w'));
+    assert!(model.blame.shown);
+    assert!(
+        model.blame.seq > before,
+        "the source the gutter follows was read again"
+    );
+    assert!(
+        model.blame.file.as_ref().is_some_and(|file| file.covers(2)),
+        "the new lines are blamed"
+    );
+
+    // `F` has no context to expand here, and leaves the gutter as it was.
+    let seq = model.blame.seq;
+    press(&mut model, &mut ws, KeyCode::Char('F'));
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE)
+    );
+    assert!(model.blame.shown);
+    assert_eq!(model.blame.seq, seq, "a refused key asks for nothing");
+    assert!(model.blame.file.is_some());
+}
+
+#[test]
+fn enter_on_a_blamed_line_opens_its_commit() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    let oid = model
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.at(2))
+        .and_then(|line| line.commit.as_ref())
+        .map(|commit| commit.oid.clone())
+        .expect("line 2's commit");
+
+    press(&mut model, &mut ws, KeyCode::Enter);
+    let inspector = model.history.inspector.as_ref().expect("the inspector");
+    assert_eq!(inspector.detail.oid, oid);
+}
+
+#[test]
+fn blame_parent_shows_the_parents_version_and_ctrl_o_comes_back() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    let parent = model
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.parent_target(2))
+        .expect("line 2's commit has a parent")
+        .rev;
+
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('p'));
+    assert_eq!(model.source_rev.as_deref(), Some(parent.as_str()));
+    assert_eq!(
+        model.blame.file.as_ref().map(|file| file.rev.as_str()),
+        Some(parent.as_str()),
+        "the gutter is blamed at the parent"
+    );
+
+    // `Ctrl-o` returns to the version the reader was on.
+    let effects = update(&mut model, Msg::JumpBack);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.source_rev, None);
+    assert_eq!(
+        model.blame.file.as_ref().map(|file| file.short_rev.len()),
+        Some(8)
+    );
+}
+
+#[test]
+fn a_working_tree_line_is_marked_not_committed_yet_and_keeps_the_lines_below_it() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    // Two lines inserted above: the lines that were there keep their commits, two lines down.
+    std::fs::write(
+        dir.path().join("src/calc.rs"),
+        "// one more\n// and another\npub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+    )
+    .unwrap();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 0;
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    let file = model.blame.file.as_ref().expect("the lines are read");
+    assert!(file.at(1).unwrap().uncommitted);
+    assert!(file.at(2).unwrap().uncommitted);
+    assert_eq!(file.at(4).unwrap().author(), "Tester");
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("Not committed yet"), "{screen}");
+
+    // The strip of a committed line below names its commit.
+    model.diff_cursor = 3;
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("feat: saturating add"), "{screen}");
+}
+
+#[test]
+fn a_blame_answer_another_request_overtook_changes_nothing() {
+    let dir = setup_repo();
+    let (ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+
+    // A request whose answer is not applied yet.
+    let _ = update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Toggle),
+    );
+    assert!(model.blame.loading);
+    let first = model.blame.seq;
+    let stale = glintdiff_core::blame::blame_file(
+        &ws.git,
+        &ws.context,
+        &ws.target,
+        &glintdiff_core::blame::BlameRequest::around("src/calc.rs", 1),
+        BLAME_NOW,
+    )
+    .unwrap();
+
+    // Hidden and shown again: the second request is the one that counts.
+    update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Toggle),
+    );
+    let _ = update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Toggle),
+    );
+    assert_ne!(model.blame.seq, first);
+    let before = model.blame.file.clone();
+    let effects = update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Loaded {
+            seq: first,
+            result: Ok(stale),
+        }),
+    );
+    assert!(effects.is_empty());
+    assert_eq!(model.blame.file, before, "the stale answer is dropped");
+}
+
+#[test]
+fn review_view_keeps_its_own_meaning_for_g_b_and_g_p() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert_eq!(model.view(), WorkspaceView::Review);
+
+    // `g` `b` toggles the navigator, as it did before the blame keys existed.
+    let before = model.nav_open;
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    let b = glintdiff_tui::runtime::map_key(
+        crossterm::event::KeyEvent::new(KeyCode::Char('b'), crossterm::event::KeyModifiers::NONE),
+        &model,
+        10,
+    )
+    .expect("a message for b");
+    assert!(
+        matches!(b, Msg::ToggleNavPane),
+        "b alone is the navigator key, not a blame key: {b:?}"
+    );
+    press(&mut model, &mut ws, KeyCode::Char('b'));
+    assert_eq!(model.nav_open, !before);
+
+    // `g` `p` stays the previous-hunk key: no blame request is made in Review View.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    let p = glintdiff_tui::runtime::map_key(
+        crossterm::event::KeyEvent::new(KeyCode::Char('p'), crossterm::event::KeyModifiers::NONE),
+        &model,
+        10,
+    )
+    .expect("a message for p");
+    assert!(matches!(p, Msg::PrevHunk), "{p:?}");
+    let effects = update(&mut model, p);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RequestBlame { .. })),
+        "g p is not blame in Review View: {effects:?}"
+    );
+}
+
+#[test]
+fn a_blame_request_carries_the_review_the_model_shows() {
+    let dir = setup_repo();
+    let (ws, mut model) = blame_model(dir.path());
+    let request_effect = |model: &mut AppModel| {
+        let effects = update(
+            model,
+            Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Toggle),
+        );
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::RequestBlame {
+                    context, target, ..
+                } => Some((context, target)),
+                _ => None,
+            })
+            .expect("a blame request")
+    };
+
+    // The checked-out branch: the request carries the review's own context and target.
+    let (context, target) = request_effect(&mut model);
+    assert_eq!(context.head_oid, model.context.head_oid);
+    assert_eq!(target, model.target);
+    update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Toggle),
+    );
+
+    // Another target the model is switched to travels with the request too.
+    model.target = DiffTarget::CommittedOnly;
+    let (_, target) = request_effect(&mut model);
+    assert_eq!(target, DiffTarget::CommittedOnly);
+    update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Toggle),
+    );
+
+    // And a single commit a review was opened on.
+    let first = head_rev(dir.path(), "HEAD~1");
+    model.target = DiffTarget::SingleCommit { rev: first.clone() };
+    let (_, target) = request_effect(&mut model);
+    assert_eq!(target, DiffTarget::SingleCommit { rev: first.clone() });
+    let _ = ws;
+}
+
+#[test]
+fn a_committed_mode_blame_shows_the_committed_version() {
+    let dir = setup_repo();
+    // Work only in the file on disk: a mode of the checked-out branch must not show it.
+    std::fs::write(
+        dir.path().join("src/calc.rs"),
+        "// working tree only\npub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+    )
+    .unwrap();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.target = DiffTarget::CommittedOnly;
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.diff_cursor = 0;
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('B'));
+    let file = model.blame.file.as_ref().expect("the lines are read");
+    assert!(
+        file.lines.iter().all(|line| !line.uncommitted),
+        "the committed version has no working-tree lines: {file:?}"
+    );
+    assert_eq!(file.lines.len(), 7);
+}
+
+#[test]
+fn a_single_commit_review_blames_that_commit() {
+    let dir = setup_repo();
+    let first = head_rev(dir.path(), "HEAD~1");
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.target = DiffTarget::SingleCommit { rev: first.clone() };
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('B'));
+    let file = model.blame.file.as_ref().expect("the lines are read");
+    assert_eq!(file.rev, first);
+    assert_eq!(
+        file.at(2)
+            .and_then(|line| line.commit.as_ref())
+            .map(|commit| commit.subject.as_str()),
+        Some("initial"),
+        "the commit the review is of, not HEAD"
+    );
+}
+
+#[test]
+fn blame_parent_changes_nothing_until_the_source_answer() {
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    let before_rev = model.source_rev.clone();
+    let before_seq = model.blame.seq;
+
+    let effects = update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Parent),
+    );
+    assert!(
+        model.blame.file.is_some(),
+        "the lines of the file being left stay until the answer"
+    );
+    assert_eq!(model.source_rev, before_rev, "set when the answer lands");
+    assert_eq!(model.blame.seq, before_seq, "no blame before the source");
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RequestBlame { .. })),
+        "{effects:?}"
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RequestLoadSource { rev: Some(_), .. })),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn one_blame_is_asked_for_per_parent_jump() {
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    let before = model.blame.seq;
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('g'));
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('p'));
+    assert_eq!(
+        model.blame.seq,
+        before + 1,
+        "the jump asks for the source, then one blame"
+    );
+    assert!(model.source_rev.is_some());
+}
+
+#[test]
+fn a_failed_parent_load_leaves_the_editor_allowed() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (ws, mut model) = blame_model(dir.path());
+    model.source_rev_pending = Some(("src/calc.rs".into(), Some("no-such-rev".into())));
+    let effects = update(
+        &mut model,
+        Msg::WorkerError {
+            task: glintdiff_core::worker::WorkerTask::Source,
+            message: "`src/calc.rs` is not in no-such-rev.".into(),
+        },
+    );
+    let _ = effects;
+    assert!(model.source_rev_pending.is_none());
+    assert!(model.source_rev.is_none());
+    let msg = glintdiff_tui::runtime::map_key(
+        crossterm::event::KeyEvent::new(KeyCode::Char('e'), crossterm::event::KeyModifiers::NONE),
+        &model,
+        10,
+    )
+    .expect("a message for e");
+    let effects = update(&mut model, msg);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::OpenInEditor { .. })),
+        "the failed load left the file on disk: {effects:?}"
+    );
+    let _ = ws;
+}
+
+#[test]
+fn ctrl_o_and_i_restore_the_version_a_parent_blame_peeled_back() {
+    let dir = rename_chain_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+    model.load_source_sync(&ws, "c.rs", false).unwrap();
+    model.focus = FocusPane::Diff;
+    model.diff_cursor = 2;
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+
+    // Line 3 was changed by the b -> c commit: its parent version is `b.rs` at that commit.
+    let target = model
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.parent_target(3))
+        .expect("a parent");
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('g'));
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('p'));
+    assert_eq!(model.source_rev.as_deref(), Some(target.rev.as_str()));
+    assert_eq!(model.shown_path(), Some("b.rs"));
+
+    // `Ctrl-o` returns to `c.rs` at the head, `Ctrl-i` to the parent version again.
+    let effects = update(&mut model, Msg::JumpBack);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.source_rev, None);
+    assert_eq!(model.shown_path(), Some("c.rs"));
+    let effects = update(&mut model, Msg::JumpForward);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.source_rev.as_deref(), Some(target.rev.as_str()));
+    assert_eq!(model.shown_path(), Some("b.rs"));
+}
+
+#[test]
+fn a_blame_after_a_commit_and_reload_is_not_uncommitted() {
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    // A commit lands while the app runs, then `r` reads the repository again.
+    std::fs::write(
+        dir.path().join("src/calc.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n// committed now\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "the new line"]);
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.diff_cursor = 7;
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('B'));
+    let file = model.blame.file.as_ref().expect("the lines are read");
+    assert!(
+        file.lines.iter().all(|line| !line.uncommitted),
+        "the reloaded head has the line: {file:?}"
+    );
+}
+
+#[test]
+fn a_widening_blame_does_not_say_blame_read_again() {
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    assert_eq!(model.status_message.as_deref(), Some("Blame read."));
+    model.status_message = None;
+    let file = model.blame.file.clone().expect("the lines are read");
+    let seq = model.blame.seq;
+    let effects = update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Loaded {
+            seq,
+            result: Ok(file),
+        }),
+    );
+    assert!(effects.is_empty());
+    assert_eq!(model.status_message, None, "a widening answer is quiet");
+}
+
+#[test]
+fn a_dead_blame_thread_is_dropped() {
+    let dir = setup_repo();
+    let (_ws, mut model) = blame_model(dir.path());
+    model.blame.run = Some(glintdiff_core::blame::BlameRun::start(None));
+    model.blame.seq = 4;
+    model.blame.loading = true;
+    let effects = update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Loaded {
+            seq: 4,
+            result: Err("The blame thread stopped.".into()),
+        }),
+    );
+    assert!(effects.is_empty());
+    assert!(
+        model.blame.run.is_none(),
+        "the next request starts a new one"
+    );
+    assert!(!model.blame.loading);
+}
+
+#[test]
+fn a_press_on_the_gutter_opens_the_inspector() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    let commit = model
+        .blame
+        .file
+        .as_ref()
+        .and_then(|file| file.at(1))
+        .and_then(|line| line.commit.as_ref())
+        .map(|commit| commit.oid.clone())
+        .expect("line 1's commit");
+    // The whole width is the source: below the header, the block border is row 1 and its
+    // first line row 2; the blame cells start just inside the left border.
+    model.nav_open = false;
+    model.inspector_open = false;
+    let _ = render_to_string(&mut model, 120, 30);
+    let effects = update(&mut model, Msg::Click { column: 2, row: 2 });
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(
+        model
+            .history
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.detail.oid.as_str()),
+        Some(commit.as_str()),
+        "a press on the gutter opens the blame commit"
+    );
+}
+
+#[test]
+fn enter_does_not_replace_an_open_commit_inspector() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('b'));
+    let opened = model
+        .history
+        .inspector
+        .as_ref()
+        .map(|inspector| inspector.detail.oid.clone())
+        .expect("gb opens the inspector");
+
+    // The cursor is hidden behind the inspector: `j` moves the source cursor, and `Enter`
+    // must not open the line's commit over the inspector the reader is looking at.
+    press(&mut model, &mut ws, KeyCode::Char('j'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(
+        model
+            .history
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.detail.oid.as_str()),
+        Some(opened.as_str()),
+        "the inspector keeps the commit it was opened on"
+    );
+}
+
+#[test]
+fn gb_opens_an_inspector_that_keeps_the_keyboard_and_esc_closes_it() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('b'));
+    let opened = model
+        .history
+        .inspector
+        .as_ref()
+        .map(|inspector| inspector.detail.oid.clone())
+        .expect("gb opens the inspector");
+
+    press(&mut model, &mut ws, KeyCode::Char('j'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(
+        model
+            .history
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.detail.oid.as_str()),
+        Some(opened.as_str())
+    );
+    // The inspector is what the keys act on, and `Esc` closes it.
+    press(&mut model, &mut ws, KeyCode::Esc);
+    assert!(
+        model.history.inspector.is_none(),
+        "Esc closes the inspector"
+    );
+}
+
+#[test]
+fn one_blame_thread_survives_every_file_it_is_asked_about() {
+    let dir = setup_repo();
+    let (ws, mut model) = blame_model(dir.path());
+    // A thread as the runtime holds it, created once.
+    model.blame.run = Some(glintdiff_core::blame::BlameRun::start(None));
+    let before = model.blame.run.as_ref().unwrap() as *const _;
+
+    model.blame.forget_lines();
+    assert!(
+        model.blame.run.is_some(),
+        "forgetting one file's lines keeps the thread"
+    );
+    let effects = glintdiff_tui::blame_view::after_source_loaded(&mut model);
+    let _ = effects;
+    assert_eq!(
+        model.blame.run.as_ref().unwrap() as *const _,
+        before,
+        "another source load asks the same thread"
+    );
+
+    // The newest request is the one that counts: a stale answer changes nothing.
+    let file = glintdiff_core::blame::blame_file(
+        &ws.git,
+        &ws.context,
+        &ws.target,
+        &glintdiff_core::blame::BlameRequest::around("src/calc.rs", 1),
+        BLAME_NOW,
+    )
+    .unwrap();
+    model.blame.seq = 9;
+    let effects = update(
+        &mut model,
+        Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Loaded {
+            seq: 8,
+            result: Ok(file),
+        }),
+    );
+    assert!(effects.is_empty());
+    assert!(model.blame.file.is_none());
+}
+
+#[test]
+fn capital_g_and_gg_fill_the_gutter_past_the_line_cap() {
+    use crossterm::event::KeyCode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    let text: String = (1..=25_000).map(|line| format!("line {line}\n")).collect();
+    std::fs::write(repo.join("big.rs"), &text).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "start"]);
+    let mut ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+    model.load_source_sync(&ws, "big.rs", false).unwrap();
+    model.focus = FocusPane::Diff;
+    model.diff_cursor = 0;
+
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    let file = model.blame.file.as_ref().expect("the first window");
+    assert_eq!(file.first_line, 1);
+
+    // `G` jumps to the last line, which the first window does not cover.
+    press(&mut model, &mut ws, KeyCode::Char('G'));
+    let file = model.blame.file.as_ref().expect("the last window");
+    let last = model.current_cursor_line().1.unwrap();
+    assert_eq!(last, 25_000);
+    assert!(file.covers(last), "the last line's blame is asked for");
+    assert!(
+        file.lines.len() as u32 <= glintdiff_core::blame::MAX_BLAME_LINES,
+        "a window never exceeds the cap"
+    );
+
+    // `gg` back to the first line asks for its window too.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    let file = model.blame.file.as_ref().expect("the first window again");
+    assert!(file.covers(1));
+}
+
+#[test]
+fn e_refuses_another_commits_version_with_a_sentence() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, KeyCode::Char('B'));
+    glintdiff_tui::blame_view::load_sync_at(&mut model, &ws, BLAME_NOW);
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('p'));
+    assert!(model.source_rev.is_some());
+
+    let msg = glintdiff_tui::runtime::map_key(
+        crossterm::event::KeyEvent::new(KeyCode::Char('e'), crossterm::event::KeyModifiers::NONE),
+        &model,
+        10,
+    )
+    .expect("a message for e");
+    let effects = update(&mut model, msg);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::OpenInEditor { .. })),
+        "no editor for an old version: {effects:?}"
+    );
+    let said = model.status_message.clone().unwrap_or_default();
+    assert!(said.contains("another commit's version"), "{said}");
+}
+
+#[test]
+fn the_file_info_blame_row_turns_the_gutter_on() {
+    let dir = setup_repo();
+    let (mut ws, mut model) = blame_model(dir.path());
+    let effects = update(&mut model, Msg::ShowInspectorTab(InspectorTab::FileInfo));
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let row = model
+        .file_info
+        .iter()
+        .position(|row| row.blame)
+        .expect("the dossier's blame row");
+    model.inspector_cursor = row;
+    model.focus = FocusPane::Inspector;
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(model.blame.shown);
+    // A second press never hides it.
+    let effects = update(&mut model, Msg::SelectOrActivate);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert!(model.blame.shown, "the row only turns the gutter on");
 }
 
 #[test]

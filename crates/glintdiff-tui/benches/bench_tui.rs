@@ -50,6 +50,9 @@ const LOOP_BUDGET: Duration = Duration::from_secs(20);
 /// How long to wait for the background worker before giving up on a response.
 const WORKER_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The clock a blame's ages are read against, fixed so a run on another day measures the same.
+const BLAME_NOW: i64 = 1_796_600_000;
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if started_by_bare_cargo_bench(&raw) {
@@ -98,6 +101,8 @@ struct App {
     terminal: Terminal<TestBackend>,
     /// Worker requests sent that have not been answered yet.
     pending: usize,
+    /// The one blame thread, as the runtime holds it: the newest request wins.
+    blame_run: Option<glintdiff_core::blame::BlameRun>,
 }
 
 /// Opens the repository and renders the first frame the way `run_tui` does, recording each
@@ -192,6 +197,7 @@ fn open_app(args: &ScenarioArgs, rec: &mut Recorder) -> Result<App, String> {
         terminal,
         // The change list asked for when the worker was started.
         pending: 1,
+        blame_run: None,
     };
     let frame_out = Instant::now();
     app.settle_one(rec)?;
@@ -375,8 +381,13 @@ impl App {
                 Effect::RequestStats { seq, stats } => {
                     Some(WorkerReq::CompleteStats { seq, stats })
                 }
-                Effect::RequestLoadSource { path, allow_large } => Some(WorkerReq::LoadSource {
+                Effect::RequestLoadSource {
+                    path,
+                    allow_large,
+                    rev,
+                } => Some(WorkerReq::LoadSource {
                     seq: self.model.file_seq,
+                    rev,
                     gutter: if self.model.view() == WorkspaceView::Repo {
                         self.model
                             .entries
@@ -391,6 +402,27 @@ impl App {
                     allow_large,
                     diff_opts: self.model.diff_opts.clone(),
                 }),
+                // A blame runs on a thread of its own, as in the runtime: the UI thread never
+                // waits for it, and `settle_blame` takes the answer.
+                Effect::RequestBlame {
+                    seq,
+                    request,
+                    context,
+                    target,
+                } => {
+                    let job = glintdiff_core::blame::BlameJob {
+                        seq,
+                        git: self._workspace.git.clone(),
+                        context: *context,
+                        target,
+                        request,
+                        now: BLAME_NOW,
+                    };
+                    self.blame_run
+                        .get_or_insert_with(|| glintdiff_core::blame::BlameRun::start(None))
+                        .request(job);
+                    None
+                }
                 Effect::RequestLoadFile { stat, allow_large } => Some(WorkerReq::LoadFile {
                     seq: self.model.file_seq,
                     stat: Box::new(stat),
@@ -474,6 +506,38 @@ impl App {
         Ok(())
     }
 
+    /// Waits for the blames on their way, applying each answer and drawing the frame.
+    fn settle_blame(&mut self, rec: &mut Recorder) -> Result<(), String> {
+        let started = Instant::now();
+        while self.model.blame.loading {
+            let mut answered = false;
+            if let Some(answer) = self.blame_run.as_ref().and_then(|run| run.poll()) {
+                let apply = Instant::now();
+                let effects = update(
+                    &mut self.model,
+                    Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Loaded {
+                        seq: answer.seq,
+                        result: answer.result.map_err(|error| error.to_string()),
+                    }),
+                );
+                self.dispatch(effects);
+                self.draw();
+                rec.sample("ui:apply_blame", apply.elapsed());
+                answered = true;
+            }
+            if !answered && started.elapsed() > WORKER_TIMEOUT {
+                return Err(format!(
+                    "a blame did not answer within {} s",
+                    WORKER_TIMEOUT.as_secs()
+                ));
+            }
+            if !answered {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+        Ok(())
+    }
+
     /// Sends one input and draws the next frame. Records `ui:<name>` (how long the UI thread
     /// was busy before the frame was out) and, when the input started background work,
     /// `settled:<name>` (until the result of that work was on screen).
@@ -486,6 +550,10 @@ impl App {
         if self.pending > 0 {
             self.settle(rec)?;
             rec.sample(&format!("settled:{name}"), start.elapsed());
+        }
+        if self.model.blame.loading {
+            self.settle_blame(rec)?;
+            rec.sample(&format!("settled:blame_{name}"), start.elapsed());
         }
         Ok(())
     }
@@ -590,6 +658,37 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     app.input(&mut rec, "switch_to_repo_view", Msg::ToggleWorkspaceView)?;
     app.settle(&mut rec)?;
     rec.memory("repo_view_first_file");
+
+    // The blame gutter of the source in Repo View: the toggle and its first window, a jump to
+    // the end (which asks for the rest when the file is longer than that window), and off
+    // again.
+    if app.model.view() == WorkspaceView::Repo && app.model.main_view_mode == MainViewMode::Source {
+        let toggle = || Msg::Blame(glintdiff_tui::blame_view::BlameMsg::Toggle);
+        app.input(&mut rec, "blame_toggle", toggle())?;
+        rec.counter(
+            "blame_lines",
+            app.model
+                .blame
+                .file
+                .as_ref()
+                .map(|file| file.lines.len())
+                .unwrap_or(0),
+        );
+        app.frames(&mut rec, "blame_view", 20);
+        app.input(&mut rec, "blame_jump_bottom", Msg::JumpBottom)?;
+        rec.counter(
+            "blame_lines_after_jump",
+            app.model
+                .blame
+                .file
+                .as_ref()
+                .map(|file| file.lines.len())
+                .unwrap_or(0),
+        );
+        app.frames(&mut rec, "blame_scrolled", 10);
+        app.input(&mut rec, "blame_toggle_off", toggle())?;
+    }
+
     // Repo View's commits: the list, its filters, the next page and a commit's inspector.
     app.input(
         &mut rec,

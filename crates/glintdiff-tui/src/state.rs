@@ -501,6 +501,17 @@ pub enum Effect {
     RequestLoadSource {
         path: String,
         allow_large: bool,
+        /// The commit whose version to read, for a blame peeled back to a parent.
+        rev: Option<String>,
+    },
+    /// Ask for the blame of the lines around the cursor of the file in the pane. The review's
+    /// context and target travel with the request: the worker's copy is the one of the review
+    /// the runtime opened, not the one the reloads and view switches leave on the screen.
+    RequestBlame {
+        seq: u64,
+        request: glintdiff_core::blame::BlameRequest,
+        context: Box<RepoContext>,
+        target: DiffTarget,
     },
     /// Ask for a page of the commit log.
     RequestCommitLog {
@@ -730,7 +741,14 @@ pub struct AppModel {
     pub file_dossier: crate::history_view::FileInfoPane,
     pub main_view_mode: MainViewMode,
     pub source_view: Option<SourceFileView>,
+    /// The commit whose version of the source is in the pane, when it is not the one the
+    /// review shows (blame peeled back to a parent). Set when the answer is applied.
+    pub source_rev: Option<String>,
+    /// The version the source on its way will be: path and commit, dropped with its answer.
+    pub source_rev_pending: Option<(String, Option<String>)>,
     pub source_syntax: Vec<Vec<SyntaxSpan>>,
+    /// Repo View's blame gutter: whether it shows, its lines and the run on its way.
+    pub blame: crate::blame_view::BlamePane,
     /// Where the source file in the pane changed and where its new-side comments are, while
     /// Repo View shows a file of the active diff target.
     pub source_gutter: Option<SourceDiffGutter>,
@@ -1431,6 +1449,9 @@ impl AppModel {
             switching_review: false,
             file_dossier: crate::history_view::FileInfoPane::default(),
             source_gutter: None,
+            source_rev: None,
+            source_rev_pending: None,
+            blame: crate::blame_view::BlamePane::default(),
             file_info: Vec::new(),
             pending_repo_handoff: None,
             source_view: None,
@@ -2118,10 +2139,23 @@ impl AppModel {
     }
 
     /// The request for the Source view of the file at `path`.
-    pub fn load_source_effect(&self, path: String) -> Effect {
+    pub fn load_source_effect(&mut self, path: String) -> Effect {
+        self.source_rev_pending = Some((path.clone(), None));
         Effect::RequestLoadSource {
             allow_large: self.whole_files.allows(&path),
             path,
+            rev: None,
+        }
+    }
+
+    /// The request for the source of `path` as it is at `rev`, for a blame peeled back to a
+    /// parent commit.
+    pub fn load_source_at_rev_effect(&mut self, path: String, rev: String) -> Effect {
+        self.source_rev_pending = Some((path.clone(), Some(rev.clone())));
+        Effect::RequestLoadSource {
+            allow_large: self.whole_files.allows(&path),
+            path,
+            rev: Some(rev),
         }
     }
 
@@ -2132,6 +2166,8 @@ impl AppModel {
         path: &str,
         allow_large: bool,
     ) -> glintdiff_core::error::Result<()> {
+        self.source_rev = None;
+        self.source_rev_pending = None;
         let sv = ws.load_source_file(path, allow_large)?;
         let syntax = if sv.blob.is_binary || sv.blob.truncated {
             Vec::new()
@@ -2145,12 +2181,14 @@ impl AppModel {
             .and_then(|entry| ws.load_source_gutter(&entry.stat, &self.diff_opts).ok());
         self.apply_loaded_source(sv, syntax);
         self.source_gutter = gutter;
+        crate::blame_view::load_sync(self, ws);
         Ok(())
     }
 
     /// Applies freshly loaded read-only source file data into the main viewer pane.
     pub fn apply_loaded_source(&mut self, source: SourceFileView, syntax: Vec<Vec<SyntaxSpan>>) {
         self.source_gutter = None;
+        self.blame.ready();
         if self.file_dossier.path.as_deref() != Some(source.path.as_str()) {
             self.file_dossier.dossier = None;
             self.file_dossier.path = None;
@@ -2222,6 +2260,11 @@ impl AppModel {
         new_syntax: Vec<Vec<SyntaxSpan>>,
         preserve_scroll: bool,
     ) {
+        self.source_rev = None;
+        self.source_rev_pending = None;
+        self.blame.ready();
+        self.blame.seq += 1;
+        self.blame.loading = false;
         let preview_kept = self.preview.active && self.shows_diff_of(&focused.stat.path);
         self.focused_path = Some(focused.stat.path.clone());
         self.focused = Some(focused);
@@ -2980,6 +3023,7 @@ impl AppModel {
             view: self.view(),
             main_view_mode: self.main_view_mode,
             rev: self.target.range_head().map(str::to_string),
+            source_rev: self.source_rev.clone(),
         })
     }
 
@@ -3195,6 +3239,7 @@ pub enum Msg {
     MoveRight,
     JumpTop,
     JumpBottom,
+    /// `g` was pressed: the next key is the second half of a chord.
     PressG,
     PressD,
     GoToDefinition,
@@ -3329,6 +3374,8 @@ pub enum Msg {
         task: glintdiff_core::worker::WorkerTask,
         message: String,
     },
+    /// The blame gutter's messages.
+    Blame(crate::blame_view::BlameMsg),
     /// A key, a click or a run's event for the Review Queue.
     Queue(QueueMsg),
     /// The settings file was asked to turn the Review Queue on: the sentence the save
@@ -3447,6 +3494,19 @@ pub enum Msg {
 pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     let mut effects = reduce(model, msg);
 
+    // A version from another commit is not the file on disk: `e` would open another file.
+    if model.source_rev.is_some()
+        && effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::OpenInEditor { .. }))
+    {
+        effects.retain(|effect| !matches!(effect, Effect::OpenInEditor { .. }));
+        model.status_message = Some(
+            "This is another commit's version of the file: e opens only the file on disk. \
+             Ctrl-o returns to it."
+                .to_string(),
+        );
+    }
     // A pull request is read from Git, not from the files on disk: the working tree holds the
     // checked-out branch. Opening "the file" in an editor would show and edit the wrong one.
     if !model.target.is_checked_out() {
@@ -3460,6 +3520,8 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             ));
         }
     }
+    // A scroll can take the cursor out of the lines the gutter holds: the range widens.
+    effects.extend(crate::blame_view::after_update(model));
     effects
 }
 
@@ -4106,6 +4168,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.switching_review = false;
             model.changes_loading = false;
             model.loading_file = false;
+            // A version that could not be read leaves the pane on the one it shows, so `e`
+            // still opens the file on disk.
+            model.source_rev_pending = None;
             // A jump waiting for a file that could not be read goes nowhere.
             model.pending_jump = None;
             model.pending_jump_nearest = false;
@@ -4144,6 +4209,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         } => {
             if seq >= model.file_seq {
                 let loaded_path = source.path.clone();
+                if let Some((pending_path, rev)) = model.source_rev_pending.take()
+                    && pending_path == loaded_path
+                {
+                    model.source_rev = rev;
+                }
                 model.apply_loaded_source(*source, syntax);
                 model.source_gutter = gutter.map(|gutter| *gutter);
                 // A comment on a hunk and a thread are shown in the diff only: their jumps
@@ -4166,6 +4236,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     }
                 }
                 crate::history_view::request_dossier_if_wanted(model, &mut effects);
+                effects.extend(crate::blame_view::after_source_loaded(model));
                 // The commits list asked for the file: it keeps the keyboard while it is
                 // shown, so the next `j` moves its cursor.
                 if model.history.is_commits() {
@@ -4220,7 +4291,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 model.pending_g = true;
                 model.status_message = Some(
-                    "g... (g: top, d: go to definition, t / T: next / previous side panel tab, c: commits, v: review/repo, w: worktrees)"
+                    "g... (g: top, d: go to definition, b: open the blamed commit, p: blame its parent, t / T: next / previous side panel tab, c: commits, w: worktrees, v: review/repo)"
                         .to_string(),
                 );
                 return effects;
@@ -4233,6 +4304,16 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 return effects;
             }
+        }
+        // `gb` opens the commit of the cursor line, `gp` blames its parent. Alone, `b` and
+        // `p` keep their meaning (the navigator and the previous hunk).
+        Msg::ToggleNavPane if model.pending_g && blame_keys_act(model) => {
+            model.pending_g = false;
+            Msg::Blame(crate::blame_view::BlameMsg::OpenCommit)
+        }
+        Msg::PrevHunk if model.pending_g && blame_keys_act(model) => {
+            model.pending_g = false;
+            Msg::Blame(crate::blame_view::BlameMsg::Parent)
         }
         Msg::ToggleIgnoreWhitespace if model.pending_g => {
             model.pending_g = false;
@@ -4280,6 +4361,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
 
     match msg {
         Msg::History(history_msg) => return crate::history_view::update(model, history_msg),
+        Msg::Blame(blame_msg) => return crate::blame_view::update(model, blame_msg),
         Msg::Quit => effects.push(Effect::Quit),
         Msg::ToggleHelp => model.overlay = Overlay::Help,
         Msg::OpenCrashReport => effects.extend(crate::crash_view::open(model)),
@@ -4657,7 +4739,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             prev.side,
                             Some(prev.scroll_offset),
                         ));
-                        effects.push(model.load_source_effect(prev.path));
+                        let effect = match prev.source_rev.clone() {
+                            Some(rev) => model.load_source_at_rev_effect(prev.path, rev),
+                            None => model.load_source_effect(prev.path),
+                        };
+                        effects.push(effect);
                     } else {
                         navigate(
                             model,
@@ -4693,7 +4779,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             next.side,
                             Some(next.scroll_offset),
                         ));
-                        effects.push(model.load_source_effect(next.path));
+                        let effect = match next.source_rev.clone() {
+                            Some(rev) => model.load_source_at_rev_effect(next.path, rev),
+                            None => model.load_source_effect(next.path),
+                        };
+                        effects.push(effect);
                     } else {
                         navigate(
                             model,
@@ -4741,6 +4831,24 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 None => {}
             },
             FocusPane::Diff => {
+                // With the blame gutter showing, `Enter` on a blamed line opens its commit.
+                let line = model.current_cursor_line().1.unwrap_or(1);
+                if model.view() == WorkspaceView::Repo
+                    && model.main_view_mode == MainViewMode::Source
+                    && model.history.inspector.is_none()
+                    && model.blame.shown
+                    && model
+                        .blame
+                        .file
+                        .as_ref()
+                        .and_then(|file| file.at(line))
+                        .is_some_and(|blamed| blamed.commit.is_some())
+                {
+                    return crate::blame_view::update(
+                        model,
+                        crate::blame_view::BlameMsg::OpenCommit,
+                    );
+                }
                 if let Some(DiffVisualRow::ExpandGap { gap_index, .. }) =
                     model.diff_rows.get(model.diff_cursor).cloned()
                 {
@@ -6952,6 +7060,13 @@ fn inspector_len(model: &AppModel) -> usize {
             model.assistant.proposals.len() + model.assistant_citations().len()
         }
     }
+}
+
+/// Whether `gb` and `gp` are the blame keys here: Repo View's Source view, where the gutter
+/// is. Everywhere else they keep the meaning they have on `main` (`g` `b` toggles the
+/// navigator, `g` `p` goes to the previous hunk).
+fn blame_keys_act(model: &AppModel) -> bool {
+    model.view() == WorkspaceView::Repo && model.main_view_mode == MainViewMode::Source
 }
 
 /// What the status line says when `U` finds no comment to edit.

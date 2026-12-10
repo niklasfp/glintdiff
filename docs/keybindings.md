@@ -29,6 +29,9 @@ has them. `?` shows the key map inside the terminal UI.
 | `O` (`o` in GUI) | Toggle the focused file between Diff and read-only Source view |
 | `M` | Toggle a previewable file (Markdown, images, SVG in the GUI) between source and rendered preview; a changed Markdown or SVG file needs full-file context (`F`) first |
 | `D` in Repo View | Open the file and line in the pane in Review View, at its closest hunk or line. A click on a line's gutter mark does the same in both apps |
+| `B` in Repo View | Show the blame gutter beside the Source view: who last changed each line, with an age bar, and the full commit of the cursor line in a strip under it. `B` again hides it. In Review View it does nothing |
+| `gb` / `Enter` on a blamed line, or a press on the gutter | Open the commit that last changed the cursor line in the commit inspector |
+| `gp` in Repo View | Blame the parent of the cursor line's commit at the path the file had there, to peel back a formatting or refactor commit. `Ctrl-o` returns to the version you were reading |
 | `+` / `-` / `0` / `1` (image preview, `glintdiff-gui`) | Zoom in / zoom out / fit to the pane / actual size (a click on the image also switches between fit and actual size) |
 | `I` (preview of a changed image) | Compare the old and the new picture in the next way: 2-up, Swipe, Onion Skin, Difference in `glintdiff-gui`; Side by side, Flip, Difference in `glintdiff` (see [Features](features.md#comparing-a-changed-image)) |
 | `<` / `>` (preview of a changed image) | `glintdiff-gui`: move the Swipe divider left / right, or make the new picture less / more opaque in Onion Skin, 5% at a time. `glintdiff`: show the old / the new picture in Flip |
@@ -158,7 +161,8 @@ the keyboard:
     the `AST` tab moves its list cursor (`Enter` / `Space` jump to the symbol); the other
     tabs scroll. `h` / `←` goes back to the main pane.
 - `\` (or `gv`) switches between Review View and Repo View, as the `[Review | Repo]` switcher in the title bar does; in Repo View `D`, or a press on a line's gutter mark, opens that file and line in Review View.
-- `gc` shows the `Commits` navigator (the `Files` / `Commits` pills do too). In it `a`, `f`, `m` and `H` scope, filter, hide merges and show the file's history, and `Enter` opens the commit under the cursor or loads more. These keys act only while the navigator has the keyboard. In the commit inspector `Enter` on **Open commit in Review View** reviews the commit and `Enter` on a file shows its diff; `Esc` closes it. In the `File Info` tab `j` / `k` move over the rows and recent commits, `Enter` opens one, and the **File history** row opens the file's history; a press does the same.
+- `B` (or **Blame** in the Source view's header) shows the blame gutter of the Source view in Repo View; `gb` or `Enter` on a blamed line opens its commit, a press on the gutter does too, and `gp` blames the parent commit (`Ctrl-o` comes back). The `File Info` tab's **Blame** row turns the gutter on as `B` does.
+- `gc` shows the `Commits` navigator (the `Files` / `Commits` pills do too). In it `a`, `f`, `m` and `H` scope, filter, hide merges and show the file's history, and `Enter` opens the commit under the cursor or loads more. These keys act only while the navigator has the keyboard. In the commit inspector `Enter` on **Open commit in Review View** reviews the commit and `Enter` on a file shows its diff; `Esc` closes it. In the `File Info` tab `j` / `k` move over the rows and recent commits, `Enter` opens one, and the **File history** row opens the file's history; a press does the same. The **Blame** row turns the gutter on.
 - `n` / `p` go to the next / previous hunk from any pane.
 - `x` / `X` mark / flag the hunk the cursor is in, `E` shows 20 more lines of the context
   hidden around it, `F` toggles the whole file, `c` comments on the cursor line, on the

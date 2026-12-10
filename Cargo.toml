@@ -39,7 +39,7 @@ dirs = "7"
 embed-resource = "3.0"
 futures-util = { version = "0.3", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-gix = { version = "0.91", default-features = false, features = ["sha1", "max-performance", "revision", "blob-diff", "index", "status", "mailmap", "attributes"] }
+gix = { version = "0.91", default-features = false, features = ["sha1", "max-performance", "revision", "blob-diff", "index", "status", "mailmap", "attributes", "blame"] }
 gix-imara-diff = "0.3"
 globset = "0.4"
 hex = "0.4"

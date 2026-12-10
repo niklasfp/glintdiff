@@ -25,6 +25,8 @@ below.
 | `diff` | Up-front stats, content hashes, the full display diff (hunks, unified lines, side-by-side rows, word-level spans) with default options, ignored whitespace and full context, interdiffs, and word-level diff by line length |
 | `ast` | Symbol outline, syntax tokenization, line identifiers, imports and changed symbols for Rust, TypeScript and Python at 16 KiB and just under the 256 KiB cap, plus one file over the cap |
 | `nav` | Building and flattening the directory tree for 5,000 and 100,000 paths; go-to-definition with an empty and a filled symbol index |
+| `blame` | Repo View's blame on the generated `history` fixture: the lines of a viewport window and the whole file |
+| `history` | A page of the commit log, one file's history across renames and its dossier, on the generated `history` fixture |
 | `classify` | Parsing `.gitattributes`, and bucketing 5,000 paths with 0, 10 and 200 attribute rules |
 | `description` | Preparing a pull request description for display (HTML removed, references and URLs linked) and parsing the result, at 1 KiB, 15 KiB and 122 KiB |
 | `front_matter` | Finding and reading the front matter of a Markdown file into preview rows, YAML and TOML, at 2, 16 and 64 keys, and parsing a file with its block |
@@ -94,7 +96,7 @@ without that variable reads the user's file for that one phase and then ignores 
 | Scenario | Processes | What is recorded |
 | --- | --- | --- |
 | `startup` | `core`, `tui`, `gui`, `gui-app` | Start of `main` to first frame, by phase, over several launches |
-| `interactions` | `tui`, `gui` | Frame times in both layouts; input-to-frame latency for opening the largest diff, scrolling by wheel and by cursor line, hunk navigation, layout, whitespace, context expansion, go to definition, "load anyway" on a file over the cap, file switching, navigator modes and folders, the whole-repository tree with source views, and the palette; memory at checkpoints |
+| `interactions` | `tui`, `gui` | Frame times in both layouts; input-to-frame latency for opening the largest diff, scrolling by wheel and by cursor line, hunk navigation, layout, whitespace, context expansion, go to definition, "load anyway" on a file over the cap, file switching, navigator modes and folders, the whole-repository tree with source views, toggling the blame gutter and reading it to the end of the file, and the palette; memory at checkpoints |
 | `session` | `tui`, `gui` | Three passes over up to 300 files, opening and scrolling each, with memory after every 100 files |
 | `watch` | `core` | Starting the file watcher on the working tree, its memory, false reports while idle, and the time from a file being created to the watcher reporting it |
 
@@ -197,10 +199,10 @@ line, with no network access. `glintdiff-bench fixtures --out <DIR>` builds them
 | `huge-file` | A 1.5 MiB file with tens of thousands of changed lines; a 3 MiB file over the 2 MiB load cap; a 200 KiB file that is still syntax highlighted; a 1.5 MiB file with five small edits |
 | `many-files` | 5,000 files, 3,000 changed: 2,400 modified, 300 added, 200 deleted, 100 renamed |
 | `pathological` | 1.5 MiB of minified JavaScript on one line; a bundle with 25,000-byte lines; 300 lines of 1,900 bytes each; a 600 KiB generated file; `Cargo.lock` and `package-lock.json`; changed, added and deleted binary files, one over the load cap |
-| `history` | 300 commits that touch one file, for the `history` target. Built on request (`--fixture history`), not measured by the end-to-end runner: it has no change branch |
+| `history` | 300 commits that touch one file of about 1,400 lines, for the `history` and `blame` targets and the frontends' blame step, plus one committed change to it on `bench/changes`. Built on request (`--fixture history`), not measured by the end-to-end runner |
 
-Every fixture the end-to-end runner measures has a base commit on `main` and the changes
-committed on `bench/changes`; `history` has only the commit history. They
+Every fixture has a base commit on `main` and its changes committed on `bench/changes`;
+`history`, which is built on request, keeps its 300 commits of one file under them. They
 are kept in `$GLINTDIFF_BENCH_FIXTURES`, or `glintdiff-bench-fixtures` in the system temp
 directory, and reused; delete that directory to rebuild them. The text fixtures the `diff` and
 `ast` targets use are the same generators without a repository.

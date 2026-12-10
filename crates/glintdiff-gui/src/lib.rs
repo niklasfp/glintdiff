@@ -6,6 +6,7 @@
 
 pub mod activity_ui;
 pub mod assistant_ui;
+pub mod blame_ui;
 pub mod cli;
 pub mod comments_ui;
 pub mod compare_ui;
@@ -99,7 +100,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g... (g: top, d: go to definition, t / T: next / previous side panel tab, c: commits, v: review/repo, w: worktrees)";
+const G_CHORD_HINT: &str = "g... (g: top, d: go to definition, b: open the blamed commit, p: blame its parent, t / T: next / previous side panel tab, c: commits, w: worktrees, v: review/repo)";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -504,7 +505,12 @@ pub struct AppState {
     pub file_dossier: history_ui::FileInfoUi,
     pub main_view_mode: MainViewMode,
     pub source_view: Option<SourceFileView>,
+    /// The commit whose version of the source is in the pane, when it is not the one the
+    /// review shows (blame peeled back to a parent).
+    pub source_rev: Option<String>,
     pub source_highlights: Vec<Vec<Highlight>>,
+    /// Repo View's blame gutter: whether it shows, its lines and the run on its way.
+    pub blame: blame_ui::BlameUi,
     /// Where the source file in the pane changed and where its new-side comments are, while
     /// Repo View shows a file of the active diff target.
     pub source_gutter: Option<SourceDiffGutter>,
@@ -864,6 +870,8 @@ impl AppState {
             history: history_ui::HistoryUi::new(),
             file_dossier: history_ui::FileInfoUi::default(),
             source_view: None,
+            source_rev: None,
+            blame: blame_ui::BlameUi::default(),
             source_highlights: Vec::new(),
             source_gutter: None,
             file_info: Vec::new(),
@@ -2255,6 +2263,14 @@ impl AppState {
     /// Opens the focused file at `line` in a desktop-aware external editor (detached, null stdio).
     pub fn open_in_editor(&mut self, line: u32) {
         // `line` is a line of the file in the pane.
+        if self.source_rev.is_some() {
+            self.status_message = Some(
+                "This is another commit's version of the file: the editor opens only the file \
+                 on disk. Ctrl-o returns to it."
+                    .to_string(),
+            );
+            return;
+        }
         if self.editor_unavailable()
             || !self.acts_on_shown_file()
             || self.refuse_editor_at_submodule()
@@ -2445,6 +2461,7 @@ impl AppState {
             view: self.view(),
             main_view_mode: self.main_view_mode,
             rev: self.config.target.range_head().map(str::to_string),
+            source_rev: self.source_rev.clone(),
         })
     }
 
@@ -2510,9 +2527,14 @@ impl AppState {
             }
             self.restore_workspace_view(prev.view);
             if prev.main_view_mode == MainViewMode::Source {
-                self.open_repo_file(&prev.path, true);
-                self.active_diff_cursor = Some((prev.side, prev.line, None));
-                self.pending_scroll_key = Some(self.source_line_key(prev.line));
+                match prev.source_rev.clone() {
+                    Some(rev) => self.open_repo_file_at_rev(&prev.path, &rev, prev.line),
+                    None => {
+                        self.open_repo_file(&prev.path, true);
+                        self.active_diff_cursor = Some((prev.side, prev.line, None));
+                        self.pending_scroll_key = Some(self.source_line_key(prev.line));
+                    }
+                }
             } else {
                 self.navigate_to_diff_target(prev.path, prev.line, prev.side, false, false, tx);
             }
@@ -2534,9 +2556,14 @@ impl AppState {
             }
             self.restore_workspace_view(next.view);
             if next.main_view_mode == MainViewMode::Source {
-                self.open_repo_file(&next.path, true);
-                self.active_diff_cursor = Some((next.side, next.line, None));
-                self.pending_scroll_key = Some(self.source_line_key(next.line));
+                match next.source_rev.clone() {
+                    Some(rev) => self.open_repo_file_at_rev(&next.path, &rev, next.line),
+                    None => {
+                        self.open_repo_file(&next.path, true);
+                        self.active_diff_cursor = Some((next.side, next.line, None));
+                        self.pending_scroll_key = Some(self.source_line_key(next.line));
+                    }
+                }
             } else {
                 self.navigate_to_diff_target(next.path, next.line, next.side, false, false, tx);
             }
@@ -3789,6 +3816,17 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.open_worktree_switcher();
             return true;
         }
+        // `gb` and `gp` are the blame keys in Repo View's Source view; elsewhere `b` and `p`
+        // keep the meaning they have on `main`.
+        if (t == "b" || t == "p") && s.pending_g && s.blame_keys_act() {
+            s.end_g_chord();
+            if t == "b" {
+                s.blame_open_commit();
+            } else {
+                s.blame_parent();
+            }
+            return true;
+        }
         if (t == "t" || t == "T") && s.pending_g {
             s.end_g_chord();
             let tab = if t == "t" {
@@ -3999,6 +4037,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             "b" => {
                 s.nav_open = !s.nav_open;
                 s.settle_focus();
+                true
+            }
+            "B" => {
+                s.toggle_blame();
                 true
             }
             "t" => {
@@ -5439,6 +5481,7 @@ pub const SCENES: &[SceneDef] = &[
     ("repo-view", |s| repo_view_scene(s, false)),
     ("repo-view-preview", |s| repo_view_scene(s, true)),
     ("repo-commits", |s| repo_commits_scene(s)),
+    ("repo-blame", |s| repo_blame_scene(s)),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
     // the file it shows and names the one it waits for. Last, because the state is held: the
     // scenes above expect a pane that shows the selected file.
@@ -5725,6 +5768,45 @@ fn repo_commits_scene(s: &mut AppState) {
     s.status_message = None;
 }
 
+/// The Source view of a changed file with the blame gutter on, read synchronously against a
+/// fixed clock, and the dossier of the file in the side panel.
+fn repo_blame_scene(s: &mut AppState) {
+    s.switch_workspace_view(WorkspaceView::Repo, None);
+    s.ensure_repo_files_loaded();
+    s.history.sub_view = glintdiff_core::history::HistorySubView::Files;
+    s.history.inspector = None;
+    let path = s
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.stat.path.ends_with(".rs")
+                && entry.stat.kind == glintdiff_core::git::FileChangeKind::Modified
+        })
+        .max_by_key(|entry| entry.stat.additions + entry.stat.deletions)
+        .map(|entry| entry.stat.path.clone())
+        .or_else(|| {
+            s.repo_files
+                .iter()
+                .find(|path| path.ends_with(".rs"))
+                .cloned()
+        });
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::FileInfo;
+    if let Some(path) = path {
+        s.open_repo_file(&path, true);
+    }
+    s.blame.now = Some(1_796_600_000);
+    s.toggle_blame();
+    if let Some(first) = s.blame.file.as_ref() {
+        let line = (first.first_line + 14).min(first.last_line()).max(1);
+        s.active_diff_cursor = Some((DiffSide::New, line, None));
+        s.pending_scroll_key = Some(s.source_line_key(line));
+    }
+    s.focus = FocusPane::Diff;
+    s.status_message = None;
+    s.main_rows_changed();
+}
+
 /// The application's `poll` hook: takes what background threads have finished since the last
 /// frame. Rune runs it at the start of a frame and again after the handlers of that frame.
 pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
@@ -5736,6 +5818,8 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     let held = s.pane_focus_held();
     // Answers of the worker: the change list, a file for the main pane, a definition.
     changed |= s.poll_worker();
+    // A blame of the Source view read on a thread of its own.
+    changed |= s.poll_blame();
     changed |= s.poll_fonts(tx);
     // Streamed assistant output arrives from a background thread and never blocks the UI.
     changed |= s.poll_assistant();
@@ -5771,6 +5855,8 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
         tx.focus_when_shown(key, false);
         changed = true;
     }
+    // A scroll can take the cursor or the rows in view out of the lines the gutter holds.
+    s.blame_ensure_visible();
     // An answer can make the main pane another element (its first file arrived).
     s.keep_pane_focus(held, tx);
     changed

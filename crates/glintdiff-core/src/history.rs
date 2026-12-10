@@ -426,6 +426,8 @@ pub fn dossier_rows(dossier: &FileDossier) -> Vec<crate::workspace_view::FileInf
         FileInfoRow::new("Triage", dossier.bucket.label().to_string()),
         FileInfoRow::file_history("open"),
     ];
+    let blame_row =
+        FileInfoRow::blame("Blame", "Show who last changed each line of the source (B)");
     if dossier.commits.is_empty() {
         rows.push(FileInfoRow::new(
             "History",
@@ -464,6 +466,7 @@ pub fn dossier_rows(dossier: &FileDossier) -> Vec<crate::workspace_view::FileInf
             ));
         }
     }
+    rows.push(blame_row);
     rows
 }
 
@@ -1506,7 +1509,10 @@ fn context_of(
 }
 
 /// The author of a commit, canonicalized through the repository's `.mailmap`.
-fn author_of(commit: &gix::Commit<'_>, mailmap: &gix::mailmap::Snapshot) -> (String, String, i64) {
+pub(crate) fn author_of(
+    commit: &gix::Commit<'_>,
+    mailmap: &gix::mailmap::Snapshot,
+) -> (String, String, i64) {
     let Ok(author) = commit.author() else {
         return (String::new(), String::new(), 0);
     };
@@ -1563,7 +1569,7 @@ fn parse_identity(text: &str) -> Option<(String, String)> {
 }
 
 /// The subject and the body of a message.
-fn split_subject(message: &str) -> (String, String) {
+pub(crate) fn split_subject(message: &str) -> (String, String) {
     let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
     (
         clip_bytes(subject.trim(), MAX_SUBJECT_BYTES),

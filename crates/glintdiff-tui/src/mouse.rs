@@ -33,6 +33,8 @@ pub enum Hit {
     NavRow(usize),
     /// A line's gutter mark in Repo View's Source: the row the line is in and the line.
     Gutter { row: usize, line: u32 },
+    /// A line's blame in Repo View's Source: the row the line is in and the line.
+    Blame { row: usize, line: u32 },
     /// A row of the main pane: its index in `diff_rows`.
     DiffRow(usize),
     /// A selectable row of the side panel's tab: the cursor position it stands for (a symbol
@@ -311,6 +313,14 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
         Hit::Gutter { row, .. } => {
             model.diff_cursor = row;
             effects.extend(crate::state::update(model, Msg::OpenReviewAtLine));
+        }
+        Hit::Blame { row, .. } => {
+            model.diff_cursor = row;
+            model.focus = FocusPane::Diff;
+            effects.extend(crate::state::update(
+                model,
+                Msg::Blame(crate::blame_view::BlameMsg::OpenCommit),
+            ));
         }
         Hit::SideRow(index) => {
             let selected = if model.inspector_tab == InspectorTab::AstSymbols {
