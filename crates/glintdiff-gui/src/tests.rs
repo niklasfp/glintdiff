@@ -26800,6 +26800,117 @@ fn enter_browses_a_ref_and_escape_returns_to_the_working_tree() {
 }
 
 #[test]
+fn a_tree_filter_applies_to_the_browsed_listing_not_to_the_one_left_behind() {
+    use glintdiff_core::workspace_view::RepoFileInfo;
+
+    let (_fx, mut state) = branches_state();
+    // The working tree's listing is classified and filtered before a ref is browsed.
+    state.repo_files = vec!["src/lib.rs".to_string(), "docs/readme.md".to_string()];
+    state.repo_file_info = vec![RepoFileInfo {
+        path: "src/lib.rs".to_string(),
+        language: Some("Rust"),
+        generated: false,
+        vendored: false,
+    }];
+    state.tree_filters.path = "src".to_string();
+    state.refresh_repo_files_shown();
+    assert_eq!(state.repo_files_shown(), ["src/lib.rs"]);
+
+    select_branch(&mut state, "feat/repo-view");
+    state.branch_activate();
+    assert!(state.is_read_only_browse());
+    // Nothing of the tree the reader left is still shown or filtered: the answer for the
+    // browsed commit is what the filters apply to.
+    assert!(state.repo_file_info.is_empty());
+    assert!(state.repo_files.is_empty());
+    assert!(state.repo_files_shown().is_empty());
+
+    // The browsed listing arrives: the same filter keeps only what the ref has.
+    state.repo_file_info = vec![
+        RepoFileInfo {
+            path: "src/main.rs".to_string(),
+            language: Some("Rust"),
+            generated: false,
+            vendored: false,
+        },
+        RepoFileInfo {
+            path: "README.md".to_string(),
+            language: Some("Markdown"),
+            generated: false,
+            vendored: false,
+        },
+    ];
+    state.repo_files = state
+        .repo_file_info
+        .iter()
+        .map(|info| info.path.clone())
+        .collect();
+    state.refresh_repo_files_shown();
+    assert_eq!(state.repo_files_shown(), ["src/main.rs"]);
+
+    // Returning to the working tree lists it again, with no stale browsed file.
+    state.return_to_working_tree();
+    assert!(state.repo_file_info.is_empty());
+    assert!(state.repo_files.is_empty());
+}
+
+#[test]
+fn the_branch_keys_are_plain_and_leave_the_command_chords_alone() {
+    let (_fx, mut state) = branches_state();
+    select_branch(&mut state, "feat/repo-view");
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    let branch = rt.state.branches.cursor;
+
+    // `⌘F` finds in the file; the Branches filter does not take it.
+    window_key(
+        &mut rt,
+        Key::Text("f".to_string()),
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    settle(&mut rt);
+    // The key reached find in file, which asks for the Source view in this state; the
+    // Branches filter never saw it.
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .is_some_and(|message| message.contains("In-file find works in Source view")),
+        "{:?}",
+        rt.state.status_message
+    );
+    assert!(
+        rt.state.branches.filter.text.is_empty(),
+        "the filter took no key"
+    );
+    assert_eq!(rt.state.branches.cursor, branch);
+    rt.update(|state, _| state.status_message = None);
+
+    // `⌘C` copies; it does not compare the ref.
+    let target = rt.state.config.target.clone();
+    window_key(
+        &mut rt,
+        Key::Text("c".to_string()),
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(rt.state.config.target, target);
+    assert_eq!(rt.state.views.active(), WorkspaceView::Repo);
+
+    // Plain `c` is the ref's comparison, as the Branches navigator documents.
+    window_key(&mut rt, Key::Text("c".to_string()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.views.active(), WorkspaceView::Review);
+    assert!(matches!(rt.state.config.target, DiffTarget::Range { .. }));
+}
+
+#[test]
 fn c_compares_the_selected_ref_in_review_view() {
     let (_fx, mut state) = branches_state();
     select_branch(&mut state, "feat/repo-view");

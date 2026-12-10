@@ -520,6 +520,9 @@ impl AppState {
         self.file_dossier.dossier = None;
         self.file_info.clear();
         self.repo_files.clear();
+        // The classified listing belongs to the tree the app just left, and the filters are
+        // applied to it: a stale one would show the working tree's files while browsing.
+        self.repo_file_info.clear();
         self.repo_files_loaded = false;
         self.pending_repo_handoff = keep.map(|path| (path, 1));
         if browsing {
@@ -557,6 +560,11 @@ pub fn branch_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.key == Key::Escape && s.is_read_only_browse() {
         s.return_to_working_tree();
         return true;
+    }
+    // Plain keys only: `⌘F` finds, `⌘C` copies, and `Alt-r` / `Alt-c` belong to the search
+    // dialogs.
+    if e.mods.cmd || e.mods.ctrl || e.mods.alt {
+        return false;
     }
     let Key::Text(t) = &e.key else {
         return false;

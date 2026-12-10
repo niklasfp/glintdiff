@@ -19459,6 +19459,103 @@ mod branches {
     }
 
     #[test]
+    fn the_branch_keys_are_plain_and_leave_the_control_chords_alone() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (_dir, mut model) = branches_model();
+        select_short(&mut model, "feat/repo-view");
+        let press = |code, modifiers| {
+            glintdiff_tui::runtime::map_key(KeyEvent::new(code, modifiers), &model, 10)
+        };
+        // `Ctrl-C` quits; it is not the ref's comparison.
+        assert!(matches!(
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(Msg::Quit)
+        ));
+        // `Alt-c` belongs to the search dialogs, never to the Branches list.
+        let alt = press(KeyCode::Char('c'), KeyModifiers::ALT);
+        assert!(!matches!(alt, Some(Msg::Branch(_))), "{alt:?}");
+        // The plain key is the comparison the navigator documents.
+        assert!(matches!(
+            press(KeyCode::Char('c'), KeyModifiers::NONE),
+            Some(Msg::Branch(BranchMsg::Compare))
+        ));
+        assert!(matches!(
+            press(KeyCode::Char('f'), KeyModifiers::NONE),
+            Some(Msg::Branch(BranchMsg::FocusFilter))
+        ));
+    }
+
+    #[test]
+    fn a_tree_filter_applies_to_the_browsed_listing_not_to_the_one_left_behind() {
+        let (_dir, mut model) = branches_model();
+        // The working tree's listing is classified and filtered before a ref is browsed.
+        model.repo_files = vec!["src/lib.rs".to_string(), "docs/readme.md".to_string()];
+        model.repo_file_info = vec![glintdiff_core::workspace_view::RepoFileInfo {
+            path: "src/lib.rs".to_string(),
+            language: Some("Rust"),
+            generated: false,
+            vendored: false,
+        }];
+        model.tree_filters.path = "src".to_string();
+        model.rebuild_nav_rows();
+        assert_eq!(model.repo_files_shown(), ["src/lib.rs"]);
+
+        select_short(&mut model, "feat/repo-view");
+        let effects = update(&mut model, Msg::SelectOrActivate);
+        assert!(matches!(effects.as_slice(), [Effect::RequestRepoFiles]));
+        // Nothing of the tree the reader left is still shown or filtered: the answer for the
+        // browsed commit is what the filters apply to.
+        assert!(model.repo_file_info.is_empty());
+        assert!(model.repo_files.is_empty());
+        assert!(model.repo_files_shown().is_empty());
+        assert_eq!(
+            model.repo_target(),
+            DiffTarget::SingleCommit {
+                rev: "4d81f0c2a4b6d8e0f13579bdf02468ace13579bd".to_string()
+            }
+        );
+
+        // The browsed listing arrives: the same filter keeps only what the ref has.
+        let browsed = vec![
+            glintdiff_core::workspace_view::RepoFileInfo {
+                path: "src/main.rs".to_string(),
+                language: Some("Rust"),
+                generated: false,
+                vendored: false,
+            },
+            glintdiff_core::workspace_view::RepoFileInfo {
+                path: "README.md".to_string(),
+                language: Some("Markdown"),
+                generated: false,
+                vendored: false,
+            },
+        ];
+        let files = browsed.clone();
+        let effects = update(
+            &mut model,
+            Msg::WorkerRepoFilesLoaded {
+                files,
+                truncated: false,
+            },
+        );
+        let _ = effects;
+        assert_eq!(model.repo_files_shown(), ["src/main.rs"]);
+        assert_eq!(model.repo_files.len(), 2);
+
+        // Returning to the working tree lists it again, with no stale browsed file.
+        let effects = update(&mut model, Msg::ReturnToWorkingTree);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RequestRepoFiles)),
+            "{effects:?}"
+        );
+        assert!(model.repo_file_info.is_empty());
+        assert!(model.repo_files.is_empty());
+    }
+
+    #[test]
     fn c_compares_a_branch_with_the_base_in_review_view() {
         let (_dir, mut model) = branches_model();
         select_short(&mut model, "feat/repo-view");

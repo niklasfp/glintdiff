@@ -397,6 +397,11 @@ pub fn map_key(model: &AppModel, key: KeyEvent) -> Option<Msg> {
     if model.history.sub_view != NavSubView::Branches || model.focus != FocusPane::Files {
         return None;
     }
+    // Plain keys only: `Ctrl-C` still quits, `Ctrl-F` and `⌘F` still find, and `Alt-r` /
+    // `Alt-c` belong to the search dialogs.
+    if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+        return None;
+    }
     match key.code {
         KeyCode::Enter => Some(Msg::Branch(BranchMsg::Activate)),
         KeyCode::Char('c') => Some(Msg::Branch(BranchMsg::Compare)),

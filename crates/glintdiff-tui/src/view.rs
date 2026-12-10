@@ -2911,7 +2911,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel   \\ / gv Review / Repo",
                 ),
                 Line::raw(
-                    " Repo lists:   gc Files / Commits / Branches   Commits: a Scope  f Filter  m Merges  H File history  Enter Open  Esc Back",
+                    " Repo lists:   gc Files / Commits / Branches   Commits: a Scope  f Filter  m Merges  H History  Enter Open  Esc Back",
                 ),
                 Line::from(format!(
                     "               1-4 Side panel tab, Review View: {review_tabs}"
@@ -2920,7 +2920,10 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "                                             Repo View: {repo_tabs}   ] / gt next   gT previous"
                 )),
                 Line::raw(
-                    " Mouse:        Click Pane, tab, file, line or row   Wheel Scroll under the pointer   Shift-drag Select text   Review: v Reviewed  V Cycle  x Hunk  X Flag",
+                    " Mouse:        Click Pane, tab, file, line or row   Wheel Scroll under the pointer   Shift-drag Select text",
+                ),
+                Line::raw(
+                    " Review:       v Toggle file Reviewed   V Cycle file status   x Toggle hunk Reviewed   X Flag hunk",
                 ),
                 Line::raw(
                     " Diff view:    s Layout (Auto/Split/Unified)   w Ignore whitespace   W Soft wrap   E +20 ctx   F Full",
@@ -2947,7 +2950,10 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Actions:      c New inline comment   m Diff mode switcher   / Fuzzy jump (files & AST)   T Theme picker",
                 ),
                 Line::raw(
-                    "               , Settings  e Open in $EDITOR  r Reload  q Quit   Providers: S Sync  P Publish",
+                    "               , Settings panel   e Open in $EDITOR   r Reload Git refs & working tree   q Quit",
+                ),
+                Line::raw(
+                    " Providers:    S Sync GitHub PR & Atlassian Jira/Confluence   P Publish PR review (confirm modal)",
                 ),
                 Line::raw(
                     "               ! Crash report of the last run, when there is one (y Copy  o Report on GitHub  d Dismiss)",
@@ -2959,13 +2965,19 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               GitHub thread or published comment: c Reply  R Resolve  o Reopen on GitHub, confirmed",
                 ),
                 Line::raw(
-                    "               U Edit the selected comment (in the diff: the card under the cursor)   H Show all / mine / GitHub",
+                    "               U Edit the selected comment (in the diff: the card under the cursor)",
+                ),
+                Line::raw(
+                    "               H Show all comments, only yours, or only GitHub's threads (All / Mine / GitHub)",
                 ),
                 Line::raw(
                     "               z Fold or open the selected comment's card in the diff   y Copy its link if published",
                 ),
                 Line::raw(
-                    " Fuzzy jump:   ↑/↓, Tab/Shift-Tab or Ctrl-n/p Move the selection   Enter Jump   Esc Close   Code nav: gd / Ctrl-] Definition  K Peek  Ctrl-o/i Back/forward",
+                    " Fuzzy jump:   ↑/↓, Tab/Shift-Tab or Ctrl-n/p Move the selection   Enter Jump   Esc Close",
+                ),
+                Line::raw(
+                    " Code nav:     gd / Ctrl-] Go to definition   K Peek definition   Ctrl-o/i Jump back/forward",
                 ),
                 Line::raw(
                     "               # Open a pull request by number or URL (reviewed without checking it out)",
@@ -3001,10 +3013,16 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Assistant:  A Ask (Tab: quick actions)   Enter Accept draft / jump to citation   x Dismiss draft  Esc Stop  C Clear",
                 ),
                 Line::raw(
-                    " Settings: d/u/D/R/s   Issue tracker patterns: Enter Edit / add / import   ←/→ Numeric or alphanumeric   d Remove (asks first)",
+                    " In Settings:  d Reset setting to default   u Revert to saved   D Reset section   R Reset all   s Save",
                 ),
                 Line::raw(
-                    "               Comment labels: Enter Rename / add   ←/→ Icon   b Blocking   J/K Move   d Remove   Views: Enter Edit / add / restore",
+                    "               Issue tracker patterns: Enter Edit / add / import   ←/→ Numeric or alphanumeric   d Remove (asks first)",
+                ),
+                Line::raw(
+                    "               Comment labels: Enter Rename / add   ←/→ Icon   b Blocking   J/K Move   d Remove",
+                ),
+                Line::raw(
+                    "               Review Queue views: Enter Edit / add / restore built-ins   J/K Move   d Remove",
                 ),
             ];
             // The key list is longer than the other dialogs: it takes nearly all of the screen

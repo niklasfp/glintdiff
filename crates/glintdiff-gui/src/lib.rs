@@ -3413,8 +3413,7 @@ impl AppState {
                     Some("i"),
                     PaletteAction::ToggleInspector,
                 ),
-                (
-                    "Browse at Ref", Some("Enter"), PaletteAction::BrowseAtRef),
+                ("Browse at Ref", Some("Enter"), PaletteAction::BrowseAtRef),
                 (
                     "Compare Ref with Base",
                     Some("c"),
