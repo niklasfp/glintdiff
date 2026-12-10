@@ -365,7 +365,7 @@ impl ReviewQueueProvider for GitHubQueueProvider {
                 format!("GitHub no longer has {}.", key.label()),
             )
         };
-        let answer = match self.query(DETAIL_QUERY, &json!({ "id": node_id }), "/data/node") {
+        let answer = match self.query(DETAIL_QUERY, &json!({ "id": node_id }), "/data") {
             Ok(answer) => answer,
             Err(error)
                 if error
@@ -377,20 +377,43 @@ impl ReviewQueueProvider for GitHubQueueProvider {
             Err(error) => return Err(error),
         };
         let node = answer.pointer("/data/node").unwrap_or(&Value::Null);
+        if node.is_null() {
+            let errors = answer
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let not_found = errors.is_empty()
+                || errors
+                    .iter()
+                    .any(|e| e.get("type").and_then(Value::as_str) == Some("NOT_FOUND"));
+            if not_found {
+                return Err(gone());
+            }
+            return Err(node_refusal(self.answer_failure(&answer)));
+        }
         if node.get("number").and_then(Value::as_u64) != Some(key.number) {
             return Err(gone());
         }
-        let errors = answer
-            .get("errors")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        Ok(pull_request_detail(
-            node,
-            key,
-            DetailRefused::of(errors),
-            Utc::now(),
-        ))
+        let refused = match answer.get("errors") {
+            None | Some(Value::Null) => DetailRefused::default(),
+            Some(Value::Array(errors)) => DetailRefused::of(errors),
+            Some(_) => DetailRefused::all(),
+        };
+        Ok(pull_request_detail(node, key, refused, Utc::now()))
+    }
+}
+
+/// GitHub's refusal of the one pull request it was asked about. It is about that pull request
+/// (its organisation's single sign-on, an app the organisation restricts), not about the
+/// host, so it is never a kind that holds every other row of the host.
+fn node_refusal(failure: CoreError) -> CoreError {
+    match failure {
+        CoreError::ProviderRequest(mut error) if error.kind == ProviderErrorKind::Forbidden => {
+            error.kind = ProviderErrorKind::Other;
+            CoreError::ProviderRequest(error)
+        }
+        other => other,
     }
 }
 
@@ -404,12 +427,16 @@ struct DetailRefused {
 }
 
 impl DetailRefused {
-    fn of(errors: &[Value]) -> Self {
-        let all = Self {
+    fn all() -> Self {
+        Self {
             closing_issues: true,
             reviews: true,
             checks: true,
-        };
+        }
+    }
+
+    fn of(errors: &[Value]) -> Self {
+        let all = Self::all();
         let mut refused = Self::default();
         for error in errors {
             let Some(path) = error.get("path").and_then(Value::as_array) else {
@@ -1839,6 +1866,30 @@ mod tests {
         let (url, _) = serve(move |_| ok(answer.clone()));
         let detail = provider(&url).detail(&detail_key(), "PR_kw1").unwrap();
         assert_eq!(detail.reviews, Known::Unknown);
+        assert_eq!(detail.checks, Known::Unknown);
+    }
+
+    #[test]
+    fn a_pull_request_github_refuses_does_not_hold_the_host() {
+        let (url, _) = serve(|_| {
+            ok(
+                r#"{"data": {"node": null}, "errors": [{"type": "FORBIDDEN", "path": ["node"],
+                "message": "Resource protected by organization SAML enforcement"}]}"#,
+            )
+        });
+        let error = provider_error(provider(&url).detail(&detail_key(), "PR_kw1").unwrap_err());
+        assert_eq!(error.kind, ProviderErrorKind::Other);
+        assert!(!crate::review_queue::run::ends_host(&error));
+        assert!(error.message.contains("SAML"), "{}", error.message);
+    }
+
+    #[test]
+    fn detail_with_errors_it_cannot_read_keeps_every_list_unknown() {
+        let answer = DETAIL_ANSWER.replace(r#""data": {"#, r#""errors": "oops", "data": {"#);
+        let (url, _) = serve(move |_| ok(answer.clone()));
+        let detail = provider(&url).detail(&detail_key(), "PR_kw1").unwrap();
+        assert_eq!(detail.reviews, Known::Unknown);
+        assert_eq!(detail.closing_issues, Known::Unknown);
         assert_eq!(detail.checks, Known::Unknown);
     }
 
