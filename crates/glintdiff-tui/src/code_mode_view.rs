@@ -11,15 +11,18 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use glintdiff_core::assistant::code_mode::{
-    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CODE_MODE_BADGE, CodeModeRefusal,
-    PermissionDecision, PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL,
-    files_modified_chip,
+    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
+    CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision, PermissionKind,
+    PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE, WorktreePresence,
+    code_mode_state, files_modified_chip,
 };
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
 use glintdiff_core::git::DiffTarget;
 
 use crate::mouse::Action;
-use crate::state::{AppModel, Effect, FocusPane, InspectorTab, Overlay, WorkspaceView};
+use std::path::Path;
+
+use crate::state::{AppModel, Effect, FocusPane, InspectorTab, Msg, Overlay, WorkspaceView};
 
 /// The keys of a permission card, in the order its buttons are drawn.
 pub const ALLOW_ONCE_KEY: char = 'y';
@@ -50,6 +53,83 @@ pub fn toggle(model: &mut AppModel, effects: &mut Vec<Effect>) {
         return;
     }
     effects.push(Effect::CheckCodeMode);
+}
+
+/// Whether Code Mode may start here, from what was read of the disk so far
+/// ([`AppModel::code_disk`]): nothing is read here.
+pub fn state(model: &AppModel) -> CodeModeState {
+    let workdir = model.context.workdir.as_path();
+    code_mode_state(
+        &CodeModeFacts {
+            allow_code_mode: model.config.assistant.allow_code_mode,
+            view: model.view(),
+            target: &model.target,
+            // The TUI browses no revision in Repo View: its files are the working tree.
+            browsing_rev: None,
+            workdir: Some(workdir),
+            worktree: WorktreePresence::Present,
+            config: &model.config.assistant,
+            trusted: false,
+        },
+        model.code_disk.facts(workdir),
+    )
+}
+
+/// [`Effect::CheckCodeMode`]: the answer when the disk has been read, else the reviewer is told
+/// it is being read and the answer decides when it comes.
+pub fn check_now(model: &mut AppModel) -> Option<Msg> {
+    match state(model) {
+        CodeModeState::Ready => Some(Msg::CodeModeChecked(None)),
+        CodeModeState::Refused(refusal) => Some(Msg::CodeModeChecked(Some(refusal))),
+        CodeModeState::Checking => {
+            model.code_wanted = true;
+            model.status_message = Some(CHECKING_WORKTREE.to_string());
+            None
+        }
+    }
+}
+
+/// Keeps what Code Mode needs from the disk read while Repo View shows and Code Mode is
+/// allowed, on a thread of its own; forgets it otherwise, so it is read again when Repo View
+/// opens. Called by the runtime before each frame.
+pub fn keep_disk(model: &mut AppModel) {
+    let shows = model.view() == WorkspaceView::Repo && model.config.assistant.allow_code_mode;
+    if !shows {
+        model.code_wanted = false;
+        model.code_disk.keep(None, None, || {});
+        return;
+    }
+    let workdir = model.context.workdir.clone();
+    let trust_file = model
+        .config_paths
+        .code_mode_trust_file()
+        .map(Path::to_path_buf);
+    model
+        .code_disk
+        .keep(Some(&workdir), trust_file.as_deref(), || {});
+}
+
+/// The disk was read (after the reviewer trusted the worktree, too): Code Mode starts, is
+/// refused or asks for trust now if the reviewer asked for it meanwhile.
+pub fn disk_answered(model: &mut AppModel, answer: DiskAnswer) {
+    if let Some(error) = answer.trust_error {
+        model.code_wanted = false;
+        model.status_message = Some(format!(
+            "Could not record the trust, so Code Mode stays off: {error}"
+        ));
+        return;
+    }
+    if !std::mem::take(&mut model.code_wanted) || model.code_mode() {
+        return;
+    }
+    if model.status_message.as_deref() == Some(CHECKING_WORKTREE) {
+        model.status_message = None;
+    }
+    match state(model) {
+        CodeModeState::Ready => checked(model, None),
+        CodeModeState::Refused(refusal) => checked(model, Some(refusal)),
+        CodeModeState::Checking => model.code_wanted = true,
+    }
 }
 
 /// What the runtime found about starting Code Mode here.
@@ -111,6 +191,28 @@ pub fn answer(model: &mut AppModel, decision: PermissionDecision, effects: &mut 
         id: prompt.id,
         decision,
     });
+}
+
+/// `y`, `Y` or `n` on the card: the answer, once the card has shown for a moment; before that
+/// the key is held back, so a key typed for something else as the card appears never answers.
+pub fn key_answer(
+    model: &mut AppModel,
+    decision: PermissionDecision,
+    now: std::time::Instant,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(id) = model
+        .code_assistant
+        .waiting_permission()
+        .map(|prompt| prompt.id)
+    else {
+        return answer(model, decision, effects);
+    };
+    if !model.permission_arming.armed(id, now) {
+        model.status_message = Some(TOO_SOON_MESSAGE.to_string());
+        return;
+    }
+    answer(model, decision, effects);
 }
 
 /// "Review changes →": Review View, with the mode that shows what the agent changed.
@@ -239,6 +341,10 @@ pub fn mode_row(model: &AppModel) -> Option<(Line<'static>, Vec<Segment>)> {
         ));
         segments.push((" ".to_string(), None));
         segments.push((badge, None));
+    } else if model.code_disk.is_checking() {
+        let note = format!(" {CHECKING_WORKTREE}");
+        spans.push(Span::styled(note.clone(), Style::default().fg(t.muted)));
+        segments.push((note, None));
     } else {
         spans.push(Span::styled("  gc", Style::default().fg(t.muted)));
         segments.push(("  gc".to_string(), None));

@@ -23,14 +23,11 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use glintdiff_core::ReviewWorkspace;
-use glintdiff_core::assistant::code_mode::{
-    AssistantMode, CodeModeFacts, CodeModeRefusal, WorktreePresence, code_mode_refusal,
-};
+use glintdiff_core::assistant::code_mode::AssistantMode;
 use glintdiff_core::assistant::runner::{AssistantRunners, CodeLaunch};
 use glintdiff_core::assistant::{
     AssistantChat, ChatMessage, RunnerUpdate, TurnLaunch, mcp_server_command,
 };
-use glintdiff_core::code_mode_trust::CodeModeTrust;
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::crash::CrashNotice;
@@ -917,6 +914,19 @@ fn event_loop(
             }
         }
 
+        // 1c'. What Code Mode needs from the disk, read on a thread of its own while Repo View
+        // shows.
+        crate::code_mode_view::keep_disk(model);
+        if let Some(answer) = model.code_disk.poll() {
+            let effects = update(model, Msg::CodeModeDiskAnswered(answer));
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
         // 1d. A link's preview card: its details fetched on threads of their own, and the
         // link the pointer rested on long enough to fetch.
         for (url, outcome) in model.link_card.fetches.poll() {
@@ -1331,7 +1341,7 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
         && let KeyCode::Char(ch) = key.code
         && let Some(decision) = crate::code_mode_view::permission_key(ch)
     {
-        return Some(Msg::AnswerPermission(decision));
+        return Some(Msg::PermissionKey(decision));
     }
     if key.code == KeyCode::Esc && model.symbol_list_focused() && model.symbols.is_filtered() {
         return Some(Msg::SymbolFilter(SymbolFilterMsg::Clear));
@@ -1656,23 +1666,6 @@ fn turn_launch(model: &AppModel, workspace: &ReviewWorkspace, message: ChatMessa
         ),
         user_message: message,
     }
-}
-
-/// Whether Code Mode may start here: the one check of the core, with the trust file read and
-/// the worktree's directory looked at (a handful of small reads, bounded).
-fn code_mode_check(model: &AppModel, workspace: &ReviewWorkspace) -> Option<CodeModeRefusal> {
-    let workdir = workspace.context.workdir.as_path();
-    let trust_file = model.config_paths.code_mode_trust_file();
-    code_mode_refusal(&CodeModeFacts {
-        allow_code_mode: model.config.assistant.allow_code_mode,
-        view: model.view(),
-        target: &model.target,
-        browsing_rev: None,
-        workdir: Some(workdir),
-        worktree: WorktreePresence::check(workdir),
-        config: &model.config.assistant,
-        trusted: CodeModeTrust::is_trusted_in(trust_file, workdir),
-    })
 }
 
 /// Re-reads pending draft comments (agents may add them through the assistant or MCP).
@@ -2149,13 +2142,17 @@ fn execute_effects(
                 assistant.code.clear(&workspace.store, model.session_id);
             }
             Effect::CheckCodeMode => {
-                let refusal = code_mode_check(model, workspace);
-                let more = update(model, Msg::CodeModeChecked(refusal));
-                let flow = execute_effects(
-                    more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
-                )?;
-                if !matches!(flow, Flow::Continue) {
-                    return Ok(flow);
+                // Decided from what was read of the disk off this thread; while it is still
+                // being read, the answer decides when it comes.
+                crate::code_mode_view::keep_disk(model);
+                if let Some(msg) = crate::code_mode_view::check_now(model) {
+                    let more = update(model, msg);
+                    let flow = execute_effects(
+                        more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+                    )?;
+                    if !matches!(flow, Flow::Continue) {
+                        return Ok(flow);
+                    }
                 }
             }
             Effect::TrustWorktree { workdir } => {
@@ -2170,24 +2167,12 @@ fn execute_effects(
                     );
                     continue;
                 };
-                match CodeModeTrust::trust(&file, &workdir, chrono::Utc::now()) {
-                    Ok(_) => {
-                        let refusal = code_mode_check(model, workspace);
-                        let more = update(model, Msg::CodeModeChecked(refusal));
-                        let flow = execute_effects(
-                            more, model, workspace, worker, watcher, assistant, queue_runs,
-                            terminal,
-                        )?;
-                        if !matches!(flow, Flow::Continue) {
-                            return Ok(flow);
-                        }
-                    }
-                    Err(e) => {
-                        model.status_message = Some(format!(
-                            "Could not record the trust, so Code Mode stays off: {e}"
-                        ));
-                    }
-                }
+                // Recorded on a thread of its own, which reads the facts again; the answer
+                // starts Code Mode ([`Msg::CodeModeDiskAnswered`]).
+                model
+                    .code_disk
+                    .trust(&workdir, &file, chrono::Utc::now(), || {});
+                model.code_wanted = true;
             }
             Effect::LeaveCodeMode => assistant.leave_code_mode(),
             Effect::RespondPermission { id, decision } => {

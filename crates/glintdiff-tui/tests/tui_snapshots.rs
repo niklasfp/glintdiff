@@ -20875,14 +20875,28 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     assert!(screen.contains("Allow edits in repo (session)"), "{screen}");
     assert!(screen.contains("Reject"), "{screen}");
 
-    // `y` allows it once.
+    // `y` allows it once, but not just as the card appears: a key typed for something else
+    // then is held back.
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, TOO_SOON_MESSAGE,
+    };
     let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
     let msg = glintdiff_tui::runtime::map_key(key, &model, 10).unwrap();
     assert!(matches!(
         msg,
-        Msg::AnswerPermission(PermissionDecision::AllowOnce)
+        Msg::PermissionKey(PermissionDecision::AllowOnce)
     ));
+    assert!(update(&mut model, msg).is_empty());
+    assert_eq!(model.status_message.as_deref(), Some(TOO_SOON_MESSAGE));
+    assert_eq!(
+        model.code_assistant.waiting_permission().map(|p| p.id),
+        Some(1)
+    );
+    // A moment later it answers.
+    model.permission_arming =
+        PermissionArming::shown_since(1, std::time::Instant::now() - PERMISSION_ARMING);
+    let msg = glintdiff_tui::runtime::map_key(key, &model, 10).unwrap();
     assert_eq!(
         update(&mut model, msg),
         vec![Effect::RespondPermission {
@@ -20932,7 +20946,66 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     // The keys are the side panel's: in the diff, `y` keeps its meaning.
     model.focus = glintdiff_tui::state::FocusPane::Diff;
     let msg = glintdiff_tui::runtime::map_key(key, &model, 10);
-    assert!(!matches!(msg, Some(Msg::AnswerPermission(_))), "{msg:?}");
+    assert!(
+        !matches!(msg, Some(Msg::AnswerPermission(_) | Msg::PermissionKey(_))),
+        "{msg:?}"
+    );
+    // So is a question being typed when the request arrives: its keys stay text.
+    model.focus = glintdiff_tui::state::FocusPane::Inspector;
+    model.overlay = Overlay::AssistantPrompt {
+        input: Default::default(),
+        quick: Default::default(),
+    };
+    let msg = glintdiff_tui::runtime::map_key_event(key, &model.overlay, 10);
+    assert!(
+        !matches!(msg, Some(Msg::AnswerPermission(_) | Msg::PermissionKey(_))),
+        "{msg:?}"
+    );
+}
+
+#[test]
+fn code_mode_reads_the_worktree_off_the_ui_thread_and_says_so_meanwhile() {
+    use glintdiff_core::assistant::code_mode::{AssistantMode, CHECKING_WORKTREE, CodeModeRefusal};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    // Repo View starts the look on a thread of its own; the toggle says so while it runs.
+    glintdiff_tui::code_mode_view::keep_disk(&mut model);
+    assert!(model.code_disk.is_checking());
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(screen.contains(CHECKING_WORKTREE), "{screen}");
+    // Asked for meanwhile, Code Mode waits for the answer.
+    assert_eq!(
+        update(&mut model, Msg::ToggleAssistantMode),
+        vec![Effect::CheckCodeMode]
+    );
+    assert!(glintdiff_tui::code_mode_view::check_now(&mut model).is_none());
+    assert_eq!(model.status_message.as_deref(), Some(CHECKING_WORKTREE));
+    let answer = model.code_disk.wait().unwrap();
+    let _ = update(&mut model, Msg::CodeModeDiskAnswered(answer));
+    // The scratch state directory trusts nothing: the answer asks for trust.
+    assert!(
+        matches!(model.overlay, Overlay::CodeModeTrust { .. }),
+        "{:?}",
+        model.overlay
+    );
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(!screen.contains(CHECKING_WORKTREE), "{screen}");
+    // Known now: the toggle decides at once, and an answer nobody asked for does nothing.
+    model.overlay = Overlay::None;
+    assert!(matches!(
+        glintdiff_tui::code_mode_view::check_now(&mut model),
+        Some(Msg::CodeModeChecked(Some(CodeModeRefusal::Untrusted)))
+    ));
+
+    // Leaving Repo View forgets what was read, so it is read again when it opens.
+    let mut effects = Vec::new();
+    model.switch_workspace_view(WorkspaceView::Review, &mut effects);
+    glintdiff_tui::code_mode_view::keep_disk(&mut model);
+    assert!(!model.code_disk.is_checking());
+    assert_eq!(model.code_disk.facts(&model.context.workdir), None);
 }
 
 #[test]

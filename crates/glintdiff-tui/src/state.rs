@@ -701,10 +701,12 @@ pub enum Effect {
     },
     /// Code Mode: forget the conversation, including its stored copy.
     CodeClear,
-    /// Code Mode: work out whether it may start here (the trust file and the worktree's
-    /// directory are read by the runtime) and answer with [`Msg::CodeModeChecked`].
+    /// Code Mode: work out whether it may start here from what was read of the disk
+    /// (`code_mode_view::check_now`), and answer with [`Msg::CodeModeChecked`] once that is
+    /// known.
     CheckCodeMode,
-    /// Code Mode: record that the reviewer trusted the worktree, then check again.
+    /// Code Mode: record that the reviewer trusted the worktree, on a thread of its own, then
+    /// check again ([`Msg::CodeModeDiskAnswered`]).
     TrustWorktree {
         workdir: PathBuf,
     },
@@ -928,6 +930,14 @@ pub struct AppModel {
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, apart from the read-only assistant's.
     pub code_assistant: AssistantChat,
+    /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
+    /// thread of its own while Repo View shows (`code_mode_view::keep_disk`).
+    pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
+    /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
+    /// being read: the answer decides, when it comes.
+    pub code_wanted: bool,
+    /// When the card of the request that waits appeared: its keys count only a moment later.
+    pub permission_arming: glintdiff_core::assistant::code_mode::PermissionArming,
 
     pub overlay: Overlay,
     pub dirty_banner: bool,
@@ -1633,6 +1643,9 @@ impl AppModel {
             assistant_scroll: 0,
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
+            code_disk: Default::default(),
+            code_wanted: false,
+            permission_arming: Default::default(),
             overlay: Overlay::None,
             dirty_banner: false,
             crash: None,
@@ -4108,8 +4121,13 @@ pub enum Msg {
     ToggleAssistantMode,
     /// What the runtime found about starting Code Mode here: `None` when nothing refuses it.
     CodeModeChecked(Option<CodeModeRefusal>),
-    /// Answer the Code Mode permission request that waits (`y`, `Y`, `n`, or a button).
+    /// The disk was read for Code Mode (and the trust recorded, when asked).
+    CodeModeDiskAnswered(glintdiff_core::assistant::code_mode::DiskAnswer),
+    /// Answer the Code Mode permission request that waits (a button).
     AnswerPermission(PermissionDecision),
+    /// `y`, `Y` or `n` on the card of the request that waits: answers it once the card has
+    /// shown for a moment ([`glintdiff_core::assistant::code_mode::PERMISSION_ARMING`]).
+    PermissionKey(PermissionDecision),
     /// A Code Mode turn's progress.
     CodeEvent(AssistantEvent),
     CodeFinished(Result<TurnSummary, AssistantError>),
@@ -5090,6 +5108,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::CodeEvent(event) => {
             if let AssistantEvent::PermissionRequested(prompt) = &event {
                 model.status_message = Some(crate::code_mode_view::waiting_status(model, prompt));
+                model
+                    .permission_arming
+                    .show(prompt.id, std::time::Instant::now());
             }
             model.code_assistant.apply(&event);
             return effects;
@@ -5115,6 +5136,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::CodeModeChecked(refusal) => {
             crate::code_mode_view::checked(model, refusal);
+            return effects;
+        }
+        Msg::CodeModeDiskAnswered(answer) => {
+            crate::code_mode_view::disk_answered(model, answer);
             return effects;
         }
         Msg::AssistantFinished(result) => {
@@ -5359,6 +5384,14 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::ToggleAssistantMode => crate::code_mode_view::toggle(model, &mut effects),
         Msg::AnswerPermission(decision) => {
             crate::code_mode_view::answer(model, decision, &mut effects);
+        }
+        Msg::PermissionKey(decision) => {
+            crate::code_mode_view::key_answer(
+                model,
+                decision,
+                std::time::Instant::now(),
+                &mut effects,
+            );
         }
         Msg::ReviewCodeChanges => crate::code_mode_view::review_changes(model, &mut effects),
         Msg::NextPane => {
