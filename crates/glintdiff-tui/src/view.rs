@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use glintdiff_core::ast::{SyntaxSpan, SyntaxTokenKind};
 use glintdiff_core::comment_labels::{LabelPick, LabelSet, display_name};
@@ -95,6 +96,22 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
     ];
     // The review's pull request and primary issue, each a link.
     let bold = Style::default().add_modifier(Modifier::BOLD);
+    // The worktree this window shows, when the repository has linked worktrees: a press
+    // opens the Worktree Switcher.
+    let mut worktree_badge = None;
+    if let Some(badge) = model.worktree_badge() {
+        let used: usize = spans.iter().map(Span::width).sum();
+        let span = Span::styled(
+            format!("{badge} "),
+            Style::default()
+                .fg(t.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        );
+        if used + span.width() <= usize::from(area.width) {
+            worktree_badge = Some((used, span.width()));
+        }
+        spans.push(span);
+    }
     if let Some(pr) = &model.external.pull_request {
         spans.push(link_span(
             model,
@@ -178,6 +195,21 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
     }
 
     frame.render_widget(Paragraph::new(lines).style(t.bar_style()), area);
+    if let Some((used, width)) = worktree_badge {
+        let x = area
+            .x
+            .saturating_add(u16::try_from(used).unwrap_or(u16::MAX));
+        let width = u16::try_from(width).unwrap_or(1).max(1);
+        model.hits.add(
+            Rect {
+                x,
+                y: area.y,
+                width,
+                height: 1,
+            },
+            Hit::Action(Action::OpenWorktrees),
+        );
+    }
     if show_panels && area.height > 0 {
         let at = Rect {
             x: area.x + area.width - panels_width,
@@ -2115,6 +2147,23 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         return;
     }
 
+    if matches!(model.overlay, Overlay::WorktreeSwitcher { .. }) {
+        render_worktree_switcher(model, frame, area);
+        return;
+    }
+
+    // The question has its own box: the generic dialog rectangle would leave a blank halo
+    // around it.
+    if let Overlay::SwitchReviewConfirm {
+        drafts,
+        discard_selected,
+        ..
+    } = &model.overlay
+    {
+        render_switch_review_confirm(model, frame, area, drafts, *discard_selected);
+        return;
+    }
+
     if let Overlay::OpenPullRequest {
         input,
         error,
@@ -2144,6 +2193,8 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         Overlay::None
         | Overlay::Settings(_)
         | Overlay::OpenPullRequest { .. }
+        | Overlay::WorktreeSwitcher { .. }
+        | Overlay::SwitchReviewConfirm { .. }
         | Overlay::ReviewQueue => {}
         Overlay::CrashReport { scroll } => {
             crate::crash_view::render(model, frame, centered_rect(84, 80, area), *scroll);
@@ -2232,6 +2283,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     "               z Snooze (until it changes or tomorrow)   u Bring back   N Next in the queue (in a review)",
+                ),
+                Line::raw(
+                    " Worktrees:   gw Main and linked worktrees   Enter Switch   c Compare with base   y Copy path",
                 ),
                 Line::raw(
                     " AST Symbols:  Enter Jump to symbol   / Filter the list (fn: struct: by kind)   Esc Clear filter",
@@ -3201,6 +3255,259 @@ pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+/// The Worktree Switcher: the main and linked worktrees of the repository, one row each, with
+/// the branch or detached commit, what the review database holds about it, and its issue keys.
+fn render_worktree_switcher(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let t = &model.tui_theme;
+    let popup = centered_rect(92, 76, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Worktree Switcher (gw) ")
+        .borders(Borders::ALL)
+        .style(t.surface_style())
+        .border_style(Style::default().fg(t.border_focus));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let Overlay::WorktreeSwitcher { selected } = &model.overlay else {
+        return;
+    };
+    let base = Style::default().fg(t.ink_secondary);
+    // What the list leaves for the rows, under its three header lines.
+    const HEADER_LINES: u16 = 3;
+    let list_height = usize::from(inner.height.saturating_sub(HEADER_LINES));
+    let offset = if list_height == 0 {
+        0
+    } else {
+        (selected + 1).saturating_sub(list_height)
+    };
+    let end = model.worktrees.len().min(offset + list_height.max(1));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![Span::styled(
+        "j/k move · Enter switch · c compare with base · y copy path · Esc close",
+        Style::default().fg(t.muted),
+    )]));
+    let range = if model.worktrees.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}-{} of {}", offset + 1, end, model.worktrees.len())
+    };
+    lines.push(Line::from(vec![Span::styled(
+        format!("-> {}{range}", model.context.base_ref),
+        Style::default().fg(t.warn),
+    )]));
+    lines.push(Line::raw(""));
+
+    if model.worktrees.is_empty() {
+        let text = if model.worktrees_loading {
+            "Reading the worktrees…"
+        } else if let Some(error) = &model.worktrees_error {
+            error.as_str()
+        } else {
+            "No worktree is listed."
+        };
+        lines.push(Line::from(vec![Span::styled(
+            text.to_string(),
+            Style::default().fg(t.muted),
+        )]));
+        frame.render_widget(Paragraph::new(lines).style(t.surface_style()), inner);
+        return;
+    }
+
+    let mut worktree_rows: Vec<(usize, u16)> = Vec::new();
+    for index in offset..end {
+        let worktree = &model.worktrees[index];
+        let is_selected = index == *selected;
+        let cursor = if is_selected { ">" } else { " " };
+        let name_style = if is_selected {
+            Style::default().fg(t.ink).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.ink)
+        };
+        let mut spans = vec![
+            Span::styled(
+                format!("{cursor} "),
+                Style::default().fg(t.accent_secondary),
+            ),
+            Span::styled(fit_columns(&worktree.name, 20), name_style),
+            Span::styled(
+                format!(" {}", fit_columns(&worktree.head_label(), 28)),
+                Style::default().fg(t.ink_secondary),
+            ),
+        ];
+        let mut notes: Vec<&str> = Vec::new();
+        if worktree.is_current {
+            notes.push("current");
+        }
+        if worktree.is_locked {
+            notes.push("locked");
+        }
+        if worktree.is_prunable {
+            notes.push("prunable");
+        }
+        if !notes.is_empty() {
+            spans.push(Span::styled(
+                format!(" [{}]", notes.join(", ")),
+                Style::default().fg(t.warn),
+            ));
+        }
+        if let Some(reason) = &worktree.lock_reason
+            && !reason.is_empty()
+        {
+            spans.push(Span::styled(
+                format!(" {}", one_line(reason)),
+                Style::default().fg(t.muted),
+            ));
+        }
+        if let Some(glance) = &worktree.glance
+            && let Some(line) = glance.line()
+        {
+            spans.push(Span::styled(
+                format!("  {line}"),
+                Style::default().fg(t.muted),
+            ));
+        }
+        for key in &worktree.issue_keys {
+            let url = model.external.links.resolve_key(key).url;
+            spans.push(Span::raw(" "));
+            spans.push(key_span(model, key, url.as_deref(), base));
+        }
+        let y = inner
+            .y
+            .saturating_add(HEADER_LINES)
+            .saturating_add(u16::try_from(index - offset).unwrap_or(0));
+        if y < inner.bottom() {
+            worktree_rows.push((index, y));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(lines).style(t.surface_style()), inner);
+    for (index, y) in worktree_rows {
+        model.hits.add(
+            Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: 1,
+            },
+            Hit::DialogItem(index),
+        );
+    }
+}
+
+/// `text` cut to `width` cells with an ellipsis and padded to it, so a column keeps its place
+/// however long a worktree's name is.
+fn fit_columns(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return format!("{text:<width$}");
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    used += 1;
+    if used < width {
+        out.push_str(&" ".repeat(width - used));
+    }
+    out
+}
+
+/// A lock reason as one line: Git writes it into a file, so it may hold a newline.
+fn one_line(text: &str) -> String {
+    text.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+}
+
+/// The question before a switch of review gives up text that is not saved: what would be lost,
+/// and the two answers. `Enter` keeps the text; `y` gives it up.
+fn render_switch_review_confirm(
+    model: &AppModel,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    drafts: &[&'static str],
+    discard_selected: bool,
+) {
+    let t = &model.tui_theme;
+    let mut lines = vec![
+        Line::from(vec![Span::styled(
+            "Another review will replace this one. This would be lost:",
+            Style::default().fg(t.ink),
+        )]),
+        Line::raw(""),
+    ];
+    for draft in drafts {
+        lines.push(Line::from(vec![Span::styled(
+            format!("  • {draft}"),
+            Style::default().fg(t.warn),
+        )]));
+    }
+    lines.push(Line::raw(""));
+    let hint = |text: &'static str, selected: bool| {
+        let style = if selected {
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.ink_secondary)
+        };
+        Span::styled(text, style)
+    };
+    lines.push(Line::from(vec![
+        hint("y: discard and switch", discard_selected),
+        Span::styled("    ", Style::default()),
+        hint("Esc: keep editing", !discard_selected),
+    ]));
+    let line_count = lines.len();
+    // The box is exactly as tall as what it says (two border rows around the lines), and
+    // wide enough for the longest line, up to 64% of the window.
+    let needed = u16::try_from(line_count)
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let height = needed.min(area.height);
+    let longest = lines.iter().map(Line::width).max().unwrap_or(0);
+    let width = u16::try_from(longest)
+        .unwrap_or(u16::MAX)
+        .saturating_add(4)
+        .max(area.width.saturating_mul(64) / 100)
+        .min(area.width);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Switch reviews? ")
+        .borders(Borders::ALL)
+        .style(t.surface_style())
+        .border_style(Style::default().fg(t.border_focus));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    frame.render_widget(Paragraph::new(lines).style(t.surface_style()), inner);
+    let y = inner
+        .y
+        .saturating_add(u16::try_from(line_count.saturating_sub(1)).unwrap_or(0));
+    model.hits.add_segments(
+        inner.x,
+        y,
+        inner.right(),
+        &[
+            ("y: discard and switch", Some(Action::DiscardSwitch)),
+            ("    ", None),
+            ("Esc: keep editing", Some(Action::Cancel)),
+        ],
+    );
 }
 
 #[cfg(test)]

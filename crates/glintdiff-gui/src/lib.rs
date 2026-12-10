@@ -34,6 +34,7 @@ pub mod theme;
 pub mod thread_actions_ui;
 pub mod views;
 pub mod worker;
+pub mod worktree_ui;
 
 #[cfg(test)]
 mod tests;
@@ -93,7 +94,7 @@ use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
 const G_CHORD_HINT: &str =
-    "g... (g: top, d: go to definition, t / T: next / previous side panel tab)";
+    "g... (g: top, d: go to definition, t / T: next / previous side panel tab, w: worktrees)";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -405,6 +406,8 @@ pub enum PaletteAction {
     Reload,
     /// Open Repository: the folder picker.
     OpenRepository,
+    /// Show the Worktree Switcher: the main and linked worktrees of the repository.
+    SwitchWorktree,
     /// A repository of the recent list.
     OpenRecent(PathBuf),
     ClearRecent,
@@ -659,6 +662,13 @@ pub struct AppState {
     pub patterns_ui: PatternsUi,
     /// The "Open pull request" prompt and its background fetch.
     pub open_pr: OpenPullRequestUi,
+    /// The main and linked worktrees, as the worker last listed them, and the switcher over
+    /// the window.
+    pub worktrees: Vec<glintdiff_core::refs::WorktreeInfo>,
+    pub worktrees_loading: bool,
+    pub worktrees_error: Option<String>,
+    pub worktrees_seq: u64,
+    pub worktree_ui: worktree_ui::WorktreeUi,
     /// The worker thread that does the repository work, and what is on its way to or from it.
     pub(crate) background: Background,
     /// The rows of the long lists (diff, Source view, navigator, palette), kept until their
@@ -920,6 +930,11 @@ impl AppState {
             fonts_ui: FontSettingsUi::default(),
             patterns_ui: PatternsUi::default(),
             open_pr: OpenPullRequestUi::default(),
+            worktrees: Vec::new(),
+            worktrees_loading: false,
+            worktrees_error: None,
+            worktrees_seq: 0,
+            worktree_ui: worktree_ui::WorktreeUi::default(),
             background: Background::default(),
             rows: rows::RowCache::default(),
         }
@@ -1578,9 +1593,10 @@ impl AppState {
     /// has resolved the target; when it does not resolve, the review stays as it was and the
     /// status bar says why.
     ///
-    /// A target with another [`DiffTarget::range_head`] is another review (a fetched pull
-    /// request, or the checked-out branch again) with its own session: everything that belongs
-    /// to the review left behind is dropped.
+    /// A target that is not the same review ([`DiffTarget::same_review`]: a range is compared
+    /// by head and name) is another review (a fetched pull request, a comparison, or the
+    /// checked-out branch again) with its own session: everything that belongs to the review
+    /// left behind is dropped.
     pub fn set_target(&mut self, target: DiffTarget) {
         self.switch_target(target, AfterReload::Switched);
     }
@@ -1599,11 +1615,11 @@ impl AppState {
         if self.config.target.is_checked_out() {
             return false;
         }
-        self.status_message = Some(
-            "No editor in a pull request review: the files on disk are the checked-out branch, \
-             not the reviewed commit."
-                .to_string(),
-        );
+        let noun = glintdiff_core::pull_request::review_noun(&self.config.target);
+        self.status_message = Some(format!(
+            "No editor in a {noun} review: the files on disk are the checked-out branch, not \
+             the reviewed commit."
+        ));
         true
     }
 
@@ -2316,6 +2332,11 @@ impl AppState {
                     Some("i"),
                     PaletteAction::ToggleInspector,
                 ),
+                (
+                    "Switch Worktree…",
+                    Some("gw"),
+                    PaletteAction::SwitchWorktree,
+                ),
             ]);
         }
         commands.extend([
@@ -2593,6 +2614,7 @@ impl AppState {
             }
             PaletteAction::Reload => self.reload_repo(),
             PaletteAction::OpenRepository => self.choose_repository(),
+            PaletteAction::SwitchWorktree => self.open_worktree_switcher(),
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
@@ -2631,9 +2653,12 @@ impl AppState {
             && w.is_dirty()
             && !self.dirty_banner
         {
-            if !self.config.target.is_checked_out() {
+            if glintdiff_core::pull_request::PullRequestKey::from_target(&self.config.target)
+                .is_some()
+            {
                 // The working tree and the branches are not what a pull request review shows:
-                // their changes are nothing to reload for.
+                // their changes are nothing to reload for. A comparison with another
+                // worktree's branch is watched like any range read from the object database.
                 w.clear();
                 return false;
             }
@@ -3344,6 +3369,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return open_pull_request_key(s, e);
     }
 
+    if s.worktree_ui.open {
+        s.pending_g = false;
+        return worktree_ui::worktree_key(s, e, tx);
+    }
+
     // Without a repository the keys are the start page's.
     if s.shows_start_page() {
         s.pending_g = false;
@@ -3376,7 +3406,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // Two-key `g` chord (`gd` -> go to definition, `gg` -> the top of the focused pane,
-    // `gt` / `gT` -> the next / previous side panel tab).
+    // `gt` / `gT` -> the next / previous side panel tab, `gw` -> the Worktree Switcher).
     if let Key::Text(t) = &e.key
         && !cmd
     {
@@ -3393,6 +3423,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         if t == "d" && s.pending_g {
             s.end_g_chord();
             s.code_nav_at_cursor_key(false, tx);
+            return true;
+        }
+        if t == "w" && s.pending_g {
+            s.end_g_chord();
+            s.open_worktree_switcher();
             return true;
         }
         if (t == "t" || t == "T") && s.pending_g {
@@ -4706,6 +4741,21 @@ pub const SCENES: &[SceneDef] = &[
         // The queue as a first start has it, whatever the settings of whoever renders.
         s.review_queue_scene(false, |_| {});
         s.toggle_start_page();
+    }),
+    ("worktrees", |s| {
+        // The main and linked worktrees as a repository with four linked ones lists them:
+        // one current, one locked, one gone.
+        s.worktrees = glintdiff_core::refs::sample_worktrees();
+        s.worktrees_loading = false;
+        s.worktree_ui.selected = 1;
+        s.worktree_ui.open = true;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
     }),
     ("tree", |s| {
         s.palette_open = false;

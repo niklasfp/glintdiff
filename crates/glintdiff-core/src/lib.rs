@@ -42,6 +42,7 @@ pub mod providers;
 pub mod pull_request;
 pub mod recent;
 pub mod references;
+pub mod refs;
 pub mod review_queue;
 pub mod review_threads;
 pub mod settings_changes;
@@ -81,7 +82,7 @@ use crate::providers::{
     build_atlassian_provider, build_github_issue_provider, build_github_provider,
     fetch_github_autolinks,
 };
-use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey};
+use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch};
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, collect_references, is_github_host,
 };
@@ -261,16 +262,22 @@ fn resolve_review(
     target: &DiffTarget,
 ) -> Result<(RepoContext, ReviewSession)> {
     let context = match target {
-        DiffTarget::Range { base, head } => {
+        DiffTarget::Range { base, head, name } => {
             let key = PullRequestKey::from_head_ref(head);
-            let name = key
-                .as_ref()
-                .map_or_else(|| head.clone(), PullRequestKey::review_name);
+            let name = name.clone().unwrap_or_else(|| {
+                key.as_ref()
+                    .map_or_else(|| head.clone(), PullRequestKey::review_name)
+            });
             let existing = store.get_session_by_branch(&name)?;
-            // The name of the base branch comes from the cached pull request.
-            let base_name = match existing.as_ref() {
-                Some(s) => store.get_pr_cache(s.id)?.map(|pr| pr.base_ref),
-                None => None,
+            // The name of the base branch comes from the cached pull request, and only a pull
+            // request's head has one: a comparison session shows its own base.
+            let base_name = if key.is_some() {
+                match existing.as_ref() {
+                    Some(s) => store.get_pr_cache(s.id)?.map(|pr| pr.base_ref),
+                    None => None,
+                }
+            } else {
+                None
             };
             git.resolve_range_context(cli_base, base, head, &name, base_name.as_deref())
                 .map_err(|e| match (&e, &key) {
@@ -939,10 +946,10 @@ impl ReviewWorkspace {
         // branch that names its issues is the pull request's head branch, and its own number
         // is known even before the host has been asked.
         let key = self.pull_request_key();
-        let branch = match &key {
-            Some(_) => pr.map_or("", |p| p.head_ref.as_str()),
-            None => self.context.branch_name.as_str(),
-        };
+        // A comparison's session name may hold text the branch does not (its worktree id), and a
+        // pull request's branch comes with the pull request: references are read from the
+        // branch the review compares.
+        let branch = review_branch(&self.context, pr);
         collect_references(
             resolver,
             branch,
@@ -1055,7 +1062,7 @@ impl ReviewWorkspace {
                                 })
                         }
                         None => provider
-                            .fetch_for_branch(&self.context.branch_name)
+                            .fetch_for_branch(self.context.branch())
                             .and_then(|pr| match pr {
                                 Some(pr) => {
                                     Ok(Some(self.store.upsert_pr_cache(self.session.id, &pr)?))

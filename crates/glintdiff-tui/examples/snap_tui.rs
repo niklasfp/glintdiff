@@ -120,6 +120,8 @@ const SCENES: &[&str] = &[
     "link-card-issue",
     "link-card-loading",
     "link-card-offline",
+    "worktrees",
+    "worktrees-confirm",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -209,6 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|pr| pr.base_ref())
                 .unwrap_or_default(),
             head,
+            name: None,
         },
         None => DiffTarget::BranchAndWorkingTree,
     };
@@ -369,6 +372,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     thread_id: "PRRT_sample".to_string(),
                     action: glintdiff_core::thread_actions::ThreadAction::Resolve,
                 });
+        }
+        "worktrees" | "worktrees-confirm" => {
+            model.worktrees = glintdiff_core::refs::sample_worktrees();
+            model.worktrees_loading = false;
+            model.overlay = glintdiff_tui::Overlay::WorktreeSwitcher { selected: 1 };
+            if scene == "worktrees-confirm" {
+                // The question as the app reaches it: a switch while the assistant is still
+                // answering.
+                model.assistant.busy = true;
+                let _ = update(&mut model, glintdiff_tui::Msg::MoveDown);
+                let _ = update(&mut model, glintdiff_tui::Msg::OverlayConfirm);
+            }
         }
         "issues" => {
             // A canned pull request and issue references, so the links can be inspected

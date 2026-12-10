@@ -49,7 +49,15 @@ pub enum DiffTarget {
     /// `merge-base(base, head) -> head` between two revisions, read from the object database
     /// only: never `HEAD`, the index or the working tree. A pull request review uses it with
     /// the refs fetched under `refs/glintdiff/pr/` (see [`crate::pull_request`]).
-    Range { base: String, head: String },
+    Range {
+        base: String,
+        head: String,
+        /// The name the review goes by, when it is not the head itself: a comparison with
+        /// another worktree's branch has a session of its own, never the one the branch's
+        /// checked-out review uses ([`crate::refs::comparison_target`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
 }
 
 impl DiffTarget {
@@ -71,6 +79,23 @@ impl DiffTarget {
         self.range_head().is_none()
     }
 
+    /// Whether `other` reviews the same thing: the same mode and, for a range, the same head
+    /// under the same review name. Two detached worktrees can compare the same commit, so the
+    /// head alone does not identify a comparison's review.
+    pub fn same_review(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Range { head, name, .. },
+                Self::Range {
+                    head: other_head,
+                    name: other_name,
+                    ..
+                },
+            ) => head == other_head && name == other_name,
+            _ => self.range_head() == other.range_head(),
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::BranchAndWorkingTree => "Branch + Working Tree".to_string(),
@@ -81,7 +106,7 @@ impl DiffTarget {
                 format!("Commit {}", rev.chars().take(8).collect::<String>())
             }
             Self::SinceLastReview => "Since Last Review Pass".to_string(),
-            Self::Range { base, head } => match PullRequestKey::from_head_ref(head) {
+            Self::Range { base, head, .. } => match PullRequestKey::from_head_ref(head) {
                 Some(pr) => format!("Pull Request #{}", pr.number()),
                 None => format!("{base}...{head}"),
             },
@@ -134,13 +159,30 @@ pub struct RepoContext {
     pub workdir: PathBuf,
     pub git_dir: PathBuf,
     pub git_common_dir: PathBuf,
+    /// The review's name and the key of its session: the checked-out branch, `PR #123 (origin)`
+    /// for a pull request, or a comparison's name (`feat/x (worktree wt-2)`).
     pub branch_name: String,
+    /// The branch the review compares, when that is not `branch_name`: the head of a
+    /// [`DiffTarget::Range`] that names a branch (a worktree comparison), or `HEAD@abcdef12`
+    /// for a detached one. `None` for the checked-out branch and for a pull request, whose
+    /// branch comes with its pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_branch: Option<String>,
     pub head_oid: Option<String>,
     pub base_ref: String,
     pub base_oid: Option<String>,
     pub merge_base_oid: Option<String>,
     pub on_base_branch: bool,
     pub commits: Vec<CommitSummary>,
+}
+
+impl RepoContext {
+    /// The branch being reviewed: the compared branch of a range, else the review's name,
+    /// which for the checked-out branch is its branch. A pull request's branch comes from the
+    /// pull request, never from here.
+    pub fn branch(&self) -> &str {
+        self.head_branch.as_deref().unwrap_or(&self.branch_name)
+    }
 }
 
 /// Kind of change applied to a file.
@@ -543,6 +585,12 @@ impl GitRepository {
         &self.git_common_dir
     }
 
+    /// The repository opened on the calling thread, for read-only discovery of the refs and
+    /// worktrees the shared modules need (`refs`, branches).
+    pub(crate) fn local_repo(&self) -> gix::Repository {
+        self.repo.to_thread_local()
+    }
+
     /// Loads `.gitattributes` and `.git/info/attributes` for smart triage classification.
     pub fn load_gitattributes(&self) -> GitAttributes {
         GitAttributes::load(&self.workdir, &self.git_dir)
@@ -682,6 +730,18 @@ impl GitRepository {
     ) -> Result<RepoContext> {
         let repo = self.repo.to_thread_local();
         let head_id = resolve_commit_oid(&repo, head)?;
+        // The branch a comparison compares, when its head is one: the review's name may be a
+        // name of its own. A detached head keeps the glance's `HEAD@abcdef12` label.
+        let head_branch = if repo
+            .find_reference(format!("refs/heads/{head}").as_str())
+            .is_ok()
+        {
+            Some(head.to_string())
+        } else if gix::ObjectId::from_hex(head.as_bytes()).is_ok() {
+            Some(format!("HEAD@{}", &head[..8.min(head.len())]))
+        } else {
+            None
+        };
 
         let (resolved_base, base_id) =
             resolve_base_ref(&repo, cli_base, Some(base), base_name, Some(head_id))?;
@@ -707,6 +767,7 @@ impl GitRepository {
             git_dir: self.git_dir.clone(),
             git_common_dir: self.git_common_dir.clone(),
             branch_name: name.to_string(),
+            head_branch,
             head_oid: Some(head_id.to_string()),
             base_ref,
             base_oid: base_id.map(|id| id.to_string()),
@@ -760,6 +821,7 @@ impl GitRepository {
             git_dir: self.git_dir.clone(),
             git_common_dir: self.git_common_dir.clone(),
             branch_name,
+            head_branch: None,
             head_oid: head_id.map(|id| id.to_string()),
             base_ref,
             base_oid: base_id.map(|id| id.to_string()),
@@ -3171,6 +3233,29 @@ mod tests {
         assert_eq!(label("ブランチ/機能/長い名前"), "Commit ブランチ/機能/");
     }
 
+    #[test]
+    fn two_comparisons_of_one_commit_are_different_reviews_when_their_names_differ() {
+        let range = |name: Option<&str>| DiffTarget::Range {
+            base: "main".into(),
+            head: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+            name: name.map(str::to_string),
+        };
+        assert!(
+            range(Some("HEAD@deadbeef (worktree a)"))
+                .same_review(&range(Some("HEAD@deadbeef (worktree a)")))
+        );
+        assert!(
+            !range(Some("HEAD@deadbeef (worktree a)"))
+                .same_review(&range(Some("HEAD@deadbeef (worktree b)")))
+        );
+        assert!(!range(None).same_review(&range(Some("named"))));
+        assert!(DiffTarget::BranchAndWorkingTree.same_review(&DiffTarget::CommittedOnly));
+        assert!(
+            !DiffTarget::BranchAndWorkingTree.same_review(&range(None)),
+            "a checked-out mode and a range are different reviews"
+        );
+    }
+
     fn run_git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
             .args(args)
@@ -3305,6 +3390,7 @@ mod tests {
         let range = DiffTarget::Range {
             base: "main".to_string(),
             head: "feat/submodules".to_string(),
+            name: None,
         };
         let ranged = git_repo.list_changes(&range_ctx, &range, None).unwrap();
         assert_eq!(ranged, committed);

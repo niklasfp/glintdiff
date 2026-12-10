@@ -98,6 +98,9 @@ pub(crate) enum Switch {
     /// Applies a repository that already finished opening off the UI thread while a draft
     /// appeared.
     Apply(Box<OpenedRepository>),
+    /// Shows another review of the repository already open: a comparison with another
+    /// worktree's branch. It replaces what belongs to the review on screen, so it asks first.
+    Target(DiffTarget),
     /// Closes the repository: the window shows the start page.
     Close,
 }
@@ -116,6 +119,7 @@ impl PendingSwitch {
     pub(crate) fn title(&self) -> &'static str {
         match self.switch {
             Switch::Open { .. } | Switch::Apply(_) => "Open another repository?",
+            Switch::Target(_) => "Show another review?",
             Switch::Close => "Close the repository?",
         }
     }
@@ -124,6 +128,7 @@ impl PendingSwitch {
     pub(crate) fn discard_label(&self) -> &'static str {
         match self.switch {
             Switch::Open { .. } | Switch::Apply(_) => "Discard and open",
+            Switch::Target(_) => "Discard and compare",
             Switch::Close => "Discard and close",
         }
     }
@@ -335,6 +340,13 @@ impl AppState {
         reference: PullRequestRef,
     ) {
         self.start_probe(folder, Some(reference), true);
+    }
+
+    /// A worktree of this repository is opened as its own working tree: the folder must still
+    /// be one, and the probe never walks up to a parent repository when its `.git` file is
+    /// gone (a worktree that was removed).
+    pub(crate) fn open_worktree_repository(&mut self, folder: PathBuf) {
+        self.start_probe(folder, None, true);
     }
 
     /// Close Repository: the window goes back to the start page. The reviewer is asked first
@@ -595,6 +607,25 @@ impl AppState {
         self.repository.confirm.is_some()
     }
 
+    /// Shows another review of the repository in place of this one (a comparison with another
+    /// worktree's branch), asking first when text or an answer would be lost.
+    pub(crate) fn request_target_switch(&mut self, target: DiffTarget) {
+        self.worktree_ui.open = false;
+        let switch = Switch::Target(target);
+        let drafts = self.unsaved_drafts();
+        if drafts.is_empty() {
+            self.switch_now(switch, false);
+        } else {
+            self.palette_open = false;
+            self.repository.confirm = Some(PendingSwitch {
+                switch,
+                drafts,
+                discard_selected: false,
+            });
+            self.pending_focus = Some(SWITCH_DIALOG_KEY);
+        }
+    }
+
     // ----- The switch ---------------------------------------------------------------------
 
     fn switch_now(&mut self, switch: Switch, confirmed: bool) {
@@ -629,6 +660,18 @@ impl AppState {
             }
             Switch::Apply(opened) => {
                 self.apply_opened(*opened);
+            }
+            Switch::Target(target) => {
+                // The drafts the question was about go with the review they were written in.
+                self.assistant_runner.cancel();
+                self.assistant_input = rune::TextEdit::default();
+                self.composer_open = false;
+                self.composer_body = rune::TextEdit::default();
+                self.publish_open = false;
+                self.publish_summary = rune::TextEdit::default();
+                self.thread_dialog = None;
+                self.thread_reply = rune::TextEdit::default();
+                self.set_target(target);
             }
             Switch::Open { path, pull_request } => {
                 let config = GuiConfig {

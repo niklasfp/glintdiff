@@ -9,7 +9,7 @@ use crate::comment_time;
 use crate::error::Result;
 use crate::git::{FileChangeStat, RepoContext, SubmoduleChange};
 use crate::providers::ExternalReviewContext;
-use crate::pull_request::{review_branch, review_phrase};
+use crate::pull_request::{PullRequestKey, review_branch, review_phrase, review_title};
 use crate::references::{IssueReference, PrimaryIssue};
 use crate::store::{AnchorKind, CommentState, DerivedStatus, ReviewComment};
 use chrono::{DateTime, FixedOffset, Local, Utc};
@@ -256,7 +256,12 @@ fn render_markdown(
             out.push_str("\n\n");
         }
     } else {
-        out.push_str(&format!("# GlintDiff Review — `{}`\n\n", ctx.branch_name));
+        let title = if PullRequestKey::from_review_name(&ctx.branch_name).is_some() {
+            ctx.branch_name.as_str()
+        } else {
+            review_title(ctx, external.pull_request.as_ref())
+        };
+        out.push_str(&format!("# GlintDiff Review — `{title}`\n\n"));
         out.push_str(&format!("- **Base:** `{}`\n", ctx.base_ref));
         if let Some(mb) = &ctx.merge_base_oid {
             out.push_str(&format!("- **Merge-base:** `{}`\n", short_oid(mb)));
@@ -469,6 +474,7 @@ mod tests {
             git_dir: PathBuf::from("/repo/.git"),
             git_common_dir: PathBuf::from("/repo/.git"),
             branch_name: "feature/proj-1234-times".into(),
+            head_branch: None,
             head_oid: None,
             base_ref: "main".into(),
             base_oid: None,

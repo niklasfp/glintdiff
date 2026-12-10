@@ -115,6 +115,11 @@ pub enum WorkerReq<F: WorkerFrontend> {
     ImportPatterns {
         config: Box<AppConfig>,
     },
+    /// List the main and linked worktrees of the repository the worker has open. Read-only
+    /// discovery, answered by [`WorkerResp::WorktreesLoaded`].
+    ListWorktrees {
+        seq: u64,
+    },
     ResolveDefinition {
         seq: u64,
         focused: Box<FocusedFileView>,
@@ -200,6 +205,13 @@ pub enum WorkerResp<F: WorkerFrontend> {
     /// What the import did, or why nothing was imported.
     PatternsImported {
         outcome: Result<ImportReport, String>,
+    },
+    /// The worktrees of the repository, main first. `error` says why the list is empty or
+    /// shorter than the worktrees Git knows, when it is.
+    WorktreesLoaded {
+        seq: u64,
+        worktrees: Vec<crate::refs::WorktreeInfo>,
+        error: Option<String>,
     },
     DefinitionResolved {
         seq: u64,
@@ -318,6 +330,21 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         WorkerReq::ImportPatterns { config } => WorkerResp::PatternsImported {
             outcome: autolink_settings::import_from_github(ws, &config),
         },
+        WorkerReq::ListWorktrees { seq } => {
+            let resolver = ws.link_resolver(None, None).unwrap_or_default();
+            match crate::refs::list_worktrees(&ws.git, &resolver) {
+                Ok(worktrees) => WorkerResp::WorktreesLoaded {
+                    seq,
+                    worktrees,
+                    error: None,
+                },
+                Err(e) => WorkerResp::WorktreesLoaded {
+                    seq,
+                    worktrees: Vec::new(),
+                    error: Some(e.to_string()),
+                },
+            }
+        }
         WorkerReq::CompleteStats { seq, mut stats } => {
             let error = ws.complete_stats(&mut stats).err().map(|e| e.to_string());
             WorkerResp::StatsCompleted { seq, stats, error }

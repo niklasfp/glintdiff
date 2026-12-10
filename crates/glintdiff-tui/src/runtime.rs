@@ -725,6 +725,15 @@ fn event_loop(
                     Msg::WorkerImagePrepared { key, result }
                 }
                 WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+                WorkerResp::WorktreesLoaded {
+                    seq,
+                    worktrees,
+                    error,
+                } => Msg::WorkerWorktrees {
+                    seq,
+                    worktrees,
+                    error,
+                },
                 WorkerResp::Error { task, message, .. } => Msg::WorkerError { task, message },
             };
             let effects = update(model, msg);
@@ -804,12 +813,14 @@ fn event_loop(
             && w.is_dirty()
             && !model.dirty_banner
         {
-            if model.target.is_checked_out() {
-                let _ = update(model, Msg::WatcherDirty);
-            } else {
+            if glintdiff_core::pull_request::PullRequestKey::from_target(&model.target).is_some() {
                 // The working tree and the branches are not what a pull request review shows:
-                // their changes are nothing to reload for.
+                // their changes are nothing to reload for. A comparison with another
+                // worktree's branch is watched like any range read from the object database:
+                // its head can move.
                 w.clear();
+            } else {
+                let _ = update(model, Msg::WatcherDirty);
             }
         }
 
@@ -1253,6 +1264,26 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
                 _ => None,
             };
         }
+        Overlay::WorktreeSwitcher { .. } => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Down | KeyCode::Char('j') => Some(Msg::MoveDown),
+                KeyCode::Up | KeyCode::Char('k') => Some(Msg::MoveUp),
+                KeyCode::Char('c') => Some(Msg::CompareWorktree),
+                KeyCode::Char('y') => Some(Msg::CopyWorktreePath),
+                _ => None,
+            };
+        }
+        Overlay::SwitchReviewConfirm { .. } => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Enter => Some(Msg::OverlayConfirm),
+                KeyCode::Char('y') => Some(Msg::DiscardReviewSwitch),
+                KeyCode::Tab | KeyCode::Left | KeyCode::Right => Some(Msg::OverlayTab),
+                _ => None,
+            };
+        }
         Overlay::CrashReport { .. } => return crate::crash_view::map_key(key, half_page),
         // Its keys depend on the panel's state: `map_key` routes them.
         Overlay::ReviewQueue => return None,
@@ -1427,6 +1458,7 @@ fn execute_effects(
                 worker.open_pull_request(&repository, reference, &model.config);
             }
             Effect::CancelOpenPullRequest => worker.cancel_pull_request(),
+            Effect::ListWorktrees { seq } => worker.send(WorkerReq::ListWorktrees { seq }),
             Effect::SwitchReview {
                 target,
                 notice,

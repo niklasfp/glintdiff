@@ -59,6 +59,11 @@ pub struct ReviewArgs {
     #[arg(long, global = true, value_name = "REV", hide = true)]
     pub head: Option<String>,
 
+    /// The review's session name, when it is not its head: the name of a comparison with
+    /// another worktree's branch. The apps hand it to their MCP server with `--head`.
+    #[arg(long, global = true, value_name = "NAME", hide = true)]
+    pub review_name: Option<String>,
+
     #[arg(long, global = true, value_name = "THEME", help = theme_help())]
     pub theme: Option<String>,
 }
@@ -137,6 +142,11 @@ impl ReviewArgs {
     /// Rules that compare one switch with another's value belong here, so both binaries reject
     /// the same command lines with the same message.
     pub fn selection(&self) -> Result<ReviewSelection, SwitchConflict> {
+        if self.review_name.is_some() && self.head.is_none() {
+            return Err(SwitchConflict::new(
+                "'--review-name <NAME>' requires '--head <REV>'",
+            ));
+        }
         // A pull request or a named head is reviewed from the object database, as a whole:
         // the modes that need the working tree or pick one commit do not apply to it.
         let ref_only = match (&self.pr, &self.head) {
@@ -180,6 +190,7 @@ impl ReviewArgs {
                 target: DiffTarget::Range {
                     base,
                     head: head.clone(),
+                    name: self.review_name.clone(),
                 },
                 pr: None,
                 theme: self.theme.clone(),
@@ -264,6 +275,7 @@ impl ReviewArgs {
             (self.repo.is_some(), "'--repo <PATH>'"),
             (self.pr.is_some(), "'--pr <PR>'"),
             (self.head.is_some(), "'--head <REV>'"),
+            (self.review_name.is_some(), "'--review-name <NAME>'"),
             (self.base.is_some(), "'--base <REF>'"),
             (
                 self.commit.is_some() || self.mode != DiffMode::Branch,
@@ -426,7 +438,30 @@ pub mod conformance {
                 selects(DiffTarget::Range {
                     base: "refs/glintdiff/pr/origin/7/base".into(),
                     head: "refs/glintdiff/pr/origin/7/head".into(),
+                    name: None,
                 }),
+            ),
+            accept(
+                &[
+                    "--head",
+                    "feature",
+                    "--review-name",
+                    "feature (worktree PROJ-9-old)",
+                    "--base",
+                    "main",
+                ],
+                ReviewSelection {
+                    base: Some("main".into()),
+                    ..selects(DiffTarget::Range {
+                        base: String::new(),
+                        head: "feature".into(),
+                        name: Some("feature (worktree PROJ-9-old)".into()),
+                    })
+                },
+            ),
+            reject(
+                &["--review-name", "feature (worktree PROJ-9-old)"],
+                "error: '--review-name <NAME>' requires '--head <REV>'",
             ),
             accept(
                 &["--head", "feature", "--base", "main", "--mode", "committed"],
@@ -435,6 +470,7 @@ pub mod conformance {
                     ..selects(DiffTarget::Range {
                         base: String::new(),
                         head: "feature".into(),
+                        name: None,
                     })
                 },
             ),
@@ -569,6 +605,10 @@ pub mod conformance {
             reject(
                 &["queue", "--head", "feature"],
                 "error: 'queue' cannot be used with '--head <REV>': the queue picks the repository and the pull request",
+            ),
+            reject(
+                &["queue", "--review-name", "feature (worktree PROJ-9-old)"],
+                "error: 'queue' cannot be used with '--review-name <NAME>': the queue picks the repository and the pull request",
             ),
             reject(
                 &["queue", "--theme"],
@@ -800,7 +840,13 @@ mod tests {
             let reparsed = parse(&shared).unwrap_or_else(|err| panic!("{err}"));
             assert_eq!(reparsed.target, key.target());
             assert_eq!(reparsed.pr, None);
-            assert_eq!(reparsed.base.as_deref(), base);
+            // A pull request's fetched head derives its base; the app's display name is never
+            // sent as a hard base.
+            assert_eq!(reparsed.base, None);
+            assert!(
+                command.iter().all(|arg| arg != "--base"),
+                "a pull request range names no base: {command:?}"
+            );
         }
     }
 
@@ -810,6 +856,7 @@ mod tests {
         assert!(help.contains("--pr <PR>"), "{help}");
         assert!(help.contains("without checking it out"), "{help}");
         assert!(!help.contains("--head"), "{help}");
+        assert!(!help.contains("--review-name"), "{help}");
     }
 
     #[test]

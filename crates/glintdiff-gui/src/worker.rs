@@ -646,7 +646,7 @@ impl AppState {
         };
         // The target that is resolved now, also when an earlier switch is still on its way.
         let previous = ws.target.clone();
-        let switches_review = self.config.target.range_head() != previous.range_head();
+        let switches_review = !self.config.target.same_review(&previous);
         let b = &mut self.background;
         b.reload_seq += 1;
         b.file_seq += 1;
@@ -1351,6 +1351,11 @@ impl AppState {
                 }
                 // The stats the list came without, after the file: the rows in view first.
                 self.request_stats(FIRST_STATS_BATCH);
+                // The worktrees are local; they come after the first file and its stats so the
+                // badge never delays the diff. A later reload keeps the list it has.
+                if self.worktrees_seq == 0 {
+                    self.request_worktrees();
+                }
             }
             WorkerResp::StatsCompleted { seq, stats, error } => {
                 // In place, and only when the answer is for the list on screen: no row
@@ -1504,6 +1509,11 @@ impl AppState {
             }
             // The GUI imports patterns on its own thread (`settings/patterns.rs`).
             WorkerResp::PatternsImported { .. } => {}
+            WorkerResp::WorktreesLoaded {
+                seq,
+                worktrees,
+                error,
+            } => self.apply_worktrees(seq, worktrees, error),
             WorkerResp::DefinitionResolved {
                 seq,
                 query_name,

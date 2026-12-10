@@ -147,6 +147,7 @@ pub fn render_app(
     );
     mount_about_modal(s, theme, kit, &mut overlays);
     crate::crash_ui::mount_crash_report(s, theme, kit, &mut overlays);
+    crate::worktree_ui::mount(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
     // A link's preview card floats over whatever the link is in.
@@ -445,6 +446,21 @@ fn render_toolbar(
                 .font(theme.ui_semibold(kit))
                 .color(theme.ink),
         );
+    // The worktree this window shows, when the repository has linked ones: a press opens the
+    // Worktree Switcher.
+    if let Some(badge) = s.worktree_badge() {
+        bar = bar.child(
+            row()
+                .key("toolbar-worktree-badge")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(theme.selected_bg)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState| st.open_worktree_switcher())
+                .child(text(badge).font(theme.small(kit)).color(theme.accent)),
+        );
+    }
     // The review's pull request and primary issue, each a link.
     if let Some(pr) = &s.external.pull_request {
         bar = bar.child(

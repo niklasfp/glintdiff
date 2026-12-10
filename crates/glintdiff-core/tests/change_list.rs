@@ -328,6 +328,7 @@ fn every_target_lists_the_recorded_rows_stats_and_hashes() {
             DiffTarget::Range {
                 base: "main".into(),
                 head: "feat".into(),
+                name: None,
             },
         ),
         COMMITTED_ONLY,

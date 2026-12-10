@@ -280,6 +280,15 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             Msg::WorkerImagePrepared { key, result }
         }
         WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+        WorkerResp::WorktreesLoaded {
+            seq,
+            worktrees,
+            error,
+        } => Msg::WorkerWorktrees {
+            seq,
+            worktrees,
+            error,
+        },
         WorkerResp::Error { task, message, .. } => Msg::WorkerError { task, message },
     }
 }
@@ -299,6 +308,7 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         | WorkerResp::ReviewPublished { .. }
         | WorkerResp::ThreadActed { .. }
         | WorkerResp::PatternsImported { .. }
+        | WorkerResp::WorktreesLoaded { .. }
         | WorkerResp::Error { .. } => "other",
     }
 }

@@ -487,7 +487,7 @@ fn run_assistant(
 /// subcommand) of what the shared switches select.
 enum Launch {
     Queue(QueueSelection),
-    Review(Box<Cli>, ReviewSelection),
+    Review(Box<Cli>, Box<ReviewSelection>),
 }
 
 /// Parses the command line. `queue` reads the shared switches its own way: it picks the
@@ -502,7 +502,7 @@ where
         return cli_args::queue_selection_for::<Cli>(&cli.review).map(Launch::Queue);
     }
     let selection = cli_args::selection_for::<Cli>(&cli.review)?;
-    Ok(Launch::Review(Box::new(cli), selection))
+    Ok(Launch::Review(Box::new(cli), Box::new(selection)))
 }
 
 /// `glintdiff queue`: the picker, then the review of the pull request picked.
@@ -523,7 +523,7 @@ fn main() -> Result<()> {
     let (cli, selection) = match parse_launch(std::env::args_os()).unwrap_or_else(|err| err.exit())
     {
         Launch::Queue(selection) => return run_queue(selection),
-        Launch::Review(cli, selection) => (*cli, selection),
+        Launch::Review(cli, selection) => (*cli, *selection),
     };
     // Only the terminal UI keeps crash reports: a subcommand's panic is said on stderr, where a
     // script or an agent reads it, and one that only met a closed pipe (`summary | head`) is no
@@ -777,7 +777,7 @@ mod tests {
     fn select(args: &[&str]) -> Result<ReviewSelection, clap::Error> {
         let argv = std::iter::once("glintdiff").chain(args.iter().copied());
         match parse_launch(argv)? {
-            Launch::Review(_, selection) => Ok(selection),
+            Launch::Review(_, selection) => Ok(*selection),
             Launch::Queue(_) => panic!("{args:?} selected the queue"),
         }
     }
