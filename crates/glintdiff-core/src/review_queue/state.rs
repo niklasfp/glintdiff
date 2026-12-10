@@ -712,6 +712,25 @@ impl ReviewQueue {
         account
     }
 
+    /// Every row the queue holds, in every listing of every account; a row in two listings
+    /// comes twice.
+    pub fn all_rows(&self) -> impl Iterator<Item = &QueueRow> {
+        self.accounts
+            .iter()
+            .flat_map(|account| account.listings())
+            .flat_map(|listing| &listing.rows)
+    }
+
+    /// The row of the pull request `number` of `repo_path` on `host`, if a listing holds it.
+    /// Hosts and repository paths compare without regard to case.
+    pub fn find(&self, host: &str, repo_path: &str, number: u64) -> Option<&QueueRow> {
+        self.all_rows().find(|row| {
+            row.item.key.number == number
+                && row.item.key.host.eq_ignore_ascii_case(host)
+                && row.item.key.repo_path.eq_ignore_ascii_case(repo_path)
+        })
+    }
+
     /// The rows of `view`, narrowed by the ad hoc `filter` when there is one, sorted by the
     /// filter's `sort:` when it names one and by the view's otherwise. A row either query
     /// answers `No` for is left out; one that is kept although a query cannot answer for it is

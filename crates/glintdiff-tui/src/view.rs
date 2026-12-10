@@ -65,6 +65,10 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
         render_overlay(model, frame, area);
     }
 
+    // A link's preview card goes over everything, before the links are collected: a link it
+    // covers is no link.
+    crate::link_card::render(model, frame, area);
+
     // The frame is complete: note which of its cells are links.
     model.links.end_frame(frame.buffer_mut());
 }
@@ -2234,6 +2238,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     " PR & issues:  Enter Open link in browser   y Copy link   * Pin as primary issue   - No primary issue",
+                ),
+                Line::raw(
+                    "               K Preview card of the row (a link under the mouse shows one too)   Esc Close the card",
                 ),
                 Line::raw(
                     " Assistant:    A Ask (Tab: quick actions)   Enter Accept draft / jump to citation   x Dismiss draft   Esc Stop   C Clear",

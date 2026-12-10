@@ -3068,6 +3068,47 @@ impl ReviewStore {
     }
 }
 
+impl ReviewStore {
+    /// The issue the review database at `db_path` keeps under `issue_key`, read the way
+    /// [`ReviewStore::glance`] reads: read-only, nothing created, `None` whenever it cannot be
+    /// read right now. For a preview card, off the UI thread.
+    pub fn peek_issue_cache(db_path: &Path, issue_key: &str) -> Option<IssueInfo> {
+        let conn = open_for_glance(db_path)?;
+        let (key, provider, url, title, status, description_md, criteria, docs, fetched_at) = conn
+            .query_row(
+                "SELECT issue_key, provider, url, title, status, description_md,
+                        acceptance_criteria_md, linked_docs_json, fetched_at
+                 FROM issue_cache WHERE issue_key = ?1",
+                params![issue_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                    ))
+                },
+            )
+            .ok()?;
+        Some(IssueInfo {
+            key,
+            provider,
+            url,
+            title,
+            status,
+            description_md,
+            acceptance_criteria_md: criteria,
+            linked_docs: serde_json::from_str(&docs).unwrap_or_default(),
+            fetched_at: parse_ts(&fetched_at),
+        })
+    }
+}
+
 /// Opens the database at `db_path` for [`ReviewStore::glance`]: read-only, and in a way that
 /// creates no file.
 ///
@@ -3310,6 +3351,33 @@ mod tests {
             }
         });
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_cached_issue_is_peeked_read_only_and_a_missing_database_is_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("glintdiff.db");
+        assert_eq!(ReviewStore::peek_issue_cache(&db_path, "#37"), None);
+        assert!(!db_path.exists());
+        let issue = IssueInfo {
+            key: "#37".into(),
+            provider: "github".into(),
+            url: "https://github.com/acme/app/issues/37".into(),
+            title: "Render images".into(),
+            status: "open".into(),
+            description_md: "Pictures.".into(),
+            acceptance_criteria_md: None,
+            linked_docs: Vec::new(),
+            fetched_at: Utc::now(),
+        };
+        {
+            let store = ReviewStore::open(&db_path).unwrap();
+            store.upsert_issue_cache(&issue).unwrap();
+        }
+        let peeked = ReviewStore::peek_issue_cache(&db_path, "#37").unwrap();
+        assert_eq!(peeked.title, "Render images");
+        assert_eq!(peeked.url, issue.url);
+        assert_eq!(ReviewStore::peek_issue_cache(&db_path, "#38"), None);
     }
 
     #[test]

@@ -22242,3 +22242,95 @@ fn the_loader_turns_with_animations_on_and_stands_still_with_them_off() {
         );
     }
 }
+
+#[test]
+fn resting_on_an_issue_link_shows_its_card_and_esc_or_leaving_takes_it_down() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    let setup = SCENES
+        .iter()
+        .find(|(scene, _)| *scene == "issues")
+        .expect("the issues scene")
+        .1;
+    rt.update(|s, _| setup(s));
+    rt.frame(1.0 / 60.0);
+
+    // `#37` was fetched by the review's sync: its card shows at once, with no request.
+    let (x, y) = rt
+        .find("https://github.com/acme/widgets/issues/37")
+        .expect("the #37 link is drawn");
+    rt.pointer_move(x, y);
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.link_card_hovered());
+    assert_eq!(
+        text_of_key(&rt, "link-card-heading"),
+        "Issue · acme/widgets#37"
+    );
+    assert_eq!(
+        text_of_key(&rt, "link-card-title"),
+        "Redirect loop on an expired session"
+    );
+    assert!(text_of_key(&rt, "link-card-url").contains("/acme/widgets/issues/37"));
+    assert!(rt.state.link_card.fetches.is_empty());
+
+    // `Esc` takes it down before it does anything else.
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.link_card_hovered());
+    assert!(rt.find(crate::link_card_ui::LINK_CARD_KEY).is_none());
+
+    // A link nothing is known about shows no card before the dwell, and asks nothing yet.
+    // The backend that cannot fetch a card keeps a slow frame from sending a real request.
+    rt.update(|s, _| {
+        s.app_config.github.backend = glintdiff_core::config::GitHubBackend::Mcp;
+    });
+    rt.pointer_move(1.0, 1.0);
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt
+        .find("https://github.com/acme/platform/issues/12")
+        .expect("the acme/platform#12 link is drawn");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.link_card_hovered());
+    assert!(rt.find(crate::link_card_ui::LINK_CARD_KEY).is_none());
+    assert!(rt.state.link_card.fetches.is_empty());
+
+    // Leaving the link ends it.
+    rt.pointer_leave();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.link_card_hovered());
+}
+
+#[test]
+fn the_card_scenes_show_each_state_of_a_card() {
+    let fx = create_fixture();
+    for (scene, heading, expected) in [
+        (
+            "link-card-pr",
+            "Pull request · acme/platform#12",
+            "Share the session refresh with the gateway",
+        ),
+        (
+            "link-card-loading",
+            "Issue or pull request · acme/platform#12",
+            "Loading details…",
+        ),
+        (
+            "link-card-offline",
+            "Issue · PROJ-1180",
+            "Jira could not be reached: offline?",
+        ),
+    ] {
+        let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+        let setup = SCENES
+            .iter()
+            .find(|(name, _)| *name == scene)
+            .expect("the scene")
+            .1;
+        rt.update(|s, _| setup(s));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(text_of_key(&rt, "link-card-heading"), heading, "{scene}");
+        assert!(drawn_text(&rt).contains(expected), "{scene}");
+    }
+}

@@ -582,6 +582,8 @@ pub enum Effect {
     SaveConfig(Box<AppConfig>),
     /// Open a link in the system browser.
     OpenUrl(String),
+    /// Fetch the details of a link's preview card on a thread of its own.
+    FetchLinkCard(glintdiff_core::link_preview::LinkTarget),
     /// Put text on the system clipboard, through the terminal.
     CopyText(String),
     /// Puts the crash report on the clipboard (OSC 52). Unlike `CopyText`, the status line
@@ -798,6 +800,9 @@ pub struct AppModel {
     /// The Review Queue: its listings, the view and filter shown, and what is looked up. It
     /// is carried over when the app switches to another review or repository.
     pub queue: QueuePanel,
+    /// The preview card of the issue or pull request link under the pointer, or the one `K`
+    /// asked for in the `PR & Jira` tab.
+    pub link_card: crate::link_card::LinkCardState,
 }
 
 /// A row of the PR & Jira tab the cursor can rest on, in display order.
@@ -888,6 +893,8 @@ impl AppModel {
         let threads_changed = threads_of(&external) != threads_of(&self.external);
         let cursor = self.comment_tab_cursor_key();
         self.external = external;
+        // A sync can answer links that had no details before.
+        self.link_card.previews.clear_cache();
         self.clamp_pr_tab_cursor();
         self.keep_comment_cursor(cursor);
         if (links_changed || threads_changed)
@@ -1425,6 +1432,7 @@ impl AppModel {
             links: LinkState::default(),
             hits: crate::mouse::HitMap::default(),
             queue: QueuePanel::new(Default::default(), &config_review_queue),
+            link_card: Default::default(),
             nav_wheel_anchor: None,
             nav_viewport: 0,
             diff_viewport: 0,
@@ -2878,6 +2886,20 @@ pub enum Msg {
         column: u16,
         row: u16,
     },
+    /// The pointer moved to the cell at `column`, `row` and so onto another link, or off one.
+    PointerMoved {
+        column: u16,
+        row: u16,
+    },
+    /// `K` in the `PR & Jira` tab: the card of the pull request or issue under the cursor.
+    PeekLinkCard,
+    /// `Esc` while a link's card is up.
+    DismissLinkCard,
+    /// The details of a link were fetched, or could not be.
+    LinkCardFetched {
+        url: String,
+        outcome: glintdiff_core::link_preview::FetchOutcome,
+    },
     /// A notch of the mouse wheel over the cell at `column`, `row`.
     Wheel {
         column: u16,
@@ -3053,8 +3075,35 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.dirty_banner = true;
             return effects;
         }
-        Msg::Click { column, row } => return crate::mouse::click(model, column, row),
-        Msg::Wheel { column, row, down } => return crate::mouse::wheel(model, column, row, down),
+        Msg::PointerMoved { column, row } => {
+            crate::link_card::hover(model, column, row, std::time::Instant::now());
+            return effects;
+        }
+        Msg::PeekLinkCard => {
+            if let Err(sentence) = crate::link_card::peek(model, std::time::Instant::now()) {
+                model.status_message = Some(sentence);
+            }
+            return effects;
+        }
+        Msg::DismissLinkCard => {
+            crate::link_card::dismiss(model);
+            return effects;
+        }
+        Msg::LinkCardFetched { url, outcome } => {
+            model
+                .link_card
+                .previews
+                .answer(&url, outcome, std::time::Instant::now());
+            return effects;
+        }
+        Msg::Click { column, row } => {
+            crate::link_card::dismiss(model);
+            return crate::mouse::click(model, column, row);
+        }
+        Msg::Wheel { column, row, down } => {
+            crate::link_card::dismiss(model);
+            return crate::mouse::wheel(model, column, row, down);
+        }
         Msg::Queue(queue_msg) => return queue_update(model, queue_msg),
         // A settings file that could not be read is not overwritten, and the queue stays off.
         Msg::QueueTurnedOn(Err(sentence)) => {
@@ -5389,6 +5438,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         let github_changed = model.config.github != saved.github;
                         model.config = saved.clone();
                         model.comment_labels = model.config.comments.labels();
+                        // A sign-in or another backend can answer what could not be fetched.
+                        model.link_card.previews.clear_cache();
                         if queue_was_on && !model.config.review_queue.enabled {
                             // Turned off: the runs stop and the listings go; saving deletes
                             // the snapshot.

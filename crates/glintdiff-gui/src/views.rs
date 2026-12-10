@@ -149,6 +149,8 @@ pub fn render_app(
     crate::crash_ui::mount_crash_report(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
+    // A link's preview card floats over whatever the link is in.
+    crate::link_card_ui::mount_link_card(s, theme, kit, &mut overlays);
 
     let mut layered = el()
         .key("glintdiff-window")

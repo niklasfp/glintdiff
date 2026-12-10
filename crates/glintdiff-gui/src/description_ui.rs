@@ -134,6 +134,9 @@ fn render_prepared(
                     // hover.
                     .link_help(|url| Some(url.to_string()))
                     .on_link_tx(|st: &mut AppState, url, tx: &mut Tx| st.open_link(url, tx))
+                    .on_link_hover(|st: &mut AppState, url, rect, tx: &mut Tx| {
+                        st.hover_link(url, rect, tx)
+                    })
             });
             Some(
                 col()

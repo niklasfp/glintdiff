@@ -184,7 +184,39 @@ Image previews in the terminal need a graphics protocol, detected at startup fro
 
 ## Issue links and the review's issue
 
-Give GlintDiff issue tracker patterns the way GitHub's autolink references work (a key prefix plus a URL template, `glintdiff autolink add PROJ- 'https://jira.example.com/browse/PROJ-<num>'`, or copy them from the repository settings with `glintdiff autolink import --github`; both apps also list, add, edit, remove and import them under **Settings → Issue Tracker Patterns**). It then finds the issue a review belongs to from the branch name (`feature/proj-1234-fix-login`), the pull request title and description, and the commit subjects, bodies and trailers (`Fixes #37`, `Refs: PROJ-1234`), keeps where each key was found, and lets you pin or clear the primary issue by hand. GitHub issue and pull request numbers (`#37`, `GH-37`, `owner/repo#37`) link with no configuration. Every reference is a link: clickable in the desktop app, an OSC 8 hyperlink in the terminal (with `Enter` to open and `y` to copy where the terminal has none), a URL in the CLI output and the exports. A key with no pattern and no known address stays plain text; nothing is ever guessed, and nothing but an import of patterns from GitHub (`autolink import --github`, or the import action in Settings) and `sync` talks to a provider.
+Give GlintDiff issue tracker patterns the way GitHub's autolink references work (a key prefix plus a URL template, `glintdiff autolink add PROJ- 'https://jira.example.com/browse/PROJ-<num>'`, or copy them from the repository settings with `glintdiff autolink import --github`; both apps also list, add, edit, remove and import them under **Settings → Issue Tracker Patterns**). It then finds the issue a review belongs to from the branch name (`feature/proj-1234-fix-login`), the pull request title and description, and the commit subjects, bodies and trailers (`Fixes #37`, `Refs: PROJ-1234`), keeps where each key was found, and lets you pin or clear the primary issue by hand. GitHub issue and pull request numbers (`#37`, `GH-37`, `owner/repo#37`) link with no configuration. Every reference is a link: clickable in the desktop app, an OSC 8 hyperlink in the terminal (with `Enter` to open and `y` to copy where the terminal has none), a URL in the CLI output and the exports. A key with no pattern and no known address stays plain text; nothing is ever guessed, and nothing but an import of patterns from GitHub (`autolink import --github`, or the import action in Settings), `sync` and the [preview card](#preview-cards-of-issue-and-pull-request-links) of a link nothing is known about talks to a provider.
+
+### Preview cards of issue and pull request links
+
+Rest the pointer on a link to an issue or a pull request (a GitHub `/issues/N` or `/pull/N`
+address, a key of an issue tracker pattern, a Jira `browse/KEY` page) and a card shows what it
+is: the reference and its kind, the state (Open, Draft, Merged, Closed, or the tracker's own
+status), the title, who wrote it and who it is assigned to, the base and head branches, the size
+and CI of a pull request when known, the labels, when it was last updated, the start of its
+description, and the address. In the desktop app every link does this: the toolbar, the
+`PR & Jira` tab, the pull request description, comments, replies and threads from GitHub. The
+card sits under the link (above it near the bottom of the window) and goes when the pointer
+leaves the link, when it scrolls away, while a button is held to select text, and on `Esc`. In
+the terminal it shows for the link under the mouse while GlintDiff has the mouse, and `K` in the
+`PR & Jira` tab shows the card of the pull request or issue under the cursor; `Esc` or any other
+key takes it down.
+
+What the app already holds shows at once, with no request: the review's pull request, the
+issues `sync` fetched, and the pull requests the Review Queue lists. For a link nothing is known
+about, the details are fetched once the pointer has rested on it for 300 ms (at once for `K`),
+on a thread of their own: from the review database first, then from GitHub or the configured
+Jira site. A GitHub link to the configured host (`[github] host`, else github.com) is asked with
+the login `sync` uses; a link to any other GitHub host only with the login `gh` keeps for that
+host, and without one it is not asked at all. A `browse/KEY` page is asked of Jira only when it
+is on the configured Jira site. What comes back is kept for ten minutes, a page that was not
+found likewise, and a failure until the host takes requests again; while a host is rate
+limited, offline or not signed in, no other link of that host is asked either. Saving Settings
+or a `sync` forgets what was kept. When there are no details the card still shows the
+reference and the address with the reason: offline, not signed in, the request limit used up
+(until when), not found, or a tracker no provider fetches from. Everything a card shows of the
+host's text and of the address is plain text: HTML is dropped, control, bidirectional and
+invisible characters become spaces, the title is one line of at most 160 characters, the
+description excerpt at most 280 and the address at most 200.
 
 ## Comments and handoff to coding agents
 
