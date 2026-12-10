@@ -269,10 +269,15 @@ fn resolve_review(
                     .map_or_else(|| head.clone(), PullRequestKey::review_name)
             });
             let existing = store.get_session_by_branch(&name)?;
-            // The name of the base branch comes from the cached pull request.
-            let base_name = match existing.as_ref() {
-                Some(s) => store.get_pr_cache(s.id)?.map(|pr| pr.base_ref),
-                None => None,
+            // The name of the base branch comes from the cached pull request, and only a pull
+            // request's head has one: a comparison session shows its own base.
+            let base_name = if key.is_some() {
+                match existing.as_ref() {
+                    Some(s) => store.get_pr_cache(s.id)?.map(|pr| pr.base_ref),
+                    None => None,
+                }
+            } else {
+                None
             };
             git.resolve_range_context(cli_base, base, head, &name, base_name.as_deref())
                 .map_err(|e| match (&e, &key) {

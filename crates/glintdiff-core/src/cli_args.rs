@@ -838,13 +838,14 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             let reparsed = parse(&shared).unwrap_or_else(|err| panic!("{err}"));
-            assert_eq!(reparsed.target.range_head(), key.target().range_head());
+            assert_eq!(reparsed.target, key.target());
             assert_eq!(reparsed.pr, None);
-            let expected_base = base.map(str::to_string).unwrap_or_else(|| key.base_ref());
-            assert_eq!(
-                reparsed.base,
-                Some(expected_base),
-                "the range's own base reopens it too"
+            // A pull request's fetched head derives its base; the app's display name is never
+            // sent as a hard base.
+            assert_eq!(reparsed.base, None);
+            assert!(
+                command.iter().all(|arg| arg != "--base"),
+                "a pull request range names no base: {command:?}"
             );
         }
     }

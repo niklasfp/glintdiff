@@ -10,6 +10,7 @@ use std::thread;
 use crate::ReviewWorkspace;
 use crate::config::AssistantConfig;
 use crate::git::DiffTarget;
+use crate::pull_request::PullRequestKey;
 use crate::store::ReviewStore;
 
 use super::message::{AssistantError, ChatMessage};
@@ -54,22 +55,25 @@ pub fn mcp_server_command(
         "--repo".to_string(),
         repo_path.display().to_string(),
     ];
-    if let Some(base) = cli_base.map(str::trim).filter(|b| !b.is_empty()) {
-        cmd.extend(["--base".to_string(), base.to_string()]);
-    }
+    let explicit_base = cli_base.map(str::trim).filter(|b| !b.is_empty());
     let mode = match target {
         DiffTarget::BranchAndWorkingTree => "branch",
         DiffTarget::CommittedOnly => "committed",
         DiffTarget::UncommittedOnly => "uncommitted",
         DiffTarget::SingleCommit { .. } => "commit",
         DiffTarget::SinceLastReview => "since-last-review",
-        // A range has no mode: it is named by its head, its base and, when it has one of its
-        // own, its review name. For a pull request this is the ref it was fetched into, so the
-        // server opens the same commits without the network; a comparison reopens the same
-        // session, never the branch's checked-out one.
+        // A range has no mode: it is named by its head and, when it has one of its own, its
+        // review name. For a pull request this is the ref it was fetched into, and the parser
+        // derives its base from that ref: no `--base` is emitted, so a display name is never
+        // turned into a hard base. Another range gets the base the app resolved (a ref it
+        // landed on, or the base commit).
         DiffTarget::Range { base, head, name } => {
-            if cli_base.is_none() && !base.trim().is_empty() {
-                cmd.extend(["--base".to_string(), base.clone()]);
+            if PullRequestKey::from_head_ref(head).is_none() {
+                if let Some(base) = explicit_base {
+                    cmd.extend(["--base".to_string(), base.to_string()]);
+                } else if !base.trim().is_empty() {
+                    cmd.extend(["--base".to_string(), base.clone()]);
+                }
             }
             cmd.extend(["--head".to_string(), head.clone()]);
             if let Some(name) = name {
@@ -79,6 +83,9 @@ pub fn mcp_server_command(
             return cmd;
         }
     };
+    if let Some(base) = explicit_base {
+        cmd.extend(["--base".to_string(), base.to_string()]);
+    }
     cmd.extend(["--mode".to_string(), mode.to_string()]);
     if let DiffTarget::SingleCommit { rev } = target {
         cmd.extend(["--commit".to_string(), rev.clone()]);
@@ -337,6 +344,30 @@ mod tests {
                 "feat/linked",
                 "--review-name",
                 "feat/linked (worktree linked)",
+                "mcp"
+            ]
+        );
+
+        // A pull request's fetched head derives its own base: a display name is never sent.
+        let pr = DiffTarget::Range {
+            base: "main".into(),
+            head: "refs/glintdiff/pr/origin/7/head".into(),
+            name: None,
+        };
+        assert_eq!(
+            mcp_server_command(
+                Path::new("/opt/glintdiff"),
+                Path::new("/work/repo"),
+                Some("a-display-base"),
+                &pr,
+                "mcp",
+            ),
+            vec![
+                "/opt/glintdiff",
+                "--repo",
+                "/work/repo",
+                "--head",
+                "refs/glintdiff/pr/origin/7/head",
                 "mcp"
             ]
         );

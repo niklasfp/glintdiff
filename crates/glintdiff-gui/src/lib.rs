@@ -1593,9 +1593,10 @@ impl AppState {
     /// has resolved the target; when it does not resolve, the review stays as it was and the
     /// status bar says why.
     ///
-    /// A target with another [`DiffTarget::range_head`] is another review (a fetched pull
-    /// request, or the checked-out branch again) with its own session: everything that belongs
-    /// to the review left behind is dropped.
+    /// A target that is not the same review ([`DiffTarget::same_review`]: a range is compared
+    /// by head and name) is another review (a fetched pull request, a comparison, or the
+    /// checked-out branch again) with its own session: everything that belongs to the review
+    /// left behind is dropped.
     pub fn set_target(&mut self, target: DiffTarget) {
         self.switch_target(target, AfterReload::Switched);
     }

@@ -34,10 +34,11 @@ fn worktree_row_height(theme: &GuiTheme) -> f32 {
     theme.fonts.ui.line_height + theme.fonts.small.line_height + 10.0
 }
 
-/// Rune key of the row of the worktree with `id` in the switcher's list. A row is named by the
-/// worktree, never by its place: a listing that moves rows must not move a key with it.
-pub fn worktree_row_key(id: &str) -> String {
-    format!("worktree-row-{id}")
+/// Rune key of the row with `row_key` in the switcher.s list (a worktree.s `key()`). A row
+/// is named by the worktree, never by its place: a listing that moves rows must not move a
+/// key with it, and a linked worktree named `main` stays apart from the main worktree.
+pub fn worktree_row_key(row_key: &str) -> String {
+    format!("worktree-row-{row_key}")
 }
 
 /// Whether the Worktree Switcher is open and which row its cursor rests on. Part of the
@@ -151,7 +152,15 @@ impl AppState {
         let Some(workspace) = &self.workspace else {
             return;
         };
-        let base = workspace.context.base_ref.clone();
+        let base = if self.config.target.is_checked_out() {
+            workspace.context.base_ref.clone()
+        } else {
+            workspace
+                .context
+                .base_oid
+                .clone()
+                .unwrap_or_else(|| workspace.context.base_ref.clone())
+        };
         let Some(target) = glintdiff_core::refs::comparison_target(&base, &worktree) else {
             self.status_message = Some(format!("{} has no commit to compare.", worktree.name));
             return;
@@ -215,13 +224,17 @@ impl AppState {
         let keep = self
             .worktrees
             .get(self.worktree_ui.selected)
-            .map(|worktree| worktree.id.clone());
+            .map(|worktree| worktree.key());
         self.worktrees_loading = false;
         self.worktrees = worktrees;
         self.worktrees_error = error;
         if self.worktree_ui.open {
             self.worktree_ui.selected = keep
-                .and_then(|id| self.worktrees.iter().position(|worktree| worktree.id == id))
+                .and_then(|key| {
+                    self.worktrees
+                        .iter()
+                        .position(|worktree| worktree.key() == key)
+                })
                 .or_else(|| {
                     self.worktrees
                         .iter()
@@ -286,8 +299,8 @@ pub(crate) fn worktree_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool 
 /// Moves the switcher's cursor and brings its row into view; the rows are built by index.
 fn move_cursor(s: &mut AppState, delta: isize, tx: &mut Tx) {
     s.move_worktree_cursor(delta);
-    if let Some(id) = s.selected_worktree().map(|worktree| worktree.id.clone()) {
-        tx.scroll_into_view(worktree_row_key(&id));
+    if let Some(key) = s.selected_worktree().map(|worktree| worktree.key()) {
+        tx.scroll_into_view(worktree_row_key(&key));
     }
 }
 
@@ -358,7 +371,7 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
                 |st: &AppState, index| {
                     st.worktrees
                         .get(index)
-                        .map(|worktree| Cow::Owned(worktree_row_key(&worktree.id)))
+                        .map(|worktree| Cow::Owned(worktree_row_key(&worktree.key())))
                         .unwrap_or(Cow::Borrowed(""))
                 },
                 move |st: &AppState, index| {
@@ -366,7 +379,7 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
                     let Some(worktree) = st.worktrees.get(index) else {
                         return el();
                     };
-                    let id = worktree.id.clone();
+                    let key = worktree.key();
                     let (details, glance) = worktree_details(worktree);
                     worktree_row(
                         st,
@@ -380,11 +393,13 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
                     .on_press(move |st: &mut AppState| {
                         if st
                             .selected_worktree()
-                            .is_some_and(|worktree| worktree.id == id)
+                            .is_some_and(|worktree| worktree.key() == key)
                         {
                             st.switch_selected_worktree();
-                        } else if let Some(index) =
-                            st.worktrees.iter().position(|worktree| worktree.id == id)
+                        } else if let Some(index) = st
+                            .worktrees
+                            .iter()
+                            .position(|worktree| worktree.key() == key)
                         {
                             st.worktree_ui.selected = index;
                         }
@@ -438,7 +453,6 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         .role("dialog")
         .label("Worktree Switcher")
         .w(720.0)
-        .h(140.0 + row_height * visible_rows)
         .radius(9.0)
         .padding(14.0)
         .gap(10.0)
@@ -515,54 +529,54 @@ fn worktree_row(
     if selected {
         card = card.border_sides([0.0, 0.0, 0.0, 2.0], theme.accent);
     }
+    // Real column widths let the layout keep the issue keys their room first: the name and
+    // branch truncate with an ellipsis, and what is left of the line goes to the status and
+    // then to the keys at the right end.
     let mut line = row()
         .w_full()
         .gap(8.0)
         .child(
-            text(elide(&name, 26))
+            text(name)
+                .w(180.0)
+                .truncate()
                 .font(theme.ui_semibold(kit))
                 .color(theme.ink),
         )
         .child(
-            text(elide(&worktree.head_label(), 30))
+            text(worktree.head_label())
+                .w(210.0)
+                .truncate()
                 .font(theme.mono_small(kit))
                 .color(theme.ink_secondary),
         );
     if !details.is_empty() {
         line = line.child(
-            text(elide(&details.join(" · "), 44))
+            text(details.join(" · "))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
                 .font(theme.small(kit))
                 .color(theme.muted),
         );
+    } else {
+        line = line.child(el().grow(1.0));
     }
-    // The keys sit at the right end of the line, never pushed under its clip.
-    line = line.child(el().grow(1.0));
     for key in &worktree.issue_keys {
         let url = s.external.links.resolve_key(key).url;
         // A key with no known address is plain text: it takes the row's colour, where a link
         // carries its own.
         line = line.child(
             crate::links_ui::link_label(key.clone(), url.as_deref(), theme)
+                .key(format!("worktree-key-{}-{}", worktree.key(), key))
                 .font(theme.small(kit))
                 .color(theme.ink_secondary),
         );
     }
     card.child(line).child(
         text(glance.unwrap_or("no review yet").to_string())
-            .key(format!("worktree-glance-{}", worktree.id))
+            .key(format!("worktree-glance-{}", worktree.key()))
             .truncate()
             .font(theme.small(kit))
             .color(theme.muted),
     )
-}
-
-/// `text` cut to `chars` characters with an ellipsis, so the columns of a row keep their
-/// places however long a worktree's name or lock reason is.
-fn elide(text: &str, chars: usize) -> String {
-    if text.chars().count() <= chars {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }

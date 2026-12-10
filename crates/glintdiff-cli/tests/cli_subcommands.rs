@@ -925,7 +925,7 @@ mod pull_request_end_to_end {
         );
         let export = String::from_utf8_lossy(&out.stdout);
         assert!(
-            export.contains("# GlintDiff Review — `contribution`"),
+            export.contains("# GlintDiff Review — `PR #5 (origin)`"),
             "{export}"
         );
         let out = glintdiff(&["--repo", repo, "--pr", "5", "export", "--format", "json"]);
@@ -1701,4 +1701,100 @@ fn the_agents_command_reopens_a_comparisons_own_session_and_base() {
         "feat/linked (worktree linked)"
     );
     assert_eq!(reopened.context.branch(), "feat/linked");
+}
+
+#[test]
+fn a_comparison_made_from_a_pull_request_keeps_the_base_commit_the_app_resolved() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    std::fs::write(dir.path().join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "one"]);
+    let head = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    git(dir.path(), &["branch", "feat/linked"]);
+    // The pull request's fetched base is a commit that is on no local branch.
+    git(dir.path(), &["checkout", "-b", "release"]);
+    std::fs::write(dir.path().join("lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    git(dir.path(), &["commit", "-am", "two"]);
+    let base = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    git(dir.path(), &["checkout", "feat/linked"]);
+    git(
+        dir.path(),
+        &["update-ref", "refs/glintdiff/pr/origin/7/base", &base],
+    );
+    git(
+        dir.path(),
+        &["update-ref", "refs/glintdiff/pr/origin/7/head", &head],
+    );
+    let pr = ReviewWorkspace::open(
+        dir.path(),
+        None,
+        DiffTarget::Range {
+            base: "refs/glintdiff/pr/origin/7/base".into(),
+            head: "refs/glintdiff/pr/origin/7/head".into(),
+            name: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(pr.context.base_oid.as_deref(), Some(base.as_str()));
+    assert_ne!(
+        pr.git.resolve_commit("main").as_deref(),
+        Some(base.as_str()),
+        "the base is no local branch"
+    );
+
+    let worktree = glintdiff_core::refs::WorktreeInfo {
+        id: "linked".into(),
+        name: "linked".into(),
+        path: Some(dir.path().to_path_buf()),
+        is_main: false,
+        is_current: false,
+        head_branch: Some("feat/linked".into()),
+        head_oid: Some(head),
+        is_locked: false,
+        lock_reason: None,
+        is_prunable: false,
+        glance: None,
+        issue_keys: Vec::new(),
+    };
+    let comparison =
+        glintdiff_core::refs::comparison_target(pr.context.base_oid.as_deref().unwrap(), &worktree)
+            .unwrap();
+    let bin = env!("CARGO_BIN_EXE_glintdiff");
+    let cmd = glintdiff_core::assistant::runner::mcp_server_command(
+        Path::new(bin),
+        dir.path(),
+        None,
+        &comparison,
+        "mcp",
+    );
+    let parsed = <SharedReview as clap::Parser>::try_parse_from(&cmd[..cmd.len() - 1]).unwrap();
+    let selection = parsed.review.selection().unwrap();
+    let reopened =
+        ReviewWorkspace::open(dir.path(), selection.base.as_deref(), selection.target).unwrap();
+    assert_eq!(reopened.context.base_oid.as_deref(), Some(base.as_str()));
+    assert_eq!(
+        reopened.context.branch_name,
+        "feat/linked (worktree linked)"
+    );
 }

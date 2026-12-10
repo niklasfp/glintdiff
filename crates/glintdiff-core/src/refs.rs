@@ -57,6 +57,16 @@ pub struct WorktreeInfo {
 }
 
 impl WorktreeInfo {
+    /// The row's identity, unique even when a linked worktree's folder or private directory is
+    /// called `main`: `main` for the main worktree, `linked:<id>` for every other one.
+    pub fn key(&self) -> String {
+        if self.is_main {
+            MAIN_WORKTREE_ID.to_string()
+        } else {
+            format!("linked:{}", self.id)
+        }
+    }
+
     /// The branch, or `detached @abcdef12`, or `unborn` before the first commit.
     pub fn head_label(&self) -> String {
         match (&self.head_branch, &self.head_oid) {
@@ -115,6 +125,8 @@ pub fn comparison_name(worktree: &WorktreeInfo) -> String {
 }
 
 /// The range that compares `worktree`'s branch with `base`, read from the object database.
+/// `base` must be a revision that resolves here (a named ref of the checked-out review, or the
+/// base commit a range review landed on), never a display name of somebody else's base branch.
 /// `None` for a worktree that is already open or has no commit to compare.
 pub fn comparison_target(base: &str, worktree: &WorktreeInfo) -> Option<crate::git::DiffTarget> {
     if worktree.is_current {
@@ -372,6 +384,7 @@ mod tests {
 
     use super::*;
     use crate::git::GitRepository;
+    use crate::providers::PullRequestInfo;
     use crate::{DiffTarget, ReviewWorkspace};
 
     fn run_git(dir: &Path, args: &[&str]) {
@@ -563,6 +576,17 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_worktree_named_main_has_its_own_row_key() {
+        let mut linked = sample_worktrees()[1].clone();
+        linked.id = MAIN_WORKTREE_ID.to_string();
+        linked.name = MAIN_WORKTREE_ID.to_string();
+        let main = sample_worktrees().remove(0);
+        assert_eq!(main.key(), "main");
+        assert_eq!(linked.key(), "linked:main");
+        assert_ne!(main.key(), linked.key());
+    }
+
+    #[test]
     fn a_comparisons_references_come_from_its_branch_not_its_name() {
         let (root, _other) = scratch_repo();
         let repo_dir = root.path().join("repo");
@@ -581,6 +605,37 @@ mod tests {
         let keys = ws.extract_branch_issue_keys(None);
         assert!(keys.iter().any(|key| key == "PROJ-9"), "{keys:?}");
         assert!(!keys.iter().any(|key| key == "PROJ-8"), "{keys:?}");
+    }
+
+    #[test]
+    fn a_comparison_keeps_its_own_base_when_its_session_has_a_cached_pull_request() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        run_git(&repo_dir, &["branch", "PROJ-9-old"]);
+        let target = DiffTarget::Range {
+            base: "main".to_string(),
+            head: "PROJ-9-old".to_string(),
+            name: Some("PROJ-9-old (worktree wt-2)".to_string()),
+        };
+        {
+            let ws = ReviewWorkspace::open(&repo_dir, None, target.clone()).unwrap();
+            let mut cached = PullRequestInfo {
+                base_ref: "upstream/trunk".to_string(),
+                head_ref: "PROJ-9-old".to_string(),
+                number: 7,
+                ..PullRequestInfo::default()
+            };
+            cached.provider = "github".to_string();
+            ws.store.upsert_pr_cache(ws.session.id, &cached).unwrap();
+        }
+        // A cached pull request on the comparison's session does not move its base to the
+        // pull request's display branch.
+        let reopened = ReviewWorkspace::open(&repo_dir, None, target).unwrap();
+        assert_eq!(reopened.context.base_ref, "main");
+        assert_eq!(
+            reopened.context.base_oid,
+            reopened.git.resolve_commit("main")
+        );
     }
 
     #[test]

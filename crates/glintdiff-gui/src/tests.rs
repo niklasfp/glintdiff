@@ -22623,7 +22623,10 @@ fn worktree_rows_are_keyed_and_truncated_by_worktree() {
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
     settle(&mut rt);
     let mut rows = glintdiff_core::refs::sample_worktrees();
-    rows[2].name = "a-worktree-with-a-name-that-is-far-too-long-for-its-columns".to_string();
+    rows[2].name = "a-worktree-with-a-name-that-is-far-too-long-for-its-column".to_string();
+    rows[2].head_branch = Some("feat/a-branch-name-that-is-far-too-long-for-its-column".into());
+    rows[2].is_locked = true;
+    rows[2].lock_reason = Some("an external disk whose reason is far too long for the row".into());
     rt.update(|s, _| {
         s.worktrees = rows;
         s.worktree_ui.open = true;
@@ -22632,12 +22635,49 @@ fn worktree_rows_are_keyed_and_truncated_by_worktree() {
     settle(&mut rt);
     let keys = built_keys(&rt, "worktree-row-");
     assert!(
-        keys.iter().any(|key| key == "worktree-row-PROJ-1234"),
+        keys.iter()
+            .any(|key| key == "worktree-row-linked:PROJ-1234"),
         "{keys:?}"
     );
-    let drawn = drawn_text(&rt);
-    assert!(drawn.contains("…"), "{drawn}");
-    assert!(drawn.contains("PROJ-1234"), "{drawn}");
-    assert!(rt.find("worktree-glance-review-queue").is_some());
-    assert!(rt.find("worktree-glance-PROJ-1234").is_some());
+    assert!(rt.find("worktree-glance-linked:review-queue").is_some());
+
+    // The issue key keeps its room in the row: its rect lies inside the row's.
+    let row = rect_of_key(&rt, "worktree-row-linked:PROJ-1234");
+    let key = rect_of_key(&rt, "worktree-key-linked:PROJ-1234-PROJ-1234");
+    assert!(
+        key[0] >= row[0]
+            && key[0] + key[2] <= row[0] + row[2]
+            && key[1] >= row[1]
+            && key[1] + key[3] <= row[1] + row[3],
+        "key {key:?} not inside row {row:?}"
+    );
+}
+
+#[test]
+fn a_linked_worktree_folder_named_main_has_its_own_row_and_glance_keys() {
+    let fx = create_fixture();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    settle(&mut rt);
+    let mut rows = glintdiff_core::refs::sample_worktrees();
+    rows[1].id = "main".to_string();
+    rows[1].name = "main".to_string();
+    rt.update(|s, _| {
+        s.worktrees = rows;
+        s.worktree_ui.open = true;
+        s.worktree_ui.selected = 0;
+    });
+    settle(&mut rt);
+    assert!(rt.find("worktree-row-main").is_some());
+    assert!(rt.find("worktree-row-linked:main").is_some());
+    assert!(rt.find("worktree-glance-main").is_some());
+    assert!(rt.find("worktree-glance-linked:main").is_some());
+
+    let row = rect_of_key(&rt, "worktree-row-linked:main");
+    rt.pointer_down(row[0] + 4.0, row[1] + 4.0);
+    rt.pointer_up(row[0] + 4.0, row[1] + 4.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.worktree_ui.selected, 1,
+        "the linked row was clicked"
+    );
 }

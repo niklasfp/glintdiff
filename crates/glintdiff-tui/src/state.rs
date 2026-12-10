@@ -3604,13 +3604,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             if seq < model.worktrees_seq {
                 return effects;
             }
-            // The cursor stays on the worktree it was on, by id: a listing that arrives after
-            // the reviewer moved it does not snap it back to the current one.
+            // The cursor stays on the worktree it was on, by its row key: a listing that
+            // arrives after the reviewer moved it does not snap it back to the current one.
             let keep = match &model.overlay {
                 Overlay::WorktreeSwitcher { selected } => model
                     .worktrees
                     .get(*selected)
-                    .map(|worktree| worktree.id.clone()),
+                    .map(|worktree| worktree.key()),
                 _ => None,
             };
             model.worktrees_loading = false;
@@ -3618,11 +3618,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.worktrees_error = error;
             if let Overlay::WorktreeSwitcher { selected } = &mut model.overlay {
                 *selected = keep
-                    .and_then(|id| {
+                    .and_then(|key| {
                         model
                             .worktrees
                             .iter()
-                            .position(|worktree| worktree.id == id)
+                            .position(|worktree| worktree.key() == key)
                     })
                     .or_else(|| {
                         model
@@ -5079,15 +5079,24 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
             }
             Msg::CompareWorktree => {
+                // The base a range can resolve: the ref of a checked-out review, else the
+                // commit the app's cascade landed on (a pull request's display base branch may
+                // not exist here).
+                let base = if model.target.is_checked_out() {
+                    model.context.base_ref.clone()
+                } else {
+                    model
+                        .context
+                        .base_oid
+                        .clone()
+                        .unwrap_or_else(|| model.context.base_ref.clone())
+                };
                 let target = model
                     .worktrees
                     .get(*selected)
                     .filter(|worktree| worktree.is_comparable())
                     .and_then(|worktree| {
-                        let target = glintdiff_core::refs::comparison_target(
-                            &model.context.base_ref,
-                            worktree,
-                        )?;
+                        let target = glintdiff_core::refs::comparison_target(&base, worktree)?;
                         Some((worktree.clone(), target))
                     });
                 match target {
@@ -5097,7 +5106,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         Some(format!(
                             "Comparing {} with {}.",
                             worktree.head_label(),
-                            model.context.base_ref
+                            base
                         )),
                         None,
                         &mut effects,
