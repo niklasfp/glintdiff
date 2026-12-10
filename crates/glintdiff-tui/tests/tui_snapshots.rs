@@ -16732,6 +16732,100 @@ query = "is:snoozed"
     }
 
     #[test]
+    fn settings_choose_where_homes_suggested_reviews_come_from() {
+        use glintdiff_core::review_queue::view_settings::{HOME_FILTER_READ, HOME_HEADING};
+
+        let (dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        open_views_settings(&mut model);
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains(HOME_HEADING), "{screen}");
+        assert!(screen.contains("First view (Needs review)"), "{screen}");
+
+        // Six built-in views, Add and Restore, then the switch, the view and the filter.
+        for _ in 0..8 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
+        let _ = update(&mut model, Msg::MoveRight);
+        assert!(!settings_state(&model).draft.review_queue.home_suggestions);
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        assert!(settings_state(&model).draft.review_queue.home_suggestions);
+
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::MoveRight);
+        let _ = update(&mut model, Msg::MoveRight);
+        assert_eq!(
+            settings_state(&model).draft.review_queue.home_view,
+            "Re-review"
+        );
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains("Re-review"), "{screen}");
+        let _ = update(&mut model, Msg::MoveLeft);
+        let _ = update(&mut model, Msg::MoveLeft);
+        let _ = update(&mut model, Msg::MoveLeft);
+        assert_eq!(
+            settings_state(&model).draft.review_queue.home_view,
+            "Snoozed"
+        );
+        // `d` on the row puts it back to the first view, and leaves the views alone.
+        let _ = update(&mut model, Msg::SettingsResetField);
+        let st = settings_state(&model);
+        assert_eq!(st.draft.review_queue.home_view, "");
+        assert!(st.draft.review_queue.views.is_empty());
+
+        // The filter: a prompt, checked under the row, kept trimmed.
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        assert!(settings_prompt(&model).0.starts_with(HOME_HEADING));
+        type_text(&mut model, "ci:");
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains("Left out, it cannot be read: "), "{screen}");
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let _ = retype_and_confirm(&mut model, " ci:passing ");
+        assert_eq!(
+            settings_state(&model).draft.review_queue.home_filter,
+            "ci:passing"
+        );
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains(HOME_FILTER_READ), "{screen}");
+
+        // A view renamed in the list takes Suggested reviews along.
+        let _ = update(&mut model, Msg::MoveUp);
+        let _ = update(&mut model, Msg::MoveRight);
+        assert_eq!(
+            settings_state(&model).draft.review_queue.home_view,
+            "Needs review"
+        );
+        for _ in 0..9 {
+            let _ = update(&mut model, Msg::MoveUp);
+        }
+        assert_eq!(settings_state(&model).field_index, 0);
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let _ = retype_and_confirm(&mut model, "Asked of me");
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        assert!(settings_state(&model).editing.is_none());
+        assert_eq!(
+            settings_state(&model).draft.review_queue.home_view,
+            "Asked of me"
+        );
+
+        let effects = update(&mut model, Msg::SettingsSave);
+        let saved = effects
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::SaveConfig(cfg) => Some(*cfg),
+                _ => None,
+            })
+            .expect("expected Effect::SaveConfig");
+        let path = dir.path().join("saved-config.toml");
+        saved.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("home_view = \"Asked of me\""), "{text}");
+        assert!(text.contains("home_filter = \"ci:passing\""), "{text}");
+        assert!(!text.contains("home_suggestions"), "{text}");
+    }
+
+    #[test]
     fn settings_views_restore_the_builtins_and_reset_and_revert_the_list() {
         let mut config = AppConfig::default();
         config.review_queue.views = vec![QueueView {

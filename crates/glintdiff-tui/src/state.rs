@@ -7204,7 +7204,14 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         st.revalidate(model);
                     }
                 }
-                Msg::SettingsResetField if st.section == SettingsSection::QueueViews => {
+                // `d` removes a view; on a row of Home's Suggested reviews it resets that row.
+                Msg::SettingsResetField
+                    if st.section == SettingsSection::QueueViews
+                        && st
+                            .view_cursor()
+                            .and_then(crate::settings::ViewCursor::home_setting)
+                            .is_none() =>
+                {
                     if st.remove_view() == Some(true) {
                         st.revalidate(model);
                     }

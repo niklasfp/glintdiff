@@ -118,8 +118,8 @@ Every click does what a key does, and the keys work as before:
   the queue is off, only a click on the footer's **Enter: turn the queue on** turns it on. On
   the desktop app's Review Queue page a click on a row selects it and shows its details (in a
   narrow window, **Details ›** shows them), and a double click (or **Open** in the details)
-  opens it; on the start page a click on a row opens
-  it.
+  opens it; on the start page a click on one of Suggested reviews opens it, and a click on
+  a figure of the summary opens the page on what it counts.
 - In a dialog with a list (diff modes, themes, the fuzzy jump, definitions, worktrees) a click
   selects an item and a click on the selected one chooses it, as `Enter` does. In Settings a
   click on a section opens it, a click on a row selects it and a click on the selected row is
@@ -208,17 +208,17 @@ the keyboard:
 - **On the start page** (when no repository is open, or over an open review via the Home
   button): `j` / `k`, `↓` / `↑`, `Tab` / `Shift-Tab`,
   `Home` / `End` and `PageUp` / `PageDown` move between **Open Repository…**, **Open Pull
-  Request…**, and the recent repositories; `Enter` / `Space` opens the focused row; `x`, `Delete`
+  Request…**, **Review Queue** (while the queue is on), Suggested reviews and the recent
+  repositories; `Enter` / `Space` opens the focused row; `x`, `Delete`
   or `Backspace` removes the focused recent repository from the list; `o` opens the folder
   picker; `#` opens the pull request prompt; `/` or `⌘K` / `Ctrl+K` opens the command palette;
   `T` cycles the theme; `Q` opens the Review Queue page; `⌘,` / `Ctrl+,` opens Settings. `Esc` returns to the review when the
-  page was toggled over one. While the Review Queue is on, its rows are part of the same
-  cursor, between **Open Pull Request…** and the recent repositories, and `Enter` opens the
-  pull request of a row; `r` refreshes the queue, `[` / `]` choose the view before or after
-  (wrapping around), `f` goes to its filter line (`Enter` or `Esc` leaves it), `z` asks how
-  long to snooze the row under the cursor (`c` until it changes, `t` until tomorrow, `Tab` /
-  `←` / `→` and `Enter`, `Esc` cancels), `u` brings a snoozed row back, and `N` opens the next
-  row after the one last opened.
+  page was toggled over one. While the Review Queue is on, `Enter` on **Review Queue** opens
+  its page and `Enter` on one of Suggested reviews opens its pull request; `r` refreshes the
+  queue, `z` asks how long to snooze the row under the cursor (`c` until it changes, `t` until
+  tomorrow, `Tab` / `←` / `→` and `Enter`, `Esc` cancels), `u` brings a snoozed row back, and
+  `N` opens the next row after the one last opened. The views and the filter line are the
+  Review Queue page's: Home has no `[` / `]` or `f`.
 - **On the Review Queue page** (`Q` over a review or on the start page): `j` / `k`, `↓` / `↑`,
   `Home` / `End` move the selection, and `PageDown` / `PageUp` and `Ctrl-d` / `Ctrl-u` move it
   ten rows; its details show on the right; `Enter` / `Space` open the selected pull request the way a row

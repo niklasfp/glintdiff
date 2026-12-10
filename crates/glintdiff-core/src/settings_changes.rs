@@ -97,6 +97,12 @@ pub enum SettingId {
     /// The Review Queue's views, as one list: added, removed, changed or moved, it is one
     /// change. Empty is the default: the built-in views.
     ReviewQueueViews,
+    /// Whether Home shows its Suggested reviews (`[review_queue] home_suggestions`).
+    ReviewQueueHomeSuggestions,
+    /// The view Home's Suggested reviews come from (`[review_queue] home_view`).
+    ReviewQueueHomeView,
+    /// The filter over them (`[review_queue] home_filter`).
+    ReviewQueueHomeFilter,
     /// A row of a provider connection form. Only rows the form currently shows have a state.
     Provider(ProviderKind, SetupField),
     /// A row of the assistant setup form. Only rows the chosen backend shows have a state.
@@ -105,7 +111,7 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 22] = [
+const PLAIN_SETTINGS: [SettingId; 25] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
@@ -128,6 +134,9 @@ const PLAIN_SETTINGS: [SettingId; 22] = [
     SettingId::CommentLabels,
     SettingId::EditorCommand,
     SettingId::ReviewQueueViews,
+    SettingId::ReviewQueueHomeSuggestions,
+    SettingId::ReviewQueueHomeView,
+    SettingId::ReviewQueueHomeFilter,
 ];
 
 impl SettingId {
@@ -153,7 +162,10 @@ impl SettingId {
             | Self::Preview(_) => Section::Diff,
             Self::CommentLabels => Section::Comments,
             Self::EditorCommand => Section::Editor,
-            Self::ReviewQueueViews => Section::QueueViews,
+            Self::ReviewQueueViews
+            | Self::ReviewQueueHomeSuggestions
+            | Self::ReviewQueueHomeView
+            | Self::ReviewQueueHomeFilter => Section::QueueViews,
             Self::Provider(..) => Section::Providers,
             Self::Assistant(..) => Section::Assistant,
         }
@@ -229,6 +241,9 @@ impl fmt::Display for SettingId {
             Self::EditorCommand => "editor.command",
             Self::CommentLabels => "comments.labels",
             Self::ReviewQueueViews => "review_queue.views",
+            Self::ReviewQueueHomeSuggestions => "review_queue.home_suggestions",
+            Self::ReviewQueueHomeView => "review_queue.home_view",
+            Self::ReviewQueueHomeFilter => "review_queue.home_filter",
             Self::Provider(kind, field) => {
                 return write!(f, "{}.{}", kind.key(), field.key().replace('-', "_"));
             }
@@ -775,6 +790,9 @@ impl ChangeTracker {
             Section::Editor => draft.editor = self.default.editor.clone(),
             Section::QueueViews => {
                 draft.review_queue.views = self.default.review_queue.views.clone();
+                self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeSuggestions);
+                self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeView);
+                self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeFilter);
             }
             Section::Providers => {
                 draft.github = self.default.github.clone();
@@ -879,6 +897,15 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         }
         SettingId::CommentLabels => a.comments.labels == b.comments.labels,
         SettingId::ReviewQueueViews => a.review_queue.views == b.review_queue.views,
+        SettingId::ReviewQueueHomeSuggestions => {
+            a.review_queue.home_suggestions == b.review_queue.home_suggestions
+        }
+        SettingId::ReviewQueueHomeView => {
+            a.review_queue.home_view.trim() == b.review_queue.home_view.trim()
+        }
+        SettingId::ReviewQueueHomeFilter => {
+            a.review_queue.home_filter.trim() == b.review_queue.home_filter.trim()
+        }
         // Provider rows are compared through their forms.
         SettingId::Provider(..) => true,
         SettingId::Assistant(field) => same_assistant_field(&a.assistant, &b.assistant, field),
@@ -1010,6 +1037,15 @@ fn copy_setting(
         SettingId::ReviewQueueViews => {
             draft.review_queue.views = from.review_queue.views.clone();
         }
+        SettingId::ReviewQueueHomeSuggestions => {
+            draft.review_queue.home_suggestions = from.review_queue.home_suggestions;
+        }
+        SettingId::ReviewQueueHomeView => {
+            draft.review_queue.home_view = from.review_queue.home_view.clone();
+        }
+        SettingId::ReviewQueueHomeFilter => {
+            draft.review_queue.home_filter = from.review_queue.home_filter.clone();
+        }
         SettingId::Provider(kind, field) => {
             let source = from_providers.get(kind);
             let form = providers.get_mut(kind);
@@ -1093,6 +1129,15 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
             0 => "the built-in views".to_string(),
             1 => "1 view".to_string(),
             n => format!("{n} views"),
+        },
+        SettingId::ReviewQueueHomeSuggestions => on_off(config.review_queue.home_suggestions),
+        SettingId::ReviewQueueHomeView => match config.review_queue.home_view.trim() {
+            "" => "the first view".to_string(),
+            name => name.to_string(),
+        },
+        SettingId::ReviewQueueHomeFilter => match config.review_queue.home_filter.trim() {
+            "" => "none".to_string(),
+            filter => filter.to_string(),
         },
         SettingId::Provider(kind, field) => {
             let value = providers.get(kind).value(field).trim();
@@ -1251,6 +1296,15 @@ mod tests {
                 name: "Mine".to_string(),
                 query: "author:@me".to_string(),
             }]
+        });
+        assert_lifecycle(SettingId::ReviewQueueHomeSuggestions, |d, _| {
+            d.review_queue.home_suggestions = false
+        });
+        assert_lifecycle(SettingId::ReviewQueueHomeView, |d, _| {
+            d.review_queue.home_view = "Re-review".to_string()
+        });
+        assert_lifecycle(SettingId::ReviewQueueHomeFilter, |d, _| {
+            d.review_queue.home_filter = "repo:acme/app".to_string()
         });
         assert_lifecycle(SettingId::ReviewQueueRefresh, |d, _| {
             d.review_queue.refresh_after_minutes = 30

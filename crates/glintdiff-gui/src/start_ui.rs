@@ -1,6 +1,9 @@
-//! The start page: what the window shows while no repository is open. Open Repository, Open
-//! Pull Request, the Review Queue (`review_queue_ui.rs`) and the repositories opened before,
-//! each with what can be said about it without opening its review.
+//! The start page, Home: what the window shows while no repository is open, and over a review
+//! from the title bar's Home button. A summary at the top (what waits in the Review Queue,
+//! reviews under way, and Open Repository, Open Pull Request and Review Queue), then two
+//! cards side by side, or one above the other in a narrow window: Suggested reviews, the first
+//! rows of one view of the Review Queue (`review_queue_ui.rs`), and the repositories opened
+//! before, each with what can be said about it without opening its review.
 //!
 //! The list and what is said about a repository are `glintdiff_core::recent`; this module
 //! holds the page's state and lays it out with Rune.
@@ -25,6 +28,7 @@ use glintdiff_core::recent::{
     GlanceRun, RecentRepositories, RecentRepository, RepositoryGlance, repository_name,
 };
 use glintdiff_core::review_queue::SnoozeUntil;
+use glintdiff_core::review_queue::text::{clipped_line, one_line};
 use glintdiff_core::store::ReviewGlance;
 use rune::{El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
@@ -32,7 +36,8 @@ use rune_kit::Kit;
 use crate::focus_ui::Move;
 use crate::repository_ui::{OPEN_REPOSITORY_KEY_LABEL, PALETTE_KEY_LABEL, SETTINGS_KEY_LABEL};
 use crate::review_queue_ui::{
-    QUEUE_FILTER_KEY, QUEUE_SECTION_KEY, queue_row_key, render_queue_off, render_queue_section,
+    QUEUE_SECTION_KEY, QUEUE_STATUS_KEY, home_card, queue_row_key, render_queue_off,
+    render_suggested_reviews,
 };
 use crate::theme::GuiTheme;
 use crate::{AppState, OPEN_PR_INPUT_KEY, PALETTE_INPUT_KEY};
@@ -43,12 +48,31 @@ pub const START_PAGE_KEY: &str = "start-page";
 pub const START_OPEN_REPOSITORY_KEY: &str = "start-open-repository";
 /// Rune key of the Open Pull Request button.
 pub const START_OPEN_PULL_REQUEST_KEY: &str = "start-open-pull-request";
+/// Rune key of the button that opens the Review Queue page.
+pub const START_QUEUE_PAGE_KEY: &str = "start-queue-page";
+/// Rune key of the summary at the top of the page.
+pub const START_SUMMARY_KEY: &str = "start-summary";
+/// Rune key of the summary's figure of the rows Suggested reviews come from.
+pub const START_WAITING_KEY: &str = "start-stat-waiting";
+/// Rune key of the summary's figure of the pull requests changed since they were opened.
+pub const START_CHANGED_KEY: &str = "start-stat-changed";
+/// Rune key of the summary's figure of the recent repositories with a review under way.
+pub const START_UNDER_WAY_KEY: &str = "start-stat-under-way";
+/// Rune key of the line that says whose queue it is and how fresh.
+pub const START_FRESHNESS_KEY: &str = "start-freshness";
+/// Rune key of the row that holds the two cards side by side.
+pub const START_COLUMNS_KEY: &str = "start-columns";
 /// Rune key of the button that returns from the start page to the review still open.
 pub const START_BACK_KEY: &str = "start-back-to-review";
 /// Rune key of the list of repositories opened before.
 pub const START_RECENT_LIST_KEY: &str = "start-recent";
 /// Rune key of what the page says in place of the list when there is none.
 pub const START_RECENT_EMPTY_KEY: &str = "start-recent-empty";
+
+/// From this width of the page on, the cards stand side by side.
+pub const HOME_COLUMNS_WIDTH: f32 = 860.0;
+/// The widest the page's content grows.
+const HOME_MAX_WIDTH: f32 = 1180.0;
 
 /// The command that starts the app on a repository.
 pub const OPEN_REPOSITORY_COMMAND: &str = "glintdiff-gui --repo <path>";
@@ -68,7 +92,9 @@ pub fn recent_remove_key(index: usize) -> String {
 pub enum StartRow {
     OpenRepository,
     OpenPullRequest,
-    /// A pull request of the Review Queue, by its place among the rows of the chosen view.
+    /// The button that opens the Review Queue page, while the queue is on.
+    ReviewQueue,
+    /// A pull request of Suggested reviews, by its place among their rows.
     Queue(usize),
     /// A repository of the list, by its place in it.
     Recent(usize),
@@ -88,6 +114,8 @@ pub struct StartUi {
     run: Option<GlanceRun>,
     /// The row the cursor is on, as its place among [`AppState::start_rows`].
     pub(crate) cursor: usize,
+    /// How wide the page was laid out, in points: 0 before its first layout.
+    pub(crate) width: f32,
 }
 
 impl StartUi {
@@ -485,10 +513,62 @@ impl AppState {
     pub fn start_rows(&self) -> Vec<StartRow> {
         let mut rows = vec![StartRow::OpenRepository, StartRow::OpenPullRequest];
         if self.review_queue_enabled() {
-            rows.extend((0..self.queue.rows().len()).map(StartRow::Queue));
+            rows.push(StartRow::ReviewQueue);
+            if self.shows_suggested_reviews() {
+                rows.extend((0..self.queue.home_rows().len()).map(StartRow::Queue));
+            }
         }
         rows.extend((0..self.start.list.entries().len()).map(StartRow::Recent));
         rows
+    }
+
+    /// Whether Home shows Suggested reviews: the queue is on and `[review_queue]
+    /// home_suggestions` has not hidden them.
+    pub fn shows_suggested_reviews(&self) -> bool {
+        self.review_queue_enabled() && self.app_config.review_queue.home_suggestions
+    }
+
+    /// Whether the cards stand side by side: the page is wide enough, or has not been laid
+    /// out yet.
+    pub fn home_in_columns(&self) -> bool {
+        self.start.width <= 0.0 || self.start.width >= HOME_COLUMNS_WIDTH
+    }
+
+    /// The page was laid out `width` points wide.
+    pub(crate) fn home_laid_out(&mut self, width: f32) {
+        if (self.start.width - width).abs() >= 0.5 {
+            self.start.width = width;
+        }
+    }
+
+    /// How many of the recent repositories have a review under way, as far as they were
+    /// looked at.
+    pub fn reviews_under_way(&self) -> usize {
+        self.start
+            .list
+            .entries()
+            .iter()
+            .filter(|entry| {
+                self.start
+                    .glance(&entry.path)
+                    .and_then(RepositoryGlance::progress)
+                    .is_some()
+            })
+            .count()
+    }
+
+    /// The summary's figure of reviews under way: the cursor on the first of them.
+    pub fn show_reviews_under_way(&mut self) {
+        let first = self.start.list.entries().iter().position(|entry| {
+            self.start
+                .glance(&entry.path)
+                .and_then(RepositoryGlance::progress)
+                .is_some()
+        });
+        if let Some(at) = first {
+            self.set_start_cursor(StartRow::Recent(at));
+            self.pending_focus = Some(START_PAGE_KEY);
+        }
     }
 
     /// The palette's "Review Queue": Home, with the cursor on the queue.
@@ -499,7 +579,11 @@ impl AppState {
         if !self.shows_start_page() {
             return;
         }
-        self.set_start_cursor(StartRow::Queue(0));
+        if self.queue.home_rows().is_empty() {
+            self.set_start_cursor(StartRow::ReviewQueue);
+        } else {
+            self.set_start_cursor(StartRow::Queue(0));
+        }
         self.pending_focus = Some(START_PAGE_KEY);
     }
 
@@ -532,8 +616,8 @@ impl AppState {
     fn scroll_start_cursor_into_view(&self, tx: &mut Tx) {
         match self.start_cursor() {
             StartRow::Recent(index) => tx.scroll_into_view(recent_row_key(index)),
-            StartRow::OpenRepository | StartRow::OpenPullRequest => {
-                tx.scroll_into_view(START_OPEN_REPOSITORY_KEY);
+            StartRow::OpenRepository | StartRow::OpenPullRequest | StartRow::ReviewQueue => {
+                tx.scroll_into_view(START_SUMMARY_KEY);
             }
             StartRow::Queue(index) => match self.queue_row_at(index) {
                 Some(shown) => tx.scroll_into_view(queue_row_key(&shown.row.item.key)),
@@ -546,6 +630,7 @@ impl AppState {
         match row {
             StartRow::OpenRepository => self.choose_repository(),
             StartRow::OpenPullRequest => self.open_pull_request_prompt(),
+            StartRow::ReviewQueue => self.open_review_queue_page(),
             StartRow::Queue(index) => {
                 if let Some(key) = self.queue_row_at(index).map(|r| r.row.item.key.clone()) {
                     self.open_review_queue_row(&key);
@@ -565,11 +650,11 @@ impl AppState {
 }
 
 /// Keys of the start page: `j` / `k` and the arrows move the cursor (`Tab` too), `Enter`
-/// opens what it is on, `x` takes a repository out of the list, `o` opens a repository and
-/// `#` a pull request. While the Review Queue is on, `r` refreshes it, `[` and `]` choose the
-/// view before or after, `f` goes to its filter line, `z` snoozes the row under the cursor
-/// (asking until when), `u` brings a snoozed row back, and `N` opens the next row after the
-/// one last opened.
+/// opens what it is on, `x` takes a repository out of the list, `o` opens a repository, `#` a
+/// pull request and `Q` the Review Queue page. While the Review Queue is on, `r` refreshes
+/// Suggested reviews, `z` snoozes the row under the cursor (asking until when), `u` brings a
+/// snoozed row back, and `N` opens the next row after the one last opened. Views and the
+/// filter line are the page's.
 pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.mods.alt || e.mods.cmd || e.mods.ctrl {
         return false;
@@ -627,13 +712,6 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             "T" => s.cycle_theme(true),
             "Q" => s.open_review_queue_page(),
             "r" if s.review_queue_enabled() => s.refresh_review_queue(),
-            "[" | "]" if s.review_queue_enabled() => {
-                s.step_review_queue_view(t == "]");
-                if matches!(s.start_cursor(), StartRow::Queue(_)) {
-                    s.set_start_cursor(StartRow::Queue(0));
-                }
-                s.scroll_start_cursor_into_view(tx);
-            }
             "z" | "u" if s.review_queue_enabled() => {
                 let key = match s.start_cursor() {
                     StartRow::Queue(at) => s.queue_row_at(at).map(|r| r.row.item.key.clone()),
@@ -644,7 +722,7 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                     Some(key) => s.unsnooze_review_queue_row(&key),
                     None => {
                         s.status_message = Some(
-                            "Move the cursor to a pull request of the Review Queue first."
+                            "Move the cursor to a pull request of Suggested reviews first."
                                 .to_string(),
                         );
                     }
@@ -653,10 +731,6 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             "N" if s.review_queue_enabled() => {
                 s.next_in_review_queue();
                 focus_prompt(s, tx);
-            }
-            "f" if s.review_queue_enabled() => {
-                tx.focus_when_shown(QUEUE_FILTER_KEY, false);
-                s.pending_focus = None;
             }
             "/" => {
                 s.open_palette();
@@ -706,135 +780,18 @@ fn focus_prompt(s: &mut AppState, tx: &mut Tx) {
     }
 }
 
-/// The body of a window without a repository.
+/// The body of a window without a repository, and of Home over a review.
 pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let cursor = s.start_cursor();
     let line = theme.fonts.small.line_height;
 
-    let mut header = row()
-        .w_full()
-        .gap(14.0)
-        .center_y()
-        .child(icon(logo(), theme.fonts.ui.line_height * 3.0).a11y_hidden())
-        .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text("GlintDiff")
-                        .font(theme.ui_semibold(kit))
-                        .color(theme.ink),
-                )
-                .child(
-                    text("Review a branch or a pull request, file by file.")
-                        .font(theme.small(kit))
-                        .color(theme.muted),
-                ),
-        );
-    // The page was toggled over a review that is still open: say plainly how to go back.
-    if s.start_page_open {
-        header = header.child(el().grow(1.0)).child(
-            row()
-                .key(START_BACK_KEY)
-                .role("button")
-                .label("Back to review")
-                .help("Back to the review (Esc)")
-                .px(10.0)
-                .py(5.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .fill(theme.panel)
-                .border(1.0, theme.border_subtle)
-                .on_press(|st: &mut AppState| st.close_start_page())
-                .child(
-                    text("← Back to review")
-                        .font(theme.ui_semibold(kit))
-                        .color(theme.accent),
-                )
-                .child(text("Esc").font(theme.mono_small(kit)).color(theme.muted)),
-        );
-    }
-
-    let action = |key: &'static str,
-                  title: &'static str,
-                  about: &'static str,
-                  keys: &'static str,
-                  row_of: StartRow| {
-        let on = cursor == row_of;
-        col()
-            .key(key)
-            .role("button")
-            .label(title)
-            .checked(on)
-            .grow(1.0)
-            .min_w(0.0)
-            .padding(12.0)
-            .gap(4.0)
-            .radius(8.0)
-            .fill(if on { theme.selected_bg } else { theme.panel })
-            .border(
-                1.0,
-                if on {
-                    theme.border_focus
-                } else {
-                    theme.border_subtle
-                },
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(text(title).font(theme.ui_semibold(kit)).color(theme.accent))
-                    .child(el().grow(1.0))
-                    .child(text(keys).font(theme.mono_small(kit)).color(theme.muted)),
-            )
-            .child(
-                text(about)
-                    .wrap()
-                    .font(theme.small(kit))
-                    .color(theme.ink_secondary),
-            )
-    };
-
-    let actions = row()
-        .key("start-actions")
-        .w_full()
-        .gap(12.0)
-        .child(
-            action(
-                START_OPEN_REPOSITORY_KEY,
-                "Open Repository…",
-                "Choose the folder of a clone, or drop it on this window.",
-                OPEN_REPOSITORY_KEY_LABEL,
-                StartRow::OpenRepository,
-            )
-            .on_press(|st: &mut AppState| {
-                st.set_start_cursor(StartRow::OpenRepository);
-                st.choose_repository();
-            }),
-        )
-        .child(
-            action(
-                START_OPEN_PULL_REQUEST_KEY,
-                "Open Pull Request…",
-                "By its URL or as owner/repo#123. Nothing is checked out.",
-                "#",
-                StartRow::OpenPullRequest,
-            )
-            .on_press(|st: &mut AppState| {
-                st.set_start_cursor(StartRow::OpenPullRequest);
-                st.open_pull_request_prompt();
-            }),
-        );
-
     let mut page = col()
         .w_full()
-        .max_w(760.0)
+        .max_w(HOME_MAX_WIDTH)
         .self_center()
         .padding(28.0)
         .gap(18.0)
-        .child(header);
+        .child(render_summary(s, cursor, theme, kit));
 
     // A repository that was named and could not be opened: said here, and the page works.
     if !s.no_repository
@@ -862,71 +819,44 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         );
     }
 
-    page = page.child(actions);
-
-    page = page.child(if s.review_queue_enabled() {
-        render_queue_section(s, cursor, theme, kit)
+    let queue_card = if !s.review_queue_enabled() {
+        Some(render_queue_off(s, theme, kit))
+    } else if s.shows_suggested_reviews() {
+        Some(render_suggested_reviews(s, cursor, theme, kit))
     } else {
-        render_queue_off(s, theme, kit)
+        None
+    };
+    let recent_card = render_recent(s, cursor, line, theme, kit);
+    page = page.child(match queue_card {
+        Some(queue_card) if s.home_in_columns() => row()
+            .key(START_COLUMNS_KEY)
+            .w_full()
+            .gap(18.0)
+            .items_start()
+            // Suggested reviews have more to say on a line than a repository has.
+            .child(col().w(0.0).grow(3.0).min_w(0.0).child(queue_card))
+            .child(col().w(0.0).grow(2.0).min_w(0.0).child(recent_card)),
+        Some(queue_card) => col()
+            .key(START_COLUMNS_KEY)
+            .w_full()
+            .gap(18.0)
+            .child(queue_card)
+            .child(recent_card),
+        None => recent_card,
     });
-
-    let recents = s.recent_repositories();
-    let mut heading = row().w_full().gap(8.0).center_y().child(
-        text("RECENT REPOSITORIES")
-            .font(theme.section_heading(kit))
-            .color(theme.muted),
-    );
-    if !recents.is_empty() {
-        heading = heading.child(el().grow(1.0)).child(
-            row()
-                .key("start-recent-clear")
-                .role("button")
-                .label("Clear recent repositories")
-                .px(8.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(theme.panel)
-                .on_press(|st: &mut AppState| st.clear_recents())
-                .child(text("Clear").font(theme.small(kit)).color(theme.muted)),
-        );
-    }
-    let mut list = col()
-        .key(START_RECENT_LIST_KEY)
-        .w_full()
-        .gap(8.0)
-        .child(heading);
-
-    if recents.is_empty() {
-        list = list.child(
-            text(if s.remembers_repositories() {
-                "Repositories you open are listed here."
-            } else if s.app_config.ui.remember_recent_repositories {
-                "No repository has been opened yet."
-            } else {
-                "Recent repositories are turned off in Settings."
-            })
-            .key(START_RECENT_EMPTY_KEY)
-            .font(theme.small(kit))
-            .color(theme.muted),
-        );
-    }
-    for (index, recent) in recents.iter().enumerate() {
-        list = list.child(recent_row(s, index, recent, cursor, line, theme, kit));
-    }
-    page = page.child(list);
 
     let selected_snoozed = match cursor {
         StartRow::Queue(index) => s
             .queue_row_at(index)
             .is_some_and(|shown| s.queue.queue.snooze_of(&shown.row.item.key).is_some()),
-        _ => s.queue_view_shows_snoozed(),
+        _ => s.home_shows_snoozed(),
     };
     let queue_keys = if !s.review_queue_enabled() {
         ""
     } else if selected_snoozed {
-        "r refresh · [ ] views · f filter · u bring back · "
+        "Q queue · r refresh · u bring back · "
     } else {
-        "r refresh · [ ] views · f filter · z snooze · "
+        "Q queue · r refresh · z snooze · "
     };
     let hints = if s.start_page_open {
         format!(
@@ -943,7 +873,7 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .key("start-hints")
         .w_full()
         .gap(4.0)
-        .child(text(hints).font(theme.small(kit)).color(theme.muted));
+        .child(text(hints).wrap().font(theme.small(kit)).color(theme.muted));
     // The command that starts without a repository is no help to a review already open.
     if !s.start_page_open {
         hints_col = hints_col.child(
@@ -972,11 +902,319 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .focusable(true)
         .no_focus_ring()
         .on_key(crate::handle_key)
+        .on_layout(|st: &mut AppState, [_, _, w, _]| st.home_laid_out(w))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(page)
+}
+
+/// The summary at the top of Home: the app, the way back to a review left open, what waits
+/// in the Review Queue and which reviews are under way, whose queue it is and how fresh, and
+/// the three things to start from.
+fn render_summary(s: &AppState, cursor: StartRow, theme: &GuiTheme, kit: &Kit) -> El {
+    let mut title = row()
+        .w_full()
+        .gap(14.0)
+        .center_y()
+        .child(icon(logo(), theme.fonts.ui.line_height * 2.6).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("GlintDiff")
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.ink),
+                )
+                .child(
+                    text("Review a branch or a pull request, file by file.")
+                        .truncate()
+                        .font(theme.small(kit))
+                        .color(theme.muted),
+                ),
+        );
+    // The page was toggled over a review that is still open: say plainly how to go back.
+    if s.start_page_open {
+        title = title.child(
+            row()
+                .key(START_BACK_KEY)
+                .role("button")
+                .label("Back to review")
+                .help("Back to the review (Esc)")
+                .px(10.0)
+                .py(5.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(theme.bg)
+                .border(1.0, theme.border_subtle)
+                .on_press(|st: &mut AppState| st.close_start_page())
+                .child(
+                    text("← Back to review")
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.accent),
+                )
+                .child(text("Esc").font(theme.mono_small(kit)).color(theme.muted)),
+        );
+    }
+
+    let action = |key: &'static str, title: &'static str, keys: &'static str, row_of: StartRow| {
+        let on = cursor == row_of;
+        row()
+            .key(key)
+            .role("button")
+            .label(title)
+            .checked(on)
+            .px(12.0)
+            .py(7.0)
+            .gap(10.0)
+            .center_y()
+            .radius(7.0)
+            .fill(if on { theme.selected_bg } else { theme.bg })
+            .border(
+                1.0,
+                if on {
+                    theme.border_focus
+                } else {
+                    theme.border_subtle
+                },
+            )
+            .child(text(title).font(theme.ui_semibold(kit)).color(theme.accent))
+            .child(text(keys).font(theme.mono_small(kit)).color(theme.muted))
+    };
+    let mut actions = row()
+        .key("start-actions")
+        .w_full()
+        .gap(10.0)
+        .flex_wrap()
+        .child(
+            action(
+                START_OPEN_REPOSITORY_KEY,
+                "Open Repository…",
+                OPEN_REPOSITORY_KEY_LABEL,
+                StartRow::OpenRepository,
+            )
+            .help("Choose the folder of a clone, or drop it on this window")
+            .on_press(|st: &mut AppState| {
+                st.set_start_cursor(StartRow::OpenRepository);
+                st.choose_repository();
+            }),
+        )
+        .child(
+            action(
+                START_OPEN_PULL_REQUEST_KEY,
+                "Open Pull Request…",
+                "#",
+                StartRow::OpenPullRequest,
+            )
+            .help("By its URL or as owner/repo#123. Nothing is checked out")
+            .on_press(|st: &mut AppState| {
+                st.set_start_cursor(StartRow::OpenPullRequest);
+                st.open_pull_request_prompt();
+            }),
+        );
+    if s.review_queue_enabled() {
+        actions = actions.child(
+            action(
+                START_QUEUE_PAGE_KEY,
+                "Review Queue",
+                crate::queue_page_ui::QUEUE_PAGE_KEY_LABEL,
+                StartRow::ReviewQueue,
+            )
+            .help("The whole Review Queue, with the details of a pull request")
+            .on_press(|st: &mut AppState| {
+                st.set_start_cursor(StartRow::ReviewQueue);
+                st.open_review_queue_page();
+            }),
+        );
+    }
+
+    let mut summary = home_card(START_SUMMARY_KEY, theme)
+        .padding(18.0)
+        .gap(14.0)
+        .child(title);
+    let figures = render_figures(s, theme, kit);
+    if let Some(figures) = figures {
+        summary = summary.child(figures);
+    }
+    summary = summary.child(actions);
+    if let Some(freshness) = render_freshness(s, theme, kit) {
+        summary = summary.child(freshness);
+    }
+    summary
+}
+
+/// The figures of the summary, each a button that shows what it counts: the rows Suggested
+/// reviews come from, those that changed since they were opened here, and the recent
+/// repositories with a review under way. `None` while there is nothing to count.
+fn render_figures(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let figure = |key: &'static str, value: String, label: String, help: &'static str| {
+        row()
+            .key(key)
+            .role("button")
+            .label(format!("{value} {label}"))
+            .help(help)
+            .px(12.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(7.0)
+            .fill(theme.bg)
+            .border(1.0, theme.border_subtle)
+            .child(text(value).font(theme.ui_semibold(kit)).color(theme.ink))
+            .child(
+                text(label)
+                    .font(theme.small(kit))
+                    .color(theme.ink_secondary),
+            )
+    };
+    let mut figures = row().key("start-figures").w_full().gap(10.0).flex_wrap();
+    let mut any = false;
+    if s.review_queue_enabled()
+        && let (Some(count), Some((view, _))) = (s.queue.home_count, s.queue.home_view())
+    {
+        any = true;
+        figures = figures.child(
+            figure(
+                START_WAITING_KEY,
+                count.to_string(),
+                format!("in {}", clipped_line(&view.name, 40)),
+                "Show them on the Review Queue page",
+            )
+            .on_press(|st: &mut AppState| st.open_home_view_on_page(None)),
+        );
+        let changed = s.queue.home_changed;
+        if changed > 0 {
+            figures = figures.child(
+                figure(
+                    START_CHANGED_KEY,
+                    changed.to_string(),
+                    "changed since you opened them".to_string(),
+                    "Show them on the Review Queue page",
+                )
+                .on_press(|st: &mut AppState| {
+                    st.open_home_view_on_page(Some(CHANGED_SINCE_OPENED_FILTER));
+                }),
+            );
+        }
+    }
+    let under_way = s.reviews_under_way();
+    if under_way > 0 {
+        any = true;
+        figures = figures.child(
+            figure(
+                START_UNDER_WAY_KEY,
+                under_way.to_string(),
+                if under_way == 1 {
+                    "review under way".to_string()
+                } else {
+                    "reviews under way".to_string()
+                },
+                "Go to the first of them among the recent repositories",
+            )
+            .on_press(|st: &mut AppState| st.show_reviews_under_way()),
+        );
+    }
+    any.then_some(figures)
+}
+
+/// The filter that lists the pull requests changed at their host since they were opened here.
+pub const CHANGED_SINCE_OPENED_FILTER: &str = "local:changed";
+
+/// Whose queue it is and how fresh, with the run on its way: `None` while the queue is off.
+fn render_freshness(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    if !s.review_queue_enabled() {
+        return None;
+    }
+    let ui = &s.queue;
+    let mut line = row().key(START_FRESHNESS_KEY).w_full().gap(8.0).center_y();
+    if let Some(activity) = ui.queue.activity() {
+        line = line.child(crate::activity_ui::indicator(
+            crate::activity_ui::QUEUE_ACTIVITY_KEY,
+            &activity,
+            0,
+            theme,
+            kit,
+        ));
+    }
+    let logins: Vec<String> = ui
+        .home_accounts
+        .iter()
+        .filter_map(|account| account.login.as_deref())
+        .map(|login| format!("@{}", one_line(login)))
+        .collect();
+    if !logins.is_empty() {
+        line = line.child(
+            text(logins.join(" · "))
+                .font(theme.small(kit))
+                .color(theme.ink_secondary),
+        );
+    }
+    let status = ui
+        .home_view()
+        .map(|(_, view)| ui.queue.status_line(view, &s.clock))
+        .unwrap_or_default();
+    Some(
+        line.child(
+            text(status)
+                .key(QUEUE_STATUS_KEY)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme.small(kit))
+                .color(theme.muted),
+        ),
+    )
+}
+
+/// The card of the repositories opened before.
+fn render_recent(s: &AppState, cursor: StartRow, line: f32, theme: &GuiTheme, kit: &Kit) -> El {
+    let recents = s.recent_repositories();
+    let mut heading = row().w_full().gap(8.0).center_y().child(
+        text("RECENT REPOSITORIES")
+            .font(theme.section_heading(kit))
+            .color(theme.muted),
+    );
+    if !recents.is_empty() {
+        heading = heading.child(el().grow(1.0)).child(
+            row()
+                .key("start-recent-clear")
+                .role("button")
+                .label("Clear recent repositories")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(theme.bg)
+                .border(1.0, theme.border_subtle)
+                .on_press(|st: &mut AppState| st.clear_recents())
+                .child(text("Clear").font(theme.small(kit)).color(theme.muted)),
+        );
+    }
+    let mut list = home_card(START_RECENT_LIST_KEY, theme)
+        .gap(8.0)
+        .child(heading);
+
+    if recents.is_empty() {
+        list = list.child(
+            text(if s.remembers_repositories() {
+                "Repositories you open are listed here."
+            } else if s.app_config.ui.remember_recent_repositories {
+                "No repository has been opened yet."
+            } else {
+                "Recent repositories are turned off in Settings."
+            })
+            .key(START_RECENT_EMPTY_KEY)
+            .font(theme.small(kit))
+            .color(theme.muted),
+        );
+    }
+    for (index, recent) in recents.iter().enumerate() {
+        list = list.child(recent_row(s, index, recent, cursor, line, theme, kit));
+    }
+    list
 }
 
 /// One repository of the list: its folder and branch, where it is, and the line of its
@@ -1007,12 +1245,21 @@ fn recent_row(
             }),
     );
     if let Some(RepositoryGlance::Present { branch, .. }) = glance {
+        // A long branch name gives way before the Remove button does.
         title = title.child(
-            row().px(6.0).py(1.0).radius(4.0).fill(theme.hunk_bg).child(
-                text(branch.clone())
-                    .font(theme.mono_small(kit))
-                    .color(theme.hunk_fg),
-            ),
+            row()
+                .min_w(0.0)
+                .px(6.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(theme.hunk_bg)
+                .child(
+                    text(branch.clone())
+                        .truncate()
+                        .min_w(0.0)
+                        .font(theme.mono_small(kit))
+                        .color(theme.hunk_fg),
+                ),
         );
     }
     let remove_path = recent.path.clone();
@@ -1047,7 +1294,7 @@ fn recent_row(
         .padding(10.0)
         .gap(3.0)
         .radius(8.0)
-        .fill(if on { theme.selected_bg } else { theme.panel })
+        .fill(if on { theme.selected_bg } else { theme.bg })
         .border(
             1.0,
             if on {

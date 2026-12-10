@@ -265,6 +265,118 @@ pub fn rows(views: &[QueueView]) -> Vec<ViewRow> {
         .collect()
 }
 
+// ----- Home's Suggested reviews -----------------------------------------------------------
+
+/// Heading of the rows that set Home's Suggested reviews.
+pub const HOME_HEADING: &str = "Suggested reviews on Home";
+/// Words a settings search finds those rows by.
+pub const HOME_SEARCH_TERMS: &str = "home suggested reviews suggestions start page review \
+     queue view filter desktop";
+/// Title and description of the switch that shows or hides them.
+pub const HOME_SHOW_TITLE: &str = "Show Suggested reviews";
+pub const HOME_SHOW_HINT: &str =
+    "The first rows of one view on the desktop app's Home; the whole queue is on its page";
+/// Title and description of the choice of their view.
+pub const HOME_VIEW_TITLE: &str = "From the view";
+pub const HOME_VIEW_HINT: &str = "The view their rows come from; the first view unless one is \
+     chosen";
+/// Title and description of their filter.
+pub const HOME_FILTER_TITLE: &str = "Filter";
+pub const HOME_FILTER_HINT: &str =
+    "Written like a query, applied to the view's rows; empty shows them all";
+/// What the filter field says while it is empty.
+pub const HOME_FILTER_EMPTY: &str = "No filter: Suggested reviews show the view's first rows.";
+/// What the filter field says while what it holds can be read.
+pub const HOME_FILTER_READ: &str =
+    "Applied to the view's rows in memory: it asks the host nothing of its own.";
+
+/// Reads Home's filter as Home does: only [`ViewQuery::parse`], since a filter needs no
+/// source of its own. `None` while it is empty, else the sentence and, when it cannot be
+/// read, its problem.
+pub fn check_home_filter(text: &str) -> Option<Result<(), QueryProblem>> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(
+        ViewQuery::parse(text)
+            .map(|_| ())
+            .map_err(|error| QueryProblem {
+                message: format!("Left out, it cannot be read: {}", error.message),
+                start: error.start,
+                end: error.end,
+            }),
+    )
+}
+
+/// The views Home's Suggested reviews can come from: the names of the usable views of
+/// `views`, the configured views (the built-ins while there are none), each once.
+pub fn home_view_choices(views: &[QueueView]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for row in rows(views) {
+        let name = row.name.trim().to_string();
+        if row.is_usable() && row.name_problem.is_none() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// How Settings shows `home_view`: `First view (Needs review)` while it is empty or names
+/// no usable view, else the name.
+pub fn home_view_label(home_view: &str, views: &[QueueView]) -> String {
+    let choices = home_view_choices(views);
+    let name = home_view.trim();
+    if !name.is_empty() && choices.iter().any(|choice| choice == name) {
+        return clipped_line(name, 60);
+    }
+    match choices.first() {
+        Some(first) => format!("First view ({})", clipped_line(first, 60)),
+        None => "First view".to_string(),
+    }
+}
+
+/// The `home_view` after `current` when Settings steps the choice: the first view (empty),
+/// then each usable view by name, round again at either end.
+pub fn step_home_view(current: &str, views: &[QueueView], forward: bool) -> String {
+    let mut choices = vec![String::new()];
+    choices.extend(home_view_choices(views));
+    let name = current.trim();
+    let at = choices
+        .iter()
+        .position(|choice| choice == name)
+        .unwrap_or(0);
+    let count = choices.len();
+    let next = if forward {
+        (at + 1) % count
+    } else {
+        (at + count - 1) % count
+    };
+    choices.swap_remove(next)
+}
+
+/// Keeps `home_view` naming the same view after the views changed from `before` to `after`
+/// (both the configured views): a view edited under another name is followed to it (one
+/// change at a time, so a list as long as before with the name gone is that edit), and a
+/// name no view has any more is cleared, so Home shows the first view and no warning is left behind.
+pub fn follow_home_view(home_view: &mut String, before: &[QueueView], after: &[QueueView]) {
+    let name = home_view.trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    let after_rows = rows(after);
+    if after_rows.iter().any(|row| row.name.trim() == name) {
+        return;
+    }
+    let before_rows = rows(before);
+    let renamed = before_rows
+        .iter()
+        .position(|row| row.name.trim() == name)
+        .filter(|_| before_rows.len() == after_rows.len())
+        .and_then(|at| after_rows.get(at))
+        .map(|row| row.name.trim().to_string());
+    *home_view = renamed.unwrap_or_default();
+}
+
 /// The view being added or edited.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewDraft {
@@ -615,6 +727,94 @@ mod tests {
         form.begin_add();
         form.draft.name = name.to_string();
         form.draft.query = query.to_string();
+    }
+
+    #[test]
+    fn home_view_choices_are_the_usable_views_after_the_first_view() {
+        let views = vec![
+            view("Needs review", "review-requested:@me"),
+            view("Broken", "milestone:done"),
+            view("Mine", "author:@me"),
+        ];
+        assert_eq!(home_view_choices(&views), vec!["Needs review", "Mine"]);
+        assert_eq!(home_view_label("", &views), "First view (Needs review)");
+        assert_eq!(
+            home_view_label("Broken", &views),
+            "First view (Needs review)"
+        );
+        assert_eq!(home_view_label("Mine", &views), "Mine");
+
+        assert_eq!(step_home_view("", &views, true), "Needs review");
+        assert_eq!(step_home_view("Needs review", &views, true), "Mine");
+        assert_eq!(step_home_view("Mine", &views, true), "");
+        assert_eq!(step_home_view("", &views, false), "Mine");
+        // A name no usable view has steps as the first view does.
+        assert_eq!(step_home_view("Broken", &views, true), "Needs review");
+        // The built-ins while none are configured.
+        assert_eq!(home_view_choices(&[]), builtin_names());
+    }
+
+    #[test]
+    fn home_filter_is_read_as_a_filter_that_needs_no_source() {
+        assert_eq!(check_home_filter("  "), None);
+        assert_eq!(check_home_filter("repo:acme/app"), Some(Ok(())));
+        assert_eq!(check_home_filter("threads:unresolved"), Some(Ok(())));
+        let problem = check_home_filter("milestone:done").unwrap().unwrap_err();
+        assert!(
+            problem.message.starts_with("Left out, it cannot be read: "),
+            "{problem:?}"
+        );
+        assert_eq!(problem.split("milestone:done").1, "milestone:done");
+    }
+
+    #[test]
+    fn home_view_follows_a_rename_and_is_cleared_with_its_view() {
+        let before = vec![
+            view("Needs review", "review-requested:@me"),
+            view("Mine", "author:@me"),
+        ];
+
+        let mut home = "Mine".to_string();
+        let renamed = vec![
+            view("Needs review", "review-requested:@me"),
+            view("Authored", "author:@me"),
+        ];
+        follow_home_view(&mut home, &before, &renamed);
+        assert_eq!(home, "Authored");
+
+        let mut home = "Mine".to_string();
+        let moved = vec![
+            view("Mine", "author:@me"),
+            view("Needs review", "review-requested:@me"),
+        ];
+        follow_home_view(&mut home, &before, &moved);
+        assert_eq!(home, "Mine");
+
+        let mut home = "Mine".to_string();
+        let removed = vec![view("Needs review", "review-requested:@me")];
+        follow_home_view(&mut home, &before, &removed);
+        assert_eq!(home, "");
+
+        // Back to the built-ins, which have no view of that name.
+        let mut home = "Mine".to_string();
+        follow_home_view(
+            &mut home,
+            &[view("Mine", "author:@me"), view("Bugs", "label:bug")],
+            &[],
+        );
+        assert_eq!(home, "Mine", "the built-ins have a Mine too");
+        let mut home = "Bugs".to_string();
+        follow_home_view(
+            &mut home,
+            &[view("Mine", "author:@me"), view("Bugs", "label:bug")],
+            &[],
+        );
+        assert_eq!(home, "");
+
+        // Empty stays empty.
+        let mut home = String::new();
+        follow_home_view(&mut home, &before, &removed);
+        assert_eq!(home, "");
     }
 
     #[test]

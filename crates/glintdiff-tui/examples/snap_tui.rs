@@ -87,6 +87,7 @@ const SCENES: &[&str] = &[
     "settings-patterns",
     "settings-comment-labels",
     "settings-queue-views",
+    "settings-home-suggestions",
     "fonts",
     "help",
     "crash-notice",
@@ -1084,6 +1085,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for ch in "org:acme milestone:q4 label:security".chars() {
                 let _ = update(&mut model, Msg::OverlayChar(ch));
             }
+        }
+        "settings-home-suggestions" => {
+            // Settings → Review Queue Views, at the rows of Home's Suggested reviews: from
+            // Re-review, under a filter that reads, the cursor on the filter.
+            let _ = update(&mut model, Msg::OpenSettings);
+            while !matches!(
+                &model.overlay,
+                glintdiff_tui::state::Overlay::Settings(st)
+                    if st.section == glintdiff_tui::SettingsSection::QueueViews
+            ) {
+                let _ = update(&mut model, Msg::OverlayTab);
+            }
+            // Six built-in views, Add and Restore, then the switch.
+            for _ in 0..9 {
+                let _ = update(&mut model, Msg::MoveDown);
+            }
+            let _ = update(&mut model, Msg::MoveRight);
+            let _ = update(&mut model, Msg::MoveRight);
+            let _ = update(&mut model, Msg::MoveDown);
+            let _ = update(&mut model, Msg::OverlayConfirm);
+            for ch in "-is:draft ci:passing".chars() {
+                let _ = update(&mut model, Msg::OverlayChar(ch));
+            }
+            let _ = update(&mut model, Msg::OverlayConfirm);
         }
         "fonts" => {
             let _ = update(&mut model, Msg::OpenSettings);

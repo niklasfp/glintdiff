@@ -5060,9 +5060,14 @@ pub const HOME_QUEUE_RATE_LIMITED_SCENE: &str = "home-review-queue-rate-limited"
 /// The scene of the Review Queue without a GitHub login.
 pub const HOME_QUEUE_SIGNED_OUT_SCENE: &str = "home-review-queue-signed-out";
 
-/// The scene of the Review Queue asking for the name of the view Save as view keeps: the
-/// chosen view with the filter line.
-pub const HOME_QUEUE_SAVE_VIEW_SCENE: &str = "home-review-queue-save-view";
+/// The scene of the Review Queue page asking for the name of the view Save as view keeps:
+/// the chosen view with the filter line.
+pub const QUEUE_PAGE_SAVE_VIEW_SCENE: &str = "review-queue-page-save-view";
+
+/// The scene of Home with the Review Queue on in a narrow window: the summary, then
+/// Suggested reviews above the recent repositories. Rendered narrower than
+/// [`start_ui::HOME_COLUMNS_WIDTH`] (`--size 760x1000`), as the page is laid out for it.
+pub const HOME_QUEUE_NARROW_SCENE: &str = "home-review-queue-narrow";
 /// The scene of the Review Queue with what only this machine knows: a pull request that
 /// changed since its review was opened here, and two snoozed ones out of the view.
 pub const HOME_QUEUE_LOCAL_FIRST_SCENE: &str = "home-review-queue-local-first";
@@ -5070,7 +5075,8 @@ pub const HOME_QUEUE_LOCAL_FIRST_SCENE: &str = "home-review-queue-local-first";
 /// The scene of the question how long to snooze a row.
 pub const HOME_QUEUE_SNOOZE_SCENE: &str = "home-review-queue-snooze";
 
-/// The scene of the Snoozed view, whose rows offer Bring back.
+/// The scene of Home whose Suggested reviews come from the Snoozed view, whose rows offer
+/// Bring back.
 pub const HOME_QUEUE_SNOOZED_SCENE: &str = "home-review-queue-snoozed";
 
 /// The scene of the Review Queue page over a review: the views on the left, the rows, and the
@@ -5906,7 +5912,7 @@ pub const SCENES: &[SceneDef] = &[
         // Settings → Review Queue Views: the built-in views are kept with Security added in
         // the dialog, so the list is an unsaved change, and a new view's query has a term the
         // queue cannot read, marked.
-        s.app_config.review_queue.views = Vec::new();
+        s.app_config.review_queue = Default::default();
         s.open_settings();
         s.settings.section = settings::SettingsSection::QueueViews;
         s.settings.view_name = TextEdit::new("Security");
@@ -5916,6 +5922,17 @@ pub const SCENES: &[SceneDef] = &[
         s.settings.view_query = TextEdit::new("org:acme milestone:q4 label:security");
         s.queue_view_draft_changed();
         s.pending_scroll_key = Some("settings-view-actions".to_string());
+    }),
+    ("settings-home-suggestions", |s| {
+        // Settings → Review Queue Views at Home's Suggested reviews: another view chosen and a
+        // filter typed, both unsaved.
+        s.app_config.review_queue = Default::default();
+        s.open_settings();
+        s.settings.section = settings::SettingsSection::QueueViews;
+        s.step_home_view(true);
+        s.step_home_view(true);
+        s.settings.home_filter = TextEdit::new("repo:acme/app");
+        s.home_filter_edited();
     }),
     ("about", |s| {
         s.peek_snippet = None;
@@ -6067,21 +6084,29 @@ pub const SCENES: &[SceneDef] = &[
     }),
     (HOME_QUEUE_SNOOZED_SCENE, |s| {
         review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
-        if let Some(at) = s
+        if let Some(name) = s
             .queue
             .views()
             .iter()
-            .position(|(_, query)| query.shows_snoozed())
+            .find(|(_, query)| query.shows_snoozed())
+            .map(|(view, _)| view.name.clone())
         {
-            s.select_review_queue_view(at);
+            s.app_config.review_queue.home_view = name;
+            s.sync_queue_views();
         }
         s.set_start_cursor(start_ui::StartRow::Queue(0));
+    }),
+    (HOME_QUEUE_NARROW_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
+        // One frame is drawn: the width the window would report is the one it is laid out
+        // for.
+        s.home_laid_out(700.0);
     }),
     (HOME_QUEUE_SIGNED_OUT_SCENE, |s| {
         review_queue_scene(s, Some(review_queue_ui::QueueScene::SignedOut));
     }),
-    (HOME_QUEUE_SAVE_VIEW_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
+    (QUEUE_PAGE_SAVE_VIEW_SCENE, |s| {
+        queue_page_scene(s, 0, false, None);
         s.set_review_queue_filter("ci:passing");
         s.begin_save_queue_view();
         s.queue.save_view_name = TextEdit::new("Passing CI");

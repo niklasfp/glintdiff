@@ -170,6 +170,8 @@ pub enum SettingsEditTarget {
     QueueViewName,
     /// The query of the Review Queue view being added or edited.
     QueueViewQuery,
+    /// The filter of Home's Suggested reviews (`[review_queue] home_filter`).
+    HomeFilter,
 }
 
 /// Active inline text editor prompt inside the Settings modal.
@@ -351,10 +353,9 @@ impl SettingsOverlayState {
             SettingsSection::Comments => (index + 1 == labels::row_count(&self.draft.comments))
                 .then_some(SettingId::CommentLabels),
             SettingsSection::Editor => (index == 0).then_some(SettingId::EditorCommand),
-            // The list is one setting: its change marker is on the Add row, after the views.
-            SettingsSection::QueueViews => (index + 2
-                == views::row_count(&self.draft.review_queue))
-            .then_some(SettingId::ReviewQueueViews),
+            // The list is one setting: its change marker is on the Add row, after the views;
+            // the rows of Home's Suggested reviews are a setting each.
+            SettingsSection::QueueViews => views::setting_at(&self.draft.review_queue, index),
             SettingsSection::Providers => self
                 .providers
                 .rows()
@@ -378,7 +379,10 @@ impl SettingsOverlayState {
         // Every row of the comment labels is part of one setting, the list.
         let id = match self.section {
             SettingsSection::Comments => SettingId::CommentLabels,
-            SettingsSection::QueueViews => SettingId::ReviewQueueViews,
+            SettingsSection::QueueViews => self
+                .view_cursor()
+                .and_then(ViewCursor::home_setting)
+                .unwrap_or(SettingId::ReviewQueueViews),
             _ => self.selected_setting()?,
         };
         let before = (self.draft.clone(), self.providers.clone());
@@ -480,6 +484,9 @@ impl SettingsOverlayState {
                 let class = PreviewClass::ALL[row - 4];
                 let preview = &mut self.draft.diff.preview;
                 preview.set_mode(class, preview.mode(class).toggle());
+            }
+            (SettingsSection::QueueViews, _) => {
+                self.step_home(delta);
             }
             (SettingsSection::Providers, _) => {
                 if let Some((kind, SetupField::Method)) = self.selected_provider_row() {
@@ -600,6 +607,7 @@ impl SettingsOverlayState {
             SettingsEditTarget::CommentLabel => self.commit_label_edit(edit, trimmed),
             SettingsEditTarget::QueueViewName => self.commit_view_name(edit, trimmed),
             SettingsEditTarget::QueueViewQuery => self.commit_view_query(edit, trimmed),
+            SettingsEditTarget::HomeFilter => self.commit_home_filter(trimmed),
             SettingsEditTarget::Provider { kind, field } => {
                 let setup = self.providers.get_mut(kind);
                 setup.set_value(field, &trimmed);
@@ -1016,6 +1024,14 @@ pub fn render_settings_overlay(
                                 if matches!(settings.view_cursor(), Some(ViewCursor::Row(_))) =>
                             {
                                 "[d: Remove view]  [u: Revert views]  [D: Reset section]  [R: Reset all]"
+                            }
+                            SettingsSection::QueueViews
+                                if settings
+                                    .view_cursor()
+                                    .and_then(ViewCursor::home_setting)
+                                    .is_some() =>
+                            {
+                                "[d: Reset]  [u: Revert]  [D: Reset section]  [R: Reset all]"
                             }
                             SettingsSection::QueueViews => {
                                 "[u: Revert views]  [D: Reset section]  [R: Reset all]"

@@ -39,7 +39,8 @@ use crate::focus_ui::Move;
 use crate::links_ui::link_label;
 use crate::markdown_ui;
 use crate::review_queue_ui::{
-    QUEUE_FILTER_KEY, RowPlace, queue_button, queue_row, render_queue_off, row_height,
+    QUEUE_EDIT_VIEWS_KEY, QUEUE_FILTER_ERROR_KEY, QUEUE_FILTER_KEY, QUEUE_SAVE_VIEW_KEY,
+    QUEUE_SAVE_VIEW_NOTICE_KEY, RowPlace, queue_button, queue_row, render_queue_off, row_height,
     save_view_card,
 };
 use crate::start_ui::{START_PAGE_KEY, snooze_question_key};
@@ -915,7 +916,7 @@ fn render_sidebar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     |st| st.begin_save_queue_view(),
                 ))
                 .child(queue_button(
-                    "queue-page-edit-views",
+                    QUEUE_EDIT_VIEWS_KEY,
                     "Edit views",
                     "Add, rename, reorder and remove views in Settings (E)",
                     theme,
@@ -1102,7 +1103,7 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                         .child(filter),
                 )
                 .child(queue_button(
-                    "queue-page-save-view",
+                    QUEUE_SAVE_VIEW_KEY,
                     glintdiff_core::review_queue::view_settings::SAVE_AS_VIEW,
                     "Keep the view with the filter as a view of its own (S)",
                     theme,
@@ -1111,7 +1112,13 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 )),
         );
     if let Some(notice) = ui.save_view_notice {
-        list = list.child(text(notice).wrap().font(theme.small(kit)).color(theme.warn));
+        list = list.child(
+            text(notice)
+                .key(QUEUE_SAVE_VIEW_NOTICE_KEY)
+                .wrap()
+                .font(theme.small(kit))
+                .color(theme.warn),
+        );
     }
     if let Some(form) = &ui.save_view {
         list = list.child(save_view_card(s, form, theme, kit));
@@ -1119,6 +1126,7 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     if let Some(error) = &ui.filter_error {
         list = list.child(
             text(error.clone())
+                .key(QUEUE_FILTER_ERROR_KEY)
                 .wrap()
                 .font(theme.small(kit))
                 .color(theme.crit),
