@@ -13,12 +13,14 @@ pub mod chat;
 pub mod claude_code;
 pub mod message;
 pub mod openai;
+pub(crate) mod opencode;
 pub(crate) mod private_dir;
 pub mod runner;
 pub mod session;
 mod sse;
 #[doc(hidden)]
 pub mod testing;
+pub(crate) mod tool_risk;
 pub mod tools;
 
 pub use backend::{AssistantBackend, BackendEvent, TurnRequest, build_backend};
