@@ -984,12 +984,10 @@ mod stdio_launch_tests {
     /// `record`, answers `initialize` and then every request with an empty result.
     #[cfg(unix)]
     fn mock_server(bin: &Path, record: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        let script = bin.join("mock-mcp-server");
-        std::fs::write(
-            &script,
-            format!(
+        crate::test_support::write_executable(
+            bin,
+            "mock-mcp-server",
+            &format!(
                 r#"#!/bin/sh
 out="{out}"
 pwd -P > "$out/cwd.txt"
@@ -1010,9 +1008,6 @@ done
                 out = record.display()
             ),
         )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        script
     }
 
     #[cfg(unix)]

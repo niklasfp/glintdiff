@@ -610,7 +610,6 @@ fn content_blocks(value: &Value) -> impl Iterator<Item = &Value> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use super::*;
@@ -641,20 +640,15 @@ mod tests {
     fn fake_cli(dir: &Path, stdout_lines: &str, exit_code: i32, stderr: &str) -> PathBuf {
         let out_file = dir.join("out.jsonl");
         std::fs::write(&out_file, stdout_lines).unwrap();
-        let script = dir.join("fake-claude");
-        std::fs::write(
-            &script,
-            format!(
+        crate::test_support::write_executable(
+            dir,
+            "fake-claude",
+            &format!(
                 "#!/bin/sh\npwd -P > \"{dir}/cwd.txt\"\nls -A > \"{dir}/listing.txt\"\nls -ld . | cut -c1-10 > \"{dir}/mode.txt\"\nprintf '%s\\n' \"$@\" >> \"{dir}/args.txt\"\necho '--' >> \"{dir}/args.txt\"\ncat >> \"{dir}/stdin.txt\"\ncat \"{out}\"\nprintf '%s' '{stderr}' >&2\nexit {exit_code}\n",
                 dir = dir.display(),
                 out = out_file.display(),
             ),
         )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
-        script
     }
 
     /// The repository under review in these tests. Only the review tools' command names it.
@@ -807,17 +801,13 @@ mod tests {
 
         // A stale session id is dropped and the question is asked again in a new session.
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("fake-claude");
-        std::fs::write(
-            &script,
-            format!(
+        let script = crate::test_support::write_executable(
+            dir.path(),
+            "fake-claude",
+            &format!(
                 "#!/bin/sh\ncat > /dev/null\nfor a in \"$@\"; do if [ \"$a\" = \"--resume\" ]; then echo '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"No conversation found with session ID: gone\"]}}'; exit 1; fi; done\ncat <<'EOF'\n{RECORDED}\nEOF\n"
             ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        );
         // What was kept of a session whose directory is gone again, as every directory is
         // when its question has been answered.
         let kept = KeptSession {
@@ -955,17 +945,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out_file = dir.path().join("out.jsonl");
         std::fs::write(&out_file, RECORDED).unwrap();
-        let script = dir.path().join("fake-claude");
-        std::fs::write(
-            &script,
-            format!(
+        let script = crate::test_support::write_executable(
+            dir.path(),
+            "fake-claude",
+            &format!(
                 "#!/bin/sh\npwd -P > '{dir}/cwd.txt'\nmkdir -p .claude && echo '{{}}' > .claude/settings.json\ncat > /dev/null\ncat '{out}'\n",
                 dir = dir.path().display(),
                 out = out_file.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let (result, events) = run(&script, &mut None, &mut Vec::new(), None);
         result.unwrap();
         let started_in = PathBuf::from(recorded(dir.path(), "cwd.txt"));
@@ -979,16 +967,14 @@ mod tests {
         // The reviewer stops an answer that is not coming. What the command started is
         // stopped with it: here a wrapper whose child keeps the output open.
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("fake-claude");
-        std::fs::write(
-            &script,
-            format!(
+        let script = crate::test_support::write_executable(
+            dir.path(),
+            "fake-claude",
+            &format!(
                 "#!/bin/sh\npwd -P > '{dir}/cwd.txt'\ncat > /dev/null\nsleep 600 &\necho $! > '{dir}/child.pid'\nwait\n",
                 dir = dir.path().display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let cfg = ClaudeCodeAssistantConfig {
             command: script.display().to_string(),
             model: None,
@@ -1042,16 +1028,14 @@ mod tests {
         // its output open and ignores a polite stop. The question does not wait for it: it
         // fails, and what was left running is stopped.
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("fake-claude");
-        std::fs::write(
-            &script,
-            format!(
+        let script = crate::test_support::write_executable(
+            dir.path(),
+            "fake-claude",
+            &format!(
                 "#!/bin/sh\npwd -P > '{dir}/cwd.txt'\ncat > /dev/null\n( trap '' TERM HUP INT; while :; do sleep 1; done ) &\necho $! > '{dir}/left.pid'\nexit 3\n",
                 dir = dir.path().display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let started = std::time::Instant::now();
         let (result, _) = run(&script, &mut None, &mut Vec::new(), None);
         let message = result.unwrap_err().to_string();

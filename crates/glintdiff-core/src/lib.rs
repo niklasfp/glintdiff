@@ -48,6 +48,8 @@ pub mod settings_changes;
 pub mod stats_fill;
 pub mod store;
 pub mod symbol_list;
+#[cfg(all(test, unix))]
+mod test_support;
 pub mod theme;
 pub mod thread_actions;
 pub mod watch;

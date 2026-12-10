@@ -662,6 +662,29 @@ mod pull_request_end_to_end {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    /// Writes `body` to `dir/name` as an executable program, and returns its path.
+    ///
+    /// The body goes to a temporary file that is never run, and a child process copies it into
+    /// place, so this process never holds a descriptor open for writing on the path Git runs.
+    fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        let temporary = dir.join(format!(".{name}.tmp"));
+        std::fs::write(&temporary, body).unwrap();
+        let copied = Command::new("/bin/cp")
+            .arg(&temporary)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(
+            copied.success(),
+            "copying {} failed: {copied}",
+            temporary.display()
+        );
+        std::fs::remove_file(&temporary).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
     struct Hosted {
         dir: tempfile::TempDir,
         clone: PathBuf,
@@ -728,17 +751,15 @@ mod pull_request_end_to_end {
         .unwrap();
 
         // Stands in for `ssh`: runs the command Git asks for against the local repository.
-        let ssh = root.join("fake-ssh");
-        std::fs::write(
-            &ssh,
+        write_executable(
+            root,
+            "fake-ssh",
             "#!/bin/sh\n\
              [ \"$1\" = \"-G\" ] && exit 1\n\
              for last; do :; done\n\
              cd \"$FAKE_SSH_ROOT\" || exit 1\n\
              eval \"exec git upload-pack ${last#git-upload-pack}\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         Hosted {
             dir,
@@ -1003,11 +1024,11 @@ mod pull_request_end_to_end {
         .unwrap();
         // An `ssh` that is refused, as with a key the host does not accept. It notes how it was
         // started: what Git and its helpers would consult before asking a person for anything.
-        let denied = root.join("denied-ssh");
         let seen = root.join("ssh-environment");
-        std::fs::write(
-            &denied,
-            format!(
+        let denied = write_executable(
+            root,
+            "denied-ssh",
+            &format!(
                 "#!/bin/sh\n[ \"$1\" = \"-G\" ] && exit 1\n\
                  printf 'prompt=%s askpass=%s ssh_askpass=%s gcm=%s\\n' \
                  \"$GIT_TERMINAL_PROMPT\" \"$GIT_ASKPASS\" \"$SSH_ASKPASS\" \"$GCM_INTERACTIVE\" \
@@ -1015,9 +1036,7 @@ mod pull_request_end_to_end {
                  echo 'git@github.example.com: Permission denied (publickey).' >&2\nexit 255\n",
                 seen.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let out = Command::new(env!("CARGO_BIN_EXE_glintdiff"))
             .args([
