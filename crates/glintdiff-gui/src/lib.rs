@@ -3557,7 +3557,7 @@ impl AppState {
                     } else {
                         "Assistant: Code Mode"
                     },
-                    Some("gc"),
+                    Some("ga"),
                     PaletteAction::ToggleAssistantMode,
                 ));
             }

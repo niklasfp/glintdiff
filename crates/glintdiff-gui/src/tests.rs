@@ -27923,7 +27923,7 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
 
-    // Off by default: no toggle, no badge, and `gc` says why.
+    // Off by default: no toggle, no badge, and `ga` says why.
     let mut off = code_mode_state(&fx, home.path());
     off.app_config.assistant.allow_code_mode = false;
     off.switch_workspace_view(WorkspaceView::Repo, None);
@@ -27932,7 +27932,7 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     assert!(rt.find(CODE_MODE_CODE_KEY).is_none());
     assert!(rt.find(READ_ONLY_BADGE_KEY).is_none());
     window_key(&mut rt, Key::Text("g".into()), plain());
-    window_key(&mut rt, Key::Text("c".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(!rt.state.code_mode());
     assert_eq!(
         rt.state.status_message.as_deref(),
@@ -27944,7 +27944,7 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     assert!(rt.find(READ_ONLY_BADGE_KEY).is_some());
     assert!(rt.find(CODE_MODE_CODE_KEY).is_none());
     window_key(&mut rt, Key::Text("g".into()), plain());
-    window_key(&mut rt, Key::Text("c".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(!rt.state.code_mode());
     assert!(rt.state.code_trust.is_none());
 
@@ -27957,7 +27957,7 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     frames(&mut rt);
     assert!(rt.find(CODE_MODE_CODE_KEY).is_some());
     window_key(&mut rt, Key::Text("g".into()), plain());
-    window_key(&mut rt, Key::Text("c".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(rt.find(CODE_TRUST_KEY).is_some());
     assert!(drawn_text(&rt).contains("AGENTS.md"), "{}", drawn_text(&rt));
     assert_eq!(focused_element(&rt).as_deref(), Some(CODE_TRUST_KEY));
@@ -27986,10 +27986,10 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
     frames(&mut rt);
     window_key(&mut rt, Key::Text("g".into()), plain());
-    window_key(&mut rt, Key::Text("c".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(!rt.state.code_mode());
     window_key(&mut rt, Key::Text("g".into()), plain());
-    window_key(&mut rt, Key::Text("c".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(rt.state.code_mode());
     assert!(rt.find(CODE_TRUST_KEY).is_none());
 
@@ -28296,4 +28296,67 @@ fn the_files_modified_chip_opens_what_the_agent_changed_in_review_view() {
         rt.state.config.target,
         glintdiff_core::git::DiffTarget::UncommittedOnly
     );
+}
+
+#[test]
+fn ga_switches_the_assistants_mode_also_from_the_commits_list() {
+    use crate::code_mode_ui::CODE_TRUST_KEY;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.inspector_tab = InspectorTab::Assistant;
+    state.toggle_history_subview();
+    assert!(state.history_is_commits());
+    let mut rt = polled_window(state);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    frames(&mut rt);
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    // The first use in a worktree asks whether to trust it; the list's scope is as it was.
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
+    assert!(rt.state.history_is_commits());
+    assert!(!rt.state.pending_g);
+}
+
+#[test]
+fn switching_to_or_comparing_another_worktree_leaves_code_mode() {
+    let fx = create_worktree_fixture();
+    let linked = std::fs::canonicalize(fx._dir.path().join("linked")).unwrap();
+    for compare in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let mut state = code_mode_state(&fx, home.path());
+        state.switch_workspace_view(WorkspaceView::Repo, None);
+        state.enter_code_mode();
+        assert!(state.code_mode());
+        let mut rt = window_runtime(state);
+        settle(&mut rt);
+        rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        frames(&mut rt);
+        window_key(&mut rt, Key::Text("g".into()), plain());
+        window_key(&mut rt, Key::Text("w".into()), plain());
+        window_key(&mut rt, Key::Text("j".into()), plain());
+        if compare {
+            window_key(&mut rt, Key::Text("c".into()), plain());
+        } else {
+            window_key(&mut rt, Key::Enter, plain());
+        }
+        settle(&mut rt);
+        assert!(!rt.state.code_mode(), "compare: {compare}");
+        if !compare {
+            let workdir = rt
+                .state
+                .workspace
+                .as_ref()
+                .map(|ws| ws.git.workdir().to_path_buf())
+                .expect("a repository is open");
+            assert_eq!(std::fs::canonicalize(&workdir).unwrap(), linked);
+        } else {
+            assert!(matches!(
+                rt.state.config.target,
+                glintdiff_core::git::DiffTarget::Range { .. }
+            ));
+        }
+    }
 }

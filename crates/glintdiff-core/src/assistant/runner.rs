@@ -922,9 +922,9 @@ mod tests {
         git(&repo, &["add", "lib.rs"]);
         git(&repo, &["commit", "-m", "init"]);
         std::fs::create_dir(root.join("bin")).unwrap();
-        let agent = root.join("bin/opencode");
-        std::fs::write(
-            &agent,
+        let agent = crate::test_support::write_executable(
+            &root.join("bin"),
+            "opencode",
             r#"#!/bin/sh
 reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
 while read -r line; do
@@ -943,13 +943,7 @@ while read -r line; do
   esac
 done
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         let trust_file = root.join("state/code_mode_trust.json");
         (scratch, repo, agent, trust_file)
     }

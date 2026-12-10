@@ -29,7 +29,7 @@ pub const ALLOW_ONCE_KEY: char = 'y';
 pub const ALLOW_EDITS_KEY: char = 'Y';
 pub const REJECT_KEY: char = 'n';
 
-/// `gc` or the toggle: Ask → Code once nothing refuses it, Code → Ask at once.
+/// `ga` or the toggle: Ask → Code once nothing refuses it, Code → Ask at once.
 pub fn toggle(model: &mut AppModel, effects: &mut Vec<Effect>) {
     if model.code_mode() {
         leave(model, effects);
@@ -372,8 +372,8 @@ pub fn mode_row(model: &AppModel) -> Option<(Line<'static>, Vec<Segment>)> {
         spans.push(Span::styled(note.clone(), Style::default().fg(t.muted)));
         segments.push((note, None));
     } else {
-        spans.push(Span::styled("  gc", Style::default().fg(t.muted)));
-        segments.push(("  gc".to_string(), None));
+        spans.push(Span::styled("  ga", Style::default().fg(t.muted)));
+        segments.push(("  ga".to_string(), None));
     }
     Some((Line::from(spans), segments))
 }

@@ -3044,7 +3044,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Assistant:  A Ask (Tab: quick actions)   Enter Accept draft / jump to citation   x Dismiss draft  Esc Stop  C Clear",
                 ),
                 Line::raw(
-                    " Code Mode:    gc Ask / Code   y Allow once   Y Allow edits in repo (session)   n Reject   (Repo View, AI tab)",
+                    " Code Mode:    ga Ask / Code   y Allow once   Y Allow edits in repo (session)   n Reject   (Repo View, AI tab)",
                 ),
                 Line::raw(
                     " In Settings:  d Reset setting to default   u Revert to saved   D Reset section   R Reset all   s Save",

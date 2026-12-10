@@ -20735,7 +20735,7 @@ fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
     let dir = setup_repo();
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
 
-    // Off by default: no toggle, no badge, and `gc` explains why.
+    // Off by default: no toggle, no badge, and `ga` explains why.
     let mut off = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
     off.enter_workspace_view(WorkspaceView::Repo);
     off.inspector_open = true;
@@ -20788,12 +20788,12 @@ fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
         "{screen}"
     );
 
-    // `gc` is the key of the toggle.
+    // `ga` is the key of the toggle.
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
     let g = glintdiff_tui::runtime::map_key(key('g'), &model, 10).unwrap();
     let _ = update(&mut model, g);
-    let c = glintdiff_tui::runtime::map_key(key('c'), &model, 10).unwrap();
+    let c = glintdiff_tui::runtime::map_key(key('a'), &model, 10).unwrap();
     // Toggling back to Ask leaves Code Mode at once and stops what it started.
     assert_eq!(update(&mut model, c), vec![Effect::LeaveCodeMode]);
     assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
@@ -21143,4 +21143,96 @@ fn leaving_repo_view_leaves_code_mode_and_the_chip_opens_the_changes_in_review()
         )),
         "{effects:?}"
     );
+}
+
+#[test]
+fn ga_switches_the_assistants_mode_also_where_a_alone_is_a_scope() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_tui::history_view::HistoryMsg;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+    for commits in [false, true] {
+        let mut model = code_mode_model(&ws);
+        model.focus = glintdiff_tui::FocusPane::Files;
+        if commits {
+            let _ = update(&mut model, Msg::History(HistoryMsg::ToggleSubView));
+            assert!(model.history.is_commits());
+        }
+        let g = glintdiff_tui::runtime::map_key(key('g'), &model, 10).unwrap();
+        let _ = update(&mut model, g);
+        let a = glintdiff_tui::runtime::map_key(key('a'), &model, 10).unwrap();
+        assert_eq!(
+            update(&mut model, a),
+            vec![Effect::CheckCodeMode],
+            "commits list: {commits}"
+        );
+        assert!(!model.pending_g);
+    }
+}
+
+#[test]
+fn the_help_overlay_lists_code_modes_keys_on_a_line_of_their_own() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::ToggleHelp);
+    let _ = render_to_string(&mut model, 170, 140);
+    let help = render_to_string(&mut model, 170, 140);
+    assert!(
+        help.contains(
+            " Code Mode:    ga Ask / Code   y Allow once   Y Allow edits in repo (session)   n Reject"
+        ),
+        "{help}"
+    );
+}
+
+#[test]
+fn switching_to_another_worktree_leaves_code_mode_before_the_review_is_switched() {
+    use glintdiff_core::assistant::code_mode::AssistantMode;
+
+    let dir = setup_repo();
+    let others = tempfile::tempdir().unwrap();
+    let linked = others.path().join("wt-2");
+    git(
+        dir.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/other",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    assert_eq!(
+        update(&mut model, Msg::ToggleAssistantMode),
+        vec![Effect::CheckCodeMode]
+    );
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    assert_eq!(model.assistant_mode, AssistantMode::Code);
+
+    model.worktrees = glintdiff_core::refs::list_worktrees(&ws.git, &model.external.links).unwrap();
+    let other = model
+        .worktrees
+        .iter()
+        .position(|worktree| !worktree.is_current)
+        .expect("the linked worktree");
+    let _ = update(&mut model, Msg::OpenWorktreeSwitcher);
+    for _ in 0..other {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    let switch = effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::SwitchReview { .. }))
+        .unwrap_or_else(|| panic!("{effects:?}"));
+    let leave = effects
+        .iter()
+        .position(|effect| *effect == Effect::LeaveCodeMode)
+        .unwrap_or_else(|| panic!("{effects:?}"));
+    assert!(leave < switch, "{effects:?}");
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
 }

@@ -97,7 +97,7 @@ pub enum Action {
     DiscardSwitch,
     /// `r` in the Review Queue.
     QueueRefresh,
-    /// `gc`, from the `AI` tab's `[Ask | Code]` toggle.
+    /// `ga`, from the `AI` tab's `[Ask | Code]` toggle.
     ToggleAssistantMode,
     /// A button of the Code Mode permission card (`y`, `Y`, `n`).
     Permission(glintdiff_core::assistant::code_mode::PermissionDecision),

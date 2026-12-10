@@ -5945,7 +5945,6 @@ done
 /// outside the working tree it is started in.
 #[cfg(all(test, unix))]
 mod code_mode_tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc as std_mpsc;
 
     use super::*;
@@ -5994,7 +5993,6 @@ ask() {
     /// `no-owned-mode` is in the scratch directory.
     fn fake_opencode(s: &Scratch, caps: &str, on_new: &str, on_prompt: &str) -> PathBuf {
         let root = s.root.display();
-        let script = s.root.join("bin/opencode");
         let body = format!(
             r#"#!/bin/sh
 LOG="{root}/received.jsonl"
@@ -6027,9 +6025,7 @@ while read -r line; do
 done
 "#
         );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        script
+        crate::test_support::write_executable(&s.root.join("bin"), "opencode", &body)
     }
 
     fn received(s: &Scratch) -> Vec<Value> {
@@ -6975,9 +6971,11 @@ done
     #[test]
     fn a_code_mode_agent_inside_the_working_tree_is_not_started() {
         let s = scratch();
-        let planted = s.workdir.join("opencode");
-        std::fs::write(&planted, "#!/bin/sh\ntouch \"$0.ran\"\n").unwrap();
-        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let planted = crate::test_support::write_executable(
+            &s.workdir,
+            "opencode",
+            "#!/bin/sh\ntouch \"$0.ran\"\n",
+        );
         let turn = turn_in(&s);
         let cancel = AtomicBool::new(false);
         let run = run_code(

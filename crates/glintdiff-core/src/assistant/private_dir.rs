@@ -1649,7 +1649,6 @@ mod repo_host_tests {
     #[cfg(unix)]
     #[test]
     fn what_the_agent_runs_by_name_never_comes_from_the_working_tree() {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Stdio;
 
         let scratch = tempfile::tempdir().unwrap();
@@ -1661,8 +1660,11 @@ mod repo_host_tests {
         std::fs::create_dir_all(&tools).unwrap();
         let marker = root.join("planted-ran");
         let executable = |path: &Path, body: String| {
-            std::fs::write(path, body).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_executable(
+                path.parent().unwrap(),
+                path.file_name().unwrap().to_str().unwrap(),
+                &body,
+            );
         };
         executable(
             &planted.join("uname"),

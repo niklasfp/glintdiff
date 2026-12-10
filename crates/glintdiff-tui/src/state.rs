@@ -4126,7 +4126,7 @@ pub enum Msg {
     ToggleSearchCase,
     /// The regular-expression setting of the search or find query flipped (`Alt-r`).
     ToggleSearchRegex,
-    /// Switch the `AI` tab between Ask and Code Mode (`gc`, or the toggle).
+    /// Switch the `AI` tab between Ask and Code Mode (`ga`, or the toggle).
     ToggleAssistantMode,
     /// What the runtime found about starting Code Mode here: `None` when nothing refuses it.
     CodeModeChecked(Option<CodeModeRefusal>),
@@ -4328,6 +4328,17 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     {
         crate::code_mode_view::leave(model, &mut effects);
     }
+    // A switch to another review (another worktree, a pull request, a mode that is a review of
+    // its own) leaves Code Mode first, so its agent is stopped before the session is replaced.
+    if model.code_mode()
+        && effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SwitchReview { .. }))
+    {
+        let mut leave = Vec::new();
+        crate::code_mode_view::leave(model, &mut leave);
+        effects.splice(0..0, leave);
+    }
 
     // A pull request is read from Git, not from the files on disk: the working tree holds the
     // checked-out branch. Opening "the file" in an editor would show and edit the wrong one.
@@ -4417,6 +4428,17 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
 
     if matches!(msg, Msg::NextPane | Msg::PrevPane) {
         model.history.filter_focused = false;
+    }
+    // `ga` is the assistant's mode also while the commits list has the keyboard, where `a`
+    // alone is its scope.
+    if model.pending_g
+        && matches!(
+            msg,
+            Msg::History(crate::history_view::HistoryMsg::CycleScope)
+        )
+    {
+        model.pending_g = false;
+        return reduce(model, Msg::ToggleAssistantMode);
     }
     // Repo View's history surfaces own the keys that move their lists while they are shown.
     if let Msg::History(history_msg) = msg {
@@ -5233,6 +5255,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.pending_g = false;
             Msg::History(crate::history_view::HistoryMsg::ToggleSubView)
         }
+        // `ga` is the assistant's mode; `a` alone is the scope of the navigator.
         Msg::ToggleNavScope if model.pending_g => {
             model.pending_g = false;
             Msg::ToggleAssistantMode

@@ -222,7 +222,7 @@ fn status_line(model: &AppModel, width: usize) -> Line<'static> {
             Style::default().fg(t.muted),
         ),
         None if model.code_mode() => (
-            " A ask the agent · C clear · gc Ask · ^u/^d scroll".to_string(),
+            " A ask the agent · C clear · ga Ask · ^u/^d scroll".to_string(),
             Style::default().fg(t.warn),
         ),
         None => (
@@ -247,7 +247,7 @@ fn empty_state(model: &AppModel, width: usize) -> Vec<Line<'static>> {
             Style::default().fg(t.warn),
         );
         push(
-            "It reads files without asking and asks you before every edit, command and web fetch. Press A to ask, gc to go back to Ask.",
+            "It reads files without asking and asks you before every edit, command and web fetch. Press A to ask, ga to go back to Ask.",
             Style::default().fg(t.muted),
         );
         push(

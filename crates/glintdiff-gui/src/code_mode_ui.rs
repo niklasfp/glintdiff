@@ -171,7 +171,7 @@ impl AppState {
         }
     }
 
-    /// `gc`, the toggle or the palette: Ask → Code once nothing refuses it, Code → Ask at once.
+    /// `ga`, the toggle or the palette: Ask → Code once nothing refuses it, Code → Ask at once.
     pub fn toggle_assistant_mode(&mut self) {
         if self.code_mode() {
             self.leave_code_mode();
@@ -567,7 +567,7 @@ pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> 
     }
     Some(
         line.child(el().grow(1.0))
-            .child(text("gc").font(theme.mono_small(kit)).color(theme.muted)),
+            .child(text("ga").font(theme.mono_small(kit)).color(theme.muted)),
     )
 }
 

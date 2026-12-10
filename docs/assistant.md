@@ -207,7 +207,7 @@ It is off. It is offered only when all of these hold, and refused with a sentenc
 
   Trust is kept by the worktree's folder path, so a worktree that is moved or renamed is no longer trusted. Where the trust is kept: [Worktrees trusted for Code Mode](configuration.md#worktrees-trusted-for-code-mode).
 
-`gc`, or the `[Ask | Code]` toggle at the top of the `AI` tab in the desktop app, switches between the two. In Review View the tab shows a `Read-only` badge instead. Code Mode is drawn in amber: the `CODE MODE` badge, the tab's edge and the question box. Whether the worktree is there and trusted is looked up in the background when Repo View opens, after you trust it and after you switch worktrees; meanwhile the toggle says `Checking worktree…`, and a Code Mode you asked for starts once the answer is in.
+`ga`, or the `[Ask | Code]` toggle at the top of the `AI` tab in the desktop app, switches between the two. In Review View the tab shows a `Read-only` badge instead. Code Mode is drawn in amber: the `CODE MODE` badge, the tab's edge and the question box. Whether the worktree is there and trusted is looked up in the background when Repo View opens, after you trust it and after you switch worktrees; meanwhile the toggle says `Checking worktree…`, and a Code Mode you asked for starts once the answer is in.
 
 What the agent may do:
 
