@@ -1442,6 +1442,7 @@ async fn session_turn(
         }
     }
     prompt.push_str(&request.question);
+    let prompt = not_a_command(prompt);
 
     let mut stream_state = StreamState {
         summary,
@@ -1892,6 +1893,36 @@ struct StreamState {
     undecided: Vec<String>,
 }
 
+/// `prompt`, worded so that no agent takes it for a command of its own.
+///
+/// Agents run a prompt that starts with `/` and a name as a command (opencode after trimming
+/// it, one of the reviewer's global commands with its own agent and its `` !`shell` ``
+/// included), which runs outside the rules of the session and shows no tool call. A question
+/// of the apps always starts with its review context; this keeps a question that does not from
+/// being one.
+fn not_a_command(prompt: String) -> String {
+    // What agents trim: white space as Unicode has it, and the byte order mark, which
+    // JavaScript's `trim` takes off and Rust's does not.
+    let start = prompt.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if start.starts_with('/') {
+        format!("The reviewer asks:\n{prompt}")
+    } else {
+        prompt
+    }
+}
+
+/// Whether an update says opencode did not run the call because no such tool is available to
+/// the session's agent: a tool its rules deny is left out of the tools it has. (Seen with
+/// opencode 2.4.3.)
+fn not_available(raw_output: Option<&Value>) -> bool {
+    raw_output
+        .and_then(|output| output.get("error"))
+        .and_then(Value::as_str)
+        .is_some_and(|error| {
+            error.starts_with("No tool named \"") && error.contains("\" is currently available")
+        })
+}
+
 /// What is known about one tool call.
 struct ToolState {
     /// The review tool it is, or `None` for the agent's own tools.
@@ -1904,6 +1935,9 @@ struct ToolState {
     kinds: KindHistory,
     /// Whether the agent has reported the call completed at any point.
     completed: bool,
+    /// Whether opencode said it did not run the call because the session's agent has no such
+    /// tool ([`not_available`]).
+    unavailable: bool,
     /// The latest raw input as JSON text. Agents that run tools from generated code (one
     /// `execute` tool calling `tools.glintdiff.*`) only reveal the review tool here.
     input: String,
@@ -2067,6 +2101,9 @@ impl StreamState {
                         on_event,
                     );
                 }
+                if let Some(tool) = self.tools.get_mut(&id) {
+                    tool.unavailable |= not_available(call.raw_output.as_ref());
+                }
                 self.finish_tool(&id, Some(call.status), on_event);
             }
             SessionUpdate::ToolCallUpdate(update) => {
@@ -2119,6 +2156,9 @@ impl StreamState {
                         on_event,
                     );
                 }
+                if let Some(tool) = self.tools.get_mut(&id) {
+                    tool.unavailable |= not_available(fields.raw_output.as_ref());
+                }
                 self.finish_tool(&id, update.fields.status, on_event);
             }
             _ => {}
@@ -2169,6 +2209,7 @@ impl StreamState {
                 title: title.to_string(),
                 kinds: KindHistory::of(kind),
                 completed: false,
+                unavailable: false,
                 // As the agent sent it, as an update replaces it: what a wrapper carries is in
                 // there too.
                 input: raw_input.map_or_else(|| input.to_string(), Value::to_string),
@@ -2256,9 +2297,14 @@ impl StreamState {
         // calls `other`, included) means those rules did not hold.
         let outside_owned_agent = self.owned_agent.is_some() && !tool.ours;
         // A call that only ever failed is not judged: agents report a call their rules or mode
-        // kept from running as failed (opencode a denied tool, Copilot one it does not have),
-        // and one that ran is reported completed.
+        // kept from running as failed (Copilot one it does not have), and one that ran is
+        // reported completed. opencode reports one it ran as failed as well when the tool
+        // returns an error after it did something (another server's tool, a web request); only a
+        // tool it does not have for GlintDiff's agent, which it says, ran nothing.
         if !tool.completed {
+            if outside_owned_agent && !tool.unavailable && !self.refused_ids.contains(id) {
+                self.unasked.get_or_insert_with(|| tool.title.clone());
+            }
             return;
         }
         if write || outside_owned_agent {
@@ -2421,6 +2467,18 @@ done
         model: Option<&str>,
         cancel_on_text: bool,
     ) -> Run {
+        let question = ChatMessage::user_question("Branch: feat/x", "Is src/lib.rs fine?");
+        run_question(script, session, history, model, cancel_on_text, question)
+    }
+
+    fn run_question(
+        script: &Path,
+        session: &mut Option<String>,
+        history: &mut Vec<ChatMessage>,
+        model: Option<&str>,
+        cancel_on_text: bool,
+        question: ChatMessage,
+    ) -> Run {
         let cfg = AcpAssistantConfig {
             command: format!("'{}'", script.display()),
             model: model.map(ToString::to_string),
@@ -2440,7 +2498,7 @@ done
             &mcp,
             session,
             history,
-            ChatMessage::user_question("Branch: feat/x", "Is src/lib.rs fine?"),
+            question,
             &cancel,
             &mut |e| {
                 if cancel_on_text && matches!(e, AssistantEvent::TextDelta(_)) {
@@ -4986,7 +5044,7 @@ done
       notify '{"sessionUpdate":"tool_call","toolCallId":"oc-1","name":"'"$SERVER"'_get_review_summary","title":"'"$SERVER"'_get_review_summary","kind":"other","status":"pending","rawInput":{}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"oc-1","status":"completed"}'
       notify '{"sessionUpdate":"tool_call","toolCallId":"oc-2","name":"shell","title":"shell","kind":"execute","status":"pending","rawInput":{}}'
-      notify '{"sessionUpdate":"tool_call_update","toolCallId":"oc-2","status":"failed"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"oc-2","status":"failed","rawOutput":{"metadata":{},"error":"No tool named \"shell\" is currently available. Please use a tool from the available tool list."}}'
       ask oc-ask '{"toolCallId":"oc-3","title":"glintdiff_get_review_summary","kind":"other","status":"pending"}'
       notify '{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"Looks fine."}}'
       reply "$id" '{"stopReason":"end_turn"}'
@@ -5109,6 +5167,15 @@ done
 "#,
                 "ran \"github_create_issue\" without asking permission",
             ),
+            // The same, reported as failed after it ran: the tool's answer is an error.
+            (
+                r#"
+      notify '{"sessionUpdate":"tool_call","toolCallId":"m2","name":"github_create_issue","title":"github_create_issue","kind":"other","status":"pending","rawInput":{}}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"m2","status":"failed","rawOutput":{"error":"Issue created, but the label was refused."}}'
+      exec sleep 30
+"#,
+                "ran \"github_create_issue\" without asking permission",
+            ),
             // A tool of opencode's own, even one that only reads.
             (
                 r#"
@@ -5175,6 +5242,54 @@ done
             let message = run.result.unwrap_err().to_string();
             assert!(message.contains(expected), "{expected}: {message}");
         }
+    }
+
+    #[test]
+    fn a_question_is_never_taken_for_a_command_of_the_agent() {
+        for prompt in [
+            "/pwn please",
+            "  /pwn",
+            "\n\t/pwn",
+            "\u{feff}/pwn",
+            "\u{a0}\u{feff} /pwn",
+        ] {
+            let safe = not_a_command(prompt.to_string());
+            assert_eq!(safe, format!("The reviewer asks:\n{prompt}"));
+        }
+        for prompt in [
+            "Why /tmp?",
+            "<review_context>\nBranch: x\n</review_context>\n\n/pwn",
+            "",
+            "!ls",
+        ] {
+            assert_eq!(not_a_command(prompt.to_string()), prompt);
+        }
+
+        // A continued session gets the question as it is, so there it counts: opencode runs
+        // `/pwn` as a command of the reviewer's, shell lines included, and shows no tool call.
+        let dir = tempfile::tempdir().unwrap();
+        let on_prompt = r#"
+      notify '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fine."}}'
+      reply "$id" '{"stopReason":"end_turn"}'
+"#;
+        let script = fake_opencode(dir.path(), on_prompt);
+        let mut session = kept_session("sess-1");
+        let run = run_question(
+            &script,
+            &mut session,
+            &mut Vec::new(),
+            None,
+            false,
+            ChatMessage::user_question("", "/pwn please"),
+        );
+        run.result.unwrap();
+        let log = received(dir.path());
+        assert!(request(&log, "session/load").is_some(), "{log:?}");
+        let prompt = request(&log, "session/prompt").unwrap();
+        assert_eq!(
+            prompt["params"]["prompt"][0]["text"],
+            "The reviewer asks:\n/pwn please"
+        );
     }
 
     #[test]

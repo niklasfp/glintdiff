@@ -43,6 +43,8 @@ pub(crate) const PROGRAMS: &[&str] = &["opencode", "opencode-ai"];
 ///
 /// `OPENCODE_FLAGS` turns experimental features on, and `OPENCODE_TEST_HOME` takes the home
 /// directory, and with it the global configuration, from elsewhere.
+/// `OPENCODE_TEST_MANAGED_CONFIG_DIR` (1.x) names a managed configuration, which is merged after
+/// GlintDiff's, and `OPENCODE_CLI_CONFIG_CONTENT` (2.x) is configuration of yet another source.
 pub(crate) const OVERRIDING_VARIABLES: &[&str] = &[
     "OPENCODE_PERMISSION",
     "OPENCODE_CONFIG",
@@ -51,6 +53,8 @@ pub(crate) const OVERRIDING_VARIABLES: &[&str] = &[
     "OPENCODE_CONFIG_PROJECT_DISABLE",
     "OPENCODE_FLAGS",
     "OPENCODE_TEST_HOME",
+    "OPENCODE_TEST_MANAGED_CONFIG_DIR",
+    "OPENCODE_CLI_CONFIG_CONTENT",
 ];
 
 /// The variable opencode reads its inline configuration from.
