@@ -50,7 +50,7 @@ use crate::queue_runs::{
     save_view, turn_queue_on,
 };
 use crate::queue_view::QueuePanel;
-use crate::state::{AppModel, Effect, InspectorTab, Msg, Overlay, update};
+use crate::state::{AppModel, Effect, Msg, Overlay, WorkspaceView, update};
 use crate::symbols_view::SymbolFilterMsg;
 use crate::theme::{ColorSupport, TuiTheme, detect_terminal_dark};
 use crate::view::render;
@@ -95,6 +95,7 @@ struct ReviewUi {
 }
 
 impl ReviewUi {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         path: &Path,
         cli_base: Option<String>,
@@ -102,6 +103,7 @@ impl ReviewUi {
         config: AppConfig,
         paths: &ConfigPaths,
         theme: Option<String>,
+        initial_view: glintdiff_core::workspace_view::WorkspaceView,
         notes: OpeningNotes,
     ) -> Result<Self> {
         let terminal_dark = detect_terminal_dark();
@@ -146,6 +148,14 @@ impl ReviewUi {
         model.links.enabled = detect_hyperlinks();
         model.rebuild_diff_rows();
         crate::preview::on_file_loaded(&mut model, false);
+        if initial_view != glintdiff_core::workspace_view::WorkspaceView::Review {
+            model.enter_workspace_view(initial_view);
+            model.nav_scope = crate::state::NavScope::AllFiles;
+            model.rebuild_nav_rows();
+            worker.send(WorkerReq::ListRepoFiles {
+                target: model.target.clone(),
+            });
+        }
         model.status_message = startup_status(
             model.status_message.take(),
             notes.moved_notice,
@@ -274,6 +284,7 @@ pub fn run_tui(
     initial_target: DiffTarget,
     cli_theme: Option<String>,
     startup_notice: Option<String>,
+    initial_view: glintdiff_core::workspace_view::WorkspaceView,
 ) -> Result<()> {
     let paths = ConfigPaths::resolve();
     let config = paths.load().unwrap_or_default();
@@ -287,6 +298,7 @@ pub fn run_tui(
         config,
         &paths,
         cli_theme,
+        initial_view,
         OpeningNotes {
             opened: startup_notice,
             moved_notice,
@@ -340,6 +352,7 @@ fn session_loop(
                     _ => (path.clone(), cli_base.clone()),
                 };
                 // The theme in use and the settings stay; the review and all its state change.
+                let view = ui.model.views.active();
                 let next = ReviewUi::open(
                     &next_path,
                     next_base.clone(),
@@ -347,6 +360,7 @@ fn session_loop(
                     ui.model.config.clone(),
                     paths,
                     Some(ui.model.theme_spec.clone()),
+                    view,
                     OpeningNotes {
                         opened: notice,
                         moved_notice: None,
@@ -426,6 +440,7 @@ pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
             picker.config.clone(),
             &paths,
             Some(resolution.requested.clone()),
+            glintdiff_core::workspace_view::WorkspaceView::Review,
             OpeningNotes {
                 opened: Some(opened.summary()),
                 moved_notice: moved_notice.take(),
@@ -684,15 +699,19 @@ fn event_loop(
                 WorkerResp::StatsCompleted { seq, stats, error } => {
                     Msg::WorkerStatsCompleted { seq, stats, error }
                 }
-                WorkerResp::RepoFilesLoaded { files } => Msg::WorkerRepoFilesLoaded(files),
+                WorkerResp::RepoFilesLoaded { files, truncated } => {
+                    Msg::WorkerRepoFilesLoaded { files, truncated }
+                }
                 WorkerResp::SourceLoaded {
                     seq,
                     source,
                     syntax,
+                    gutter,
                 } => Msg::WorkerSourceLoaded {
                     seq,
                     source,
                     syntax,
+                    gutter,
                 },
                 WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
                 WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
@@ -1193,6 +1212,17 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
     if key.code == KeyCode::Esc && model.symbol_list_focused() && model.symbols.is_filtered() {
         return Some(Msg::SymbolFilter(SymbolFilterMsg::Clear));
     }
+    // `1`–`4` pick a side panel tab, as many as the view shows.
+    if model.overlay == Overlay::None
+        && let KeyCode::Char(digit @ '1'..='4') = key.code
+        && let Some(tab) = crate::state::InspectorTab::numbered(model.view(), digit)
+    {
+        return Some(Msg::ShowInspectorTab(tab));
+    }
+    // `\` switches between Review View and Repo View, as `gv` does.
+    if model.overlay == Overlay::None && key.code == KeyCode::Char('\\') {
+        return Some(Msg::ToggleWorkspaceView);
+    }
     // `H` cycles the filter of the Comments tab, and means nothing while that tab is hidden.
     if key.code == KeyCode::Char('H')
         && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
@@ -1364,6 +1394,7 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         KeyCode::Char('t') => Some(Msg::CycleNavMode),
         KeyCode::Char('a') => Some(Msg::ToggleNavScope),
         KeyCode::Char('O') => Some(Msg::ToggleDiffSource),
+        KeyCode::Char('D') => Some(Msg::OpenReviewAtLine),
         KeyCode::Char('M') => Some(Msg::TogglePreview),
         KeyCode::Char('I') => Some(Msg::CycleImageCompare),
         KeyCode::Char('<') => Some(Msg::ShowImageSide(PictureSide::Old)),
@@ -1375,9 +1406,6 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         KeyCode::Char('b') | KeyCode::Char('[') => Some(Msg::ToggleNavPane),
         KeyCode::Char('i') => Some(Msg::ToggleInspector),
         KeyCode::Char(']') => Some(Msg::ToggleInspectorTab),
-        KeyCode::Char(digit @ '1'..='4') => {
-            InspectorTab::numbered(digit).map(Msg::ShowInspectorTab)
-        }
         KeyCode::Char('c') => Some(Msg::OpenCommentComposer),
         KeyCode::Char('m') => Some(Msg::OpenModeSwitcher),
         KeyCode::Char('/') => Some(Msg::OpenFuzzyJump),
@@ -1553,11 +1581,22 @@ fn execute_effects(
                 });
             }
             Effect::RequestLoadSource { path, allow_large } => {
+                let gutter = if model.view() == WorkspaceView::Repo {
+                    model
+                        .entries
+                        .iter()
+                        .find(|entry| entry.stat.path == path)
+                        .map(|entry| Box::new(entry.stat.clone()))
+                } else {
+                    None
+                };
                 worker.send(WorkerReq::LoadSource {
                     seq: model.file_seq,
                     path,
                     target: model.target.clone(),
                     allow_large,
+                    gutter,
+                    diff_opts: model.diff_opts.clone(),
                 });
             }
             Effect::RequestLoadFile { stat, allow_large } => {
@@ -1732,12 +1771,12 @@ fn execute_effects(
                 side,
                 peek_only,
             } => {
-                if let Some(focused) = model.focused.clone() {
+                if let Some(document) = model.nav_target() {
                     let changed_stats: Vec<_> =
                         model.entries.iter().map(|e| e.stat.clone()).collect();
                     worker.send(WorkerReq::ResolveDefinition {
                         seq,
-                        focused: Box::new(focused),
+                        document,
                         changed_stats,
                         target: model.target.clone(),
                         line,
@@ -1748,10 +1787,10 @@ fn execute_effects(
                 }
             }
             Effect::LoadPeekSnippet { seq, target } => {
-                if let Some(focused) = model.focused.clone() {
+                if let Some(document) = model.nav_target() {
                     worker.send(WorkerReq::LoadPeekSnippet {
                         seq,
-                        focused: Box::new(focused),
+                        document,
                         target_mode: model.target.clone(),
                         definition: target,
                     });

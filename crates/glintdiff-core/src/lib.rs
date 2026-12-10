@@ -56,6 +56,7 @@ pub mod thread_actions;
 pub mod watch;
 pub mod whole_files;
 pub mod worker;
+pub mod workspace_view;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -72,7 +73,7 @@ use crate::git::{
     is_submodule_snapshot, submodule_snapshot,
 };
 use crate::nav::{
-    DefinitionMatch, PeekSnippet, RepoSymbolCache, SymbolNavigator, SymbolQuery,
+    DefinitionMatch, NavSource, PeekSnippet, RepoSymbolCache, SymbolNavigator, SymbolQuery,
     TreeSitterNavigator,
 };
 use crate::preview::{BlobPreview, DiffPreview, inspect_blob};
@@ -775,6 +776,70 @@ impl ReviewWorkspace {
         self.git.list_repo_files(&self.context, &self.target)
     }
 
+    /// [`Self::list_repo_files`] with the file-count cap, for Repo View's tree: `truncated`
+    /// says that the list is incomplete.
+    pub fn list_repo_files_bounded(&self) -> Result<crate::git::RepoFileListing> {
+        self.git
+            .list_repo_files_bounded(&self.context, &self.target)
+    }
+
+    /// [`WorkspaceView::Repo`](crate::workspace_view::WorkspaceView) source gutter for a
+    /// changed file: only the two blobs, the diff and the review's comments are read. No AST
+    /// outline, changed symbols or hunk review state is computed.
+    pub fn load_source_gutter(
+        &self,
+        stat: &FileChangeStat,
+        diff_opts: &DiffOptions,
+    ) -> Result<crate::workspace_view::SourceDiffGutter> {
+        let stat = self.completed_stat(stat)?;
+        let stat = stat.as_ref();
+        let snapshot_bytes =
+            if self.target == DiffTarget::SinceLastReview && stat.submodule.is_none() {
+                self.store
+                    .load_file_snapshot(self.session.id, &stat.path)?
+                    .filter(|snapshot| !is_submodule_snapshot(snapshot))
+            } else {
+                None
+            };
+        let blobs = self.git.load_file_blobs(
+            &self.context,
+            &self.target,
+            stat,
+            false,
+            snapshot_bytes.as_deref(),
+        )?;
+        let diff = if blobs.is_binary || blobs.truncated {
+            FileDiff {
+                path: stat.path.clone(),
+                old_path: stat.old_path.clone(),
+                is_binary: blobs.is_binary,
+                truncated: blobs.truncated,
+                total_old_lines: 0,
+                total_new_lines: 0,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+                hidden_after: 0,
+            }
+        } else if self.target == DiffTarget::SinceLastReview && snapshot_bytes.is_some() {
+            compute_interdiff(&stat.path, &blobs.old_text, &blobs.new_text, diff_opts)
+        } else {
+            compute_file_diff(
+                &stat.path,
+                stat.old_path.as_deref(),
+                &blobs.old_text,
+                &blobs.new_text,
+                diff_opts,
+            )
+        };
+        let comments = self
+            .store
+            .list_comments(self.session.id, Some(&stat.path))?;
+        Ok(crate::workspace_view::SourceDiffGutter::compute(
+            &stat.path, &diff, &comments,
+        ))
+    }
+
     /// Lazily loads a read-only source file view (full text, full-file AST symbol outline, and
     /// any comments anchored to `path`), respecting `MAX_SYNTAX_HIGHLIGHT_BYTES` and `MAX_FILE_BYTES`.
     pub fn load_source_file(&self, path: &str, allow_large: bool) -> Result<SourceFileView> {
@@ -1250,10 +1315,12 @@ impl ReviewWorkspace {
     }
 
     /// Resolves candidate symbol definitions at 1-based `line` (and optional 0-based byte `col`)
-    /// inside `focused` on the requested `side`, using the lazy `tree-sitter` `SymbolNavigator`.
+    /// inside the document `source` on the requested `side`, using the lazy `tree-sitter`
+    /// `SymbolNavigator`. A [`NavSource::Source`] resolves against the one text it shows for
+    /// both sides.
     pub fn resolve_definitions(
         &self,
-        focused: &FocusedFileView,
+        source: NavSource<'_>,
         changed_entries: &[FileChangeStat],
         line: u32,
         col: Option<usize>,
@@ -1264,9 +1331,9 @@ impl ReviewWorkspace {
             &self.context,
             &self.target,
             &self.symbol_cache,
-            &focused.stat.path,
-            &focused.blobs.old_text,
-            &focused.blobs.new_text,
+            source.path(),
+            source.old_text(),
+            source.new_text(),
             changed_entries,
         );
         let Some(query) = nav.build_query(line, col, side) else {
@@ -1279,7 +1346,7 @@ impl ReviewWorkspace {
     /// Resolves candidate definitions by raw symbol name across the active review snapshot.
     pub fn resolve_definitions_by_name(
         &self,
-        focused: &FocusedFileView,
+        source: NavSource<'_>,
         changed_entries: &[FileChangeStat],
         name: &str,
         side: crate::store::DiffSide,
@@ -1289,9 +1356,9 @@ impl ReviewWorkspace {
             &self.context,
             &self.target,
             &self.symbol_cache,
-            &focused.stat.path,
-            &focused.blobs.old_text,
-            &focused.blobs.new_text,
+            source.path(),
+            source.old_text(),
+            source.new_text(),
             changed_entries,
         );
         nav.definitions_by_name(name, side)
@@ -1300,7 +1367,7 @@ impl ReviewWorkspace {
     /// Loads a syntax-highlighted read-only context snippet around a resolved definition match.
     pub fn load_peek_snippet(
         &self,
-        focused: &FocusedFileView,
+        source: NavSource<'_>,
         def: &DefinitionMatch,
         context_before: u32,
         context_after: u32,
@@ -1310,9 +1377,9 @@ impl ReviewWorkspace {
             &self.context,
             &self.target,
             &self.symbol_cache,
-            &focused.stat.path,
-            &focused.blobs.old_text,
-            &focused.blobs.new_text,
+            source.path(),
+            source.old_text(),
+            source.new_text(),
             &[],
         );
         nav.load_peek_snippet(def, context_before, context_after)

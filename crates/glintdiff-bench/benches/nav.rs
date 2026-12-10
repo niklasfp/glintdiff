@@ -98,25 +98,62 @@ fn definitions(c: &mut Criterion) {
         b.iter_batched(
             || ws.symbol_cache.clear(),
             |()| {
-                ws.resolve_definitions_by_name(&focused, &stats, black_box(&name), DiffSide::New)
-                    .expect("resolve")
+                ws.resolve_definitions_by_name(
+                    glintdiff_core::nav::NavSource::Focused(&focused),
+                    &stats,
+                    black_box(&name),
+                    DiffSide::New,
+                )
+                .expect("resolve")
             },
             BatchSize::PerIteration,
         );
     });
     // Leave the index filled by one query, then measure repeats.
     let warm = ws
-        .resolve_definitions_by_name(&focused, &stats, &name, DiffSide::New)
+        .resolve_definitions_by_name(
+            glintdiff_core::nav::NavSource::Focused(&focused),
+            &stats,
+            &name,
+            DiffSide::New,
+        )
         .expect("resolve");
     assert!(!warm.is_empty(), "the benchmark query found no definition");
     group.bench_function("warm_index", |b| {
         b.iter(|| {
-            ws.resolve_definitions_by_name(&focused, &stats, black_box(&name), DiffSide::New)
-                .expect("resolve")
+            ws.resolve_definitions_by_name(
+                glintdiff_core::nav::NavSource::Focused(&focused),
+                &stats,
+                black_box(&name),
+                DiffSide::New,
+            )
+            .expect("resolve")
         });
     });
     group.finish();
 }
 
-criterion_group!(benches, directory_tree, definitions);
+fn repo_file_listing(c: &mut Criterion) {
+    let repo = ensure_repo(RepoKind::ManyFiles, &default_root()).expect("many-files fixture");
+    let ws = ReviewWorkspace::open(
+        &repo.path,
+        Some(BASE_BRANCH),
+        DiffTarget::BranchAndWorkingTree,
+    )
+    .expect("open many-files fixture");
+    // The listing is bounded per Core Invariant #3: Repo View never holds more paths than a
+    // frontend can draw.
+    let listing = ws.list_repo_files_bounded().expect("list repository files");
+    assert!(!listing.paths.is_empty());
+    let mut group = c.benchmark_group("nav/repo_file_listing");
+    group
+        .sample_size(10)
+        .measurement_time(Duration::from_secs(5));
+    group.bench_function("bounded_listing", |b| {
+        b.iter(|| ws.list_repo_files_bounded().expect("list repository files"));
+    });
+    group.finish();
+}
+
+criterion_group!(benches, directory_tree, definitions, repo_file_listing);
 criterion_main!(benches);

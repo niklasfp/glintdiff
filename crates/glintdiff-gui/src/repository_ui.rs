@@ -45,6 +45,7 @@ use crate::pull_request_ui::repository_label;
 use crate::start_ui::START_PAGE_KEY;
 use crate::theme::GuiTheme;
 use crate::{AppState, COMPOSER_INPUT_KEY, GuiConfig, PUBLISH_INPUT_KEY};
+use crate::{MainViewMode, NavScope, WorkspaceView};
 
 /// Rune key of the dialog that asks before unsaved text is given up. It takes the keyboard
 /// while it is open.
@@ -642,6 +643,7 @@ impl AppState {
                     cli_base: None,
                     target: DiffTarget::BranchAndWorkingTree,
                     open_pr: None,
+                    view: WorkspaceView::Review,
                     ..self.config.clone()
                 };
                 let mut next = self.successor(config);
@@ -681,6 +683,7 @@ impl AppState {
                     target: DiffTarget::BranchAndWorkingTree,
                     cli_theme: self.config.cli_theme.clone(),
                     open_pr: pull_request,
+                    view: WorkspaceView::Review,
                 };
                 let watch = self.repository.watch;
                 let assistant_cfg = self.app_config.assistant.clone();
@@ -774,7 +777,7 @@ impl AppState {
     /// a review as a start has it, and what belongs to the window carried over from `self`.
     ///
     /// `self` is dropped by the caller right after, which ends what its review had running.
-    fn successor(&mut self, config: GuiConfig) -> Self {
+    pub(crate) fn successor(&mut self, config: GuiConfig) -> Self {
         // Settings and the theme picker show drafts live: close them as Cancel does so an
         // unsaved preview never leaks into the next review.
         if self.settings.open {
@@ -798,6 +801,17 @@ impl AppState {
         next.inspector_open = self.inspector_open;
         next.inspector_width = self.inspector_width;
         next.inspector_tab = self.inspector_tab;
+        // Both views' remembered state and the view on screen belong to the window, not to the
+        // review that is left behind.
+        next.views = self.views.clone();
+        next.nav_scope = if next.view() == WorkspaceView::Repo {
+            NavScope::AllFiles
+        } else {
+            NavScope::Changed
+        };
+        if next.view() == WorkspaceView::Repo {
+            next.main_view_mode = MainViewMode::Source;
+        }
         next.diff_layout = self.diff_layout;
         next.diff_opts.ignore_whitespace = self.diff_opts.ignore_whitespace;
         next.nav_modifier_held = self.nav_modifier_held;

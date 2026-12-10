@@ -28,6 +28,7 @@ has them. `?` shows the key map inside the terminal UI.
 | `L` | Load a file above the size cap anyway |
 | `O` (`o` in GUI) | Toggle the focused file between Diff and read-only Source view |
 | `M` | Toggle a previewable file (Markdown, images, SVG in the GUI) between source and rendered preview; a changed Markdown or SVG file needs full-file context (`F`) first |
+| `D` in Repo View | Open the file and line in the pane in Review View, at its closest hunk or line. A click on a line's gutter mark does the same in both apps |
 | `+` / `-` / `0` / `1` (image preview, `glintdiff-gui`) | Zoom in / zoom out / fit to the pane / actual size (a click on the image also switches between fit and actual size) |
 | `I` (preview of a changed image) | Compare the old and the new picture in the next way: 2-up, Swipe, Onion Skin, Difference in `glintdiff-gui`; Side by side, Flip, Difference in `glintdiff` (see [Features](features.md#comparing-a-changed-image)) |
 | `<` / `>` (preview of a changed image) | `glintdiff-gui`: move the Swipe divider left / right, or make the new picture less / more opaque in Onion Skin, 5% at a time. `glintdiff`: show the old / the new picture in Flip |
@@ -35,11 +36,12 @@ has them. `?` shows the key map inside the terminal UI.
 | `a` | Toggle navigator scope (`Changed` ↔ `All Files`) |
 | `u` / `f` | Filter `Unreviewed only` / `Flagged or Stale only` |
 | `b` (or `[` in `glintdiff`) | Toggle the file navigator on the left. In `glintdiff-gui` the icon at the left end of the title bar does the same |
-| `i` / `]` | Toggle the side panel on the right (`Comments` / `AST Symbols` / `PR & Jira` / `AI`) / go to the next tab. In `glintdiff-gui` the icon at the right end of the title bar toggles it too (also "Toggle Side Panel" in the command palette) |
-| `1` / `2` / `3` / `4` | Show the `Comments` / `AST Symbols` / `PR & Jira` / `AI` tab of the side panel, opening the panel when it is hidden. The keyboard stays in the pane that has it. In `glintdiff-gui`, `1` is actual size while an image preview shows |
-| `gt` / `gT` | Show the next / previous tab of the side panel, wrapping around, and open the panel when it is hidden. The keyboard stays in the pane that has it. `t` and `T` alone keep their meaning |
-| `Enter` / `Space` in the `AST Symbols` tab | Jump to the symbol under the cursor: its first line in Source view; in Diff view its line on the new side, or on the old side for a removed symbol. `Ctrl-o` returns to where you were. The symbol you are reading is marked in the list. In `glintdiff-gui` a click on a row does the same, and the list takes the keyboard when you click in it or `Tab` to it |
-| `/` in the `AST Symbols` tab | Filter the symbol list as you type: fuzzy and case-insensitive on the name, and a kind label with a colon keeps that kind (`fn:`, `struct:parse`). `↓` / `↑` move through the matches, `Enter` jumps to the first match, `Esc` clears the filter. Everywhere else `/` is the fuzzy jump |
+| `\` / `gv` | Switch between **Review View** and **Repo View**. Repo View's header shows a `[Review | Repo]` switcher that does the same (a click in `glintdiff` and `glintdiff-gui`), as does "Switch to Repo View" / "Switch to Review View" in the GUI's command palette; in a narrow window it falls back to a one-word `Repo` badge rather than disappear. Review View keeps its header unchanged. Each view keeps its own side panel tab, navigator position and last file |
+| `i` / `]` | Toggle the side panel on the right / go to the next tab of the view shown. Review View: `Comments` / `AST` / `PR & Jira` / `AI`; Repo View: `AST` / `File Info` / `AI`. In `glintdiff-gui` the icon at the right end of the title bar toggles it too (also "Toggle Side Panel" in the command palette) |
+| `1` / `2` / `3` / `4` | Show a side panel tab by its place in the view shown. Review View: `Comments` / `AST` / `PR & Jira` / `AI`; Repo View: `AST` / `File Info` / `AI`, where `4` does nothing. The panel opens when it is hidden, and the keyboard stays in the pane that has it. In `glintdiff-gui`, `1` is actual size while an image preview shows |
+| `gt` / `gT` | Show the next / previous tab of the side panel in the view shown, wrapping around, and open the panel when it is hidden. The keyboard stays in the pane that has it. `t` and `T` alone keep their meaning |
+| `Enter` / `Space` in the `AST` tab | Jump to the symbol under the cursor: its first line in Source view; in Diff view its line on the new side, or on the old side for a removed symbol. `Ctrl-o` returns to where you were. The symbol you are reading is marked in the list. In `glintdiff-gui` a click on a row does the same, and the list takes the keyboard when you click in it or `Tab` to it |
+| `/` in the `AST` tab | Filter the symbol list as you type: fuzzy and case-insensitive on the name, and a kind label with a colon keeps that kind (`fn:`, `struct:parse`). `↓` / `↑` move through the matches, `Enter` jumps to the first match, `Esc` clears the filter. Everywhere else `/` is the fuzzy jump |
 | `A` | Ask the review assistant (`Tab` cycles quick actions; `Esc` stops an answer, `C` clears the conversation) |
 | `Enter` / `x` in the `AI` tab | Accept a proposed draft comment or jump to a cited line / dismiss the draft |
 | `T` | Open live theme picker (`glintdiff`) / cycle theme (`glintdiff-gui`) |
@@ -87,14 +89,14 @@ Every click does what a key does, and the keys work as before:
 
 - A click in the file navigator, the main pane or the side panel gives that pane the keyboard,
   as `Tab` does.
-- A click on a side panel tab (`Comments`, `AST`, `PR & Jira`, `AI`) shows it, as `1`–`4` do.
+- A click on a side panel tab (`Comments`, `AST`, `PR & Jira`, `AI`, and in Repo View `File Info`) shows it, as `1`–`4` do.
 - A click on a file in the navigator selects it and shows its diff; a click on a group or
   directory opens or closes it, as `Enter` does.
 - A click on a line of the diff or the Source view puts the cursor there; a click on a row of
   hidden lines shows 20 more, as `Enter` does.
 - A click on a row of the side panel (a symbol, a comment, a row of `PR & Jira`, a draft or
   citation of `AI`) puts its cursor there; a click on the selected row of the pane that has the
-  keyboard is `Enter` on it. A click on the filter row of `AST Symbols` is `/`, and a click on
+  keyboard is `Enter` on it. A click on the filter row of the `AST` tab is `/`, and a click on
   a label of the filter row of `Comments` (`All`, `Mine`, `GitHub`) lists those comments, as `H`
   does.
 - In the Review Queue a click on a row selects it and a click on the selected row opens it, a
@@ -148,8 +150,9 @@ the keyboard:
   - **Side panel:** `Comments` moves its comment cursor (`Enter` / `Space` go to the
     comment, `R` / `o` resolve / reopen it (a thread from GitHub after a confirmation), `c`
     replies to a thread from GitHub, `U` edits it, `z` folds or opens its card in the diff);
-    `AST Symbols` moves its list cursor (`Enter` / `Space` jump to the symbol); the other
+    the `AST` tab moves its list cursor (`Enter` / `Space` jump to the symbol); the other
     tabs scroll. `h` / `←` goes back to the main pane.
+- `\` (or `gv`) switches between Review View and Repo View, as the `[Review | Repo]` switcher in the title bar does; in Repo View `D`, or a press on a line's gutter mark, opens that file and line in Review View.
 - `n` / `p` go to the next / previous hunk from any pane.
 - `x` / `X` mark / flag the hunk the cursor is in, `E` shows 20 more lines of the context
   hidden around it, `F` toggles the whole file, `c` comments on the cursor line, on the
@@ -207,7 +210,7 @@ the file in the pane is not the selected one or another version of it has just a
 the first press shows the line, the second acts. They do nothing while a rendered preview
 covers the diff.
 
-While a text field has the keyboard (the filter of the `AST Symbols` tab, a dialog, the
+While a text field has the keyboard (the filter of the `AST` tab, a dialog, the
 assistant's input) these keys are text.
 
 These keys of the table are keys of `glintdiff` only: `V`, `W`, `L`, `u` / `f`, `m`, `y`, `*`

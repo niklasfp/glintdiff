@@ -43,6 +43,7 @@ fn parse_args() -> (GuiConfig, bool, Vec<String>, bool) {
         target,
         pr,
         theme,
+        view,
     } = selection;
 
     // Forward binary dark/light polarity to Rune so headless `--snap` and window chrome match
@@ -63,6 +64,7 @@ fn parse_args() -> (GuiConfig, bool, Vec<String>, bool) {
         target,
         cli_theme: theme,
         open_pr: None,
+        view,
     };
     // `--pr`: a window opens at once and fetches the pull request in the background, where the
     // fetch is shown and can be stopped. With no window to show it in (the MCP server, a

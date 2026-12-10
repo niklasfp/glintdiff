@@ -157,6 +157,8 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         path: "lib.rs".to_string(),
         target: target.clone(),
         allow_large: false,
+        gutter: None,
+        diff_opts: DiffOptions::default(),
     });
     worker.send(WorkerReq::ListRepoFiles {
         target: target.clone(),
@@ -195,13 +197,18 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         seq,
         source,
         syntax,
+        gutter: _,
     } = next(&worker)
     else {
         panic!("the source of lib.rs");
     };
     assert_eq!((seq, source.path.as_str(), syntax), (3, "lib.rs", 7));
 
-    let Resp::RepoFilesLoaded { files } = next(&worker) else {
+    let Resp::RepoFilesLoaded {
+        files,
+        truncated: _,
+    } = next(&worker)
+    else {
         panic!("the file list");
     };
     assert_eq!(files, vec!["blob.bin", "lib.rs"]);
@@ -255,6 +262,8 @@ fn a_reload_that_does_not_resolve_says_so_and_the_review_stays_usable() {
         path: "lib.rs".to_string(),
         target: target.clone(),
         allow_large: false,
+        gutter: None,
+        diff_opts: DiffOptions::default(),
     });
     assert!(matches!(next(&worker), Resp::SourceLoaded { seq: 6, .. }));
 

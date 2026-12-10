@@ -1275,6 +1275,19 @@ pub struct RepoFileEntry {
     pub is_workdir: bool,
 }
 
+/// The most repository files a listing hands to a frontend. A larger repository lists the
+/// first paths in sorted order and says that the list is incomplete; nothing is read for the
+/// files past the cap.
+pub const MAX_REPO_FILES: usize = 20_000;
+
+/// What [`GitRepository::list_repo_files_bounded`] found: the paths, and whether the cap cut
+/// the list short.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoFileListing {
+    pub paths: Vec<String>,
+    pub truncated: bool,
+}
+
 impl GitRepository {
     /// Enumerates all repository file paths visible under `target` in deterministic sorted order,
     /// respecting `.gitignore` and never mutating the repository or working tree.
@@ -1283,6 +1296,26 @@ impl GitRepository {
     /// - For working-tree targets (`BranchAndWorkingTree`, `UncommittedOnly`, `SinceLastReview`),
     ///   combines tracked index entries present on disk with non-ignored untracked files via `gix::status`.
     pub fn list_repo_files(&self, ctx: &RepoContext, target: &DiffTarget) -> Result<Vec<String>> {
+        self.list_repo_files_paths(ctx, target)
+    }
+
+    /// [`Self::list_repo_files`] with the cap [`MAX_REPO_FILES`] applied and whether it was:
+    /// a repository past the cap lists its first paths in sorted order, and a frontend says
+    /// that the tree is incomplete.
+    pub fn list_repo_files_bounded(
+        &self,
+        ctx: &RepoContext,
+        target: &DiffTarget,
+    ) -> Result<RepoFileListing> {
+        let mut paths = self.list_repo_files_paths(ctx, target)?;
+        let truncated = paths.len() > MAX_REPO_FILES;
+        if truncated {
+            paths.truncate(MAX_REPO_FILES);
+        }
+        Ok(RepoFileListing { paths, truncated })
+    }
+
+    fn list_repo_files_paths(&self, ctx: &RepoContext, target: &DiffTarget) -> Result<Vec<String>> {
         let repo = self.repo.to_thread_local();
         let mut paths = BTreeSet::new();
 

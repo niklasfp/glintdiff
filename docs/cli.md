@@ -91,7 +91,8 @@ Both apps take the same switches to choose what to review, with the same values,
 | `--commit <REV>` | Commit to review. Required by `--mode commit` and only valid with it |
 | `--pr <PR>` | Pull request to review without checking it out: its number (`123`, `#123`), `owner/repo#123`, or its URL. See [Reviewing a pull request](pull-requests.md#reviewing-a-pull-request) |
 | `--theme <THEME>` | Color theme for this run: `auto`, a built-in preset, or a custom theme name (see [Configuration](configuration.md)) |
+| `--view <VIEW>` | Which view the interactive app opens in: `review` (default) or `repo` (the read-only repository browser). The subcommands do not take it |
 
-An unknown `--mode` value, a switch without its value, and `--commit` without `--mode commit` (or the reverse) are errors in both apps. So is `--pr` with `--commit` or with `--mode commit`, `uncommitted` or `since-last-review`: a pull request is reviewed as a whole and without the working tree.
+An unknown `--mode` value, a switch without its value, and `--commit` without `--mode commit` (or the reverse) are errors in both apps. So is `--pr` with `--commit` or with `--mode commit`, `uncommitted` or `since-last-review`: a pull request is reviewed as a whole and without the working tree. `--view` opens a view of the interactive app and is refused by every subcommand, including `queue`.
 
 Each app also has switches of its own: `glintdiff` has its subcommands, and `glintdiff-gui` has `--mcp` (serve the review tools over stdio instead of opening a window) and passes anything it does not know, such as `--snap` and `--scene`, on to Rune. `--help` lists them.

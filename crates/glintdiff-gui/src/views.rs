@@ -16,7 +16,7 @@ use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow};
 use glintdiff_core::providers::{ReviewVerdict, build_publish_request_from_comments};
-use glintdiff_core::pull_request::review_title;
+use glintdiff_core::pull_request::{review_phrase, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
@@ -50,8 +50,10 @@ use crate::{
     AppState, COMPOSER_INPUT_KEY, DEFAULT_INSPECTOR_WIDTH, DEFAULT_NAV_WIDTH, DiffLayoutMode,
     InspectorTab, MAX_INSPECTOR_WIDTH, MAX_NAV_WIDTH, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH,
     MainViewMode, NavFilter, NavScope, NavViewMode, PALETTE_INPUT_KEY, PALETTE_SCROLL_KEY,
-    PUBLISH_INPUT_KEY, ThemePickerGroup, diff_line_element_key, source_line_element_key,
+    PUBLISH_INPUT_KEY, ThemePickerGroup, WorkspaceView, diff_line_element_key,
+    source_line_element_key, source_line_number_key,
 };
+use glintdiff_core::workspace_view::{SourceGutterChange, TreeBadge};
 
 /// Renders the full GlintDiff desktop workspace shell + overlays.
 pub fn render_app(
@@ -367,6 +369,26 @@ fn render_toolbar(
             }))
     };
 
+    let view_btn =
+        |id: &'static str, label: &'static str, active: bool, on_click: fn(&mut AppState)| {
+            row()
+                .key(id)
+                .px(5.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(if active {
+                    theme.selected_bg
+                } else {
+                    theme.panel
+                })
+                .on_press(on_click)
+                .child(text(label).font(theme.small(kit)).color(if active {
+                    theme.accent
+                } else {
+                    theme.ink_secondary
+                }))
+        };
+
     let leading_inset = chrome_insets.leading.max(0.0);
     let trailing_inset = chrome_insets.trailing.max(0.0);
     let bar_min_h = chrome_insets.height.max(40.0);
@@ -425,27 +447,48 @@ fn render_toolbar(
         // side panel toggle.
         .clip_rounded(0.0);
 
-    bar = bar
-        .child(
+    bar = bar.child(
+        row()
+            .key("brand-badge")
+            .px(8.0)
+            .py(3.0)
+            .radius(5.0)
+            .fill(theme.accent)
+            .cursor(Cursor::Pointer)
+            .on_press(|st: &mut AppState| st.open_about_modal())
+            .child(
+                text("GlintDiff")
+                    .font(theme.ui_semibold(kit))
+                    .color(theme.on_accent),
+            ),
+    );
+    if s.view() == WorkspaceView::Repo && !s.config.target.is_checked_out() {
+        // A range is read from the object database: Repo View says it is read-only.
+        let phrase = s
+            .workspace
+            .as_ref()
+            .map(|ws| review_phrase(&ws.context))
+            .unwrap_or_else(|| "review".to_string());
+        bar = bar.child(
             row()
-                .key("brand-badge")
+                .key("repo-snapshot-badge")
                 .px(8.0)
-                .py(3.0)
+                .py(4.0)
                 .radius(5.0)
-                .fill(theme.accent)
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut AppState| st.open_about_modal())
+                .fill(theme.panel)
+                .border(1.0, theme.border_subtle)
                 .child(
-                    text("GlintDiff")
-                        .font(theme.ui_semibold(kit))
-                        .color(theme.on_accent),
+                    text(format!("{phrase} snapshot · read-only"))
+                        .font(theme.small(kit))
+                        .color(theme.ink_secondary),
                 ),
-        )
-        .child(
-            text(format!("{branch} -> {base}"))
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
         );
+    }
+    bar = bar.child(
+        text(format!("{branch} -> {base}"))
+            .font(theme.ui_semibold(kit))
+            .color(theme.ink),
+    );
     // The worktree this window shows, when the repository has linked ones: a press opens the
     // Worktree Switcher.
     if let Some(badge) = s.worktree_badge() {
@@ -479,22 +522,127 @@ fn render_toolbar(
         );
     }
     // The progress text takes the room that is left and is cut short before the links or
-    // the controls after it are pushed out of the window.
-    bar = bar.child(
-        col()
-            .key("toolbar-progress")
-            .grow(1.0)
-            .min_w(0.0)
-            .clip_rounded(0.0)
-            .window_drag()
-            .child(
-                text(progress)
-                    .key("toolbar-progress-text")
-                    .truncate()
-                    .font(theme.small(kit))
-                    .color(theme.muted),
-            ),
+    // the controls after it are pushed out of the window (main's toolbar, unchanged). Repo
+    // View has no diff to report on: its dirty summary chip and the view switcher take that
+    // room, the switcher right-aligned, so no control to the right of it moves.
+    let small_size = theme.fonts.small.size;
+    let estimate = |chars: f32, padding: f32| small_size * 0.62 * chars + padding;
+    let full_switch_width = if s.switcher_full_width > 0.0 {
+        s.switcher_full_width
+    } else {
+        estimate(13.0, 16.0)
+    };
+    let one_word_width = if s.switcher_one_word_width > 0.0 {
+        s.switcher_one_word_width
+    } else {
+        estimate(6.0, 10.0)
+    };
+    let chip_label = glintdiff_core::workspace_view::repo_chip_label(
+        s.summary.total_files,
+        s.summary.total_additions,
+        s.summary.total_deletions,
     );
+    let chip_width = if s.repo_chip_width > 0.0 {
+        s.repo_chip_width
+    } else {
+        estimate(chip_label.chars().count() as f32, 16.0)
+    };
+    let repo = s.view() == WorkspaceView::Repo;
+    // The room this area has, measured, whatever it holds.
+    let free_room = s.toolbar_progress_width.max(0.0);
+    let show_chip = repo && free_room >= chip_width + one_word_width + 8.0;
+    let mut progress_area = row()
+        .key("toolbar-progress")
+        .grow(1.0)
+        .min_w(if repo { one_word_width } else { 0.0 })
+        .clip_rounded(0.0)
+        .window_drag()
+        .on_layout(|s: &mut AppState, [_, _, width, _]| s.toolbar_progress_width = width);
+    if repo {
+        if show_chip {
+            progress_area = progress_area.child(
+                row()
+                    .key("repo-review-chip")
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(theme.panel)
+                    .border(1.0, theme.border_subtle)
+                    .cursor(Cursor::Pointer)
+                    .on_layout(|s: &mut AppState, [_, _, width, _]| s.repo_chip_width = width)
+                    .on_press(|st: &mut AppState| {
+                        st.switch_workspace_view(WorkspaceView::Review, None)
+                    })
+                    .child(
+                        text(chip_label.clone())
+                            .font(theme.small(kit))
+                            .color(theme.info),
+                    ),
+            );
+        }
+        progress_area = progress_area.child(el().grow(1.0).min_w(0.0));
+        let switcher_room = free_room - if show_chip { chip_width + 8.0 } else { 0.0 };
+        if switcher_room >= full_switch_width {
+            progress_area = progress_area.child(
+                row()
+                    .key("view-switcher")
+                    .gap(1.0)
+                    // The brackets and the labels sit on one baseline.
+                    .center_y()
+                    .on_layout(|s: &mut AppState, [_, _, width, _]| {
+                        s.switcher_full_width = width;
+                    })
+                    .child(text("[").font(theme.small(kit)).color(theme.muted))
+                    .child(view_btn(
+                        "view-review",
+                        WorkspaceView::Review.label(),
+                        false,
+                        |st| st.switch_workspace_view(WorkspaceView::Review, None),
+                    ))
+                    .child(text("|").font(theme.small(kit)).color(theme.muted))
+                    .child(view_btn(
+                        "view-repo",
+                        WorkspaceView::Repo.label(),
+                        true,
+                        |st| st.switch_workspace_view(WorkspaceView::Repo, None),
+                    ))
+                    .child(text("]").font(theme.small(kit)).color(theme.muted)),
+            );
+        } else {
+            progress_area = progress_area.child(
+                row()
+                    .key("view-switcher")
+                    .px(5.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(theme.selected_bg)
+                    .cursor(Cursor::Pointer)
+                    .on_layout(|s: &mut AppState, [_, _, width, _]| {
+                        s.switcher_one_word_width = width;
+                    })
+                    .on_press(|st: &mut AppState| {
+                        st.switch_workspace_view(WorkspaceView::Review, None)
+                    })
+                    .child(
+                        text(WorkspaceView::Repo.label())
+                            .font(theme.small(kit))
+                            .color(theme.accent),
+                    ),
+            );
+        }
+    } else {
+        progress_area = progress_area.child(
+            text(progress)
+                .key("toolbar-progress-text")
+                .truncate()
+                .font(theme.small(kit))
+                .color(theme.muted)
+                .on_layout(|s: &mut AppState, [_, _, width, _]| {
+                    s.toolbar_progress_text_width = width;
+                }),
+        );
+    }
+    bar = bar.child(progress_area);
     // A pull request review is not one of the checked-out branch's modes: it has its own
     // pill, and the mode buttons next to it go back to the checked-out branch.
     if !s.config.target.is_checked_out() {
@@ -744,7 +892,7 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .padding(8.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-        .child(
+        .child(if s.view() == WorkspaceView::Review {
             wrap_when_enlarged(row().w_full().gap(4.0).center_y(), theme)
                 .child(scope_pill("scope-changed", NavScope::Changed))
                 .child(scope_pill("scope-all", NavScope::AllFiles))
@@ -767,8 +915,14 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     text(format!("{} files", s.repo_files.len()))
                         .font(theme.mono_small(kit))
                         .color(theme.muted)
-                }),
-        );
+                })
+        } else {
+            row().w_full().center_y().child(
+                text(format!("{} files", s.repo_files.len()))
+                    .font(theme.mono_small(kit))
+                    .color(theme.muted),
+            )
+        });
 
     if s.nav_scope == NavScope::Changed {
         header = header.child(
@@ -880,9 +1034,14 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
             Some(entry) => render_file_row(entry, s.selected_path.as_deref(), theme, kit),
             None => el(),
         },
-        Some(NavRow::Tree { row: tree, entry }) => {
+        Some(NavRow::Tree {
+            row: tree,
+            entry,
+            badge,
+        }) => {
             let entry = entry.and_then(|index| s.entries.get(index));
-            let tree_row = render_tree_row(tree, entry, s.selected_path.as_deref(), theme, kit);
+            let tree_row =
+                render_tree_row(tree, entry, *badge, s.selected_path.as_deref(), theme, kit);
             match tree {
                 FlatTreeRow::Dir { dir_path, .. } => {
                     nav_cursor_mark(tree_row, s, &NavHeading::Dir(dir_path.clone()), theme)
@@ -908,6 +1067,7 @@ fn nav_cursor_mark(row: El, s: &AppState, heading: &NavHeading, theme: &GuiTheme
 fn render_tree_row(
     tree_row: &FlatTreeRow,
     entry: Option<&glintdiff_core::ReviewedFileEntry>,
+    badge: Option<TreeBadge>,
     selected_path: Option<&str>,
     theme: &GuiTheme,
     kit: &Kit,
@@ -988,19 +1148,36 @@ fn render_tree_row(
                 });
 
             if let Some(e) = entry {
-                frow = frow
-                    .child(
-                        text(e.status.badge())
-                            .font(theme.mono_small(kit))
-                            .color(derived_status_color(e.status, theme)),
-                    )
-                    .child(
-                        text(e.stat.kind.badge())
-                            .font(theme.mono_small(kit))
-                            .color(theme.accent),
-                    );
+                frow = frow.child(
+                    text(e.status.badge())
+                        .font(theme.mono_small(kit))
+                        .color(derived_status_color(e.status, theme)),
+                );
+                frow = match badge {
+                    Some(badge) => {
+                        frow.child(text(badge.label()).font(theme.mono_small(kit)).color(
+                            if badge == TreeBadge::Deleted || badge == TreeBadge::Untracked {
+                                theme.crit
+                            } else {
+                                theme.accent
+                            },
+                        ))
+                    }
+                    None => frow,
+                };
             } else {
-                frow = frow.child(text("·").font(theme.mono_small(kit)).color(theme.muted));
+                frow = match badge {
+                    Some(badge) => {
+                        frow.child(text(badge.label()).font(theme.mono_small(kit)).color(
+                            if badge == TreeBadge::Deleted {
+                                theme.crit
+                            } else {
+                                theme.accent
+                            },
+                        ))
+                    }
+                    None => frow.child(text("·").font(theme.mono_small(kit)).color(theme.muted)),
+                };
             }
 
             frow = frow.child(col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
@@ -1443,7 +1620,7 @@ fn render_source_pane(
                 .color(theme.muted),
         );
 
-    if is_changed {
+    if is_changed && s.view() == WorkspaceView::Review {
         header = header.child(
             row()
                 .key("btn-view-diff")
@@ -1947,47 +2124,97 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
         line_row = line_row.fill(theme.cursor_bg);
     }
     let line_row = cursor.draw(line_row, s, theme);
+    let marker = (s.view() == WorkspaceView::Repo).then(|| {
+        let mark = s
+            .source_gutter
+            .as_ref()
+            .and_then(|gutter| gutter.at(line_no))
+            .copied()
+            .unwrap_or_default();
+        let mark_color = match mark.change {
+            SourceGutterChange::Added => theme.good,
+            SourceGutterChange::Modified => theme.warn,
+            SourceGutterChange::Unchanged if mark.deleted_before || mark.deleted_after => {
+                theme.crit
+            }
+            SourceGutterChange::Unchanged => theme.muted,
+        };
+        let marker_text = if mark.comments > 0 {
+            format!("{}●", mark.bar())
+        } else {
+            mark.bar().to_string()
+        };
+        // The cell is there on every line, so a mark never shifts its line number or code to
+        // the right. Only a mark of this line takes a press.
+        let cell = text(marker_text)
+            .font(theme.mono_small(kit))
+            .color(if mark.comments > 0 {
+                theme.info
+            } else {
+                mark_color
+            })
+            .w(12.0);
+        if mark.is_marked() {
+            cell.cursor(Cursor::Pointer)
+                .help(if mark.comments > 0 {
+                    "Open this line in Review View (it has comments)"
+                } else {
+                    "Open this line in Review View"
+                })
+                .on_press(move |st: &mut AppState| {
+                    if st.main_rows_are(stamp) {
+                        st.jump_to_review_at(line_no, None);
+                    }
+                })
+        } else {
+            cell
+        }
+    });
     let code_line = crate::copy_ui::CodeLine {
         side: DiffSide::New,
         line: line_no,
         rows_stamp: stamp,
     };
     // The row is the list's, under the list's key for it; the line keeps its own key inside.
+    let mut row = line_row;
+    if let Some(marker) = marker {
+        row = row.child(marker);
+    }
     col().w_full().child(
-        line_row
-            .child(
-                text(format!("{ln:>5}"))
-                    .font(theme.mono_small(kit))
-                    .color(if is_highlighted {
-                        theme.accent
-                    } else {
-                        theme.muted
-                    }),
-            )
-            .child(
-                col().grow(1.0).min_w(0.0).child(
-                    diff_code_el_interactive(
-                        line_text,
-                        hl,
-                        &[],
-                        source_line_identifiers(s, &sv.path, line_no),
-                        DiffSide::New,
-                        Some(line_no),
-                        false,
-                        s.nav_modifier_held,
-                        stamp,
-                        theme,
-                        syn,
-                        theme.ink,
-                        theme.bg,
-                        theme.mono(kit),
-                    )
-                    .selection_color(kit.selection())
-                    .on_secondary_press(move |s: &mut AppState, at, tx| {
-                        crate::copy_ui::code_menu(s, Some(code_line), at, tx);
-                    }),
-                ),
+        row.child(
+            text(format!("{ln:>5}"))
+                .key(source_line_number_key(line_no))
+                .font(theme.mono_small(kit))
+                .color(if is_highlighted {
+                    theme.accent
+                } else {
+                    theme.muted
+                }),
+        )
+        .child(
+            col().grow(1.0).min_w(0.0).child(
+                diff_code_el_interactive(
+                    line_text,
+                    hl,
+                    &[],
+                    source_line_identifiers(s, &sv.path, line_no),
+                    DiffSide::New,
+                    Some(line_no),
+                    false,
+                    s.nav_modifier_held,
+                    stamp,
+                    theme,
+                    syn,
+                    theme.ink,
+                    theme.bg,
+                    theme.mono(kit),
+                )
+                .selection_color(kit.selection())
+                .on_secondary_press(move |s: &mut AppState, at, tx| {
+                    crate::copy_ui::code_menu(s, Some(code_line), at, tx);
+                }),
             ),
+        ),
     )
 }
 
@@ -2101,6 +2328,12 @@ fn source_line_identifiers<'a>(
     path: &str,
     line: u32,
 ) -> &'a [glintdiff_core::ast::LineIdentifier] {
+    if s.view() == WorkspaceView::Repo {
+        if s.source_view.as_ref().map(|view| view.path.as_str()) == Some(path) {
+            return of_line(&s.source_identifiers, Some(line));
+        }
+        return &[];
+    }
     let of_this_file = s.focused.as_ref().is_some_and(|f| f.stat.path == path)
         && s.selected_path.as_deref() == Some(path);
     if !of_this_file {
@@ -2693,6 +2926,63 @@ pub(crate) fn render_inline_comment_card(
     card
 }
 
+fn inspector_tab_key(tab: InspectorTab) -> &'static str {
+    match tab {
+        InspectorTab::Comments => "tab-comments",
+        InspectorTab::AstSymbols => "tab-ast",
+        InspectorTab::PrAndIssues => "tab-pr-jira",
+        InspectorTab::FileInfo => "tab-file-info",
+        InspectorTab::Assistant => "tab-assistant",
+    }
+}
+
+/// The File Info tab in Repo View: what the file in the pane is, from what both views already
+/// know. Later phases add its history and blame.
+fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    if s.file_info.is_empty() {
+        return row()
+            .w_full()
+            .gap(10.0)
+            .child(
+                text("File")
+                    .w(84.0)
+                    .font(theme.small(kit))
+                    .color(theme.muted),
+            )
+            .child(
+                text("Select a repository file to see what it is.")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            );
+    }
+    s.file_info
+        .iter()
+        .fold(col().w_full().gap(6.0), |body, info| {
+            body.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(
+                        text(info.label)
+                            .w(84.0)
+                            .font(theme.small(kit))
+                            .color(theme.muted),
+                    )
+                    .child(
+                        text(info.value.clone())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(theme.small(kit))
+                            .color(theme.ink),
+                    ),
+            )
+        })
+}
+
 fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let tab_btn = |id: &'static str, label: &'static str, tab: InspectorTab| {
         let active = s.inspector_tab == tab;
@@ -2702,7 +2992,7 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             .py(4.0)
             .radius(4.0)
             .fill(if active { theme.selected_bg } else { theme.bar })
-            .on_press(move |st: &mut AppState| st.inspector_tab = tab)
+            .on_press(move |st: &mut AppState| st.show_inspector_tab(tab))
             .child(text(label).font(theme.small(kit)).color(if active {
                 theme.accent
             } else {
@@ -2720,9 +3010,24 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         InspectorTab::PrAndIssues => {
             body = body.child(render_pr_and_issues_body(s, theme, kit));
         }
+        InspectorTab::FileInfo => {
+            body = body.child(render_file_info_body(s, theme, kit));
+        }
         InspectorTab::Assistant => {
             body = body.child(render_assistant_body(s, theme, kit));
         }
+    }
+
+    let mut tab_row = wrap_when_enlarged(
+        row()
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle),
+        theme,
+    );
+    for tab in InspectorTab::tabs_for(s.view()) {
+        tab_row = tab_row.child(tab_btn(inspector_tab_key(*tab), tab.label(), *tab));
     }
 
     let pane = col()
@@ -2731,24 +3036,7 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .h_full()
         .fill(theme.panel)
         .border_sides([0.0, 0.0, 0.0, 1.0], theme.border)
-        .child(
-            wrap_when_enlarged(
-                row()
-                    .w_full()
-                    .padding(8.0)
-                    .gap(6.0)
-                    .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle),
-                theme,
-            )
-            .child(tab_btn("tab-comments", "Comments", InspectorTab::Comments))
-            .child(tab_btn("tab-ast", "AST", InspectorTab::AstSymbols))
-            .child(tab_btn(
-                "tab-pr-jira",
-                "PR & Jira",
-                InspectorTab::PrAndIssues,
-            ))
-            .child(tab_btn("tab-assistant", "AI", InspectorTab::Assistant)),
-        )
+        .child(tab_row)
         .child(if s.inspector_tab == InspectorTab::AstSymbols {
             render_symbols_tab(s, theme, kit)
         } else {
@@ -2779,6 +3067,8 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         } else {
             "No repository open · o open a repository · # open a pull request · Ctrl+K palette"
         }
+    } else if s.view() == WorkspaceView::Repo {
+        "Tab panes · j/k move · Enter open · gd/K definition · D line in Review · \\ / gv Review · i side panel · ⌘C copy · ⌘K palette · r reload"
     } else {
         "Tab panes · j/k move · n/p hunk · v review file · x review hunk · c comment · s split/unified · i side panel · ⌘C copy · ⌘K palette · r reload"
     });

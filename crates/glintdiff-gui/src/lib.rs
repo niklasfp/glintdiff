@@ -76,6 +76,11 @@ use glintdiff_core::store::{
 use glintdiff_core::symbol_list::SymbolList;
 use glintdiff_core::theme::{Theme, ThemeAppearance, ThemeRegistry};
 use glintdiff_core::watch::DirtyWatcher;
+use glintdiff_core::worker::NavTarget;
+pub use glintdiff_core::workspace_view::{
+    InspectorTab, MainViewMode, SourceDiffGutter, SourceGutterChange, TreeBadge, WorkspaceView,
+    WorkspaceViews,
+};
 use glintdiff_core::{
     FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
 };
@@ -93,8 +98,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str =
-    "g... (g: top, d: go to definition, t / T: next / previous side panel tab, w: worktrees)";
+const G_CHORD_HINT: &str = "g... (g: top, d: go to definition, t / T: next / previous side panel tab, v: review/repo, w: worktrees)";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -121,6 +125,8 @@ pub struct GuiConfig {
     /// `--pr`: a pull request to fetch and switch to once the window is up. The window opens on
     /// `target` with the "Open pull request" prompt showing the fetch, which can be stopped.
     pub open_pr: Option<PullRequestRef>,
+    /// `--view`: the view the window opens in.
+    pub view: WorkspaceView,
 }
 
 impl Default for GuiConfig {
@@ -131,6 +137,7 @@ impl Default for GuiConfig {
             target: DiffTarget::BranchAndWorkingTree,
             cli_theme: None,
             open_pr: None,
+            view: WorkspaceView::Review,
         }
     }
 }
@@ -157,14 +164,6 @@ impl NavScope {
             Self::AllFiles => "All Files",
         }
     }
-}
-
-/// Main viewer pane mode (`Diff` vs read-only `Source`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MainViewMode {
-    #[default]
-    Diff,
-    Source,
 }
 
 /// File navigator grouping mode (parity with TUI).
@@ -239,48 +238,6 @@ impl DiffLayoutMode {
         match self {
             Self::SideBySide => "Split",
             Self::Unified => "Unified",
-        }
-    }
-}
-
-/// Active tab in the right side panel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum InspectorTab {
-    #[default]
-    Comments,
-    AstSymbols,
-    PrAndIssues,
-    Assistant,
-}
-
-impl InspectorTab {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Comments => Self::AstSymbols,
-            Self::AstSymbols => Self::PrAndIssues,
-            Self::PrAndIssues => Self::Assistant,
-            Self::Assistant => Self::Comments,
-        }
-    }
-
-    /// The tab before this one, in the order the tabs are shown.
-    pub fn previous(self) -> Self {
-        match self {
-            Self::Comments => Self::Assistant,
-            Self::AstSymbols => Self::Comments,
-            Self::PrAndIssues => Self::AstSymbols,
-            Self::Assistant => Self::PrAndIssues,
-        }
-    }
-
-    /// The tab a digit key picks: `1` is the first tab shown, `4` the last.
-    pub fn numbered(digit: &str) -> Option<Self> {
-        match digit {
-            "1" => Some(Self::Comments),
-            "2" => Some(Self::AstSymbols),
-            "3" => Some(Self::PrAndIssues),
-            "4" => Some(Self::Assistant),
-            _ => None,
         }
     }
 }
@@ -424,6 +381,8 @@ pub enum PaletteAction {
     GoToDefinition,
     /// Peek Definition (`K`) from the cursor line.
     PeekDefinition,
+    /// Switch between Review View and Repo View.
+    SwitchWorkspaceView(WorkspaceView),
 }
 
 /// Visual grouping for the theme picker popover.
@@ -537,9 +496,31 @@ pub struct AppState {
     pub new_highlights: Vec<Vec<Highlight>>,
     pub old_identifiers: Vec<Vec<LineIdentifier>>,
     pub new_identifiers: Vec<Vec<LineIdentifier>>,
+    /// Which workspace view is shown, and what each view remembers.
+    pub views: WorkspaceViews,
     pub main_view_mode: MainViewMode,
     pub source_view: Option<SourceFileView>,
     pub source_highlights: Vec<Vec<Highlight>>,
+    /// Where the source file in the pane changed and where its new-side comments are, while
+    /// Repo View shows a file of the active diff target.
+    pub source_gutter: Option<SourceDiffGutter>,
+    /// The File Info tab's rows for the file in the pane, built when it loads.
+    pub file_info: Vec<glintdiff_core::workspace_view::FileInfoRow>,
+    /// The identifiers of the source file in the pane, for `⌘+Click` and its code menu.
+    pub(crate) source_identifiers: Vec<Vec<LineIdentifier>>,
+    /// The navigator's first visible row to restore after a view switch.
+    pub(crate) pending_nav_scroll: Option<usize>,
+    /// The room the toolbar's progress area had, and what its text used, as the last frame laid
+    /// them out. The view switcher is placed in the rest.
+    pub(crate) toolbar_progress_width: f32,
+    pub(crate) toolbar_progress_text_width: f32,
+    /// The widths of Repo View's dirty chip and view switcher as the last frame measured
+    /// them, so the toolbar decides what fits from real text, never from a window threshold.
+    pub(crate) repo_chip_width: f32,
+    pub(crate) switcher_full_width: f32,
+    pub(crate) switcher_one_word_width: f32,
+    /// A file and line to open when Repo View's file listing arrives: the handoff's target.
+    pub(crate) pending_repo_handoff: Option<(String, u32)>,
     /// Rendered preview of the focused file (Markdown, images).
     pub preview: PreviewUi,
 
@@ -552,6 +533,8 @@ pub struct AppState {
     pub collapsed_dirs: HashSet<String>,
     pub repo_files: Vec<String>,
     pub repo_files_loaded: bool,
+    /// The repository file listing stopped at its cap, so the tree is incomplete.
+    pub repo_files_truncated: bool,
 
     pub diff_layout: DiffLayoutMode,
     /// The side a selection of code in the Split layout started on, while there is one: the
@@ -789,6 +772,9 @@ impl AppState {
                 state.startup_error = Some(e.to_string());
             }
         }
+        if state.view() == WorkspaceView::Repo {
+            state.ensure_repo_files_loaded();
+        }
         state.open_pull_request_of_config();
         state
     }
@@ -820,6 +806,8 @@ impl AppState {
                     .into_iter()
                     .next()
             });
+        let opening_view = config.view;
+        let views = WorkspaceViews::opening_in(opening_view);
 
         Self {
             inspector_open: app_config.ui.inspector_open,
@@ -859,24 +847,44 @@ impl AppState {
             new_highlights: Vec::new(),
             old_identifiers: Vec::new(),
             new_identifiers: Vec::new(),
-            main_view_mode: MainViewMode::Diff,
+            main_view_mode: if opening_view == WorkspaceView::Repo {
+                MainViewMode::Source
+            } else {
+                MainViewMode::Diff
+            },
+            views,
             source_view: None,
             source_highlights: Vec::new(),
+            source_gutter: None,
+            file_info: Vec::new(),
+            source_identifiers: Vec::new(),
+            pending_nav_scroll: None,
+            toolbar_progress_width: 0.0,
+            toolbar_progress_text_width: 0.0,
+            repo_chip_width: 0.0,
+            switcher_full_width: 0.0,
+            switcher_one_word_width: 0.0,
+            pending_repo_handoff: None,
             nav_open: true,
             nav_width: DEFAULT_NAV_WIDTH,
-            nav_scope: NavScope::Changed,
+            nav_scope: if opening_view == WorkspaceView::Repo {
+                NavScope::AllFiles
+            } else {
+                NavScope::Changed
+            },
             nav_mode: NavViewMode::TriageGroups,
             nav_filter: NavFilter::All,
             collapsed_buckets,
             collapsed_dirs: HashSet::new(),
             repo_files: Vec::new(),
             repo_files_loaded: false,
+            repo_files_truncated: false,
             diff_layout: DiffLayoutMode::SideBySide,
             code_selection_side: None,
             pending_selection_clear: false,
             press_side: None,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
-            inspector_tab: InspectorTab::Comments,
+            inspector_tab: InspectorTab::default_for(opening_view),
             symbols: SymbolList::default(),
             symbol_filter: TextEdit::default(),
             symbol_list_focused: false,
@@ -961,6 +969,9 @@ impl AppState {
         self.no_repository = false;
         self.start_worker();
         self.list_changes_at_start();
+        if self.view() == WorkspaceView::Repo {
+            self.ensure_repo_files_loaded();
+        }
         self.remember_open_repository();
     }
 
@@ -976,6 +987,9 @@ impl AppState {
         self.no_repository = false;
         self.start_worker();
         self.list_changes_at_start();
+        if self.view() == WorkspaceView::Repo {
+            self.ensure_repo_files_loaded();
+        }
         if let Some(result) = opened.recent {
             self.apply_recent_record(result);
         }
@@ -1075,11 +1089,227 @@ impl AppState {
         self.pending_g = false;
     }
 
+    /// The view the workspace shows.
+    pub fn view(&self) -> WorkspaceView {
+        self.views.active()
+    }
+
+    /// The navigator cursor as a key the view's memory can hold.
+    fn nav_cursor_key(&self) -> Option<String> {
+        match &self.nav_cursor {
+            Some(focus_ui::NavHeading::Bucket(bucket)) => {
+                Some(format!("bucket:{}", bucket.label()))
+            }
+            Some(focus_ui::NavHeading::Dir(dir)) => Some(format!("dir:{dir}")),
+            None => self.selected_path.clone(),
+        }
+    }
+
+    /// Puts the navigator cursor back where `key` says it was.
+    fn restore_nav_cursor(&mut self, key: Option<&str>) {
+        let Some(key) = key else { return };
+        if let Some(path) = key.strip_prefix("dir:") {
+            self.nav_cursor = Some(focus_ui::NavHeading::Dir(path.to_string()));
+        } else if let Some(label) = key.strip_prefix("bucket:") {
+            self.nav_cursor = TriageBucket::ALL
+                .into_iter()
+                .find(|bucket| bucket.label() == label)
+                .map(focus_ui::NavHeading::Bucket);
+        } else {
+            self.nav_cursor = None;
+        }
+    }
+
+    fn remember_view_state(&mut self) {
+        let tab = self.inspector_tab;
+        let cursor = self.nav_cursor_key();
+        let collapsed: std::collections::BTreeSet<String> =
+            self.collapsed_dirs.iter().cloned().collect();
+        let last_path = self
+            .shown_path()
+            .map(str::to_string)
+            .or_else(|| self.selected_path.clone());
+        let last_line = self
+            .active_diff_cursor
+            .map(|(_, line, _)| line)
+            .unwrap_or(1);
+        let mode = self.main_view_mode;
+        let nav_scroll = self.nav_rows_in_view().start;
+        let memory = self.views.memory_mut();
+        memory.inspector_tab = Some(tab);
+        memory.nav_cursor = cursor;
+        memory.nav_scroll = nav_scroll;
+        memory.collapsed_dirs = collapsed;
+        memory.last_path = last_path;
+        memory.last_line = last_line;
+        memory.main_view_mode = mode;
+    }
+
+    fn restore_view_state(&mut self) {
+        let view = self.view();
+        self.inspector_tab = self
+            .views
+            .memory()
+            .inspector_tab
+            .unwrap_or_else(|| InspectorTab::default_for(view))
+            .or_default_for(view);
+        self.collapsed_dirs = self.views.memory().collapsed_dirs.iter().cloned().collect();
+        let cursor = self.views.memory().nav_cursor.clone();
+        self.restore_nav_cursor(cursor.as_deref());
+        self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
+    }
+
+    /// Switches to `view`, keeping what the view left behind and handing the file and line in
+    /// the main pane over to the other view.
+    pub fn switch_workspace_view(&mut self, view: WorkspaceView, tx: Option<&mut Tx>) {
+        if self.view() == view {
+            return;
+        }
+        self.remember_view_state();
+        let path = self
+            .shown_path()
+            .map(str::to_string)
+            .or_else(|| self.selected_path.clone())
+            .or_else(|| self.views.memory().last_path.clone());
+        let line = self
+            .active_diff_cursor
+            .map(|(_, line, _)| line)
+            .unwrap_or(1);
+        self.views.set_active(view);
+        self.restore_view_state();
+        match view {
+            WorkspaceView::Repo => {
+                // Repo View shows one text and never a diff. The file opens when the listing
+                // is there, which may be the answer to the request made here.
+                self.main_view_mode = MainViewMode::Source;
+                self.nav_scope = NavScope::AllFiles;
+                self.pending_repo_handoff = path.map(|path| (path, line));
+                if self.repo_files_loaded {
+                    self.resolve_repo_handoff(tx);
+                } else {
+                    self.ensure_repo_files_loaded();
+                }
+                self.nav_rows_changed();
+            }
+            WorkspaceView::Review => {
+                self.pending_repo_handoff = None;
+                self.nav_scope = NavScope::Changed;
+                let memory = self.views.memory();
+                // The file Repo View showed when the review changes it, at the line the
+                // reviewer read there; otherwise the last changed file Review View showed,
+                // at its own remembered line.
+                let target = path
+                    .filter(|path| self.entries.iter().any(|entry| &entry.stat.path == path))
+                    .map(|path| (path, line))
+                    .or_else(|| {
+                        let path = memory.last_path.clone()?;
+                        self.entries
+                            .iter()
+                            .any(|entry| entry.stat.path == path)
+                            .then_some((path, memory.last_line.max(1)))
+                    });
+                if let Some((path, line)) = target {
+                    self.navigate_to_diff_target(path, line, DiffSide::New, false, true, tx);
+                } else {
+                    self.status_message =
+                        Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE.to_string());
+                }
+                self.nav_rows_changed();
+            }
+        }
+    }
+
+    /// Opens the file a switch from Review View left to hand over, once the repository listing
+    /// is there. A path the listing does not hold leaves Repo View with no file and says why.
+    pub(crate) fn resolve_repo_handoff(&mut self, tx: Option<&mut Tx>) {
+        if self.view() != WorkspaceView::Repo {
+            return;
+        }
+        let Some((path, line)) = self.pending_repo_handoff.take() else {
+            return;
+        };
+        if self.repo_files.iter().any(|listed| listed == &path) {
+            self.expand_parents_of(&path);
+            self.navigate_to_target(path, line, DiffSide::New, false, tx);
+            return;
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.stat.path == path && entry.stat.is_submodule())
+        {
+            self.status_message = Some(format!(
+                "{path} is a submodule pointer: Repo View has no file to show."
+            ));
+        } else if self.repo_files_truncated {
+            self.status_message = Some(format!(
+                "{path} is past the first {} files Repo View lists.",
+                glintdiff_core::git::MAX_REPO_FILES
+            ));
+        }
+        self.source_view = None;
+        self.source_gutter = None;
+        self.file_info.clear();
+    }
+
+    /// Shows `view` with what it remembered, without opening a file: a jump restores its own
+    /// location next.
+    pub fn restore_workspace_view(&mut self, view: WorkspaceView) {
+        if self.view() == view {
+            return;
+        }
+        self.remember_view_state();
+        self.views.set_active(view);
+        self.restore_view_state();
+        self.nav_scope = match view {
+            WorkspaceView::Repo => NavScope::AllFiles,
+            WorkspaceView::Review => NavScope::Changed,
+        };
+        self.nav_rows_changed();
+    }
+
+    /// `D` in Repo View: open the file and line in Review View.
+    pub fn jump_to_review_from_repo(&mut self, tx: Option<&mut Tx>) {
+        if self.view() != WorkspaceView::Repo {
+            return;
+        }
+        let path = self.shown_path().map(str::to_string);
+        let in_review = path
+            .as_deref()
+            .is_some_and(|path| self.entries.iter().any(|e| e.stat.path == path));
+        if !in_review {
+            self.status_message =
+                Some("This file is not part of the review: there is no line to open.".to_string());
+            return;
+        }
+        self.switch_workspace_view(WorkspaceView::Review, tx);
+    }
+
+    /// A press on a source line's gutter: Review View opens that line.
+    pub fn jump_to_review_at(&mut self, line: u32, tx: Option<&mut Tx>) {
+        self.active_diff_cursor = Some((DiffSide::New, line, None));
+        self.jump_to_review_from_repo(tx);
+    }
+
+    /// Opens every folder above `path` in the navigator's tree.
+    fn expand_parents_of(&mut self, path: &str) {
+        let mut parent = std::path::Path::new(path)
+            .parent()
+            .map(std::path::Path::to_path_buf);
+        while let Some(dir) = parent {
+            let dir = dir.to_string_lossy().replace('\\', "/");
+            self.collapsed_dirs.remove(&dir);
+            parent = std::path::Path::new(&dir)
+                .parent()
+                .map(std::path::Path::to_path_buf);
+        }
+    }
+
     /// Shows `tab` in the side panel and opens the panel when it is hidden (`1`–`4`, `gt`,
     /// `gT`). The keyboard stays with the pane that has it, as it does for `]`.
     pub fn show_inspector_tab(&mut self, tab: InspectorTab) {
         self.inspector_open = true;
-        self.inspector_tab = tab;
+        self.inspector_tab = tab.or_default_for(self.view());
     }
 
     /// Opens the inspector on the Assistant tab and focuses the question box.
@@ -1699,8 +1929,14 @@ impl AppState {
         self.select_file(&path);
     }
 
-    /// Expands `+20` lines of context around a hidden gap in the focused file.
+    /// Expands `+20` lines of context around a hidden gap in the focused file. Repo View
+    /// shows one text and has no gaps; it says so.
     pub fn expand_gap(&mut self, gap_index: usize) {
+        if self.view() == WorkspaceView::Repo {
+            self.status_message =
+                Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE.to_string());
+            return;
+        }
         // The gap is one of the diff in the pane, not of a file that is on its way.
         if !self.acts_on_shown_file() {
             return;
@@ -1711,18 +1947,29 @@ impl AppState {
         }
     }
 
-    /// Toggles full-file context expansion on the focused file.
+    /// Toggles full-file context expansion on the focused file. Repo View shows one text and
+    /// has no context; it says so.
     pub fn toggle_full_context(&mut self) {
+        if self.view() == WorkspaceView::Repo {
+            self.status_message =
+                Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE.to_string());
+            return;
+        }
         self.diff_opts.expand_all_context = !self.diff_opts.expand_all_context;
         if let Some(path) = self.selected_path.clone() {
             self.select_file(&path);
         }
     }
 
-    /// Toggles whitespace-ignore diffing.
+    /// Toggles whitespace-ignore diffing. Repo View reads its source again, so its gutter
+    /// marks the lines the options now call changed.
     pub fn toggle_whitespace(&mut self) {
         self.diff_opts.ignore_whitespace = !self.diff_opts.ignore_whitespace;
-        if let Some(path) = self.selected_path.clone() {
+        if self.view() == WorkspaceView::Repo {
+            if let Some(path) = self.source_view.as_ref().map(|view| view.path.clone()) {
+                self.open_repo_file(&path, true);
+            }
+        } else if let Some(path) = self.selected_path.clone() {
             self.select_file(&path);
         }
     }
@@ -1746,6 +1993,9 @@ impl AppState {
     /// the pane and the hunk it is in, either of which there may be none of. Without both the
     /// comment is on the file (on the branch, when no file is selected).
     pub fn open_composer_on(&mut self, anchor: Option<(DiffSide, u32)>, hunk: Option<usize>) {
+        if self.refuses_comment_in_repo_view() {
+            return;
+        }
         // The line and the hunk are of the file in the pane: while another one is on its way
         // they would anchor the comment in the wrong file.
         if self.selected_path.is_some() && !self.acts_on_shown_file() {
@@ -1780,6 +2030,17 @@ impl AppState {
         self.composer_snippet = snippet;
         self.composer_body = TextEdit::default();
         self.pending_focus = Some(COMPOSER_INPUT_KEY);
+    }
+
+    /// Whether a new comment is refused because Repo View writes no comments, changed file or
+    /// not, and says why. It comes before the review's own rule for a file it does not change.
+    pub(crate) fn refuses_comment_in_repo_view(&mut self) -> bool {
+        if self.view() != WorkspaceView::Repo {
+            return false;
+        }
+        self.status_message =
+            Some(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL.to_string());
+        true
     }
 
     /// Whether a new comment on the selected file is refused because the review does not
@@ -2023,8 +2284,28 @@ impl AppState {
         }
         self.nav_modifier_held = held;
         if held {
-            self.ensure_focused_identifiers();
+            if self.view() == WorkspaceView::Repo {
+                self.ensure_source_identifiers();
+            } else {
+                self.ensure_focused_identifiers();
+            }
         }
+    }
+
+    /// Lazily populates `source_identifiers` for the Source view of Repo View once on demand,
+    /// as [`Self::ensure_focused_identifiers`] does for the diff.
+    pub fn ensure_source_identifiers(&mut self) {
+        if !self.source_identifiers.is_empty() {
+            return;
+        }
+        let Some(source) = &self.source_view else {
+            return;
+        };
+        if source.blob.is_binary || source.blob.truncated {
+            return;
+        }
+        self.source_identifiers =
+            glintdiff_core::ast::extract_line_identifiers(&source.path, &source.blob.text);
     }
 
     /// Opens an arbitrary repo-relative `rel_path:line` in `$VISUAL` / `$EDITOR` (used by peek
@@ -2136,7 +2417,25 @@ impl AppState {
             line,
             scroll_offset: 0,
             side,
+            view: self.view(),
+            main_view_mode: self.main_view_mode,
+            rev: self.config.target.range_head().map(str::to_string),
         })
+    }
+
+    /// The document code navigation works on: the focused diff, or the source file in Repo
+    /// View.
+    pub fn nav_target(&self) -> Option<NavTarget> {
+        match self.view() {
+            WorkspaceView::Repo => self
+                .source_view
+                .clone()
+                .map(|view| NavTarget::Source(Box::new(view))),
+            WorkspaceView::Review => self
+                .focused
+                .clone()
+                .map(|view| NavTarget::Focused(Box::new(view))),
+        }
     }
 
     /// Whether the main pane shows the Source view of `path`.
@@ -2179,7 +2478,19 @@ impl AppState {
             return;
         };
         if let Some(prev) = self.jump_history.go_back(cur) {
-            self.navigate_to_target(prev.path, prev.line, prev.side, false, tx);
+            if prev.rev.as_deref() != self.config.target.range_head() {
+                self.status_message =
+                    Some("The review changed since that position was saved.".to_string());
+                return;
+            }
+            self.restore_workspace_view(prev.view);
+            if prev.main_view_mode == MainViewMode::Source {
+                self.open_repo_file(&prev.path, true);
+                self.active_diff_cursor = Some((prev.side, prev.line, None));
+                self.pending_scroll_key = Some(self.source_line_key(prev.line));
+            } else {
+                self.navigate_to_diff_target(prev.path, prev.line, prev.side, false, false, tx);
+            }
         } else {
             self.status_message = Some("Jump history: at oldest location".to_string());
         }
@@ -2191,7 +2502,19 @@ impl AppState {
             return;
         };
         if let Some(next) = self.jump_history.go_forward(cur) {
-            self.navigate_to_target(next.path, next.line, next.side, false, tx);
+            if next.rev.as_deref() != self.config.target.range_head() {
+                self.status_message =
+                    Some("The review changed since that position was saved.".to_string());
+                return;
+            }
+            self.restore_workspace_view(next.view);
+            if next.main_view_mode == MainViewMode::Source {
+                self.open_repo_file(&next.path, true);
+                self.active_diff_cursor = Some((next.side, next.line, None));
+                self.pending_scroll_key = Some(self.source_line_key(next.line));
+            } else {
+                self.navigate_to_diff_target(next.path, next.line, next.side, false, false, tx);
+            }
         } else {
             self.status_message = Some("Jump history: at newest location".to_string());
         }
@@ -2331,6 +2654,16 @@ impl AppState {
                     "Toggle Side Panel",
                     Some("i"),
                     PaletteAction::ToggleInspector,
+                ),
+                (
+                    "Switch to Repo View",
+                    Some("\\ / gv"),
+                    PaletteAction::SwitchWorkspaceView(WorkspaceView::Repo),
+                ),
+                (
+                    "Switch to Review View",
+                    Some("\\ / gv"),
+                    PaletteAction::SwitchWorkspaceView(WorkspaceView::Review),
                 ),
                 (
                     "Switch Worktree…",
@@ -2600,6 +2933,7 @@ impl AppState {
                 self.inspector_open = !self.inspector_open;
                 self.settle_focus();
             }
+            PaletteAction::SwitchWorkspaceView(view) => self.switch_workspace_view(view, None),
             PaletteAction::CycleTheme => self.cycle_theme(true),
             PaletteAction::OpenThemePicker => self.open_theme_picker(true),
             PaletteAction::SelectTheme(spec) => self.set_theme(spec, true),
@@ -3433,11 +3767,23 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         if (t == "t" || t == "T") && s.pending_g {
             s.end_g_chord();
             let tab = if t == "t" {
-                s.inspector_tab.next()
+                s.inspector_tab.next(s.view())
             } else {
-                s.inspector_tab.previous()
+                s.inspector_tab.previous(s.view())
             };
             s.show_inspector_tab(tab);
+            return true;
+        }
+        if t == "v" && s.pending_g {
+            s.end_g_chord();
+            let view = s.view().toggled();
+            s.switch_workspace_view(view, Some(tx));
+            return true;
+        }
+        if t == "\\" {
+            s.end_g_chord();
+            let view = s.view().toggled();
+            s.switch_workspace_view(view, Some(tx));
             return true;
         }
     }
@@ -3556,7 +3902,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "]" => {
-                s.inspector_tab = s.inspector_tab.next();
+                s.inspector_tab = s.inspector_tab.next(s.view());
                 true
             }
             "S" => {
@@ -3594,8 +3940,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "a" => {
-                let next = s.nav_scope.toggle();
-                s.set_nav_scope(next);
+                if s.view() == WorkspaceView::Review {
+                    let next = s.nav_scope.toggle();
+                    s.set_nav_scope(next);
+                }
                 true
             }
             "o" => {
@@ -3623,9 +3971,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.zoom_preview(ZoomStep::ActualSize, tx);
                 true
             }
-            // Elsewhere `1`–`4` pick a side panel tab.
+            // Elsewhere `1`–`4` pick a side panel tab, as many as the view shows.
             "1" | "2" | "3" | "4" => {
-                if let Some(tab) = InspectorTab::numbered(t) {
+                let ch = t.chars().next().unwrap_or('1');
+                if let Some(tab) = InspectorTab::numbered(s.view(), ch) {
                     s.show_inspector_tab(tab);
                 }
                 true
@@ -3652,6 +4001,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 if s.acts_on_cursor_row() {
                     s.fold_comments_at_cursor();
                 }
+                true
+            }
+            "D" => {
+                s.jump_to_review_from_repo(Some(tx));
                 true
             }
             "c" => {
@@ -3698,6 +4051,12 @@ pub fn diff_line_element_key(layout: DiffLayoutMode, side: DiffSide, line: u32) 
 /// scrolling by [`AppState::source_line_key`].
 pub fn source_line_element_key(line: u32) -> String {
     format!("source-line-{line}")
+}
+
+/// Key of the line number drawn in the row of [`source_line_element_key`]: every line number
+/// starts at the same x, marked or not.
+pub fn source_line_number_key(line: u32) -> String {
+    format!("source-number-{line}")
 }
 
 fn diff_contains_line(diff: &glintdiff_core::diff::FileDiff, side: DiffSide, target: u32) -> bool {
@@ -5011,6 +5370,8 @@ pub const SCENES: &[SceneDef] = &[
             s.active_diff_cursor = Some((DiffSide::New, lines.min(6), None));
         }
     }),
+    ("repo-view", |s| repo_view_scene(s, false)),
+    ("repo-view-preview", |s| repo_view_scene(s, true)),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
     // the file it shows and names the one it waits for. Last, because the state is held: the
     // scenes above expect a pane that shows the selected file.
@@ -5213,6 +5574,44 @@ fn symbols_scene(s: &mut AppState, scene: SymbolsScene) {
     }
 }
 
+/// A scene of Repo View: the repository tree beside a source file, with the side panel on AST
+/// Symbols. The preview scene shows a Markdown file rendered in place of its text.
+fn repo_view_scene(s: &mut AppState, preview: bool) {
+    s.switch_workspace_view(WorkspaceView::Repo, None);
+    s.ensure_repo_files_loaded();
+    let path = if preview {
+        s.repo_files
+            .iter()
+            .find(|path| path.ends_with(".md"))
+            .cloned()
+            .or_else(|| s.repo_files.first().cloned())
+    } else {
+        s.entries
+            .iter()
+            .map(|entry| entry.stat.path.clone())
+            .find(|path| path.ends_with(".rs"))
+            .or_else(|| s.repo_files.first().cloned())
+    };
+    if let Some(path) = path {
+        s.open_repo_file(&path, true);
+        // Start on the first line the gutter marks, so the scene shows it.
+        if let Some(first) = s
+            .source_gutter
+            .as_ref()
+            .and_then(|gutter| gutter.lines.iter().position(|line| line.is_marked()))
+        {
+            s.active_diff_cursor = Some((DiffSide::New, first as u32 + 1, None));
+            s.pending_scroll_key = Some(s.source_line_key(first as u32 + 1));
+        }
+    }
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::AstSymbols;
+    s.focus = FocusPane::Diff;
+    if preview {
+        s.toggle_preview();
+    }
+}
+
 /// The application's `poll` hook: takes what background threads have finished since the last
 /// frame. Rune runs it at the start of a frame and again after the handlers of that frame.
 pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
@@ -5248,6 +5647,13 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
     changed |= s.clear_left_selection(tx);
+    if let Some(index) = s.pending_nav_scroll.take() {
+        let rows = s.nav_rows();
+        if index < rows.len() {
+            tx.scroll_into_view(rows.key(index, &s.entries));
+            changed = true;
+        }
+    }
     if let Some(key) = s.pending_focus.take() {
         tx.focus_when_shown(key, false);
         changed = true;

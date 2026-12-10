@@ -327,6 +327,12 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     let mut gui = open_gui(args, &mut rec)?;
     rec.memory("after_open");
 
+    // Review ↔ Repo: the source view of the repository tree and back.
+    gui.text_key(&mut rec, "switch_to_repo_view", "\\");
+    gui.frames(&mut rec, "repo_view_first_file", 30);
+    gui.text_key(&mut rec, "switch_to_review_view", "\\");
+    rec.memory("after_repo_round_trip");
+
     // Frame time of the first file in both layouts.
     gui.frames(&mut rec, "split_first_file", 60);
     gui.text_key(&mut rec, "toggle_layout_first_file", "s");

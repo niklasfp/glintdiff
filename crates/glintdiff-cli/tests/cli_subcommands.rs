@@ -1651,6 +1651,43 @@ fn queue_reads_its_switches_before_any_repository_inside_one_or_not() {
     }
 }
 
+#[test]
+fn view_opens_an_interactive_app_and_no_subcommand_takes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_glintdiff");
+    for command in ["summary", "mcp"] {
+        let out = Command::new(bin)
+            .args(["--view", "repo", command])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{command}: {stderr}");
+        assert!(
+            stderr.contains(
+                "error: '--view <VIEW>' can only be used when the terminal app opens: this \
+                 command is not one"
+            ),
+            "{command}: {stderr}"
+        );
+        assert!(out.stdout.is_empty());
+    }
+
+    // The queue refuses it too, before it looks at any repository.
+    let out = Command::new(bin)
+        .args(["queue", "--view", "repo"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("unexpected argument '--view' found")
+            || stderr.contains("'queue' cannot be used with '--view <VIEW>'"),
+        "{stderr}"
+    );
+}
+
 /// The shared switches, parsed by the real clap definition, as the binaries do.
 #[derive(clap::Parser)]
 struct SharedReview {

@@ -31,6 +31,8 @@ pub enum Hit {
     Tab(InspectorTab),
     /// A row of the file navigator: its index in `nav_rows`.
     NavRow(usize),
+    /// A line's gutter mark in Repo View's Source: the row the line is in and the line.
+    Gutter { row: usize, line: u32 },
     /// A row of the main pane: its index in `diff_rows`.
     DiffRow(usize),
     /// A selectable row of the side panel's tab: the cursor position it stands for (a symbol
@@ -79,6 +81,8 @@ pub enum Action {
     ToggleFiles,
     /// `i`, from the header.
     ToggleSidePanel,
+    /// A click on the header's `[Review | Repo]` switcher or its dirty summary.
+    SetWorkspaceView(crate::state::WorkspaceView),
     /// `gw`, from the header's worktree badge: the Worktree Switcher.
     OpenWorktrees,
     /// "Discard and switch" in the question before a switch of review.
@@ -100,6 +104,7 @@ impl Action {
             Self::Reload => Msg::RequestReload,
             Self::ToggleFiles => Msg::ToggleNavPane,
             Self::ToggleSidePanel => Msg::ToggleInspector,
+            Self::SetWorkspaceView(view) => Msg::SetWorkspaceView(view),
             Self::OpenWorktrees => Msg::OpenWorktreeSwitcher,
             Self::DiscardSwitch => Msg::DiscardReviewSwitch,
             Self::QueueRefresh => Msg::Queue(crate::queue_view::QueueMsg::Refresh),
@@ -286,6 +291,10 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
             if gap {
                 effects.extend(crate::state::update(model, Msg::SelectOrActivate));
             }
+        }
+        Hit::Gutter { row, .. } => {
+            model.diff_cursor = row;
+            effects.extend(crate::state::update(model, Msg::OpenReviewAtLine));
         }
         Hit::SideRow(index) => {
             let selected = if model.inspector_tab == InspectorTab::AstSymbols {
