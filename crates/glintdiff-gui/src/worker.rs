@@ -25,6 +25,7 @@ use glintdiff_core::stats_fill::{
 use glintdiff_core::store::{DiffSide, ReviewComment};
 use glintdiff_core::whole_files::WholeFiles;
 use glintdiff_core::worker::{self, WorkerFrontend, WorkerNotify, WorkerRecvError, WorkerTask};
+use glintdiff_core::workspace_view::WorkspaceView;
 use rune::Tx;
 use rune_kit::syntax::Highlight;
 
@@ -128,6 +129,9 @@ struct PendingJump {
     /// view: a comment and a pull request thread are shown there only. A Source view that
     /// arrives in its place ends the jump.
     in_diff: bool,
+    /// The view handoff: when the line is outside the diff, move to the nearest changed line
+    /// instead of expanding the whole file.
+    nearest: bool,
 }
 
 /// The worker and everything that is on its way to or from it.
@@ -714,6 +718,15 @@ impl AppState {
                 path: load.path.clone(),
                 target,
                 allow_large,
+                gutter: (self.view() == WorkspaceView::Repo)
+                    .then(|| {
+                        self.entries
+                            .iter()
+                            .find(|entry| entry.stat.path == load.path)
+                            .map(|entry| Box::new(entry.stat.clone()))
+                    })
+                    .flatten(),
+                diff_opts: self.diff_opts.clone(),
             },
         };
         self.background.load = Some(load);
@@ -750,7 +763,30 @@ impl AppState {
     /// Opens any repository file (changed or unchanged). Changed files default to `Diff` view
     /// unless `prefer_source` is true; unchanged files always open in read-only `Source` view.
     pub fn open_repo_file(&mut self, path: &str, prefer_source: bool) {
-        let is_changed = self.entries.iter().any(|e| e.stat.path == path);
+        // Repo View always shows the one text of a file, changed or not.
+        let prefer_source = prefer_source || self.view() == WorkspaceView::Repo;
+        let changed = self.entries.iter().find(|e| e.stat.path == path);
+        if self.view() == WorkspaceView::Repo {
+            if changed.is_some_and(|e| e.stat.kind == glintdiff_core::git::FileChangeKind::Deleted)
+            {
+                self.status_message = Some(format!(
+                    "{path} was deleted in this review: open it in Review View to see the change."
+                ));
+                return;
+            }
+            if let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.stat.old_path.as_deref() == Some(path))
+            {
+                self.status_message = Some(format!(
+                    "{path} was renamed in this review: {} is the file now.",
+                    entry.stat.path
+                ));
+                return;
+            }
+        }
+        let is_changed = changed.is_some();
         if is_changed && !prefer_source {
             self.select_file(path);
             return;
@@ -804,8 +840,10 @@ impl AppState {
         if !self.has_worker() {
             return;
         }
-        self.inspector_open = true;
-        self.inspector_tab = InspectorTab::PrAndIssues;
+        if self.view() == WorkspaceView::Review {
+            self.inspector_open = true;
+            self.show_inspector_tab(InspectorTab::PrAndIssues);
+        }
         if self.background.syncing {
             return;
         }
@@ -874,21 +912,31 @@ impl AppState {
         peek_only: bool,
         tx: Option<&mut Tx>,
     ) {
-        if !self.has_worker() || self.focused.is_none() {
+        if !self.has_worker() {
             return;
         }
         if !self.acts_on_shown_file() {
             return;
         }
-        // The worker reads the identifier from the diff in `focused`, which the Source view
-        // of a file outside the change set does not show: the line would be one of another
-        // file.
-        if self.focused.as_ref().map(|f| f.stat.path.as_str()) != self.selected_path.as_deref() {
+        // A source file of Repo View resolves against its one text; a diff against its focused
+        // file, which must be the file in the pane.
+        let in_repo = self.view() == WorkspaceView::Repo;
+        if in_repo {
+            if self.source_view.as_ref().map(|view| view.path.as_str())
+                != self.selected_path.as_deref()
+            {
+                self.status_message =
+                    Some("Go to definition starts from the file in the pane.".to_string());
+                return;
+            }
+        } else if self.focused.as_ref().map(|f| f.stat.path.as_str())
+            != self.selected_path.as_deref()
+        {
             self.status_message =
                 Some("Go to definition starts from a file this review changes.".to_string());
             return;
         }
-        let Some(focused) = self.focused.clone() else {
+        let Some(document) = self.nav_target() else {
             return;
         };
         self.background.nav_seq += 1;
@@ -897,7 +945,7 @@ impl AppState {
         let target = self.config.target.clone();
         self.send_worker(WorkerReq::ResolveDefinition {
             seq,
-            focused: Box::new(focused),
+            document,
             changed_stats,
             target,
             line,
@@ -913,7 +961,7 @@ impl AppState {
         if !self.has_worker() || self.reload_blocks_navigation() {
             return;
         }
-        let Some(focused) = self.focused.clone() else {
+        let Some(document) = self.nav_target() else {
             return;
         };
         self.background.nav_seq += 1;
@@ -921,7 +969,7 @@ impl AppState {
         let target_mode = self.config.target.clone();
         self.send_worker(WorkerReq::LoadPeekSnippet {
             seq,
-            focused: Box::new(focused),
+            document,
             target_mode,
             definition: Box::new(target.clone()),
         });
@@ -970,6 +1018,31 @@ impl AppState {
             comment: None,
             thread: None,
             in_diff: false,
+            nearest: false,
+        };
+        self.start_jump(jump, record_history, tx);
+    }
+
+    /// A jump that opens a changed file as its diff, also when its Source view is on screen.
+    /// `nearest` is for the Review ↔ Repo handoff, which lands on the nearest line the diff
+    /// shows; a jump history position keeps its exact line and expands context when it has to.
+    pub(crate) fn navigate_to_diff_target(
+        &mut self,
+        path: String,
+        line: u32,
+        side: DiffSide,
+        record_history: bool,
+        nearest: bool,
+        tx: Option<&mut Tx>,
+    ) {
+        let jump = PendingJump {
+            path,
+            line,
+            side,
+            comment: None,
+            thread: None,
+            in_diff: true,
+            nearest,
         };
         self.start_jump(jump, record_history, tx);
     }
@@ -987,6 +1060,7 @@ impl AppState {
             comment: Some(id),
             thread: None,
             in_diff: true,
+            nearest: false,
         };
         self.start_jump(jump, true, tx);
     }
@@ -1002,6 +1076,7 @@ impl AppState {
             comment: None,
             thread: Some(id),
             in_diff: true,
+            nearest: false,
         };
         self.start_jump(jump, true, tx);
     }
@@ -1013,6 +1088,19 @@ impl AppState {
         self.background.jump = None;
         let side = jump.side;
         let path = jump.path.as_str();
+
+        // Repo View reads one text: a definition opens its file there, at the line, changed or
+        // not. Nothing switches to a diff.
+        if self.view() == WorkspaceView::Repo {
+            if self.source_view_shows(path) {
+                self.finish_source_jump(&jump);
+            } else {
+                self.background.jump = Some(jump.clone());
+                self.open_repo_file(path, true);
+            }
+            self.flush_pending_scroll(tx);
+            return;
+        }
 
         let is_changed = self.entries.iter().any(|e| e.stat.path == path);
         // A comment or a thread is shown in the diff of its file, never in the Source view.
@@ -1152,6 +1240,24 @@ impl AppState {
             .focused
             .as_ref()
             .is_some_and(|f| crate::diff_contains_line(&f.diff, jump.side, jump.line));
+        if jump.nearest
+            && !line_visible
+            && let Some(focused) = &self.focused
+            && let Some(line) = nearest_changed_line(&focused.diff, jump.line)
+        {
+            jump.line = line;
+            jump.side = DiffSide::New;
+        }
+        let line_visible = self
+            .focused
+            .as_ref()
+            .is_some_and(|f| crate::diff_contains_line(&f.diff, jump.side, jump.line));
+        if jump.nearest && !line_visible {
+            self.status_message = Some(comment_location::missing_line_message(
+                &jump.path, jump.side, jump.line,
+            ));
+            return;
+        }
         if !line_visible && !self.diff_opts.expand_all_context {
             self.diff_opts.expand_all_context = true;
             let path = jump.path.clone();
@@ -1342,12 +1448,17 @@ impl AppState {
                 match pending {
                     Some(pending) => self.finish_reload(pending),
                     // The first list of this start: its first file is opened.
-                    None if first_list => {
+                    None if first_list && self.view() == WorkspaceView::Review => {
                         if let Some(first_path) = self.first_visible_path() {
                             self.select_file(&first_path);
                         }
                     }
                     None => {}
+                }
+                if self.view() == WorkspaceView::Repo {
+                    // Repo View never shows the first changed file as a diff, and the listing
+                    // is asked for once the reload that was on its way has finished.
+                    self.ensure_repo_files_loaded();
                 }
                 // The stats the list came without, after the file: the rows in view first.
                 self.request_stats(FIRST_STATS_BATCH);
@@ -1426,11 +1537,22 @@ impl AppState {
                 seq,
                 source,
                 syntax,
+                gutter,
             } => {
                 let Some(load) = self.take_load(seq) else {
                     return;
                 };
                 self.source_highlights = syntax;
+                self.source_gutter = gutter.map(|gutter| *gutter);
+                self.file_info = glintdiff_core::workspace_view::file_info_rows(
+                    &source,
+                    self.entries
+                        .iter()
+                        .find(|entry| entry.stat.path == source.path)
+                        .map(|entry| &entry.stat),
+                );
+                // Parsed lazily, only while `⌘` is held or the code's menu opens.
+                self.source_identifiers = Vec::new();
                 let same_file = self.main_view_mode == MainViewMode::Source
                     && self.source_view.as_ref().map(|sv| sv.path.as_str())
                         == Some(source.path.as_str());
@@ -1439,6 +1561,10 @@ impl AppState {
                     self.main_rows_changed();
                 } else {
                     self.main_file_changed();
+                }
+                // `⌘`/`Ctrl`+click keeps working on the file that just arrived.
+                if self.nav_modifier_held && self.view() == WorkspaceView::Repo {
+                    self.ensure_source_identifiers();
                 }
                 self.main_view_mode = MainViewMode::Source;
                 self.active_diff_cursor = self.source_cursor_after_load(
@@ -1449,17 +1575,25 @@ impl AppState {
                 self.sync_preview_after_load(load.preview_kept);
                 self.continue_jump_after_load(&load.path);
             }
-            WorkerResp::RepoFilesLoaded { files } => {
+            WorkerResp::RepoFilesLoaded { files, truncated } => {
                 if self.background.reload.is_some() {
                     // Listed for the review that is being left: asked for again when the
                     // reload is answered.
                     return;
                 }
                 self.repo_files = files;
+                self.repo_files_truncated = truncated;
+                if let Some(notice) = glintdiff_core::workspace_view::repo_files_notice(
+                    truncated,
+                    glintdiff_core::git::MAX_REPO_FILES,
+                ) {
+                    self.status_message = Some(notice);
+                }
                 self.nav_rows_changed();
                 self.repo_files_loaded = true;
                 self.background.repo_files_requested = false;
                 self.repo_files_arrived();
+                self.resolve_repo_handoff(None);
             }
             WorkerResp::ExternalSynced { report } => {
                 self.background.syncing = false;
@@ -1532,7 +1666,9 @@ impl AppState {
                     });
                 } else if matches.len() == 1 {
                     let target = matches.remove(0);
-                    if !(peek_only || !target.is_changed_file) {
+                    if !(peek_only
+                        || (self.view() != WorkspaceView::Repo && !target.is_changed_file))
+                    {
                         self.navigate_to_target(target.path, target.line, target.side, true, None);
                     } else if let Some(snippet) = initial_snippet {
                         self.show_peek_snippet(*snippet);
@@ -1764,4 +1900,20 @@ impl AppState {
         self.request_reload(AfterReload::Restore);
         self.status_message = Some(status);
     }
+}
+
+/// The changed line nearest to `line` in `diff`, for the Review ↔ Repo handoff. Changed lines
+/// come first; a diff with only context lines falls back to any line it shows.
+fn nearest_changed_line(diff: &glintdiff_core::diff::FileDiff, line: u32) -> Option<u32> {
+    let nearest = |changed_only: bool| {
+        diff.hunks
+            .iter()
+            .flat_map(|hunk| hunk.lines.iter())
+            .filter(|line| {
+                !changed_only || line.kind != glintdiff_core::diff::DiffLineKind::Context
+            })
+            .filter_map(|line| line.new_line)
+            .min_by_key(|candidate| candidate.abs_diff(line))
+    };
+    nearest(true).or_else(|| nearest(false))
 }

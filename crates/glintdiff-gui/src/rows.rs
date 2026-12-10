@@ -27,6 +27,7 @@ use glintdiff_core::git::{FlatTreeRow, flatten_directory_tree};
 use glintdiff_core::providers::PrReviewThread;
 use glintdiff_core::review_threads::{PlacedThread, ThreadPlace};
 use glintdiff_core::store::{AnchorKind, DerivedStatus, DiffSide, ReviewComment};
+use glintdiff_core::workspace_view::{TreeBadge, WorkspaceView};
 use glintdiff_core::{FocusedFileView, ReviewedFileEntry};
 
 use crate::{
@@ -707,10 +708,11 @@ pub enum NavRow {
     /// A changed file in a list that is not a tree. `entry` indexes `AppState::entries`.
     Entry { entry: usize },
     /// A folder or a file of the directory tree; `entry` is the changed file a file row is,
-    /// if it is one.
+    /// if it is one, and `badge` its change badge.
     Tree {
         row: FlatTreeRow,
         entry: Option<usize>,
+        badge: Option<TreeBadge>,
     },
 }
 
@@ -718,6 +720,7 @@ pub enum NavRow {
 pub struct NavInputs<'a> {
     pub entries: &'a [ReviewedFileEntry],
     pub repo_files: &'a [String],
+    pub view: WorkspaceView,
     pub scope: NavScope,
     pub mode: NavViewMode,
     pub filter: NavFilter,
@@ -759,25 +762,48 @@ impl NavRows {
 
         if inputs.scope == NavScope::AllFiles || inputs.mode == NavViewMode::DirectoryTree {
             let changed: HashSet<&str> = entries.iter().map(|e| e.stat.path.as_str()).collect();
-            let paths: Vec<&str> = match inputs.scope {
-                NavScope::AllFiles => inputs.repo_files.iter().map(String::as_str).collect(),
-                NavScope::Changed => shown.iter().map(|&i| path(i)).collect(),
-            };
             let by_path: HashMap<&str, usize> = entries
                 .iter()
                 .enumerate()
                 .map(|(i, e)| (e.stat.path.as_str(), i))
                 .collect();
-            let rows = flatten_directory_tree(&paths, inputs.collapsed_dirs, &changed, true)
-                .into_iter()
-                .map(|row| {
-                    let entry = match &row {
-                        FlatTreeRow::File { path, .. } => by_path.get(path.as_str()).copied(),
-                        FlatTreeRow::Dir { .. } => None,
-                    };
-                    NavRow::Tree { row, entry }
-                })
-                .collect();
+            let (paths, badges_owned) = match inputs.scope {
+                NavScope::AllFiles if inputs.view == WorkspaceView::Repo => {
+                    // Deleted and renamed-away paths stay in the tree so their badges show.
+                    let tree =
+                        glintdiff_core::workspace_view::RepoTree::build(inputs.repo_files, entries);
+                    (tree.paths, Some(tree.badges))
+                }
+                NavScope::AllFiles => (inputs.repo_files.to_vec(), None),
+                NavScope::Changed => (shown.iter().map(|&i| path(i).to_string()).collect(), None),
+            };
+            let badge_of = |path: &str| {
+                badges_owned
+                    .as_ref()
+                    .and_then(|badges| badges.get(path).copied())
+                    .or_else(|| {
+                        by_path
+                            .get(path)
+                            .map(|&index| TreeBadge::of_review(&entries[index].stat))
+                    })
+            };
+            let rows = flatten_directory_tree(
+                &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+                inputs.collapsed_dirs,
+                &changed,
+                true,
+            )
+            .into_iter()
+            .map(|row| {
+                let (entry, badge) = match &row {
+                    FlatTreeRow::File { path, .. } => {
+                        (by_path.get(path.as_str()).copied(), badge_of(path))
+                    }
+                    FlatTreeRow::Dir { .. } => (None, None),
+                };
+                NavRow::Tree { row, entry, badge }
+            })
+            .collect();
             return Self { rows };
         }
 
@@ -1007,6 +1033,7 @@ impl<K: PartialEq, T: std::fmt::Debug> Slot<K, T> {
 
 type NavKey = (
     u64,
+    WorkspaceView,
     NavScope,
     NavViewMode,
     NavFilter,
@@ -1274,6 +1301,7 @@ impl AppState {
         buckets.sort_unstable();
         let key = (
             self.rows.nav_rev,
+            self.view(),
             self.nav_scope,
             self.nav_mode,
             self.nav_filter,
@@ -1287,6 +1315,7 @@ impl AppState {
                 NavRows::build(&NavInputs {
                     entries: &self.entries,
                     repo_files: &self.repo_files,
+                    view: self.view(),
                     scope: self.nav_scope,
                     mode: self.nav_mode,
                     filter: self.nav_filter,
@@ -1355,13 +1384,7 @@ impl AppState {
                 Some(NavRow::Tree {
                     entry: Some(entry), ..
                 }) => self.entries.get(*entry).map(|e| e.stat.path.as_str()),
-                // A file of the tree that is not changed: its path is the tree row's own.
-                Some(NavRow::Tree {
-                    row: FlatTreeRow::File { file_index, .. },
-                    entry: None,
-                }) if self.nav_scope == NavScope::AllFiles => {
-                    self.repo_files.get(*file_index).map(String::as_str)
-                }
+                // A file of the tree the review does not change has no stats to ask for.
                 _ => None,
             };
             paths.extend(path);
@@ -2117,6 +2140,7 @@ mod tests {
             NavRows::build(&NavInputs {
                 entries: &self.entries,
                 repo_files: &self.repo_files,
+                view: WorkspaceView::Review,
                 scope: self.scope,
                 mode: self.mode,
                 filter: self.filter,
@@ -2242,6 +2266,7 @@ mod tests {
                 NavRow::Tree {
                     row: FlatTreeRow::File { .. },
                     entry,
+                    ..
                 } => Some(*entry),
                 _ => None,
             })
@@ -2265,6 +2290,7 @@ mod tests {
                 NavRow::Tree {
                     row: FlatTreeRow::File { path: p, .. },
                     entry,
+                    ..
                 } if p == path => Some(*entry),
                 _ => None,
             })

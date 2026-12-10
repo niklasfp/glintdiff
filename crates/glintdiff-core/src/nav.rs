@@ -18,6 +18,58 @@ use crate::git::{
     DiffTarget, FileChangeStat, GitRepository, RepoContext, RepoFileEntry, is_binary_bytes,
 };
 use crate::store::DiffSide;
+use crate::workspace_view::{MainViewMode, WorkspaceView};
+use crate::{FocusedFileView, SourceFileView};
+
+/// The document a navigation query starts from.
+///
+/// A diff shows two sides of a file, and a definition may be on either. The Source view of a
+/// repository file shows one text, which is the new side for both: a symbol there resolves
+/// against the file the reviewer is reading.
+#[derive(Clone, Copy)]
+pub enum NavSource<'a> {
+    Focused(&'a FocusedFileView),
+    Source(&'a SourceFileView),
+}
+
+impl<'a> NavSource<'a> {
+    /// The path the query is in.
+    pub fn path(&self) -> &'a str {
+        match self {
+            Self::Focused(view) => &view.stat.path,
+            Self::Source(view) => &view.path,
+        }
+    }
+
+    /// The text of the old side.
+    pub fn old_text(&self) -> &'a str {
+        match self {
+            Self::Focused(view) => &view.blobs.old_text,
+            Self::Source(view) => &view.blob.text,
+        }
+    }
+
+    /// The text of the new side.
+    pub fn new_text(&self) -> &'a str {
+        match self {
+            Self::Focused(view) => &view.blobs.new_text,
+            Self::Source(view) => &view.blob.text,
+        }
+    }
+
+    /// Whether both sides are the one text (a Source view).
+    pub fn is_source(&self) -> bool {
+        matches!(self, Self::Source(_))
+    }
+
+    /// The text of `side`.
+    pub fn text(&self, side: DiffSide) -> &'a str {
+        match side {
+            DiffSide::Old => self.old_text(),
+            DiffSide::New => self.new_text(),
+        }
+    }
+}
 
 /// Maximum number of parsed files kept in the in-memory blob-OID symbol cache.
 const MAX_CACHED_SYMBOL_FILES: usize = 2_048;
@@ -886,13 +938,23 @@ fn sort_and_truncate_matches(matches: &mut Vec<DefinitionMatch>) {
 }
 
 /// One saved reading position in the `Ctrl-o` / `Ctrl-i` navigation jump history.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JumpLocation {
     pub path: String,
     /// 1-based line number.
     pub line: u32,
     pub scroll_offset: usize,
     pub side: DiffSide,
+    /// The view the position is in: a jump may cross Review ↔ Repo.
+    #[serde(default)]
+    pub view: WorkspaceView,
+    /// The main pane's mode at the position.
+    #[serde(default)]
+    pub main_view_mode: MainViewMode,
+    /// The head revision the review is of, when the position belongs to a range rather than
+    /// the checked-out branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
 }
 
 /// Bounded browser/Vim-style jump history stack (`Ctrl-o` back, `Ctrl-i` forward).
@@ -921,7 +983,12 @@ impl JumpHistory {
     /// Records `current` before jumping to a new destination (clears the forward stack).
     pub fn push(&mut self, current: JumpLocation) {
         if self.back.last().is_some_and(|last| {
-            last.path == current.path && last.line == current.line && last.side == current.side
+            last.path == current.path
+                && last.line == current.line
+                && last.side == current.side
+                && last.view == current.view
+                && last.main_view_mode == current.main_view_mode
+                && last.rev == current.rev
         }) {
             return;
         }
@@ -1054,7 +1121,13 @@ mod tests {
 
         // 1. Same-file `self.finish(total)` on line 10 resolves directly to `App::finish` (line 13).
         let (q, defs) = ws
-            .resolve_definitions(&focused, &stats, 10, None, DiffSide::New)
+            .resolve_definitions(
+                crate::nav::NavSource::Focused(&focused),
+                &stats,
+                10,
+                None,
+                DiffSide::New,
+            )
             .unwrap();
         assert_eq!(q.unwrap().identifier.name, "finish");
         assert_eq!(defs[0].path, "src/app.rs");
@@ -1064,7 +1137,13 @@ mod tests {
 
         // 2. Changed-file `calc_tax(100)` on line 8 resolves to `src/billing.rs:2`.
         let (_q, defs) = ws
-            .resolve_definitions(&focused, &stats, 8, None, DiffSide::New)
+            .resolve_definitions(
+                crate::nav::NavSource::Focused(&focused),
+                &stats,
+                8,
+                None,
+                DiffSide::New,
+            )
             .unwrap();
         assert_eq!(defs[0].path, "src/billing.rs");
         assert_eq!(defs[0].line, 2);
@@ -1073,7 +1152,13 @@ mod tests {
 
         // 3. Unchanged-file `format_cents(n)` on line 14 resolves to `src/utils.rs:2` + peek works.
         let (_q, defs) = ws
-            .resolve_definitions(&focused, &stats, 14, None, DiffSide::New)
+            .resolve_definitions(
+                crate::nav::NavSource::Focused(&focused),
+                &stats,
+                14,
+                None,
+                DiffSide::New,
+            )
             .unwrap();
         assert_eq!(defs[0].path, "src/utils.rs");
         assert_eq!(defs[0].line, 2);
@@ -1082,7 +1167,9 @@ mod tests {
             defs[0].doc_comment.as_deref(),
             Some("Formats currency in cents.")
         );
-        let peek = ws.load_peek_snippet(&focused, &defs[0], 2, 4).unwrap();
+        let peek = ws
+            .load_peek_snippet(crate::nav::NavSource::Focused(&focused), &defs[0], 2, 4)
+            .unwrap();
         assert_eq!(peek.path, "src/utils.rs");
         assert_eq!(peek.target_line, 2);
         assert!(peek.lines.iter().any(|l| l.contains("pub fn format_cents")));
@@ -1090,7 +1177,13 @@ mod tests {
 
         // 4. Ambiguous `w.render()` on line 9 returns both WidgetA and WidgetB matches.
         let (_q, defs) = ws
-            .resolve_definitions(&focused, &stats, 9, None, DiffSide::New)
+            .resolve_definitions(
+                crate::nav::NavSource::Focused(&focused),
+                &stats,
+                9,
+                None,
+                DiffSide::New,
+            )
             .unwrap();
         assert!(defs.len() >= 2);
         assert!(defs.iter().any(|d| d.path == "src/widget_a.rs"));
@@ -1165,18 +1258,21 @@ mod tests {
             line: 10,
             scroll_offset: 5,
             side: DiffSide::New,
+            ..Default::default()
         };
         let b = JumpLocation {
             path: "src/b.rs".into(),
             line: 20,
             scroll_offset: 12,
             side: DiffSide::New,
+            ..Default::default()
         };
         let c = JumpLocation {
             path: "src/c.rs".into(),
             line: 30,
             scroll_offset: 25,
             side: DiffSide::Old,
+            ..Default::default()
         };
 
         hist.push(a.clone());

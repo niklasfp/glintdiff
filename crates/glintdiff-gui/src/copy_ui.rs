@@ -311,7 +311,12 @@ fn go_to_definition_title() -> String {
 /// that has been replaced since it was drawn is reported in the status line (an action does,
 /// opening the menu does not).
 fn prepare_code_nav(s: &mut AppState, line: CodeLine, warn: bool) -> bool {
-    if s.focused.as_ref().map(|f| f.stat.path.as_str()) != s.selected_path.as_deref() {
+    let in_repo = s.view() == crate::WorkspaceView::Repo;
+    if in_repo {
+        if s.source_view.as_ref().map(|view| view.path.as_str()) != s.selected_path.as_deref() {
+            return false;
+        }
+    } else if s.focused.as_ref().map(|f| f.stat.path.as_str()) != s.selected_path.as_deref() {
         return false;
     }
     let current = if warn {
@@ -324,10 +329,25 @@ fn prepare_code_nav(s: &mut AppState, line: CodeLine, warn: bool) -> bool {
     }
     // The identifiers are read the first time they are needed, as holding the navigation
     // modifier does; they are not kept for every frame the rows are drawn.
-    s.ensure_focused_identifiers();
-    let identifiers = match (s.main_view_mode, line.side) {
-        (MainViewMode::Diff, DiffSide::Old) => &s.old_identifiers,
-        _ => &s.new_identifiers,
+    if in_repo {
+        if s.source_identifiers.is_empty()
+            && let Some(source) = &s.source_view
+            && !source.blob.is_binary
+            && !source.blob.truncated
+        {
+            s.source_identifiers =
+                glintdiff_core::ast::extract_line_identifiers(&source.path, &source.blob.text);
+        }
+    } else {
+        s.ensure_focused_identifiers();
+    }
+    let identifiers = if in_repo {
+        &s.source_identifiers
+    } else {
+        match (s.main_view_mode, line.side) {
+            (MainViewMode::Diff, DiffSide::Old) => &s.old_identifiers,
+            _ => &s.new_identifiers,
+        }
     };
     identifiers
         .get(line.line.saturating_sub(1) as usize)

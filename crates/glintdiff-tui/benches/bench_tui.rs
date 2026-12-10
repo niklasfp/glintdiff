@@ -36,7 +36,7 @@ use glintdiff_tui::theme::detect_terminal_dark;
 use glintdiff_tui::worker::{ImagePrepared, WorkerHandle, WorkerReq, WorkerResp};
 use glintdiff_tui::{
     AppModel, ColorSupport, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, Msg, NavRow,
-    NavViewMode, Overlay, render, update,
+    NavViewMode, Overlay, WorkspaceView, render, update,
 };
 
 /// Terminal size every scenario renders at: wide enough for the side-by-side layout.
@@ -239,15 +239,19 @@ fn worker_msg(resp: WorkerResp) -> Msg {
         WorkerResp::StatsCompleted { seq, stats, error } => {
             Msg::WorkerStatsCompleted { seq, stats, error }
         }
-        WorkerResp::RepoFilesLoaded { files } => Msg::WorkerRepoFilesLoaded(files),
+        WorkerResp::RepoFilesLoaded { files, truncated } => {
+            Msg::WorkerRepoFilesLoaded { files, truncated }
+        }
         WorkerResp::SourceLoaded {
             seq,
             source,
             syntax,
+            gutter,
         } => Msg::WorkerSourceLoaded {
             seq,
             source,
             syntax,
+            gutter,
         },
         WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
         WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
@@ -338,9 +342,19 @@ impl App {
                 }
                 Effect::RequestLoadSource { path, allow_large } => Some(WorkerReq::LoadSource {
                     seq: self.model.file_seq,
+                    gutter: if self.model.view() == WorkspaceView::Repo {
+                        self.model
+                            .entries
+                            .iter()
+                            .find(|entry| entry.stat.path == path)
+                            .map(|entry| Box::new(entry.stat.clone()))
+                    } else {
+                        None
+                    },
                     path,
                     target: self.model.target.clone(),
                     allow_large,
+                    diff_opts: self.model.diff_opts.clone(),
                 }),
                 Effect::RequestLoadFile { stat, allow_large } => Some(WorkerReq::LoadFile {
                     seq: self.model.file_seq,
@@ -357,11 +371,10 @@ impl App {
                     peek_only,
                 } => self
                     .model
-                    .focused
-                    .clone()
-                    .map(|focused| WorkerReq::ResolveDefinition {
+                    .nav_target()
+                    .map(|document| WorkerReq::ResolveDefinition {
                         seq,
-                        focused: Box::new(focused),
+                        document,
                         changed_stats: self.model.entries.iter().map(|e| e.stat.clone()).collect(),
                         target: self.model.target.clone(),
                         line,
@@ -371,11 +384,10 @@ impl App {
                     }),
                 Effect::LoadPeekSnippet { seq, target } => {
                     self.model
-                        .focused
-                        .clone()
-                        .map(|focused| WorkerReq::LoadPeekSnippet {
+                        .nav_target()
+                        .map(|document| WorkerReq::LoadPeekSnippet {
                             seq,
-                            focused: Box::new(focused),
+                            document,
                             target_mode: self.model.target.clone(),
                             definition: target,
                         })
@@ -538,6 +550,13 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     let mut app = open_app(args, &mut rec)?;
     app.settle(&mut rec)?;
     rec.memory("after_open");
+
+    // Review ↔ Repo: the source view of the repository tree and back.
+    app.input(&mut rec, "switch_to_repo_view", Msg::ToggleWorkspaceView)?;
+    app.settle(&mut rec)?;
+    rec.memory("repo_view_first_file");
+    app.input(&mut rec, "switch_to_review_view", Msg::ToggleWorkspaceView)?;
+    app.settle(&mut rec)?;
 
     // Frame time of the first file in both layouts.
     app.set_layout(DiffLayoutPref::SideBySide);

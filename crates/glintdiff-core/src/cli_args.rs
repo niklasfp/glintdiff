@@ -29,6 +29,7 @@ use clap::{Args, CommandFactory, Parser, ValueEnum};
 use crate::git::DiffTarget;
 use crate::pull_request::{PullRequestKey, PullRequestRef};
 use crate::theme::BUILTIN_THEME_IDS;
+use crate::workspace_view::WorkspaceView;
 
 /// The switches both binaries accept, with the same meaning in each.
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
@@ -66,6 +67,29 @@ pub struct ReviewArgs {
 
     #[arg(long, global = true, value_name = "THEME", help = theme_help())]
     pub theme: Option<String>,
+
+    /// Which view to open: the review of the diff target, or the repository browser.
+    #[arg(long, value_enum, value_name = "VIEW")]
+    pub view: Option<ViewMode>,
+}
+
+/// Values of `--view`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ViewMode {
+    /// The changed files of the diff target (default).
+    #[default]
+    Review,
+    /// The repository itself, read-only.
+    Repo,
+}
+
+impl From<ViewMode> for WorkspaceView {
+    fn from(mode: ViewMode) -> Self {
+        match mode {
+            ViewMode::Review => Self::Review,
+            ViewMode::Repo => Self::Repo,
+        }
+    }
 }
 
 /// Values of `--mode`.
@@ -107,6 +131,8 @@ pub struct ReviewSelection {
     pub pr: Option<PullRequestRef>,
     /// `--theme`: overrides `[ui] theme` for this run.
     pub theme: Option<String>,
+    /// `--view`: the view the app opens in.
+    pub view: WorkspaceView,
 }
 
 impl ReviewSelection {
@@ -194,6 +220,7 @@ impl ReviewArgs {
                 },
                 pr: None,
                 theme: self.theme.clone(),
+                view: self.view.unwrap_or_default().into(),
             });
         }
 
@@ -220,6 +247,7 @@ impl ReviewArgs {
             target,
             pr: self.pr.clone(),
             theme: self.theme.clone(),
+            view: self.view.unwrap_or_default().into(),
         })
     }
 }
@@ -277,6 +305,7 @@ impl ReviewArgs {
             (self.head.is_some(), "'--head <REV>'"),
             (self.review_name.is_some(), "'--review-name <NAME>'"),
             (self.base.is_some(), "'--base <REF>'"),
+            (self.view.is_some(), "'--view <VIEW>'"),
             (
                 self.commit.is_some() || self.mode != DiffMode::Branch,
                 "'--mode <MODE>' or '--commit <REV>'",
@@ -314,6 +343,7 @@ pub mod conformance {
     use clap::{Arg, Args, Command};
 
     use super::{DiffTarget, PullRequestRef, QueueSelection, ReviewArgs, ReviewSelection};
+    use crate::workspace_view::WorkspaceView;
 
     /// One command line (without the program name) and its required outcome: the selection, or
     /// the error message up to the first blank line.
@@ -329,6 +359,7 @@ pub mod conformance {
             target,
             pr: None,
             theme: None,
+            view: WorkspaceView::Review,
         }
     }
 
@@ -392,6 +423,7 @@ pub mod conformance {
                     target: DiffTarget::BranchAndWorkingTree,
                     pr: None,
                     theme: Some("nord".into()),
+                    view: WorkspaceView::Review,
                 },
             ),
             // A theme name is not validated on the command line: an unknown one falls back with
@@ -402,6 +434,30 @@ pub mod conformance {
                     theme: Some("no-such-theme".into()),
                     ..selects(DiffTarget::BranchAndWorkingTree)
                 },
+            ),
+            // The view the app opens in; `review` is the default.
+            accept(
+                &["--view", "review"],
+                selects(DiffTarget::BranchAndWorkingTree),
+            ),
+            accept(
+                &["--view=repo"],
+                ReviewSelection {
+                    view: WorkspaceView::Repo,
+                    ..selects(DiffTarget::BranchAndWorkingTree)
+                },
+            ),
+            reject(
+                &["--view", "bogus"],
+                "error: invalid value 'bogus' for '--view <VIEW>'\n  [possible values: review, repo]",
+            ),
+            reject(
+                &["--view"],
+                "error: a value is required for '--view <VIEW>' but none was supplied\n  [possible values: review, repo]",
+            ),
+            reject(
+                &["--view", "repo", "--view", "review"],
+                "error: the argument '--view <VIEW>' cannot be used multiple times",
             ),
             // A pull request, in every form a reference can take. The mode stays what was
             // asked for; the app replaces it with the fetched pull request.
@@ -607,6 +663,10 @@ pub mod conformance {
                 "error: 'queue' cannot be used with '--head <REV>': the queue picks the repository and the pull request",
             ),
             reject(
+                &["queue", "--view", "repo"],
+                "error: unexpected argument '--view' found",
+            ),
+            reject(
                 &["queue", "--review-name", "feature (worktree PROJ-9-old)"],
                 "error: 'queue' cannot be used with '--review-name <NAME>': the queue picks the repository and the pull request",
             ),
@@ -622,6 +682,39 @@ pub mod conformance {
     /// name) and returns what `queue` selected.
     pub fn check_queue(parse: impl Fn(&[&str]) -> Result<QueueSelection, clap::Error>) {
         for case in queue_cases() {
+            let outcome = parse(case.args).map_err(|err| headline(&err));
+            let expected = case.expect.map_err(str::to_string);
+            assert_eq!(outcome, expected, "command line {:?}", case.args);
+        }
+    }
+
+    /// Asserts that a binary defines every shared switch exactly as [`ReviewArgs`] does and
+    /// passes every case in [`cases`] made of switches that are global, for a binary that
+    /// reads them after a subcommand. (`--view` is not global: a subcommand refuses it.)
+    pub fn check_after_subcommand(
+        command: &Command,
+        parse: impl Fn(&[&str]) -> Result<ReviewSelection, clap::Error>,
+    ) {
+        let reference = ReviewArgs::augment_args(Command::new("reference"));
+        for shared in reference.get_arguments() {
+            let own = command
+                .get_arguments()
+                .find(|arg| arg.get_id() == shared.get_id())
+                .unwrap_or_else(|| panic!("shared switch `{}` is missing", shared.get_id()));
+            assert_eq!(
+                definition(own),
+                definition(shared),
+                "shared switch `{}` is defined differently",
+                shared.get_id()
+            );
+        }
+
+        for case in cases().into_iter().filter(|case| {
+            !case
+                .args
+                .iter()
+                .any(|arg| arg == &"--view" || arg.starts_with("--view="))
+        }) {
             let outcome = parse(case.args).map_err(|err| headline(&err));
             let expected = case.expect.map_err(str::to_string);
             assert_eq!(outcome, expected, "command line {:?}", case.args);

@@ -60,6 +60,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, cla
     let (own, rune_args) = split_rune_args(&command, args);
     let argv = std::iter::once(OsString::from("glintdiff-gui")).chain(own);
     let (cli, selection) = cli_args::parse_from(argv, |cli: &GuiCli| &cli.review)?;
+    if cli.mcp && cli.review.view.is_some() {
+        return Err(GuiCli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "'--view <VIEW>' cannot be used with '--mcp': the MCP server is not an app view",
+        ));
+    }
     Ok(Invocation {
         selection,
         mcp: cli.mcp,
@@ -369,5 +375,16 @@ mod tests {
         ] {
             assert!(help.contains(needle), "{needle:?} missing from:\n{help}");
         }
+    }
+
+    #[test]
+    fn the_mcp_server_takes_no_view() {
+        let err = parse_strs(&["--view", "repo", "--mcp"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert!(
+            err.render()
+                .to_string()
+                .contains("'--view <VIEW>' cannot be used with '--mcp'")
+        );
     }
 }

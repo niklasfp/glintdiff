@@ -24,7 +24,7 @@ the `PR & Jira` tab).
 
 ## The two apps
 
-There are two frontends over the same pure-Rust engine and shared `.git/glintdiff.db` review state. Both are built to stay fast and low on memory on large branches: the per-file statistics of the change list are computed once, in parallel, and kept in `.git/glintdiff.db`, so opening the same review again does not diff every file; diffs and highlighting are computed only for the file in view. The side panel opens on `Comments`, followed by `AST Symbols`, `PR & Jira` and `AI`.
+There are two frontends over the same pure-Rust engine and shared `.git/glintdiff.db` review state. Both are built to stay fast and low on memory on large branches: the per-file statistics of the change list are computed once, in parallel, and kept in `.git/glintdiff.db`, so opening the same review again does not diff every file; diffs and highlighting are computed only for the file in view. The workspace has two views: **Review View** opens on the `Comments` tab, followed by `AST Symbols`, `PR & Jira` and `AI`; **Repo View** ([below](#repo-view)) shows `AST Symbols`, `File Info` and `AI`.
 
 Both open at once, whatever the size of the change. The window or terminal is drawn before anything is listed; the changed files follow, then each file's line counts. A row shows `…` where its counts will be, and no row moves when they arrive.
 
@@ -103,6 +103,17 @@ Both apps draw only what is in view, so a diff of tens of thousands of lines scr
 | Desktop: the changed symbols of a file in the `AST Symbols` tab, light theme | Desktop: command palette (`⌘K` / `Ctrl+K`) |
 | --- | --- |
 | ![GlintDiff desktop app in the light theme with the outline of changed symbols in the side panel](../assets/screenshots/gui-symbols-light.png) | ![GlintDiff desktop app with the command palette open](../assets/screenshots/gui-palette-dark.png) |
+
+## Repo View
+
+The `[Review | Repo]` switcher in Repo View's header (a click in either app), `\` or `gv` switch between **Repo View**, a read-only browser of the whole repository, and the review. `glintdiff --view repo` and `glintdiff-gui --view repo` open in it. The switcher belongs to Repo View, which always shows it, falling back to a one-word `Repo` before its dirty chip is given up; Review View keeps its header exactly as it was, with `\`, `gv` and the command palette (GUI) to leave it.
+
+- **File tree:** every file of the active diff target's repository, in the same directory tree, with the changed files' `M` / `A` / `D` badges (a deleted file stays in the tree with `D`; clicking it says that it was deleted and that Review View shows the change). `a` does nothing here: Repo View always shows all files. Repositories with more than 20,000 files list the first 20,000 in path order and say that the tree is incomplete; the list is capped so the tree never costs more than a frontend can draw.
+- **Source and navigation:** a file opens in the read-only Source view, changed or not. `gd` / `⌘+Click` / `Ctrl+Click` go straight to the definition's file and line in Repo View (they do not open the peek popup), and `K` still opens it; `Ctrl-o` / `Ctrl-i` cross between the two views, landing on the exact line they were saved at. Definitions are looked up from the active review's files and the repository tree, as they are in Review View. `w` reads the source again with whitespace ignored or not, so its gutter marks the lines that are changed under those options; `F` and context expansion belong to Review View and say so.
+- **Diff gutter and comments:** a file that the active target changes shows added (`+`), modified (`~`) and deleted (`-`) bars beside its lines, and a `●` where an open or addressed comment on the new side is anchored. `D`, or a click on a bar, opens that exact file and line in Review View; a file the review does not change has no line to open and says so. Comments themselves stay in Review View, and no comment is created here.
+- **Side panel:** `AST Symbols` for the file in the pane, `File Info` with its path, size, line count, symbols and, when it is part of the review, its change (file history, blame, branches and search come in later phases), and `AI`. `Comments` and `PR & Jira` belong to Review View.
+- **State and the review:** each view keeps its own side panel tab, navigator position and last file. Review → Repo opens the file you were reading at the same new-side line; Repo → Review opens that file's diff at the nearest line it shows, context included, or the last changed file Review View showed at its own line when the file is unchanged, naming the line it landed on. Both apps use that one rule and say when the review has no changed file to open. The header keeps the review's pull request and primary issue links and, in Repo View, a chip that leads back: `N changed · +X -Y → Review`.
+- **Snapshots:** a pull request reviewed from a `DiffTarget::Range` has no working tree to edit. Both apps say that the review is a read-only snapshot and keep the editor key disabled; Repo View shows the same object-database content as the diff.
 
 ## Selecting and copying text
 

@@ -14,7 +14,10 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
 use crate::compare_ui::CompareMode;
-use crate::{AppState, DiffLayoutMode, GuiConfig, SCENES, handle_key, view};
+use crate::{
+    AppState, DiffLayoutMode, GuiConfig, InspectorTab, MainViewMode, SCENES, WorkspaceView,
+    handle_key, view,
+};
 use glintdiff_core::review_threads::CommentKey;
 
 struct Fixture {
@@ -77,6 +80,7 @@ fn create_fixture() -> Fixture {
             target: DiffTarget::BranchAndWorkingTree,
             cli_theme: Some("auto".into()),
             open_pr: None,
+            view: WorkspaceView::Review,
         },
     }
 }
@@ -304,6 +308,7 @@ fn composer_submission_hunk_review_palette_commands_and_error_state() {
             target: DiffTarget::BranchAndWorkingTree,
             cli_theme: None,
             open_pr: None,
+            view: WorkspaceView::Review,
         },
         false,
     );
@@ -596,6 +601,7 @@ fn code_nav_repo(repo: &Path) -> GuiConfig {
         target: DiffTarget::BranchAndWorkingTree,
         cli_theme: None,
         open_pr: None,
+        view: WorkspaceView::Review,
     }
 }
 
@@ -3060,6 +3066,7 @@ fn create_submodule_fixture() -> Fixture {
             target: DiffTarget::BranchAndWorkingTree,
             cli_theme: Some("auto".into()),
             open_pr: None,
+            view: WorkspaceView::Review,
         },
     }
 }
@@ -6191,6 +6198,7 @@ fn a_start_without_the_shell_environment_says_so_in_the_status_bar() {
                 target: DiffTarget::BranchAndWorkingTree,
                 cli_theme: theme.map(ToString::to_string),
                 open_pr: None,
+                view: WorkspaceView::Review,
             },
             glintdiff_core::config::AppConfig::default(),
             glintdiff_core::theme::ThemeRegistry::builtin(),
@@ -6528,6 +6536,7 @@ fn start_without_a_repository_says_how_to_open_one() {
                 target: DiffTarget::BranchAndWorkingTree,
                 cli_theme: None,
                 open_pr: None,
+                view: WorkspaceView::Review,
             },
             glintdiff_core::config::AppConfig::default(),
             glintdiff_core::theme::ThemeRegistry::builtin(),
@@ -6683,6 +6692,7 @@ fn repo_config(repo: &Path) -> GuiConfig {
         target: DiffTarget::BranchAndWorkingTree,
         cli_theme: None,
         open_pr: None,
+        view: WorkspaceView::Review,
     }
 }
 
@@ -9457,6 +9467,7 @@ fn without_a_repository_the_open_pull_request_prompt_fetches_nothing() {
         target: DiffTarget::BranchAndWorkingTree,
         cli_theme: None,
         open_pr: Some("7".parse().unwrap()),
+        view: WorkspaceView::Review,
     };
     let state = AppState::from_config_with_app_config(
         config,
@@ -10248,6 +10259,7 @@ fn create_symbols_fixture() -> Fixture {
             target: DiffTarget::BranchAndWorkingTree,
             cli_theme: None,
             open_pr: None,
+            view: WorkspaceView::Review,
         },
     }
 }
@@ -10986,6 +10998,7 @@ fn create_rows_fixture(files: usize) -> Fixture {
             target: DiffTarget::BranchAndWorkingTree,
             cli_theme: Some("dark".into()),
             open_pr: None,
+            view: WorkspaceView::Review,
         },
     }
 }
@@ -22679,5 +22692,709 @@ fn a_linked_worktree_folder_named_main_has_its_own_row_and_glance_keys() {
     assert_eq!(
         rt.state.worktree_ui.selected, 1,
         "the linked row was clicked"
+    );
+}
+
+#[test]
+fn backslash_and_gv_toggle_repo_view_and_keep_each_views_tab() {
+    let fx = create_fixture();
+    let state = background_state(&fx);
+    assert_eq!(state.view(), WorkspaceView::Review);
+    let mut rt = window_runtime(state);
+
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert_eq!(rt.state.nav_scope, crate::NavScope::AllFiles);
+    assert_eq!(rt.state.inspector_tab, InspectorTab::AstSymbols);
+
+    rt.update(|s, _| s.inspector_tab = InspectorTab::FileInfo);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("v".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert_eq!(rt.state.nav_scope, crate::NavScope::Changed);
+    assert_eq!(rt.state.inspector_tab, InspectorTab::Comments);
+
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
+    // `4` is no tab in Repo View; `1` is AST Symbols.
+    press(&mut rt, Key::Text("4".into()), plain());
+    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
+    press(&mut rt, Key::Text("1".into()), plain());
+    assert_eq!(rt.state.inspector_tab, InspectorTab::AstSymbols);
+}
+
+#[test]
+fn repo_view_source_shows_the_gutter_and_d_opens_the_line_in_review() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
+    settle(&mut rt);
+
+    assert_eq!(
+        rt.state.source_view.as_ref().map(|view| view.path.as_str()),
+        Some("src/pricing.rs")
+    );
+    let gutter = rt
+        .state
+        .source_gutter
+        .as_ref()
+        .expect("a gutter for a changed file");
+    assert_eq!(
+        gutter.at(2).map(|line| line.change),
+        Some(glintdiff_core::workspace_view::SourceGutterChange::Modified)
+    );
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 2, None)));
+    press(&mut rt, Key::Text("D".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/pricing.rs"));
+    assert_eq!(
+        rt.state.active_diff_cursor.map(|(_, line, _)| line),
+        Some(2),
+        "D lands on the source line"
+    );
+}
+
+#[test]
+fn the_view_switch_is_in_the_palette_and_opens_in_repo_view_from_the_config() {
+    let fx = create_fixture();
+    let mut config = fx.config.clone();
+    config.view = WorkspaceView::Repo;
+    let state = AppState::from_config_at(config, &crate::ConfigPaths::default(), false);
+    assert_eq!(state.view(), WorkspaceView::Repo);
+    assert_eq!(state.nav_scope, crate::NavScope::AllFiles);
+    assert_eq!(state.inspector_tab, InspectorTab::AstSymbols);
+
+    let entries = state.filtered_palette_entries();
+    assert!(entries.iter().any(|entry| {
+        entry.label == "Switch to Review View"
+            && matches!(
+                entry.action,
+                crate::PaletteAction::SwitchWorkspaceView(WorkspaceView::Review)
+            )
+    }));
+}
+
+#[test]
+fn repo_view_refuses_comments_and_gd_reads_an_unchanged_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(
+        repo.join("a.rs"),
+        "pub fn helper() -> i32 { 1 }\npub fn use_it() -> i32 { helper() }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("b.rs"), "pub fn call() -> i32 { helper() }\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+    git(&["checkout", "-b", "feat/base"]);
+    std::fs::write(repo.join("b.rs"), "pub fn call() -> i32 { helper() + 1 }\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "change"]);
+
+    let config = GuiConfig {
+        repo_path: repo.to_path_buf(),
+        view: WorkspaceView::Repo,
+        ..GuiConfig::default()
+    };
+    let mut rt = window_runtime(AppState::from_config(config, false));
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert!(rt.state.repo_files_loaded, "startup lists the repository");
+
+    rt.update(|s, _| s.open_repo_file("a.rs", true));
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
+
+    // `c` opens no composer in Repo View, changed or unchanged.
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    assert!(!rt.state.composer_open);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL)
+    );
+
+    // `gd` on the unchanged source goes to its definition there.
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 2, Some(26))));
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("d".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert_eq!(
+        rt.state.source_view.as_ref().map(|view| view.path.as_str()),
+        Some("a.rs")
+    );
+    assert!(
+        rt.state.jump_history.back_len() > 0,
+        "status={:?} picker={} source={:?}",
+        rt.state.status_message,
+        rt.state.def_picker.is_some(),
+        rt.state.source_view.as_ref().map(|v| v.path.as_str())
+    );
+
+    // Back in Review View, `Ctrl-o` returns into Repo View.
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    window_key(&mut rt, Key::Text("o".into()), ctrl());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
+}
+
+#[test]
+fn repo_view_successor_lists_its_tree() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    assert!(state.repo_files_loaded);
+
+    let other = create_fixture();
+    state.open_repository(other.config.repo_path.clone());
+    state.wait_for_repository_open();
+    assert_eq!(state.view(), WorkspaceView::Repo);
+    assert_eq!(state.nav_scope, crate::NavScope::AllFiles);
+    assert_eq!(state.main_view_mode, MainViewMode::Source);
+    assert!(state.repo_files_loaded, "the new repository lists its tree");
+    assert!(!state.repo_files.is_empty());
+}
+
+#[test]
+fn repo_view_handoff_waits_for_the_file_listing() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    assert!(rt.state.focused.is_some(), "the first diff arrived");
+
+    press(&mut rt, Key::Text("\\".into()), plain());
+    rt.update(|s, _| s.settle());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
+    assert!(
+        rt.state.repo_files_loaded,
+        "listing loaded={} pending={:?}",
+        rt.state.repo_files_loaded, rt.state.pending_repo_handoff
+    );
+    assert_eq!(
+        rt.state.source_view.as_ref().map(|view| view.path.as_str()),
+        Some("src/pricing.rs"),
+        "the handoff opened the file once the listing arrived"
+    );
+}
+
+#[test]
+fn repo_to_review_handoff_moves_to_the_nearest_line_without_full_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-b", "main"]);
+    let mut base = String::new();
+    for i in 1..=80 {
+        base.push_str(&format!("let line_{i} = {i};\n"));
+    }
+    std::fs::write(repo.join("long.rs"), &base).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+    git(&["checkout", "-b", "feat/long"]);
+    let changed = base.replacen("let line_2 = 2;", "let line_2 = 20;", 1);
+    std::fs::write(repo.join("long.rs"), changed).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "change"]);
+
+    let config = GuiConfig {
+        repo_path: repo.to_path_buf(),
+        ..GuiConfig::default()
+    };
+    let mut rt = window_runtime(AppState::from_config(config, false));
+    rt.update(|s, _| s.open_repo_file("long.rs", true));
+    settle(&mut rt);
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 60, None)));
+
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
+    assert!(!rt.state.diff_opts.expand_all_context);
+    assert!(
+        rt.state
+            .active_diff_cursor
+            .is_some_and(|(_, line, _)| line <= 5),
+        "nearest diff line: {:?}",
+        rt.state.active_diff_cursor
+    );
+}
+
+#[test]
+fn all_files_asks_again_when_a_is_pressed_during_a_reload() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    window_key(&mut rt, Key::Text("r".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    rt.update(|s, _| s.settle());
+    settle(&mut rt);
+    assert_eq!(rt.state.nav_scope, crate::NavScope::AllFiles);
+    assert!(rt.state.repo_files_loaded);
+    assert!(!rt.state.repo_files.is_empty());
+}
+
+#[test]
+fn sync_in_repo_view_does_not_move_the_side_panel_tab() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    rt.update(|s, _| s.inspector_tab = InspectorTab::FileInfo);
+    window_key(&mut rt, Key::Text("S".into()), plain());
+    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
+}
+
+#[test]
+fn every_source_line_number_in_repo_view_starts_at_the_same_x() {
+    let fx = create_fixture();
+    let mut config = fx.config.clone();
+    config.view = WorkspaceView::Repo;
+    let state = AppState::from_config_at(config, &crate::ConfigPaths::default(), false);
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.source_view.as_ref().map(|view| view.path.as_str()),
+        Some("src/pricing.rs")
+    );
+    let gutter = rt.state.source_gutter.as_ref().expect("a gutter");
+    assert!(
+        gutter.lines.iter().any(|line| line.is_marked()),
+        "the file has marked lines"
+    );
+    assert!(
+        gutter.lines.iter().any(|line| !line.is_marked()),
+        "and unmarked ones"
+    );
+
+    // Every line number is one cell right of the marker cell, marked or not.
+    let xs: Vec<f32> = (1..=3)
+        .map(|line| {
+            rt.find(&crate::source_line_number_key(line))
+                .unwrap_or_else(|| panic!("line number {line}"))
+                .0
+        })
+        .collect();
+    assert!(
+        xs.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.01),
+        "line numbers at {xs:?}"
+    );
+}
+
+#[test]
+fn ctrl_o_returns_to_the_exact_line_after_full_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-b", "main"]);
+    let mut base = String::new();
+    for i in 1..=80 {
+        base.push_str(&format!("let line_{i} = {i};\n"));
+    }
+    std::fs::write(repo.join("long.rs"), &base).unwrap();
+    std::fs::write(repo.join("other.rs"), "let other = 0;\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+    git(&["checkout", "-b", "feat/long"]);
+    let changed = base.replacen("let line_2 = 2;", "let line_2 = 20;", 1);
+    std::fs::write(repo.join("long.rs"), changed).unwrap();
+    std::fs::write(repo.join("other.rs"), "let other = 1;\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "change"]);
+
+    let config = GuiConfig {
+        repo_path: repo.to_path_buf(),
+        ..GuiConfig::default()
+    };
+    let mut rt = window_runtime(AppState::from_config(config, false));
+    rt.update(|s, _| s.select_file("long.rs"));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.focused.as_ref().map(|f| f.stat.path.as_str()),
+        Some("long.rs")
+    );
+
+    // `F` shows the whole file, and the reader is on line 60.
+    window_key(&mut rt, Key::Text("F".into()), plain());
+    settle(&mut rt);
+    assert!(rt.state.diff_opts.expand_all_context);
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 60, None)));
+    rt.frame(1.0 / 60.0);
+
+    // A jump elsewhere remembers line 60; `Ctrl-o` goes back to it, not to the nearest change.
+    rt.update(|s, tx| s.navigate_to_target("other.rs".into(), 1, DiffSide::New, true, Some(tx)));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.focused.as_ref().map(|f| f.stat.path.as_str()),
+        Some("other.rs")
+    );
+    window_key(&mut rt, Key::Text("o".into()), ctrl());
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.focused.as_ref().map(|f| f.stat.path.as_str()),
+        Some("long.rs")
+    );
+    assert_eq!(
+        rt.state
+            .active_diff_cursor
+            .map(|(side, line, _)| (side, line)),
+        Some((DiffSide::New, 60))
+    );
+}
+
+#[test]
+fn whitespace_toggle_reads_the_repo_source_again_so_the_gutter_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(repo.join("space.rs"), "let a = 1;\nlet b = 2;\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+    git(&["checkout", "-b", "feat/space"]);
+    std::fs::write(repo.join("space.rs"), "let  a = 1;\nlet b = 2;\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "space"]);
+
+    let config = GuiConfig {
+        repo_path: repo.to_path_buf(),
+        view: WorkspaceView::Repo,
+        ..GuiConfig::default()
+    };
+    let mut rt = window_runtime(AppState::from_config(config, false));
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file("space.rs", true));
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .source_gutter
+            .as_ref()
+            .is_some_and(|gutter| !gutter.is_empty()),
+        "a whitespace-only change marks the gutter"
+    );
+
+    window_key(&mut rt, Key::Text("w".into()), plain());
+    settle(&mut rt);
+    assert!(rt.state.diff_opts.ignore_whitespace);
+    assert_eq!(
+        rt.state.source_view.as_ref().map(|view| view.path.as_str()),
+        Some("space.rs")
+    );
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
+    assert!(
+        rt.state
+            .source_gutter
+            .as_ref()
+            .is_none_or(|gutter| gutter.is_empty()),
+        "with whitespace ignored the gutter is empty: {:?}",
+        rt.state.source_gutter
+    );
+
+    // Repo View has no context to expand and says so.
+    window_key(&mut rt, Key::Text("F".into()), plain());
+    settle(&mut rt);
+    assert!(!rt.state.diff_opts.expand_all_context);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE)
+    );
+}
+
+#[test]
+fn repo_view_always_draws_the_switcher_across_widths() {
+    let fx = create_fixture();
+    for width in [
+        800.0, 900.0, 1000.0, 1100.0, 1200.0, 1320.0, 1400.0, 1600.0, 1700.0,
+    ] {
+        let mut config = fx.config.clone();
+        config.view = WorkspaceView::Repo;
+        let state = AppState::from_config_at(config, &crate::ConfigPaths::default(), false);
+        let mut rt = Runtime::new(state, crate::view, (width, 820.0), Env::new(true, 2.0));
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("view-switcher").is_some(),
+            "{width}: Repo View always draws its switcher"
+        );
+        if width >= 1400.0 {
+            assert!(
+                rt.find("view-review").is_some(),
+                "{width}: the switcher is the full [Review | Repo]"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_view_keeps_mains_toolbar_without_the_switcher() {
+    let fx = create_fixture();
+    for width in [1320.0, 1400.0, 1600.0] {
+        let state = background_state(&fx);
+        let mut rt = Runtime::new(state, crate::view, (width, 820.0), Env::new(true, 2.0));
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("view-switcher").is_none(),
+            "{width}: Review View keeps main's toolbar"
+        );
+        let progress = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress-text"))
+            .expect("the progress text");
+        assert!(
+            !progress.text_cut,
+            "{width}: the progress text is cut with an ellipsis, not hard-clipped"
+        );
+        let text = text_of_key(&rt, "toolbar-progress-text");
+        assert!(
+            text.contains("reviewed") && text.contains("notes"),
+            "{width}: the progress text is whole: {text:?}"
+        );
+        // The text starts the area it is in and sits centered in it, as main has it: the
+        // switcher may not move it left or by a pixel's worth of height.
+        let area = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress"))
+            .expect("the progress area");
+        assert!(
+            (progress.rect[0] - area.rect[0]).abs() < 0.01,
+            "{width}: the progress text starts its area: {:?} in {:?}",
+            progress.rect,
+            area.rect
+        );
+        let centered = area.rect[1] + (area.rect[3] - progress.rect[3]) / 2.0;
+        assert!(
+            (progress.rect[1] - centered).abs() < 0.75,
+            "{width}: the progress text is centered in its area: {:?} in {:?}",
+            progress.rect,
+            area.rect
+        );
+    }
+}
+
+#[test]
+fn cmd_click_works_after_a_jump_while_the_modifier_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = window_runtime_with_modifiers(
+        AppState::from_config(code_nav_repo(dir.path()), false).load_in_background(),
+    );
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    rt.update(|s, _| s.open_repo_file("src/app.rs", true));
+    settle(&mut rt);
+
+    let primary = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    hold_modifiers(&mut rt, primary);
+    assert!(rt.state.nav_modifier_held);
+    // `add_tax` is defined in `src/calc.rs`, which the jump opens while the modifier is held.
+    let id = rt
+        .state
+        .source_identifiers
+        .get(4)
+        .and_then(|ids| ids.iter().find(|i| i.name == "add_tax"))
+        .expect("`add_tax` on line 5")
+        .clone();
+    let (x, y) = rt
+        .find(&format!("n:5:{}", id.start_byte))
+        .expect("a link on `add_tax`");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.source_view.as_ref().map(|view| view.path.as_str()),
+        Some("src/calc.rs")
+    );
+    // The file that arrived is parsed again while the modifier is still held.
+    assert!(
+        !rt.state.source_identifiers.is_empty(),
+        "the new source is parsed again"
+    );
+    let add_tax = rt
+        .state
+        .source_identifiers
+        .get(1)
+        .and_then(|ids| ids.iter().find(|i| i.name == "add_tax"))
+        .expect("`add_tax` in src/calc.rs");
+    assert!(
+        rt.find(&format!("n:2:{}", add_tax.start_byte)).is_some(),
+        "its identifiers are links"
+    );
+}
+
+#[test]
+fn handing_an_unchanged_file_back_to_review_opens_the_last_changed_file_at_its_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(repo.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(repo.join("new.rs"), "pub fn n() -> i32 { 2 }\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+    git(&["checkout", "-b", "feat/hand"]);
+    std::fs::write(repo.join("new.rs"), "pub fn n() -> i32 { 20 }\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "change"]);
+
+    let config = GuiConfig {
+        repo_path: repo.to_path_buf(),
+        ..GuiConfig::default()
+    };
+    let mut rt = window_runtime(AppState::from_config(config, false));
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("new.rs"));
+
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    rt.update(|s, _| s.open_repo_file("a.rs", true));
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
+
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("new.rs"));
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("Jumped to new.rs:1")
+    );
+}
+
+#[test]
+fn handing_back_to_the_review_says_when_there_is_no_changed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let out = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    std::fs::write(repo.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    let out = Command::new("git")
+        .args(["add", "."])
+        .current_dir(repo)
+        .env("GIT_AUTHOR_NAME", "Reviewer")
+        .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+        .env("GIT_COMMITTER_NAME", "Reviewer")
+        .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let out = Command::new("git")
+        .args(["commit", "-m", "initial"])
+        .current_dir(repo)
+        .env("GIT_AUTHOR_NAME", "Reviewer")
+        .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+        .env("GIT_COMMITTER_NAME", "Reviewer")
+        .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let config = GuiConfig {
+        repo_path: repo.to_path_buf(),
+        ..GuiConfig::default()
+    };
+    let mut rt = window_runtime(AppState::from_config(config, false));
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE)
     );
 }

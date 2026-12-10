@@ -743,6 +743,11 @@ impl AppState {
     /// composer names. Where there is no line to see (a rendered preview, a file without
     /// lines) the comment is on the file.
     pub fn open_composer_at_cursor(&mut self, tx: &mut Tx) {
+        // Repo View writes no comments at all, changed file or not, and says so before the
+        // cursor moves.
+        if self.refuses_comment_in_repo_view() {
+            return;
+        }
         if self.selected_path.is_some() && !self.acts_on_cursor_row() {
             return;
         }

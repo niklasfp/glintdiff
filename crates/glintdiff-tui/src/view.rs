@@ -17,6 +17,7 @@ use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
 use glintdiff_core::review_threads::{self, CommentFilter, CommentItem, ShownThread};
 use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
+use glintdiff_core::workspace_view::SourceGutterChange;
 
 use crate::assistant_view::{render_assistant_prompt, render_assistant_tab};
 use crate::comment_view;
@@ -26,7 +27,7 @@ use crate::pr_view::render_pr_tab;
 use crate::settings::render_settings_overlay;
 use crate::state::{
     AppModel, COMMENT_BODY_INDENT, DiffVisualRow, FocusPane, InspectorTab, MainViewMode, NavRow,
-    NavScope, Overlay, REPLY_BODY_INDENT,
+    NavScope, Overlay, REPLY_BODY_INDENT, WorkspaceView,
 };
 use crate::symbols_view::render_symbols_tab;
 use crate::theme::TuiTheme;
@@ -77,7 +78,27 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
 fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
     let t = &model.tui_theme;
     let s = &model.summary;
-    let mut spans = vec![
+    let view = model.view();
+    let view_style = |shown: WorkspaceView| {
+        if view == shown {
+            t.badge_style()
+        } else {
+            Style::default().fg(t.muted)
+        }
+    };
+    let switch_spans = vec![
+        Span::styled("[", Style::default().fg(t.muted)),
+        Span::styled(
+            WorkspaceView::Review.label(),
+            view_style(WorkspaceView::Review),
+        ),
+        Span::styled(" | ", Style::default().fg(t.muted)),
+        Span::styled(WorkspaceView::Repo.label(), view_style(WorkspaceView::Repo)),
+        Span::styled("] ", Style::default().fg(t.muted)),
+    ];
+    let switch_width: usize = switch_spans.iter().map(Span::width).sum();
+
+    let mut base = vec![
         Span::styled(" GlintDiff ", t.badge_style()),
         Span::raw(" "),
         // The branch under review: for a pull request, its head branch.
@@ -87,20 +108,24 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         ),
         Span::styled(" -> ", Style::default().fg(t.muted)),
         Span::styled(model.context.base_ref.clone(), Style::default().fg(t.warn)),
-        Span::styled("  [", Style::default().fg(t.muted)),
-        Span::styled(
-            model.target.label(),
-            Style::default().fg(t.accent_secondary),
-        ),
-        Span::styled("]  ", Style::default().fg(t.muted)),
     ];
-    // The review's pull request and primary issue, each a link.
-    let bold = Style::default().add_modifier(Modifier::BOLD);
+    // The target's name. The read-only badge belongs to Repo View's snapshot review only.
+    let target = model.target.label();
+    let target_label = if view == WorkspaceView::Repo && !model.target.is_checked_out() {
+        format!("{target} · read-only")
+    } else {
+        target
+    };
+    base.extend([
+        Span::styled("  [", Style::default().fg(t.muted)),
+        Span::styled(target_label, Style::default().fg(t.accent_secondary)),
+        Span::styled("]  ", Style::default().fg(t.muted)),
+    ]);
     // The worktree this window shows, when the repository has linked worktrees: a press
     // opens the Worktree Switcher.
     let mut worktree_badge = None;
     if let Some(badge) = model.worktree_badge() {
-        let used: usize = spans.iter().map(Span::width).sum();
+        let used: usize = base.iter().map(Span::width).sum();
         let span = Span::styled(
             format!("{badge} "),
             Style::default()
@@ -110,69 +135,154 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         if used + span.width() <= usize::from(area.width) {
             worktree_badge = Some((used, span.width()));
         }
-        spans.push(span);
+        base.push(span);
     }
+    // The review's pull request and primary issue, each a link.
+    let bold = Style::default().add_modifier(Modifier::BOLD);
     if let Some(pr) = &model.external.pull_request {
-        spans.push(link_span(
+        base.push(link_span(
             model,
             format!("PR #{}", pr.number),
             &pr.url,
             bold,
         ));
-        spans.push(Span::raw("  "));
+        base.push(Span::raw("  "));
     }
     if let Some(issue) = &model.external.primary_issue {
-        spans.push(key_span(
+        base.push(key_span(
             model,
             &issue.key,
             issue.url.as_deref(),
             bold.fg(t.accent_secondary),
         ));
-        spans.push(Span::raw("  "));
+        base.push(Span::raw("  "));
     }
-    spans.extend([
-        Span::styled(
-            format!("{}/{} reviewed", s.reviewed_files, s.total_files),
-            Style::default().fg(t.good),
-        ),
-        Span::styled(" · ", Style::default().fg(t.muted)),
-        Span::styled(
-            format!("{} stale", s.stale_files),
-            if s.stale_files > 0 {
-                Style::default().fg(t.warn).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(t.muted)
-            },
-        ),
-        Span::styled(" · ", Style::default().fg(t.muted)),
-        Span::styled(
-            format!("{} notes", s.open_comments + s.addressed_comments),
-            if s.open_comments + s.addressed_comments > 0 {
-                Style::default().fg(t.info)
-            } else {
-                Style::default().fg(t.muted)
-            },
-        ),
-        Span::styled(
-            // While line counts are still missing the totals are of the rows that have them.
-            format!(
-                "  +{} -{}{}",
-                s.total_additions,
-                s.total_deletions,
-                if model.counts_missing { " …" } else { "" }
+    if view == WorkspaceView::Review {
+        base.extend([
+            Span::styled(
+                format!("{}/{} reviewed", s.reviewed_files, s.total_files),
+                Style::default().fg(t.good),
             ),
-            Style::default().fg(t.ink_secondary),
-        ),
-    ]);
+            Span::styled(" · ", Style::default().fg(t.muted)),
+            Span::styled(
+                format!("{} stale", s.stale_files),
+                if s.stale_files > 0 {
+                    Style::default().fg(t.warn).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(t.muted)
+                },
+            ),
+            Span::styled(" · ", Style::default().fg(t.muted)),
+            Span::styled(
+                format!("{} notes", s.open_comments + s.addressed_comments),
+                if s.open_comments + s.addressed_comments > 0 {
+                    Style::default().fg(t.info)
+                } else {
+                    Style::default().fg(t.muted)
+                },
+            ),
+            Span::styled(
+                // While line counts are still missing the totals are of the rows that have them.
+                format!(
+                    "  +{} -{}{}",
+                    s.total_additions,
+                    s.total_deletions,
+                    if model.counts_missing { " …" } else { "" }
+                ),
+                Style::default().fg(t.ink_secondary),
+            ),
+        ]);
+    }
 
-    // The side panels and their keys go at the right end, where there is room left for them.
-    let used: usize = spans.iter().map(Span::width).sum();
     let panels = panel_indicator(model);
     let panels_width = u16::try_from(panels.width()).unwrap_or(u16::MAX);
-    let show_panels = used + PANEL_INDICATOR_GAP + panels.width() <= usize::from(area.width);
+    let panels_take = PANEL_INDICATOR_GAP + usize::from(panels_width);
+    let width = usize::from(area.width);
+    let base_before_chip: usize = base.iter().map(Span::width).sum();
+    let one_word = |shown: WorkspaceView| {
+        vec![Span::styled(
+            format!(" {} ", shown.label()),
+            view_style(shown),
+        )]
+    };
+    let one_word_width = one_word(view).iter().map(Span::width).sum::<usize>();
+
+    // Repo View's dirty summary chip leads back to the review. It keeps its place at the left
+    // while its own text and the one-word switcher fit; the panel indicator gives way first.
+    let chip = (view == WorkspaceView::Repo).then(|| {
+        format!(
+            " {} ",
+            glintdiff_core::workspace_view::repo_chip_label(
+                s.total_files,
+                s.total_additions,
+                s.total_deletions
+            )
+        )
+    });
+    let chip_width = chip
+        .as_ref()
+        .map(|chip| unicode_width::UnicodeWidthStr::width(chip.as_str()))
+        .unwrap_or(0);
+    let show_chip = chip.is_some()
+        && base_before_chip + chip_width + one_word_width + PANEL_INDICATOR_GAP <= width;
+    let chip_x = if show_chip {
+        let at = area.x + u16::try_from(base_before_chip).unwrap_or(u16::MAX);
+        if let Some(chip) = &chip {
+            base.push(Span::styled(
+                chip.clone(),
+                Style::default().fg(t.info).add_modifier(Modifier::BOLD),
+            ));
+        }
+        Some(at)
+    } else {
+        None
+    };
+    let base_used: usize = base.iter().map(Span::width).sum();
+    let room = width.saturating_sub(base_used);
+
+    // Repo View always draws the switcher, full and then as one word of its own: a wider
+    // terminal never loses it and a narrow one never clips it to nothing. The panel indicator
+    // gives way to it. Review View has no switcher, so its header is exactly main's.
+    let full_switch_width = switch_width;
+    let (switch_spans, switch_width) = if view == WorkspaceView::Repo {
+        if room >= full_switch_width {
+            (switch_spans, full_switch_width)
+        } else {
+            (one_word(WorkspaceView::Repo), one_word_width)
+        }
+    } else {
+        (Vec::new(), 0)
+    };
+    let full_switch = switch_width == full_switch_width && switch_width > 0;
+    let show_panels =
+        room >= switch_width + panels_take && base_used + switch_width + panels_take <= width;
+    let switch_x = area
+        .right()
+        .saturating_sub(
+            u16::try_from(if show_panels { panels_take } else { 0 }).unwrap_or(u16::MAX),
+        )
+        .saturating_sub(u16::try_from(switch_width).unwrap_or(u16::MAX));
+    let mut spans = base;
+    if switch_width > 0 && view == WorkspaceView::Repo {
+        // Repo View keeps its switcher even in a narrow terminal: what comes before it is
+        // cut to the room that is left rather than drawing the switcher past the edge.
+        cut_spans_to(&mut spans, usize::from(switch_x.saturating_sub(area.x)));
+    }
+    let used: usize = spans.iter().map(Span::width).sum();
+    let padding = usize::from(switch_x.saturating_sub(area.x)).saturating_sub(used);
+    if switch_width > 0 {
+        spans.push(Span::raw(" ".repeat(padding)));
+        spans.extend(switch_spans);
+    }
+    let main_width = if show_panels {
+        area.width
+            .saturating_sub(panels_width.saturating_add(PANEL_INDICATOR_GAP as u16))
+    } else {
+        area.width
+    };
 
     // The header is one row, clipped at the terminal edge: a link that does not fit is not one.
-    let mut lines = vec![unlink_clipped(Line::from(spans), area.width)];
+    let mut lines = vec![unlink_clipped(Line::from(spans), main_width)];
     // A banner is clicked for what its key does.
     if let Some(banner) = crate::crash_view::banner(model) {
         let y = area.y.saturating_add(lines.len() as u16);
@@ -195,6 +305,45 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
     }
 
     frame.render_widget(Paragraph::new(lines).style(t.bar_style()), area);
+    // The switcher and the dirty summary are pressable, as their keys are.
+    if full_switch {
+        model.hits.add_segments(
+            switch_x,
+            area.y,
+            area.right(),
+            &[
+                ("[", None),
+                (
+                    WorkspaceView::Review.label(),
+                    Some(Action::SetWorkspaceView(WorkspaceView::Review)),
+                ),
+                (" | ", None),
+                (
+                    WorkspaceView::Repo.label(),
+                    Some(Action::SetWorkspaceView(WorkspaceView::Repo)),
+                ),
+                ("] ", None),
+            ],
+        );
+    } else if switch_width > 0 {
+        let label = format!(" {} ", view.label());
+        model.hits.add_segments(
+            switch_x,
+            area.y,
+            area.right(),
+            &[(&label, Some(Action::SetWorkspaceView(view.toggled())))],
+        );
+    }
+    if let Some(chip_x) = chip_x
+        && let Some(chip) = chip
+    {
+        model.hits.add_segments(
+            chip_x,
+            area.y,
+            area.right(),
+            &[(&chip, Some(Action::SetWorkspaceView(WorkspaceView::Review)))],
+        );
+    }
     if let Some((used, width)) = worktree_badge {
         let x = area
             .x
@@ -415,6 +564,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 name,
                 entry_idx,
                 depth,
+                badge,
                 ..
             } => {
                 let indent = "  ".repeat(*depth + 1);
@@ -430,12 +580,20 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                                 .fg(status_color)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(
-                            format!("{} ", entry.stat.kind.badge()),
-                            Style::default().fg(t.accent),
-                        ),
-                        Span::styled(name.clone(), Style::default().fg(t.ink)),
                     ];
+                    if let Some(badge) = badge {
+                        spans.push(Span::styled(
+                            format!("{} ", badge.label()),
+                            Style::default().fg(
+                                if *badge == glintdiff_core::workspace_view::TreeBadge::Deleted {
+                                    t.crit
+                                } else {
+                                    t.accent
+                                },
+                            ),
+                        ));
+                    }
+                    spans.push(Span::styled(name.clone(), Style::default().fg(t.ink)));
                     if entry.open_comments + entry.addressed_comments > 0 {
                         spans.push(Span::styled(
                             format!(" [{}]", entry.open_comments + entry.addressed_comments),
@@ -447,11 +605,22 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     spans.extend(change_spans(&entry.stat, &t, room));
                     Line::from(spans)
                 } else {
-                    Line::from(vec![
-                        Span::raw(indent),
-                        Span::styled("· ", Style::default().fg(t.muted)),
-                        Span::styled(name.clone(), Style::default().fg(t.muted)),
-                    ])
+                    let mut spans = vec![Span::raw(indent)];
+                    match badge {
+                        Some(badge) => spans.push(Span::styled(
+                            format!("{} ", badge.label()),
+                            Style::default().fg(
+                                if *badge == glintdiff_core::workspace_view::TreeBadge::Deleted {
+                                    t.crit
+                                } else {
+                                    t.accent
+                                },
+                            ),
+                        )),
+                        None => spans.push(Span::styled("· ", Style::default().fg(t.muted))),
+                    }
+                    spans.push(Span::styled(name.clone(), Style::default().fg(t.muted)));
+                    Line::from(spans)
                 }
             }
             NavRow::File { entry_idx, depth } => {
@@ -605,12 +774,14 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     }
 
     if model.diff_rows.is_empty() {
+        let empty = if model.view() == WorkspaceView::Repo {
+            " Select a repository file to read it."
+        } else {
+            " Select a file to inspect its diff."
+        };
         frame.render_widget(
-            Paragraph::new(Line::styled(
-                " Select a file to inspect its diff.",
-                Style::default().fg(t.muted),
-            ))
-            .style(t.surface_style()),
+            Paragraph::new(Line::styled(empty, Style::default().fg(t.muted)))
+                .style(t.surface_style()),
             inner,
         );
         return;
@@ -691,6 +862,28 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         model
             .hits
             .add_row(inner, y, rows, Hit::DiffRow(start + offset));
+        // The gutter of a source line is a pressable way back to Review View.
+        if model.view() == WorkspaceView::Repo
+            && let Some(DiffVisualRow::SourceLine { line_no, .. }) =
+                model.diff_rows.get(start + offset)
+            && model
+                .source_gutter
+                .as_ref()
+                .is_some_and(|gutter| gutter.at(*line_no).is_some_and(|line| line.is_marked()))
+        {
+            model.hits.add(
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width.min(2),
+                    height: rows,
+                },
+                Hit::Gutter {
+                    row: start + offset,
+                    line: *line_no,
+                },
+            );
+        }
         y = y.saturating_add(rows);
     }
 
@@ -762,10 +955,36 @@ fn diff_row_line(
                 .get(line_no.saturating_sub(1) as usize)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let mut spans = vec![Span::styled(
+            let mut spans = Vec::new();
+            if model.view() == WorkspaceView::Repo {
+                let mark = model
+                    .source_gutter
+                    .as_ref()
+                    .and_then(|gutter| gutter.at(*line_no))
+                    .copied()
+                    .unwrap_or_default();
+                let bar_style = match mark.change {
+                    SourceGutterChange::Added => Style::default().fg(t.good),
+                    SourceGutterChange::Modified => Style::default().fg(t.warn),
+                    SourceGutterChange::Unchanged if mark.deleted_before || mark.deleted_after => {
+                        Style::default().fg(t.crit)
+                    }
+                    SourceGutterChange::Unchanged => Style::default().fg(t.muted),
+                };
+                spans.push(Span::styled(
+                    format!("{} ", mark.bar()),
+                    bar_style.add_modifier(Modifier::BOLD),
+                ));
+                if mark.comments > 0 {
+                    spans.push(Span::styled("●", Style::default().fg(t.info)));
+                } else {
+                    spans.push(Span::raw(" "));
+                }
+            }
+            spans.push(Span::styled(
                 format!("{line_no:>5} │ "),
                 Style::default().fg(t.muted),
-            )];
+            ));
             spans.extend(build_highlighted_code_spans(
                 content,
                 &[],
@@ -1645,12 +1864,7 @@ fn folded_summary(comment: &ReviewComment, t: &TuiTheme) -> Vec<Span<'static>> {
 fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     let t = &model.tui_theme;
     let active = model.focus == FocusPane::Inspector;
-    let tab_title = match model.inspector_tab {
-        InspectorTab::AstSymbols => " Side panel: [AST Symbols] ",
-        InspectorTab::Comments => " Side panel: [Comments] ",
-        InspectorTab::PrAndIssues => " Side panel: [PR & Jira] ",
-        InspectorTab::Assistant => " Side panel: [Assistant] ",
-    };
+    let tab_title = format!(" Side panel: [{}] ", model.inspector_tab.title());
     let block = Block::default()
         .title(tab_title)
         .borders(Borders::ALL)
@@ -1667,12 +1881,10 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
             Style::default().fg(t.muted)
         }
     };
-    let labels = [
-        (" Comments ", InspectorTab::Comments),
-        (" AST ", InspectorTab::AstSymbols),
-        (" PR & Jira ", InspectorTab::PrAndIssues),
-        (" AI ", InspectorTab::Assistant),
-    ];
+    let labels: Vec<(String, InspectorTab)> = InspectorTab::tabs_for(model.view())
+        .iter()
+        .map(|tab| (format!(" {} ", tab.label()), *tab))
+        .collect();
     // The tab row stays pinned; only the list below it scrolls.
     let tabs_area = Rect {
         height: inner.height.min(1),
@@ -1680,10 +1892,10 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     };
     let mut spans = Vec::with_capacity(labels.len() * 2);
     let mut x = tabs_area.x;
-    for (label, tab) in labels {
+    for (label, tab) in &labels {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(label, tab_style(tab)));
-        let width = unicode_width::UnicodeWidthStr::width(label) as u16;
+        spans.push(Span::styled(label.clone(), tab_style(*tab)));
+        let width = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
         let at = x.saturating_add(1);
         let right = tabs_area.right().min(at.saturating_add(width));
         if at < right {
@@ -1693,7 +1905,7 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     width: right - at,
                     ..tabs_area
                 },
-                Hit::Tab(tab),
+                Hit::Tab(*tab),
             );
         }
         x = at.saturating_add(width);
@@ -1709,6 +1921,12 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         // The assistant tab manages its own wrapping and scrolling below the tab bar.
         if body.height > 0 {
             render_assistant_tab(model, frame, body);
+        }
+        return;
+    }
+    if model.inspector_tab == InspectorTab::FileInfo {
+        if body.height > 0 {
+            render_file_info_tab(model, frame, body);
         }
         return;
     }
@@ -1728,6 +1946,33 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         // Each comment is a card of rows; only the rows in view are built.
         render_comments_tab(model, frame, area, body);
     }
+}
+
+/// The File Info tab in Repo View: what the file in the pane is, from what both views already
+/// know. Later phases add its history and blame.
+fn render_file_info_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
+    let t = &model.tui_theme;
+    let lines: Vec<Line<'_>> = if model.file_info.is_empty() {
+        vec![Line::from(vec![
+            Span::styled(" File      ", Style::default().fg(t.muted)),
+            Span::styled(
+                "Select a repository file to see what it is.",
+                Style::default().fg(t.ink),
+            ),
+        ])]
+    } else {
+        model
+            .file_info
+            .iter()
+            .map(|row| {
+                Line::from(vec![
+                    Span::styled(format!(" {:<10}", row.label), Style::default().fg(t.muted)),
+                    Span::styled(row.value.clone(), Style::default().fg(t.ink)),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines).style(t.panel_style()), area);
 }
 
 /// Cells the body of a comment is indented by in the Comments tab, and the body of a reply.
@@ -2103,6 +2348,9 @@ fn render_footer(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
     let t = &model.tui_theme;
     let text = if let Some(ref msg) = model.status_message {
         msg.clone()
+    } else if model.view() == WorkspaceView::Repo {
+        " j/k:move  Tab:pane  Enter:open  gd/K:definition  D:line in Review  \\:Review  /:jump  i:side panel  T:theme  ,:settings  ?:help  q:quit"
+            .to_string()
     } else {
         format!(
             " j/k:move  Tab:pane  v:review  x:hunk  c:comment  m:mode  /:jump  i:side panel  s:split  T:theme({})  ,:settings  ?:help  q:quit",
@@ -2208,6 +2456,16 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 .borders(Borders::ALL)
                 .style(t.surface_style())
                 .border_style(Style::default().fg(t.border_focus));
+            let review_tabs = InspectorTab::tabs_for(WorkspaceView::Review)
+                .iter()
+                .map(|tab| tab.label())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let repo_tabs = InspectorTab::tabs_for(WorkspaceView::Repo)
+                .iter()
+                .map(|tab| tab.label())
+                .collect::<Vec<_>>()
+                .join(", ");
             let lines = vec![
                 Line::raw(
                     " Navigation:   j/k Up/Down   gg/G Top/Bottom   Ctrl-d/u Half-page   n/p Next/Prev hunk",
@@ -2219,11 +2477,14 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Code nav:     gd / Ctrl-] Go to definition   K Peek definition   Ctrl-o/i Jump back/forward",
                 ),
                 Line::raw(
-                    " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel",
+                    " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel   \\ / gv Review / Repo",
                 ),
-                Line::raw(
-                    "               1-4 Side panel tab (Comments, Symbols, PR, AI)   ] / gt Next tab   gT Previous tab",
-                ),
+                Line::from(format!(
+                    "               1-4 Side panel tab, Review View: {review_tabs}"
+                )),
+                Line::from(format!(
+                    "                                             Repo View: {repo_tabs}   ] / gt next   gT previous"
+                )),
                 Line::raw(
                     " Mouse:        Click Pane, tab, file, line or row   Wheel Scroll under the pointer   Shift-drag Select text",
                 ),
@@ -2234,7 +2495,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Diff view:    s Layout (Auto/Split/Unified)   w Ignore whitespace   W Soft wrap   E +20 ctx   F Full",
                 ),
                 Line::raw(
-                    " File view:    O Diff / Source   M Source / Preview (Markdown, images)   L Load large file",
+                    " File view:    O Diff / Source   M Source / Preview (Markdown, images)   L Load large file   D Repo: line in Review",
                 ),
                 Line::raw(
                     " Images:       I Compare a changed image (Side by side / Flip / Difference)   < / > Old / new in Flip",
@@ -3068,6 +3329,36 @@ fn short_file_label(path: &str, max_chars: usize) -> String {
         .rev()
         .collect();
     format!("…{tail}")
+}
+
+/// Cuts `spans` to `width` columns: a span that does not fit is cut, and what follows it is
+/// dropped, so something drawn after them keeps its room.
+fn cut_spans_to(spans: &mut Vec<Span<'_>>, width: usize) {
+    let mut left = width;
+    let mut kept = Vec::new();
+    for span in std::mem::take(spans) {
+        let w = span.width();
+        if w <= left {
+            left -= w;
+            kept.push(span);
+            continue;
+        }
+        let mut text = String::new();
+        let mut used = 0;
+        for ch in span.content.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + cw > left {
+                break;
+            }
+            used += cw;
+            text.push(ch);
+        }
+        if !text.is_empty() {
+            kept.push(Span::styled(text, span.style));
+        }
+        break;
+    }
+    *spans = kept;
 }
 
 fn truncate_to_chars(s: &str, max_chars: usize) -> &str {

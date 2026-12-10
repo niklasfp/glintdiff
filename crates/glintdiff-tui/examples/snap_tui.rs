@@ -32,6 +32,7 @@ use glintdiff_core::review_queue::sample::{SampleQueue, sample_clock, sample_que
 use glintdiff_core::theme::Theme;
 use glintdiff_tui::queue_picker::QueuePicker;
 use glintdiff_tui::queue_view::{QueueMsg, QueuePanel};
+use glintdiff_tui::state::{NavScope, WorkspaceView};
 use glintdiff_tui::symbols_view::SymbolFilterMsg;
 use glintdiff_tui::{AppModel, ColorSupport, DiffLayoutPref, InspectorTab, Msg, render, update};
 
@@ -120,6 +121,8 @@ const SCENES: &[&str] = &[
     "link-card-issue",
     "link-card-loading",
     "link-card-offline",
+    "repo-view",
+    "repo-view-preview",
     "worktrees",
     "worktrees-confirm",
 ];
@@ -274,6 +277,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "inspector" => {
             model.inspector_open = true;
             model.inspector_tab = InspectorTab::AstSymbols;
+        }
+        "repo-view" | "repo-view-preview" => {
+            model.enter_workspace_view(WorkspaceView::Repo);
+            model.nav_scope = NavScope::AllFiles;
+            model.repo_files = ws.list_repo_files()?;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            // A changed source file shows the gutter; the preview scene shows a Markdown file
+            // rendered in place of its text.
+            let path = if scene == "repo-view-preview" {
+                model
+                    .repo_files
+                    .iter()
+                    .find(|path| path.ends_with(".md"))
+                    .cloned()
+                    .or_else(|| model.repo_files.first().cloned())
+            } else {
+                model
+                    .entries
+                    .iter()
+                    .map(|entry| entry.stat.path.clone())
+                    .find(|path| path.ends_with(".rs"))
+                    .or_else(|| model.repo_files.first().cloned())
+            };
+            if let Some(path) = path {
+                model.load_source_sync(&ws, &path, false)?;
+                model.rebuild_nav_rows();
+                if let Some(pos) = model.nav_rows.iter().position(|row| {
+                    matches!(row, glintdiff_tui::NavRow::RepoFile { path: p, .. } if p == &path)
+                }) {
+                    model.nav_cursor = pos;
+                }
+                // Start on the first line the gutter marks, so the scene shows it.
+                if let Some(first) = model
+                    .source_gutter
+                    .as_ref()
+                    .and_then(|gutter| gutter.lines.iter().position(|line| line.is_marked()))
+                {
+                    model.diff_cursor = first;
+                    model.diff_scroll = first.saturating_sub(4);
+                }
+            }
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::AstSymbols;
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            if scene == "repo-view-preview" {
+                let _ = update(&mut model, Msg::TogglePreview);
+            }
+            model.status_message = None;
         }
         "symbols" | "symbols-filter" | "symbols-empty" => {
             // The outline of a whole file in Source view: the first file with enough symbols
@@ -660,10 +712,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(focused) = model.focused.clone() {
                 let stats: Vec<_> = model.entries.iter().map(|e| e.stat.clone()).collect();
                 let (side, line_opt) = model.current_cursor_line();
-                if let Ok((_, matches)) =
-                    ws.resolve_definitions(&focused, &stats, line_opt.unwrap_or(1), None, side)
-                    && let Some(first) = matches.first()
-                    && let Ok(snippet) = ws.load_peek_snippet(&focused, first, 5, 14)
+                if let Ok((_, matches)) = ws.resolve_definitions(
+                    glintdiff_core::nav::NavSource::Focused(&focused),
+                    &stats,
+                    line_opt.unwrap_or(1),
+                    None,
+                    side,
+                ) && let Some(first) = matches.first()
+                    && let Ok(snippet) = ws.load_peek_snippet(
+                        glintdiff_core::nav::NavSource::Focused(&focused),
+                        first,
+                        5,
+                        14,
+                    )
                 {
                     model.overlay = glintdiff_tui::Overlay::DefinitionPeek {
                         snippet: Box::new(snippet),
@@ -684,7 +745,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         side: glintdiff_core::store::DiffSide::New,
                         score: 800,
                     };
-                    if let Ok(snippet) = ws.load_peek_snippet(&focused, &target, 5, 14) {
+                    if let Ok(snippet) = ws.load_peek_snippet(
+                        glintdiff_core::nav::NavSource::Focused(&focused),
+                        &target,
+                        5,
+                        14,
+                    ) {
                         model.overlay = glintdiff_tui::Overlay::DefinitionPeek {
                             snippet: Box::new(snippet),
                             scroll: 0,

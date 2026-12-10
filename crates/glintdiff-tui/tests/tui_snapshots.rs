@@ -17,10 +17,10 @@ use glintdiff_core::pull_request::{OpenedPullRequest, PullRequestKey, PullReques
 use glintdiff_core::store::ReviewStatus;
 use glintdiff_tui::symbols_view::SymbolFilterMsg;
 use glintdiff_tui::{
-    AppModel, ColorSupport, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, Msg,
-    NavFilter, NavRow, NavViewMode, Overlay, render, update,
+    AppModel, ColorSupport, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab,
+    MainViewMode, Msg, NavFilter, NavRow, NavScope, NavViewMode, Overlay, WorkspaceView, render,
+    update,
 };
-
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
@@ -119,19 +119,42 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             }
             Effect::RequestRepoFiles => {
                 ws.target = model.target.clone();
-                let files = ws.list_repo_files().unwrap();
-                let _ = update(model, Msg::WorkerRepoFilesLoaded(files));
+                let listing = ws.list_repo_files_bounded().unwrap();
+                let next = update(
+                    model,
+                    Msg::WorkerRepoFilesLoaded {
+                        files: listing.paths,
+                        truncated: listing.truncated,
+                    },
+                );
+                apply_effects_sync(next, model, ws);
             }
             Effect::RequestLoadSource { path, allow_large } => {
                 ws.target = model.target.clone();
                 let sv = ws.load_source_file(&path, allow_large).unwrap();
                 let syn = tokenize_lines(&sv.path, &sv.blob.text);
+                let gutter = model
+                    .entries
+                    .iter()
+                    .find(|entry| entry.stat.path == path)
+                    .and_then(|entry| {
+                        ws.load_focused_file(&entry.stat, &model.diff_opts, false)
+                            .ok()
+                    })
+                    .map(|focused| {
+                        Box::new(glintdiff_core::workspace_view::SourceDiffGutter::compute(
+                            &sv.path,
+                            &focused.diff,
+                            &focused.comments,
+                        ))
+                    });
                 let _ = update(
                     model,
                     Msg::WorkerSourceLoaded {
                         seq: model.file_seq,
                         source: Box::new(sv),
                         syntax: syn,
+                        gutter,
                     },
                 );
             }
@@ -225,16 +248,16 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 side,
                 peek_only,
             } => {
-                if let Some(focused) = model.focused.clone() {
+                if let Some(document) = model.nav_target() {
                     let changed_stats: Vec<_> =
                         model.entries.iter().map(|e| e.stat.clone()).collect();
                     let (q, matches) = ws
-                        .resolve_definitions(&focused, &changed_stats, line, col, side)
+                        .resolve_definitions(document.as_source(), &changed_stats, line, col, side)
                         .unwrap();
                     let query_name = q.map(|q| q.identifier.name).unwrap_or_default();
                     let initial_snippet =
                         if matches.len() == 1 && (peek_only || !matches[0].is_changed_file) {
-                            ws.load_peek_snippet(&focused, &matches[0], 5, 15)
+                            ws.load_peek_snippet(document.as_source(), &matches[0], 5, 15)
                                 .ok()
                                 .map(Box::new)
                         } else {
@@ -255,7 +278,14 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             }
             Effect::LoadPeekSnippet { seq, target } => {
                 if let Some(focused) = model.focused.clone() {
-                    let snippet = ws.load_peek_snippet(&focused, &target, 5, 15).unwrap();
+                    let snippet = ws
+                        .load_peek_snippet(
+                            glintdiff_core::nav::NavSource::Focused(&focused),
+                            &target,
+                            5,
+                            15,
+                        )
+                        .unwrap();
                     let next = update(
                         model,
                         Msg::WorkerPeekSnippetLoaded {
@@ -1071,6 +1101,116 @@ fn fuzzy_jump_moves_its_selection_with_arrows_tab_and_ctrl_n_p() {
         help.contains("Tab/Shift-Tab or Ctrl-n/p Move the selection"),
         "{help}"
     );
+}
+
+#[test]
+fn repo_view_toggles_with_backslash_and_gv_and_keeps_each_views_tab() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert_eq!(model.view(), WorkspaceView::Review);
+    // Put the diff cursor on new-side line 2, the changed line.
+    model.diff_cursor = model
+        .diff_rows
+        .iter()
+        .position(|row| match row {
+            DiffVisualRow::UnifiedLine { line, .. } => line.new_line == Some(2),
+            DiffVisualRow::SplitRow { row, .. } => [row.left.as_ref(), row.right.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|line| line.new_line == Some(2)),
+            _ => false,
+        })
+        .expect("the changed line");
+
+    // `\` enters Repo View: the tree, AST Symbols first, and the source of the file it shows.
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    assert_eq!(model.nav_scope, NavScope::AllFiles);
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
+    assert!(model.repo_files_loaded);
+    assert_eq!(model.main_view_mode, MainViewMode::Source);
+    assert_eq!(model.shown_path(), Some("src/calc.rs"));
+    assert!(model.source_view.is_some(), "the handoff opens the file");
+    assert_eq!(
+        model.current_cursor_line().1,
+        Some(2),
+        "the same new-side line"
+    );
+
+    model.inspector_tab = InspectorTab::FileInfo;
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('v'));
+    assert_eq!(model.view(), WorkspaceView::Review);
+    assert_eq!(model.nav_scope, NavScope::Changed);
+    assert_eq!(model.inspector_tab, InspectorTab::Comments);
+    assert_eq!(model.main_view_mode, MainViewMode::Diff);
+    assert_eq!(model.shown_path(), Some("src/calc.rs"));
+
+    // Each view keeps its own tab.
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.inspector_tab, InspectorTab::FileInfo);
+    // `4` is no tab in Repo View; `1` is AST Symbols.
+    press(&mut model, &mut ws, KeyCode::Char('4'));
+    assert_eq!(model.inspector_tab, InspectorTab::FileInfo);
+    press(&mut model, &mut ws, KeyCode::Char('1'));
+    assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
+}
+
+#[test]
+fn repo_view_source_shows_the_gutter_and_d_opens_the_line_in_review() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    let gutter = model
+        .source_gutter
+        .as_ref()
+        .expect("a gutter for a changed file");
+    assert_eq!(
+        gutter.at(2).map(|line| line.change),
+        Some(glintdiff_core::workspace_view::SourceGutterChange::Modified)
+    );
+    let screen = render_to_string(&mut model, 150, 30);
+    assert!(screen.contains("src/calc.rs [Source"), "{screen}");
+    assert!(screen.contains("~"), "the gutter bar is drawn:\n{screen}");
+
+    // The cursor on the changed line; `D` goes to the same line in Review View.
+    model.diff_cursor = 1;
+    press(&mut model, &mut ws, KeyCode::Char('D'));
+    assert_eq!(model.view(), WorkspaceView::Review);
+    assert_eq!(model.main_view_mode, MainViewMode::Diff);
+    assert_eq!(model.shown_path(), Some("src/calc.rs"));
+    assert_eq!(
+        model.current_cursor_line().1,
+        Some(2),
+        "D lands on the source line"
+    );
+}
+
+#[test]
+fn repo_view_is_the_only_view_with_a_file_info_tab() {
+    assert_eq!(
+        InspectorTab::tabs_for(WorkspaceView::Repo),
+        [
+            InspectorTab::AstSymbols,
+            InspectorTab::FileInfo,
+            InspectorTab::Assistant,
+        ]
+    );
+    assert_eq!(
+        InspectorTab::numbered(WorkspaceView::Repo, '3'),
+        Some(InspectorTab::Assistant)
+    );
+    assert_eq!(InspectorTab::numbered(WorkspaceView::Repo, '4'), None);
 }
 
 #[test]
@@ -6812,7 +6952,10 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
     let screen = render_to_string(&mut model, 150, 34);
     let header = screen.lines().next().unwrap();
     assert!(header.contains("feat/tui-test -> main"), "{header}");
-    assert!(header.contains("[Pull Request #7]"), "{header}");
+    assert!(
+        header.contains("[Pull Request #7]"),
+        "a range is a read-only snapshot: {header}"
+    );
     assert!(header.contains("PR #7"), "{header}");
     assert!(
         !header.contains("(origin)"),
@@ -10927,11 +11070,10 @@ fn the_keymap_names_the_side_panel_tab_keys() {
     let _ = update(&mut model, Msg::ToggleHelp);
     let help = render_to_string(&mut model, 156, 40);
     assert!(
-        help.contains(
-            "1-4 Side panel tab (Comments, Symbols, PR, AI)   ] / gt Next tab   gT Previous tab"
-        ),
+        help.contains("1-4 Side panel tab, Review View: Comments, AST, PR & Jira, AI"),
         "{help}"
     );
+    assert!(help.contains("Repo View: AST, File Info, AI"), "{help}");
 }
 
 /// Opens Settings on the Comment Labels section.
@@ -11296,19 +11438,14 @@ fn a_click_on_a_side_panel_tab_shows_it() {
         (" AST ", InspectorTab::AstSymbols),
     ] {
         let screen = render_to_string(&mut model, 150, 36);
-        let (x, y) = cell_of(&screen, label, Some(" PR & Jira "));
-        // The middle of the label, not its padding.
-        let _ = click(&mut model, (x + 2, y));
+        let (x, y) = cell_of(&screen, label, Some("AST"));
+        // The middle of the label, not its edge.
+        let _ = click(&mut model, (x + 1, y));
         assert_eq!(model.inspector_tab, tab, "{label}");
         assert_eq!(model.focus, FocusPane::Inspector);
         let screen = render_to_string(&mut model, 150, 36);
-        let title = match tab {
-            InspectorTab::AstSymbols => "[AST Symbols]",
-            InspectorTab::Comments => "[Comments]",
-            InspectorTab::PrAndIssues => "[PR & Jira]",
-            InspectorTab::Assistant => "[Assistant]",
-        };
-        assert!(screen.contains(title), "{screen}");
+        let title = format!("[{}]", tab.title());
+        assert!(screen.contains(&title), "{screen}");
     }
 }
 
@@ -11321,8 +11458,8 @@ fn the_side_panel_opens_on_comments_before_ast_symbols() {
     let screen = render_to_string(&mut model, 150, 36);
     assert!(screen.contains("Side panel: [Comments]"), "{screen}");
     // The tab row shows them in that order, `1` before `2`.
-    let comments = cell_of(&screen, " Comments ", None);
-    let ast = cell_of(&screen, " AST ", None);
+    let comments = cell_of(&screen, " Comments ", Some(" AST "));
+    let ast = cell_of(&screen, " AST ", Some(" AST "));
     assert!(comments.0 < ast.0, "Comments comes first:\n{screen}");
 }
 
@@ -16049,4 +16186,307 @@ mod worktrees {
         }
         assert!(model.queue.opened.is_none(), "nothing was opened");
     }
+}
+
+#[test]
+fn gd_in_repo_view_reads_an_unchanged_source_and_ctrl_o_crosses_back() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("a.rs"), "pub fn helper() -> i32 { 1 }\n").unwrap();
+    std::fs::write(repo.join("c.rs"), "helper();\n").unwrap();
+    std::fs::write(repo.join("b.rs"), "pub fn call() -> i32 { helper() }\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/base"]);
+    std::fs::write(repo.join("b.rs"), "pub fn call() -> i32 { helper() + 1 }\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "change"]);
+
+    let mut ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    model.focus = glintdiff_tui::FocusPane::Files;
+
+    // Select the unchanged c.rs in the tree and open it.
+    let position = model
+        .nav_rows
+        .iter()
+        .position(
+            |row| matches!(row, glintdiff_tui::NavRow::RepoFile { path, .. } if path == "c.rs"),
+        )
+        .expect("c.rs in the tree");
+    model.nav_cursor = position;
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.shown_path(), Some("c.rs"));
+    assert_eq!(model.view(), WorkspaceView::Repo);
+
+    // `gd` on the call in c.rs resolves to the definition in the unchanged a.rs.
+    model.diff_cursor = 0;
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('d'));
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    assert_eq!(
+        model.shown_path(),
+        Some("a.rs"),
+        "the definition's file; status={:?}",
+        model.status_message
+    );
+
+    // Back to Review View, then `Ctrl-o` returns into Repo View.
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Review);
+    let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let msg = glintdiff_tui::runtime::map_key(key, &model, 10).expect("Ctrl-o");
+    let effects = update(&mut model, msg);
+    apply_effects_sync(effects, &mut model, &mut ws);
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    assert_eq!(model.shown_path(), Some("c.rs"));
+}
+
+#[test]
+fn the_review_header_keeps_the_panel_indicator_at_151_and_152_columns() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    for width in [151u16, 152] {
+        let header = render_to_string(&mut model, width, 30)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(header.contains("b:files"), "{width}: {header}");
+        assert!(header.contains("i:side panel"), "{width}: {header}");
+        assert!(header.contains("reviewed"), "{width}: {header}");
+    }
+}
+
+#[test]
+fn repo_to_review_handoff_moves_to_the_nearest_diff_line_without_expanding_context() {
+    use crossterm::event::KeyCode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    let mut base = String::new();
+    for i in 1..=80 {
+        base.push_str(&format!("let line_{i} = {i};\n"));
+    }
+    std::fs::write(repo.join("long.rs"), &base).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/long"]);
+    let changed = base.replacen("let line_2 = 2;", "let line_2 = 20;", 1);
+    std::fs::write(repo.join("long.rs"), changed).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "change"]);
+
+    let mut ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('O'));
+    assert!(model.jump_to_line_on_side(60, glintdiff_core::store::DiffSide::New, None));
+    assert_eq!(model.current_cursor_line().1, Some(60));
+
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Review);
+    assert_eq!(model.main_view_mode, MainViewMode::Diff);
+    assert!(!model.diff_opts.expand_all_context);
+    assert!(
+        model.current_cursor_line().1.is_some_and(|line| line <= 5),
+        "the nearest diff line, not line 60: {:?}",
+        model.current_cursor_line()
+    );
+}
+
+#[test]
+fn sync_in_repo_view_does_not_move_the_side_panel_tab() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let mut ws = ws;
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    model.inspector_tab = InspectorTab::FileInfo;
+    press(&mut model, &mut ws, KeyCode::Char('S'));
+    assert_eq!(model.inspector_tab, InspectorTab::FileInfo);
+}
+
+#[test]
+fn the_repo_gutter_follows_the_whitespace_toggle() {
+    use crossterm::event::KeyCode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("space.rs"), "let a = 1;\nlet b = 2;\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/space"]);
+    std::fs::write(repo.join("space.rs"), "let  a = 1;\nlet b = 2;\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "space"]);
+
+    let mut ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    model.focus = glintdiff_tui::FocusPane::Files;
+    let position = model
+        .nav_rows
+        .iter()
+        .position(
+            |row| matches!(row, glintdiff_tui::NavRow::RepoFile { path, .. } if path == "space.rs"),
+        )
+        .expect("space.rs in the tree");
+    model.nav_cursor = position;
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.shown_path(), Some("space.rs"));
+    assert!(
+        model
+            .source_gutter
+            .as_ref()
+            .is_some_and(|gutter| !gutter.is_empty()),
+        "a whitespace-only change marks the gutter"
+    );
+    // `w` alone reads the source again, with the new options: the gutter follows.
+    press(&mut model, &mut ws, KeyCode::Char('w'));
+    assert!(model.diff_opts.ignore_whitespace);
+    assert_eq!(model.shown_path(), Some("space.rs"));
+    assert_eq!(model.main_view_mode, glintdiff_tui::MainViewMode::Source);
+    assert!(
+        model
+            .source_gutter
+            .as_ref()
+            .is_none_or(|gutter| gutter.is_empty()),
+        "with whitespace ignored the gutter is empty: {:?}",
+        model.source_gutter
+    );
+}
+
+#[test]
+fn context_keys_belong_to_review_view_in_repo_view() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let mut ws = ws;
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    let source = model.source_view.as_ref().map(|view| view.path.clone());
+    press(&mut model, &mut ws, KeyCode::Char('F'));
+    assert!(!model.diff_opts.expand_all_context);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE)
+    );
+    assert_eq!(
+        model.source_view.as_ref().map(|view| view.path.clone()),
+        source
+    );
+    press(&mut model, &mut ws, KeyCode::Char('E'));
+    assert!(!model.diff_opts.expand_all_context);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE)
+    );
+}
+
+#[test]
+fn the_repo_header_always_shows_the_view_switcher() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.switch_workspace_view(WorkspaceView::Repo, &mut Vec::new());
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    for width in [60u16, 80, 100, 120, 140, 156, 170] {
+        let header = render_to_string(&mut model, width, 30)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(header.contains("Repo"), "{width}: {header}");
+        if width >= 100 {
+            assert!(header.contains("Review"), "{width}: {header}");
+        }
+    }
+}
+
+#[test]
+fn handing_an_unchanged_file_back_to_the_review_opens_the_last_changed_file_at_its_line() {
+    use crossterm::event::KeyCode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(repo.join("new.rs"), "pub fn n() -> i32 { 2 }\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    git(repo, &["checkout", "-b", "feat/hand"]);
+    std::fs::write(repo.join("new.rs"), "pub fn n() -> i32 { 20 }\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "change"]);
+
+    let mut ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    // Review View reads `new.rs` on line 1; it is remembered when the view is left.
+    assert_eq!(model.shown_path(), Some("new.rs"));
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    model.focus = glintdiff_tui::FocusPane::Files;
+    let position = model
+        .nav_rows
+        .iter()
+        .position(
+            |row| matches!(row, glintdiff_tui::NavRow::RepoFile { path, .. } if path == "a.rs"),
+        )
+        .expect("a.rs in the tree");
+    model.nav_cursor = position;
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.shown_path(), Some("a.rs"));
+
+    // `a.rs` is not part of the review: Review View opens its own last changed file instead.
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Review);
+    assert_eq!(model.shown_path(), Some("new.rs"));
+    assert_eq!(model.main_view_mode, glintdiff_tui::MainViewMode::Diff);
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m == "Jumped to new.rs:1"),
+        "{:?}",
+        model.status_message
+    );
+}
+
+#[test]
+fn handing_back_to_the_review_says_when_there_is_no_changed_file() {
+    use crossterm::event::KeyCode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    let ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let mut ws = ws;
+    assert!(model.entries.is_empty(), "nothing changed");
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    press(&mut model, &mut ws, KeyCode::Char('\\'));
+    assert_eq!(model.view(), WorkspaceView::Review);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE)
+    );
 }

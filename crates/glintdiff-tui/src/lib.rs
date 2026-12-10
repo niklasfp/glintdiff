@@ -39,8 +39,9 @@ pub mod worker;
 pub use runtime::{CRASH_APP, restore_terminal_after_panic, run_queue, run_tui};
 pub use settings::{SettingsOverlayState, SettingsSection};
 pub use state::{
-    AppModel, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, Msg, NavFilter,
-    NavRow, NavViewMode, Overlay, PUBLISHED_LOCK_STATUS, update,
+    AppModel, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, MainViewMode, Msg,
+    NavFilter, NavRow, NavScope, NavViewMode, Overlay, PUBLISHED_LOCK_STATUS, WorkspaceView,
+    update,
 };
 pub use theme::{ColorSupport, TuiTheme};
 pub use view::render;

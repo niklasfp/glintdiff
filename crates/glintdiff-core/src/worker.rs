@@ -23,7 +23,7 @@ use crate::autolink_settings::{self, ImportReport};
 use crate::config::AppConfig;
 use crate::diff::DiffOptions;
 use crate::git::{DiffTarget, FileChangeStat, RepoContext};
-use crate::nav::{DefinitionMatch, PeekSnippet};
+use crate::nav::{DefinitionMatch, NavSource, PeekSnippet};
 use crate::providers::{ExternalReviewContext, PublishReviewRequest, SyncReport};
 use crate::pull_request::{OpenedPullRequest, PullRequestOpening, PullRequestRef};
 use crate::store::{DiffSide, ReviewComment, ReviewSession};
@@ -53,6 +53,23 @@ pub trait WorkerFrontend: fmt::Debug + 'static {
 
     /// Runs a frontend job on the worker thread.
     fn run(job: Self::Job) -> Self::JobDone;
+}
+
+/// The document a code navigation request starts from: the diff of the focused file, or a
+/// read-only source file of Repo View.
+#[derive(Debug)]
+pub enum NavTarget {
+    Focused(Box<FocusedFileView>),
+    Source(Box<SourceFileView>),
+}
+
+impl NavTarget {
+    pub fn as_source(&self) -> NavSource<'_> {
+        match self {
+            Self::Focused(view) => NavSource::Focused(view),
+            Self::Source(view) => NavSource::Source(view),
+        }
+    }
 }
 
 /// Requests dispatched from a frontend to the background worker.
@@ -95,6 +112,11 @@ pub enum WorkerReq<F: WorkerFrontend> {
         path: String,
         target: DiffTarget,
         allow_large: bool,
+        /// The changed row of `path`, when it is one: the source is then loaded with its
+        /// [`SourceDiffGutter`](crate::workspace_view::SourceDiffGutter).
+        gutter: Option<Box<FileChangeStat>>,
+        /// The diff options the review shows, so the gutter marks the same lines as the diff.
+        diff_opts: DiffOptions,
     },
     SyncExternal {
         config: Box<AppConfig>,
@@ -122,7 +144,7 @@ pub enum WorkerReq<F: WorkerFrontend> {
     },
     ResolveDefinition {
         seq: u64,
-        focused: Box<FocusedFileView>,
+        document: NavTarget,
         changed_stats: Vec<FileChangeStat>,
         target: DiffTarget,
         line: u32,
@@ -132,7 +154,7 @@ pub enum WorkerReq<F: WorkerFrontend> {
     },
     LoadPeekSnippet {
         seq: u64,
-        focused: Box<FocusedFileView>,
+        document: NavTarget,
         target_mode: DiffTarget,
         definition: Box<DefinitionMatch>,
     },
@@ -184,11 +206,16 @@ pub enum WorkerResp<F: WorkerFrontend> {
     },
     RepoFilesLoaded {
         files: Vec<String>,
+        /// The listing stopped at the repository's file-count cap.
+        truncated: bool,
     },
     SourceLoaded {
         seq: u64,
         source: Box<SourceFileView>,
         syntax: F::Syntax,
+        /// Where the source file changed and where its new-side comments are, when it is a
+        /// file of the active diff target.
+        gutter: Option<Box<crate::workspace_view::SourceDiffGutter>>,
     },
     ExternalSynced {
         report: Box<SyncReport>,
@@ -351,8 +378,11 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         }
         WorkerReq::ListRepoFiles { target } => {
             ws.target = target;
-            match ws.list_repo_files() {
-                Ok(files) => WorkerResp::RepoFilesLoaded { files },
+            match ws.list_repo_files_bounded() {
+                Ok(listing) => WorkerResp::RepoFilesLoaded {
+                    files: listing.paths,
+                    truncated: listing.truncated,
+                },
                 Err(e) => failed(0, WorkerTask::RepoFiles, e),
             }
         }
@@ -361,6 +391,8 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             path,
             target,
             allow_large,
+            gutter,
+            diff_opts,
         } => {
             ws.target = target;
             match ws.load_source_file(&path, allow_large) {
@@ -370,10 +402,16 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                     } else {
                         F::highlight(&source.path, &source.blob.text)
                     };
+                    // The gutter is worked out here, on the worker thread: a frontend never
+                    // diffs a file while it draws.
+                    let gutter = gutter
+                        .and_then(|stat| ws.load_source_gutter(&stat, &diff_opts).ok())
+                        .map(Box::new);
                     WorkerResp::SourceLoaded {
                         seq,
                         source: Box::new(source),
                         syntax,
+                        gutter,
                     }
                 }
                 Err(e) => failed(seq, WorkerTask::Source, e),
@@ -410,7 +448,7 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         }
         WorkerReq::ResolveDefinition {
             seq,
-            focused,
+            document,
             changed_stats,
             target,
             line,
@@ -419,13 +457,13 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             peek_only,
         } => {
             ws.target = target;
-            match ws.resolve_definitions(&focused, &changed_stats, line, col, side) {
+            match ws.resolve_definitions(document.as_source(), &changed_stats, line, col, side) {
                 Ok((query_opt, matches)) => {
                     let query_name = query_opt.map(|q| q.identifier.name).unwrap_or_default();
                     let (before, after) = F::PEEK_CONTEXT;
                     let initial_snippet =
                         if matches.len() == 1 && (peek_only || !matches[0].is_changed_file) {
-                            ws.load_peek_snippet(&focused, &matches[0], before, after)
+                            ws.load_peek_snippet(document.as_source(), &matches[0], before, after)
                                 .ok()
                                 .map(Box::new)
                         } else {
@@ -444,13 +482,13 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         }
         WorkerReq::LoadPeekSnippet {
             seq,
-            focused,
+            document,
             target_mode,
             definition,
         } => {
             ws.target = target_mode;
             let (before, after) = F::PEEK_CONTEXT;
-            match ws.load_peek_snippet(&focused, &definition, before, after) {
+            match ws.load_peek_snippet(document.as_source(), &definition, before, after) {
                 Ok(snippet) => WorkerResp::PeekSnippetLoaded {
                     seq,
                     snippet: Box::new(snippet),

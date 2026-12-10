@@ -546,7 +546,18 @@ fn main() -> Result<()> {
         target,
         pr,
         theme,
+        view,
     } = selection;
+
+    // `--view` picks a view of the interactive app. A subcommand that is not one refuses it.
+    if cli.command.is_some() && cli.review.view.is_some() {
+        let mut command = <Cli as clap::CommandFactory>::command();
+        let err = command.error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "'--view <VIEW>' can only be used when the terminal app opens: this command is not one",
+        );
+        err.exit();
+    }
 
     // `--pr`: look the pull request up and fetch it, then review it like any other target.
     // Progress goes to stderr, so `mcp` and the JSON outputs keep stdout to themselves.
@@ -571,7 +582,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         None => {
-            glintdiff_tui::run_tui(&repo_path, base, target, theme, startup_notice)?;
+            glintdiff_tui::run_tui(&repo_path, base, target, theme, startup_notice, view)?;
             // It ended normally: a panic it had was caught, and is no crash.
             crash::discard_reports_of_this_run();
         }
@@ -800,7 +811,7 @@ mod tests {
 
     #[test]
     fn shared_switches_mean_the_same_after_a_subcommand() {
-        conformance::check(&Cli::command(), |args| {
+        conformance::check_after_subcommand(&Cli::command(), |args| {
             select(&[&["summary"], args].concat())
         });
     }

@@ -56,7 +56,8 @@ use glintdiff_core::thread_actions::{
     ThreadOutcome,
 };
 use glintdiff_core::whole_files::WholeFiles;
-use glintdiff_core::worker::WorkerTask;
+use glintdiff_core::worker::{NavTarget, WorkerTask};
+use glintdiff_core::workspace_view::{SourceDiffGutter, WorkspaceViews};
 use glintdiff_core::{
     FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry, SourceFileView,
 };
@@ -69,6 +70,7 @@ use crate::settings::{LabelCursor, PatternRequest, SettingsOverlayState, Setting
 use crate::symbols_view::SymbolFilterMsg;
 use crate::theme::{ColorSupport, TuiTheme};
 use glintdiff_core::review_queue::view_settings::{SavedViews, ViewForm};
+pub use glintdiff_core::workspace_view::{InspectorTab, MainViewMode, WorkspaceView};
 
 /// Which primary pane currently owns keyboard focus (shared with the desktop app).
 pub use glintdiff_core::focus::FocusPane;
@@ -164,48 +166,6 @@ impl DiffLayoutPref {
     }
 }
 
-/// Active tab inside the toggleable right side panel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum InspectorTab {
-    #[default]
-    Comments,
-    AstSymbols,
-    PrAndIssues,
-    Assistant,
-}
-
-impl InspectorTab {
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::Comments => Self::AstSymbols,
-            Self::AstSymbols => Self::PrAndIssues,
-            Self::PrAndIssues => Self::Assistant,
-            Self::Assistant => Self::Comments,
-        }
-    }
-
-    /// The tab before this one, in the order the tabs are shown.
-    pub fn previous(self) -> Self {
-        match self {
-            Self::Comments => Self::Assistant,
-            Self::AstSymbols => Self::Comments,
-            Self::PrAndIssues => Self::AstSymbols,
-            Self::Assistant => Self::PrAndIssues,
-        }
-    }
-
-    /// The tab a digit key picks: `1` is the first tab shown, `4` the last.
-    pub fn numbered(digit: char) -> Option<Self> {
-        match digit {
-            '1' => Some(Self::Comments),
-            '2' => Some(Self::AstSymbols),
-            '3' => Some(Self::PrAndIssues),
-            '4' => Some(Self::Assistant),
-            _ => None,
-        }
-    }
-}
-
 /// File navigator scope (`Changed` diff files vs `All Files` repository tree).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavScope {
@@ -228,14 +188,6 @@ impl NavScope {
             Self::AllFiles => "All Files",
         }
     }
-}
-
-/// Active content mode in the main viewer pane.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MainViewMode {
-    #[default]
-    Diff,
-    Source,
 }
 
 /// Visible row in the file navigator list.
@@ -265,6 +217,8 @@ pub enum NavRow {
         entry_idx: Option<usize>,
         depth: usize,
         parent_dir: Option<String>,
+        /// The change badge of the active diff target (the `?` of an untracked file).
+        badge: Option<glintdiff_core::workspace_view::TreeBadge>,
     },
 }
 
@@ -725,6 +679,8 @@ pub struct AppModel {
     pub collapsed_dirs: HashSet<String>,
     pub repo_files: Vec<String>,
     pub repo_files_loaded: bool,
+    /// The repository file listing stopped at its cap, so the tree is incomplete.
+    pub repo_files_truncated: bool,
     pub nav_rows: Vec<NavRow>,
     pub nav_cursor: usize,
     pub nav_scroll: usize,
@@ -738,9 +694,18 @@ pub struct AppModel {
     pub focused: Option<FocusedFileView>,
     pub old_syntax: Vec<Vec<SyntaxSpan>>,
     pub new_syntax: Vec<Vec<SyntaxSpan>>,
+    /// Which workspace view is shown, and what each view remembers.
+    pub views: WorkspaceViews,
     pub main_view_mode: MainViewMode,
     pub source_view: Option<SourceFileView>,
     pub source_syntax: Vec<Vec<SyntaxSpan>>,
+    /// Where the source file in the pane changed and where its new-side comments are, while
+    /// Repo View shows a file of the active diff target.
+    pub source_gutter: Option<SourceDiffGutter>,
+    /// The File Info tab's rows for the file in the pane, built when it loads.
+    pub file_info: Vec<glintdiff_core::workspace_view::FileInfoRow>,
+    /// A file and line to open when Repo View's file listing arrives: the handoff's target.
+    pub pending_repo_handoff: Option<(String, u32)>,
     /// The files the reviewer asked to see whole (`L`). Every request for a file asks it:
     /// [`Self::load_file_effect`] and [`Self::load_source_effect`] build them all.
     pub whole_files: WholeFiles,
@@ -810,6 +775,9 @@ pub struct AppModel {
     /// A jump to a pull request thread (the path of its file and the host's id of the
     /// thread) that waits for the diff of its file: it is placed once the diff is in.
     pub pending_thread: Option<(String, String)>,
+    /// The pending jump is the view handoff: when its line is outside the diff, go to the
+    /// nearest changed line instead of expanding the whole file.
+    pub pending_jump_nearest: bool,
     pub pending_g: bool,
 
     pub theme_registry: ThemeRegistry,
@@ -1417,6 +1385,7 @@ impl AppModel {
             collapsed_dirs: HashSet::new(),
             repo_files: Vec::new(),
             repo_files_loaded: false,
+            repo_files_truncated: false,
             nav_rows: Vec::new(),
             nav_cursor: 0,
             nav_scroll: 0,
@@ -1425,6 +1394,10 @@ impl AppModel {
             old_syntax: Vec::new(),
             new_syntax: Vec::new(),
             main_view_mode: MainViewMode::Diff,
+            views: WorkspaceViews::new(),
+            source_gutter: None,
+            file_info: Vec::new(),
+            pending_repo_handoff: None,
             source_view: None,
             source_syntax: Vec::new(),
             whole_files: WholeFiles::default(),
@@ -1460,6 +1433,7 @@ impl AppModel {
             pending_jump: None,
             pending_comment: None,
             pending_thread: None,
+            pending_jump_nearest: false,
             pending_g: false,
             theme_registry,
             theme_spec: resolution.requested,
@@ -1572,7 +1546,257 @@ impl AppModel {
         Ok(listed.clone())
     }
 
-    /// Rebuilds the visible `nav_rows` from `entries`, `nav_mode`, `nav_filter`, and collapsed state.
+    /// The view the workspace shows.
+    pub fn view(&self) -> WorkspaceView {
+        self.views.active()
+    }
+
+    /// Sets the active view without handing anything over (what `--view` asks at start).
+    pub fn enter_workspace_view(&mut self, view: WorkspaceView) {
+        self.views.set_active(view);
+        self.inspector_tab = InspectorTab::default_for(view);
+        if view == WorkspaceView::Repo {
+            self.main_view_mode = MainViewMode::Source;
+            self.nav_scope = NavScope::AllFiles;
+            self.diff_rows.clear();
+        }
+    }
+
+    /// Shows `view` with what it remembered, without opening a file: a jump restores its own
+    /// location next.
+    pub fn restore_workspace_view(&mut self, view: WorkspaceView) {
+        if self.view() == view {
+            return;
+        }
+        self.remember_view_state();
+        self.views.set_active(view);
+        self.restore_view_state();
+        self.nav_scope = match view {
+            WorkspaceView::Repo => NavScope::AllFiles,
+            WorkspaceView::Review => NavScope::Changed,
+        };
+    }
+
+    /// The navigator cursor's row, by the file path or folder the row stands for.
+    fn nav_cursor_key(&self) -> Option<String> {
+        match self.nav_rows.get(self.nav_cursor) {
+            Some(NavRow::File { .. } | NavRow::RepoFile { .. }) => {
+                self.selected_path().map(str::to_string)
+            }
+            Some(NavRow::DirHeader { dir_path, .. }) => Some(format!("dir:{dir_path}")),
+            Some(NavRow::GroupHeader { bucket, .. }) => Some(format!("bucket:{}", bucket.label())),
+            None => None,
+        }
+    }
+
+    /// Puts the navigator cursor back on the row `key` names, when the rows of the view have
+    /// one.
+    fn restore_nav_cursor(&mut self, key: Option<&str>) {
+        let Some(key) = key else { return };
+        let position = self.nav_rows.iter().position(|row| match (row, key) {
+            (NavRow::DirHeader { dir_path, .. }, _) => key == format!("dir:{dir_path}"),
+            (NavRow::GroupHeader { bucket, .. }, _) => key == format!("bucket:{}", bucket.label()),
+            (NavRow::File { entry_idx, .. }, _) => self
+                .entries
+                .get(*entry_idx)
+                .is_some_and(|entry| entry.stat.path == key),
+            (NavRow::RepoFile { path, .. }, _) => path == key,
+        });
+        if let Some(position) = position {
+            self.nav_cursor = position;
+        }
+    }
+
+    /// Copies the live per-view fields into the active view's memory.
+    fn remember_view_state(&mut self) {
+        let tab = self.inspector_tab;
+        let cursor = self.nav_cursor_key();
+        let scroll = self.nav_scroll;
+        let collapsed: std::collections::BTreeSet<String> =
+            self.collapsed_dirs.iter().cloned().collect();
+        let last_path = self
+            .shown_path()
+            .map(str::to_string)
+            .or_else(|| self.selected_path().map(str::to_string));
+        let last_line = self.current_cursor_line().1.unwrap_or(1);
+        let mode = self.main_view_mode;
+        let memory = self.views.memory_mut();
+        memory.inspector_tab = Some(tab);
+        memory.nav_cursor = cursor;
+        memory.nav_scroll = scroll;
+        memory.collapsed_dirs = collapsed;
+        memory.last_path = last_path;
+        memory.last_line = last_line;
+        memory.main_view_mode = mode;
+    }
+
+    /// Reads the active view's memory back into the live fields.
+    fn restore_view_state(&mut self) {
+        let view = self.view();
+        self.inspector_tab = self
+            .views
+            .memory()
+            .inspector_tab
+            .unwrap_or_else(|| InspectorTab::default_for(view))
+            .or_default_for(view);
+        self.nav_scroll = self.views.memory().nav_scroll;
+        self.collapsed_dirs = self.views.memory().collapsed_dirs.iter().cloned().collect();
+        self.rebuild_nav_rows();
+        let cursor = self.views.memory().nav_cursor.clone();
+        self.restore_nav_cursor(cursor.as_deref());
+    }
+
+    /// Switches to `view`, keeping what the view left behind and handing the file and line in
+    /// the main pane over to the other view.
+    pub fn switch_workspace_view(&mut self, view: WorkspaceView, effects: &mut Vec<Effect>) {
+        if self.view() == view {
+            return;
+        }
+        self.remember_view_state();
+        let path = self
+            .shown_path()
+            .map(str::to_string)
+            .or_else(|| self.selected_path().map(str::to_string))
+            .or_else(|| self.views.memory().last_path.clone());
+        let line = self.current_cursor_line().1.unwrap_or(1);
+        self.views.set_active(view);
+        self.restore_view_state();
+        match view {
+            WorkspaceView::Repo => {
+                // Repo View shows one text and never a diff. The file is opened when the
+                // repository listing is there, so the first switch does not need it yet.
+                self.main_view_mode = MainViewMode::Source;
+                self.nav_scope = NavScope::AllFiles;
+                self.pending_repo_handoff = path.map(|path| (path, line));
+                if self.repo_files_loaded {
+                    self.resolve_repo_handoff(effects);
+                } else {
+                    effects.push(Effect::RequestRepoFiles);
+                }
+                self.rebuild_nav_rows();
+            }
+            WorkspaceView::Review => {
+                self.pending_repo_handoff = None;
+                self.nav_scope = NavScope::Changed;
+                let changed = |path: &str| self.entries.iter().any(|entry| entry.stat.path == path);
+                // The file Repo View showed when the review changes it, at the line the
+                // reviewer read there; otherwise the last changed file Review View showed,
+                // at its own remembered line.
+                let target = path
+                    .filter(|path| changed(path))
+                    .map(|path| (path, line))
+                    .or_else(|| {
+                        let memory = self.views.memory();
+                        memory
+                            .last_path
+                            .clone()
+                            .filter(|path| changed(path))
+                            .map(|path| (path, memory.last_line.max(1)))
+                    });
+                match target {
+                    Some((path, line)) => {
+                        navigate(
+                            self,
+                            path,
+                            (line, DiffSide::New),
+                            None,
+                            false,
+                            true,
+                            effects,
+                        );
+                        self.pending_jump_nearest = true;
+                    }
+                    None => {
+                        self.status_message = Some(
+                            glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE.to_string(),
+                        );
+                    }
+                }
+                self.rebuild_nav_rows();
+            }
+        }
+    }
+
+    /// Opens the file a switch from Review View left to hand over, once the repository listing
+    /// is there. A path the listing does not hold (a file beyond the cap, or one deleted in the
+    /// review) leaves Repo View with no file and says why.
+    fn resolve_repo_handoff(&mut self, effects: &mut Vec<Effect>) {
+        if self.view() != WorkspaceView::Repo {
+            return;
+        }
+        let Some((path, line)) = self.pending_repo_handoff.take() else {
+            return;
+        };
+        let in_tree = self.repo_files.iter().any(|listed| listed == &path);
+        if !in_tree {
+            if self
+                .entries
+                .iter()
+                .any(|entry| entry.stat.path == path && entry.stat.is_submodule())
+            {
+                self.status_message = Some(format!(
+                    "{} is a submodule pointer: Repo View has no file to show.",
+                    path
+                ));
+            } else if self.repo_files_truncated {
+                self.status_message = Some(format!(
+                    "{path} is past the first {} files Repo View lists.",
+                    glintdiff_core::git::MAX_REPO_FILES
+                ));
+            }
+            self.diff_rows.clear();
+            self.loading_file = false;
+            return;
+        }
+        // The folders above the file are opened so its row is not hidden in a collapsed one.
+        self.open_parents_of(&path);
+        self.focused_path = Some(path.clone());
+        self.file_seq += 1;
+        self.loading_file = true;
+        self.pending_jump = Some((path.clone(), line, DiffSide::New, None));
+        effects.push(self.load_source_effect(path));
+    }
+
+    /// Whether code navigation has a document to read: the diff of the focused file, or the
+    /// source in Repo View.
+    pub fn has_nav_target(&self) -> bool {
+        match self.view() {
+            WorkspaceView::Repo => self.source_view.is_some(),
+            WorkspaceView::Review => self.focused.is_some(),
+        }
+    }
+
+    /// Opens every folder above `path` in the navigator's tree.
+    fn open_parents_of(&mut self, path: &str) {
+        let mut parent = std::path::Path::new(path)
+            .parent()
+            .map(std::path::Path::to_path_buf);
+        while let Some(dir) = parent {
+            let dir = dir.to_string_lossy().replace('\\', "/");
+            self.collapsed_dirs.remove(&dir);
+            parent = std::path::Path::new(&dir)
+                .parent()
+                .map(std::path::Path::to_path_buf);
+        }
+    }
+
+    /// The document code navigation works on: the focused diff, or the source file in Repo
+    /// View.
+    pub fn nav_target(&self) -> Option<NavTarget> {
+        match self.view() {
+            WorkspaceView::Repo => self
+                .source_view
+                .clone()
+                .map(|view| NavTarget::Source(Box::new(view))),
+            WorkspaceView::Review => self
+                .focused
+                .clone()
+                .map(|view| NavTarget::Focused(Box::new(view))),
+        }
+    }
+
+    /// Rebuilds the visible `nav_rows` from `entries`, `nav_mode`, `nav_filter`, and collapsed
+    /// state.
     pub fn rebuild_nav_rows(&mut self) {
         let prev_selected_path = self.selected_path().map(ToString::to_string);
         let prev_selected_dir = match self.nav_rows.get(self.nav_cursor) {
@@ -1582,6 +1806,13 @@ impl AppModel {
 
         let mut rows = Vec::new();
         if self.nav_scope == NavScope::AllFiles {
+            let tree = (self.view() == WorkspaceView::Repo).then(|| {
+                glintdiff_core::workspace_view::RepoTree::build(&self.repo_files, &self.entries)
+            });
+            let path_refs: Vec<&str> = match &tree {
+                Some(tree) => tree.paths.iter().map(String::as_str).collect(),
+                None => self.repo_files.iter().map(String::as_str).collect(),
+            };
             let changed_map: std::collections::HashMap<&str, usize> = self
                 .entries
                 .iter()
@@ -1589,7 +1820,6 @@ impl AppModel {
                 .map(|(i, e)| (e.stat.path.as_str(), i))
                 .collect();
             let changed_set: HashSet<&str> = changed_map.keys().copied().collect();
-            let path_refs: Vec<&str> = self.repo_files.iter().map(String::as_str).collect();
             for tr in flatten_directory_tree(&path_refs, &self.collapsed_dirs, &changed_set, true) {
                 match tr {
                     FlatTreeRow::Dir {
@@ -1617,12 +1847,21 @@ impl AppModel {
                         ..
                     } => {
                         let entry_idx = changed_map.get(path.as_str()).copied();
+                        let badge = match &tree {
+                            Some(tree) => tree.badge(&path),
+                            None => entry_idx.map(|index| {
+                                glintdiff_core::workspace_view::TreeBadge::of_review(
+                                    &self.entries[index].stat,
+                                )
+                            }),
+                        };
                         rows.push(NavRow::RepoFile {
                             path,
                             name,
                             entry_idx,
                             depth,
                             parent_dir,
+                            badge,
                         });
                     }
                 }
@@ -1707,12 +1946,18 @@ impl AppModel {
                                 parent_dir,
                             } => {
                                 let entry_idx = filtered_indices.get(file_index).copied();
+                                let badge = entry_idx.map(|index| {
+                                    glintdiff_core::workspace_view::TreeBadge::of(
+                                        &self.entries[index].stat,
+                                    )
+                                });
                                 rows.push(NavRow::RepoFile {
                                     path,
                                     name,
                                     entry_idx,
                                     depth,
                                     parent_dir,
+                                    badge,
                                 });
                             }
                         }
@@ -1855,12 +2100,27 @@ impl AppModel {
         } else {
             tokenize_lines(&sv.path, &sv.blob.text)
         };
+        let gutter = self
+            .entries
+            .iter()
+            .find(|entry| entry.stat.path == path)
+            .and_then(|entry| ws.load_source_gutter(&entry.stat, &self.diff_opts).ok());
         self.apply_loaded_source(sv, syntax);
+        self.source_gutter = gutter;
         Ok(())
     }
 
     /// Applies freshly loaded read-only source file data into the main viewer pane.
     pub fn apply_loaded_source(&mut self, source: SourceFileView, syntax: Vec<Vec<SyntaxSpan>>) {
+        self.source_gutter = None;
+        let file_info = glintdiff_core::workspace_view::file_info_rows(
+            &source,
+            self.entries
+                .iter()
+                .find(|entry| entry.stat.path == source.path)
+                .map(|entry| &entry.stat),
+        );
+        self.file_info = file_info;
         // The Source view of the file it shows, read again (a reload): the reader's row
         // stays. Another file, or the source of the file whose diff was shown, starts at its
         // top.
@@ -1930,6 +2190,7 @@ impl AppModel {
         let preview_kept = self.preview.active && self.shows_diff_of(&focused.stat.path);
         self.focused_path = Some(focused.stat.path.clone());
         self.focused = Some(focused);
+        self.source_gutter = None;
         self.old_syntax = old_syntax;
         self.new_syntax = new_syntax;
         self.main_view_mode = MainViewMode::Diff;
@@ -2639,6 +2900,38 @@ impl AppModel {
         }
     }
 
+    /// Moves the cursor to the changed line nearest to `target_line` on the new side, for the
+    /// Review ↔ Repo handoff. It never changes how much context the diff shows.
+    pub fn jump_to_nearest_new_line(&mut self, target_line: u32) -> bool {
+        let nearest = self
+            .diff_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, visual)| {
+                let line = match visual {
+                    DiffVisualRow::UnifiedLine { line, .. } => line.new_line,
+                    DiffVisualRow::SplitRow { row, .. } => [row.left.as_ref(), row.right.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|line| line.new_line)
+                        .next(),
+                    DiffVisualRow::SourceLine { line_no, .. } => Some(*line_no),
+                    _ => None,
+                }?;
+                Some((row, line))
+            })
+            .min_by_key(|(_, line)| line.abs_diff(target_line));
+        let Some((row, line)) = nearest else {
+            return false;
+        };
+        self.diff_cursor = row;
+        self.diff_scroll = row.saturating_sub(4);
+        if let Some(path) = self.focused_path.clone() {
+            self.highlighted_line = Some((path, line, DiffSide::New));
+        }
+        true
+    }
+
     /// Captures the user's current reading position for the `Ctrl-o` / `Ctrl-i` jump stack.
     pub fn current_jump_location(&self) -> Option<JumpLocation> {
         let path = self.focused_path.clone()?;
@@ -2648,6 +2941,9 @@ impl AppModel {
             line: line.unwrap_or(1),
             scroll_offset: self.diff_scroll,
             side,
+            view: self.view(),
+            main_view_mode: self.main_view_mode,
+            rev: self.target.range_head().map(str::to_string),
         })
     }
 
@@ -2672,7 +2968,7 @@ impl AppModel {
 
         if matches.len() == 1 {
             let target = matches.into_iter().next().unwrap();
-            if peek_only || !target.is_changed_file {
+            if peek_only || (self.view() != WorkspaceView::Repo && !target.is_changed_file) {
                 if let Some(snippet) = initial_snippet {
                     self.overlay = Overlay::DefinitionPeek {
                         snippet: Box::new(snippet),
@@ -2900,6 +3196,12 @@ pub enum Msg {
     ToggleNavPane,
     ToggleInspector,
     ToggleInspectorTab,
+    /// `\` or `gv`: switch between Review View and Repo View.
+    ToggleWorkspaceView,
+    /// `D` in Repo View: show this file and line in Review View.
+    OpenReviewAtLine,
+    /// Show `view` (the header switcher and the command palette).
+    SetWorkspaceView(WorkspaceView),
     /// Show this side panel tab, opening the side panel when it is hidden (`1`–`4`).
     ShowInspectorTab(InspectorTab),
     /// Show the next / previous side panel tab, opening the side panel when it is hidden
@@ -3050,11 +3352,15 @@ pub enum Msg {
         old_syntax: Vec<Vec<SyntaxSpan>>,
         new_syntax: Vec<Vec<SyntaxSpan>>,
     },
-    WorkerRepoFilesLoaded(Vec<String>),
+    WorkerRepoFilesLoaded {
+        files: Vec<String>,
+        truncated: bool,
+    },
     WorkerSourceLoaded {
         seq: u64,
         source: Box<SourceFileView>,
         syntax: Vec<Vec<SyntaxSpan>>,
+        gutter: Option<Box<SourceDiffGutter>>,
     },
     WorkerExternalSynced {
         report: Box<SyncReport>,
@@ -3362,7 +3668,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.rebuild_nav_rows();
             // The first list of a start that did not wait for it: the cursor goes where a
             // start that waited puts it, on the first file.
-            if std::mem::take(&mut model.changes_loading) {
+            if std::mem::take(&mut model.changes_loading) && model.view() == WorkspaceView::Review {
                 model.select_first_file_row();
             }
 
@@ -3463,7 +3769,22 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             {
                 if model.jump_to_line_on_side(target_line, target_side, scroll_override) {
                     model.pending_jump = None;
+                    model.pending_jump_nearest = false;
                     model.focus = FocusPane::Diff;
+                } else if model.pending_jump_nearest {
+                    model.pending_jump = None;
+                    model.pending_jump_nearest = false;
+                    if model.jump_to_nearest_new_line(target_line) {
+                        model.focus = FocusPane::Diff;
+                        let landed = model.current_cursor_line().1.unwrap_or(target_line);
+                        model.status_message = Some(format!("Jumped to {target_path}:{landed}"));
+                    } else {
+                        model.status_message = Some(comment_location::missing_line_message(
+                            &target_path,
+                            target_side,
+                            target_line,
+                        ));
+                    }
                 } else if !model.diff_opts.expand_all_context
                     && let Some(stat) = model.focused.as_ref().map(|f| f.stat.clone())
                 {
@@ -3644,6 +3965,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.loading_file = false;
             // A jump waiting for a file that could not be read goes nowhere.
             model.pending_jump = None;
+            model.pending_jump_nearest = false;
             model.pending_comment = None;
             model.pending_thread = None;
             if task == WorkerTask::Open {
@@ -3657,9 +3979,17 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.status_message = Some(format!("Error: {err}"));
             return effects;
         }
-        Msg::WorkerRepoFilesLoaded(files) => {
+        Msg::WorkerRepoFilesLoaded { files, truncated } => {
             model.repo_files = files;
             model.repo_files_loaded = true;
+            model.repo_files_truncated = truncated;
+            if let Some(notice) = glintdiff_core::workspace_view::repo_files_notice(
+                truncated,
+                glintdiff_core::git::MAX_REPO_FILES,
+            ) {
+                model.status_message = Some(notice);
+            }
+            model.resolve_repo_handoff(&mut effects);
             model.rebuild_nav_rows();
             return effects;
         }
@@ -3667,10 +3997,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             seq,
             source,
             syntax,
+            gutter,
         } => {
             if seq >= model.file_seq {
                 let loaded_path = source.path.clone();
                 model.apply_loaded_source(*source, syntax);
+                model.source_gutter = gutter.map(|gutter| *gutter);
                 // A comment on a hunk and a thread are shown in the diff only: their jumps
                 // end here.
                 model.pending_comment = None;
@@ -3739,7 +4071,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 model.pending_g = true;
                 model.status_message = Some(
-                    "g... (g: top, d: go to definition, t / T: next / previous side panel tab, w: worktrees)"
+                    "g... (g: top, d: go to definition, t / T: next / previous side panel tab, v: review/repo, w: worktrees)"
                         .to_string(),
                 );
                 return effects;
@@ -3764,6 +4096,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::OpenThemePicker if model.pending_g => {
             model.pending_g = false;
             Msg::StepInspectorTab { forward: false }
+        }
+        Msg::ToggleFileReviewed if model.pending_g => {
+            model.pending_g = false;
+            Msg::ToggleWorkspaceView
         }
         other => {
             model.pending_g = false;
@@ -3797,17 +4133,42 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.focus = model.focus.or_shown(model.nav_open, model.inspector_open);
         }
         Msg::ToggleInspectorTab => {
-            model.inspector_tab = model.inspector_tab.toggle();
+            model.inspector_tab = model.inspector_tab.next(model.view());
             model.inspector_cursor = 0;
         }
         Msg::ShowInspectorTab(tab) => show_inspector_tab(model, tab),
         Msg::StepInspectorTab { forward } => {
             let tab = if forward {
-                model.inspector_tab.toggle()
+                model.inspector_tab.next(model.view())
             } else {
-                model.inspector_tab.previous()
+                model.inspector_tab.previous(model.view())
             };
             show_inspector_tab(model, tab);
+        }
+        Msg::ToggleWorkspaceView => {
+            let next = model.view().toggled();
+            model.switch_workspace_view(next, &mut effects);
+        }
+        Msg::OpenReviewAtLine => {
+            if model.view() == WorkspaceView::Repo {
+                let path = model.shown_path().map(str::to_string);
+                let in_review = path
+                    .as_deref()
+                    .is_some_and(|path| model.entries.iter().any(|e| e.stat.path == path));
+                if in_review {
+                    model.switch_workspace_view(WorkspaceView::Review, &mut effects);
+                } else {
+                    model.status_message = Some(
+                        "This file is not part of the review: there is no line to open."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Msg::SetWorkspaceView(view) => {
+            if view != model.view() {
+                model.switch_workspace_view(view, &mut effects);
+            }
         }
         Msg::OpenAssistantPrompt => {
             model.inspector_open = true;
@@ -4085,7 +4446,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::GoToDefinition => {
-            if model.focused.is_some() {
+            if model.has_nav_target() {
                 let (side, line_opt) = model.current_cursor_line();
                 let line = line_opt.unwrap_or(1);
                 model.nav_seq += 1;
@@ -4099,7 +4460,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::PeekDefinition => {
-            if model.focused.is_some() {
+            if model.has_nav_target() {
                 let (side, line_opt) = model.current_cursor_line();
                 let line = line_opt.unwrap_or(1);
                 model.nav_seq += 1;
@@ -4115,15 +4476,34 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::JumpBack => {
             if let Some(current) = model.current_jump_location() {
                 if let Some(prev) = model.jump_history.go_back(current) {
-                    navigate_to_location(
-                        model,
-                        prev.path,
-                        prev.line,
-                        prev.side,
-                        Some(prev.scroll_offset),
-                        false,
-                        &mut effects,
-                    );
+                    if prev.rev.as_deref() != model.target.range_head() {
+                        model.status_message =
+                            Some("The review changed since that position was saved.".to_string());
+                        return effects;
+                    }
+                    model.restore_workspace_view(prev.view);
+                    if prev.main_view_mode == MainViewMode::Source {
+                        model.focused_path = Some(prev.path.clone());
+                        model.file_seq += 1;
+                        model.loading_file = true;
+                        model.pending_jump = Some((
+                            prev.path.clone(),
+                            prev.line,
+                            prev.side,
+                            Some(prev.scroll_offset),
+                        ));
+                        effects.push(model.load_source_effect(prev.path));
+                    } else {
+                        navigate(
+                            model,
+                            prev.path,
+                            (prev.line, prev.side),
+                            Some(prev.scroll_offset),
+                            false,
+                            true,
+                            &mut effects,
+                        );
+                    }
                 } else {
                     model.status_message = Some("Jump history: at oldest location".to_string());
                 }
@@ -4132,15 +4512,34 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::JumpForward => {
             if let Some(current) = model.current_jump_location() {
                 if let Some(next) = model.jump_history.go_forward(current) {
-                    navigate_to_location(
-                        model,
-                        next.path,
-                        next.line,
-                        next.side,
-                        Some(next.scroll_offset),
-                        false,
-                        &mut effects,
-                    );
+                    if next.rev.as_deref() != model.target.range_head() {
+                        model.status_message =
+                            Some("The review changed since that position was saved.".to_string());
+                        return effects;
+                    }
+                    model.restore_workspace_view(next.view);
+                    if next.main_view_mode == MainViewMode::Source {
+                        model.focused_path = Some(next.path.clone());
+                        model.file_seq += 1;
+                        model.loading_file = true;
+                        model.pending_jump = Some((
+                            next.path.clone(),
+                            next.line,
+                            next.side,
+                            Some(next.scroll_offset),
+                        ));
+                        effects.push(model.load_source_effect(next.path));
+                    } else {
+                        navigate(
+                            model,
+                            next.path,
+                            (next.line, next.side),
+                            Some(next.scroll_offset),
+                            false,
+                            true,
+                            &mut effects,
+                        );
+                    }
                 } else {
                     model.status_message = Some("Jump history: at newest location".to_string());
                 }
@@ -4261,6 +4660,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         jump_to_thread(model, &thread, &mut effects);
                     }
                 }
+                InspectorTab::FileInfo => {}
             },
         },
         Msg::ToggleFileReviewed => {
@@ -4346,7 +4746,15 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::ToggleIgnoreWhitespace => {
             model.diff_opts.ignore_whitespace = !model.diff_opts.ignore_whitespace;
-            if let Some(focused) = &model.focused {
+            if model.view() == WorkspaceView::Repo {
+                // Repo View reads one text: the source is read again, so its gutter marks
+                // the lines the options now call changed.
+                if let Some(source) = &model.source_view {
+                    model.file_seq += 1;
+                    model.loading_file = true;
+                    effects.push(model.load_source_effect(source.path.clone()));
+                }
+            } else if let Some(focused) = &model.focused {
                 model.file_seq += 1;
                 effects.push(model.load_file_effect(focused.stat.clone()));
             }
@@ -4355,6 +4763,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.soft_wrap = !model.soft_wrap;
         }
         Msg::ExpandContext20 => {
+            if model.view() == WorkspaceView::Repo {
+                model.status_message =
+                    Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE.to_string());
+                return effects;
+            }
             let gap_idx = match model.diff_rows.get(model.diff_cursor) {
                 Some(DiffVisualRow::ExpandGap { gap_index, .. }) => *gap_index,
                 _ => model.current_hunk_index().unwrap_or(0),
@@ -4366,6 +4779,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::ToggleFullFileContext => {
+            if model.view() == WorkspaceView::Repo {
+                model.status_message =
+                    Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE.to_string());
+                return effects;
+            }
             model.diff_opts.expand_all_context = !model.diff_opts.expand_all_context;
             if let Some(focused) = &model.focused {
                 model.file_seq += 1;
@@ -4408,6 +4826,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.rebuild_nav_rows();
         }
         Msg::ToggleNavScope => {
+            if model.view() == WorkspaceView::Repo {
+                return effects;
+            }
             model.nav_scope = model.nav_scope.toggle();
             if model.nav_scope == NavScope::AllFiles && !model.repo_files_loaded {
                 effects.push(Effect::RequestRepoFiles);
@@ -4501,6 +4922,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::OpenCommentComposer => {
+            if model.view() == WorkspaceView::Repo {
+                model.status_message =
+                    Some(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL.to_string());
+                return effects;
+            }
             let path = model.focused_path.clone();
             // The line and the hunk are of the file in the pane. While the selected file is
             // another one, they would anchor the comment in a file the rows are not of.
@@ -4739,8 +5165,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::SyncExternal => {
             model.syncing_external = true;
-            model.inspector_open = true;
-            model.inspector_tab = InspectorTab::PrAndIssues;
+            if model.view() == WorkspaceView::Review {
+                show_inspector_tab(model, InspectorTab::PrAndIssues);
+            }
             // The footer says the sync is on its way for as long as it is.
             model.status_message = None;
             effects.push(Effect::SyncExternal);
@@ -4879,6 +5306,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
 /// Shows `tab` in the side panel and opens the panel when it is hidden. The keyboard stays
 /// with the pane that has it, as it does for `]`.
 fn show_inspector_tab(model: &mut AppModel, tab: InspectorTab) {
+    let tab = tab.or_default_for(model.view());
     model.inspector_open = true;
     if model.inspector_tab != tab {
         model.inspector_tab = tab;
@@ -5957,8 +6385,37 @@ fn navigate(
     in_diff: bool,
     effects: &mut Vec<Effect>,
 ) {
+    model.pending_jump_nearest = false;
     if record_history && let Some(cur) = model.current_jump_location() {
         model.jump_history.push(cur);
+    }
+
+    // Repo View reads one text: a definition opens its file there, at the line, changed or
+    // not. Nothing switches to a diff.
+    if model.view() == WorkspaceView::Repo {
+        if model
+            .source_view
+            .as_ref()
+            .is_some_and(|source| source.path == path)
+            && model.main_view_mode == MainViewMode::Source
+        {
+            if model.jump_to_line_on_side(line, side, scroll_override) {
+                model.focus = FocusPane::Diff;
+                model.status_message = Some(format!("Jumped to {path}:{line}"));
+            } else {
+                model.status_message =
+                    Some(comment_location::missing_line_message(&path, side, line));
+            }
+            return;
+        }
+        model.focused_path = Some(path.clone());
+        model.pending_jump = Some((path.clone(), line, side, scroll_override));
+        model.file_seq += 1;
+        model.loading_file = true;
+        model.focus = FocusPane::Diff;
+        effects.push(model.load_source_effect(path.clone()));
+        model.status_message = Some(format!("Jumped to {path}:{line}"));
+        return;
     }
 
     let changed = model.entries.iter().find(|e| e.stat.path == path).cloned();
@@ -6241,6 +6698,41 @@ fn finish_thread_jump(model: &mut AppModel, id: &str, effects: &mut Vec<Effect>)
 }
 
 pub(crate) fn maybe_request_selected_file(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    // Repo View always shows the one text of the file, changed or not.
+    if model.view() == WorkspaceView::Repo {
+        if let Some(entry) = model.selected_entry().cloned()
+            && entry.stat.kind == glintdiff_core::git::FileChangeKind::Deleted
+        {
+            model.status_message = Some(format!(
+                "{} was deleted in this review: open it in Review View to see the change.",
+                entry.stat.path
+            ));
+            return;
+        }
+        if let Some(path) = model.selected_path().map(ToString::to_string) {
+            if let Some(entry) = model
+                .entries
+                .iter()
+                .find(|entry| entry.stat.old_path.as_deref() == Some(path.as_str()))
+            {
+                model.status_message = Some(format!(
+                    "{path} was renamed in this review: {} is the file now.",
+                    entry.stat.path
+                ));
+                return;
+            }
+            if model.focused_path.as_deref() == Some(path.as_str())
+                && model.main_view_mode == MainViewMode::Source
+            {
+                return;
+            }
+            model.focused_path = Some(path.clone());
+            model.file_seq += 1;
+            model.loading_file = true;
+            effects.push(model.load_source_effect(path));
+        }
+        return;
+    }
     if let Some(entry) = model.selected_entry().cloned() {
         if model.focused_path.as_deref() == Some(entry.stat.path.as_str())
             && model.main_view_mode == MainViewMode::Diff
@@ -6271,6 +6763,7 @@ fn inspector_len(model: &AppModel) -> usize {
         InspectorTab::AstSymbols => model.symbols.rows().len(),
         InspectorTab::Comments => model.comment_tab_items().len(),
         InspectorTab::PrAndIssues => model.pr_tab_items().len(),
+        InspectorTab::FileInfo => model.file_info.len(),
         InspectorTab::Assistant => {
             model.assistant.proposals.len() + model.assistant_citations().len()
         }
