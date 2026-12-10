@@ -19,6 +19,7 @@ The assistant is off until you pick a backend under **Settings → Assistant** (
 [assistant]
 backend = "claude_code"      # "off" | "claude_code" | "acp" | "anthropic" | "openai"
 persist_history = true       # keep the conversation in .git/glintdiff.db
+allow_code_mode = false      # offer Code Mode in Repo View (opencode only); see "Code Mode"
 
 # Claude Code, headless: uses your existing Claude Code sign-in.
 [assistant.claude_code]
@@ -190,3 +191,32 @@ What this does not cover:
 - **Another version.** Which tools there are to switch off, how the adapter reports a tool call, and that a named session gets no conversation on the side, are how adapter 2.13.0 and Codex 0.172 to 0.174 behave.
 
 On Windows the preset is not offered and a command that runs `codex-acp` is refused, for the reason given for [GitHub Copilot CLI](#github-copilot-cli): Codex runs the hook files and loads the configuration it finds in its directory without asking, and on Windows GlintDiff cannot verify that the directory is yours alone.
+
+## Code Mode
+
+Everything above describes **Ask**, the read-only assistant, and it stays that way in Review View and in Repo View's Ask mode. Code Mode is the one exception: an agent that changes code in your working tree, each change after you approved it.
+
+It is off. It is offered only when all of these hold, and refused with a sentence otherwise:
+
+- `allow_code_mode = true` under `[assistant]` in `config.toml`. Settings does not show it, so turning it on is a change you make on purpose in the file.
+- Repo View, on the checked-out working tree: not a comparison of branches, not a pull request, not a single commit, and not a bare repository. The working tree is on disk and its worktree is not one Git would prune.
+- The backend is ACP and the agent is **opencode** (`opencode acp`). Claude Code, the API backends and every other ACP agent are not offered Code Mode.
+- You trusted the worktree. The first time, GlintDiff asks:
+
+  > Start opencode in Code Mode in *the worktree*? The agent runs in this worktree and can read its files without asking. It asks you before every file edit, command and web fetch, and only what you allow runs. The repository's own opencode configuration, plugins and MCP servers are not loaded. Instruction files in the worktree, such as AGENTS.md, may still be read by the agent. You are asked once per worktree.
+
+  Where the trust is kept: [Worktrees trusted for Code Mode](configuration.md#worktrees-trusted-for-code-mode).
+
+`gc`, or the `[Ask | Code]` toggle at the top of the `AI` tab in the desktop app, switches between the two. In Review View the tab shows a `Read-only` badge instead. Code Mode is drawn in amber: the `CODE MODE` badge, the tab's edge and the question box.
+
+What the agent may do:
+
+- It is started in the worktree itself, with the variables that point Git elsewhere removed from its environment. A command that is a relative path, or a program inside the worktree, is refused: the worktree cannot supply the program.
+- GlintDiff hands opencode a permission block over yours: it may `read`, `grep` and `glob` and call GlintDiff's review tools without asking; `edit`, `bash` and `webfetch` ask; files outside the worktree and every other tool are denied. The repository's own opencode configuration, plugins and MCP servers are not loaded.
+- Every request is shown as a card with **Allow once**, **Allow edits in repo (session)** and **Reject** (`y`, `Y`, `n`). Waiting for your answer has no time limit. An approval is always for that one call: GlintDiff never answers "always".
+- **Allow edits in repo (session)** is offered only for an edit whose every file is inside the worktree and outside `.git`, after links are followed. It then approves such edits for the rest of the session without asking, and never a command, a web fetch, a deletion, a move or anything else. It is kept in memory only and forgotten when you leave Code Mode or open another worktree.
+- An edit, command, deletion, move or web fetch that completes without your approval stops the answer and the agent with everything it started, as in Ask.
+- Leaving Repo View, opening another worktree, switching to Ask, **Stop** (`Esc`) and quitting answer a waiting request with a cancellation and stop the agent.
+- Code Mode has the review tools Ask has and no more: it cannot mark a comment resolved, publish, or reply on GitHub.
+
+After an answer that changed files, `N files modified · Review changes →` opens them in Review View. The Code Mode conversation is kept apart from Ask's, and only one of the two answers at a time.

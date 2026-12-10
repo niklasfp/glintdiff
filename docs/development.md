@@ -129,7 +129,7 @@ All state is in `.git/glintdiff.db`, found through the Git common dir, in WAL mo
 timeout, so the TUI, the desktop app, the MCP server and every linked worktree share one review
 at the same time. The tables are `meta` (schema version), `review_sessions`, `file_reviews`,
 `hunk_reviews`, `review_comments`, `comment_replies`, `comment_proposals`, `assistant_messages`,
-`pr_cache`, `issues`, `issue_cache`, `autolinks`, `session_issue_pins` and `diff_stat_cache`; the
+`assistant_code_messages`, `pr_cache`, `issues`, `issue_cache`, `autolinks`, `session_issue_pins` and `diff_stat_cache`; the
 migration in `store.rs` is the source of truth for their columns.
 
 Fetched issue details live in `issues`, keyed by the issue's id (tracker, host, scope, key) with
@@ -144,6 +144,10 @@ on the next open. `session_issue_pins`
 gained nullable `tracker`, `host` and `scope`, noted when the pinned issue is cached, and
 `noted_key`, the key they were noted for: they hold only while it equals `issue_key`, since an
 older version that pins again changes the key alone. A pin is still resolved by its key.
+
+Schema version 6 added `assistant_code_messages`, the conversation of the assistant's Code Mode.
+It is a table of its own, not a mode column in `assistant_messages`, so a version that knows only
+Ask never shows a Code Mode message.
 
 Comments are anchored to a branch, a file, a hunk, a line or a line range, and move through
 `Open -> Addressed -> Resolved`. Agents may reply and mark a comment addressed; only the

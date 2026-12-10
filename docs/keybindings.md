@@ -54,6 +54,9 @@ has them. `?` shows the key map inside the terminal UI.
 | `/` in the `AST` tab | Filter the symbol list as you type: fuzzy and case-insensitive on the name, and a kind label with a colon keeps that kind (`fn:`, `struct:parse`). `↓` / `↑` move through the matches, `Enter` jumps to the first match, `Esc` clears the filter. Everywhere else `/` is the fuzzy jump |
 | `A` | Ask the review assistant (`Tab` cycles quick actions; `Esc` stops an answer, `C` clears the conversation) |
 | `Enter` / `x` in the `AI` tab | Accept a proposed draft comment or jump to a cited line / dismiss the draft |
+| `gc` (both apps) | Switch the `AI` tab between Ask (read-only) and [Code Mode](assistant.md#code-mode), in Repo View while `[assistant] allow_code_mode` is on. The first time in a worktree it asks whether to trust it (`Enter` or `y` trusts, `Esc` or `n` cancels). In `glintdiff-gui` the `[Ask \| Code]` toggle at the top of the tab and **Assistant: Code Mode** in the command palette do the same |
+| `y` / `Y` / `n` in the `AI` tab, Code Mode | Answer the agent's request while the side panel has the keyboard: allow it once / allow edits of files inside the worktree for the rest of the session (offered only for such an edit) / reject it. The card's buttons do the same. In `glintdiff-gui` the card takes the place of the question box and its keyboard while it waits, so a key meant for the box never answers it |
+| `Enter` on `N files modified · Review changes →` (`AI` tab, Code Mode) | Show what the agent changed in Review View: the uncommitted changes, or the branch with its working tree when the review was of commits only |
 | `T` | Open live theme picker (`glintdiff`) / cycle theme (`glintdiff-gui`) |
 | `,` (`⌘,` / `Ctrl+,` in GUI) | Open the Settings panel |
 | `d` / `u` / `D` / `R` (in Settings, `glintdiff`) | Reset the focused setting to its default / revert it to its saved value / reset the section / reset everything (`↺` and `↶` on a row, `Reset Section` and `Reset to Defaults` in `glintdiff-gui`) |
@@ -195,7 +198,9 @@ the keyboard:
   has, the editor opens at the line that follows it there. In the Worktree Switcher it opens
   the selected worktree's folder.
 - `v`, `s`, `w`, `o`, `M`, `t`, `a`, `b`, `i`, `]`, `1` / `2` / `3` / `4`, `gt` / `gT`, `A`, `T`,
-  `S`, `P`, `#`, `r`, `N`, `Q`, `gw`, `/`, `g/`, `gf`, `gr` and `gF` do what the table says.
+  `S`, `P`, `#`, `r`, `N`, `Q`, `gw`, `/`, `g/`, `gf`, `gr`, `gF` and `ga` do what the table
+  says, and `y` / `Y` / `n` answer a request of the Code Mode agent while the side panel has the
+  keyboard.
 - `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
   `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘F` / `Ctrl+F` (find in the file the Source view shows; with the bar open and its field blurred it asks for the field back), `⇧⌘F` / `Ctrl+Shift+F` (search the repository), `⌘+` / `⌘-` / `⌘0`
   (code font size), and `+` (or `=`) / `-` / `0` / `1` while an image preview shows.

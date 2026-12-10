@@ -27,7 +27,7 @@ Every key is optional, and both apps edit the same file under **Settings** (`,` 
 - [Issue tracker patterns in Settings](#issue-tracker-patterns-in-settings)
 - [Environment variables](#environment-variables)
 
-The `[assistant]` section is described in [Review assistant](assistant.md#setting-it-up).
+The `[assistant]` section is described in [Review assistant](assistant.md#setting-it-up). Its `allow_code_mode` key (off by default, and not shown in Settings) offers [Code Mode](assistant.md#code-mode) in Repo View.
 
 ## macOS: settings saved by an earlier version
 
@@ -301,6 +301,17 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 | Windows | `%LOCALAPPDATA%\glintdiff\recent.json` |
 
 `GLINTDIFF_CONFIG` does not move this file. It stores only absolute working-tree paths and last-opened timestamps (no review content, tokens, or branch names), is written atomically with owner-only permissions on Unix, and is deleted when `[ui] remember_recent_repositories` is turned off under **Settings → Appearance & UI** (the TUI also shows and saves the setting, as both apps share `config.toml`).
+
+## Worktrees trusted for Code Mode
+
+[Code Mode](assistant.md#code-mode) starts in a worktree only after you trusted it, once per worktree. The trust is kept by the worktree's canonical path in a state file of its own, next to the recent repositories, never in `config.toml` or a repository's `.git/glintdiff.db`:
+
+| Platform | State file |
+| --- | --- |
+| macOS, Linux | `$XDG_STATE_HOME/glintdiff/code_mode_trust.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/code_mode_trust.json` |
+| Windows | `%LOCALAPPDATA%\glintdiff\code_mode_trust.json` |
+
+`GLINTDIFF_CONFIG` does not move it. It is versioned and written atomically with owner-only permissions on Unix; a file that is missing, damaged, too large or written by another version trusts nothing. Deleting it, or an entry in it, means you are asked again.
 
 ## The mouse in the terminal UI
 
