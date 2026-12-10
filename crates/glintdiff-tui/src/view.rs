@@ -450,6 +450,10 @@ fn render_workspace(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
+    if model.view() == WorkspaceView::Repo && model.history.is_commits() {
+        crate::history_view::render_navigator(model, frame, area);
+        return;
+    }
     let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Files;
     let title = match model.nav_scope {
@@ -708,6 +712,23 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         ""
     };
 
+    if model.view() == WorkspaceView::Repo
+        && let Some(inspector) = &model.history.inspector
+    {
+        let title = format!(
+            " {} {} ",
+            inspector.detail.short_oid, inspector.detail.subject
+        );
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .style(t.surface_style())
+            .border_style(t.border_style(active));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        crate::history_view::render_inspector(model, frame, inner);
+        return;
+    }
     let title = if model.main_view_mode == MainViewMode::Source {
         match &model.source_view {
             Some(sv) => format!(
@@ -1926,7 +1947,7 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     }
     if model.inspector_tab == InspectorTab::FileInfo {
         if body.height > 0 {
-            render_file_info_tab(model, frame, body);
+            crate::history_view::render_file_info(model, frame, body);
         }
         return;
     }
@@ -1946,33 +1967,6 @@ fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         // Each comment is a card of rows; only the rows in view are built.
         render_comments_tab(model, frame, area, body);
     }
-}
-
-/// The File Info tab in Repo View: what the file in the pane is, from what both views already
-/// know. Later phases add its history and blame.
-fn render_file_info_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
-    let t = &model.tui_theme;
-    let lines: Vec<Line<'_>> = if model.file_info.is_empty() {
-        vec![Line::from(vec![
-            Span::styled(" File      ", Style::default().fg(t.muted)),
-            Span::styled(
-                "Select a repository file to see what it is.",
-                Style::default().fg(t.ink),
-            ),
-        ])]
-    } else {
-        model
-            .file_info
-            .iter()
-            .map(|row| {
-                Line::from(vec![
-                    Span::styled(format!(" {:<10}", row.label), Style::default().fg(t.muted)),
-                    Span::styled(row.value.clone(), Style::default().fg(t.ink)),
-                ])
-            })
-            .collect()
-    };
-    frame.render_widget(Paragraph::new(lines).style(t.panel_style()), area);
 }
 
 /// Cells the body of a comment is indented by in the Comments tab, and the body of a reply.
@@ -2479,6 +2473,9 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                 Line::raw(
                     " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel   \\ / gv Review / Repo",
                 ),
+                Line::raw(
+                    " Repo commits: gc Commits   a Scope   f Filter   m Merges   H File history   Enter Open   Esc Back",
+                ),
                 Line::from(format!(
                     "               1-4 Side panel tab, Review View: {review_tabs}"
                 )),
@@ -2558,7 +2555,7 @@ fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               K Preview card of the row (a link under the mouse shows one too)   Esc Close the card",
                 ),
                 Line::raw(
-                    " Assistant:    A Ask (Tab: quick actions)   Enter Accept draft / jump to citation   x Dismiss draft   Esc Stop   C Clear",
+                    " Assistant:  A Ask (Tab: quick actions)   Enter Accept draft / jump to citation   x Dismiss draft  Esc Stop  C Clear",
                 ),
                 Line::raw(
                     " In Settings:  d Reset setting to default   u Revert to saved   D Reset section   R Reset all   s Save",

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Bumped whenever generated content changes, so cached fixture repositories are rebuilt.
-pub const FIXTURE_VERSION: &str = "1";
+pub const FIXTURE_VERSION: &str = "2";
 
 /// Branch that holds the base commit of every fixture repository.
 pub const BASE_BRANCH: &str = "main";
@@ -772,9 +772,14 @@ pub enum RepoKind {
     /// Minified JavaScript, very long lines, a generated file, lockfiles and binary files (one
     /// of them over the 2 MiB load cap).
     Pathological,
+    /// A generated history: 300 commits that touch one file, for the commit log, a file's
+    /// history and its dossier.
+    History,
 }
 
 impl RepoKind {
+    /// The fixtures the end-to-end runner measures by default. `History` is built on request
+    /// (the `history` criterion target), not measured by the runner: it has no change branch.
     pub const ALL: [Self; 4] = [
         Self::Small,
         Self::HugeFile,
@@ -788,6 +793,7 @@ impl RepoKind {
             Self::HugeFile => "huge-file",
             Self::ManyFiles => "many-files",
             Self::Pathological => "pathological",
+            Self::History => "history",
         }
     }
 
@@ -805,6 +811,7 @@ impl RepoKind {
             Self::Pathological => {
                 "minified JS, very long lines, generated file, lockfiles, binary files"
             }
+            Self::History => "300 commits touching one file",
         }
     }
 }
@@ -942,7 +949,25 @@ pub fn build_repo(kind: RepoKind, repo: &Path) -> io::Result<()> {
         RepoKind::HugeFile => build_huge_file(repo),
         RepoKind::ManyFiles => build_many_files(repo),
         RepoKind::Pathological => build_pathological(repo),
+        RepoKind::History => build_history(repo),
     }
+}
+
+/// Commits the history fixture generates, all touching `src/history.rs`.
+pub const HISTORY_COMMITS: usize = 300;
+
+fn build_history(repo: &Path) -> io::Result<()> {
+    let base = rust_source(700, 8 * KIB);
+    write_file(repo, "src/history.rs", &base)?;
+    write_file(repo, "README.md", "# History benchmark fixture\n")?;
+    commit_all(repo, "base")?;
+    let mut text = base;
+    for i in 0..HISTORY_COMMITS {
+        text = mutate_lines_surely(&text, 800 + i as u64, Mutation::LIGHT);
+        write_file(repo, "src/history.rs", &text)?;
+        commit_all(repo, &format!("change {i}"))?;
+    }
+    Ok(())
 }
 
 fn start_change_branch(repo: &Path) -> io::Result<()> {

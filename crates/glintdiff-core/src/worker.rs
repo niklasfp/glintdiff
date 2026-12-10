@@ -23,9 +23,13 @@ use crate::autolink_settings::{self, ImportReport};
 use crate::config::AppConfig;
 use crate::diff::DiffOptions;
 use crate::git::{DiffTarget, FileChangeStat, RepoContext};
+use crate::history::{
+    CommitDetail, CommitLogPage, CommitLogQuery, FileDossier, FileHistoryPage, HistoryCursor,
+};
 use crate::nav::{DefinitionMatch, NavSource, PeekSnippet};
 use crate::providers::{ExternalReviewContext, PublishReviewRequest, SyncReport};
 use crate::pull_request::{OpenedPullRequest, PullRequestOpening, PullRequestRef};
+use crate::references::LinkResolver;
 use crate::store::{DiffSide, ReviewComment, ReviewSession};
 use crate::thread_actions::{ThreadAction, ThreadOutcome};
 use crate::{
@@ -158,6 +162,41 @@ pub enum WorkerReq<F: WorkerFrontend> {
         target_mode: DiffTarget,
         definition: Box<DefinitionMatch>,
     },
+    /// A page of the commit history for the navigator's `Commits` view.
+    LoadCommitLog {
+        seq: u64,
+        query: Box<CommitLogQuery>,
+        /// The page goes below the ones shown rather than replacing them.
+        append: bool,
+        /// The revision the log is of; `None` is the review's head.
+        rev: Option<String>,
+        links: Box<LinkResolver>,
+    },
+    /// One commit in full, for the commit inspector.
+    LoadCommitDetail {
+        seq: u64,
+        rev: String,
+        links: Box<LinkResolver>,
+    },
+    /// A page of the commits that touched a file.
+    LoadFileHistory {
+        seq: u64,
+        path: String,
+        cursor: Option<HistoryCursor>,
+        /// The page goes below the ones shown rather than replacing them.
+        append: bool,
+        /// The revision the history is of; `None` is the review's head.
+        rev: Option<String>,
+        links: Box<LinkResolver>,
+    },
+    /// What a file is and who wrote it, for the `File Info` tab.
+    LoadFileDossier {
+        seq: u64,
+        path: String,
+        /// The revision the history in the dossier is of; `None` is the review's head.
+        rev: Option<String>,
+        links: Box<LinkResolver>,
+    },
     /// Work of the frontend's own (see [`WorkerFrontend::Job`]).
     Job(F::Job),
     Shutdown,
@@ -177,6 +216,10 @@ pub enum WorkerTask {
     Publish,
     Definition,
     Peek,
+    CommitLog,
+    CommitDetail,
+    FileHistory,
+    FileDossier,
 }
 
 /// Completed work sent back from the background worker.
@@ -250,6 +293,28 @@ pub enum WorkerResp<F: WorkerFrontend> {
     PeekSnippetLoaded {
         seq: u64,
         snippet: Box<PeekSnippet>,
+    },
+    CommitLogLoaded {
+        seq: u64,
+        append: bool,
+        /// The query the page answers, so a frontend drops a page for another filter.
+        query: Box<CommitLogQuery>,
+        page: Box<CommitLogPage>,
+    },
+    CommitDetailLoaded {
+        seq: u64,
+        detail: Box<CommitDetail>,
+    },
+    FileHistoryLoaded {
+        seq: u64,
+        path: String,
+        append: bool,
+        page: Box<FileHistoryPage>,
+    },
+    FileDossierLoaded {
+        seq: u64,
+        path: String,
+        dossier: Box<FileDossier>,
     },
     /// The result of a [`WorkerReq::Job`].
     JobDone(F::JobDone),
@@ -496,6 +561,57 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                 Err(e) => failed(seq, WorkerTask::Peek, e),
             }
         }
+        WorkerReq::LoadCommitLog {
+            seq,
+            query,
+            append,
+            rev,
+            links,
+        } => match ws.commit_log(&query, rev.as_deref(), &links) {
+            Ok(page) => WorkerResp::CommitLogLoaded {
+                seq,
+                append,
+                query,
+                page: Box::new(page),
+            },
+            Err(e) => failed(seq, WorkerTask::CommitLog, e),
+        },
+        WorkerReq::LoadCommitDetail { seq, rev, links } => match ws.commit_detail(&rev, &links) {
+            Ok(detail) => WorkerResp::CommitDetailLoaded {
+                seq,
+                detail: Box::new(detail),
+            },
+            Err(e) => failed(seq, WorkerTask::CommitDetail, e),
+        },
+        WorkerReq::LoadFileHistory {
+            seq,
+            path,
+            cursor,
+            append,
+            rev,
+            links,
+        } => match ws.file_history(&path, cursor, rev.as_deref(), &links) {
+            Ok(page) => WorkerResp::FileHistoryLoaded {
+                seq,
+                path,
+                append,
+                page: Box::new(page),
+            },
+            Err(e) => failed(seq, WorkerTask::FileHistory, e),
+        },
+        WorkerReq::LoadFileDossier {
+            seq,
+            path,
+            rev,
+            links,
+        } => match ws.file_dossier(&path, rev.as_deref(), &links) {
+            Ok(dossier) => WorkerResp::FileDossierLoaded {
+                seq,
+                path,
+                dossier: Box::new(dossier),
+            },
+            Err(e) => failed(seq, WorkerTask::FileDossier, e),
+        },
     })
 }
 

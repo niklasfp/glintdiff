@@ -73,6 +73,47 @@ fn setup_repo() -> tempfile::TempDir {
     dir
 }
 
+/// `commits` commits on `feat/tui-test`, each its own second, touching one file: more than
+/// one page of the commit log.
+fn long_history_repo(commits: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    git(repo, &["config", "user.email", "tester@example.com"]);
+    std::fs::write(repo.join("file.txt"), "0\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "Commit 0"]);
+    git(repo, &["checkout", "-b", "feat/tui-test"]);
+    for i in 1..commits {
+        std::fs::write(repo.join("file.txt"), format!("{i}\n")).unwrap();
+        git(repo, &["add", "."]);
+        let date = format!(
+            "2024-06-01T{:02}:{:02}:{:02}Z",
+            10 + i / 3600,
+            (i / 60) % 60,
+            i % 60
+        );
+        let out = Command::new("git")
+            .args(["commit", "-m", &format!("Commit {i}")])
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    dir
+}
+
 fn render_to_string(model: &mut AppModel, width: u16, height: u16) -> String {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -109,6 +150,61 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                         all_comments,
                         external: Box::new(external),
                     },
+                );
+                apply_effects_sync(next, model, ws);
+            }
+            Effect::RequestCommitLog { seq, query, append } => {
+                let page = ws.commit_log(&query, None, &model.external.links).unwrap();
+                let next = update(
+                    model,
+                    Msg::History(glintdiff_tui::history_view::HistoryMsg::LogLoaded {
+                        seq,
+                        append,
+                        query: Box::new(query.clone()),
+                        result: Ok(Box::new(page)),
+                    }),
+                );
+                apply_effects_sync(next, model, ws);
+            }
+            Effect::RequestCommitDetail { seq, rev } => {
+                let detail = ws.commit_detail(&rev, &model.external.links).unwrap();
+                let next = update(
+                    model,
+                    Msg::History(glintdiff_tui::history_view::HistoryMsg::DetailLoaded {
+                        seq,
+                        result: Ok(Box::new(detail)),
+                    }),
+                );
+                apply_effects_sync(next, model, ws);
+            }
+            Effect::RequestFileHistory {
+                seq,
+                path,
+                cursor,
+                append,
+            } => {
+                let page = ws
+                    .file_history(&path, cursor, None, &model.external.links)
+                    .unwrap();
+                let next = update(
+                    model,
+                    Msg::History(glintdiff_tui::history_view::HistoryMsg::FileLoaded {
+                        seq,
+                        append,
+                        result: Ok(Box::new(page)),
+                    }),
+                );
+                apply_effects_sync(next, model, ws);
+            }
+            Effect::RequestFileDossier { seq, path } => {
+                let dossier = ws.file_dossier(&path, None, &model.external.links).unwrap();
+                let next = update(
+                    model,
+                    Msg::History(glintdiff_tui::history_view::HistoryMsg::DossierLoaded {
+                        seq,
+                        path,
+                        result: Ok(Box::new(dossier)),
+                    }),
                 );
                 apply_effects_sync(next, model, ws);
             }
@@ -1194,6 +1290,603 @@ fn repo_view_source_shows_the_gutter_and_d_opens_the_line_in_review() {
         Some(2),
         "D lands on the source line"
     );
+}
+
+#[test]
+fn repo_commits_lists_the_log_filters_it_and_opens_a_commit_in_review() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // `gc` shows the commits of the review's head.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    assert!(model.history.is_commits());
+    assert_eq!(model.history.log.len(), 2);
+    assert_eq!(
+        model.history.log.get(0).map(|entry| entry.subject.as_str()),
+        Some("feat: saturating add")
+    );
+    let screen = render_to_string(&mut model, 150, 34);
+    assert!(screen.contains("Commits [feat/tui-test]"), "{screen}");
+    assert!(screen.contains("saturating"), "{screen}");
+
+    // `Enter` opens the commit in the inspector: its message, its files and the way back to
+    // Review View.
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert!(model.history.inspector.is_some());
+    let screen = render_to_string(&mut model, 150, 34);
+    assert!(screen.contains("Open commit in Review View"), "{screen}");
+    assert!(screen.contains("src/calc.rs"), "{screen}");
+
+    // `Enter` on the action row reviews the commit.
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.view(), WorkspaceView::Review);
+    assert!(matches!(model.target, DiffTarget::SingleCommit { .. }));
+
+    // `Enter` on a file row opens that file's diff in Review View.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    let at = model
+        .history
+        .inspector
+        .as_ref()
+        .and_then(|inspector| {
+            inspector
+                .rows
+                .iter()
+                .position(|row| matches!(row, glintdiff_tui::history_view::InspectorRow::File(0)))
+        })
+        .expect("a file row");
+    model.history.inspector.as_mut().unwrap().cursor = at;
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.view(), WorkspaceView::Review);
+    assert!(matches!(model.target, DiffTarget::SingleCommit { .. }));
+    // `File(0)` is the commit's first file in path order, `Cargo.lock`: the row that was
+    // entered is the file that loads.
+    assert_eq!(model.shown_path(), Some("Cargo.lock"));
+    assert!(
+        !model
+            .status_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not in"),
+        "the file's line is not reported missing: {:?}",
+        model.status_message
+    );
+
+    // The filter narrows the log by message.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    press(&mut model, &mut ws, KeyCode::Char('f'));
+    type_text(&mut model, &mut ws, "initial");
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.history.log.len(), 1);
+    assert_eq!(
+        model.history.log.get(0).map(|entry| entry.subject.as_str()),
+        Some("initial")
+    );
+
+    // `H` shows the history of the file in the pane.
+    let shown = model.shown_path().expect("a file in the pane").to_string();
+    press(&mut model, &mut ws, KeyCode::Char('H'));
+    let history = model.history.file.as_ref().expect("the file's history");
+    assert!(!history.entries.is_empty());
+    assert!(
+        history.entries.iter().all(|entry| entry.path == shown),
+        "{shown}: {history:?}"
+    );
+}
+
+#[test]
+fn repo_file_info_opens_a_recent_commit_and_its_inspector_owns_the_keys() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.rebuild_nav_rows();
+    model.inspector_open = true;
+    press(&mut model, &mut ws, KeyCode::Char('2'));
+    let commit_row = model
+        .file_info
+        .iter()
+        .position(|row| row.commit.is_some())
+        .expect("a recent commit row");
+    model.focus = FocusPane::Inspector;
+    model.inspector_cursor = commit_row;
+
+    // Enter on the recent commit opens it in the inspector, which takes the keyboard.
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert!(model.history.inspector.is_some());
+    assert_eq!(model.focus, FocusPane::Diff);
+    let before = model.history.inspector.as_ref().unwrap().cursor;
+    press(&mut model, &mut ws, KeyCode::Char('j'));
+    assert!(model.history.inspector.as_ref().unwrap().cursor >= before);
+    // `gg` goes to the action row; Enter reviews the commit.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.view(), WorkspaceView::Review);
+    assert!(matches!(model.target, DiffTarget::SingleCommit { .. }));
+
+    // Another inspector closes with Esc, in Repo View and with its sub-view on Files.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert!(model.history.inspector.is_some());
+    press(&mut model, &mut ws, KeyCode::Esc);
+    assert!(model.history.inspector.is_none());
+}
+
+#[test]
+fn commit_keys_belong_to_the_navigator_and_an_error_clears_its_loading() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+
+    press(&mut model, &mut ws, KeyCode::Char('a'));
+    assert_eq!(
+        model.history.log.query.scope,
+        glintdiff_core::history::CommitScope::AllBranches
+    );
+    press(&mut model, &mut ws, KeyCode::Char('m'));
+    assert!(model.history.log.query.hide_merges);
+    press(&mut model, &mut ws, KeyCode::Char('H'));
+    assert!(model.history.file_only());
+
+    // With the main pane focused, the same keys do not touch the log.
+    model.focus = FocusPane::Diff;
+    let merges = model.history.log.query.hide_merges;
+    press(&mut model, &mut ws, KeyCode::Char('m'));
+    assert_eq!(model.history.log.query.hide_merges, merges);
+    // `m` keeps its meaning in the main pane (the mode switcher) and is not the commits key.
+    press(&mut model, &mut ws, KeyCode::Esc);
+
+    // A mark is refused while the commit's review is being resolved.
+    model.switching_review = true;
+    let effects = update(&mut model, Msg::ToggleHunkReviewed);
+    assert!(effects.is_empty());
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Switching"))
+    );
+    model.switching_review = false;
+
+    // A failed page clears the list's loading, once, for its own sequence.
+    model.history.log.loading = true;
+    let seq = model.history.log_seq;
+    update(
+        &mut model,
+        Msg::WorkerHistoryError {
+            seq,
+            task: glintdiff_core::worker::WorkerTask::CommitLog,
+            message: "no".into(),
+        },
+    );
+    assert!(!model.history.log.loading);
+}
+
+#[test]
+fn a_reload_keeps_the_commit_pages_and_the_cursor() {
+    use crossterm::event::KeyCode;
+
+    let dir = long_history_repo(220);
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    assert_eq!(model.history.log.len(), 200);
+
+    // `G` on the last row is the load-more row: `Enter` appends the next page.
+    press(&mut model, &mut ws, KeyCode::Char('G'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.history.log.len(), 220);
+    assert!(!model.history.log.loading);
+
+    // Deep in the list, `r` keeps every page and the row the reader is on.
+    press(&mut model, &mut ws, KeyCode::Char('G'));
+    let oid = model
+        .history
+        .log
+        .get(model.history.cursor)
+        .map(|entry| entry.oid.clone())
+        .expect("a row under the cursor");
+    press(&mut model, &mut ws, KeyCode::Char('r'));
+    assert_eq!(model.history.log.len(), 220);
+    assert_eq!(
+        model
+            .history
+            .log
+            .get(model.history.cursor)
+            .map(|entry| entry.oid.clone()),
+        Some(oid)
+    );
+}
+
+#[test]
+fn opening_another_file_from_the_inspector_loads_that_file() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert_eq!(
+        model
+            .focused
+            .as_ref()
+            .map(|focused| focused.stat.path.as_str()),
+        Some("src/calc.rs")
+    );
+
+    // The commit changes `Cargo.lock` too: `Enter` on its inspector row opens that file.
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    let at = model
+        .history
+        .inspector
+        .as_ref()
+        .and_then(|inspector| {
+            inspector.rows.iter().position(|row| match row {
+                glintdiff_tui::history_view::InspectorRow::File(index) => {
+                    inspector.detail.files[*index].path == "Cargo.lock"
+                }
+                _ => false,
+            })
+        })
+        .expect("the Cargo.lock row");
+    model.history.inspector.as_mut().unwrap().cursor = at;
+    press(&mut model, &mut ws, KeyCode::Enter);
+
+    assert!(matches!(model.target, DiffTarget::SingleCommit { .. }));
+    assert_eq!(
+        model
+            .focused
+            .as_ref()
+            .map(|focused| focused.stat.path.as_str()),
+        Some("Cargo.lock"),
+        "the file that loaded is the one the row named"
+    );
+    assert_eq!(model.shown_path(), Some("Cargo.lock"));
+}
+
+#[test]
+fn y_in_the_commit_inspector_copies_the_link_in_the_cursor_row() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("file.txt"), "one\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "See https://example.com/issue-7"]);
+    let mut ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    // The subject row is below the Open row, a blank and the Message heading.
+    let at = model
+        .history
+        .inspector
+        .as_ref()
+        .and_then(|inspector| {
+            inspector.rows.iter().position(|row| {
+                matches!(row, glintdiff_tui::history_view::InspectorRow::Strong(text) if text.contains("example.com"))
+            })
+        })
+        .expect("the subject row");
+    model.history.inspector.as_mut().unwrap().cursor = at;
+    let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    let msg = glintdiff_tui::runtime::map_key(key, &model, 10).expect("the y key");
+    let effects = update(&mut model, msg);
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::CopyText(url) if url == "https://example.com/issue-7"
+        )),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn commit_subject_references_are_links_in_the_list_and_the_inspector() {
+    use crossterm::event::KeyCode;
+
+    let (_dir, mut ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.links.enabled = true;
+    // The commits list's rows link the pull request their subject names, through the same
+    // resolver as every other reference (and so the same hover card in the desktop app).
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    // The page names the pull request its subject holds, as every reference does: the
+    // resolver's own link, which GitHub redirects to the pull request when 5 is one.
+    let first = model.history.log.get(0).expect("the log lists the head");
+    assert!(first.pull_request.is_some(), "{first:?}");
+    let _ = render_to_string(&mut model, 170, 40);
+    assert!(
+        has_link(&model, "#5", "https://github.com/acme/widgets/issues/5"),
+        "{:?}",
+        frame_links(&model)
+    );
+    // The commit inspector's Reference row is the same link.
+    press(&mut model, &mut ws, KeyCode::Enter);
+    let _ = render_to_string(&mut model, 170, 40);
+    assert!(
+        has_link(&model, "#5", "https://github.com/acme/widgets/issues/5"),
+        "{:?}",
+        frame_links(&model)
+    );
+}
+
+#[test]
+fn opening_a_commit_from_a_pull_request_review_switches_the_review() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let repo = dir.path();
+    let rev = |name: &str| {
+        let out = Command::new("git")
+            .args(["rev-parse", name])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let head = rev("HEAD");
+    let base = rev("main");
+    git(
+        repo,
+        &["update-ref", "refs/glintdiff/pr/origin/7/head", &head],
+    );
+    git(
+        repo,
+        &["update-ref", "refs/glintdiff/pr/origin/7/base", &base],
+    );
+    let target = DiffTarget::Range {
+        base: "refs/glintdiff/pr/origin/7/base".into(),
+        head: "refs/glintdiff/pr/origin/7/head".into(),
+        name: None,
+    };
+    let mut ws = ReviewWorkspace::open(repo, None, target).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    model.history.inspector.as_mut().unwrap().cursor = 0;
+    let key = crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+    let msg = glintdiff_tui::runtime::map_key(key, &model, 10).unwrap();
+    let effects = update(&mut model, msg);
+    // The pull request review is another session: the branch's session is not marked.
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SwitchReview {
+                target: DiffTarget::SingleCommit { .. },
+                ..
+            }
+        )),
+        "{effects:?}"
+    );
+    assert!(!model.switching_review);
+    assert_eq!(model.view(), WorkspaceView::Review);
+}
+
+#[test]
+fn a_commit_page_for_another_filter_is_dropped() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    let before = model.history.log.len();
+    let old_query = model.history.log.query.clone();
+    let page = ws
+        .commit_log(&old_query, None, &model.external.links)
+        .unwrap();
+    // The filter changed after the page was asked for: its answer is for another query.
+    model.history.log.query.text = "nothing matches this".to_string();
+    model.history.log_seq += 1;
+    let seq = model.history.log_seq;
+    let next = update(
+        &mut model,
+        Msg::History(glintdiff_tui::history_view::HistoryMsg::LogLoaded {
+            seq,
+            append: true,
+            query: Box::new(old_query),
+            result: Ok(Box::new(page)),
+        }),
+    );
+    assert!(next.is_empty());
+    assert_eq!(model.history.log.len(), before);
+}
+
+#[test]
+fn typing_digits_into_the_commit_filter_does_not_switch_the_side_panel() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    let tab = model.inspector_tab;
+    press(&mut model, &mut ws, KeyCode::Char('f'));
+    type_text(&mut model, &mut ws, "#1234 v2");
+    assert_eq!(model.history.filter_draft, "#1234 v2");
+    assert_eq!(model.inspector_tab, tab);
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert_eq!(model.history.log.query.text, "#1234 v2");
+    assert_eq!(model.inspector_tab, tab);
+}
+
+#[test]
+fn the_commits_list_keeps_gg_to_itself() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    let before = model.history.inspector.as_ref().unwrap().cursor;
+    model.focus = FocusPane::Files;
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    assert_eq!(model.history.inspector.as_ref().unwrap().cursor, before);
+}
+
+#[test]
+fn the_wheel_over_the_inspector_moves_it() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    let before = model.history.inspector.as_ref().unwrap().cursor;
+    let _ = render_to_string(&mut model, 150, 34);
+    let _ = update(
+        &mut model,
+        Msg::Wheel {
+            column: 75,
+            row: 20,
+            down: true,
+        },
+    );
+    assert!(model.history.inspector.as_ref().unwrap().cursor > before);
+}
+
+#[test]
+fn a_reload_keeps_the_loaded_log_and_its_cursor() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    model.history.cursor = 1;
+    let rows = model.history.log.len();
+    let oid = model.history.log.get(1).map(|entry| entry.oid.clone());
+    press(&mut model, &mut ws, KeyCode::Char('r'));
+    assert_eq!(model.history.log.len(), rows);
+    assert_eq!(
+        model
+            .history
+            .log
+            .get(model.history.cursor)
+            .map(|e| e.oid.clone()),
+        oid
+    );
+}
+
+#[test]
+fn a_late_commit_detail_does_not_reopen_a_closed_inspector() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    press(&mut model, &mut ws, KeyCode::Char('g'));
+    press(&mut model, &mut ws, KeyCode::Char('c'));
+    press(&mut model, &mut ws, KeyCode::Enter);
+    let detail = model.history.inspector.as_ref().unwrap().detail.clone();
+    let seq = model.history.inspector_seq;
+    press(&mut model, &mut ws, KeyCode::Esc);
+    assert!(model.history.inspector.is_none());
+    update(
+        &mut model,
+        Msg::History(glintdiff_tui::history_view::HistoryMsg::DetailLoaded {
+            seq,
+            result: Ok(Box::new(detail)),
+        }),
+    );
+    assert!(model.history.inspector.is_none());
+}
+
+#[test]
+fn the_file_info_history_action_opens_the_file_history() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.rebuild_nav_rows();
+    model.inspector_open = true;
+    press(&mut model, &mut ws, KeyCode::Char('2'));
+    let at = model
+        .file_info
+        .iter()
+        .position(|row| row.file_history)
+        .expect("the history action");
+    model.focus = FocusPane::Inspector;
+    model.inspector_cursor = at;
+    press(&mut model, &mut ws, KeyCode::Enter);
+    assert!(model.history.is_commits());
+    assert!(model.history.file_only());
+    assert_eq!(
+        model
+            .history
+            .file
+            .as_ref()
+            .map(|history| history.path.as_str()),
+        Some("src/calc.rs")
+    );
+}
+
+#[test]
+fn repo_file_info_shows_the_dossier_of_the_file_in_the_pane() {
+    use crossterm::event::KeyCode;
+
+    let dir = setup_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.nav_scope = NavScope::AllFiles;
+    model.repo_files = ws.list_repo_files().unwrap();
+    model.repo_files_loaded = true;
+    model.load_source_sync(&ws, "src/calc.rs", false).unwrap();
+    model.rebuild_nav_rows();
+    model.inspector_open = true;
+
+    // `2` shows File Info, which asks for the file's dossier.
+    press(&mut model, &mut ws, KeyCode::Char('2'));
+    assert_eq!(model.inspector_tab, InspectorTab::FileInfo);
+    let dossier = model.file_dossier.dossier.as_ref().expect("the dossier");
+    assert_eq!(dossier.path, "src/calc.rs");
+    assert_eq!(dossier.language.as_deref(), Some("Rust"));
+    let screen = render_to_string(&mut model, 150, 40);
+    assert!(screen.contains("Recent commits"), "{screen}");
+    assert!(screen.contains("saturating"), "{screen}");
+    assert!(screen.contains("Contributors"), "{screen}");
 }
 
 #[test]
@@ -6934,6 +7627,7 @@ fn an_opened_pull_request_switches_the_review() {
             target: key.target(),
             notice: Some("Reviewing PR #7 from a fork: feat: saturating add [open]".into()),
             repository: None,
+            file: None,
         }]
     );
     assert_eq!(model.overlay, Overlay::None);
@@ -7023,6 +7717,7 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
             target: DiffTarget::BranchAndWorkingTree,
             notice: None,
             repository: None,
+            file: None,
         }]
     );
     assert_eq!(
@@ -15973,6 +16668,7 @@ mod worktrees {
                 target: DiffTarget::BranchAndWorkingTree,
                 notice: Some("Switched to worktree review-queue.".to_string()),
                 repository: Some(PathBuf::from("/repos/review-queue")),
+                file: None,
             }]
         );
         assert_eq!(model.overlay, Overlay::None);

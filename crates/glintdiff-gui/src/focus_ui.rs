@@ -290,6 +290,11 @@ impl AppState {
         // A cursor is where it was put at once: a mark that fades in behind a held key would
         // trail the cursor it marks.
         tx.instant();
+        // The commit inspector and the commits list own the movement keys while they have
+        // the keyboard, whatever the navigator sub-view.
+        if self.history_move(step, tx) {
+            return true;
+        }
         match self.focused_pane() {
             FocusPane::Files => self.move_in_navigator(step, tx),
             FocusPane::Diff => self.move_in_main_pane(step, tx),
@@ -842,6 +847,35 @@ impl AppState {
         }
         if self.inspector_tab == InspectorTab::Comments {
             return self.move_in_comments(step, tx);
+        }
+        if self.inspector_tab == InspectorTab::FileInfo {
+            let len = self.file_info.len();
+            if len == 0 && step != Move::Left {
+                return true;
+            }
+            match step {
+                Move::Down => {
+                    self.file_info_cursor = (self.file_info_cursor + 1).min(len.saturating_sub(1))
+                }
+                Move::Up => self.file_info_cursor = self.file_info_cursor.saturating_sub(1),
+                Move::Top => self.file_info_cursor = 0,
+                Move::Bottom => self.file_info_cursor = len.saturating_sub(1),
+                Move::HalfPageDown | Move::PageDown => {
+                    self.file_info_cursor = (self.file_info_cursor + 8).min(len.saturating_sub(1))
+                }
+                Move::HalfPageUp | Move::PageUp => {
+                    self.file_info_cursor = self.file_info_cursor.saturating_sub(8)
+                }
+                Move::Activate => self.dossier_activate(),
+                Move::Left => {
+                    self.focus_pane(FocusPane::Diff, tx);
+                    return true;
+                }
+                Move::Right => return false,
+            }
+            let key = format!("file-info-row-{}", self.file_info_cursor);
+            tx.scroll_into_view_in(SIDE_PANEL_SCROLL_KEY, key);
+            return true;
         }
         if matches!(step, Move::Right | Move::Activate) {
             return false;

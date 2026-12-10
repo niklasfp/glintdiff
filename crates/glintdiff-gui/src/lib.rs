@@ -15,6 +15,7 @@ pub mod description_ui;
 pub mod focus_ui;
 pub mod front_matter_ui;
 pub mod github_ui;
+pub mod history_ui;
 pub mod link_card_ui;
 pub mod links_ui;
 pub mod login_env;
@@ -98,7 +99,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g... (g: top, d: go to definition, t / T: next / previous side panel tab, v: review/repo, w: worktrees)";
+const G_CHORD_HINT: &str = "g... (g: top, d: go to definition, t / T: next / previous side panel tab, c: commits, v: review/repo, w: worktrees)";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -498,6 +499,9 @@ pub struct AppState {
     pub new_identifiers: Vec<Vec<LineIdentifier>>,
     /// Which workspace view is shown, and what each view remembers.
     pub views: WorkspaceViews,
+    /// Repo View's `Commits` navigator, the commit inspector and the `File Info` dossier.
+    pub history: history_ui::HistoryUi,
+    pub file_dossier: history_ui::FileInfoUi,
     pub main_view_mode: MainViewMode,
     pub source_view: Option<SourceFileView>,
     pub source_highlights: Vec<Vec<Highlight>>,
@@ -565,6 +569,10 @@ pub struct AppState {
     /// The heading or folder of the file navigator its cursor rests on. `None`: the cursor
     /// is on the selected file.
     pub nav_cursor: Option<focus_ui::NavHeading>,
+    /// The row the `File Info` tab's cursor rests on.
+    pub file_info_cursor: usize,
+    /// A commit's review is being resolved: no mark belongs to the review still on screen.
+    pub switching_review: bool,
     /// Where the side panel's tabs are scrolled to, as their viewport last reported.
     pub(crate) side_panel_scroll: focus_ui::TrackedScroll,
 
@@ -853,6 +861,8 @@ impl AppState {
                 MainViewMode::Diff
             },
             views,
+            history: history_ui::HistoryUi::new(),
+            file_dossier: history_ui::FileInfoUi::default(),
             source_view: None,
             source_highlights: Vec::new(),
             source_gutter: None,
@@ -890,6 +900,8 @@ impl AppState {
             symbol_list_focused: false,
             focus: FocusPane::default(),
             nav_cursor: None,
+            file_info_cursor: 0,
+            switching_review: false,
             side_panel_scroll: focus_ui::TrackedScroll::default(),
             active_diff_cursor: None,
             highlighted_line: None,
@@ -1165,6 +1177,9 @@ impl AppState {
         if self.view() == view {
             return;
         }
+        // The commit inspector belongs to Repo View; another view closes it.
+        self.history.inspector = None;
+        self.history.inspector_seq += 1;
         self.remember_view_state();
         let path = self
             .shown_path()
@@ -1217,6 +1232,7 @@ impl AppState {
                 self.nav_rows_changed();
             }
         }
+        self.request_dossier_if_wanted();
     }
 
     /// Opens the file a switch from Review View left to hand over, once the repository listing
@@ -1310,6 +1326,7 @@ impl AppState {
     pub fn show_inspector_tab(&mut self, tab: InspectorTab) {
         self.inspector_open = true;
         self.inspector_tab = tab.or_default_for(self.view());
+        self.request_dossier_if_wanted();
     }
 
     /// Opens the inspector on the Assistant tab and focuses the question box.
@@ -1873,6 +1890,10 @@ impl AppState {
 
     /// Marks the currently focused file Reviewed (or toggles back to Unreviewed).
     pub fn toggle_focused_file_reviewed(&mut self) {
+        if self.switching_review {
+            self.status_message = Some("Switching to the commit…".to_string());
+            return;
+        }
         if self.focused.is_none() || !self.acts_on_focused_diff() {
             return;
         }
@@ -1899,6 +1920,10 @@ impl AppState {
 
     /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
     pub fn toggle_hunk_reviewed(&mut self, hunk_index: usize) {
+        if self.switching_review {
+            self.status_message = Some("Switching to the commit…".to_string());
+            return;
+        }
         if self.focused.is_none() || !self.acts_on_focused_diff() {
             return;
         }
@@ -3780,6 +3805,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.switch_workspace_view(view, Some(tx));
             return true;
         }
+        if t == "c" && s.pending_g {
+            s.end_g_chord();
+            s.toggle_history_subview();
+            return true;
+        }
         if t == "\\" {
             s.end_g_chord();
             let view = s.view().toggled();
@@ -3788,6 +3818,42 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     s.end_g_chord();
+
+    // Repo View's history surfaces have keys of their own while they are shown.
+    // The commit inspector owns its keys while it is open and the main pane has the
+    // keyboard, whatever the navigator shows.
+    if s.history.inspector.is_some() && s.focused_pane() == FocusPane::Diff && e.key == Key::Escape
+    {
+        s.history.inspector = None;
+        s.history.inspector_seq += 1;
+        s.status_message = Some("Back to the commit list.".to_string());
+        return true;
+    }
+    if s.history_is_commits()
+        && s.focused_pane() == FocusPane::Files
+        && let Key::Text(t) = &e.key
+        && !cmd
+    {
+        match t.as_str() {
+            "f" => {
+                crate::history_ui::focus_filter(tx);
+                return true;
+            }
+            "a" => {
+                s.history_cycle_scope();
+                return true;
+            }
+            "m" => {
+                s.history_toggle_merges();
+                return true;
+            }
+            "H" => {
+                s.history_toggle_file();
+                return true;
+            }
+            _ => {}
+        }
+    }
 
     // The keys that move a cursor go to the pane that has the keyboard: `j` / `k` and the
     // arrows, `h` / `l`, `G`, `Home` / `End`, `Ctrl-d` / `Ctrl-u`, the page keys, `Enter` and
@@ -5372,6 +5438,7 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("repo-view", |s| repo_view_scene(s, false)),
     ("repo-view-preview", |s| repo_view_scene(s, true)),
+    ("repo-commits", |s| repo_commits_scene(s)),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
     // the file it shows and names the one it waits for. Last, because the state is held: the
     // scenes above expect a pane that shows the selected file.
@@ -5610,6 +5677,52 @@ fn repo_view_scene(s: &mut AppState, preview: bool) {
     if preview {
         s.toggle_preview();
     }
+}
+
+/// The commits navigator, the commit inspector and the file dossier, filled synchronously
+/// from the workspace so the scene shows them in one frame.
+fn repo_commits_scene(s: &mut AppState) {
+    use glintdiff_core::history::{CommitLogQuery, CommitScope};
+    s.switch_workspace_view(WorkspaceView::Repo, None);
+    s.ensure_repo_files_loaded();
+    if let Some(path) = s
+        .repo_files
+        .iter()
+        .find(|path| path.ends_with(".rs"))
+        .cloned()
+    {
+        s.open_repo_file(&path, true);
+    }
+    let (page, detail, dossier) = {
+        let Some(ws) = s.workspace.as_ref() else {
+            return;
+        };
+        let links = s.external.links.clone();
+        let Ok(page) = ws.commit_log(&CommitLogQuery::first(CommitScope::Head), None, &links)
+        else {
+            return;
+        };
+        let index = page.entries.len().saturating_sub(2);
+        let detail = page
+            .entries
+            .get(index)
+            .and_then(|entry| ws.commit_detail(&entry.oid, &links).ok());
+        let dossier = s
+            .shown_path()
+            .and_then(|path| ws.file_dossier(path, None, &links).ok());
+        (page, detail, dossier)
+    };
+    s.history.sub_view = glintdiff_core::history::HistorySubView::Commits;
+    s.history.log.replace(page);
+    s.history.cursor = s.history.log.len().saturating_sub(2);
+    s.history.inspector = detail.map(crate::history_ui::CommitInspector::new);
+    s.file_dossier.path = dossier.as_ref().map(|dossier| dossier.path.clone());
+    s.file_dossier.dossier = dossier;
+    s.rebuild_file_info();
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::FileInfo;
+    s.focus = FocusPane::Diff;
+    s.status_message = None;
 }
 
 /// The application's `poll` hook: takes what background threads have finished since the last

@@ -269,6 +269,18 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
             }
         }
         Hit::NavRow(index) => {
+            if model.view() == crate::state::WorkspaceView::Repo && model.history.is_commits() {
+                let was = model.history.cursor == index;
+                model.history.cursor = index;
+                model.history.wheel_anchor = None;
+                if was && had_keyboard {
+                    effects.extend(crate::state::update(
+                        model,
+                        Msg::History(crate::history_view::HistoryMsg::Activate),
+                    ));
+                }
+                return effects;
+            }
             let Some(row) = model.nav_rows.get(index) else {
                 return effects;
             };
@@ -283,6 +295,10 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
             }
         }
         Hit::DiffRow(index) => {
+            if let Some(inspector) = &mut model.history.inspector {
+                inspector.cursor = index.min(inspector.len().saturating_sub(1));
+                return effects;
+            }
             let Some(row) = model.diff_rows.get(index) else {
                 return effects;
             };
@@ -440,10 +456,29 @@ pub(crate) fn wheel(model: &mut AppModel, column: u16, row: u16, down: bool) -> 
     };
     match pane {
         FocusPane::Files => {
+            if model.view() == crate::state::WorkspaceView::Repo && model.history.is_commits() {
+                let max = model
+                    .history
+                    .len()
+                    .saturating_sub(model.history.viewport.max(1));
+                model.history.scroll = step(model.history.scroll, down).min(max);
+                model.history.wheel_anchor = Some(model.history.cursor);
+                return Vec::new();
+            }
             scroll_nav(model, down);
             Vec::new()
         }
         FocusPane::Diff if !model.preview.active => {
+            if model.view() == crate::state::WorkspaceView::Repo
+                && let Some(inspector) = &mut model.history.inspector
+            {
+                inspector.move_cursor(if down {
+                    WHEEL_ROWS as isize
+                } else {
+                    -(WHEEL_ROWS as isize)
+                });
+                return Vec::new();
+            }
             scroll_diff(model, down);
             Vec::new()
         }

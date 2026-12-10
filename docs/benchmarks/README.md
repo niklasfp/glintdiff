@@ -31,6 +31,7 @@ below.
 | `image_diff` | Comparing two versions of an image pixel by pixel at 640×480, 1920×1080 and 4000×3000 and with a changed size, and fitting a 4000×3000 difference image to a terminal pane |
 | `markdown` | Reading a Markdown text with alerts, emoji shortcodes and written-out addresses: into the block model, and cut at its alerts for the desktop app, at about 1, 14 and 115 KiB |
 | `store` | Opening a new and an existing review database, sessions, file and hunk review state, snapshots and comments in a store with 3,000 reviewed files and 1,000 comments; writing and reading back the diff stats of 3,000 files |
+| `history` | Repo View's history on the generated `history` fixture (300 commits touching one file): a page of the commit log, one file's history and its dossier |
 | `workspace` | Repository discovery, base resolution, `ReviewWorkspace::open`, listing changes and all files, and loading the focused file for every kind of fixture input. Listing changes is measured three ways: `rows/*` (the rows alone, no stats), `computed/*` (rows and the stats of every file, nothing stored: a first listing) and `changes/*` (`load_file_entries`, with the stats read back from the review database: every listing after the first) |
 
 ```bash
@@ -196,8 +197,10 @@ line, with no network access. `glintdiff-bench fixtures --out <DIR>` builds them
 | `huge-file` | A 1.5 MiB file with tens of thousands of changed lines; a 3 MiB file over the 2 MiB load cap; a 200 KiB file that is still syntax highlighted; a 1.5 MiB file with five small edits |
 | `many-files` | 5,000 files, 3,000 changed: 2,400 modified, 300 added, 200 deleted, 100 renamed |
 | `pathological` | 1.5 MiB of minified JavaScript on one line; a bundle with 25,000-byte lines; 300 lines of 1,900 bytes each; a 600 KiB generated file; `Cargo.lock` and `package-lock.json`; changed, added and deleted binary files, one over the load cap |
+| `history` | 300 commits that touch one file, for the `history` target. Built on request (`--fixture history`), not measured by the end-to-end runner: it has no change branch |
 
-Every fixture has a base commit on `main` and the changes committed on `bench/changes`. They
+Every fixture the end-to-end runner measures has a base commit on `main` and the changes
+committed on `bench/changes`; `history` has only the commit history. They
 are kept in `$GLINTDIFF_BENCH_FIXTURES`, or `glintdiff-bench-fixtures` in the system temp
 directory, and reused; delete that directory to rebuild them. The text fixtures the `diff` and
 `ast` targets use are the same generators without a repository.

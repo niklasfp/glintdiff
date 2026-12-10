@@ -783,6 +783,55 @@ pub fn github_issue_number(key: &str) -> Option<u64> {
         .flatten()
 }
 
+impl LinkResolver {
+    /// The pull or merge request a commit message names, when it names one: the subject a
+    /// host writes when it merges (`Merge pull request #123 from owner/branch`) and the one
+    /// it writes when it squashes (`Title (#123)`).
+    ///
+    /// The whole message is read, so a host that writes the number in the body is found too.
+    /// The reference is host-neutral: its key is the number as the repository writes it, and
+    /// its link is built by the resolver's own link building from the remote it knows. This
+    /// is the one place a commit message is read for a merge request, so another host's
+    /// forms (`!123`, `See merge request group/project!123`) are added here without changing
+    /// a caller.
+    pub fn merge_request_reference(&self, message: &str) -> Option<Reference> {
+        let number = merge_request_number(message)?;
+        // Without a remote there is no host to claim: the form is not linked. (A host-neutral
+        // reference kind arrives with the multi-provider work.)
+        self.github()
+            .map(|own| self.github_reference(own, None, &number))
+    }
+}
+
+/// The number in a host's merge or squash message, from any line.
+fn merge_request_number(message: &str) -> Option<String> {
+    for line in message.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Merge pull request #")
+            && let Some(number) = number_prefix(rest)
+        {
+            return Some(number);
+        }
+        // A squash subject ends with the pull request it came from: `Title (#123)`.
+        if let Some(rest) = line.strip_suffix(')')
+            && let Some((_, number)) = rest.rsplit_once("(#")
+            && let Some(number) = number_prefix(number)
+        {
+            return Some(number);
+        }
+    }
+    None
+}
+
+/// A whole pull request number at the start of `text`.
+fn number_prefix(text: &str) -> Option<String> {
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() || digits.len() > 9 || digits.starts_with('0') {
+        return None;
+    }
+    Some(digits)
+}
+
 /// Which provider can fetch the details of a reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IssueRoute {

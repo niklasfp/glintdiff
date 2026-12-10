@@ -19,6 +19,7 @@ pub mod assistant_view;
 pub mod comment_view;
 pub mod crash_view;
 pub mod graphics;
+pub mod history_view;
 pub mod link_card;
 pub mod links;
 pub mod markdown_view;
@@ -40,8 +41,8 @@ pub use runtime::{CRASH_APP, restore_terminal_after_panic, run_queue, run_tui};
 pub use settings::{SettingsOverlayState, SettingsSection};
 pub use state::{
     AppModel, DiffLayoutPref, DiffVisualRow, Effect, FocusPane, InspectorTab, MainViewMode, Msg,
-    NavFilter, NavRow, NavScope, NavViewMode, Overlay, PUBLISHED_LOCK_STATUS, WorkspaceView,
-    update,
+    NavFilter, NavRow, NavScope, NavSubView, NavViewMode, Overlay, PUBLISHED_LOCK_STATUS,
+    WorkspaceView, update,
 };
 pub use theme::{ColorSupport, TuiTheme};
 pub use view::render;

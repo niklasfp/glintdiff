@@ -63,6 +63,7 @@ use glintdiff_core::{
 };
 
 use crate::activity_view::Spin;
+pub use crate::history_view::NavSubView;
 use crate::links::LinkState;
 use crate::preview::{ImageKey, PictureSide, PreparedImage, PreviewState};
 use crate::queue_view::{QueueEffect, QueueMsg, QueuePanel};
@@ -501,6 +502,29 @@ pub enum Effect {
         path: String,
         allow_large: bool,
     },
+    /// Ask for a page of the commit log.
+    RequestCommitLog {
+        seq: u64,
+        query: glintdiff_core::history::CommitLogQuery,
+        append: bool,
+    },
+    /// Ask for one commit in full.
+    RequestCommitDetail {
+        seq: u64,
+        rev: String,
+    },
+    /// Ask for a page of a file's history.
+    RequestFileHistory {
+        seq: u64,
+        path: String,
+        cursor: Option<glintdiff_core::history::HistoryCursor>,
+        append: bool,
+    },
+    /// Ask for the dossier of a file.
+    RequestFileDossier {
+        seq: u64,
+        path: String,
+    },
     /// Ask the worker for the stats of rows the change list arrived without.
     RequestStats {
         seq: u64,
@@ -610,6 +634,8 @@ pub enum Effect {
         target: DiffTarget,
         notice: Option<String>,
         repository: Option<PathBuf>,
+        /// The file and line to open in the review that starts.
+        file: Option<(String, u32)>,
     },
     /// Start a Review Queue run that asks the hosts, dropping the one on its way.
     StartQueueRun(QueueRequest),
@@ -696,6 +722,12 @@ pub struct AppModel {
     pub new_syntax: Vec<Vec<SyntaxSpan>>,
     /// Which workspace view is shown, and what each view remembers.
     pub views: WorkspaceViews,
+    /// Repo View's `Commits` navigator and the commit inspector, and the `File Info` tab's
+    /// dossier.
+    pub history: crate::history_view::HistoryPane,
+    /// A commit's review is being resolved: the marks still belong to the review on screen.
+    pub switching_review: bool,
+    pub file_dossier: crate::history_view::FileInfoPane,
     pub main_view_mode: MainViewMode,
     pub source_view: Option<SourceFileView>,
     pub source_syntax: Vec<Vec<SyntaxSpan>>,
@@ -1395,6 +1427,9 @@ impl AppModel {
             new_syntax: Vec::new(),
             main_view_mode: MainViewMode::Diff,
             views: WorkspaceViews::new(),
+            history: crate::history_view::HistoryPane::new(),
+            switching_review: false,
+            file_dossier: crate::history_view::FileInfoPane::default(),
             source_gutter: None,
             file_info: Vec::new(),
             pending_repo_handoff: None,
@@ -1652,6 +1687,9 @@ impl AppModel {
         if self.view() == view {
             return;
         }
+        // The commit inspector belongs to Repo View; another view closes it.
+        self.history.inspector = None;
+        self.history.inspector_seq += 1;
         self.remember_view_state();
         let path = self
             .shown_path()
@@ -2113,14 +2151,10 @@ impl AppModel {
     /// Applies freshly loaded read-only source file data into the main viewer pane.
     pub fn apply_loaded_source(&mut self, source: SourceFileView, syntax: Vec<Vec<SyntaxSpan>>) {
         self.source_gutter = None;
-        let file_info = glintdiff_core::workspace_view::file_info_rows(
-            &source,
-            self.entries
-                .iter()
-                .find(|entry| entry.stat.path == source.path)
-                .map(|entry| &entry.stat),
-        );
-        self.file_info = file_info;
+        if self.file_dossier.path.as_deref() != Some(source.path.as_str()) {
+            self.file_dossier.dossier = None;
+            self.file_dossier.path = None;
+        }
         // The Source view of the file it shows, read again (a reload): the reader's row
         // stays. Another file, or the source of the file whose diff was shown, starts at its
         // top.
@@ -2163,6 +2197,7 @@ impl AppModel {
         };
         let is_binary = source.blob.is_binary;
         self.source_view = Some(source);
+        crate::history_view::rebuild_file_info(self);
         if is_binary {
             self.diff_rows.extend(crate::preview::notice_rows(self));
         }
@@ -2761,6 +2796,7 @@ impl AppModel {
                 target,
                 notice,
                 repository,
+                file: None,
             });
         } else {
             // The dialog the switch came from is put aside, not closed: "Keep editing" goes
@@ -3285,6 +3321,14 @@ pub enum Msg {
     /// Open the next pull request of the Review Queue (`N`): the row after the one last
     /// opened from it, in the view it was opened from.
     NextInReviewQueue,
+    /// A key, a click or an answer for Repo View's history surfaces.
+    History(crate::history_view::HistoryMsg),
+    /// A history request failed; the task says which surface was waiting for it.
+    WorkerHistoryError {
+        seq: u64,
+        task: glintdiff_core::worker::WorkerTask,
+        message: String,
+    },
     /// A key, a click or a run's event for the Review Queue.
     Queue(QueueMsg),
     /// The settings file was asked to turn the Review Queue on: the sentence the save
@@ -3293,7 +3337,6 @@ pub enum Msg {
     /// The settings file was asked to add the view of Save as view: the form after the
     /// change, and what was saved or why nothing was.
     QueueViewSaved(Box<ViewForm>, Result<Option<SavedViews>, String>),
-    /// The background lookup and fetch of a pull request finished.
     PullRequestOpened(Box<Result<OpenedPullRequest, String>>),
     /// The worker listed the main and linked worktrees.
     WorkerWorktrees {
@@ -3488,6 +3531,16 @@ fn mode_switcher_options(model: &AppModel) -> Vec<(String, DiffTarget)> {
 fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     let mut effects = Vec::new();
 
+    if matches!(msg, Msg::NextPane | Msg::PrevPane) {
+        model.history.filter_focused = false;
+    }
+    // Repo View's history surfaces own the keys that move their lists while they are shown.
+    if let Msg::History(history_msg) = msg {
+        return crate::history_view::update(model, history_msg);
+    }
+    if let Some(history_msg) = crate::history_view::from_nav_msg(model, &msg) {
+        return crate::history_view::update(model, history_msg);
+    }
     // Background worker messages and watcher dirty signals are always processed cleanly
     // without disrupting active modals or scroll position!
     match msg {
@@ -3587,6 +3640,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             target: opened.target,
                             notice: Some(notice),
                             repository,
+                            file: None,
                         });
                     } else {
                         // The fetched pull request replaces the review: the reviewer is asked
@@ -3672,6 +3726,23 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.select_first_file_row();
             }
 
+            // A review opened from a commit's file (or its File Info row) brings that file:
+            // it is chosen before the reload decides what to load, so the file it asked for
+            // is the one that arrives, with the cursor on its row.
+            if let Some((path, line)) = model.history.pending_commit_file.take() {
+                if let Some(pos) = model.nav_rows.iter().position(|row| match row {
+                    NavRow::File { entry_idx, .. } => model
+                        .entries
+                        .get(*entry_idx)
+                        .is_some_and(|entry| entry.stat.path == *path),
+                    NavRow::RepoFile { path: row_path, .. } => *row_path == *path,
+                    _ => false,
+                }) {
+                    model.nav_cursor = pos;
+                }
+                model.focused_path = Some(path.clone());
+                model.pending_jump = Some((path, line, glintdiff_core::store::DiffSide::New, None));
+            }
             // The Source view is read again and stays the Source view, on the reader's row:
             // also of a file that is not a change, which has no diff to fall back to. Only
             // the file the pane shows: while another file is on its way, the view the pane is
@@ -3704,6 +3775,46 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             // The stats the list came without, after the file: the rows in view first.
             effects.extend(model.request_stats(FIRST_STATS_BATCH));
+            model.switching_review = false;
+            // `r` reads the history again only when the review's head moved; otherwise the
+            // pages that are loaded are still the ones the reader was in.
+            if model.view() == WorkspaceView::Repo
+                && model.history.is_commits()
+                && !model.history.log.is_empty()
+                && model.history.log_head != model.context.head_oid
+            {
+                model.history.log_seq += 1;
+                let query = model.history.log.request();
+                let seq = model.history.log_seq;
+                model.history.log.loading = true;
+                model.history.log_head = model.context.head_oid.clone();
+                effects.push(Effect::RequestCommitLog {
+                    seq,
+                    query,
+                    append: false,
+                });
+            }
+            if model.view() == WorkspaceView::Repo
+                && model.history.file_head != model.context.head_oid
+                && let Some(file) = &model.history.file
+            {
+                let path = file.path.clone();
+                model.history.file_seq += 1;
+                model.history.file_head = model.context.head_oid.clone();
+                if let Some(history) = &mut model.history.file {
+                    history.loading = true;
+                }
+                effects.push(Effect::RequestFileHistory {
+                    seq: model.history.file_seq,
+                    path,
+                    cursor: None,
+                    append: false,
+                });
+            }
+            model.file_dossier.requested = None;
+            model.file_dossier.dossier = None;
+            crate::history_view::request_dossier_if_wanted(model, &mut effects);
+            crate::history_view::rebuild_file_info(model);
             // The worktrees are local, but they come after the first file and its stats: the
             // badge does not delay the diff. A later reload keeps the list it has.
             if model.worktrees_seq == 0 {
@@ -3723,6 +3834,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 return effects;
             };
             model.counts_missing = !all_counts_known(&model.entries);
+            crate::history_view::rebuild_file_info(model);
             if let Some(error) = error {
                 // The rows that could not be read keep their placeholder and are not asked
                 // for again; the rows after them still are.
@@ -3917,6 +4029,36 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             return effects;
         }
+        Msg::WorkerHistoryError { seq, task, message } => {
+            match task {
+                glintdiff_core::worker::WorkerTask::CommitLog if seq == model.history.log_seq => {
+                    model.history.log.loading = false;
+                    model.status_message = Some(format!("Commits: {message}"));
+                }
+                glintdiff_core::worker::WorkerTask::CommitDetail
+                    if seq == model.history.inspector_seq =>
+                {
+                    model.history.inspector = None;
+                    model.status_message = Some(format!("Commit: {message}"));
+                }
+                glintdiff_core::worker::WorkerTask::FileHistory
+                    if seq == model.history.file_seq =>
+                {
+                    if let Some(history) = &mut model.history.file {
+                        history.loading = false;
+                    }
+                    model.status_message = Some(format!("File history: {message}"));
+                }
+                glintdiff_core::worker::WorkerTask::FileDossier
+                    if seq == model.file_dossier.seq =>
+                {
+                    model.file_dossier.loading = false;
+                    model.file_dossier.error = Some(message);
+                }
+                _ => {}
+            }
+            return effects;
+        }
         Msg::WorkerWorktrees {
             seq,
             worktrees,
@@ -3961,6 +4103,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.publishing_review = None;
             }
             // If it was the change list that failed, it is not on its way any more.
+            model.switching_review = false;
             model.changes_loading = false;
             model.loading_file = false;
             // A jump waiting for a file that could not be read goes nowhere.
@@ -4022,6 +4165,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         ));
                     }
                 }
+                crate::history_view::request_dossier_if_wanted(model, &mut effects);
+                // The commits list asked for the file: it keeps the keyboard while it is
+                // shown, so the next `j` moves its cursor.
+                if model.history.is_commits() {
+                    model.focus = FocusPane::Files;
+                }
             }
             return effects;
         }
@@ -4071,7 +4220,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 model.pending_g = true;
                 model.status_message = Some(
-                    "g... (g: top, d: go to definition, t / T: next / previous side panel tab, v: review/repo, w: worktrees)"
+                    "g... (g: top, d: go to definition, t / T: next / previous side panel tab, c: commits, v: review/repo, w: worktrees)"
                         .to_string(),
                 );
                 return effects;
@@ -4101,11 +4250,20 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.pending_g = false;
             Msg::ToggleWorkspaceView
         }
+        Msg::OpenCommentComposer if model.pending_g => {
+            model.pending_g = false;
+            Msg::History(crate::history_view::HistoryMsg::ToggleSubView)
+        }
         other => {
             model.pending_g = false;
             other
         }
     };
+    // A chord that became a movement (`gg`) belongs to the inspector or the commits list
+    // when one of them has the keyboard.
+    if let Some(history_msg) = crate::history_view::from_nav_msg(model, &msg) {
+        return crate::history_view::update(model, history_msg);
+    }
 
     // A showing preview scrolls instead of the text cursor, and owns its own toggle.
     if crate::preview::intercept(model, &msg) {
@@ -4121,6 +4279,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     }
 
     match msg {
+        Msg::History(history_msg) => return crate::history_view::update(model, history_msg),
         Msg::Quit => effects.push(Effect::Quit),
         Msg::ToggleHelp => model.overlay = Overlay::Help,
         Msg::OpenCrashReport => effects.extend(crate::crash_view::open(model)),
@@ -4131,12 +4290,17 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::ToggleInspector => {
             model.inspector_open = !model.inspector_open;
             model.focus = model.focus.or_shown(model.nav_open, model.inspector_open);
+            crate::history_view::request_dossier_if_wanted(model, &mut effects);
         }
         Msg::ToggleInspectorTab => {
             model.inspector_tab = model.inspector_tab.next(model.view());
             model.inspector_cursor = 0;
+            crate::history_view::request_dossier_if_wanted(model, &mut effects);
         }
-        Msg::ShowInspectorTab(tab) => show_inspector_tab(model, tab),
+        Msg::ShowInspectorTab(tab) => {
+            show_inspector_tab(model, tab);
+            crate::history_view::request_dossier_if_wanted(model, &mut effects);
+        }
         Msg::StepInspectorTab { forward } => {
             let tab = if forward {
                 model.inspector_tab.next(model.view())
@@ -4144,6 +4308,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.inspector_tab.previous(model.view())
             };
             show_inspector_tab(model, tab);
+            crate::history_view::request_dossier_if_wanted(model, &mut effects);
         }
         Msg::ToggleWorkspaceView => {
             let next = model.view().toggled();
@@ -4660,10 +4825,16 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         jump_to_thread(model, &thread, &mut effects);
                     }
                 }
-                InspectorTab::FileInfo => {}
+                InspectorTab::FileInfo => {
+                    crate::history_view::dossier_activate(model, &mut effects)
+                }
             },
         },
         Msg::ToggleFileReviewed => {
+            if model.switching_review {
+                model.status_message = Some("Switching to the commit…".to_string());
+                return effects;
+            }
             if let Some(entry) = model.selected_entry().cloned().or_else(|| {
                 model
                     .focused_path
@@ -4682,6 +4853,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::CycleFileStatus => {
+            if model.switching_review {
+                model.status_message = Some("Switching to the commit…".to_string());
+                return effects;
+            }
             if let Some(entry) = model.selected_entry().cloned().or_else(|| {
                 model
                     .focused_path
@@ -4713,6 +4888,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::ToggleHunkReviewed => {
+            if model.switching_review {
+                model.status_message = Some("Switching to the commit…".to_string());
+                return effects;
+            }
             if let (Some(focused), Some(h_idx)) = (&model.focused, model.current_hunk_index()) {
                 let cur = focused
                     .hunk_statuses
@@ -5592,6 +5771,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     target,
                     notice,
                     repository,
+                    file: None,
                 });
             }
             Msg::OverlayConfirm | Msg::SelectOrActivate => {
@@ -5608,6 +5788,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         target,
                         notice,
                         repository,
+                        file: None,
                     });
                 } else {
                     model.queue.cancel_open();
@@ -6710,6 +6891,9 @@ pub(crate) fn maybe_request_selected_file(model: &mut AppModel, effects: &mut Ve
             return;
         }
         if let Some(path) = model.selected_path().map(ToString::to_string) {
+            // Another file is selected: the commit inspector is about the one before it.
+            model.history.inspector = None;
+            model.history.inspector_seq += 1;
             if let Some(entry) = model
                 .entries
                 .iter()
