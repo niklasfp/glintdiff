@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Bumped whenever generated content changes, so cached fixture repositories are rebuilt.
-pub const FIXTURE_VERSION: &str = "3";
+pub const FIXTURE_VERSION: &str = "4";
 
 /// Branch that holds the base commit of every fixture repository.
 pub const BASE_BRANCH: &str = "main";
@@ -775,6 +775,9 @@ pub enum RepoKind {
     /// A generated history: 300 commits that touch one file, for the commit log, a file's
     /// history and its dossier, and for the blame of a viewport and of the whole file.
     History,
+    /// Branches with a divergence, a merge and one branch past the ahead/behind cap, for
+    /// the `refs` criterion target.
+    Refs,
 }
 
 impl RepoKind {
@@ -795,14 +798,16 @@ impl RepoKind {
             Self::ManyFiles => "many-files",
             Self::Pathological => "pathological",
             Self::History => "history",
+            Self::Refs => "refs",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        // `History` is not measured by the runner but is still built by `fixtures --fixture`.
+        // `History` and `Refs` are not measured by the runner but are still built by
+        // `fixtures --fixture`.
         Self::ALL
             .into_iter()
-            .chain([Self::History])
+            .chain([Self::History, Self::Refs])
             .find(|kind| kind.name() == name)
     }
 
@@ -817,6 +822,9 @@ impl RepoKind {
                 "minified JS, very long lines, generated file, lockfiles, binary files"
             }
             Self::History => "300 commits touching one file, then a review of it",
+            Self::Refs => {
+                "1,050 commits on a branch past the count cap, plus a divergence and a merge"
+            }
         }
     }
 }
@@ -955,6 +963,7 @@ pub fn build_repo(kind: RepoKind, repo: &Path) -> io::Result<()> {
         RepoKind::ManyFiles => build_many_files(repo),
         RepoKind::Pathological => build_pathological(repo),
         RepoKind::History => build_history(repo),
+        RepoKind::Refs => build_refs(repo),
     }
 }
 
@@ -980,6 +989,65 @@ fn build_history(repo: &Path) -> io::Result<()> {
     text = mutate_lines_surely(&text, 900, Mutation::LIGHT);
     write_file(repo, "src/history.rs", &text)?;
     commit_all(repo, "feat: change the history file")
+}
+
+/// Commits the `refs` fixture's cap branch generates, one more than the count cap.
+pub const REFS_CAP_COMMITS: usize = 1_050;
+
+fn build_refs(repo: &Path) -> io::Result<()> {
+    write_file(repo, "README.md", "# Refs benchmark fixture\n")?;
+    write_file(repo, "src/lib.rs", "pub fn base() {}\n")?;
+    commit_all(repo, "base")?;
+    run_git(repo, &["branch", "bench/diverged"])?;
+    run_git(repo, &["branch", "bench/merged"])?;
+    run_git(repo, &["branch", "bench/cap"])?;
+
+    // A branch past the 999 cap: its count must stop at the cap, not walk all 1,050.
+    run_git(repo, &["checkout", "--quiet", "bench/cap"])?;
+    for i in 0..REFS_CAP_COMMITS {
+        commit_empty(repo, &format!("cap {i}"))?;
+    }
+
+    // A plain divergence.
+    run_git(repo, &["checkout", "--quiet", "bench/diverged"])?;
+    for i in 0..3 {
+        commit_empty(repo, &format!("diverged {i}"))?;
+    }
+
+    // A branch that merged the base in.
+    run_git(repo, &["checkout", "--quiet", "bench/merged"])?;
+    for i in 0..2 {
+        commit_empty(repo, &format!("merged {i}"))?;
+    }
+    run_git(repo, &["checkout", "--quiet", "main"])?;
+    for i in 0..5 {
+        commit_empty(repo, &format!("main {i}"))?;
+    }
+    run_git(repo, &["checkout", "--quiet", "bench/merged"])?;
+    run_git(repo, &["merge", "--quiet", "--no-edit", "main"])?;
+
+    // The base continues after the merge, so the merged branch is behind as well as ahead.
+    run_git(repo, &["checkout", "--quiet", "main"])?;
+    for i in 0..3 {
+        commit_empty(repo, &format!("main after the merge {i}"))?;
+    }
+    run_git(repo, &["tag", "v1.0.0"])?;
+    run_git(repo, &["tag", "-a", "v1.1.0", "-m", "Release 1.1.0"])?;
+    Ok(())
+}
+
+fn commit_empty(repo: &Path, message: &str) -> io::Result<()> {
+    run_git(
+        repo,
+        &[
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            message,
+        ],
+    )
 }
 
 fn start_change_branch(repo: &Path) -> io::Result<()> {

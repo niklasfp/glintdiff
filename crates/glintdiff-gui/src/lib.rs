@@ -2186,6 +2186,9 @@ impl AppState {
 
     /// Opens the explicit human-confirmation modal for publishing a GitHub PR review.
     pub fn open_publish_modal(&mut self) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if self.is_publishing() {
             // One review at a time: the one on its way is answered first.
             self.status_message = Some("A review is already being published.".to_string());
@@ -2452,10 +2455,20 @@ impl AppState {
         self.request_reload(then);
     }
 
+    /// Whether Repo View is reading a ref that is not the checked-out tree, refusing a write
+    /// with the sentence in core. The one answer both the keys and the assistant drafts use.
+    pub(crate) fn browsing_is_read_only(&mut self) -> bool {
+        if !self.is_read_only_browse() {
+            return false;
+        }
+        self.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+        true
+    }
+
     /// Why the focused file cannot be opened in an editor, when it cannot: a pull request is
     /// read from Git, and the files on disk are the checked-out branch.
     fn editor_unavailable(&mut self) -> bool {
-        if self.view() == WorkspaceView::Repo && self.browse_ref().is_some() {
+        if self.is_read_only_browse() {
             self.status_message = Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
             return true;
         }
@@ -2490,6 +2503,9 @@ impl AppState {
 
     /// Marks the currently focused file Reviewed (or toggles back to Unreviewed).
     pub fn toggle_focused_file_reviewed(&mut self) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if self.switching_review {
             self.status_message = Some("Switching to the commit…".to_string());
             return;
@@ -2520,6 +2536,9 @@ impl AppState {
 
     /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
     pub fn toggle_hunk_reviewed(&mut self, hunk_index: usize) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if self.switching_review {
             self.status_message = Some("Switching to the commit…".to_string());
             return;
@@ -2663,8 +2682,14 @@ impl AppState {
         if self.view() != WorkspaceView::Repo {
             return false;
         }
-        self.status_message =
-            Some(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL.to_string());
+        self.status_message = Some(
+            if glintdiff_core::refs::is_read_only_browse(self.browse_ref()) {
+                glintdiff_core::refs::BROWSE_WRITE_REFUSAL
+            } else {
+                glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
+            }
+            .to_string(),
+        );
         true
     }
 
@@ -2688,6 +2713,9 @@ impl AppState {
     /// Opens comment `comment_id` in the composer, on its stored label and body. A comment
     /// published to GitHub is not opened: the status bar says why.
     pub fn open_comment_editor(&mut self, comment_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -2759,6 +2787,9 @@ impl AppState {
 
     /// Persists the comment from the composer modal into `.git/glintdiff.db`.
     pub fn submit_composer(&mut self) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         let body = self.composer_body.text.trim().to_string();
         if body.is_empty() {
             return;
@@ -2816,6 +2847,9 @@ impl AppState {
 
     /// Resolves a review comment (human-owned action).
     pub fn resolve_comment(&mut self, comment_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -2835,6 +2869,9 @@ impl AppState {
 
     /// Reopens a review comment.
     pub fn reopen_comment(&mut self, comment_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -3741,7 +3778,7 @@ impl AppState {
                 }
             }
             PaletteAction::ReturnToWorkingTree => {
-                if self.browse_ref().is_some() {
+                if self.is_read_only_browse() {
                     self.return_to_working_tree();
                 } else {
                     self.status_message = Some("The working tree is already shown.".to_string());
@@ -4742,7 +4779,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     // Repo View's history surfaces have keys of their own while they are shown.
     // `Esc` is the one step back from Browse-at-Ref the banner promises.
-    if e.key == Key::Escape && s.view() == WorkspaceView::Repo && s.browse_ref().is_some() {
+    if e.key == Key::Escape && s.is_read_only_browse() {
         s.return_to_working_tree();
         return true;
     }
@@ -6798,6 +6835,42 @@ fn repo_commits_scene(s: &mut AppState) {
 /// read-only ref.
 fn repo_branches_scene(s: &mut AppState, browse: bool) {
     s.switch_workspace_view(WorkspaceView::Repo, None);
+    if browse {
+        // Browse a ref that is not the checked-out head, with Repo View's Files sub-view and
+        // the banner a reader reaches: the tree and the Source view come from that commit.
+        let Some(ws) = s.workspace.as_ref() else {
+            return;
+        };
+        let refs = glintdiff_core::refs::list_refs(&ws.git, 1_796_600_000).unwrap_or_default();
+        let browse = refs
+            .rows
+            .iter()
+            .find(|row| row.is_branch() && !row.is_head)
+            .or_else(|| refs.rows.iter().find(|row| row.is_tag()))
+            .and_then(glintdiff_core::refs::BrowseRef::of_entry)
+            .unwrap_or_else(|| {
+                glintdiff_core::refs::BrowseRef::new(
+                    ws.context.head_oid.clone().unwrap_or_default(),
+                    "HEAD",
+                )
+            });
+        s.set_browse_ref(Some(browse));
+        if s.source_view.is_none()
+            && let Some(path) = s
+                .repo_files
+                .iter()
+                .find(|path| path.ends_with(".rs"))
+                .cloned()
+        {
+            s.open_repo_file(&path, true);
+        }
+        s.history.sub_view = glintdiff_core::history::HistorySubView::Files;
+        s.inspector_open = false;
+        s.focus = FocusPane::Files;
+        s.status_message = None;
+        return;
+    }
+
     s.ensure_repo_files_loaded();
     if let Some(path) = s
         .repo_files
@@ -6820,17 +6893,6 @@ fn repo_branches_scene(s: &mut AppState, browse: bool) {
         )
     }) {
         s.branches.cursor = position;
-    }
-    if browse {
-        let head = s
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.context.head_oid.clone())
-            .unwrap_or_default();
-        s.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(head, "main"));
-        s.repo_files.clear();
-        s.repo_files_loaded = false;
-        s.ensure_repo_files_loaded();
     }
     s.inspector_open = false;
     s.focus = FocusPane::Files;

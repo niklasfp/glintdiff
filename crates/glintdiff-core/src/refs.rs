@@ -308,6 +308,11 @@ pub const AHEAD_BEHIND_CAP: u32 = 999;
 /// How many refs one ahead/behind answer counts. The frontend asks for rows in view first.
 pub const AHEAD_BEHIND_BATCH: usize = 16;
 
+/// How many commits of the shared history a count may collect. Every common commit is an
+/// ancestor of a merge base; a repository whose shared history is larger gets no count for
+/// that row instead of a walk that has no bound. The base's own unique history is never walked.
+pub const AHEAD_BEHIND_COMMON_LIMIT: usize = 20_000;
+
 /// A branch whose tip is at least this many days old is marked stale.
 pub const STALE_AFTER_DAYS: i64 = 90;
 
@@ -416,6 +421,9 @@ pub struct RefEntry {
     pub tagger: Option<String>,
     /// The ahead/behind count, once it arrived from the worker.
     pub ahead: Option<AheadBehind>,
+    /// The worker tried to count this row and could not (no default base, or a tip that could
+    /// not be read). It is not pending, so no frontend asks for it again.
+    pub counts_unavailable: bool,
 }
 
 impl RefEntry {
@@ -424,13 +432,13 @@ impl RefEntry {
         &self.full_name
     }
 
-    /// The revision the row browses: the full ref name, which resolves to the commit a
-    /// `SingleCommit` target reads.
-    pub fn browse_rev(&self) -> &str {
+    /// The revision a comparison resolves at choose time: the full ref name.
+    pub fn compare_rev(&self) -> &str {
         &self.full_name
     }
 
-    /// The commit the row browses as, when it has one.
+    /// The commit the row browses: its tip as it was when the list was read, never the name,
+    /// which another program may move while Repo View browses.
     pub fn browse_commit(&self) -> Option<&str> {
         self.tip_oid.as_deref()
     }
@@ -462,7 +470,7 @@ impl RefEntry {
         self.tip_oid.as_ref()?;
         Some(crate::git::DiffTarget::Range {
             base: base.to_string(),
-            head: self.browse_rev().to_string(),
+            head: self.compare_rev().to_string(),
             name: Some(ref_comparison_name(self)),
         })
     }
@@ -472,11 +480,7 @@ impl RefEntry {
 /// worktree comparison is ([`comparison_name`]), with `ref` in place of `worktree`, so it
 /// never shares the session the branch's checked-out review uses.
 pub fn ref_comparison_name(entry: &RefEntry) -> String {
-    format!(
-        "{} (ref {})",
-        entry.short_name,
-        entry.short_name.trim_start_matches("refs/")
-    )
+    format!("{} (ref {})", entry.short_name, entry.full_name)
 }
 
 /// One branch or tag whose ahead/behind a frontend asks the worker for.
@@ -534,6 +538,28 @@ impl RefList {
         for (key, count) in counts {
             if let Some(row) = self.rows.iter_mut().find(|row| row.key() == *key) {
                 row.ahead = Some(*count);
+                row.counts_unavailable = false;
+            }
+        }
+    }
+
+    /// Marks the rows a count was asked for that came back without one: no default base, a
+    /// tip that could not be read, or a failed walk. They are not asked for again and a
+    /// frontend says that no count is known.
+    pub fn mark_counts_unavailable(&mut self, keys: &[String]) {
+        for row in &mut self.rows {
+            if keys.iter().any(|key| key == row.key()) {
+                row.counts_unavailable = true;
+            }
+        }
+    }
+
+    /// Marks every branch that still waits for a count as unavailable: there is no default
+    /// base to compare with, so no later batch can find one.
+    pub fn mark_all_counts_unavailable(&mut self) {
+        for row in &mut self.rows {
+            if row.is_branch() && row.tip_oid.is_some() && row.ahead.is_none() {
+                row.counts_unavailable = true;
             }
         }
     }
@@ -542,7 +568,12 @@ impl RefList {
     pub fn pending_counts(&self) -> usize {
         self.rows
             .iter()
-            .filter(|row| row.is_branch() && row.tip_oid.is_some() && row.ahead.is_none())
+            .filter(|row| {
+                row.is_branch()
+                    && row.tip_oid.is_some()
+                    && row.ahead.is_none()
+                    && !row.counts_unavailable
+            })
             .count()
     }
 }
@@ -556,6 +587,12 @@ impl RefList {
 /// `refs/remotes/*/HEAD` symref. A row whose object cannot be read is left out rather than
 /// failing the whole list.
 pub fn list_refs(git: &GitRepository, now: i64) -> crate::Result<RefList> {
+    list_refs_capped(git, now, MAX_REF_ROWS)
+}
+
+/// [`list_refs`] with an explicit row cap, for a test of the cut list.
+#[doc(hidden)]
+pub fn list_refs_capped(git: &GitRepository, now: i64, max_rows: usize) -> crate::Result<RefList> {
     let mut repo = git.local_repo();
     repo.object_cache_size_if_unset(4 * 1024 * 1024);
     let head = repo
@@ -583,10 +620,10 @@ pub fn list_refs(git: &GitRepository, now: i64) -> crate::Result<RefList> {
                 continue;
             };
             let full_name = reference.name().as_bstr().to_str_lossy().into_owned();
-            if full_name.starts_with("refs/glintdiff/") || full_name.ends_with("/HEAD") {
+            if full_name.starts_with("refs/glintdiff/") || is_remote_head(&full_name) {
                 continue;
             }
-            if rows.len() + section.len() >= MAX_REF_ROWS {
+            if rows.len() + section.len() >= max_rows {
                 // There is one more ref than the list holds.
                 truncated = true;
                 break;
@@ -670,7 +707,15 @@ fn ref_entry(
         annotation,
         tagger,
         ahead: None,
+        counts_unavailable: false,
     })
+}
+
+/// `refs/remotes/<remote>/HEAD` only: a branch or tag whose last component happens to be
+/// `HEAD` (`refs/heads/x/HEAD`, `refs/tags/x/HEAD`) is a real row.
+fn is_remote_head(name: &str) -> bool {
+    name.strip_prefix("refs/remotes/")
+        .is_some_and(|rest| rest.ends_with("/HEAD") && rest.split('/').count() == 2)
 }
 
 /// The first non-empty line of a message, trimmed and capped.
@@ -705,6 +750,17 @@ pub fn ahead_behind(
     base: &str,
     tips: &[AheadBehindTip],
 ) -> crate::Result<Vec<(String, AheadBehind)>> {
+    ahead_behind_capped(git, base, tips, AHEAD_BEHIND_CAP)
+}
+
+/// [`ahead_behind`] with an explicit cap, for a test of the cut count.
+#[doc(hidden)]
+pub fn ahead_behind_capped(
+    git: &GitRepository,
+    base: &str,
+    tips: &[AheadBehindTip],
+    cap: u32,
+) -> crate::Result<Vec<(String, AheadBehind)>> {
     let mut repo = git.local_repo();
     repo.object_cache_size_if_unset(4 * 1024 * 1024);
     if tips.is_empty() {
@@ -723,14 +779,21 @@ pub fn ahead_behind(
         let count = if tip_id == base_id {
             AheadBehind::default()
         } else {
-            let bases: Vec<gix::ObjectId> = repo
-                .merge_bases_many(tip_id, &[base_id])
-                .unwrap_or_default()
-                .into_iter()
-                .map(|id| id.detach())
-                .collect();
-            let (ahead, ahead_capped) = count_unique(&repo, tip_id, &bases, AHEAD_BEHIND_CAP);
-            let (behind, behind_capped) = count_unique(&repo, base_id, &bases, AHEAD_BEHIND_CAP);
+            let Ok(bases) = repo.merge_bases_many(tip_id, &[base_id]) else {
+                // A walk that cannot find the common history gives no count rather than a
+                // guessed one.
+                continue;
+            };
+            let bases: Vec<gix::ObjectId> = bases.into_iter().map(|id| id.detach()).collect();
+            // Every common commit is an ancestor of a merge base. The set is collected once,
+            // bounded: a repository whose shared history is larger than the bound gets no
+            // count instead of a walk that never ends. The base's unique history is never
+            // walked.
+            let Some(common) = collect_ancestors(&repo, &bases, AHEAD_BEHIND_COMMON_LIMIT) else {
+                continue;
+            };
+            let (ahead, ahead_capped) = count_unique(&repo, tip_id, &common, cap);
+            let (behind, behind_capped) = count_unique(&repo, base_id, &common, cap);
             AheadBehind {
                 ahead,
                 behind,
@@ -743,19 +806,19 @@ pub fn ahead_behind(
     Ok(counts)
 }
 
-/// Commits reachable from `start` and from none of `stops`, up to `cap`.
+/// Commits reachable from `start` and from none of `common`, up to `cap`.
 fn count_unique(
     repo: &gix::Repository,
     start: gix::ObjectId,
-    stops: &[gix::ObjectId],
+    common: &std::collections::HashSet<gix::ObjectId>,
     cap: u32,
 ) -> (u32, bool) {
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![start];
     let mut count = 0u32;
     while let Some(id) = stack.pop() {
-        if stops.contains(&id) {
-            // A merge base and everything it reaches are on both sides.
+        if common.contains(&id) {
+            // Every commit reachable from a merge base is on both sides.
             continue;
         }
         if !seen.insert(id) {
@@ -773,6 +836,32 @@ fn count_unique(
         }
     }
     (count, false)
+}
+
+/// The commits reachable from `tips`, or `None` when that is more than `limit`. The bound is
+/// what keeps a count on a repository with centuries of shared history finite.
+fn collect_ancestors(
+    repo: &gix::Repository,
+    tips: &[gix::ObjectId],
+    limit: usize,
+) -> Option<std::collections::HashSet<gix::ObjectId>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<gix::ObjectId> = tips.to_vec();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > limit {
+            return None;
+        }
+        let Ok(commit) = repo.find_commit(id) else {
+            continue;
+        };
+        for parent in commit.parent_ids() {
+            stack.push(parent.detach());
+        }
+    }
+    Some(seen)
 }
 
 /// A ref the repository is browsed at, in Repo View: a branch, tag or commit read from the
@@ -793,10 +882,13 @@ impl BrowseRef {
         }
     }
 
-    /// Browses `entry`'s tip.
+    /// Browses `entry`'s tip commit. The name stays the banner's, so a ref that moves while
+    /// the reader browses does not change what the tree and the Source view read.
     pub fn of_entry(entry: &RefEntry) -> Option<Self> {
-        entry.tip_oid.as_ref()?;
-        Some(Self::new(entry.browse_rev(), entry.short_name.clone()))
+        Some(Self::new(
+            entry.browse_commit()?.to_string(),
+            entry.short_name.clone(),
+        ))
     }
 
     /// Browses a commit by its full id.
@@ -857,6 +949,7 @@ pub fn sample_refs() -> RefList {
         annotation: annotation.map(str::to_string),
         tagger: tagger.map(str::to_string),
         ahead: None,
+        counts_unavailable: false,
     };
     let mut rows = vec![
         entry(
@@ -1092,6 +1185,7 @@ mod tests {
 
     fn run_git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "Tester")
@@ -1430,6 +1524,7 @@ mod tests {
 
     fn git_out(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "Tester")
@@ -1583,20 +1678,150 @@ mod tests {
         assert_eq!(counts[0].1.label(), "2 ahead · 1 behind");
     }
 
+    fn commit_file(dir: &Path, file: &str, text: &str, message: &str) {
+        std::fs::write(dir.join(file), text).unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-m", message]);
+    }
+
+    /// `git rev-list --left-right --count <left>...<right>`: what only `left` has, what only
+    /// `right` has.
+    fn rev_list_counts(dir: &Path, left: &str, right: &str) -> (u32, u32) {
+        let spec = format!("{left}...{right}");
+        let out = git_out(dir, &["rev-list", "--left-right", "--count", &spec]);
+        let mut parts = out.split_whitespace();
+        let left = parts.next().unwrap().parse().unwrap();
+        let right = parts.next().unwrap().parse().unwrap();
+        (left, right)
+    }
+
+    #[test]
+    fn ahead_and_behind_match_git_on_merges_and_criss_cross_histories() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        // A branch that merged the base in.
+        run_git(&repo_dir, &["checkout", "-b", "feat"]);
+        commit_file(&repo_dir, "work.txt", "1\n", "feat 1");
+        commit_file(&repo_dir, "work.txt", "2\n", "feat 2");
+        run_git(&repo_dir, &["checkout", "main"]);
+        commit_file(&repo_dir, "main.txt", "1\n", "main 1");
+        commit_file(&repo_dir, "main.txt", "2\n", "main 2");
+        run_git(&repo_dir, &["checkout", "feat"]);
+        run_git(&repo_dir, &["merge", "--no-edit", "main"]);
+        let merged = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+        commit_file(&repo_dir, "main.txt", "3\n", "main 3");
+
+        let git = GitRepository::discover(&repo_dir).unwrap();
+        let expected = rev_list_counts(&repo_dir, "feat", "main");
+        let counts = ahead_behind(
+            &git,
+            "main",
+            &[AheadBehindTip {
+                key: "refs/heads/feat".to_string(),
+                oid: merged,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            (counts[0].1.ahead, counts[0].1.behind),
+            expected,
+            "a branch that merged the base in"
+        );
+
+        // A branch the base merged: the base has the branch's commit and then moves on.
+        run_git(&repo_dir, &["checkout", "-b", "base-merge", "main"]);
+        commit_file(&repo_dir, "base-merge.txt", "1\n", "branch work");
+        run_git(&repo_dir, &["checkout", "main"]);
+        run_git(&repo_dir, &["merge", "--no-edit", "base-merge"]);
+        commit_file(&repo_dir, "main.txt", "4\n", "main after the merge");
+        let base_merge = git_out(&repo_dir, &["rev-parse", "base-merge"]);
+        let expected = rev_list_counts(&repo_dir, "base-merge", "main");
+        let counts = ahead_behind(
+            &git,
+            "main",
+            &[AheadBehindTip {
+                key: "refs/heads/base-merge".to_string(),
+                oid: base_merge,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            (counts[0].1.ahead, counts[0].1.behind),
+            expected,
+            "a branch the base merged"
+        );
+
+        // Criss-cross: each of two branches merges the other's pre-merge tip.
+        run_git(&repo_dir, &["checkout", "-b", "cross/a", "main"]);
+        commit_file(&repo_dir, "a.txt", "1\n", "a1");
+        let a1 = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["checkout", "-b", "cross/b", "main"]);
+        commit_file(&repo_dir, "b.txt", "1\n", "b1");
+        run_git(&repo_dir, &["checkout", "cross/a"]);
+        run_git(&repo_dir, &["merge", "--no-edit", "cross/b"]);
+        let ma = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["checkout", "cross/b"]);
+        run_git(&repo_dir, &["merge", "--no-edit", &a1]);
+        let mb = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+
+        let expected = rev_list_counts(&repo_dir, &ma, &mb);
+        let counts = ahead_behind(
+            &git,
+            &mb,
+            &[AheadBehindTip {
+                key: "MA".to_string(),
+                oid: ma,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            (counts[0].1.ahead, counts[0].1.behind),
+            expected,
+            "criss-cross merges"
+        );
+    }
+
     #[test]
     fn a_walk_stops_at_its_cap_and_says_so() {
         let (root, _other) = scratch_repo();
         let repo_dir = root.path().join("repo");
-        for n in 1..=3 {
-            std::fs::write(repo_dir.join("cap.txt"), format!("{n}\n")).unwrap();
-            run_git(&repo_dir, &["add", "."]);
-            run_git(&repo_dir, &["commit", "-m", &format!("cap {n}")]);
+        run_git(&repo_dir, &["checkout", "-b", "cap"]);
+        for n in 1..=4 {
+            commit_file(&repo_dir, "cap.txt", &format!("{n}\n"), &format!("cap {n}"));
         }
+        let tip = git_out(&repo_dir, &["rev-parse", "HEAD"]);
         let git = GitRepository::discover(&repo_dir).unwrap();
-        let repo = git.local_repo();
-        let tip = repo.head_id().unwrap().detach();
-        assert_eq!(count_unique(&repo, tip, &[], 2), (2, true));
-        assert_eq!(count_unique(&repo, tip, &[], 10), (4, false));
+        assert_eq!(rev_list_counts(&repo_dir, "cap", "main").0, 4);
+        let capped = ahead_behind_capped(
+            &git,
+            "main",
+            &[AheadBehindTip {
+                key: "refs/heads/cap".to_string(),
+                oid: tip.clone(),
+            }],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            capped[0].1,
+            AheadBehind {
+                ahead: 2,
+                behind: 0,
+                ahead_capped: true,
+                behind_capped: false,
+            }
+        );
+        let full = ahead_behind(
+            &git,
+            "main",
+            &[AheadBehindTip {
+                key: "refs/heads/cap".to_string(),
+                oid: tip,
+            }],
+        )
+        .unwrap();
+        assert_eq!((full[0].1.ahead, full[0].1.ahead_capped), (4, false));
         let count = AheadBehind {
             ahead: AHEAD_BEHIND_CAP,
             behind: 0,
@@ -1607,16 +1832,127 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_history_collection_is_bounded() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        for n in 0..3 {
+            commit_file(&repo_dir, "bounded.txt", &format!("{n}\n"), "more");
+        }
+        let git = GitRepository::discover(&repo_dir).unwrap();
+        let repo = git.local_repo();
+        let tip = repo.head_id().unwrap().detach();
+        assert!(collect_ancestors(&repo, &[tip], 2).is_none());
+        assert_eq!(collect_ancestors(&repo, &[tip], 100).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn the_ref_list_is_capped_and_says_when_it_was_cut() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        let oid = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        for n in 0..4 {
+            run_git(
+                &repo_dir,
+                &["update-ref", &format!("refs/heads/extra/{n}"), &oid],
+            );
+        }
+        let git = GitRepository::discover(&repo_dir).unwrap();
+        let now = 1_796_600_000;
+        let cut = list_refs_capped(&git, now, 3).unwrap();
+        assert_eq!(cut.rows.len(), 3);
+        assert!(cut.truncated, "the cut is said, not silent");
+        let whole = list_refs_capped(&git, now, 5).unwrap();
+        assert_eq!(whole.rows.len(), 5);
+        assert!(!whole.truncated, "a list that fits is not a cut one");
+    }
+
+    #[test]
+    fn tags_that_point_at_trees_or_blobs_are_skipped_without_a_panic() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        run_git(&repo_dir, &["tag", "blobtag", "main:lib.rs"]);
+        run_git(&repo_dir, &["tag", "treetag", "main^{tree}"]);
+        let git = GitRepository::discover(&repo_dir).unwrap();
+        let list = list_refs(&git, 1_796_600_000).unwrap();
+        assert!(
+            list.of_kind(RefKind::Tag).next().is_none(),
+            "a tag that names no commit has no row"
+        );
+        assert!(
+            list.of_kind(RefKind::LocalBranch)
+                .any(|row| row.short_name == "main")
+        );
+    }
+
+    #[test]
+    fn only_a_remote_head_symref_is_excluded_not_a_branch_or_tag_named_head() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        let oid = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["update-ref", "refs/heads/x/HEAD", &oid]);
+        run_git(&repo_dir, &["update-ref", "refs/tags/x/HEAD", &oid]);
+        run_git(
+            &repo_dir,
+            &["update-ref", "refs/remotes/origin/x/HEAD", &oid],
+        );
+        run_git(
+            &repo_dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        let git = GitRepository::discover(&repo_dir).unwrap();
+        let list = list_refs(&git, 1_796_600_000).unwrap();
+        let names: Vec<&str> = list.rows.iter().map(|row| row.full_name.as_str()).collect();
+        assert!(names.contains(&"refs/heads/x/HEAD"));
+        assert!(names.contains(&"refs/tags/x/HEAD"));
+        assert!(names.contains(&"refs/remotes/origin/x/HEAD"));
+        assert!(
+            !names.contains(&"refs/remotes/origin/HEAD"),
+            "only the remote HEAD symref is not a branch"
+        );
+    }
+
+    #[test]
+    fn a_browse_ref_keeps_the_commit_it_started_at_when_the_ref_moves() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        run_git(&repo_dir, &["checkout", "-b", "moved"]);
+        let old_commit = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        let git = GitRepository::discover(&repo_dir).unwrap();
+        let list = list_refs(&git, 1_796_600_000).unwrap();
+        let entry = list
+            .of_kind(RefKind::LocalBranch)
+            .find(|row| row.short_name == "moved")
+            .unwrap();
+        let browse = BrowseRef::of_entry(entry).unwrap();
+        assert_eq!(browse.rev, old_commit);
+
+        commit_file(&repo_dir, "moved.txt", "1\n", "move the branch");
+        let new_commit = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        assert_ne!(old_commit, new_commit);
+        assert_eq!(git.resolve_commit(&browse.rev), Some(old_commit));
+        assert_eq!(
+            browse.target(),
+            crate::git::DiffTarget::SingleCommit {
+                rev: browse.rev.clone()
+            }
+        );
+    }
+
+    #[test]
     fn a_browse_ref_reads_its_revision_and_says_it_is_read_only() {
         let entry = &sample_refs().rows[1];
         let browse = BrowseRef::of_entry(entry).unwrap();
-        assert_eq!(browse.rev, "refs/heads/feat/repo-view");
+        assert_eq!(browse.rev, entry.tip_oid.clone().unwrap());
         assert_eq!(browse.label, "feat/repo-view");
         assert_eq!(browse.banner(), "Browsing feat/repo-view · read-only");
         assert_eq!(
             browse.target(),
             crate::git::DiffTarget::SingleCommit {
-                rev: "refs/heads/feat/repo-view".to_string()
+                rev: entry.tip_oid.clone().unwrap()
             }
         );
         assert!(is_read_only_browse(Some(&browse)));
@@ -1632,12 +1968,22 @@ mod tests {
             crate::git::DiffTarget::Range {
                 base: "main".to_string(),
                 head: "refs/heads/feat/repo-view".to_string(),
-                name: Some("feat/repo-view (ref feat/repo-view)".to_string()),
+                name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
             }
         );
         assert_eq!(
             ref_comparison_name(entry),
-            "feat/repo-view (ref feat/repo-view)"
+            "feat/repo-view (ref refs/heads/feat/repo-view)"
         );
+
+        // A local branch named `origin/x` and a remote branch `origin/x` have the same short
+        // name and must not share a comparison session.
+        let mut local = entry.clone();
+        local.short_name = "origin/x".to_string();
+        local.full_name = "refs/heads/origin/x".to_string();
+        let mut remote = entry.clone();
+        remote.short_name = "origin/x".to_string();
+        remote.full_name = "refs/remotes/origin/x".to_string();
+        assert_ne!(ref_comparison_name(&local), ref_comparison_name(&remote));
     }
 }

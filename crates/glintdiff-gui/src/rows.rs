@@ -1072,6 +1072,10 @@ impl BranchRows {
         self.rows.is_empty()
     }
 
+    pub fn rows(&self) -> &[BranchRow] {
+        &self.rows
+    }
+
     pub fn get(&self, index: usize) -> Option<&BranchRow> {
         self.rows.get(index)
     }

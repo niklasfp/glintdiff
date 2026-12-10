@@ -19433,7 +19433,7 @@ mod branches {
         assert_eq!(
             model.repo_target(),
             DiffTarget::SingleCommit {
-                rev: "refs/heads/feat/repo-view".to_string()
+                rev: "4d81f0c2a4b6d8e0f13579bdf02468ace13579bd".to_string()
             }
         );
         let screen = render_to_string(&mut model, 156, 40);
@@ -19475,7 +19475,7 @@ mod branches {
             DiffTarget::Range {
                 base: model.review_base(),
                 head: "refs/heads/feat/repo-view".to_string(),
-                name: Some("feat/repo-view (ref feat/repo-view)".to_string()),
+                name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
             }
         );
         assert_eq!(model.views.active(), WorkspaceView::Review);
@@ -19563,5 +19563,245 @@ mod branches {
             model.branches.rows[model.branches.cursor],
             BranchRow::Ref(_)
         ));
+    }
+}
+
+mod branches_review {
+    use super::*;
+    use glintdiff_core::refs::{AheadBehind, RefKind};
+    use glintdiff_tui::branches_view::{BranchMsg, BranchRow};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn model() -> (tempfile::TempDir, AppModel) {
+        let dir = super::setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        (dir, model)
+    }
+
+    fn browsing() -> (tempfile::TempDir, AppModel) {
+        let (dir, mut model) = model();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.worktrees = glintdiff_core::refs::sample_worktrees();
+        model.branches.refs = glintdiff_core::refs::sample_refs();
+        model.branches.now = glintdiff_core::refs::SAMPLE_NOW;
+        model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+        model.rebuild_nav_rows();
+        model.branches.rebuild(&model.worktrees);
+        let index = model
+            .branches
+            .rows
+            .iter()
+            .position(|row| matches!(row, BranchRow::Ref(_)))
+            .unwrap();
+        model.branches.cursor = index;
+        let _ = update(&mut model, Msg::SelectOrActivate);
+        assert!(model.is_read_only_browse());
+        (dir, model)
+    }
+
+    #[test]
+    fn g_chords_still_resolve_in_the_branches_navigator() {
+        let (_dir, mut model) = model();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+        model.focus = FocusPane::Files;
+        let _ = update(&mut model, Msg::PressG);
+        let gc = glintdiff_tui::runtime::map_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            &model,
+            10,
+        )
+        .unwrap();
+        let _ = update(&mut model, gc);
+        assert_eq!(
+            model.history.sub_view,
+            glintdiff_tui::NavSubView::Files,
+            "gc cycles the sub-view, it does not compare"
+        );
+
+        // Back to Branches, then `gv`.
+        for _ in 0..2 {
+            let _ = update(
+                &mut model,
+                Msg::History(glintdiff_tui::history_view::HistoryMsg::ToggleSubView),
+            );
+        }
+        assert!(model.branches_shown());
+        let _ = update(&mut model, Msg::PressG);
+        let gv = glintdiff_tui::runtime::map_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &model,
+            10,
+        )
+        .unwrap();
+        let _ = update(&mut model, gv);
+        assert_eq!(model.view(), WorkspaceView::Review, "gv is the view switch");
+        assert!(!model.branches_shown(), "gv left Branches for Review View");
+    }
+
+    #[test]
+    fn writes_are_refused_while_browsing_a_ref() {
+        let (_dir, mut model) = browsing();
+        model.nav_rows = vec![NavRow::File {
+            entry_idx: 0,
+            depth: 0,
+        }];
+        model.nav_cursor = 0;
+        let effects = update(&mut model, Msg::ToggleFileReviewed);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::PersistFileStatus { .. })),
+            "no review status is written: {effects:?}"
+        );
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+        );
+
+        let effects = update(&mut model, Msg::OpenCommentComposer);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+        );
+
+        let effects = update(&mut model, Msg::OpenPublishReview);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn unavailable_counts_are_not_asked_for_again_and_say_so() {
+        let (_dir, mut model) = model();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.worktrees = glintdiff_core::refs::sample_worktrees();
+        model.branches.refs = glintdiff_core::refs::sample_refs();
+        model.branches.now = glintdiff_core::refs::SAMPLE_NOW;
+        model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+        model.branches.rebuild(&model.worktrees);
+        for row in &mut model.branches.refs.rows {
+            if row.is_branch() {
+                row.ahead = None;
+                row.counts_unavailable = false;
+            }
+        }
+        let effects = glintdiff_tui::branches_view::after_update(&mut model);
+        let seq = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::AheadBehind { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("a batch");
+        let _ = update(
+            &mut model,
+            Msg::Branch(BranchMsg::CountsLoaded {
+                seq,
+                base: None,
+                counts: Vec::new(),
+                error: None,
+            }),
+        );
+        assert!(
+            model
+                .branches
+                .refs
+                .rows
+                .iter()
+                .filter(|row| row.is_branch())
+                .all(|row| row.counts_unavailable),
+            "there is no base, so no branch can be counted"
+        );
+        assert!(
+            glintdiff_tui::branches_view::after_update(&mut model).is_empty(),
+            "no further request is sent"
+        );
+        let screen = render_to_string(&mut model, 156, 40);
+        assert!(screen.contains("n/a"), "{screen}");
+    }
+
+    #[test]
+    fn a_missing_count_is_marked_unavailable_and_stops_the_batch() {
+        let (_dir, mut model) = model();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.worktrees = glintdiff_core::refs::sample_worktrees();
+        model.branches.refs = glintdiff_core::refs::sample_refs();
+        model.branches.now = glintdiff_core::refs::SAMPLE_NOW;
+        model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+        model.branches.rebuild(&model.worktrees);
+        for row in &mut model.branches.refs.rows {
+            if row.is_branch() {
+                row.ahead = None;
+            }
+        }
+        let effects = glintdiff_tui::branches_view::after_update(&mut model);
+        let seq = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::AheadBehind { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        let _ = update(
+            &mut model,
+            Msg::Branch(BranchMsg::CountsLoaded {
+                seq,
+                base: Some("main".to_string()),
+                counts: Vec::new(),
+                error: Some("no such commit".to_string()),
+            }),
+        );
+        let asked: Vec<String> = model
+            .branches
+            .refs
+            .rows
+            .iter()
+            .filter(|row| row.is_branch())
+            .filter(|row| row.counts_unavailable)
+            .map(|row| row.short_name.clone())
+            .collect();
+        assert!(!asked.is_empty(), "the rows of the answer are marked");
+        // The next batch may only be about rows that were not in this answer; none is asked
+        // for twice.
+        let effects = glintdiff_tui::branches_view::after_update(&mut model);
+        if let Some(Effect::AheadBehind { tips, .. }) = effects.first() {
+            assert!(
+                tips.iter()
+                    .all(|tip| !asked.iter().any(|name| tip.key.ends_with(name.as_str()))),
+                "no row is asked for twice"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_ref_list_says_so_in_the_navigator() {
+        let (_dir, mut model) = model();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.worktrees = glintdiff_core::refs::sample_worktrees();
+        model.branches.refs = glintdiff_core::refs::sample_refs();
+        model.branches.refs.truncated = true;
+        model.branches.now = glintdiff_core::refs::SAMPLE_NOW;
+        model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+        model.branches.rebuild(&model.worktrees);
+        let screen = render_to_string(&mut model, 156, 40);
+        assert!(
+            screen.contains("More refs exist than are listed."),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn a_tag_row_is_not_counted() {
+        let refs = glintdiff_core::refs::sample_refs();
+        for row in refs.of_kind(RefKind::Tag) {
+            assert_eq!(row.ahead, None);
+            assert!(!row.counts_unavailable);
+        }
+        let _ = AheadBehind::default();
     }
 }

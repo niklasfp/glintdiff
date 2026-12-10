@@ -212,6 +212,9 @@ impl AppState {
 
     /// The reviewer confirmed: the action goes to the worker, and the dialog closes.
     pub fn confirm_thread_action(&mut self) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         let Some(ThreadDialog::Confirm { pending, shown }) = self.thread_dialog.clone() else {
             return;
         };

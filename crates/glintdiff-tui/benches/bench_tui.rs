@@ -863,24 +863,24 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
         Msg::Branch(glintdiff_tui::branches_view::BranchMsg::FilterDone),
     )?;
     app.settle(&mut rec)?;
-    if app.model.branches_shown() {
-        let rows = app.model.branches.rows.clone();
-        if let Some(index) = rows
-            .iter()
-            .position(|row| matches!(row, glintdiff_tui::branches_view::BranchRow::Ref(_)))
-        {
-            app.model.branches.cursor = index;
-            app.input(
-                &mut rec,
-                "branch_browse",
-                Msg::Branch(glintdiff_tui::branches_view::BranchMsg::Activate),
-            )?;
-            app.settle(&mut rec)?;
-            app.frames(&mut rec, "browse_ref_source", 10);
-            app.input(&mut rec, "branch_return", Msg::ReturnToWorkingTree)?;
-            app.settle(&mut rec)?;
-        }
+    if !app.model.branches_shown() {
+        return Err("the Branches navigator is not shown: gc did not reach it".to_string());
     }
+    let rows = app.model.branches.rows.clone();
+    let index = rows
+        .iter()
+        .position(|row| matches!(row, glintdiff_tui::branches_view::BranchRow::Ref(_)))
+        .ok_or_else(|| "the Branches navigator has no ref row to browse".to_string())?;
+    app.model.branches.cursor = index;
+    app.input(
+        &mut rec,
+        "branch_browse",
+        Msg::Branch(glintdiff_tui::branches_view::BranchMsg::Activate),
+    )?;
+    app.settle(&mut rec)?;
+    app.frames(&mut rec, "browse_ref_source", 10);
+    app.input(&mut rec, "branch_return", Msg::ReturnToWorkingTree)?;
+    app.settle(&mut rec)?;
     app.input(&mut rec, "switch_to_review_view", Msg::ToggleWorkspaceView)?;
     app.settle(&mut rec)?;
 

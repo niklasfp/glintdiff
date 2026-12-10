@@ -1,5 +1,6 @@
-//! Repo View's branches and tags in isolation: listing the refs of the generated `history`
-//! fixture, and one bounded ahead/behind walk against its default branch.
+//! Repo View's branches and tags in isolation: listing the refs of the generated `refs`
+//! fixture, and the bounded ahead/behind counts of a divergence, a merged branch and a branch
+//! past the cap.
 //!
 //! ```bash
 //! cargo bench -p glintdiff-bench --bench refs
@@ -13,28 +14,29 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use glintdiff_bench::fixtures::{RepoKind, default_root, ensure_repo};
 use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::git::DiffTarget;
-use glintdiff_core::history::{CommitLogQuery, CommitScope};
 use glintdiff_core::refs::{AheadBehindTip, ahead_behind, list_refs};
 
 fn refs(c: &mut Criterion) {
     let root = default_root();
-    let repo = ensure_repo(RepoKind::History, &root).expect("the history fixture");
+    let repo = ensure_repo(RepoKind::Refs, &root).expect("the refs fixture");
     let ws = ReviewWorkspace::open(&repo.path, None, DiffTarget::BranchAndWorkingTree)
         .expect("open the fixture");
-    let links = ws.link_resolver(None, None).expect("the resolver");
     let now = 1_796_600_000;
-    // An older commit on the same branch: one side of a bounded ahead/behind walk.
-    let older = ws
-        .commit_log(&CommitLogQuery::first(CommitScope::Head), None, &links)
-        .expect("the first page")
-        .entries
-        .get(20)
-        .map(|entry| entry.oid.clone())
-        .expect("a commit deep enough for the walk");
-    let tips = vec![AheadBehindTip {
-        key: "refs/heads/main".to_string(),
-        oid: older,
-    }];
+    let list = list_refs(&ws.git, now).expect("the refs");
+    let tips: Vec<AheadBehindTip> = ["bench/diverged", "bench/merged", "bench/cap"]
+        .into_iter()
+        .filter_map(|name| {
+            list.of_kind(glintdiff_core::refs::RefKind::LocalBranch)
+                .find(|row| row.short_name == name)
+                .and_then(AheadBehindTip::of)
+        })
+        .collect();
+    assert_eq!(tips.len(), 3, "the fixture has its branches");
+    let counts = ahead_behind(&ws.git, "main", &tips).expect("the counts");
+    assert!(
+        counts.iter().any(|(_, count)| count.ahead_capped),
+        "the cap branch reaches the cap"
+    );
 
     let mut group = c.benchmark_group("refs");
     group

@@ -415,45 +415,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "repo-branches" | "repo-browse-ref" => {
             model.enter_workspace_view(WorkspaceView::Repo);
             model.nav_scope = NavScope::AllFiles;
-            model.repo_files = ws.list_repo_files()?;
-            model.repo_files_loaded = true;
-            model.rebuild_nav_rows();
-            if let Some(path) = model
-                .repo_files
-                .iter()
-                .find(|path| path.ends_with(".rs"))
-                .cloned()
-            {
-                model.load_source_sync(&ws, &path, false)?;
-            }
-            model.worktrees = glintdiff_core::refs::sample_worktrees();
-            model.worktrees_loading = false;
-            model.branches = glintdiff_tui::branches_view::sample_pane();
-            model.branches.rebuild(&model.worktrees);
-            if let Some(position) = model.branches.rows.iter().position(|row| {
-                matches!(
-                    row,
-                    glintdiff_tui::branches_view::BranchRow::Ref(index)
-                        if model
-                            .branches
-                            .refs
-                            .rows
-                            .get(*index)
-                            .is_some_and(|entry| entry.short_name == "feat/repo-view")
-                )
-            }) {
-                model.branches.cursor = position;
-            }
-            model.history.sub_view = glintdiff_tui::NavSubView::Branches;
             model.focus = glintdiff_tui::FocusPane::Files;
-            if scene == "repo-browse-ref" {
-                let head = model.context.head_oid.clone().unwrap_or_default();
-                model.views.memory_mut().browse_ref =
-                    Some(glintdiff_core::refs::BrowseRef::new(head, "main"));
+            if scene == "repo-branches" {
+                model.repo_files = ws.list_repo_files()?;
+                model.repo_files_loaded = true;
+                model.rebuild_nav_rows();
+                if let Some(path) = model
+                    .repo_files
+                    .iter()
+                    .find(|path| path.ends_with(".rs"))
+                    .cloned()
+                {
+                    model.load_source_sync(&ws, &path, false)?;
+                }
+                model.worktrees = glintdiff_core::refs::sample_worktrees();
+                model.worktrees_loading = false;
+                model.branches = glintdiff_tui::branches_view::sample_pane();
+                model.branches.rebuild(&model.worktrees);
+                if let Some(position) = model.branches.rows.iter().position(|row| {
+                    matches!(
+                        row,
+                        glintdiff_tui::branches_view::BranchRow::Ref(index)
+                            if model
+                                .branches
+                                .refs
+                                .rows
+                                .get(*index)
+                                .is_some_and(|entry| entry.short_name == "feat/repo-view")
+                    )
+                }) {
+                    model.branches.cursor = position;
+                }
+                model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+            } else {
+                // Browse a ref that is not the checked-out head: the tree and the Source view
+                // then come from the object database, as they do for a reader who browses.
+                let refs = glintdiff_core::refs::list_refs(&ws.git, REPO_BLAME_NOW)?;
+                let browse = refs
+                    .rows
+                    .iter()
+                    .find(|row| row.is_branch() && !row.is_head)
+                    .or_else(|| refs.rows.iter().find(|row| row.is_tag()))
+                    .and_then(glintdiff_core::refs::BrowseRef::of_entry)
+                    .unwrap_or_else(|| {
+                        glintdiff_core::refs::BrowseRef::new(
+                            model.context.head_oid.clone().unwrap_or_default(),
+                            "HEAD",
+                        )
+                    });
+                model.views.memory_mut().browse_ref = Some(browse);
                 let target = model.repo_target();
                 model.repo_files = ws.git.list_repo_files(&ws.context, &target)?;
                 model.repo_files_loaded = true;
                 model.rebuild_nav_rows();
+                if let Some(path) = model
+                    .repo_files
+                    .iter()
+                    .find(|path| path.ends_with(".rs"))
+                    .cloned()
+                {
+                    model.load_source_sync(&ws, &path, false)?;
+                }
+                // Browsing reads Repo View's Files sub-view, with the banner.
+                model.history.sub_view = glintdiff_tui::NavSubView::Files;
             }
             model.status_message = None;
         }

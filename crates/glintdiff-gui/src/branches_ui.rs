@@ -24,6 +24,14 @@ use crate::rows::{BranchRow, BranchRows};
 use crate::theme::GuiTheme;
 use crate::{AppState, FocusPane, WorkspaceView};
 
+/// What a press on a Branches row acts on, kept by identity so a row that moved under a
+/// stale frame never activates another one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BranchTarget {
+    Worktree(String),
+    Ref(String),
+}
+
 /// The key of the Branches navigator's filter field.
 pub const BRANCH_FILTER_KEY: &str = "branch-filter";
 /// The key of the Branches navigator's list.
@@ -41,6 +49,8 @@ pub struct BranchUi {
     pub counts_seq: u64,
     pub counts_in_flight: bool,
     pub counts_error: Option<String>,
+    /// The keys of the batch on its way, so an answer says which rows it was about.
+    pub pending_keys: Vec<String>,
     /// The default branch the counts are against, once the worker named it.
     pub base: Option<String>,
     pub cursor: usize,
@@ -73,6 +83,7 @@ impl BranchUi {
             counts_seq: 0,
             counts_in_flight: false,
             counts_error: None,
+            pending_keys: Vec::new(),
             base: None,
             cursor: 0,
             filter: TextEdit::default(),
@@ -112,6 +123,7 @@ impl AppState {
         self.branches.counts_seq += 1;
         self.branches.counts_in_flight = false;
         self.branches.counts_error = None;
+        self.branches.pending_keys.clear();
         self.branches.base = None;
         self.branches.version += 1;
         self.send_worker(crate::worker::WorkerReq::ListRefs {
@@ -131,6 +143,7 @@ impl AppState {
         self.branches.counts_seq += 1;
         self.branches.counts_in_flight = false;
         self.branches.counts_error = None;
+        self.branches.pending_keys.clear();
         self.branches.base = None;
         self.branch_rows_changed();
         self.place_branch_cursor(None);
@@ -148,22 +161,31 @@ impl AppState {
         if seq != self.branches.counts_seq {
             return;
         }
+        let requested = std::mem::take(&mut self.branches.pending_keys);
         self.branches.counts_in_flight = false;
-        if let Some(base) = base {
-            self.branches.base = Some(base);
+        match base {
+            Some(base) => self.branches.base = Some(base),
+            // There is no default branch to compare with: no later batch can find one.
+            None => self.branches.refs.mark_all_counts_unavailable(),
         }
         if let Some(error) = error {
             self.branches.counts_error = Some(error);
         }
         self.branches.refs.apply_counts(&counts);
+        let missing: Vec<String> = requested
+            .into_iter()
+            .filter(|key| !counts.iter().any(|(counted, _)| counted == key))
+            .collect();
+        self.branches.refs.mark_counts_unavailable(&missing);
         self.request_branch_counts();
     }
 
-    /// Asks for the next batch of counts: the rows in view first, then the rest.
+    /// Asks for the next batch of counts: the rows of the list in view first, then the rest.
     pub fn request_branch_counts(&mut self) {
         if !self.branches_shown() || self.branches.counts_in_flight {
             return;
         }
+        let rows = self.branch_rows();
         let mut keys = Vec::new();
         let in_view = if self.branches.list_in_view.is_empty() {
             0..self.branches.cursor.saturating_add(20)
@@ -171,10 +193,14 @@ impl AppState {
             self.branches.list_in_view.clone()
         };
         for index in in_view {
-            self.collect_branch_tip(index, &mut keys);
+            if let Some(crate::rows::BranchRow::Ref(at)) = rows.get(index) {
+                self.collect_branch_tip(*at, &mut keys);
+            }
         }
-        for index in 0..self.branches.refs.rows.len() {
-            self.collect_branch_tip(index, &mut keys);
+        for index in 0..rows.len() {
+            if let Some(crate::rows::BranchRow::Ref(at)) = rows.get(index) {
+                self.collect_branch_tip(*at, &mut keys);
+            }
         }
         if keys.is_empty() {
             return;
@@ -182,6 +208,7 @@ impl AppState {
         keys.truncate(AHEAD_BEHIND_BATCH);
         self.branches.counts_seq += 1;
         self.branches.counts_in_flight = true;
+        self.branches.pending_keys = keys.iter().map(|tip| tip.key.clone()).collect();
         self.send_worker(crate::worker::WorkerReq::AheadBehind {
             seq: self.branches.counts_seq,
             tips: keys,
@@ -192,7 +219,7 @@ impl AppState {
         let Some(entry) = self.branches.refs.rows.get(index) else {
             return;
         };
-        if entry.ahead.is_some() {
+        if entry.ahead.is_some() || entry.counts_unavailable {
             return;
         }
         let Some(tip) = AheadBehindTip::of(entry) else {
@@ -379,15 +406,26 @@ impl AppState {
     }
 
     /// A press on a row: the cursor goes there, and a press on an actionable row acts.
-    pub fn branch_row_pressed(&mut self, index: usize) {
+    pub fn branch_row_pressed(&mut self, target: BranchTarget) {
         let rows = self.branch_rows();
-        if index >= rows.len() {
+        let position = (0..rows.len()).find(|index| match (rows.get(*index), &target) {
+            (Some(crate::rows::BranchRow::Worktree(at)), BranchTarget::Worktree(key)) => self
+                .worktrees
+                .get(*at)
+                .is_some_and(|worktree| worktree.key() == *key),
+            (Some(crate::rows::BranchRow::Ref(at)), BranchTarget::Ref(full_name)) => self
+                .branches
+                .refs
+                .rows
+                .get(*at)
+                .is_some_and(|entry| entry.full_name == *full_name),
+            _ => false,
+        });
+        let Some(position) = position else {
             return;
-        }
-        self.branches.cursor = index;
-        if rows.is_actionable(index) {
-            self.branch_activate();
-        }
+        };
+        self.branches.cursor = position;
+        self.branch_activate();
     }
 
     /// The filter field has the keyboard.
@@ -426,6 +464,12 @@ impl AppState {
                 .map(|entry| format!("branch-ref-{}", entry.full_name)),
             _ => None,
         }
+    }
+
+    /// Whether Repo View is reading a ref that is not the checked-out working tree.
+    pub fn is_read_only_browse(&self) -> bool {
+        self.view() == WorkspaceView::Repo
+            && glintdiff_core::refs::is_read_only_browse(self.browse_ref())
     }
 
     /// The ref Repo View browses, when it is not the working tree.
@@ -497,8 +541,9 @@ impl AppState {
 
     /// Switches to the comparison in Review View once the worker has resolved it.
     fn compare_in_review(&mut self, target: DiffTarget, notice: String) {
-        self.switch_workspace_view(WorkspaceView::Review, None);
-        self.set_target(target);
+        // Through the same question the worktree comparison asks: a draft is never lost to a
+        // comparison.
+        self.request_target_switch_in_view(target, WorkspaceView::Review);
         self.status_message = Some(notice);
     }
 }
@@ -509,7 +554,7 @@ pub fn branch_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     // `Esc` is the one step back from Browse-at-Ref the banner promises.
-    if e.key == Key::Escape && s.browse_ref().is_some() {
+    if e.key == Key::Escape && s.is_read_only_browse() {
         s.return_to_working_tree();
         return true;
     }
@@ -770,13 +815,29 @@ fn branch_row_el(
             ref_row(s, entry, index, theme, kit)
         }
     };
+    let target = match row_content {
+        BranchRow::Worktree(at) => s
+            .worktrees
+            .get(*at)
+            .map(|worktree| BranchTarget::Worktree(worktree.key())),
+        BranchRow::Ref(at) => s
+            .branches
+            .refs
+            .rows
+            .get(*at)
+            .map(|entry| BranchTarget::Ref(entry.full_name.clone())),
+        _ => None,
+    };
+    let Some(target) = target else {
+        return base;
+    };
     let base = base
         .w_full()
         .px(6.0)
         .py(4.0)
         .radius(4.0)
         .cursor(Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.branch_row_pressed(index));
+        .on_press(move |st: &mut AppState| st.branch_row_pressed(target.clone()));
     if selected {
         base.fill(theme.selected_bg).border(1.0, theme.border_focus)
     } else {
@@ -852,6 +913,7 @@ fn ref_row(s: &AppState, entry: &RefEntry, _index: usize, theme: &GuiTheme, kit:
     }
     match entry.ahead {
         Some(count) => meta.push(count.label_compact()),
+        None if entry.counts_unavailable => meta.push("n/a".to_string()),
         None if entry.is_branch() && entry.tip_oid.is_some() => meta.push("…".to_string()),
         None => {}
     }

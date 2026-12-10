@@ -720,6 +720,9 @@ impl AppState {
 
     /// `X`: flags the hunk under the cursor.
     pub fn flag_cursor_hunk(&mut self, tx: &mut Tx) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         let Some(hunk) = self.hunk_for_key(tx) else {
             return;
         };

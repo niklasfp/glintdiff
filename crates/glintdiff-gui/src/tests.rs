@@ -26774,7 +26774,7 @@ fn enter_browses_a_ref_and_escape_returns_to_the_working_tree() {
     assert_eq!(
         rt.state.repo_target(),
         DiffTarget::SingleCommit {
-            rev: "refs/heads/feat/repo-view".to_string()
+            rev: "4d81f0c2a4b6d8e0f13579bdf02468ace13579bd".to_string()
         }
     );
     let text = drawn_text(&rt);
@@ -26811,7 +26811,7 @@ fn c_compares_the_selected_ref_in_review_view() {
         DiffTarget::Range {
             base,
             head: "refs/heads/feat/repo-view".to_string(),
-            name: Some("feat/repo-view (ref feat/repo-view)".to_string()),
+            name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
         }
     );
 }
@@ -26878,4 +26878,216 @@ fn the_branches_palette_returns_to_the_working_tree_only_while_browsing() {
     assert!(state.browse_ref().is_some());
     state.execute_palette_action(crate::PaletteAction::ReturnToWorkingTree);
     assert!(state.browse_ref().is_none());
+}
+
+#[test]
+fn gui_counts_fill_the_refs_in_view_not_the_same_positions_in_the_list() {
+    let (_fx, mut state) = branches_state();
+    // The list positions 8..11 are local branches, whose `refs.rows` positions are not the
+    // same at all (worktrees and section headings come first).
+    state.branches.list_in_view = 8..11;
+    for row in &mut state.branches.refs.rows {
+        if row.is_branch() {
+            row.ahead = None;
+            row.counts_unavailable = false;
+        }
+    }
+    state.background.set_wait(false);
+    state.request_branch_counts();
+    let rows = state.branch_rows();
+    let expected: Vec<String> = (8..11)
+        .filter_map(|index| match rows.get(index) {
+            Some(crate::rows::BranchRow::Ref(at)) => state
+                .branches
+                .refs
+                .rows
+                .get(*at)
+                .map(|entry| entry.key().to_string()),
+            _ => None,
+        })
+        .collect();
+    let asked: Vec<String> = state.branches.pending_keys.clone();
+    assert!(!asked.is_empty());
+    assert_eq!(
+        &asked[..expected.len().min(asked.len())],
+        &expected[..expected.len().min(asked.len())],
+        "the batch follows the rows in the list, not `refs.rows` positions: {asked:?}"
+    );
+}
+
+#[test]
+fn gui_counts_without_a_base_stop_asking_and_say_n_a() {
+    let (_fx, mut state) = branches_state();
+    for row in &mut state.branches.refs.rows {
+        if row.is_branch() {
+            row.ahead = None;
+            row.counts_unavailable = false;
+        }
+    }
+    state.background.set_wait(false);
+    state.request_branch_counts();
+    let seq = state.branches.counts_seq;
+    assert!(!state.branches.pending_keys.is_empty());
+    state.apply_branch_counts(seq, None, Vec::new(), None);
+    assert!(state.branches.pending_keys.is_empty());
+    assert!(
+        state
+            .branches
+            .refs
+            .rows
+            .iter()
+            .filter(|row| row.is_branch())
+            .all(|row| row.counts_unavailable)
+    );
+    state.request_branch_counts();
+    assert!(
+        state.branches.pending_keys.is_empty(),
+        "nothing is asked for after no base was named"
+    );
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    assert!(drawn_text(&rt).contains("n/a"));
+}
+
+#[test]
+fn writes_are_refused_while_browsing_a_ref_in_the_gui() {
+    let (_fx, mut state) = branches_state();
+    select_branch(&mut state, "feat/repo-view");
+    state.branch_activate();
+    assert!(state.is_read_only_browse());
+
+    state.toggle_focused_file_reviewed();
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+    );
+    state.toggle_hunk_reviewed(0);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+    );
+    state.open_composer(None, None);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+    );
+    state.open_publish_modal();
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+    );
+    state.open_in_editor(1);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL)
+    );
+    assert!(!state.composer_open, "no comment composer was opened");
+    assert!(!state.publish_open, "no publish dialog was opened");
+}
+
+#[test]
+fn a_repository_switch_forgets_the_browsed_ref() {
+    let fx = create_fixture();
+    let (_fx2, mut state) = branches_state();
+    select_branch(&mut state, "feat/repo-view");
+    state.branch_activate();
+    assert!(state.browse_ref().is_some());
+
+    let next = state.successor(fx.config.clone());
+    assert!(
+        next.browse_ref().is_none(),
+        "the repository left behind is not browsed"
+    );
+    assert!(
+        next.views
+            .memory_of(WorkspaceView::Repo)
+            .browse_ref
+            .is_none()
+    );
+}
+
+#[test]
+fn comparing_a_ref_asks_before_it_gives_up_a_draft() {
+    let (_fx, mut state) = branches_state();
+    select_branch(&mut state, "feat/repo-view");
+    state.composer_body = rune::TextEdit::new("still writing");
+    state.composer_open = true;
+    state.branch_compare();
+    assert!(state.switch_awaits_answer(), "the question is asked");
+    assert_eq!(
+        state.views.active(),
+        WorkspaceView::Repo,
+        "the view does not move while the question is open"
+    );
+    state.confirm_switch();
+    assert_eq!(state.views.active(), WorkspaceView::Review);
+    assert!(matches!(state.config.target, DiffTarget::Range { .. }));
+}
+
+#[test]
+fn a_gui_branch_press_acts_on_the_ref_it_was_built_for() {
+    let (_fx, mut state) = branches_state();
+    // The ref sits at another list position after the filter changes the sections.
+    state.branches.filter_applied = "repo".to_string();
+    state.branch_rows_changed();
+    let target = crate::branches_ui::BranchTarget::Ref("refs/heads/feat/repo-view".to_string());
+    state.branch_row_pressed(target);
+    let browse = state.browse_ref().expect("the press browsed the ref");
+    assert_eq!(browse.label, "feat/repo-view");
+}
+
+#[test]
+fn a_worktree_enter_while_browsing_forgets_the_ref() {
+    let fx = create_worktree_fixture();
+    let linked = std::fs::canonicalize(fx._dir.path().join("linked")).unwrap();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.switch_workspace_view(WorkspaceView::Repo, None);
+        s.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
+        let head = s
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.context.head_oid.clone())
+            .unwrap_or_default();
+        s.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(head, "main"));
+        s.branch_rows_changed();
+    });
+    settle(&mut rt);
+    assert!(rt.state.browse_ref().is_some());
+    let row = rt
+        .state
+        .branch_rows()
+        .rows()
+        .iter()
+        .enumerate()
+        .find_map(|(position, row)| match row {
+            crate::rows::BranchRow::Worktree(index)
+                if rt
+                    .state
+                    .worktrees
+                    .get(*index)
+                    .is_some_and(|w| w.is_switchable()) =>
+            {
+                Some(position)
+            }
+            _ => None,
+        })
+        .expect("the linked worktree row");
+    rt.update(|s, _| {
+        s.branches.cursor = row;
+        s.branch_activate();
+    });
+    settle(&mut rt);
+    let workdir = rt
+        .state
+        .workspace
+        .as_ref()
+        .map(|ws| ws.git.workdir().to_path_buf())
+        .expect("a repository is open");
+    assert_eq!(std::fs::canonicalize(&workdir).unwrap(), linked);
+    assert!(
+        rt.state.browse_ref().is_none(),
+        "the worktree switch forgot the browsed ref"
+    );
 }

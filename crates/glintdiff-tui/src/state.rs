@@ -2115,6 +2115,13 @@ impl AppModel {
         }
     }
 
+    /// Whether Repo View is reading a ref that is not the checked-out working tree. The one
+    /// answer both the keys and the assistant drafts use to refuse a write.
+    pub fn is_read_only_browse(&self) -> bool {
+        self.view() == WorkspaceView::Repo
+            && glintdiff_core::refs::is_read_only_browse(self.browse_ref())
+    }
+
     /// Whether the `Branches` navigator is the one shown.
     pub fn branches_shown(&self) -> bool {
         self.view() == WorkspaceView::Repo && self.history.sub_view == NavSubView::Branches
@@ -2590,17 +2597,25 @@ impl AppModel {
     ) -> glintdiff_core::error::Result<()> {
         self.source_rev = None;
         self.source_rev_pending = None;
-        let sv = ws.load_source_file(path, allow_large)?;
+        let sv = match self.repo_target() {
+            DiffTarget::SingleCommit { rev } => {
+                ws.load_source_file_at_rev(path, &rev, allow_large)?
+            }
+            _ => ws.load_source_file(path, allow_large)?,
+        };
         let syntax = if sv.blob.is_binary || sv.blob.truncated {
             Vec::new()
         } else {
             tokenize_lines(&sv.path, &sv.blob.text)
         };
-        let gutter = self
-            .entries
-            .iter()
-            .find(|entry| entry.stat.path == path)
-            .and_then(|entry| ws.load_source_gutter(&entry.stat, &self.diff_opts).ok());
+        let gutter = if self.is_read_only_browse() {
+            None
+        } else {
+            self.entries
+                .iter()
+                .find(|entry| entry.stat.path == path)
+                .and_then(|entry| ws.load_source_gutter(&entry.stat, &self.diff_opts).ok())
+        };
         self.apply_loaded_source(sv, syntax);
         self.source_gutter = gutter;
         crate::blame_view::load_sync(self, ws);
@@ -4053,6 +4068,23 @@ pub enum Msg {
     },
 }
 
+/// Whether an effect writes into the review, the working tree or a host: the effects a
+/// read-only browse refuses.
+fn is_write_effect(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::PersistFileStatus { .. }
+            | Effect::PersistHunkStatus { .. }
+            | Effect::PersistNewComment { .. }
+            | Effect::PersistCommentEdit { .. }
+            | Effect::ResolveComment { .. }
+            | Effect::StoreCommentFold { .. }
+            | Effect::ReopenComment { .. }
+            | Effect::PublishPrReview { .. }
+            | Effect::ActOnThread { .. }
+    )
+}
+
 /// Pure MVU state reducer returning side-effects for the runtime to execute.
 pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     let mut effects = reduce(model, msg);
@@ -4072,13 +4104,19 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     }
     // Browse-at-Ref shows another revision: `e` would open a file of the working tree under the
     // name of a file of the revision.
-    if model.browse_ref().is_some()
-        && effects
+    if model.is_read_only_browse() {
+        if effects
             .iter()
             .any(|effect| matches!(effect, Effect::OpenInEditor { .. }))
-    {
-        effects.retain(|effect| !matches!(effect, Effect::OpenInEditor { .. }));
-        model.status_message = Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
+        {
+            effects.retain(|effect| !matches!(effect, Effect::OpenInEditor { .. }));
+            model.status_message = Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
+        }
+        let before = effects.len();
+        effects.retain(|effect| !is_write_effect(effect));
+        if effects.len() != before {
+            model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+        }
     }
     // A pull request is read from Git, not from the files on disk: the working tree holds the
     // checked-out branch. Opening "the file" in an editor would show and edit the wrong one.
@@ -4775,7 +4813,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 .is_some_and(|(path, _)| !files.iter().any(|listed| &listed.path == path));
             model.repo_files = files.iter().map(|info| info.path.clone()).collect();
             model.repo_file_info = files;
-            let first_browse_file = (model.browse_ref().is_some()
+            let first_browse_file = (model.is_read_only_browse()
                 && (model.pending_repo_handoff.is_none() || handoff_missing)
                 && model.source_view.is_none())
             .then(|| model.repo_files.first().cloned())
@@ -5814,8 +5852,14 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::OpenCommentComposer => {
             if model.view() == WorkspaceView::Repo {
-                model.status_message =
-                    Some(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL.to_string());
+                model.status_message = Some(
+                    if model.is_read_only_browse() {
+                        glintdiff_core::refs::BROWSE_WRITE_REFUSAL
+                    } else {
+                        glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
+                    }
+                    .to_string(),
+                );
                 return effects;
             }
             let path = model.focused_path.clone();
@@ -6118,6 +6162,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             effects.push(Effect::SyncExternal);
         }
         Msg::OpenPublishReview => {
+            if model.is_read_only_browse() {
+                model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+                return effects;
+            }
             if let Some(ref pr) = model.external.pull_request {
                 let defaults = PublishDefaults::for_comments(&model.all_comments);
                 let preview = build_publish_request_from_comments(

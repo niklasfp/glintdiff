@@ -15,6 +15,7 @@ use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow};
+use glintdiff_core::history::HistorySubView;
 use glintdiff_core::providers::{ReviewVerdict, build_publish_request_from_comments};
 use glintdiff_core::pull_request::{review_phrase, review_title};
 use glintdiff_core::references::IssuePin;
@@ -81,7 +82,7 @@ pub fn render_app(
         root = root.child(notice);
     }
     if s.view() == WorkspaceView::Repo
-        && s.browse_ref().is_some()
+        && s.is_read_only_browse()
         && !s.covers_review()
         && let Some(banner) = render_browse_banner(s, theme, kit)
     {
@@ -1107,9 +1108,10 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle);
     if s.view() == WorkspaceView::Repo {
-        // `Files | Commits`: the navigator's two lists. The commits list has its own header.
-        let sub = |id: &'static str, label: &'static str, commits: bool| {
-            let active = commits == s.history.is_commits();
+        // `Files | Commits | Branches`: the navigator's three lists. The commits and branches
+        // lists have their own headers.
+        let sub = |id: &'static str, label: &'static str, target: HistorySubView| {
+            let active = s.history.sub_view == target;
             let mut el = text(label)
                 .key(id)
                 .px(7.0)
@@ -1122,8 +1124,8 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             }
             el.cursor(Cursor::Pointer)
                 .on_press(move |st: &mut AppState| {
-                    if st.history.is_commits() != commits {
-                        st.toggle_history_subview();
+                    if st.history.sub_view != target {
+                        st.select_history_subview(target);
                     }
                 })
         };
@@ -1132,8 +1134,9 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .w_full()
                 .gap(4.0)
                 .center_y()
-                .child(sub("nav-files", "Files", false))
-                .child(sub("nav-commits", "Commits", true)),
+                .child(sub("nav-files", "Files", HistorySubView::Files))
+                .child(sub("nav-commits", "Commits", HistorySubView::Commits))
+                .child(sub("nav-branches", "Branches", HistorySubView::Branches)),
         );
     }
     header = header.child(if s.view() == WorkspaceView::Review {

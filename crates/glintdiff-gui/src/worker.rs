@@ -769,14 +769,15 @@ impl AppState {
                 target: self.repo_target(),
                 allow_large,
                 rev: load.rev.clone(),
-                gutter: (self.view() == WorkspaceView::Repo)
-                    .then(|| {
-                        self.entries
-                            .iter()
-                            .find(|entry| entry.stat.path == load.path)
-                            .map(|entry| Box::new(entry.stat.clone()))
-                    })
-                    .flatten(),
+                gutter: (self.view() == WorkspaceView::Repo
+                    && !glintdiff_core::refs::is_read_only_browse(self.browse_ref()))
+                .then(|| {
+                    self.entries
+                        .iter()
+                        .find(|entry| entry.stat.path == load.path)
+                        .map(|entry| Box::new(entry.stat.clone()))
+                })
+                .flatten(),
                 diff_opts: self.diff_opts.clone(),
             },
         };
@@ -1720,7 +1721,7 @@ impl AppState {
                 self.repo_files = files.iter().map(|info| info.path.clone()).collect();
                 self.repo_file_info = files;
                 // Browsing a ref with nothing open lands on the ref's first file.
-                let first_browse_file = (self.browse_ref().is_some()
+                let first_browse_file = (self.is_read_only_browse()
                     && (self.pending_repo_handoff.is_none() || handoff_missing)
                     && self.source_view.is_none())
                 .then(|| self.repo_files.first().cloned())

@@ -76,6 +76,8 @@ pub struct BranchPane {
     pub counts_seq: u64,
     pub counts_in_flight: bool,
     pub counts_error: Option<String>,
+    /// The keys of the batch on its way, so an answer says which rows it was about.
+    pub pending_keys: Vec<String>,
     /// The default branch the counts are against, once the worker named it.
     pub base: Option<String>,
     pub cursor: usize,
@@ -108,6 +110,7 @@ impl BranchPane {
             counts_seq: 0,
             counts_in_flight: false,
             counts_error: None,
+            pending_keys: Vec::new(),
             base: None,
             cursor: 0,
             scroll: 0,
@@ -300,6 +303,7 @@ impl BranchPane {
         self.counts_seq += 1;
         self.counts_in_flight = false;
         self.counts_error = None;
+        self.pending_keys.clear();
         self.base = None;
         Effect::ListRefs { seq: self.seq }
     }
@@ -324,6 +328,7 @@ impl BranchPane {
         keys.truncate(AHEAD_BEHIND_BATCH);
         self.counts_seq += 1;
         self.counts_in_flight = true;
+        self.pending_keys = keys.iter().map(|tip| tip.key.clone()).collect();
         Some(Effect::AheadBehind {
             seq: self.counts_seq,
             tips: keys,
@@ -337,7 +342,7 @@ impl BranchPane {
         let Some(entry) = self.refs.rows.get(*index) else {
             return;
         };
-        if entry.ahead.is_some() {
+        if entry.ahead.is_some() || entry.counts_unavailable {
             return;
         }
         let Some(tip) = AheadBehindTip::of(entry) else {
@@ -380,8 +385,13 @@ pub fn map_key(model: &AppModel, key: KeyEvent) -> Option<Msg> {
             _ => return None,
         }));
     }
+    // A `g` prefix is resolved by the general key map, not by the row keys: `gc` and `gv`
+    // must still work from the Branches navigator.
+    if model.pending_g {
+        return None;
+    }
     // Esc is the one step back from Browse-at-Ref the banner promises.
-    if key.code == KeyCode::Esc && model.browse_ref().is_some() {
+    if key.code == KeyCode::Esc && model.is_read_only_browse() {
         return Some(Msg::ReturnToWorkingTree);
     }
     if model.history.sub_view != NavSubView::Branches || model.focus != FocusPane::Files {
@@ -500,14 +510,22 @@ pub fn update(model: &mut AppModel, msg: BranchMsg) -> Vec<Effect> {
             if seq != model.branches.counts_seq {
                 return effects;
             }
+            let requested = std::mem::take(&mut model.branches.pending_keys);
             model.branches.counts_in_flight = false;
-            if let Some(base) = base {
-                model.branches.base = Some(base);
+            match base {
+                Some(base) => model.branches.base = Some(base),
+                // There is no default branch to compare with: no later batch can find one.
+                None => model.branches.refs.mark_all_counts_unavailable(),
             }
             if let Some(error) = error {
                 model.branches.counts_error = Some(error);
             }
             model.branches.refs.apply_counts(&counts);
+            let missing: Vec<String> = requested
+                .into_iter()
+                .filter(|key| !counts.iter().any(|(counted, _)| counted == key))
+                .collect();
+            model.branches.refs.mark_counts_unavailable(&missing);
         }
     }
     effects.extend(after_update(model));
@@ -866,6 +884,9 @@ fn ref_line(model: &AppModel, entry: &RefEntry, width: usize) -> Line<'static> {
             format!(" {}", count.label_compact()),
             Style::default().fg(t.info),
         )),
+        None if entry.counts_unavailable => {
+            spans.push(Span::styled(" n/a", Style::default().fg(t.muted)))
+        }
         None if entry.is_branch() && entry.tip_oid.is_some() => {
             spans.push(Span::styled(" …", Style::default().fg(t.muted)))
         }

@@ -176,6 +176,9 @@ pub(crate) struct RepositoryUi {
     pick: Option<Option<PullRequestRef>>,
     /// The switch that waits for an answer about unsaved text.
     pub(crate) confirm: Option<PendingSwitch>,
+    /// The view the review opens in once the pending target switch is made (a comparison
+    /// asked from Repo View opens in Review View).
+    switch_to_view: Option<WorkspaceView>,
     /// Background probe or open in progress for a repository switch. Dropping it cancels
     /// applying its result.
     job: Option<RepoJob>,
@@ -579,6 +582,7 @@ impl AppState {
         if self.repository.confirm.take().is_none() {
             return;
         }
+        self.repository.switch_to_view = None;
         // Back to the text, when it is in a dialog of its own.
         if self.composer_open {
             self.pending_focus = Some(COMPOSER_INPUT_KEY);
@@ -612,7 +616,22 @@ impl AppState {
     /// Shows another review of the repository in place of this one (a comparison with another
     /// worktree's branch), asking first when text or an answer would be lost.
     pub(crate) fn request_target_switch(&mut self, target: DiffTarget) {
+        self.request_target_switch_with(target, None);
+    }
+
+    /// [`Self::request_target_switch`] that shows `view` once the switch is made: a
+    /// comparison asked for from Repo View opens in Review View, after the same question.
+    pub(crate) fn request_target_switch_in_view(
+        &mut self,
+        target: DiffTarget,
+        view: WorkspaceView,
+    ) {
+        self.request_target_switch_with(target, Some(view));
+    }
+
+    fn request_target_switch_with(&mut self, target: DiffTarget, view: Option<WorkspaceView>) {
         self.worktree_ui.open = false;
+        self.repository.switch_to_view = view;
         let switch = Switch::Target(target);
         let drafts = self.unsaved_drafts();
         if drafts.is_empty() {
@@ -665,6 +684,9 @@ impl AppState {
                 self.apply_opened(*opened);
             }
             Switch::Target(target) => {
+                if let Some(view) = self.repository.switch_to_view.take() {
+                    self.switch_workspace_view(view, None);
+                }
                 // The drafts the question was about go with the review they were written in.
                 self.assistant_runner.cancel();
                 self.assistant_input = rune::TextEdit::default();
@@ -805,6 +827,7 @@ impl AppState {
         // Both views' remembered state and the view on screen belong to the window, not to the
         // review that is left behind.
         next.views = self.views.clone();
+        next.views.memory_of_mut(WorkspaceView::Repo).browse_ref = None;
         next.nav_scope = if next.view() == WorkspaceView::Repo {
             NavScope::AllFiles
         } else {

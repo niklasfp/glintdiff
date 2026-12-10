@@ -50,7 +50,7 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
         frame.render_widget(Block::default().style(t.surface_style()), area);
     }
 
-    let browsing = model.view() == WorkspaceView::Repo && model.browse_ref().is_some();
+    let browsing = model.is_read_only_browse();
     let header_height =
         1 + u16::from(model.dirty_banner) + u16::from(model.crash.is_some()) + u16::from(browsing);
     let v_chunks = Layout::default()
@@ -303,7 +303,7 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         .filter(|_| model.view() == WorkspaceView::Repo)
     {
         let banner = format!(" {} ", browse.banner());
-        let hint = " Esc returns to the working tree ";
+        let hint = format!(" {} ", glintdiff_core::refs::BROWSE_RETURN_HINT);
         let y = area.y.saturating_add(lines.len() as u16);
         model.hits.add_segments(
             area.x,
@@ -311,7 +311,7 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             area.right(),
             &[
                 (banner.as_str(), Some(Action::ReturnToWorkingTree)),
-                (hint, None),
+                (hint.as_str(), None),
             ],
         );
         lines.push(Line::from(vec![
@@ -2944,6 +2944,9 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Images:       I Compare a changed image (Side by side / Flip / Difference)   < / > Old / new in Flip",
                 ),
                 Line::raw(
+                    " Worktrees:   gw Main and linked worktrees   Enter Switch   c Compare with base   y Copy path",
+                ),
+                Line::raw(
                     " Navigator:    t Cycle Triage/Tree/Flat   a Changed / All files   u Unreviewed only   f Flagged/Stale only",
                 ),
                 Line::raw(
@@ -2962,13 +2965,10 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               GitHub thread or published comment: c Reply  R Resolve  o Reopen on GitHub, confirmed",
                 ),
                 Line::raw(
-                    "               U Edit the selected comment (in the diff: the card under the cursor)",
+                    "               U Edit the selected comment (in the diff: the card under the cursor)   H Show all / mine / GitHub",
                 ),
                 Line::raw(
                     "               z Fold or open the selected comment's card in the diff   y Copy its link if published",
-                ),
-                Line::raw(
-                    "               H Show all comments, only yours, or only GitHub's threads (All / Mine / GitHub)",
                 ),
                 Line::raw(
                     " Fuzzy jump:   ↑/↓, Tab/Shift-Tab or Ctrl-n/p Move the selection   Enter Jump   Esc Close",

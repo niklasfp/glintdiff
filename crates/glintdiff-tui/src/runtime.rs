@@ -1817,7 +1817,7 @@ fn execute_effects(
                 allow_large,
                 rev,
             } => {
-                let gutter = if model.view() == WorkspaceView::Repo && model.browse_ref().is_none()
+                let gutter = if model.view() == WorkspaceView::Repo && !model.is_read_only_browse()
                 {
                     model
                         .entries
