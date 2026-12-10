@@ -20096,6 +20096,8 @@ mod review_queue {
         calls: Arc<Mutex<Vec<String>>>,
         /// Holds `list` until the test opens it.
         gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        /// Added to the record of each `detail`: which settings built the provider.
+        tag: Option<String>,
     }
 
     impl ReviewQueueProvider for Fake {
@@ -20136,6 +20138,52 @@ mod review_queue {
             self.calls.lock().unwrap().push("enrich".to_string());
             Ok(Vec::new())
         }
+
+        fn detail(
+            &self,
+            key: &QueueItemKey,
+            _: &str,
+        ) -> Result<glintdiff_core::review_queue::detail::PullRequestDetail> {
+            let call = match &self.tag {
+                Some(tag) => format!("detail:{}:{tag}", key.number),
+                None => format!("detail:{}", key.number),
+            };
+            self.calls.lock().unwrap().push(call);
+            // Built with no token (`""`) or out of reach (`"offline"`): the host will not answer.
+            let refused = match self.tag.as_deref() {
+                Some("") => {
+                    Some(glintdiff_core::providers::error::ProviderErrorKind::Unauthenticated)
+                }
+                Some("offline") => {
+                    Some(glintdiff_core::providers::error::ProviderErrorKind::Unreachable)
+                }
+                _ => None,
+            };
+            if let Some(kind) = refused {
+                use glintdiff_core::providers::error::ProviderError;
+                return Err(glintdiff_core::error::CoreError::ProviderRequest(
+                    ProviderError {
+                        provider: "github".to_string(),
+                        host: Some("github.com".to_string()),
+                        kind,
+                        retry_at: None,
+                        message: "The host will not answer.".to_string(),
+                    },
+                ));
+            }
+            // The providers of the details are built apart from a run's, so their rows carry
+            // another number: the pull request is the one asked about.
+            let mut asked = item(&key.repo_path, key.number, "Read from its host");
+            if let Some(listed) = self
+                .requested
+                .iter()
+                .chain(&self.custom)
+                .find(|i| i.key == *key)
+            {
+                asked = listed.clone();
+            }
+            Ok(glintdiff_core::review_queue::sample::sample_detail(&asked))
+        }
     }
 
     /// Providers that list `requested` (with the number of the run added to each number)
@@ -20165,6 +20213,7 @@ mod review_queue {
                     custom: custom.clone(),
                     calls: Arc::clone(&calls),
                     gate: gate.clone(),
+                    tag: None,
                 }) as Box<dyn ReviewQueueProvider>),
             )]
         })
@@ -21498,6 +21547,779 @@ mod review_queue {
         });
         settle_frames(&mut rt);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// A review of the fixture with the queue on, two rows listed by `providers`' host.
+    fn queue_page_review(
+        home: &std::path::Path,
+        fx: &Fixture,
+        calls: &Arc<Mutex<Vec<String>>>,
+    ) -> Runtime<AppState> {
+        queue_page_with(
+            home,
+            fx,
+            calls,
+            vec![
+                item("acme/app", 1, "Fix token refresh race"),
+                item("acme/web", 2, "New onboarding flow"),
+            ],
+        )
+    }
+
+    /// The page's review with sixty rows, more than the window shows: `acme/app#400` to
+    /// `#459`, of which `#412` has the long sample details.
+    fn queue_page_long(
+        home: &std::path::Path,
+        fx: &Fixture,
+        calls: &Arc<Mutex<Vec<String>>>,
+    ) -> Runtime<AppState> {
+        let rows = (400..460)
+            .map(|n| item("acme/app", n, &format!("Change number {n}")))
+            .collect();
+        queue_page_with(home, fx, calls, rows)
+    }
+
+    fn queue_page_with(
+        home: &std::path::Path,
+        fx: &Fixture,
+        calls: &Arc<Mutex<Vec<String>>>,
+        requested: Vec<QueueItem>,
+    ) -> Runtime<AppState> {
+        let providers = fake_providers(
+            requested,
+            Vec::new(),
+            Arc::clone(calls),
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let mut state = window_app(home, &fx.config.repo_path);
+        state.app_config.review_queue.enabled = true;
+        polled_window(state.with_review_queue_providers(providers))
+    }
+
+    #[test]
+    fn q_opens_the_review_queue_page_over_the_review_and_esc_goes_back_to_it() {
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_review(home.path(), &fx, &calls);
+        assert!(rt.state.workspace.is_some());
+        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_KEY).is_none());
+        assert!(
+            take_calls(&calls).is_empty(),
+            "nothing is asked over a review"
+        );
+
+        window_key(&mut rt, Key::Text("Q".into()), shift());
+        assert!(rt.state.queue.page.open);
+        assert!(!rt.state.start_page_open);
+        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_KEY).is_some());
+        assert!(
+            rt.find(crate::queue_page_ui::QUEUE_PAGE_SIDEBAR_KEY)
+                .is_some()
+        );
+        // The page asked for the view, and for the details of the row it selected.
+        let asked = take_calls(&calls);
+        assert!(asked.contains(&"list:requested".to_string()), "{asked:?}");
+        let first = rt.state.queue.rows()[0].row.item.key.clone();
+        assert!(
+            asked.contains(&format!("detail:{}", first.number)),
+            "{asked:?}"
+        );
+        let detail = rt.state.queue.page.detail.clone().unwrap();
+        assert_eq!(detail.key, first);
+        assert_eq!(
+            detail.status,
+            glintdiff_core::review_queue::detail::DetailStatus::Loaded
+        );
+        assert!(
+            detail
+                .branches
+                .ends_with(&format!("maria/pr-{}", first.number))
+        );
+        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_OPEN_KEY).is_some());
+        assert!(
+            rt.find(crate::queue_page_ui::QUEUE_PAGE_BROWSER_KEY)
+                .is_some()
+        );
+
+        // Back on the same row, nothing is read again.
+        window_key(&mut rt, Key::Text("j".into()), plain());
+        window_key(&mut rt, Key::Text("k".into()), plain());
+        let asked = take_calls(&calls);
+        assert_eq!(
+            asked.iter().filter(|c| c.starts_with("detail:")).count(),
+            1,
+            "only the second row was read: {asked:?}"
+        );
+
+        // `Esc` goes back to the review as it was, and the run stops with the page.
+        window_key(&mut rt, Key::Escape, plain());
+        assert!(!rt.state.queue.page.open);
+        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_KEY).is_none());
+        assert!(rt.find("diff-pane").is_some());
+        assert!(!rt.state.queue.is_running());
+
+        // The title bar's button and the palette open it too.
+        click(&mut rt, "btn-review-queue");
+        frames(&mut rt);
+        assert!(rt.state.queue.page.open);
+        click(&mut rt, "btn-review-queue");
+        frames(&mut rt);
+        assert!(!rt.state.queue.page.open);
+        rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowReviewQueue));
+        frames(&mut rt);
+        assert!(rt.state.queue.page.open);
+    }
+
+    #[test]
+    fn a_click_selects_a_row_of_the_page_and_enter_or_a_double_click_opens_it() {
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_review(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        let second = rt.state.queue.rows()[1].row.item.key.clone();
+
+        // A click selects and shows the details: nothing is opened.
+        click(&mut rt, &crate::queue_page_ui::page_row_key(&second));
+        frames(&mut rt);
+        assert_eq!(rt.state.queue.page.cursor, 1);
+        assert_eq!(
+            rt.state.queue.page.detail.as_ref().map(|d| d.key.clone()),
+            Some(second.clone())
+        );
+        assert!(!rt.state.open_pr.open);
+
+        // Enter opens the selected row the way a row of Home opens.
+        window_key(&mut rt, Key::Enter, plain());
+        assert!(rt.state.open_pr.open);
+        assert_eq!(rt.state.open_pr.input.text, second.reference().to_string());
+        rt.update(|s, _| s.close_open_pull_request());
+        frames(&mut rt);
+
+        // So does a double click.
+        let first = rt.state.queue.rows()[0].row.item.key.clone();
+        let (x, y) = rt
+            .find(&crate::queue_page_ui::page_row_key(&first))
+            .unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frames(&mut rt);
+        assert!(rt.state.open_pr.open);
+        assert_eq!(rt.state.open_pr.input.text, first.reference().to_string());
+        assert_eq!(rt.state.queue.page.cursor, 0);
+    }
+
+    #[test]
+    fn the_page_folds_its_views_when_narrow_or_by_hand_and_takes_turns_when_narrower() {
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_review(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        assert!(rt.state.queue.page.sidebar_shown());
+
+        // By hand: folded, and kept so.
+        window_key(&mut rt, Key::Text("\\".into()), command());
+        assert!(!rt.state.queue.page.sidebar_shown());
+        assert!(
+            rt.find(crate::queue_page_ui::QUEUE_PAGE_SIDEBAR_KEY)
+                .is_none()
+        );
+        assert!(
+            rt.find(crate::queue_page_ui::QUEUE_PAGE_SWITCHER_KEY)
+                .is_some()
+        );
+        window_key(&mut rt, Key::Text("b".into()), ctrl());
+        assert!(rt.state.queue.page.sidebar_shown());
+
+        // By width: below the fold the views follow the width again once nothing was chosen
+        // by hand.
+        let mut page = crate::queue_page_ui::QueuePage::default();
+        page.width = 880.0;
+        assert!(!page.sidebar_shown() && !page.narrow());
+        page.width = 1200.0;
+        assert!(page.sidebar_shown());
+        page.sidebar = Some(true);
+        page.width = 500.0;
+        assert!(page.narrow() && !page.sidebar_shown());
+
+        // Narrow: the details take the place of the rows, with the way back.
+        rt.update(|s, _| s.queue_page_laid_out(500.0));
+        rt.update(|s, _| s.show_queue_page_detail());
+        assert!(rt.state.queue.page.showing_detail);
+        rt.update(|s, _| {
+            assert!(s.queue.page.narrow());
+        });
+        window_key(&mut rt, Key::Escape, plain());
+        assert!(!rt.state.queue.page.showing_detail);
+        assert!(rt.state.queue.page.open);
+        window_key(&mut rt, Key::Escape, plain());
+        assert!(!rt.state.queue.page.open);
+    }
+    #[test]
+    fn a_github_setting_saved_with_the_page_open_reads_the_details_with_it() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_path = home.path().join("config.toml");
+        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        // Each provider says which `token_env` it was built with.
+        let providers: crate::review_queue_ui::QueueProviders = Arc::new(move |config| {
+            vec![(
+                "github.com".to_string(),
+                Ok(Box::new(Fake {
+                    requested: vec![
+                        item("acme/app", 1, "Fix token refresh race"),
+                        item("acme/web", 2, "New onboarding flow"),
+                    ],
+                    custom: Vec::new(),
+                    calls: Arc::clone(&recorded),
+                    gate: None,
+                    tag: Some(config.github.token_env.clone().unwrap_or_default()),
+                }) as Box<dyn ReviewQueueProvider>),
+            )]
+        });
+        let mut state = window_app(home.path(), &fx.config.repo_path);
+        state.settings.config_path_override = Some(cfg_path);
+        state.app_config.review_queue.enabled = true;
+        let mut rt = polled_window(state.with_review_queue_providers(providers));
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        let asked = take_calls(&calls);
+        assert!(
+            asked
+                .iter()
+                .any(|c| c.starts_with("detail:") && c.ends_with(':')),
+            "read with the settings as they were: {asked:?}"
+        );
+        assert!(matches!(
+            rt.state.queue.page.detail.as_ref().map(|d| &d.status),
+            Some(glintdiff_core::review_queue::detail::DetailStatus::Unavailable(_))
+        ));
+
+        rt.update(|s, _| {
+            use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+            s.open_settings();
+            s.settings.provider_edits.insert(
+                (ProviderKind::GitHub, SetupField::Token),
+                rune::TextEdit::new("GH_CUSTOM_TOKEN"),
+            );
+            assert!(s.save_settings(true));
+        });
+        settle_frames(&mut rt);
+        assert!(rt.state.queue.page.open);
+        // The row shown is read again with the settings as saved, not as the fetch began.
+        let asked = take_calls(&calls);
+        let details: Vec<&String> = asked.iter().filter(|c| c.starts_with("detail:")).collect();
+        assert!(
+            !details.is_empty() && details.iter().all(|c| c.ends_with(":GH_CUSTOM_TOKEN")),
+            "{asked:?}"
+        );
+        assert_eq!(
+            rt.state.queue.page.detail.as_ref().map(|d| &d.status),
+            Some(&glintdiff_core::review_queue::detail::DetailStatus::Loaded)
+        );
+    }
+
+    /// The key of the selected row, and of the first.
+    fn selected_and_first(rt: &Runtime<AppState>) -> (QueueItemKey, QueueItemKey) {
+        let rows = rt.state.queue.rows();
+        (
+            rows[rt.state.queue.page.cursor].row.item.key.clone(),
+            rows[0].row.item.key.clone(),
+        )
+    }
+
+    #[test]
+    fn another_view_on_the_page_starts_at_its_first_row_scrolled_to_it() {
+        use crate::queue_page_ui::{
+            QUEUE_PAGE_DETAIL_SCROLL_KEY, QUEUE_PAGE_ROWS_KEY, page_row_key, page_view_key,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_long(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        window_key(&mut rt, Key::End, plain());
+        frames(&mut rt);
+        assert_eq!(rt.state.queue.page.cursor, 59);
+        let (last, first) = selected_and_first(&rt);
+        assert!(row_is_visible(
+            &rt,
+            QUEUE_PAGE_ROWS_KEY,
+            &page_row_key(&last)
+        ));
+        assert!(!row_is_visible(
+            &rt,
+            QUEUE_PAGE_ROWS_KEY,
+            &page_row_key(&first)
+        ));
+
+        // "No open threads" lists the same rows (their threads are not known).
+        click(&mut rt, &page_view_key(2));
+        frames(&mut rt);
+        assert_eq!(rt.state.queue.view_index(), 2);
+        assert_eq!(rt.state.queue.rows().len(), 60);
+        assert_eq!(rt.state.queue.page.cursor, 0, "starts at its first row");
+        let (_, first) = selected_and_first(&rt);
+        assert!(
+            row_is_visible(&rt, QUEUE_PAGE_ROWS_KEY, &page_row_key(&first)),
+            "and shows it"
+        );
+
+        // Another pull request's details start at their top.
+        let rich = rt
+            .state
+            .queue
+            .rows()
+            .iter()
+            .position(|r| r.row.item.key.number == 412)
+            .unwrap();
+        rt.update(|s, _| s.select_queue_page_row(rich));
+        frames(&mut rt);
+        // A description long enough to scroll.
+        rt.update(|s, _| {
+            use glintdiff_core::review_queue::detail::{
+                DetailAnswer, DetailOutcome, PreparedDetail,
+            };
+            let row = s.queue_page_selected().unwrap().row.clone();
+            let mut detail = glintdiff_core::review_queue::sample::sample_detail(&row.item);
+            detail.body = "A paragraph of the description.\n\n".repeat(80);
+            let outcome = DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(detail))));
+            let now = s.clock.now();
+            s.queue.page.details.apply(
+                DetailAnswer {
+                    key: row.item.key.clone(),
+                    outcome,
+                },
+                now,
+            );
+            s.sync_queue_detail();
+        });
+        frames(&mut rt);
+        let facts = "queue-page-detail-facts";
+        assert!(row_is_visible(&rt, QUEUE_PAGE_DETAIL_SCROLL_KEY, facts));
+        let [left, top, width, height] = rect_of_key(&rt, QUEUE_PAGE_DETAIL_SCROLL_KEY);
+        rt.wheel(left + width / 2.0, top + height / 2.0, -600.0);
+        frames(&mut rt);
+        assert!(
+            !row_is_visible(&rt, QUEUE_PAGE_DETAIL_SCROLL_KEY, facts),
+            "scrolled down"
+        );
+        window_key(&mut rt, Key::Text("j".into()), plain());
+        frames(&mut rt);
+        assert!(row_is_visible(&rt, QUEUE_PAGE_DETAIL_SCROLL_KEY, facts));
+    }
+
+    #[test]
+    fn save_as_view_on_the_page_keeps_the_selected_pull_request() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_path = home.path().join("config.toml");
+        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_long(home.path(), &fx, &calls);
+        rt.update(|s, _| {
+            s.settings.config_path_override = Some(cfg_path.clone());
+            s.open_review_queue_page();
+        });
+        frames(&mut rt);
+        rt.update(|s, _| s.set_review_queue_filter("repo:acme/app"));
+        frames(&mut rt);
+        window_key(&mut rt, Key::End, plain());
+        frames(&mut rt);
+        let (selected, _) = selected_and_first(&rt);
+        rt.update(|s, _| {
+            s.begin_save_queue_view();
+            s.queue.save_view_name = rune::TextEdit::new("Open ones");
+            s.save_view_name_changed();
+            s.save_queue_view();
+        });
+        frames(&mut rt);
+        assert_eq!(
+            rt.state.queue.views()[rt.state.queue.view_index()].0.name,
+            "Open ones"
+        );
+        let (now_selected, _) = selected_and_first(&rt);
+        assert_eq!(now_selected, selected, "the rows are the ones on screen");
+        assert!(row_is_visible(
+            &rt,
+            crate::queue_page_ui::QUEUE_PAGE_ROWS_KEY,
+            &crate::queue_page_ui::page_row_key(&selected)
+        ));
+    }
+
+    #[test]
+    fn the_selected_row_is_in_view_when_the_page_opens_again() {
+        use crate::queue_page_ui::{QUEUE_PAGE_ROWS_KEY, page_row_key};
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_long(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        window_key(&mut rt, Key::End, plain());
+        frames(&mut rt);
+        let (last, _) = selected_and_first(&rt);
+        window_key(&mut rt, Key::Escape, plain());
+        // Long enough for the rows to leave, with their scroll position.
+        for _ in 0..20 {
+            rt.frame(0.5);
+        }
+        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_ROWS_KEY).is_none());
+        window_key(&mut rt, Key::Text("Q".into()), shift());
+        frames(&mut rt);
+        assert_eq!(rt.state.queue.page.cursor, 59);
+        assert!(row_is_visible(
+            &rt,
+            QUEUE_PAGE_ROWS_KEY,
+            &page_row_key(&last)
+        ));
+    }
+
+    #[test]
+    fn a_view_moved_in_settings_under_the_page_starts_the_one_in_its_place_at_its_first_row() {
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_long(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        click(&mut rt, &crate::queue_page_ui::page_view_key(2));
+        frames(&mut rt);
+        window_key(&mut rt, Key::End, plain());
+        frames(&mut rt);
+        assert_eq!(rt.state.queue.page.cursor, 59);
+        // The chosen view moves: the view now in its place, which lists the same rows,
+        // starts at its first row.
+        let mut views = glintdiff_core::review_queue::builtin_views();
+        views.swap(0, 2);
+        rt.update(|s, _| {
+            s.app_config.review_queue.views = views;
+            s.sync_queue_views();
+        });
+        frames(&mut rt);
+        assert_eq!(rt.state.queue.page.cursor, 0);
+    }
+
+    #[test]
+    fn a_view_renamed_in_settings_under_the_page_keeps_its_selection() {
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_long(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        click(&mut rt, &crate::queue_page_ui::page_view_key(2));
+        frames(&mut rt);
+        window_key(&mut rt, Key::End, plain());
+        frames(&mut rt);
+        assert_eq!(rt.state.queue.page.cursor, 59);
+        let mut views = glintdiff_core::review_queue::builtin_views();
+        views[2].name = "Renamed".to_string();
+        rt.update(|s, _| {
+            s.app_config.review_queue.views = views;
+            s.sync_queue_views();
+        });
+        frames(&mut rt);
+        assert_eq!(rt.state.queue.page.cursor, 59, "the same rows");
+    }
+
+    #[test]
+    fn the_github_switch_and_the_queue_switch_saved_together_read_the_details_again() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_path = home.path().join("config.toml");
+        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let providers: crate::review_queue_ui::QueueProviders = Arc::new(move |config| {
+            vec![(
+                "github.com".to_string(),
+                Ok(Box::new(Fake {
+                    requested: vec![item("acme/app", 1, "Fix token refresh race")],
+                    custom: Vec::new(),
+                    calls: Arc::clone(&recorded),
+                    gate: None,
+                    tag: Some(config.github.token_env.clone().unwrap_or_default()),
+                }) as Box<dyn ReviewQueueProvider>),
+            )]
+        });
+        let mut state = window_app(home.path(), &fx.config.repo_path);
+        state.settings.config_path_override = Some(cfg_path);
+        state.app_config.review_queue.enabled = true;
+        let mut rt = polled_window(state.with_review_queue_providers(providers));
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        take_calls(&calls);
+        rt.update(|s, _| {
+            use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+            s.open_settings();
+            s.settings.provider_edits.insert(
+                (ProviderKind::GitHub, SetupField::Token),
+                rune::TextEdit::new("GH_CUSTOM_TOKEN"),
+            );
+            s.settings.draft.review_queue.refresh_after_minutes += 1;
+            assert!(s.save_settings(true));
+        });
+        settle_frames(&mut rt);
+        let asked = take_calls(&calls);
+        assert!(
+            asked.iter().any(|c| c == "detail:1:GH_CUSTOM_TOKEN"),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn in_a_narrow_window_another_view_s_or_the_filter_brings_the_rows_back() {
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_review(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        rt.update(|s, _| s.queue_page_laid_out(500.0));
+        frames(&mut rt);
+        for key in ["/", "S"] {
+            rt.update(|s, _| s.show_queue_page_detail());
+            assert!(rt.state.queue.page.showing_detail);
+            window_key(&mut rt, Key::Text(key.into()), plain());
+            assert!(!rt.state.queue.page.showing_detail, "{key}");
+            rt.update(|s, _| s.cancel_save_queue_view());
+            frames(&mut rt);
+        }
+        // Another view with rows of its own ("No open threads").
+        rt.update(|s, _| s.show_queue_page_detail());
+        rt.update(|s, _| s.select_review_queue_view(2));
+        assert!(!rt.state.queue.rows().is_empty());
+        assert!(!rt.state.queue.page.showing_detail);
+    }
+
+    /// A window whose queue reads every detail from a provider built with `tag`.
+    fn queue_page_tagged(
+        home: &std::path::Path,
+        fx: &Fixture,
+        calls: &Arc<Mutex<Vec<String>>>,
+        tag: &str,
+    ) -> Runtime<AppState> {
+        let recorded = Arc::clone(calls);
+        let tag = tag.to_string();
+        let providers: crate::review_queue_ui::QueueProviders = Arc::new(move |_| {
+            vec![(
+                "github.com".to_string(),
+                Ok(Box::new(Fake {
+                    requested: vec![
+                        item("acme/app", 1, "Fix token refresh race"),
+                        item("acme/app", 2, "New onboarding flow"),
+                    ],
+                    custom: Vec::new(),
+                    calls: Arc::clone(&recorded),
+                    gate: None,
+                    tag: Some(tag.clone()),
+                }) as Box<dyn ReviewQueueProvider>),
+            )]
+        });
+        let mut state = window_app(home, &fx.config.repo_path);
+        state.app_config.review_queue.enabled = true;
+        let mut rt = polled_window(state.with_review_queue_providers(providers));
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        assert!(take_calls(calls).iter().any(|c| c.starts_with("detail:")));
+        rt
+    }
+
+    #[test]
+    fn a_host_the_details_found_out_of_reach_holds_its_link_cards_and_the_reverse() {
+        use glintdiff_core::link_preview::{FetchOutcome, LinkTarget};
+        use glintdiff_core::providers::error::ProviderErrorKind;
+        let link = |s: &AppState, url: &str| -> LinkTarget { s.link_card_target(url).unwrap() };
+        let now = std::time::Instant::now();
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        // Signed out for the details is not signed out for the cards: a public repository
+        // answers them without a login.
+        let mut rt = queue_page_tagged(home.path(), &fx, &calls, "");
+        rt.update(|s, _| {
+            let pr = link(s, "https://github.com/acme/web/pull/9");
+            s.link_card.previews.peek(pr.clone(), None, now);
+            assert_eq!(s.link_card.previews.due(now), Some(pr));
+        });
+
+        // Out of reach for the details is out of reach for the cards.
+        let mut rt = queue_page_tagged(home.path(), &fx, &calls, "offline");
+        rt.update(|s, _| {
+            let pr = link(s, "https://github.com/acme/web/pull/9");
+            s.link_card.previews.peek(pr, None, now);
+            assert_eq!(s.link_card.previews.due(now), None);
+            assert_eq!(
+                s.link_card
+                    .previews
+                    .card(now, &s.clock)
+                    .and_then(|card| card.note().map(str::to_string))
+                    .as_deref(),
+                Some("GitHub could not be reached: offline?")
+            );
+        });
+
+        // The reverse: a link card that found the host out of reach holds the next row.
+        rt.update(|s, _| {
+            s.link_card.previews = Default::default();
+            s.queue.page.details.forget_failures();
+            let issue = link(s, "https://github.com/acme/web/issues/10");
+            s.link_card.previews.peek(issue.clone(), None, now);
+            assert_eq!(s.link_card.previews.due(now), Some(issue.clone()));
+            s.link_card.previews.answer(
+                &issue.url,
+                FetchOutcome::Failed {
+                    kind: ProviderErrorKind::Unreachable,
+                    retry_at: None,
+                },
+                now,
+            );
+        });
+        frames(&mut rt);
+        take_calls(&calls);
+        window_key(&mut rt, Key::Text("j".into()), plain());
+        frames(&mut rt);
+        assert!(
+            !take_calls(&calls).iter().any(|c| c.starts_with("detail:")),
+            "the host is held"
+        );
+        assert_eq!(
+            rt.state.queue.page.detail.as_ref().map(|d| &d.status),
+            Some(
+                &glintdiff_core::review_queue::detail::DetailStatus::Unavailable(
+                    "github.com could not be reached: offline?".to_string()
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn a_link_to_a_pull_request_the_page_read_shows_its_details_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_long(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        let rich = rt
+            .state
+            .queue
+            .rows()
+            .iter()
+            .position(|r| r.row.item.key.number == 412)
+            .unwrap();
+        rt.update(|s, _| s.select_queue_page_row(rich));
+        frames(&mut rt);
+        rt.update(|s, tx| {
+            s.hover_link(Some("https://github.com/acme/app/pull/412"), None, tx);
+            let now = std::time::Instant::now();
+            assert_eq!(s.link_card.previews.due(now), None, "nothing to fetch");
+            let card = s.link_card.previews.card(now, &s.clock).unwrap();
+            assert!(!card.excerpt().is_empty(), "the description the page read");
+        });
+    }
+
+    #[test]
+    fn with_no_review_open_link_cards_are_fetched_only_by_a_state_that_asks_hosts() {
+        let fx = create_fixture();
+        let mut headless = AppState::from_config(fx.config.clone(), false);
+        headless.workspace = None;
+        assert!(headless.link_fetch_setup().is_none());
+
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_review(home.path(), &fx, &calls);
+        rt.update(|s, _| s.workspace = None);
+        let setup = rt.state.link_fetch_setup().unwrap();
+        assert!(setup.repository.is_none() && setup.db_path.is_none());
+    }
+
+    #[test]
+    fn the_details_on_their_way_are_an_activity_of_the_window() {
+        use crate::activity_ui::summary;
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_review(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        let key = rt
+            .state
+            .queue_page_selected()
+            .map(|r| r.row.item.key.clone());
+        let Some(key) = key else {
+            panic!("the page has rows");
+        };
+        rt.update(|s, _| {
+            let row = s.queue_page_selected().unwrap().row.clone();
+            s.queue.page.details.mark_loading(&row);
+        });
+        assert_eq!(
+            summary(&rt.state).as_deref(),
+            Some(format!("Reading the details of {}#{}…", key.repo_path, key.number).as_str())
+        );
+        rt.update(|s, _| s.close_review_queue_page());
+        assert_eq!(summary(&rt.state), None, "gone with the page");
+    }
+
+    #[test]
+    fn in_a_narrow_window_a_click_selects_and_the_details_take_turns_with_the_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_review(home.path(), &fx, &calls);
+        rt.update(|s, _| {
+            s.open_review_queue_page();
+            s.queue_page_laid_out(500.0);
+        });
+        frames(&mut rt);
+        rt.update(|s, _| s.queue_page_laid_out(500.0));
+        frames(&mut rt);
+        assert!(rt.state.queue.page.narrow());
+        let second = rt.state.queue.rows()[1].row.item.key.clone();
+
+        // A click only selects: the second press of a double click finds the row still there.
+        click(&mut rt, &crate::queue_page_ui::page_row_key(&second));
+        frames(&mut rt);
+        assert_eq!(rt.state.queue.page.cursor, 1);
+        assert!(!rt.state.queue.page.showing_detail);
+
+        click(&mut rt, crate::queue_page_ui::QUEUE_PAGE_DETAILS_KEY);
+        frames(&mut rt);
+        assert!(rt.state.queue.page.showing_detail);
+        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_BACK_KEY).is_some());
+
+        // The filter is with the rows: `f` brings them back before it takes the keyboard.
+        window_key(&mut rt, Key::Text("f".into()), plain());
+        assert!(!rt.state.queue.page.showing_detail);
+    }
+
+    #[test]
+    fn show_start_page_from_the_palette_leaves_the_page_for_home() {
+        let home = tempfile::tempdir().unwrap();
+        let fx = create_fixture();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = queue_page_review(home.path(), &fx, &calls);
+        rt.update(|s, _| s.open_review_queue_page());
+        frames(&mut rt);
+        rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowStartPage));
+        frames(&mut rt);
+        assert!(!rt.state.queue.page.open);
+        assert!(rt.state.start_page_open);
+        assert!(rt.find(crate::start_ui::START_PAGE_KEY).is_some());
+        assert!(rt.state.queue_on_screen());
     }
 }
 

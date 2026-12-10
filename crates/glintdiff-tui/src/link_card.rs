@@ -87,7 +87,7 @@ pub fn hover(model: &mut AppModel, column: u16, row: u16, now: Instant) {
         .and_then(|(url, x, y)| target_for(model, &url).map(|t| (t, x, y)));
     match found {
         Some((target, x, y)) => {
-            let local = local_card(&target, &model.external, Some(&model.queue.queue));
+            let local = local_card(&target, &model.external, Some(&model.queue.queue), None);
             model.link_card.previews.hover(Some(target), local, now);
             model.link_card.at = Some((x, y));
             model.link_card.peeked = false;
@@ -113,7 +113,7 @@ pub fn peek(model: &mut AppModel, now: Instant) -> Result<(), String> {
     let Some(target) = target_for(model, &url) else {
         return Err(format!("{label} is not an issue or a pull request."));
     };
-    let local = local_card(&target, &model.external, Some(&model.queue.queue));
+    let local = local_card(&target, &model.external, Some(&model.queue.queue), None);
     // Anchored to where the side panel drew the link (the header can show the same one),
     // else to the first place it is drawn.
     let drawn = || model.links.frame.iter().filter(|link| link.url == url);

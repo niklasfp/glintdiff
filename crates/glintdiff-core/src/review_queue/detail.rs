@@ -40,6 +40,7 @@ use super::{CiRollup, Known, QueueItemKey, QueueRow, ReviewDecision, Reviewer};
 use crate::description::Description;
 use crate::error::{CoreError, Result as CoreResult};
 use crate::issues::{IssueLink, IssueState, TrackerDescriptor, TrackerKind};
+use crate::link_preview::HostHold;
 use crate::providers::ReviewState;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::github::GitHubRepoRef;
@@ -52,6 +53,9 @@ pub const DETAIL_CACHE_CAP: usize = 64;
 /// How long a failure is kept before the row may be asked about again, unless the host named
 /// a later time.
 pub const DETAIL_RETRY_AFTER: Duration = Duration::seconds(60);
+/// At most this many characters of a host's reason stand in [`DetailView::status_sentence`],
+/// which a frontend shows in a part of the details that does not scroll.
+pub const MAX_REASON_CHARS: usize = 300;
 
 /// Checks of the head commit listed in the details at most.
 pub const MAX_DETAIL_CHECKS: usize = 30;
@@ -209,6 +213,9 @@ pub struct DetailCache {
     order: VecDeque<QueueItemKey>,
     /// Hosts that said they will not answer for now, by lowercase name.
     holds: HashMap<String, DetailFailure>,
+    /// Hosts found out of reach here that the link cards are to hear about
+    /// ([`Self::take_holds`]).
+    shared: Vec<HostHold>,
 }
 
 impl DetailCache {
@@ -221,6 +228,56 @@ impl DetailCache {
         self.entries
             .get(key)
             .and_then(|entry| entry.detail.as_ref())
+    }
+
+    /// The details read of the pull request `number` of `repo_path` on `host`. Hosts and
+    /// repository paths compare without regard to case.
+    pub fn find(&self, host: &str, repo_path: &str, number: u64) -> Option<&PreparedDetail> {
+        self.entries.iter().find_map(|(key, entry)| {
+            (key.number == number
+                && key.host.eq_ignore_ascii_case(host)
+                && key.repo_path.eq_ignore_ascii_case(repo_path))
+            .then_some(entry.detail.as_deref())
+            .flatten()
+        })
+    }
+
+    /// The pull requests whose details are on their way.
+    pub fn loading(&self) -> impl Iterator<Item = &QueueItemKey> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.loading)
+            .map(|(key, _)| key)
+    }
+
+    /// The hosts found out of reach here since the last call, for the link cards.
+    pub fn take_holds(&mut self) -> Vec<HostHold> {
+        std::mem::take(&mut self.shared)
+    }
+
+    /// Holds back every row of a host the link cards found signed out or out of reach, for
+    /// [`DETAIL_RETRY_AFTER`] from `now`; a longer hold already kept stays.
+    pub fn hold(&mut self, hold: &HostHold, now: DateTime<Utc>) {
+        if HostHold::of(&hold.host, hold.kind).is_none() {
+            return;
+        }
+        let retry_at = now + DETAIL_RETRY_AFTER;
+        let host = hold.host.to_ascii_lowercase();
+        if self
+            .holds
+            .get(&host)
+            .is_some_and(|held| held.retry_at >= retry_at)
+        {
+            return;
+        }
+        let error = ProviderError {
+            provider: "github".to_string(),
+            host: Some(hold.host.clone()),
+            kind: hold.kind,
+            retry_at: None,
+            message: hold.sentence(),
+        };
+        self.holds.insert(host, DetailFailure { error, retry_at });
     }
 
     /// The failure that holds every row of `host` at `now`, if one does.
@@ -307,6 +364,15 @@ impl DetailCache {
                     .unwrap_or(now + DETAIL_RETRY_AFTER);
                 let failure = DetailFailure { error, retry_at };
                 if ends_host(&failure.error) {
+                    // Only a host out of reach is told to the link cards. The details need a
+                    // login and the cards do not (a public repository answers anonymous REST),
+                    // so a missing or refused login here says nothing about the cards.
+                    if failure.error.provider == "github"
+                        && failure.error.kind == ProviderErrorKind::Unreachable
+                        && let Some(hold) = HostHold::of(&key.host, failure.error.kind)
+                    {
+                        self.shared.push(hold);
+                    }
                     let host = key.host.to_ascii_lowercase();
                     // A later hold is never shortened by a shorter one.
                     if self
@@ -338,6 +404,7 @@ impl DetailCache {
     /// what failed may work now. What was read stays.
     pub fn forget_failures(&mut self) {
         self.holds.clear();
+        self.shared.clear();
         for entry in self.entries.values_mut() {
             entry.failure = None;
         }
@@ -858,7 +925,11 @@ impl DetailView {
             size: text::size_text(item.size.as_ref()),
             checks,
             check_lines,
-            threads: text::threads_text(&item.threads),
+            // A row says `?` in its badge; the details have room for words.
+            threads: match &item.threads {
+                Known::Unknown => "not known yet".to_string(),
+                known => text::threads_text(known),
+            },
             local: text::local_line(row),
             description: prepared.map_or(Description::Empty, |p| p.description.clone()),
             linked_issues,
@@ -879,11 +950,13 @@ impl DetailView {
                     .to_string(),
             ),
             DetailStatus::Outdated(why) => Some(format!(
-                "{why} These details were read before the pull request last changed."
+                "{} These details were read before the pull request last changed.",
+                text::clipped_line(why, MAX_REASON_CHARS)
             )),
-            DetailStatus::Unavailable(why) => {
-                Some(format!("{why} What the queue already knows is shown."))
-            }
+            DetailStatus::Unavailable(why) => Some(format!(
+                "{} What the queue already knows is shown.",
+                text::clipped_line(why, MAX_REASON_CHARS)
+            )),
         }
     }
 }
@@ -1205,6 +1278,108 @@ mod tests {
             now(),
         );
         assert!(!cache.wants(&r, now()));
+    }
+
+    #[test]
+    fn a_long_reason_from_the_host_is_cut_and_the_sentence_still_says_what_is_shown() {
+        let mut cache = DetailCache::default();
+        let a = row(1);
+        let mut long = error(ProviderErrorKind::Other, None);
+        long.message = "x".repeat(2000);
+        cache.apply(
+            DetailAnswer {
+                key: a.item.key.clone(),
+                outcome: DetailOutcome::Read(Err(long)),
+            },
+            now(),
+        );
+        let sentence = DetailView::build(&a, &cache, "niklas", now())
+            .status_sentence()
+            .unwrap();
+        assert!(sentence.ends_with("What the queue already knows is shown."));
+        assert!(sentence.chars().count() < MAX_REASON_CHARS + 60);
+    }
+
+    #[test]
+    fn only_a_host_out_of_reach_is_told_to_the_link_cards() {
+        let mut cache = DetailCache::default();
+        let a = row(1);
+        cache.apply(failed(&a, ProviderErrorKind::RateLimited, None), now());
+        assert_eq!(
+            cache.take_holds(),
+            Vec::new(),
+            "GraphQL's budget is not REST's"
+        );
+        cache.apply(failed(&a, ProviderErrorKind::Unauthenticated, None), now());
+        assert_eq!(
+            cache.take_holds(),
+            Vec::new(),
+            "the details need a login, the cards of a public repository do not"
+        );
+        cache.apply(failed(&a, ProviderErrorKind::Unreachable, None), now());
+        assert_eq!(
+            cache.take_holds(),
+            vec![HostHold {
+                host: "github.com".to_string(),
+                kind: ProviderErrorKind::Unreachable,
+            }]
+        );
+        assert_eq!(cache.take_holds(), Vec::new(), "said once");
+        cache.apply(failed(&a, ProviderErrorKind::NotFound, None), now());
+        assert_eq!(cache.take_holds(), Vec::new(), "about one pull request");
+    }
+
+    #[test]
+    fn a_hold_the_link_cards_found_keeps_the_rows_of_that_host_for_the_retry_time_only() {
+        let mut cache = DetailCache::default();
+        let (a, mut other) = (row(1), row(2));
+        other.item.key.host = "ghe.acme.test".to_string();
+        let offline = HostHold::of("GitHub.com", ProviderErrorKind::Unreachable).unwrap();
+        cache.hold(&offline, now());
+        assert!(!cache.wants(&a, now()));
+        assert!(cache.wants(&other, now()), "another host");
+        assert_eq!(
+            DetailView::build(&a, &cache, "niklas", now()).status,
+            DetailStatus::Unavailable("github.com could not be reached: offline?".to_string())
+        );
+        assert!(cache.wants(&a, now() + DETAIL_RETRY_AFTER));
+        assert_eq!(cache.take_holds(), Vec::new(), "never told back");
+
+        // A rate limit is not taken from the link cards.
+        let mut cache = DetailCache::default();
+        let limited = HostHold {
+            host: "github.com".to_string(),
+            kind: ProviderErrorKind::RateLimited,
+        };
+        cache.hold(&limited, now());
+        assert!(cache.wants(&a, now()));
+
+        // A longer hold of the host's own stays.
+        let mut cache = DetailCache::default();
+        let reset = now() + Duration::minutes(30);
+        cache.apply(
+            failed(&a, ProviderErrorKind::RateLimited, Some(reset)),
+            now(),
+        );
+        cache.hold(&offline, now());
+        assert_eq!(
+            cache.host_hold("github.com", now()).map(|h| h.retry_at),
+            Some(reset)
+        );
+    }
+
+    #[test]
+    fn the_details_read_are_found_by_host_path_and_number_and_the_rows_on_their_way_listed() {
+        let mut cache = DetailCache::default();
+        let (a, b) = (row(1), row(2));
+        cache.apply(loaded(&a), now());
+        cache.mark_loading(&b);
+        assert!(cache.find("GitHub.com", "ACME/app", 1).is_some());
+        assert!(
+            cache.find("github.com", "acme/app", 2).is_none(),
+            "not read yet"
+        );
+        assert_eq!(cache.loading().collect::<Vec<_>>(), vec![&b.item.key]);
     }
 
     #[test]

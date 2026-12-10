@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use glintdiff_core::autolinks::template_host;
 use glintdiff_core::link_preview::{
-    CardBody, LinkCardFetch, LinkCardFetches, LinkPreviews, LinkTarget, PreviewCard, StateTone,
-    local_card,
+    CardBody, FetchSetup, LinkCardFetch, LinkCardFetches, LinkPreviews, LinkTarget, PreviewCard,
+    StateTone, local_card,
 };
 use rune::{Align, El, Side, Tx, col, el, row, text};
 use rune_kit::Kit;
@@ -65,7 +65,12 @@ impl AppState {
         let url = url.filter(|_| !tx.pressing());
         match url.and_then(|u| self.link_card_target(u)) {
             Some(target) => {
-                let local = local_card(&target, &self.external, Some(&self.queue.queue));
+                let local = local_card(
+                    &target,
+                    &self.external,
+                    Some(&self.queue.queue),
+                    Some(&self.queue.page.details),
+                );
                 self.link_card.previews.hover(Some(target), local, now);
                 self.link_card.rect = rect;
             }
@@ -76,6 +81,20 @@ impl AppState {
         }
         if let Some(wait) = self.link_card.previews.next_wake(now) {
             tx.wake_after(wait + Duration::from_millis(1));
+        }
+    }
+
+    /// What a link's details are fetched with: the review's, or with no review open (the
+    /// Review Queue page over Home) the settings alone, and then only in a state that asks
+    /// hosts (a window, or a test with its own providers), never in a headless render.
+    pub(crate) fn link_fetch_setup(&self) -> Option<FetchSetup> {
+        match &self.workspace {
+            Some(ws) => Some(ws.link_fetch_setup(&self.app_config, self.external.links.github())),
+            None => self
+                .queue
+                .providers
+                .is_some()
+                .then(|| FetchSetup::without_review(&self.app_config)),
         }
     }
 
@@ -102,25 +121,21 @@ impl AppState {
         for (url, outcome) in self.link_card.fetches.poll() {
             changed |= self.link_card.previews.answer(&url, outcome, now);
         }
-        // Without a repository there is nothing to fetch with, so nothing is marked asked (a
-        // link is drawn only over an open review, so this does not happen in the window).
-        if self.workspace.is_some()
+        // With nothing to fetch with, nothing is marked asked.
+        if let Some(setup) = self.link_fetch_setup()
             && !self.link_card.fetches.is_full()
             && let Some(target) = self.link_card.previews.due(now)
         {
             // The card shows itself, loading, from now on.
             changed = true;
-            if let Some(ws) = &self.workspace {
-                let setup = ws.link_fetch_setup(&self.app_config, self.external.links.github());
-                let waker = self.repository.waker();
-                self.link_card
-                    .fetches
-                    .push(LinkCardFetch::start(target, setup, move || {
-                        if let Some(wake) = waker {
-                            wake();
-                        }
-                    }));
-            }
+            let waker = self.repository.waker();
+            self.link_card
+                .fetches
+                .push(LinkCardFetch::start(target, setup, move || {
+                    if let Some(wake) = waker {
+                        wake();
+                    }
+                }));
         } else if !self.link_card.fetches.is_full()
             && let Some(wait) = self.link_card.previews.next_wake(now)
         {

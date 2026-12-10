@@ -80,7 +80,7 @@ pub fn render_app(
     if let Some(notice) = crate::crash_ui::render_crash_notice(s, theme, kit) {
         root = root.child(notice);
     }
-    if s.dirty_banner && !s.start_page_open {
+    if s.dirty_banner && !s.covers_review() {
         root = root.child(render_dirty_banner(theme, kit));
     }
     // Find takes its place in the layout, under the toolbar: it never covers a line.
@@ -109,7 +109,20 @@ pub fn render_app(
             .grow(1.0)
             .min_h(0.0)
             .child(body);
-        if s.start_page_open {
+        if s.queue.page.open {
+            // The Review Queue page covers the review, and Home when it shows: one page at a
+            // time, so no element of Home is built under it.
+            slot = slot.child(
+                col()
+                    .key("queue-page-layer")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .fill(theme.bg)
+                    .on_press(|_: &mut AppState| {})
+                    .child(crate::queue_page_ui::render_queue_page(s, theme, kit, &syn)),
+            );
+        } else if s.start_page_open {
             // An opaque layer over the whole body: the review cannot be clicked, scrolled or
             // focused while the page covers it.
             slot = slot.child(
@@ -126,8 +139,19 @@ pub fn render_app(
         root = root.child(slot);
     } else {
         // No repository is open: the start page, which also says why one that was named
-        // could not be opened.
-        root = root.child(render_start_page(s, theme, kit));
+        // could not be opened, or the Review Queue page over it.
+        root = if s.queue.page.open {
+            root.child(
+                col()
+                    .key("queue-page-layer")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(crate::queue_page_ui::render_queue_page(s, theme, kit, &syn)),
+            )
+        } else {
+            root.child(render_start_page(s, theme, kit))
+        };
     }
 
     s.main_view_ends();
@@ -256,7 +280,7 @@ static HOME_ICON: Icon = Icon {
 /// without closing anything, and takes it away again on the next press.
 fn start_page_button(s: &AppState, theme: &GuiTheme) -> El {
     let side = theme.fonts.small.line_height;
-    let open = s.start_page_open;
+    let open = s.start_page_open && !s.queue.page.open;
     row()
         .key("btn-start-page")
         .role("button")
@@ -280,9 +304,65 @@ fn start_page_button(s: &AppState, theme: &GuiTheme) -> El {
                 theme.border_subtle
             },
         )
-        .on_press(|st: &mut AppState| st.toggle_start_page())
+        .on_press(|st: &mut AppState| {
+            // Over the Review Queue page, Home is what shows next, not what is toggled.
+            if st.queue.page.open {
+                st.show_home_from_queue_page();
+            } else {
+                st.toggle_start_page();
+            }
+        })
         .child(
             icon(&HOME_ICON, side)
+                .color(if open {
+                    theme.accent
+                } else {
+                    theme.ink_secondary
+                })
+                .a11y_hidden(),
+        )
+}
+
+/// A tray of stacked rows: the title bar's way to the Review Queue page.
+static QUEUE_ICON: Icon = Icon {
+    name: "glintdiff-review-queue",
+    view: 15.0,
+    body: concat!(
+        r#"<path d="M2.5 3.5h10M2.5 7.5h10M2.5 11.5h6" stroke="currentColor" stroke-width="1" fill="none" stroke-linecap="round"/>"#,
+        r#"<path d="M10.5 10.5l1.5 1.5 2-2.5" stroke="currentColor" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#
+    ),
+};
+
+/// The Review Queue button beside Home: the page over whatever shows, and back again.
+fn queue_page_button(s: &AppState, theme: &GuiTheme) -> El {
+    let side = theme.fonts.small.line_height;
+    let open = s.queue.page.open;
+    row()
+        .key("btn-review-queue")
+        .role("button")
+        .label("Review Queue")
+        .help(if open {
+            "Back (Esc)"
+        } else {
+            "Show the Review Queue (Q)"
+        })
+        .checked(open)
+        .px(4.0)
+        .py(4.0)
+        .center()
+        .radius(5.0)
+        .fill(if open { theme.selected_bg } else { theme.panel })
+        .border(
+            1.0,
+            if open {
+                theme.accent
+            } else {
+                theme.border_subtle
+            },
+        )
+        .on_press(|st: &mut AppState| st.toggle_review_queue_page())
+        .child(
+            icon(&QUEUE_ICON, side)
                 .color(if open {
                     theme.accent
                 } else {
@@ -438,6 +518,11 @@ fn render_toolbar(
         .child(toggle_button(SidePanel::Navigator, s, theme));
     if s.workspace.is_some() {
         titlebar_panels = titlebar_panels.child(start_page_button(s, theme));
+    }
+    // The Review Queue's button while the queue is on: off, `Q`, the palette and Home still
+    // reach the page, and the title bar keeps its room for the review.
+    if s.review_queue_enabled() || s.queue.page.open {
+        titlebar_panels = titlebar_panels.child(queue_page_button(s, theme));
     }
     frame = frame.child(titlebar_panels);
 
@@ -693,6 +778,7 @@ fn render_toolbar(
             false,
             |st| {
                 st.close_start_page();
+                st.close_review_queue_page();
                 st.diff_layout = st.diff_layout.toggle();
             },
         ))
@@ -702,6 +788,7 @@ fn render_toolbar(
             s.diff_opts.ignore_whitespace,
             |st| {
                 st.close_start_page();
+                st.close_review_queue_page();
                 st.toggle_whitespace();
             },
         ))
@@ -3562,7 +3649,13 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let msg = s.status_message.as_deref().unwrap_or(if s.start_page_open {
+    let msg = s.status_message.as_deref().unwrap_or(if s.queue.page.open {
+        if cfg!(target_os = "macos") {
+            "Review Queue · ↑ ↓ select · Enter open · o browser · [ ] views · f filter · r refresh · z snooze · u bring back · ⌘\\ views · Esc back"
+        } else {
+            "Review Queue · ↑ ↓ select · Enter open · o browser · [ ] views · f filter · r refresh · z snooze · u bring back · Ctrl+\\ views · Esc back"
+        }
+    } else if s.start_page_open {
         if cfg!(target_os = "macos") {
             "Start page · Esc back to review · o open a repository · # open a pull request · ⌘K palette"
         } else {

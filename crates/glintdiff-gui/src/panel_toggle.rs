@@ -119,7 +119,7 @@ impl SidePanel {
 pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
     // On the start page neither panel is shown and there is nothing to hide or show, so the
     // toggle keeps its place but is drawn as the closed, unavailable control it is.
-    let disabled = s.shows_start_page();
+    let disabled = s.covers_review();
     let open = !disabled && panel.is_open(s);
     // As tall as a line of the toolbar's text, so the button matches the text buttons at
     // every interface font size.
