@@ -337,7 +337,8 @@ impl AnimationMode {
 }
 
 /// Animation & motion preferences (`[ui.animations]`) of the desktop app; the terminal app
-/// has no animations. Keys it no longer has (`tui_spinners`) are ignored when read.
+/// reads only `mode`, for its activity spinner. Keys it no longer has (`tui_spinners`) are
+/// ignored when read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnimationConfig {

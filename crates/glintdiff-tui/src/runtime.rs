@@ -35,6 +35,7 @@ use glintdiff_core::store::EditOutcome;
 use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_core::watch::DirtyWatcher;
 
+use crate::activity_view::Spin;
 use crate::graphics::{
     GraphicsProtocol, WindowGeometry, encode_kitty_place, encode_kitty_place_exact,
 };
@@ -552,6 +553,10 @@ fn picker_loop(
         }
 
         sync_mouse_capture(terminal.backend_mut(), picker.config.ui.terminal_mouse)?;
+        picker.panel.spin = Spin::now(&picker.config.ui.animations);
+        if let Some(opening) = &opening {
+            picker.show_opening(&opening.activity());
+        }
         terminal.draw(|frame| crate::queue_picker::render(picker, frame))?;
 
         // A fetch has no waker: while one runs, the loop looks at it every few milliseconds.
@@ -720,7 +725,7 @@ fn event_loop(
                     Msg::WorkerImagePrepared { key, result }
                 }
                 WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
-                WorkerResp::Error { message, .. } => Msg::WorkerError(message),
+                WorkerResp::Error { task, message, .. } => Msg::WorkerError { task, message },
             };
             let effects = update(model, msg);
             match execute_effects(
@@ -788,6 +793,9 @@ fn event_loop(
         // 3. Draw current viewport, then the images its picture preview reserved room for.
         // The mouse follows the setting, which Settings can change while the app runs.
         sync_mouse_capture(terminal.backend_mut(), model.config.ui.terminal_mouse)?;
+        model.opening_activity = worker.pull_request_activity();
+        model.spin = Spin::now(&model.config.ui.animations);
+        model.queue.spin = model.spin;
         terminal.draw(|frame| render(model, frame))?;
         let debounce_until = sync_terminal_images(terminal, model, images, last_resize_at)?;
         sync_terminal_links(terminal, model)?;

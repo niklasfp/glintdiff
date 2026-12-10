@@ -2770,8 +2770,24 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .px(12.0)
         .py(4.0)
         .fill(theme.bar)
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
-        .child(text(msg).font(theme.small(kit)).color(theme.muted));
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border);
+    // External work on its way comes first; the key hints give way to it.
+    bar = match crate::activity_ui::status_indicator(s, theme, kit) {
+        Some(indicator) => {
+            let bar = bar.gap(8.0).center_y().child(indicator);
+            match s.status_message.as_deref() {
+                Some(msg) => bar.child(crate::activity_ui::separator(theme)).child(
+                    text(msg)
+                        .truncate()
+                        .min_w(0.0)
+                        .font(theme.small(kit))
+                        .color(theme.muted),
+                ),
+                None => bar,
+            }
+        }
+        None => bar.child(text(msg).font(theme.small(kit)).color(theme.muted)),
+    };
     // A single-commit review is opened from the command line (`--mode commit --commit <REV>`)
     // and has no mode button in the toolbar, so the active mode is named here.
     if matches!(s.config.target, DiffTarget::SingleCommit { .. }) {
@@ -3546,6 +3562,14 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         }
 
         stack = stack.child(pr_card);
+    } else if s.is_syncing_external() {
+        stack = stack.child(crate::activity_ui::indicator(
+            "pr-sync-activity",
+            &glintdiff_core::activity::Activity::syncing_context(),
+            0,
+            theme,
+            kit,
+        ));
     } else {
         stack = stack.child(
             text("No cached PR for this branch. Press S or click Sync PR & Jira.")

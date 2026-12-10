@@ -2073,10 +2073,21 @@ fn render_footer(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             model.theme.short_label()
         )
     };
-    frame.render_widget(
-        Paragraph::new(Line::styled(text, t.bar_style())).style(t.bar_style()),
-        area,
-    );
+    // External work on its way comes first, so it shows however long the message is; the
+    // key hints give way to it.
+    let activities = model.activities();
+    let line = match activities.first() {
+        Some(first) => {
+            let mut spans = crate::activity_view::spans(first, activities.len() - 1, model.spin, t);
+            if let Some(ref msg) = model.status_message {
+                spans.push(Span::styled(" · ", Style::default().fg(t.muted)));
+                spans.push(Span::raw(msg.clone()));
+            }
+            Line::from(spans).style(t.bar_style())
+        }
+        None => Line::styled(text, t.bar_style()),
+    };
+    frame.render_widget(Paragraph::new(line).style(t.bar_style()), area);
 }
 
 fn render_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
@@ -3036,18 +3047,23 @@ fn render_open_pull_request(
     ];
     let title = match fetching {
         Some(reference) => {
+            let said = model
+                .opening_activity
+                .clone()
+                .unwrap_or_else(|| glintdiff_core::pull_request::fetch_activity(reference))
+                .text();
             lines.push(Line::from(vec![
-                Span::styled(" ◔ ", Style::default().fg(t.info)),
                 Span::styled(
-                    format!("Fetching pull request {reference}..."),
+                    format!(" {} ", model.spin.glyph()),
+                    Style::default().fg(t.info).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    said,
                     Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
                 ),
             ]));
             lines.push(Line::raw(""));
-            lines.push(Line::styled(
-                " Looking it up at its host and fetching its commits. Esc stops.",
-                muted,
-            ));
+            lines.push(Line::styled(" Esc stops.", muted));
             &[
                 (" Open pull request (", None),
                 ("Esc: stop", Some(Action::Cancel)),

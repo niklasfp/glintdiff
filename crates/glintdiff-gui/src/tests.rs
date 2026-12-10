@@ -83,7 +83,7 @@ fn create_fixture() -> Fixture {
 
 /// The scenes of the start page. Each closes the review for good, so it cannot share a
 /// runtime with the scenes of a review.
-const START_PAGE_SCENES: [&str; 11] = [
+const START_PAGE_SCENES: [&str; 12] = [
     crate::START_PAGE_SCENE,
     crate::START_PAGE_RECENT_SCENE,
     crate::HOME_QUEUE_SCENE,
@@ -95,6 +95,7 @@ const START_PAGE_SCENES: [&str; 11] = [
     crate::HOME_QUEUE_LOCAL_FIRST_SCENE,
     crate::HOME_QUEUE_SNOOZE_SCENE,
     crate::HOME_QUEUE_SNOOZED_SCENE,
+    crate::HOME_QUEUE_ENRICHING_SCENE,
 ];
 
 /// Every scene that shows a review. The ones left out close the review for good or hide it
@@ -14355,7 +14356,7 @@ fn the_worker_wakes_the_window_and_the_poll_hook_applies_the_answer() {
     let mut state = background_state(&fx);
     let woken = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&woken);
-    state.set_worker_waker(Arc::new(move || {
+    state.set_worker_waker(std::sync::Arc::new(move || {
         counter.fetch_add(1, Ordering::SeqCst);
     }));
 
@@ -21974,5 +21975,270 @@ query = "is:snoozed"
         assert_eq!(shown_keys(&rt), shown);
         assert_eq!(rt.state.queue.runs_started, runs);
         assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// The label of the element keyed `key`, or `None` when it is not drawn.
+fn activity_label(rt: &Runtime<AppState>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .map(|e| e.label.unwrap_or_default())
+}
+
+/// The phases of every looping element drawn: the loader of an indicator.
+fn loop_phases(rt: &Runtime<AppState>) -> Vec<f64> {
+    rt.elements()
+        .into_iter()
+        .filter_map(|e| e.loop_phase)
+        .collect()
+}
+
+#[test]
+fn the_status_bar_shows_external_work_until_it_ends() {
+    use crate::activity_ui::STATUS_ACTIVITY_KEY;
+    use glintdiff_core::thread_actions::{PendingThreadAction, ThreadAction};
+
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = runtime(state, true);
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY), None);
+    assert!(rt.state.activities().is_empty());
+
+    rt.update(|s, _| s.mark_external_work_for_scene(true, false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        activity_label(&rt, STATUS_ACTIVITY_KEY).as_deref(),
+        Some("Syncing the pull request and its issues…")
+    );
+
+    rt.update(|s, _| {
+        s.thread_actions.start(PendingThreadAction {
+            thread_id: "PRRT_1".into(),
+            action: ThreadAction::Reopen,
+        });
+        s.mark_external_work_for_scene(false, true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        activity_label(&rt, STATUS_ACTIVITY_KEY).as_deref(),
+        Some("Publishing the review… (+1 more)")
+    );
+    assert_eq!(
+        crate::activity_ui::summary(&rt.state).as_deref(),
+        Some("Publishing the review… (+1 more)")
+    );
+
+    // The answers are in: nothing is left on screen.
+    rt.update(|s, _| {
+        s.mark_external_work_for_scene(false, false);
+        s.thread_actions = Default::default();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY), None);
+}
+
+#[test]
+fn a_sync_that_fails_takes_its_indicator_with_it() {
+    use glintdiff_core::worker::WorkerTask;
+
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.mark_external_work_for_scene(true, true);
+    assert_eq!(state.activities().len(), 2);
+    state.apply_worker_error(0, WorkerTask::Sync, "unreachable".into());
+    state.apply_worker_error(0, WorkerTask::Publish, "refused".into());
+    assert!(state.activities().is_empty());
+}
+
+#[test]
+fn the_review_queue_heading_counts_the_rows_it_enriches_until_the_run_is_dropped() {
+    use crate::activity_ui::{QUEUE_ACTIVITY_KEY, STATUS_ACTIVITY_KEY};
+
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    let enriching = SCENES
+        .iter()
+        .find(|(name, _)| *name == crate::HOME_QUEUE_ENRICHING_SCENE)
+        .unwrap()
+        .1;
+    enriching(&mut state);
+    let mut rt = runtime(state, false);
+    let said = "Fetching checks and threads on github.com 20/45";
+    assert_eq!(
+        activity_label(&rt, QUEUE_ACTIVITY_KEY).as_deref(),
+        Some(said)
+    );
+    assert_eq!(
+        activity_label(&rt, STATUS_ACTIVITY_KEY).as_deref(),
+        Some(said)
+    );
+    // Counted work draws a ring filled to the share done.
+    let ring = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.role == "progressbar"
+                && e.label.as_deref() == Some("Fetching checks and threads on github.com")
+        })
+        .expect("a progress ring");
+    assert!(!ring.exiting);
+
+    rt.update(|s, _| s.queue.queue.cancel_refresh());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(activity_label(&rt, QUEUE_ACTIVITY_KEY), None);
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY), None);
+}
+
+#[test]
+fn the_open_pull_request_prompt_says_the_step_and_stopping_clears_it() {
+    use crate::activity_ui::OPEN_PR_ACTIVITY_KEY;
+
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_pull_request_prompt();
+    state.open_pr.fetching = Some("acme/app#128".to_string());
+    let mut rt = runtime(state, true);
+    assert_eq!(
+        activity_label(&rt, OPEN_PR_ACTIVITY_KEY).as_deref(),
+        Some("Looking up pull request acme/app#128 at its host…")
+    );
+    rt.update(|s, _| s.close_open_pull_request());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(activity_label(&rt, OPEN_PR_ACTIVITY_KEY), None);
+    assert!(rt.state.activities().is_empty());
+}
+
+/// Lets the gated opening go on from looking the pull request up to fetching it.
+static STEP_GATE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Stands in for the fetch: looks the pull request up, waits for [`STEP_GATE`], then fetches
+/// and answers that it is offline.
+fn gated_opening(
+    _: &Path,
+    reference: glintdiff_core::pull_request::PullRequestRef,
+    _: &glintdiff_core::config::AppConfig,
+) -> glintdiff_core::pull_request::PullRequestOpening {
+    use glintdiff_core::pull_request::{OpenStage, PullRequestOpening};
+    let gate = STEP_GATE.lock().unwrap().take().expect("a gate");
+    PullRequestOpening::run_staged(reference, OpenStage::LookingUp, move |_, step| {
+        let _ = gate.recv();
+        step(OpenStage::Fetching);
+        let _ = gate.recv();
+        Err(glintdiff_core::error::CoreError::PullRequest(
+            "offline in this test".to_string(),
+        ))
+    })
+}
+
+#[test]
+fn a_new_step_of_the_fetch_wakes_the_window_and_shows_in_the_prompt() {
+    use crate::activity_ui::OPEN_PR_ACTIVITY_KEY;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&wakes);
+    state.set_worker_waker(std::sync::Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    let (go, gate) = std::sync::mpsc::channel();
+    *STEP_GATE.lock().unwrap() = Some(gate);
+    state.open_pr.starter = gated_opening;
+    state.fetch_pull_request_here("acme/app#128".parse().unwrap());
+    let mut rt = runtime(state, true);
+    rt.poll = Some(crate::poll_state);
+    assert_eq!(
+        activity_label(&rt, OPEN_PR_ACTIVITY_KEY).as_deref(),
+        Some("Looking up pull request acme/app#128 at its host…")
+    );
+    assert!(!rt.state.poll_open_pull_request(), "nothing new yet");
+
+    let before = wakes.load(Ordering::SeqCst);
+    go.send(()).unwrap();
+    let started = std::time::Instant::now();
+    while wakes.load(Ordering::SeqCst) == before
+        || rt.state.open_pr_stage() != Some(glintdiff_core::pull_request::OpenStage::Fetching)
+    {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The new step asked the window for a frame, and the poll of that frame says so.
+    assert!(rt.state.poll_open_pull_request());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        activity_label(&rt, OPEN_PR_ACTIVITY_KEY).as_deref(),
+        Some("Fetching the commits of pull request acme/app#128…")
+    );
+    assert!(
+        !rt.state.poll_open_pull_request(),
+        "the same step is no news"
+    );
+
+    // The answer wakes the window too, and its frame ends the indicator.
+    let before = wakes.load(Ordering::SeqCst);
+    go.send(()).unwrap();
+    let started = std::time::Instant::now();
+    while wakes.load(Ordering::SeqCst) == before {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(activity_label(&rt, OPEN_PR_ACTIVITY_KEY), None);
+    assert!(rt.state.open_pr.fetching.is_none());
+}
+
+#[test]
+fn the_pr_tab_says_a_sync_is_on_its_way_instead_of_asking_for_one() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = true;
+    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    let mut rt = runtime(state, true);
+    assert_eq!(activity_label(&rt, "pr-sync-activity"), None);
+    rt.update(|s, _| s.mark_external_work_for_scene(true, false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        activity_label(&rt, "pr-sync-activity").as_deref(),
+        Some("Syncing the pull request and its issues…")
+    );
+}
+
+#[test]
+fn a_stopped_worker_ends_the_switch_to_a_fetched_pull_request() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_pull_request_prompt();
+    // Fetched, and waiting for the worker to switch the review: no fetch thread is left.
+    state.open_pr.fetching = Some("acme/app#128".to_string());
+    assert!(!state.activities().is_empty());
+    state.worker_stopped(None);
+    assert!(state.open_pr.fetching.is_none());
+    assert!(state.activities().is_empty());
+}
+
+#[test]
+fn the_loader_turns_with_animations_on_and_stands_still_with_them_off() {
+    let fx = create_fixture();
+    for (mode, moves) in [
+        (glintdiff_core::config::AnimationMode::On, true),
+        (glintdiff_core::config::AnimationMode::Off, false),
+    ] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        state.app_config.ui.animations.mode = mode;
+        state.mark_external_work_for_scene(true, false);
+        let mut rt = runtime(state, true);
+        rt.frame(0.1);
+        let before = loop_phases(&rt);
+        assert!(!before.is_empty(), "the loader is drawn ({mode:?})");
+        rt.frame(0.3);
+        let after = loop_phases(&rt);
+        assert_eq!(
+            before != after,
+            moves,
+            "{mode:?}: {before:?} then {after:?}"
+        );
     }
 }

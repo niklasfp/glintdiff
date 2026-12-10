@@ -280,7 +280,7 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             Msg::WorkerImagePrepared { key, result }
         }
         WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
-        WorkerResp::Error { message, .. } => Msg::WorkerError(message),
+        WorkerResp::Error { task, message, .. } => Msg::WorkerError { task, message },
     }
 }
 

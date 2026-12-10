@@ -79,12 +79,28 @@ pub enum QueuePart {
     Local,
 }
 
+/// The step one host's part of a run is at, for the indicator of both frontends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueStep {
+    /// Asking the host whose login the credentials are.
+    Viewer,
+    /// Listing the host's pull requests.
+    Listing,
+    /// Matching the listed rows with the local clones.
+    Joining,
+    /// Asking for thread counts and CI of the rows that need them: `done` of `total` rows.
+    Enriching { done: usize, total: usize },
+}
+
 /// What a run learned, in the order it learned it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueEvent {
     /// The hosts this run asks, once their providers are built, before anything about any of
     /// them. A host that is not among them is no longer one the queue is fetched from.
     Hosts { hosts: Vec<String> },
+    /// The host's part of the run is at `step`. Sent as each step starts, and after each
+    /// batch of enrichment; it changes no row.
+    Progress { host: String, step: QueueStep },
     /// The login the host's credentials belong to.
     Viewer { host: String, login: String },
     /// One listing: the involvement listing when `search` is `None`, else the custom search
@@ -416,7 +432,18 @@ impl HostRun<'_> {
         Some(self.provider.list(search, LIST_CAP))
     }
 
+    /// Says the host is at `step`; `false` when the run was dropped.
+    fn at(&self, step: QueueStep) -> bool {
+        self.out.send(QueueEvent::Progress {
+            host: self.host.to_string(),
+            step,
+        })
+    }
+
     fn run(&mut self) -> Step {
+        if !self.at(QueueStep::Viewer) {
+            return Step::Stop;
+        }
         let login = match self.provider.viewer() {
             Ok(login) => login,
             Err(error) => {
@@ -444,6 +471,9 @@ impl HostRun<'_> {
             }
         };
         let mut host_done = false;
+        if !self.at(QueueStep::Listing) {
+            return Step::Stop;
+        }
 
         if self.request.involvement {
             // Half an involvement listing is none: after a failed half the other is not asked
@@ -502,6 +532,9 @@ impl HostRun<'_> {
             return Step::HostDone;
         }
         // The local join needs no host: the rows listed before a failure are joined too.
+        if !self.at(QueueStep::Joining) {
+            return Step::Stop;
+        }
         let out = self.out;
         let stopped = || out.stopped();
         if self.clones.is_none() {
@@ -528,10 +561,13 @@ impl HostRun<'_> {
             .filter(|item| !item.node_id.is_empty() && asked.insert(item.node_id.clone()))
             .map(|item| item.node_id.clone())
             .collect();
+        let total = unknown.len();
+        let mut done = 0;
         for batch in unknown.chunks(ENRICH_BATCH) {
-            if self.out.stopped() {
+            if !self.at(QueueStep::Enriching { done, total }) {
                 return Step::Stop;
             }
+            done += batch.len();
             match self.provider.enrich(batch) {
                 Ok(updates) => {
                     if !self.out.send(QueueEvent::Enriched {
@@ -811,6 +847,7 @@ pub(crate) mod tests {
     fn kind(event: &QueueEvent) -> String {
         match event {
             QueueEvent::Hosts { hosts } => format!("hosts {}", hosts.join(" ")),
+            QueueEvent::Progress { host, step } => format!("progress {host} {step:?}"),
             QueueEvent::Viewer { host, .. } => format!("viewer {host}"),
             QueueEvent::Listed { host, search, .. } => {
                 format!(
@@ -829,8 +866,74 @@ pub(crate) mod tests {
         (text.to_string(), HostSearch { terms: Vec::new() })
     }
 
+    /// The events that say what a run learned; the progress between them is left out.
     fn kinds(events: &[QueueEvent]) -> Vec<String> {
-        events.iter().map(kind).collect()
+        events
+            .iter()
+            .filter(|event| !matches!(event, QueueEvent::Progress { .. }))
+            .map(kind)
+            .collect()
+    }
+
+    /// `events` without the progress between them.
+    fn learned(events: Vec<QueueEvent>) -> Vec<QueueEvent> {
+        events
+            .into_iter()
+            .filter(|event| !matches!(event, QueueEvent::Progress { .. }))
+            .collect()
+    }
+
+    /// The steps one run said it was at, in order.
+    fn steps(events: &[QueueEvent]) -> Vec<(String, QueueStep)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueueEvent::Progress { host, step } => Some((host.clone(), *step)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_says_each_step_and_counts_the_rows_it_enriches() {
+        let mut fake = FakeProvider::new("github.com");
+        fake.requested = (1..=23)
+            .map(|n| item("github.com", "acme/app", n))
+            .collect();
+        let run = ReviewQueueRun::start(
+            request(true, Vec::new()),
+            slots(vec![fake]),
+            LocalScan::default(),
+            None,
+        );
+        let events = run.wait();
+        let host = || "github.com".to_string();
+        assert_eq!(
+            steps(&events),
+            [
+                (host(), QueueStep::Viewer),
+                (host(), QueueStep::Listing),
+                (host(), QueueStep::Joining),
+                (host(), QueueStep::Enriching { done: 0, total: 23 }),
+                (
+                    host(),
+                    QueueStep::Enriching {
+                        done: 10,
+                        total: 23
+                    }
+                ),
+                (
+                    host(),
+                    QueueStep::Enriching {
+                        done: 20,
+                        total: 23
+                    }
+                ),
+            ]
+        );
+        // Each step is said before what it learns.
+        let at = |wanted: &str| kinds(&events).iter().position(|k| k == wanted).unwrap();
+        assert!(at("viewer github.com") < at("listed github.com involvement"));
     }
 
     #[test]
@@ -849,6 +952,7 @@ pub(crate) mod tests {
             None,
         )
         .wait();
+        let events = learned(events);
         assert_eq!(
             kinds(&events),
             [
@@ -898,6 +1002,7 @@ pub(crate) mod tests {
             None,
         )
         .wait();
+        let events = learned(events);
         let QueueEvent::Listed { items, search, .. } = &events[2] else {
             panic!("{events:?}")
         };
@@ -931,6 +1036,7 @@ pub(crate) mod tests {
             None,
         )
         .wait();
+        let events = learned(events);
         assert_eq!(
             kinds(&events),
             [
@@ -977,6 +1083,7 @@ pub(crate) mod tests {
             None,
         )
         .wait();
+        let events = learned(events);
         assert_eq!(
             kinds(&events),
             [
@@ -1015,6 +1122,7 @@ pub(crate) mod tests {
             None,
         )
         .wait();
+        let events = learned(events);
         assert_eq!(
             kinds(&events)[3..],
             ["local 25", "failed github.com Enrich", "finished"]
@@ -1039,6 +1147,7 @@ pub(crate) mod tests {
             None,
         )
         .wait();
+        let events = learned(events);
         assert_eq!(
             kinds(&events),
             [
@@ -1097,6 +1206,7 @@ pub(crate) mod tests {
             None,
         )
         .wait();
+        let events = learned(events);
         assert_eq!(
             kinds(&events),
             [
@@ -1135,6 +1245,7 @@ pub(crate) mod tests {
             None,
         )
         .wait();
+        let events = learned(events);
         assert_eq!(
             kinds(&events),
             ["hosts github.com", "failed github.com Viewer", "finished"]
@@ -1224,9 +1335,10 @@ pub(crate) mod tests {
             LocalScan::default(),
             Some(notify),
         );
-        // The hosts and the viewer are told; the listing blocks.
-        woken.recv_timeout(Duration::from_secs(10)).unwrap();
-        woken.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The hosts, the viewer and the steps before them are told; the listing blocks.
+        for _ in 0..4 {
+            woken.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
         let first = run.poll();
         assert_eq!(kinds(&first), ["hosts github.com", "viewer github.com"]);
         drop(run);

@@ -21,7 +21,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use crate::ReviewWorkspace;
+use crate::activity::{Activity, ActivityKind};
 use crate::config::AppConfig;
 use crate::error::{CoreError, Result};
 use crate::git::{DiffTarget, GitRepository, OWNED_REF_NAMESPACE, RepoContext};
@@ -587,6 +588,37 @@ impl OpenedPullRequest {
     }
 }
 
+/// Which step of opening a pull request is under way, for the indicator of both frontends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenStage {
+    /// Finding its remote and the login for its host, which can run `gh`.
+    Preparing = 0,
+    /// Looking it up at its host.
+    LookingUp = 1,
+    /// Fetching its commits with `git fetch`.
+    Fetching = 2,
+}
+
+impl OpenStage {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::LookingUp,
+            2 => Self::Fetching,
+            _ => Self::Preparing,
+        }
+    }
+
+    /// What the indicator says while `reference` is at this step.
+    pub fn activity(self, reference: &PullRequestRef) -> Activity {
+        let label = match self {
+            Self::Preparing => format!("Preparing to open pull request {reference}"),
+            Self::LookingUp => format!("Looking up pull request {reference} at its host"),
+            Self::Fetching => format!("Fetching the commits of pull request {reference}"),
+        };
+        Activity::new(ActivityKind::OpenPullRequest, label)
+    }
+}
+
 /// Looks a pull request up at its host and fetches it for review.
 ///
 /// This is the only step that uses the network. It writes fetched objects, the two refs of the
@@ -598,6 +630,18 @@ pub fn open_pull_request(
     config: &AppConfig,
     cancel: &AtomicBool,
 ) -> Result<OpenedPullRequest> {
+    open_pull_request_with(repo_path, reference, config, cancel, &|_| {})
+}
+
+/// [`open_pull_request`], telling `stage` each step as it starts.
+pub fn open_pull_request_with(
+    repo_path: &Path,
+    reference: &PullRequestRef,
+    config: &AppConfig,
+    cancel: &AtomicBool,
+    stage: &dyn Fn(OpenStage),
+) -> Result<OpenedPullRequest> {
+    stage(OpenStage::Preparing);
     let git = GitRepository::discover(repo_path)?;
     let remotes = hosted_remotes(&git);
     let remote = match_remote(reference, &remotes, config.github.host.as_deref())?;
@@ -611,13 +655,14 @@ pub fn open_pull_request(
         ))
     })?;
     let store = ReviewStore::open(&ReviewStore::default_db_path(git.git_common_dir()))?;
-    fetch_for_review(
+    fetch_for_review_with(
         &git,
         &store,
         &key,
         &remote.slug(),
         provider.as_ref(),
         cancel,
+        stage,
     )
 }
 
@@ -631,7 +676,21 @@ pub fn fetch_for_review(
     provider: &dyn PullRequestProvider,
     cancel: &AtomicBool,
 ) -> Result<OpenedPullRequest> {
+    fetch_for_review_with(git, store, key, repo_name, provider, cancel, &|_| {})
+}
+
+/// [`fetch_for_review`], telling `stage` each step as it starts.
+pub fn fetch_for_review_with(
+    git: &GitRepository,
+    store: &ReviewStore,
+    key: &PullRequestKey,
+    repo_name: &str,
+    provider: &dyn PullRequestProvider,
+    cancel: &AtomicBool,
+    stage: &dyn Fn(OpenStage),
+) -> Result<OpenedPullRequest> {
     let number = key.number();
+    stage(OpenStage::LookingUp);
     let mut lookup = provider
         .fetch_by_number(number)
         .map_err(|e| {
@@ -652,6 +711,7 @@ pub fn fetch_for_review(
     // a pull request that is in use.
     let session = store.ensure_session(&key.review_name(), None, None)?;
 
+    stage(OpenStage::Fetching);
     let fetched = fetch_pull_request(git, key, &lookup, cancel, FETCH_TIMEOUT)?;
     lookup.info = store.upsert_pr_cache(session.id, &lookup.info)?;
     // Pruning is housekeeping: a failure must not stop the review that was just fetched.
@@ -681,11 +741,26 @@ pub fn fetch_for_review(
     })
 }
 
+/// What the indicator says about a fetch of `reference` whose thread it cannot ask (a scene,
+/// a test, a frame before the thread has said anything): at its first step that asks the
+/// host, or plainly fetching when `reference` does not parse.
+pub fn fetch_activity(reference: &str) -> Activity {
+    match reference.parse::<PullRequestRef>() {
+        Ok(parsed) => OpenStage::LookingUp.activity(&parsed),
+        Err(_) => Activity::fetching_pull_request(reference),
+    }
+}
+
 /// A pull request being opened on a background thread, for the "Open pull request" prompt of
 /// both frontends: the UI stays responsive, polls for the result, and can cancel.
 pub struct PullRequestOpening {
     reference: PullRequestRef,
     cancel: Arc<AtomicBool>,
+    /// The [`OpenStage`] the thread is at.
+    stage: Arc<AtomicU8>,
+    /// Called on each new stage and once the result is sent, so a window that draws only on
+    /// demand shows the step as it changes.
+    notify: Arc<Mutex<Option<crate::worker::WorkerNotify>>>,
     result: mpsc::Receiver<Result<OpenedPullRequest>>,
 }
 
@@ -694,37 +769,78 @@ impl PullRequestOpening {
     pub fn start(repo_path: &Path, reference: PullRequestRef, config: &AppConfig) -> Self {
         let (path, config) = (repo_path.to_path_buf(), config.clone());
         let wanted = reference.clone();
-        Self::run(reference, move |cancel| {
-            open_pull_request(&path, &wanted, &config, cancel)
+        Self::run_staged(reference, OpenStage::Preparing, move |cancel, step| {
+            open_pull_request_with(&path, &wanted, &config, cancel, step)
         })
     }
 
     /// Runs `open`, which opens `reference`, on a background thread. It is handed the flag
     /// that [`Self::cancel`] sets. For a caller that opens the pull request in its own way:
-    /// [`Self::start`] is this with [`open_pull_request`].
+    /// [`Self::start`] is [`Self::run_staged`] with [`open_pull_request`]. The opening says it
+    /// is looking the pull request up throughout.
     pub fn run(
         reference: PullRequestRef,
         open: impl FnOnce(&AtomicBool) -> Result<OpenedPullRequest> + Send + 'static,
     ) -> Self {
+        Self::run_staged(reference, OpenStage::LookingUp, move |cancel, _| {
+            open(cancel)
+        })
+    }
+
+    /// [`Self::run`] for an `open` that also says each [`OpenStage`] it comes to, starting at
+    /// `first`. A new stage wakes the caller (see [`Self::set_notify`]).
+    pub fn run_staged(
+        reference: PullRequestRef,
+        first: OpenStage,
+        open: impl FnOnce(&AtomicBool, &dyn Fn(OpenStage)) -> Result<OpenedPullRequest> + Send + 'static,
+    ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
+        let stage = Arc::new(AtomicU8::new(first as u8));
+        let notify: Arc<Mutex<Option<crate::worker::WorkerNotify>>> = Arc::default();
         let (tx, result) = mpsc::channel();
-        let thread_cancel = Arc::clone(&cancel);
+        let (thread_cancel, at, wake) =
+            (Arc::clone(&cancel), Arc::clone(&stage), Arc::clone(&notify));
         thread::Builder::new()
             .name("glintdiff-open-pr".to_string())
             .spawn(move || {
-                let _ = tx.send(open(&thread_cancel));
+                let step = |next: OpenStage| {
+                    if at.swap(next as u8, Ordering::Relaxed) != next as u8 {
+                        call(&wake);
+                    }
+                };
+                let _ = tx.send(open(&thread_cancel, &step));
+                call(&wake);
             })
             .expect("spawn the pull request thread");
         Self {
             reference,
             cancel,
+            stage,
+            notify,
             result,
+        }
+    }
+
+    /// Wakes the caller through `notify` on each new stage and once the result is there.
+    pub fn set_notify(&self, notify: crate::worker::WorkerNotify) {
+        if let Ok(mut slot) = self.notify.lock() {
+            *slot = Some(notify);
         }
     }
 
     /// The pull request being opened.
     pub fn reference(&self) -> &PullRequestRef {
         &self.reference
+    }
+
+    /// The step the opening is at.
+    pub fn stage(&self) -> OpenStage {
+        OpenStage::from_u8(self.stage.load(Ordering::Relaxed))
+    }
+
+    /// What the indicator says about this opening now.
+    pub fn activity(&self) -> Activity {
+        self.stage().activity(&self.reference)
     }
 
     /// Stops the fetch. The result that follows is the cancellation error.
@@ -742,6 +858,14 @@ impl PullRequestOpening {
                 self.reference
             )))),
         }
+    }
+}
+
+/// Calls the waker in `slot`, if one is set.
+fn call(slot: &Mutex<Option<crate::worker::WorkerNotify>>) {
+    let notify = slot.lock().ok().and_then(|guard| guard.clone());
+    if let Some(notify) = notify {
+        notify();
     }
 }
 
@@ -1175,6 +1299,49 @@ pub fn prune_stale_refs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opening_says_each_new_step_and_wakes_its_caller() {
+        use std::sync::atomic::AtomicUsize;
+        let (go, gate) = mpsc::channel::<()>();
+        let opening = PullRequestOpening::run_staged(
+            parse("acme/app#7"),
+            OpenStage::Preparing,
+            move |_, step| {
+                let _ = gate.recv();
+                step(OpenStage::LookingUp);
+                step(OpenStage::LookingUp);
+                step(OpenStage::Fetching);
+                let _ = gate.recv();
+                Err(CoreError::PullRequest("offline".to_string()))
+            },
+        );
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        opening.set_notify(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(opening.stage(), OpenStage::Preparing);
+        assert_eq!(
+            opening.activity().text(),
+            "Preparing to open pull request acme/app#7…"
+        );
+        go.send(()).unwrap();
+        let wait_for = |n: usize| {
+            let started = std::time::Instant::now();
+            while wakes.load(Ordering::SeqCst) < n {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        // Two new steps; the repeated one wakes nobody.
+        wait_for(2);
+        assert_eq!(opening.stage(), OpenStage::Fetching);
+        go.send(()).unwrap();
+        wait_for(3);
+        assert!(opening.poll().is_some_and(|outcome| outcome.is_err()));
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    }
 
     fn parse(text: &str) -> PullRequestRef {
         text.parse()

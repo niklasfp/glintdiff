@@ -4,6 +4,7 @@
 //! concurrently with `glintdiff` (TUI/CLI) and `glintdiff-mcp`.
 #![forbid(unsafe_code)]
 
+pub mod activity_ui;
 pub mod assistant_ui;
 pub mod cli;
 pub mod comments_ui;
@@ -3739,6 +3740,40 @@ pub const HOME_QUEUE_SNOOZED_SCENE: &str = "home-review-queue-snoozed";
 /// line names the key that opens the next pull request.
 pub const REVIEW_QUEUE_NEXT_SCENE: &str = "review-queue-next";
 
+/// The scene of the Review Queue with a refresh on its way that counts the rows it enriches.
+pub const HOME_QUEUE_ENRICHING_SCENE: &str = "home-review-queue-enriching";
+
+/// The scene of a review with a sync of its pull request and a thread action on GitHub on
+/// their way: the status bar names the first and counts the other.
+pub const ACTIVITY_SCENE: &str = "activity";
+
+/// [`ACTIVITY_SCENE`] with `[ui.animations] mode = "off"`: the loader stands still.
+pub const ACTIVITY_STATIC_SCENE: &str = "activity-static";
+
+/// A review with a sync and a thread action on their way, and animations off when `still`.
+fn activity_scene(s: &mut AppState, still: bool) {
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::PrAndIssues;
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.open_pr.open = false;
+    s.open_pr.fetching = None;
+    if still {
+        s.app_config.ui.animations.mode = glintdiff_core::config::AnimationMode::Off;
+    }
+    s.status_message = None;
+    s.mark_external_work_for_scene(true, false);
+    s.thread_actions
+        .start(glintdiff_core::thread_actions::PendingThreadAction {
+            thread_id: "PRRT_sample".to_string(),
+            action: glintdiff_core::thread_actions::ThreadAction::Resolve,
+        });
+}
+
 /// The start page with the made-up repositories of its scenes and the Review Queue of `scene`,
 /// or the card that turns it on for `None`. Read against the scenes' fixed clock.
 fn review_queue_scene(s: &mut AppState, scene: Option<review_queue_ui::QueueScene>) {
@@ -4588,6 +4623,9 @@ pub const SCENES: &[SceneDef] = &[
         review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
     }),
     (HOME_QUEUE_OFF_SCENE, |s| review_queue_scene(s, None)),
+    (HOME_QUEUE_ENRICHING_SCENE, |s| {
+        review_queue_scene(s, Some(review_queue_ui::QueueScene::Enriching));
+    }),
     (HOME_QUEUE_EMPTY_SCENE, |s| {
         review_queue_scene(s, Some(review_queue_ui::QueueScene::Empty));
     }),
@@ -4826,6 +4864,8 @@ pub const SCENES: &[SceneDef] = &[
             s.select_file(&path);
         }
     }),
+    (ACTIVITY_SCENE, |s| activity_scene(s, false)),
+    (ACTIVITY_STATIC_SCENE, |s| activity_scene(s, true)),
     // The "Open pull request" prompt: typed, fetching, and with the reason a fetch failed.
     ("open-pr", |s| {
         s.open_pull_request_prompt();

@@ -29,11 +29,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
+use crate::activity::{Activity, ActivityKind};
 use crate::comment_time::Clock;
 use crate::error::Result;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::review_queue::query::{HostSearch, SortKey, Source, Tri, ViewQuery};
-use crate::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
+use crate::review_queue::run::{LocalRequest, QueueEvent, QueueRequest, QueueStep};
 use crate::review_queue::snooze::{Snooze, SnoozeChanges, SnoozeUntil, Snoozes, same_pull_request};
 use crate::review_queue::{
     CiRollup, Involvement, Known, LocalFacts, QueueItem, QueueItemKey, QueueRow, ThreadCount,
@@ -231,6 +232,8 @@ struct InFlight {
     requested_at: DateTime<Utc>,
     /// The hosts it said it asks, once it said.
     hosts: Option<Vec<String>>,
+    /// The host and step it said it is at last.
+    step: Option<(String, QueueStep)>,
     involvement: bool,
     searches: Vec<(String, HostSearch)>,
 }
@@ -352,6 +355,7 @@ impl ReviewQueue {
             seq: self.seq,
             requested_at: now,
             hosts: None,
+            step: None,
             involvement,
             searches: searches.clone(),
         });
@@ -521,6 +525,11 @@ impl ReviewQueue {
             QueueEvent::Hosts { hosts } => {
                 run.hosts = Some(hosts);
                 false
+            }
+            QueueEvent::Progress { host, step } => {
+                let changed = run.step.as_ref() != Some(&(host.clone(), step));
+                run.step = Some((host, step));
+                changed
             }
             QueueEvent::Viewer { host, login } => {
                 self.account(&host, Some(&login));
@@ -1017,6 +1026,31 @@ impl ReviewQueue {
             .collect()
     }
 
+    /// What the network run on its way is doing, for the indicator of both apps: finding the
+    /// accounts (which can run `gh`), then per host the login, the listings, the local join,
+    /// and the enrichment counted in rows. `None` when no network run is on its way; a local
+    /// run asks no host and has none.
+    pub fn activity(&self) -> Option<Activity> {
+        let run = self.inflight.as_ref()?;
+        let kind = ActivityKind::ReviewQueue;
+        Some(match &run.step {
+            None => Activity::new(kind, "Finding GitHub accounts"),
+            Some((host, QueueStep::Viewer)) => {
+                Activity::new(kind, format!("Checking the login for {host}"))
+            }
+            Some((host, QueueStep::Listing)) => {
+                Activity::new(kind, format!("Listing pull requests on {host}"))
+            }
+            Some((_, QueueStep::Joining)) => {
+                Activity::new(kind, "Matching pull requests with local clones")
+            }
+            Some((host, QueueStep::Enriching { done, total })) => {
+                Activity::new(kind, format!("Fetching checks and threads on {host}"))
+                    .with_progress(*done, *total)
+            }
+        })
+    }
+
     /// One line about how fresh `view` is: `updated 4m ago`, `refreshing…`, or why the last
     /// refresh failed and how old the rows shown are. With more than one account each part
     /// names its host.
@@ -1285,6 +1319,59 @@ mod tests {
 
     fn numbers(rows: &[VisibleRow<'_>]) -> Vec<u64> {
         rows.iter().map(|row| row.row.item.key.number).collect()
+    }
+
+    #[test]
+    fn the_activity_follows_the_run_and_ends_with_it_or_its_cancellation() {
+        let involvement = view("review-requested:@me");
+        let mut queue = ReviewQueue::default();
+        assert_eq!(queue.activity(), None);
+        let request = queue
+            .refresh_request(&involvement, at(0), FRESH, false)
+            .unwrap();
+        assert_eq!(
+            queue.activity().map(|a| a.text()).as_deref(),
+            Some("Finding GitHub accounts…")
+        );
+        let progress = |step| QueueEvent::Progress {
+            host: "github.com".to_string(),
+            step,
+        };
+        assert!(queue.apply(request.seq, progress(QueueStep::Listing), at(0)));
+        assert_eq!(
+            queue.activity().map(|a| a.text()).as_deref(),
+            Some("Listing pull requests on github.com…")
+        );
+        // The same step again changes nothing a frontend draws.
+        assert!(!queue.apply(request.seq, progress(QueueStep::Listing), at(0)));
+        let enriching = QueueStep::Enriching {
+            done: 20,
+            total: 45,
+        };
+        assert!(queue.apply(request.seq, progress(enriching), at(0)));
+        let activity = queue.activity().unwrap();
+        assert_eq!(activity.kind, ActivityKind::ReviewQueue);
+        assert_eq!(
+            activity.text(),
+            "Fetching checks and threads on github.com 20/45"
+        );
+        // An older run's progress is dropped.
+        assert!(!queue.apply(request.seq - 1, progress(QueueStep::Viewer), at(0)));
+        queue.apply(request.seq, QueueEvent::Finished, at(0));
+        assert_eq!(queue.activity(), None);
+
+        // A run dropped before it finished leaves nothing on screen.
+        let forced = queue
+            .refresh_request(&involvement, at(0), FRESH, true)
+            .unwrap();
+        queue.apply(forced.seq, progress(QueueStep::Viewer), at(0));
+        assert!(queue.activity().is_some());
+        queue.cancel_refresh();
+        assert_eq!(queue.activity(), None);
+
+        // A local run asks no host and shows nothing.
+        let _ = queue.local_request();
+        assert_eq!(queue.activity(), None);
     }
 
     #[test]
