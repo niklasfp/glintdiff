@@ -13,8 +13,10 @@
 //! GlintDiff's inline configuration, under a name made new for every launch, so no other
 //! configuration can have rules for it. Its block starts with `"*": "deny"` and holds no rule
 //! that asks, so no permission request arises that anything (a client, a plugin) could answer.
-//! The caller selects the agent for the session and refuses the question when opencode does
-//! not offer it ([`not_offered`]).
+//! GlintDiff's MCP server is handed over under a name made new for every launch as well
+//! ([`OwnedAgent::server`]), so no server of the reviewer's gives a tool the name of one the
+//! block allows. The caller selects the agent for the session and refuses the question when
+//! opencode does not offer it ([`not_offered`]).
 //!
 //! What this does not reach: a managed configuration of the machine (it is merged after
 //! GlintDiff's), and plugins the reviewer installed, which opencode loads and runs as the
@@ -38,12 +40,17 @@ pub(crate) const PROGRAMS: &[&str] = &["opencode", "opencode-ai"];
 /// what GlintDiff sets; not every version reads all of them. `OPENCODE_CONFIG_PROJECT_DISABLE`
 /// is read before `OPENCODE_DISABLE_PROJECT_CONFIG` (opencode 2.4.3), so a value of the
 /// reviewer's there would let the project files of a directory above the session back in.
+///
+/// `OPENCODE_FLAGS` turns experimental features on, and `OPENCODE_TEST_HOME` takes the home
+/// directory, and with it the global configuration, from elsewhere.
 pub(crate) const OVERRIDING_VARIABLES: &[&str] = &[
     "OPENCODE_PERMISSION",
     "OPENCODE_CONFIG",
     "OPENCODE_CONFIG_DIR",
     "OPENCODE_AUTO_SHARE",
     "OPENCODE_CONFIG_PROJECT_DISABLE",
+    "OPENCODE_FLAGS",
+    "OPENCODE_TEST_HOME",
 ];
 
 /// The variable opencode reads its inline configuration from.
@@ -59,6 +66,10 @@ pub(crate) const DISABLE_PROJECT_CONFIG: &str = "OPENCODE_DISABLE_PROJECT_CONFIG
 /// are not affected. opencode 2.4.3 does not read it.
 pub(crate) const PURE: &str = "OPENCODE_PURE";
 
+/// The variable that keeps opencode from Claude Code's instructions and skills (`CLAUDE.md`,
+/// `~/.claude/skills`), which it otherwise reads.
+pub(crate) const DISABLE_CLAUDE_CODE: &str = "OPENCODE_DISABLE_CLAUDE_CODE";
+
 /// opencode's built-in agents that take part in a session, which get the session's block too.
 const BUILT_IN_AGENTS: &[&str] = &["build", "plan", "general", "explore"];
 
@@ -67,29 +78,52 @@ const HIDDEN_AGENTS: &[&str] = &["compaction", "title", "summary"];
 
 /// An agent defined only in the configuration GlintDiff hands opencode, under a name no other
 /// configuration can know: a prefix of the caller's and 64 random bits, new for every launch.
+///
+/// GlintDiff's MCP server gets such a name too ([`OwnedAgent::server`]). opencode names an MCP
+/// tool `<server>_<tool>`, every character other than a letter, digit, `_` or `-` made `_`, and
+/// keeps one tool per name: a server of the reviewer's called `glintdiff_get` (or
+/// `glintdiff.get`) with a tool `file_diff` would otherwise give `glintdiff_get_file_diff`, a
+/// name the agent's block allows and a call that reads as GlintDiff's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OwnedAgent {
     name: String,
+    server: String,
 }
 
 impl OwnedAgent {
     /// A new agent whose name starts with `prefix` (`glintdiff-ask` gives
-    /// `glintdiff-ask-3f09c1d2a4b5e6f7`).
+    /// `glintdiff-ask-3f09c1d2a4b5e6f7`), and a new name for GlintDiff's MCP server
+    /// (`glintdiff-9a0b1c2d3e4f5a6b`).
     pub(crate) fn new(prefix: &str) -> Self {
-        let random = random_name();
         Self {
-            name: format!("{prefix}-{}", &random[..16]),
+            name: format!("{prefix}-{}", &random_name()[..16]),
+            server: format!("glintdiff-{}", &random_name()[..16]),
         }
     }
 
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
+
+    /// The name GlintDiff's MCP server is handed to opencode under, made only of characters
+    /// opencode keeps in a tool's name.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The tool of [`OwnedAgent::server`] that `label`, a call's name or title as opencode
+    /// gives it (`<server>_<tool>`), is a call of, if it is one and nothing else.
+    pub(crate) fn server_tool<'a>(&self, label: &'a str) -> Option<&'a str> {
+        label
+            .strip_prefix(self.server.as_str())?
+            .strip_prefix('_')
+            .filter(|tool| !tool.is_empty())
+    }
 }
 
 /// A permission block that allows the tools of `server` named in `tools` and nothing else:
 /// `"*": "deny"` first, sub-agents (`task`) denied by name, and every allowed tool named in
-/// full, so a server whose name only starts with `server` (`glintdiff_extra`) gains nothing.
+/// full, so a server whose name only starts with `server` gains nothing.
 pub(crate) fn only_tools_of(server: &str, tools: &[&str]) -> Value {
     let mut block = Map::new();
     block.insert("*".to_string(), json!("deny"));
@@ -203,6 +237,7 @@ pub(crate) fn environment(
         ),
         (DISABLE_PROJECT_CONFIG.to_string(), "1".to_string()),
         (PURE.to_string(), "1".to_string()),
+        (DISABLE_CLAUDE_CODE.to_string(), "1".to_string()),
     ]
 }
 
@@ -272,6 +307,39 @@ mod tests {
             let random = name.strip_prefix("glintdiff-ask-").unwrap();
             assert_eq!(random.len(), 16, "{name}");
             assert!(random.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_mcp_server_gets_a_new_name_that_opencode_keeps_as_it_is() {
+        let agents: Vec<OwnedAgent> = (0..32).map(|_| OwnedAgent::new("glintdiff-ask")).collect();
+        let servers: std::collections::HashSet<&str> =
+            agents.iter().map(OwnedAgent::server).collect();
+        assert_eq!(servers.len(), 32);
+        for agent in &agents {
+            let server = agent.server();
+            let random = server.strip_prefix("glintdiff-").unwrap();
+            assert_eq!(random.len(), 16, "{server}");
+            assert!(random.chars().all(|c| c.is_ascii_hexdigit()), "{server}");
+            assert_ne!(server, agent.name());
+        }
+
+        let agent = &agents[0];
+        let server = agent.server();
+        assert_eq!(
+            agent.server_tool(&format!("{server}_read_file")),
+            Some("read_file")
+        );
+        for label in [
+            "glintdiff_read_file".to_string(),
+            "glintdiff-read_file".to_string(),
+            format!("{server}_"),
+            format!("{server}read_file"),
+            format!("x{server}_read_file"),
+            format!("{}_read_file", agents[1].server()),
+            server.to_string(),
+        ] {
+            assert_eq!(agent.server_tool(&label), None, "{label}");
         }
     }
 
@@ -373,9 +441,16 @@ mod tests {
             &block(),
         );
         let keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
-        assert_eq!(keys, [CONFIG_CONTENT, DISABLE_PROJECT_CONFIG, PURE]);
-        assert_eq!(env[1].1, "1");
-        assert_eq!(env[2].1, "1");
+        assert_eq!(
+            keys,
+            [
+                CONFIG_CONTENT,
+                DISABLE_PROJECT_CONFIG,
+                PURE,
+                DISABLE_CLAUDE_CODE
+            ]
+        );
+        assert!(env[1..].iter().all(|(_, value)| value == "1"));
         let config: Value = serde_json::from_str(&env[0].1).unwrap();
         assert_eq!(config["model"], "x/y");
         assert_eq!(config["default_agent"], agent.name());
