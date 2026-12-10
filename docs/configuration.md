@@ -311,7 +311,7 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 | macOS, Linux | `$XDG_STATE_HOME/glintdiff/code_mode_trust.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/code_mode_trust.json` |
 | Windows | `%LOCALAPPDATA%\glintdiff\code_mode_trust.json` |
 
-`GLINTDIFF_CONFIG` does not move it. It is versioned and written atomically with owner-only permissions on Unix; a file that is missing, damaged, too large or written by another version trusts nothing. Deleting it, or an entry in it, means you are asked again.
+`GLINTDIFF_CONFIG` does not move it. It is versioned and written atomically with owner-only permissions on Unix; a file that is missing, damaged, too large or written by another version trusts nothing. Deleting it, or an entry in it, means you are asked again. Trust belongs to the folder's path, not to the repository: a worktree whose folder is moved or renamed is no longer trusted, and you are asked again there. The file is read, and written when you trust a worktree, on a thread of its own, never while a window or the terminal waits for it.
 
 ## The mouse in the terminal UI
 
