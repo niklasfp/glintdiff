@@ -61,6 +61,15 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let enabled = s.app_config.assistant.is_enabled();
     let ctx = s.assistant_context();
     let mut stack = col().key("assistant-body").w_full().gap(8.0);
+    if s.is_read_only_browse() {
+        stack = stack.child(
+            text(glintdiff_core::refs::BROWSE_AI_NOTE)
+                .key("assistant-browse-note")
+                .w_full()
+                .font(theme.small(kit))
+                .color(theme.warn),
+        );
+    }
 
     // Quick actions for what is currently focused, two per row so they fit a narrow drawer.
     let mut actions = col().key("assistant-quick-actions").w_full().gap(6.0);

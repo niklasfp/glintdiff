@@ -308,10 +308,9 @@ pub const AHEAD_BEHIND_CAP: u32 = 999;
 /// How many refs one ahead/behind answer counts. The frontend asks for rows in view first.
 pub const AHEAD_BEHIND_BATCH: usize = 16;
 
-/// How many commits of the shared history a count may collect. Every common commit is an
-/// ancestor of a merge base; a repository whose shared history is larger gets no count for
-/// that row instead of a walk that has no bound. The base's own unique history is never walked.
-pub const AHEAD_BEHIND_COMMON_LIMIT: usize = 20_000;
+/// How many commits one ahead/behind walk may pop. A walk that runs out shows a side that
+/// reached the cap as `999+` and an unfinished side that did not as `n/a`.
+pub const AHEAD_BEHIND_POP_BUDGET: usize = 10_000;
 
 /// A branch whose tip is at least this many days old is marked stale.
 pub const STALE_AFTER_DAYS: i64 = 90;
@@ -348,37 +347,54 @@ pub struct AheadBehind {
     pub behind: u32,
     pub ahead_capped: bool,
     pub behind_capped: bool,
+    /// The walk ran out before this side was known, and its count did not reach the cap.
+    pub ahead_unknown: bool,
+    pub behind_unknown: bool,
 }
 
 impl AheadBehind {
-    /// `↑2 ↓1`, `same`, or `↑999+`, for a pane that has little room.
+    /// `↑2 ↓1`, `same`, `↑999+`, or `↑n/a`, for a pane that has little room.
     pub fn label_compact(self) -> String {
-        if self.ahead == 0 && self.behind == 0 {
+        if self.ahead_unknown && self.behind_unknown {
+            return "n/a".to_string();
+        }
+        if self.ahead == 0 && self.behind == 0 && !self.ahead_unknown && !self.behind_unknown {
             return "same".to_string();
         }
         let mut parts = Vec::new();
-        if self.ahead > 0 {
+        if self.ahead_unknown {
+            parts.push("↑n/a".to_string());
+        } else if self.ahead > 0 {
             parts.push(format!("↑{}", count_text(self.ahead, self.ahead_capped)));
         }
-        if self.behind > 0 {
+        if self.behind_unknown {
+            parts.push("↓n/a".to_string());
+        } else if self.behind > 0 {
             parts.push(format!("↓{}", count_text(self.behind, self.behind_capped)));
         }
         parts.join(" ")
     }
 
-    /// `2 ahead · 1 behind`, `up to date`, or `999+ behind` for a walk that hit the cap.
+    /// `2 ahead · 1 behind`, `up to date`, `999+ behind`, or `n/a`.
     pub fn label(self) -> String {
-        if self.ahead == 0 && self.behind == 0 {
+        if self.ahead_unknown && self.behind_unknown {
+            return "n/a".to_string();
+        }
+        if self.ahead == 0 && self.behind == 0 && !self.ahead_unknown && !self.behind_unknown {
             return "up to date".to_string();
         }
         let mut parts = Vec::new();
-        if self.ahead > 0 {
+        if self.ahead_unknown {
+            parts.push("n/a ahead".to_string());
+        } else if self.ahead > 0 {
             parts.push(format!(
                 "{} ahead",
                 count_text(self.ahead, self.ahead_capped)
             ));
         }
-        if self.behind > 0 {
+        if self.behind_unknown {
+            parts.push("n/a behind".to_string());
+        } else if self.behind > 0 {
             parts.push(format!(
                 "{} behind",
                 count_text(self.behind, self.behind_capped)
@@ -743,14 +759,15 @@ pub fn age_text(seconds: i64) -> String {
 }
 
 /// Counts how far each tip is from `base`, ahead and behind, both bounded at
-/// [`AHEAD_BEHIND_CAP`]. The counts are exact below the cap: the walk stops at the merge
-/// bases, so only the commits on one side are ever counted.
+/// [`AHEAD_BEHIND_CAP`], with one two-colour walk per row that scales with the divergence, not
+/// with the shared history.
 pub fn ahead_behind(
     git: &GitRepository,
     base: &str,
     tips: &[AheadBehindTip],
 ) -> crate::Result<Vec<(String, AheadBehind)>> {
-    ahead_behind_capped(git, base, tips, AHEAD_BEHIND_CAP)
+    ahead_behind_with_budget(git, base, tips, AHEAD_BEHIND_CAP, AHEAD_BEHIND_POP_BUDGET)
+        .map(|(counts, _)| counts)
 }
 
 /// [`ahead_behind`] with an explicit cap, for a test of the cut count.
@@ -761,107 +778,273 @@ pub fn ahead_behind_capped(
     tips: &[AheadBehindTip],
     cap: u32,
 ) -> crate::Result<Vec<(String, AheadBehind)>> {
+    ahead_behind_with_budget(git, base, tips, cap, AHEAD_BEHIND_POP_BUDGET)
+        .map(|(counts, _)| counts)
+}
+
+/// [`ahead_behind`] with an explicit cap and pop budget, and the pops the walk made, for the
+/// tests that prove the bound.
+#[doc(hidden)]
+pub fn ahead_behind_with_budget(
+    git: &GitRepository,
+    base: &str,
+    tips: &[AheadBehindTip],
+    cap: u32,
+    budget: usize,
+) -> crate::Result<(Vec<(String, AheadBehind)>, usize)> {
     let mut repo = git.local_repo();
     repo.object_cache_size_if_unset(4 * 1024 * 1024);
     if tips.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let base_id = git
         .resolve_commit(base)
         .and_then(|oid| oid.parse::<gix::ObjectId>().ok())
         .ok_or_else(|| crate::error::CoreError::InvalidRef(base.to_string()))?;
+    let cache = repo.commit_graph_if_enabled().ok().flatten();
+    let use_generations = cache
+        .as_ref()
+        .is_some_and(|graph| graph.generation_numbers_available());
 
     let mut counts = Vec::with_capacity(tips.len());
+    let mut pops = 0;
     for tip in tips {
         let Some(tip_id) = tip.oid.parse::<gix::ObjectId>().ok() else {
             continue;
         };
-        let count = if tip_id == base_id {
-            AheadBehind::default()
+        let (count, made) = if tip_id == base_id {
+            (AheadBehind::default(), 0)
         } else {
-            let Ok(bases) = repo.merge_bases_many(tip_id, &[base_id]) else {
-                // A walk that cannot find the common history gives no count rather than a
-                // guessed one.
-                continue;
-            };
-            let bases: Vec<gix::ObjectId> = bases.into_iter().map(|id| id.detach()).collect();
-            // Every common commit is an ancestor of a merge base. The set is collected once,
-            // bounded: a repository whose shared history is larger than the bound gets no
-            // count instead of a walk that never ends. The base's unique history is never
-            // walked.
-            let Some(common) = collect_ancestors(&repo, &bases, AHEAD_BEHIND_COMMON_LIMIT) else {
-                continue;
-            };
-            let (ahead, ahead_capped) = count_unique(&repo, tip_id, &common, cap);
-            let (behind, behind_capped) = count_unique(&repo, base_id, &common, cap);
-            AheadBehind {
-                ahead,
-                behind,
-                ahead_capped,
-                behind_capped,
-            }
+            two_colour_count(
+                &repo,
+                cache.as_ref(),
+                use_generations,
+                tip_id,
+                base_id,
+                cap,
+                budget,
+            )
         };
+        pops += made;
         counts.push((tip.key.clone(), count));
     }
-    Ok(counts)
+    Ok((counts, pops))
 }
 
-/// Commits reachable from `start` and from none of `common`, up to `cap`.
-fn count_unique(
+/// The colours a commit carries: reachable from the tip (`LEFT`), the base (`RIGHT`), or both.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Paint {
+    colours: u8,
+}
+
+const LEFT: u8 = 1 << 0;
+const RIGHT: u8 = 1 << 1;
+
+/// Generation first when it exists, else committer time. Higher values pop first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalkOrder {
+    generation: u32,
+    time: i64,
+    /// Earlier enqueued first on a tie, so equal commit times still visit children before
+    /// parents.
+    sequence: u64,
+}
+
+impl Ord for WalkOrder {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.generation
+            .cmp(&other.generation)
+            .then(self.time.cmp(&other.time))
+            .then(other.sequence.cmp(&self.sequence))
+    }
+}
+
+impl PartialOrd for WalkOrder {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn order_of(
+    commit: &gix::revwalk::graph::Commit<Paint>,
+    use_generations: bool,
+    sequence: u64,
+) -> WalkOrder {
+    WalkOrder {
+        generation: if use_generations {
+            commit.generation.unwrap_or(0)
+        } else {
+            0
+        },
+        time: commit.commit_time,
+        sequence,
+    }
+}
+
+/// One two-colour walk, like `ahead_behind` in Git's `commit-reach.c`: seed the tip LEFT and
+/// the base RIGHT, paint parents with their child's colours, and count a commit popped with
+/// exactly one colour for that side. Common ancestry is painted with both colours and not
+/// counted, so the walk ends at the common frontier and scales with the divergence.
+fn two_colour_count(
     repo: &gix::Repository,
-    start: gix::ObjectId,
-    common: &std::collections::HashSet<gix::ObjectId>,
+    cache: Option<&gix::commitgraph::Graph>,
+    use_generations: bool,
+    tip: gix::ObjectId,
+    base: gix::ObjectId,
     cap: u32,
-) -> (u32, bool) {
-    let mut seen = std::collections::HashSet::new();
-    let mut stack = vec![start];
-    let mut count = 0u32;
-    while let Some(id) = stack.pop() {
-        if common.contains(&id) {
-            // Every commit reachable from a merge base is on both sides.
-            continue;
+    budget: usize,
+) -> (AheadBehind, usize) {
+    let mut graph = repo.revision_graph::<gix::revwalk::graph::Commit<Paint>>(cache);
+    let mut queue = gix::revwalk::PriorityQueue::<WalkOrder, gix::ObjectId>::new();
+    // The queued commits that carry exactly one colour. When it is empty, every queued commit
+    // carries both and the rest is common ancestry that need not be walked.
+    let mut single_queued = std::collections::HashSet::new();
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    let mut ahead_capped = false;
+    let mut behind_capped = false;
+    let mut pops = 0usize;
+    let mut stopped = false;
+    // Without generations, an inverted parent time is the one sign of clock skew. Five of them
+    // stop the walk with an unfinished side rather than trust a walk that can no longer be
+    // ordered; the pop budget is the hard bound.
+    let mut skew_slop = 5;
+    let mut sequence = 0u64;
+
+    for (id, colour) in [(tip, LEFT), (base, RIGHT)] {
+        enqueue(
+            &mut graph,
+            &mut queue,
+            &mut single_queued,
+            id,
+            colour,
+            use_generations,
+            &mut sequence,
+        );
+    }
+
+    while !single_queued.is_empty() {
+        if pops >= budget {
+            stopped = true;
+            break;
         }
-        if !seen.insert(id) {
-            continue;
-        }
-        count += 1;
-        if count > cap {
-            return (cap, true);
-        }
-        let Ok(commit) = repo.find_commit(id) else {
+        let Some((_, id)) = queue.pop() else {
+            break;
+        };
+        pops += 1;
+        let Ok(Some(commit)) = graph.get_or_insert_full_commit(id, |_| {}) else {
             continue;
         };
-        for parent in commit.parent_ids() {
-            stack.push(parent.detach());
+        let colours = commit.data.colours;
+        let time = commit.commit_time;
+        let parents = commit.parents.clone();
+        if colours == LEFT | RIGHT {
+            // Common. Its parents are common too; paint them both so a unique path that
+            // reaches one of them does not count it, but only until no single-colour commit
+            // is queued.
+            for parent in parents {
+                enqueue(
+                    &mut graph,
+                    &mut queue,
+                    &mut single_queued,
+                    parent,
+                    LEFT | RIGHT,
+                    use_generations,
+                    &mut sequence,
+                );
+            }
+            continue;
+        }
+        if colours != LEFT && colours != RIGHT {
+            continue;
+        }
+        single_queued.remove(&id);
+        if colours == LEFT {
+            if !ahead_capped {
+                ahead += 1;
+                if ahead >= cap {
+                    ahead_capped = true;
+                }
+            }
+        } else if !behind_capped {
+            behind += 1;
+            if behind >= cap {
+                behind_capped = true;
+            }
+        }
+        if ahead_capped && behind_capped {
+            break;
+        }
+        for parent in parents {
+            if !use_generations
+                && let Ok(Some(parent_commit)) = graph.get_or_insert_full_commit(parent, |_| {})
+                && parent_commit.commit_time > time
+            {
+                skew_slop -= 1;
+                if skew_slop == 0 {
+                    stopped = true;
+                    break;
+                }
+            }
+            enqueue(
+                &mut graph,
+                &mut queue,
+                &mut single_queued,
+                parent,
+                colours,
+                use_generations,
+                &mut sequence,
+            );
+        }
+        if stopped {
+            break;
         }
     }
-    (count, false)
+
+    let mut count = AheadBehind {
+        ahead,
+        behind,
+        ahead_capped,
+        behind_capped,
+        ahead_unknown: false,
+        behind_unknown: false,
+    };
+    if stopped {
+        count.ahead_unknown = !ahead_capped && ahead < cap;
+        count.behind_unknown = !behind_capped && behind < cap;
+    }
+    (count, pops)
 }
 
-/// The commits reachable from `tips`, or `None` when that is more than `limit`. The bound is
-/// what keeps a count on a repository with centuries of shared history finite.
-fn collect_ancestors(
-    repo: &gix::Repository,
-    tips: &[gix::ObjectId],
-    limit: usize,
-) -> Option<std::collections::HashSet<gix::ObjectId>> {
-    let mut seen = std::collections::HashSet::new();
-    let mut stack: Vec<gix::ObjectId> = tips.to_vec();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        if seen.len() > limit {
-            return None;
-        }
-        let Ok(commit) = repo.find_commit(id) else {
-            continue;
-        };
-        for parent in commit.parent_ids() {
-            stack.push(parent.detach());
-        }
+#[allow(clippy::too_many_arguments)]
+fn enqueue(
+    graph: &mut gix::revwalk::Graph<'_, '_, gix::revwalk::graph::Commit<Paint>>,
+    queue: &mut gix::revwalk::PriorityQueue<WalkOrder, gix::ObjectId>,
+    single_queued: &mut std::collections::HashSet<gix::ObjectId>,
+    id: gix::ObjectId,
+    colour: u8,
+    use_generations: bool,
+    sequence: &mut u64,
+) {
+    let old = graph
+        .get(&id)
+        .map(|commit| commit.data.colours)
+        .unwrap_or(0);
+    if old & colour == colour {
+        return;
     }
-    Some(seen)
+    let Ok(Some(commit)) = graph.get_or_insert_full_commit(id, |commit| {
+        commit.data.colours |= colour;
+    }) else {
+        return;
+    };
+    if commit.data.colours == LEFT | RIGHT {
+        single_queued.remove(&id);
+    } else {
+        single_queued.insert(id);
+    }
+    *sequence += 1;
+    queue.insert(order_of(commit, use_generations, *sequence), id);
 }
 
 /// A ref the repository is browsed at, in Repo View: a branch, tag or commit read from the
@@ -912,8 +1095,13 @@ impl BrowseRef {
 /// What the banner says after the ref: one step back to the working tree.
 pub const BROWSE_RETURN_HINT: &str = "Esc returns to the working tree";
 
-/// The one place that says a Repo View at a ref is not the checked-out working tree, so the
-/// features that would write into it (Code Mode, the editor, comments) can refuse it.
+/// The AI tab says this while Repo View browses a ref: the assistant reads the review, not the
+/// browsed commit.
+pub const BROWSE_AI_NOTE: &str = "The assistant reads the review, not the browsed ref.";
+
+/// Whether Repo View is at a ref that is not the checked-out working tree, so features that
+/// would write into the tree can refuse it. Code Mode, when it lands, wires its own refusal to
+/// this same predicate; nothing here starts or stops an agent.
 pub fn is_read_only_browse(browse: Option<&BrowseRef>) -> bool {
     browse.is_some()
 }
@@ -1184,6 +1372,11 @@ mod tests {
     use crate::{DiffTarget, ReviewWorkspace};
 
     fn run_git(dir: &Path, args: &[&str]) {
+        // Distinct, increasing dates: without a commit-graph the count orders by committer
+        // time, and equal seconds are the clock skew Git's own walk cannot see through.
+        static NEXT_DATE: std::sync::atomic::AtomicI64 =
+            std::sync::atomic::AtomicI64::new(1_700_000_000);
+        let date = NEXT_DATE.fetch_add(60, std::sync::atomic::Ordering::Relaxed);
         let out = Command::new("git")
             .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
@@ -1192,6 +1385,8 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "tester@example.com")
             .env("GIT_COMMITTER_NAME", "Tester")
             .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .env("GIT_AUTHOR_DATE", format!("{date} +0000"))
+            .env("GIT_COMMITTER_DATE", format!("{date} +0000"))
             .output()
             .expect("git");
         assert!(
@@ -1810,6 +2005,7 @@ mod tests {
                 behind: 0,
                 ahead_capped: true,
                 behind_capped: false,
+                ..AheadBehind::default()
             }
         );
         let full = ahead_behind(
@@ -1827,22 +2023,246 @@ mod tests {
             behind: 0,
             ahead_capped: true,
             behind_capped: false,
+            ..AheadBehind::default()
         };
         assert_eq!(count.label(), "999+ ahead");
     }
 
+    fn fast_import(dir: &Path, script: &str) {
+        use std::io::Write;
+        let mut child = Command::new("git")
+            .args(["fast-import"])
+            .current_dir(dir)
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("git fast-import");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git fast-import failed: {}\nscript tail: {}",
+            String::from_utf8_lossy(&out.stderr),
+            &script[script.len().saturating_sub(600)..]
+        );
+    }
+
+    /// A main branch with `shared` commits, a branch 5 ahead and 5 behind that merged main,
+    /// and an `old` branch 3 behind. All by fast-import, so 50,000 commits stay quick.
+    fn large_history_repo(shared: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "--quiet", "-b", "main"]);
+        let mut script = String::new();
+        let mark = |n: usize| n;
+        let base_time = 1_600_000_000i64;
+        for i in 1..=shared {
+            script.push_str(&format!(
+                "commit refs/heads/main\nmark :{}\ncommitter Tester <tester@example.com> {} +0000\ndata {}\nmain {}\n\n",
+                mark(i),
+                base_time + i as i64,
+                format!("main {i}\n").len(),
+                i
+            ));
+        }
+        let fork = shared.saturating_sub(10);
+        let merge_at = shared.saturating_sub(5);
+        // Four branch commits and the merge: five ahead of `main` at `merge_at`.
+        let mut next = shared + 1;
+        for n in 0..4 {
+            let from = if n == 0 {
+                format!("from :{fork}\n")
+            } else {
+                String::new()
+            };
+            script.push_str(&format!(
+                "commit refs/heads/merged\nmark :{}\ncommitter Tester <tester@example.com> {} +0000\ndata {}\nmerged {n}\n{from}\n",
+                mark(next),
+                base_time + shared as i64 + n as i64 + 1,
+                format!("merged {n}\n").len(),
+            ));
+            next += 1;
+        }
+        script.push_str(&format!(
+            "reset refs/heads/merge-point\nfrom :{}\n\ncommit refs/heads/merged\nmark :{}\ncommitter Tester <tester@example.com> {} +0000\ndata {}\nmerge main\nfrom :{}\nmerge refs/heads/merge-point\n\nreset refs/heads/merge-point\n\n",
+            merge_at,
+            mark(next),
+            base_time + shared as i64 + 10,
+            "merge main\n".len(),
+            next - 1,
+        ));
+        script.push_str(&format!(
+            "reset refs/heads/old\nfrom :{}\n\n",
+            shared.saturating_sub(3)
+        ));
+        script.push_str("done\n");
+        fast_import(&repo, &script);
+        (root, repo)
+    }
+
     #[test]
-    fn the_shared_history_collection_is_bounded() {
+    fn a_budget_that_runs_out_marks_only_what_it_knows() {
         let (root, _other) = scratch_repo();
         let repo_dir = root.path().join("repo");
-        for n in 0..3 {
-            commit_file(&repo_dir, "bounded.txt", &format!("{n}\n"), "more");
+        run_git(&repo_dir, &["checkout", "-b", "budget"]);
+        for n in 0..4 {
+            commit_file(&repo_dir, "budget.txt", &format!("{n}\n"), "budget");
         }
+        let tip = git_out(&repo_dir, &["rev-parse", "HEAD"]);
         let git = GitRepository::discover(&repo_dir).unwrap();
-        let repo = git.local_repo();
-        let tip = repo.head_id().unwrap().detach();
-        assert!(collect_ancestors(&repo, &[tip], 2).is_none());
-        assert_eq!(collect_ancestors(&repo, &[tip], 100).unwrap().len(), 4);
+        let (counts, pops) = ahead_behind_with_budget(
+            &git,
+            "main",
+            &[AheadBehindTip {
+                key: "refs/heads/budget".to_string(),
+                oid: tip,
+            }],
+            2,
+            2,
+        )
+        .unwrap();
+        assert_eq!(pops, 2, "the budget is taken");
+        let count = counts[0].1;
+        assert!(count.ahead_capped && count.ahead == 2, "{count:?}");
+        assert!(count.behind_unknown, "{count:?}");
+        assert!(count.label().contains("2+ ahead"), "{}", count.label());
+
+        let (counts, _) = ahead_behind_with_budget(
+            &git,
+            "main",
+            &[AheadBehindTip {
+                key: "refs/heads/budget".to_string(),
+                oid: git_out(&repo_dir, &["rev-parse", "HEAD"]),
+            }],
+            999,
+            0,
+        )
+        .unwrap();
+        assert!(counts[0].1.ahead_unknown && counts[0].1.behind_unknown);
+        assert_eq!(counts[0].1.label(), "n/a");
+    }
+
+    #[test]
+    fn large_histories_count_exactly_with_and_without_a_commit_graph_within_the_budget() {
+        let (_root, repo_dir) = large_history_repo(50_000);
+        let git = GitRepository::discover(&repo_dir).unwrap();
+        for with_graph in [true, false] {
+            if with_graph {
+                run_git(&repo_dir, &["commit-graph", "write", "--reachable"]);
+            } else {
+                let _ = std::fs::remove_file(repo_dir.join(".git/objects/info/commit-graph"));
+            }
+            for (name, expected) in [("merged", (5u32, 5u32)), ("old", (0, 3))] {
+                let tip = git_out(&repo_dir, &["rev-parse", name]);
+                let (counts, pops) = ahead_behind_with_budget(
+                    &git,
+                    "main",
+                    &[AheadBehindTip {
+                        key: format!("refs/heads/{name}"),
+                        oid: tip,
+                    }],
+                    AHEAD_BEHIND_CAP,
+                    AHEAD_BEHIND_POP_BUDGET,
+                )
+                .unwrap();
+                assert_eq!(
+                    (counts[0].1.ahead, counts[0].1.behind),
+                    expected,
+                    "{name} with commit-graph={with_graph}"
+                );
+                let expected = rev_list_counts(&repo_dir, name, "main");
+                assert_eq!(
+                    (counts[0].1.ahead, counts[0].1.behind),
+                    expected,
+                    "{name} matches git with commit-graph={with_graph}"
+                );
+                assert!(
+                    pops <= AHEAD_BEHIND_POP_BUDGET,
+                    "{name} made {pops} pops, more than the budget"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skewed_timestamps_terminate_within_the_budget_without_a_commit_graph() {
+        let root = tempfile::tempdir().unwrap();
+        let repo_dir = root.path().join("repo");
+        std::fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "--quiet", "-b", "main"]);
+        let mut script = String::new();
+        for i in 1..=10 {
+            script.push_str(&format!(
+                "commit refs/heads/main\nmark :{}\ncommitter Tester <tester@example.com> {} +0000\ndata {}\nmain {}\n\n",
+                i,
+                1_600_000_000 + i,
+                format!("main {i}\n").len(),
+                i
+            ));
+        }
+        // A branch whose commit times fall as it gets newer: parent newer than child.
+        for n in 0..6 {
+            let from = if n == 0 { "from :5\n" } else { "" };
+            script.push_str(&format!(
+                "commit refs/heads/skewed\nmark :{}\ncommitter Tester <tester@example.com> {} +0000\ndata {}\nskewed {n}\n{from}\n",
+                11 + n,
+                1_500_000_000 - n as i64,
+                format!("skewed {n}\n").len(),
+            ));
+        }
+        script.push_str("done\n");
+        fast_import(&repo_dir, &script);
+        let tip = git_out(&repo_dir, &["rev-parse", "skewed"]);
+        let git = GitRepository::discover(&repo_dir).unwrap();
+        let (counts, pops) = ahead_behind_with_budget(
+            &git,
+            "main",
+            &[AheadBehindTip {
+                key: "refs/heads/skewed".to_string(),
+                oid: tip,
+            }],
+            AHEAD_BEHIND_CAP,
+            AHEAD_BEHIND_POP_BUDGET,
+        )
+        .unwrap();
+        assert!(pops <= AHEAD_BEHIND_POP_BUDGET);
+        assert_eq!(counts.len(), 1, "the walk answers");
+    }
+
+    #[test]
+    #[ignore = "timing report, run in release by hand"]
+    fn timings_for_large_histories() {
+        for shared in [15_000usize, 50_000] {
+            let (_root, repo_dir) = large_history_repo(shared);
+            let git = GitRepository::discover(&repo_dir).unwrap();
+            let tip = git_out(&repo_dir, &["rev-parse", "merged"]);
+            let tip = AheadBehindTip {
+                key: "refs/heads/merged".to_string(),
+                oid: tip,
+            };
+            run_git(&repo_dir, &["commit-graph", "write", "--reachable"]);
+            let with_graph = std::time::Instant::now();
+            for _ in 0..20 {
+                let _ = ahead_behind(&git, "main", std::slice::from_ref(&tip)).unwrap();
+            }
+            let with_graph = with_graph.elapsed() / 20;
+            let _ = std::fs::remove_file(repo_dir.join(".git/objects/info/commit-graph"));
+            let without = std::time::Instant::now();
+            for _ in 0..20 {
+                let _ = ahead_behind(&git, "main", std::slice::from_ref(&tip)).unwrap();
+            }
+            let without = without.elapsed() / 20;
+            println!(
+                "ahead_behind {shared} shared commits: with graph {:?}, without {:?}",
+                with_graph, without
+            );
+        }
     }
 
     #[test]

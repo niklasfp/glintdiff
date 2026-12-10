@@ -19805,3 +19805,121 @@ mod branches_review {
         let _ = AheadBehind::default();
     }
 }
+
+mod browsing_writes {
+    use super::*;
+    use glintdiff_tui::branches_view::BranchRow;
+
+    fn browsing() -> (tempfile::TempDir, AppModel) {
+        let dir = super::setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.worktrees = glintdiff_core::refs::sample_worktrees();
+        model.branches.refs = glintdiff_core::refs::sample_refs();
+        model.branches.now = glintdiff_core::refs::SAMPLE_NOW;
+        model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+        model.branches.rebuild(&model.worktrees);
+        let index = model
+            .branches
+            .rows
+            .iter()
+            .position(|row| matches!(row, BranchRow::Ref(_)))
+            .unwrap();
+        model.branches.cursor = index;
+        let _ = update(&mut model, Msg::SelectOrActivate);
+        assert!(model.is_read_only_browse());
+        (dir, model)
+    }
+
+    #[test]
+    fn a_thread_action_is_refused_before_it_starts() {
+        let (_dir, mut model) = browsing();
+        model.overlay = Overlay::ThreadReply {
+            thread_id: "PRRT_1".to_string(),
+            body: "a reply".to_string(),
+        };
+        let effects = update(&mut model, Msg::OverlayConfirm);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ActOnThread { .. })),
+            "{effects:?}"
+        );
+        assert!(
+            model.thread_actions.running().is_none(),
+            "nothing is on its way"
+        );
+        match &model.overlay {
+            Overlay::ThreadReply { body, .. } => assert_eq!(body, "a reply"),
+            other => panic!("the reply text was kept, got {other:?}"),
+        }
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn drafts_are_neither_accepted_nor_dismissed_while_browsing() {
+        let (_dir, mut model) = browsing();
+        model.focus = FocusPane::Inspector;
+        model.inspector_tab = InspectorTab::Assistant;
+        model.inspector_cursor = 0;
+        let effects = update(&mut model, Msg::SelectOrActivate);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+        );
+        let effects = update(&mut model, Msg::ToggleHunkReviewed);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn esc_closes_the_commit_inspector_before_it_leaves_the_browsed_ref() {
+        let dir = super::setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        let oid = model.context.head_oid.clone().unwrap();
+        let detail = ws.commit_detail(&oid, &model.external.links).unwrap();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.views.memory_mut().browse_ref =
+            Some(glintdiff_core::refs::BrowseRef::new(oid, "main"));
+        model.history.inspector = Some(glintdiff_tui::history_view::CommitInspector::new(detail));
+        model.focus = FocusPane::Diff;
+        let esc = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        let msg = glintdiff_tui::runtime::map_key(esc, &model, 10).unwrap();
+        let _ = update(&mut model, msg);
+        assert!(
+            model.history.inspector.is_none(),
+            "the inspector is closed first"
+        );
+        assert!(model.is_read_only_browse(), "the browse stays");
+        let msg = glintdiff_tui::runtime::map_key(esc, &model, 10).unwrap();
+        let _ = update(&mut model, msg);
+        assert!(
+            !model.is_read_only_browse(),
+            "the second Esc leaves the ref"
+        );
+    }
+
+    #[test]
+    fn the_ai_tab_says_it_reads_the_review_not_the_ref() {
+        let (_dir, mut model) = browsing();
+        model.inspector_open = true;
+        model.inspector_tab = InspectorTab::Assistant;
+        let screen = render_to_string(&mut model, 156, 40);
+        assert!(
+            screen.contains("The assistant reads the review"),
+            "the AI tab says what the assistant read: {screen}"
+        );
+    }
+}

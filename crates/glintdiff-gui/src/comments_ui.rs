@@ -267,6 +267,9 @@ impl AppState {
     /// Shows the card of comment `cid` as `collapsed` says (`None`: as its state has it) and
     /// stores that. The rows of the diff read it when they are built: no row comes or goes.
     fn set_comment_fold(&mut self, cid: i64, collapsed: Option<bool>) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         let comments = self
             .all_comments
             .iter_mut()

@@ -27091,3 +27091,84 @@ fn a_worktree_enter_while_browsing_forgets_the_ref() {
         "the worktree switch forgot the browsed ref"
     );
 }
+
+#[test]
+fn gui_drafts_and_folds_are_refused_while_browsing() {
+    let (_fx, mut state) = branches_state();
+    select_branch(&mut state, "feat/repo-view");
+    state.branch_activate();
+    assert!(state.is_read_only_browse());
+
+    state.accept_proposal(1);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+    );
+    state.dismiss_proposal(1);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+    );
+    state.toggle_comment_fold(1);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+    );
+    state.set_issue_pin(glintdiff_core::references::IssuePin::Cleared);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+    );
+}
+
+#[test]
+fn gui_ai_tab_says_it_reads_the_review_not_the_browsed_ref() {
+    let (_fx, mut state) = branches_state();
+    select_branch(&mut state, "feat/repo-view");
+    state.branch_activate();
+    state.inspector_open = true;
+    state.inspector_tab = InspectorTab::Assistant;
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    assert!(
+        drawn_text(&rt).contains(glintdiff_core::refs::BROWSE_AI_NOTE),
+        "the AI tab says what the assistant read"
+    );
+}
+
+#[test]
+fn gui_escape_closes_the_commit_inspector_before_leaving_the_browsed_ref() {
+    let fx = create_fixture();
+    let mut state = background_state(&fx);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    let detail = state
+        .workspace
+        .as_ref()
+        .and_then(|ws| {
+            ws.context
+                .head_oid
+                .as_deref()
+                .and_then(|oid| ws.commit_detail(oid, &state.external.links).ok())
+        })
+        .expect("a commit");
+    let oid = detail.oid.clone();
+    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
+    state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(oid, "main"));
+    state.focus = FocusPane::Diff;
+
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(
+        rt.state.history.inspector.is_none(),
+        "the inspector closes first"
+    );
+    assert!(rt.state.is_read_only_browse(), "the browse stays");
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(
+        !rt.state.is_read_only_browse(),
+        "the second Esc leaves the ref"
+    );
+}

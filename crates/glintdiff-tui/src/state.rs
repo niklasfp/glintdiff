@@ -3363,6 +3363,10 @@ impl AppModel {
     /// stays where it is in the pane, and a cursor inside a card that folds rests on its
     /// heading.
     pub fn set_comment_fold(&mut self, comment_id: i64, collapsed: Option<bool>) {
+        if self.is_read_only_browse() {
+            self.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+            return;
+        }
         let comments = self
             .all_comments
             .iter_mut()
@@ -4068,8 +4072,29 @@ pub enum Msg {
     },
 }
 
+/// Whether a message is a request to write into the review, the working tree or a host. The
+/// reducer refuses these before they change state while a ref is browsed.
+fn is_write_intent(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::ToggleFileReviewed
+            | Msg::CycleFileStatus
+            | Msg::ToggleHunkReviewed
+            | Msg::FlagHunk
+            | Msg::OpenCommentComposer
+            | Msg::EditSelectedComment
+            | Msg::ResolveSelectedComment
+            | Msg::ReopenSelectedComment
+            | Msg::ToggleCommentFold
+            | Msg::OpenPublishReview
+            | Msg::PinIssue
+            | Msg::ClearIssue
+    )
+}
+
 /// Whether an effect writes into the review, the working tree or a host: the effects a
-/// read-only browse refuses.
+/// read-only browse refuses. The intent of every one is refused before its state changes;
+/// this stays as the backstop and a debug build fails when it has to strip one.
 fn is_write_effect(effect: &Effect) -> bool {
     matches!(
         effect,
@@ -4082,6 +4107,7 @@ fn is_write_effect(effect: &Effect) -> bool {
             | Effect::ReopenComment { .. }
             | Effect::PublishPrReview { .. }
             | Effect::ActOnThread { .. }
+            | Effect::SetIssuePin(_)
     )
 }
 
@@ -4115,6 +4141,12 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         let before = effects.len();
         effects.retain(|effect| !is_write_effect(effect));
         if effects.len() != before {
+            // Every kind of write is refused at its intent, so one reaching here is a gap a
+            // test should find, not one the backstop is meant to hide.
+            debug_assert!(
+                false,
+                "a write reached the effect backstop while browsing a ref"
+            );
             model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
         }
     }
@@ -4913,6 +4945,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         return handle_overlay_msg(model, msg);
     }
 
+    // A write is refused at the point of intent, before it changes anything.
+    if model.is_read_only_browse() && is_write_intent(&msg) {
+        model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+        return effects;
+    }
+
     // Handle `g` two-key Vim chord (`gg` -> top, `gd` -> go to definition, `gt` / `gT` ->
     // next / previous side panel tab).
     let msg = match msg {
@@ -5524,6 +5562,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             "The changes are still being listed. Accept the draft when they are."
                                 .to_string(),
                         );
+                    } else if model.is_read_only_browse() {
+                        model.status_message =
+                            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
                     } else if let Some(proposal) = model.assistant.proposals.get(cursor) {
                         // A draft whose file the review no longer changes becomes no comment.
                         match comment_location::new_comment_refusal(proposal.path.as_deref(), |p| {
@@ -6674,6 +6715,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     ) {
         return handle_search_overlay(model, msg);
     }
+    let browsing = model.is_read_only_browse();
     if matches!(model.overlay, Overlay::CrashReport { .. }) {
         return crate::crash_view::handle(model, msg);
     }
@@ -7010,6 +7052,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 label.edited(body, &model.comment_labels);
             }
             Msg::OverlayConfirm => {
+                if browsing {
+                    model.status_message =
+                        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+                    return effects;
+                }
                 let trimmed = body.trim().to_string();
                 if let (Some(comment_id), false) = (*editing, trimmed.is_empty()) {
                     let edit = CommentEdit {
@@ -7065,6 +7112,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 body.pop();
             }
             Msg::OverlayConfirm => {
+                if browsing {
+                    model.status_message =
+                        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+                    return effects;
+                }
                 let action = ThreadAction::Reply(body.trim().to_string());
                 let thread_id = thread_id.clone();
                 match model
@@ -7098,6 +7150,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.status_message = Some(RUNNING_MESSAGE.to_string());
             }
             Msg::OverlayConfirm => {
+                if browsing {
+                    model.status_message =
+                        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+                    return effects;
+                }
                 let pending = pending.clone();
                 model.overlay = Overlay::None;
                 // The footer says the action is on its way until GitHub answers.
@@ -7123,6 +7180,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 summary_body.pop();
             }
             Msg::OverlayConfirm => {
+                if browsing {
+                    model.status_message =
+                        Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+                    return effects;
+                }
                 let request = build_publish_request_from_comments(
                     *pr_number,
                     *verdict,
@@ -7187,6 +7249,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 *selected = selected.saturating_sub(1);
             }
             Msg::OpenInEditor => {
+                if browsing {
+                    model.status_message =
+                        Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
+                    return effects;
+                }
                 if let Some(chosen) = matches.get(*selected).cloned() {
                     let full_path = model.context.workdir.join(&chosen.path);
                     model.overlay = Overlay::None;
@@ -7234,6 +7301,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 *scroll = scroll.saturating_sub(1);
             }
             Msg::OpenInEditor => {
+                if browsing {
+                    model.status_message =
+                        Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
+                    return effects;
+                }
                 let full_path = model.context.workdir.join(&snippet.path);
                 let line = snippet.target_line.max(1);
                 model.overlay = Overlay::None;

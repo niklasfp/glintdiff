@@ -201,7 +201,7 @@ line, with no network access. `glintdiff-bench fixtures --out <DIR>` builds them
 | `many-files` | 5,000 files, 3,000 changed: 2,400 modified, 300 added, 200 deleted, 100 renamed |
 | `pathological` | 1.5 MiB of minified JavaScript on one line; a bundle with 25,000-byte lines; 300 lines of 1,900 bytes each; a 600 KiB generated file; `Cargo.lock` and `package-lock.json`; changed, added and deleted binary files, one over the load cap |
 | `history` | 300 commits that touch one file of about 1,400 lines, for the `history` and `blame` targets and the frontends' blame step, plus one committed change to it on `bench/changes`. Built on request (`--fixture history`), not measured by the end-to-end runner |
-| `refs` | Branches for the `refs` target: a divergence, a branch that merged the base in, and one 1,050 commits past the ahead/behind cap, with an annotated and a lightweight tag. Built on request (`--fixture refs`), not measured by the end-to-end runner |
+| `refs` | Branches for the `refs` target on a 50,000-commit shared history: a divergence, a branch that merged the base in, and one 1,050 commits past the ahead/behind cap, with an annotated and a lightweight tag. Built on request (`--fixture refs`), not measured by the end-to-end runner |
 
 Every fixture has a base commit on `main` and its changes committed on `bench/changes`;
 `history`, which is built on request, keeps its 300 commits of one file under them. They

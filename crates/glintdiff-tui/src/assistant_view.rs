@@ -138,6 +138,17 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     while lines.len() < transcript_height {
         lines.push(Line::raw(""));
     }
+    if model.is_read_only_browse() {
+        // The assistant answers about the review; the browsed ref is not what it read.
+        lines.insert(
+            0,
+            Line::styled(
+                format!(" {}", glintdiff_core::refs::BROWSE_AI_NOTE),
+                Style::default().fg(t.warn),
+            ),
+        );
+        lines.truncate(transcript_height);
+    }
     lines.extend(bottom);
     frame.render_widget(Paragraph::new(lines).style(t.panel_style()), area);
 }

@@ -2043,6 +2043,9 @@ impl AppState {
 
     /// Promotes an agent's draft comment to a local review comment (human decision).
     pub fn accept_proposal(&mut self, proposal_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -2080,6 +2083,9 @@ impl AppState {
 
     /// Dismisses an agent's draft comment without creating a review comment.
     pub fn dismiss_proposal(&mut self, proposal_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -2162,6 +2168,9 @@ impl AppState {
     /// Pins the review's primary issue, clears it, or goes back to deducing it. The choice
     /// is stored for this review and survives a restart.
     pub fn set_issue_pin(&mut self, pin: IssuePin) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -4778,18 +4787,18 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     s.end_g_chord();
 
     // Repo View's history surfaces have keys of their own while they are shown.
-    // `Esc` is the one step back from Browse-at-Ref the banner promises.
-    if e.key == Key::Escape && s.is_read_only_browse() {
-        s.return_to_working_tree();
-        return true;
-    }
     // The commit inspector owns its keys while it is open and the main pane has the
-    // keyboard, whatever the navigator shows.
+    // keyboard, whatever the navigator shows. `Esc` closes it before it leaves a browsed ref.
     if s.history.inspector.is_some() && s.focused_pane() == FocusPane::Diff && e.key == Key::Escape
     {
         s.history.inspector = None;
         s.history.inspector_seq += 1;
         s.status_message = Some("Back to the commit list.".to_string());
+        return true;
+    }
+    // `Esc` is the one step back from Browse-at-Ref the banner promises.
+    if e.key == Key::Escape && s.is_read_only_browse() {
+        s.return_to_working_tree();
         return true;
     }
     if s.history_is_commits()

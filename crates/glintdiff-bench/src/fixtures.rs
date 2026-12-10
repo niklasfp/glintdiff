@@ -7,7 +7,7 @@
 //! database lands in the scratch repository and never in a real one.
 
 use std::fmt::Write as _;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -994,60 +994,120 @@ fn build_history(repo: &Path) -> io::Result<()> {
 /// Commits the `refs` fixture's cap branch generates, one more than the count cap.
 pub const REFS_CAP_COMMITS: usize = 1_050;
 
+/// Shared commits the `refs` fixture's main branch has beyond its base.
+pub const REFS_SHARED_COMMITS: usize = 50_000;
+
 fn build_refs(repo: &Path) -> io::Result<()> {
-    write_file(repo, "README.md", "# Refs benchmark fixture\n")?;
-    write_file(repo, "src/lib.rs", "pub fn base() {}\n")?;
-    commit_all(repo, "base")?;
-    run_git(repo, &["branch", "bench/diverged"])?;
-    run_git(repo, &["branch", "bench/merged"])?;
-    run_git(repo, &["branch", "bench/cap"])?;
+    // A shared history large enough that a walk of it per row would be visibly wrong, built
+    // with fast-import so the fixture is generated in seconds. Main has 50,000 commits; the
+    // branches below diverge at fixed points, one merges main back in, one reaches the cap.
+    let mut script = String::new();
+    let base_time = 1_600_000_000i64;
+    for i in 1..=REFS_SHARED_COMMITS {
+        let message = format!("main {i}\n");
+        write!(
+            script,
+            "commit refs/heads/main\nmark :{i}\ncommitter GlintDiff Bench <bench@glintdiff.invalid> {} +0000\ndata {}\n{message}\n",
+            base_time + i as i64,
+            message.len(),
+        )
+        .unwrap();
+    }
+    let mut mark = REFS_SHARED_COMMITS;
+    let mut branch = |script: &mut String,
+                      name: &str,
+                      from: usize,
+                      commits: usize,
+                      prefix: &str|
+     -> usize {
+        for n in 0..commits {
+            mark += 1;
+            let message = format!("{prefix} {n}\n");
+            let from_line = if n == 0 {
+                format!("from :{from}\n")
+            } else {
+                String::new()
+            };
+            write!(
+                script,
+                "commit refs/heads/{name}\nmark :{mark}\ncommitter GlintDiff Bench <bench@glintdiff.invalid> {} +0000\ndata {}\n{message}{from_line}\n",
+                base_time + REFS_SHARED_COMMITS as i64 + mark as i64,
+                message.len(),
+            )
+            .unwrap();
+        }
+        mark
+    };
 
-    // A branch past the 999 cap: its count must stop at the cap, not walk all 1,050.
-    run_git(repo, &["checkout", "--quiet", "bench/cap"])?;
-    for i in 0..REFS_CAP_COMMITS {
-        commit_empty(repo, &format!("cap {i}"))?;
-    }
+    // 3 ahead of the fork.
+    branch(
+        &mut script,
+        "bench/diverged",
+        REFS_SHARED_COMMITS - 10,
+        3,
+        "diverged",
+    );
+    // Past the 999 cap: 1,050 unique commits.
+    branch(
+        &mut script,
+        "bench/cap",
+        REFS_SHARED_COMMITS - 10,
+        REFS_CAP_COMMITS,
+        "cap",
+    );
+    // Four commits and a merge of main at five commits back: 5 ahead, 5 behind the final main.
+    let merged_tip = branch(
+        &mut script,
+        "bench/merged",
+        REFS_SHARED_COMMITS - 10,
+        4,
+        "merged",
+    );
+    let merge_at = REFS_SHARED_COMMITS - 5;
+    write!(
+        script,
+        "reset refs/heads/merge-point\nfrom :{merge_at}\n\ncommit refs/heads/bench/merged\nmark :{}\ncommitter GlintDiff Bench <bench@glintdiff.invalid> {} +0000\ndata {}\nmerge main\nfrom :{merged_tip}\nmerge refs/heads/merge-point\n\nreset refs/heads/merge-point\n\n",
+        mark + 1,
+        base_time + REFS_SHARED_COMMITS as i64 + mark as i64 + 10,
+        "merge main\n".len(),
+    )
+    .unwrap();
+    write!(
+        script,
+        "reset refs/heads/old\nfrom :{}\n\ndone\n",
+        REFS_SHARED_COMMITS - 3
+    )
+    .unwrap();
+    fast_import(repo, &script)?;
 
-    // A plain divergence.
-    run_git(repo, &["checkout", "--quiet", "bench/diverged"])?;
-    for i in 0..3 {
-        commit_empty(repo, &format!("diverged {i}"))?;
-    }
-
-    // A branch that merged the base in.
-    run_git(repo, &["checkout", "--quiet", "bench/merged"])?;
-    for i in 0..2 {
-        commit_empty(repo, &format!("merged {i}"))?;
-    }
-    run_git(repo, &["checkout", "--quiet", "main"])?;
-    for i in 0..5 {
-        commit_empty(repo, &format!("main {i}"))?;
-    }
-    run_git(repo, &["checkout", "--quiet", "bench/merged"])?;
-    run_git(repo, &["merge", "--quiet", "--no-edit", "main"])?;
-
-    // The base continues after the merge, so the merged branch is behind as well as ahead.
-    run_git(repo, &["checkout", "--quiet", "main"])?;
-    for i in 0..3 {
-        commit_empty(repo, &format!("main after the merge {i}"))?;
-    }
     run_git(repo, &["tag", "v1.0.0"])?;
     run_git(repo, &["tag", "-a", "v1.1.0", "-m", "Release 1.1.0"])?;
     Ok(())
 }
 
-fn commit_empty(repo: &Path, message: &str) -> io::Result<()> {
-    run_git(
-        repo,
-        &[
-            "commit",
-            "--quiet",
-            "--no-verify",
-            "--allow-empty",
-            "-m",
-            message,
-        ],
-    )
+fn fast_import(repo: &Path, script: &str) -> io::Result<()> {
+    let mut child = Command::new("git")
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+        .arg("fast-import")
+        .arg("--quiet")
+        .current_dir(repo)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(script.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "git fast-import failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )))
+    }
 }
 
 fn start_change_branch(repo: &Path) -> io::Result<()> {
