@@ -9,6 +9,7 @@ pub mod assistant_ui;
 pub mod blame_ui;
 pub mod branches_ui;
 pub mod cli;
+pub mod code_mode_ui;
 pub mod comments_ui;
 pub mod compare_ui;
 pub mod copy_ui;
@@ -48,8 +49,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use glintdiff_core::assistant::ChatMessage;
+use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::assistant::{
-    AssistantChat, AssistantRunner, Citation, PromptContext, QuickAction, RunnerUpdate, TurnLaunch,
+    AssistantChat, Citation, PromptContext, QuickAction, RunnerUpdate, TurnLaunch,
     mcp_server_command,
 };
 use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
@@ -381,6 +385,7 @@ pub enum PaletteAction {
     OpenRepository,
     /// Show the Worktree Switcher: the main and linked worktrees of the repository.
     SwitchWorktree,
+    ToggleAssistantMode,
     /// A repository of the recent list.
     OpenRecent(PathBuf),
     ClearRecent,
@@ -770,9 +775,16 @@ pub struct AppState {
 
     /// Review assistant transcript and pending draft comments (shared model with the TUI).
     pub assistant: AssistantChat,
-    /// Background runner that answers assistant questions without blocking the UI.
-    pub assistant_runner: AssistantRunner,
+    /// The background runners that answer the assistant without blocking the UI: one for
+    /// Ask, one for Code Mode, whose turns never overlap.
+    pub assistant_runners: AssistantRunners,
     pub assistant_input: TextEdit,
+    /// Ask (read-only) or Code Mode, in Repo View's `AI` tab.
+    pub assistant_mode: AssistantMode,
+    /// The Code Mode conversation, kept apart from the read-only one.
+    pub code_assistant: AssistantChat,
+    /// The worktree whose trust for Code Mode is being asked about, while the question is open.
+    pub code_trust: Option<PathBuf>,
 
     pub settings: GuiSettingsState,
     /// Font picker inputs, installed-font list and the families applied to Rune.
@@ -1089,8 +1101,11 @@ impl AppState {
             thread_dialog: None,
             thread_reply: TextEdit::default(),
             assistant: AssistantChat::default(),
-            assistant_runner: AssistantRunner::default(),
+            assistant_runners: AssistantRunners::default(),
             assistant_input: TextEdit::default(),
+            assistant_mode: AssistantMode::default(),
+            code_assistant: AssistantChat::default(),
+            code_trust: None,
             settings: GuiSettingsState::default(),
             fonts_ui: FontSettingsUi::default(),
             patterns_ui: PatternsUi::default(),
@@ -1119,8 +1134,7 @@ impl AppState {
             .ok();
         }
         // Restore the persisted assistant conversation (shared with the TUI via SQLite).
-        self.assistant_runner = AssistantRunner::load(&ws, &self.app_config.assistant);
-        self.assistant = AssistantChat::from_history(self.assistant_runner.history());
+        self.load_assistant_runners(AssistantRunners::load(&ws, &self.app_config.assistant));
         self.workspace = Some(ws);
         self.startup_error = None;
         self.no_repository = false;
@@ -1137,8 +1151,7 @@ impl AppState {
     /// thread.
     pub(crate) fn attach_opened(&mut self, opened: repository_ui::OpenedRepository) {
         self.watcher = opened.watcher;
-        self.assistant_runner = opened.assistant_runner;
-        self.assistant = AssistantChat::from_history(self.assistant_runner.history());
+        self.load_assistant_runners(opened.assistant_runners);
         self.workspace = Some(opened.workspace);
         self.startup_error = None;
         self.no_repository = false;
@@ -1965,7 +1978,10 @@ impl AppState {
             );
             return false;
         }
-        if self.assistant_runner.is_busy() {
+        if self.code_mode() {
+            return self.ask_code(question);
+        }
+        if self.assistant_runners.busy_mode().is_some() {
             self.status_message =
                 Some("The assistant is still answering the previous question.".to_string());
             return false;
@@ -1973,24 +1989,12 @@ impl AppState {
         let Some(ws) = &self.workspace else {
             return false;
         };
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("glintdiff-gui"));
-        let launch = TurnLaunch {
-            repo_path: ws.context.workdir.clone(),
-            cli_base: self.config.cli_base.clone(),
-            target: ws.target.clone(),
-            config: self.app_config.assistant.clone(),
-            labels: self.app_config.comments.labels(),
-            mcp_command: mcp_server_command(
-                &exe,
-                &ws.context.workdir,
-                self.config.cli_base.as_deref(),
-                &ws.target,
-                "--mcp",
-            ),
-            user_message: self.assistant_context().question(question),
-        };
+        let launch = self.turn_launch(ws, self.assistant_context().question(question));
         self.assistant.begin_turn(question);
-        if let Err(e) = self.assistant_runner.start(launch) {
+        if let Err(e) = self
+            .assistant_runners
+            .start(AssistantMode::ReviewReadOnly, launch, None)
+        {
             self.assistant.finish(Some(&e));
             return false;
         }
@@ -2013,26 +2017,68 @@ impl AppState {
     }
 
     pub fn cancel_assistant(&mut self) {
-        self.assistant_runner.cancel();
+        self.assistant_runners.cancel();
+    }
+
+    /// What a turn of the assistant is started with, in either mode.
+    pub(crate) fn turn_launch(&self, ws: &ReviewWorkspace, message: ChatMessage) -> TurnLaunch {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("glintdiff-gui"));
+        TurnLaunch {
+            repo_path: ws.context.workdir.clone(),
+            cli_base: self.config.cli_base.clone(),
+            target: ws.target.clone(),
+            config: self.app_config.assistant.clone(),
+            labels: self.app_config.comments.labels(),
+            mcp_command: mcp_server_command(
+                &exe,
+                &ws.context.workdir,
+                self.config.cli_base.as_deref(),
+                &ws.target,
+                "--mcp",
+            ),
+            user_message: message,
+        }
+    }
+
+    /// Takes the runners of a review that was opened: both conversations, and Ask again.
+    pub(crate) fn load_assistant_runners(&mut self, runners: AssistantRunners) {
+        self.assistant_runners = runners;
+        self.assistant = AssistantChat::from_history(self.assistant_runners.ask.history());
+        self.code_assistant = AssistantChat::from_history(self.assistant_runners.code.history());
+        self.assistant_mode = AssistantMode::ReviewReadOnly;
+        self.code_trust = None;
     }
 
     /// Forgets the assistant conversation, including the persisted copy.
     pub fn clear_assistant(&mut self) {
+        let code = self.code_mode();
         if let Some(ws) = &self.workspace
-            && self.assistant_runner.clear(&ws.store, ws.session.id)
+            && self
+                .assistant_runners
+                .runner_mut(self.assistant_mode)
+                .clear(&ws.store, ws.session.id)
         {
-            self.assistant.clear();
-            self.status_message = Some("Cleared the assistant conversation.".to_string());
+            if code {
+                self.code_assistant.clear();
+                self.status_message = Some("Cleared the Code Mode conversation.".to_string());
+            } else {
+                self.assistant.clear();
+                self.status_message = Some("Cleared the assistant conversation.".to_string());
+            }
         }
     }
 
     /// Applies streamed assistant progress. Returns whether anything changed.
     pub fn poll_assistant(&mut self) -> bool {
-        let updates = self.assistant_runner.poll();
+        let updates = self.assistant_runners.poll();
         if updates.is_empty() {
             return false;
         }
-        for update in updates {
+        for (mode, update) in updates {
+            if mode == AssistantMode::Code {
+                self.apply_code_update(update);
+                continue;
+            }
             match update {
                 RunnerUpdate::Event(event) => self.assistant.apply(&event),
                 RunnerUpdate::Finished(result) => {
@@ -3488,6 +3534,18 @@ impl AppState {
                     PaletteAction::ClearFileFilters,
                 ),
             ]);
+            // Code Mode is offered only where it can be: Repo View, while it is allowed.
+            if self.app_config.assistant.allow_code_mode && self.view() == WorkspaceView::Repo {
+                commands.push((
+                    if self.code_mode() {
+                        "Assistant: Back to Ask (read-only)"
+                    } else {
+                        "Assistant: Code Mode"
+                    },
+                    Some("gc"),
+                    PaletteAction::ToggleAssistantMode,
+                ));
+            }
         }
         commands.extend([
             (
@@ -3804,6 +3862,7 @@ impl AppState {
                     self.status_message = Some("The working tree is already shown.".to_string());
                 }
             }
+            PaletteAction::ToggleAssistantMode => self.toggle_assistant_mode(),
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
@@ -4649,6 +4708,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return queue_page_ui::queue_page_key(s, e, tx);
     }
 
+    if s.code_trust.is_some() {
+        s.pending_g = false;
+        return code_mode_ui::trust_key(s, e);
+    }
+
     // Without a repository the keys are the start page's.
     if s.shows_start_page() {
         s.pending_g = false;
@@ -4740,6 +4804,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             } else {
                 s.blame_parent();
             }
+            return true;
+        }
+        if t == "a" && s.pending_g {
+            s.end_g_chord();
+            s.toggle_assistant_mode();
             return true;
         }
         if (t == "t" || t == "T") && s.pending_g {
@@ -4838,6 +4907,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => {}
         }
+    }
+    // `y`, `Y` and `n` answer the request of the Code Mode agent while the side panel's `AI`
+    // tab has the keyboard.
+    if code_mode_ui::permission_key(s, e) {
+        return true;
     }
 
     // The Branches navigator's own keys: filter, compare and branch commits.
@@ -6566,6 +6640,8 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("repo-branches", |s| repo_branches_scene(s, false)),
     ("repo-browse-ref", |s| repo_branches_scene(s, true)),
+    ("repo-code-mode", |s| code_mode_scene(s, false)),
+    ("repo-permission-prompt", |s| code_mode_scene(s, true)),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
     // the file it shows and names the one it waits for. Last, because the state is held: the
     // scenes above expect a pane that shows the selected file.
@@ -7023,6 +7099,65 @@ fn finished_search(mut search: SearchView) -> SearchView {
     search
 }
 
+/// Code Mode in Repo View's `AI` tab with a canned turn: nothing is started, no trust is read
+/// or recorded, and no agent is asked. `waiting` leaves the agent's request on screen.
+fn code_mode_scene(s: &mut AppState, waiting: bool) {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        PermissionDecision, PermissionKind, PermissionPrompt,
+    };
+    repo_view_scene(s, false);
+    s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+    s.app_config.assistant.acp.command = "opencode acp".to_string();
+    s.app_config.assistant.allow_code_mode = true;
+    s.enter_code_mode();
+    s.status_message = None;
+    s.focus = FocusPane::Inspector;
+    s.inspector_tab = InspectorTab::Assistant;
+    s.code_assistant = AssistantChat::default();
+    let path = s.selected_path.clone().unwrap_or_default();
+    s.code_assistant
+        .begin_turn("Return an error instead of saturating.");
+    let mut events = vec![
+        AssistantEvent::ToolCallStarted {
+            id: "r1".into(),
+            name: "read".into(),
+            summary: format!("read {path}"),
+        },
+        AssistantEvent::ToolCallFinished {
+            id: "r1".into(),
+            is_error: false,
+        },
+        AssistantEvent::TextDelta(format!(
+            "I will change the function in {path} to return a `Result`."
+        )),
+        AssistantEvent::PermissionRequested(PermissionPrompt {
+            id: 1,
+            tool_call_id: "call-1".into(),
+            kind: PermissionKind::Edit,
+            title: format!("Edit {path}"),
+            targets: vec![path.clone()],
+            session_eligible: true,
+        }),
+    ];
+    if !waiting {
+        events.push(AssistantEvent::PermissionResolved {
+            id: 1,
+            decision: PermissionDecision::AllowOnce,
+        });
+        events.push(AssistantEvent::TextDelta(
+            " Done: it now returns an error on overflow.".to_string(),
+        ));
+        events.push(AssistantEvent::FilesModified(1));
+    }
+    for event in events {
+        s.code_assistant.apply(&event);
+    }
+    if !waiting {
+        s.code_assistant.finish(None);
+    }
+}
+
 /// The application's `poll` hook: takes what background threads have finished since the last
 /// frame. Rune runs it at the start of a frame and again after the handlers of that frame.
 pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
@@ -7039,6 +7174,7 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_fonts(tx);
     // Streamed assistant output arrives from a background thread and never blocks the UI.
     changed |= s.poll_assistant();
+    changed |= s.keep_code_mode_valid();
     // A pull request being fetched for review reports back from its own thread.
     changed |= s.poll_open_pull_request();
     // An import of issue tracker patterns asked GitHub from its own thread.

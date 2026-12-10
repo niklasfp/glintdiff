@@ -57,7 +57,8 @@ where
 /// Body of the inspector's Assistant tab: quick actions, transcript, draft comments,
 /// citations, and the question box.
 pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let chat = &s.assistant;
+    let chat = s.shown_assistant();
+    let code = s.code_mode();
     let enabled = s.app_config.assistant.is_enabled();
     let ctx = s.assistant_context();
     let mut stack = col().key("assistant-body").w_full().gap(8.0);
@@ -71,7 +72,13 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         );
     }
 
+    // The `[Ask | Code]` toggle in Repo View, the `Read-only` badge in Review View.
+    if let Some(mode_row) = crate::code_mode_ui::render_mode_row(s, theme, kit) {
+        stack = stack.child(mode_row);
+    }
+
     // Quick actions for what is currently focused, two per row so they fit a narrow drawer.
+    // They are questions about a review, so Code Mode has none.
     let mut actions = col().key("assistant-quick-actions").w_full().gap(6.0);
     for pair in QuickAction::ALL.chunks(2) {
         let mut line = row().w_full().gap(6.0);
@@ -88,11 +95,22 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         }
         actions = actions.child(line);
     }
-    stack = stack.child(actions);
+    if !code {
+        stack = stack.child(actions);
+    }
 
     // Transcript.
     if chat.entries.is_empty() {
-        let (headline, detail) = if enabled {
+        let (headline, detail) = if code {
+            (
+                "Code Mode: ask the agent to change code in this worktree.".to_string(),
+                format!(
+                    "It reads files without asking and asks you before every edit, command and \
+                     web fetch. Agent: {}",
+                    s.app_config.assistant.summary()
+                ),
+            )
+        } else if enabled {
             (
                 "Ask the review assistant about this diff.".to_string(),
                 format!("Backend: {}", s.app_config.assistant.summary()),
@@ -205,11 +223,29 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                         .font(theme.small(kit))
                         .color(theme.crit),
                 ),
+            ChatEntry::Permission { prompt, decision } => {
+                crate::code_mode_ui::render_permission_entry(idx, prompt, *decision, theme, kit)
+            }
+            ChatEntry::FilesModified { count } => {
+                row().key(format!("code-files-entry-{idx}")).w_full().child(
+                    text(format!("◆ {}", files_modified_note(*count)))
+                        .font(theme.small(kit))
+                        .color(theme.muted),
+                )
+            }
         });
+    }
+    // What the last Code Mode turn changed, one press from Review View.
+    if let Some(count) = s.code_files_chip() {
+        stack = stack.child(crate::code_mode_ui::render_files_chip(count, theme, kit));
     }
 
     // Jumpable citations from the latest answer.
-    let citations = s.assistant_citations();
+    let citations = if code {
+        Vec::new()
+    } else {
+        s.assistant_citations()
+    };
     if !citations.is_empty() {
         let mut chips = col().key("assistant-citations").w_full().gap(4.0);
         for (idx, citation) in citations.into_iter().enumerate() {
@@ -348,9 +384,22 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 )),
         );
     }
+    // A request of the agent that waits takes the place of the question box, and the
+    // keyboard with it: a key meant for the box never answers the agent.
+    if code && let Some(prompt) = chat.waiting_permission() {
+        return stack.child(crate::code_mode_ui::render_permission_card(
+            s, prompt, theme, kit,
+        ));
+    }
     let input = TextInput::new(&s.assistant_input)
-        .label("Ask the review assistant")
-        .placeholder(if enabled {
+        .label(if code {
+            "Ask the Code Mode agent"
+        } else {
+            "Ask the review assistant"
+        })
+        .placeholder(if code {
+            glintdiff_core::assistant::code_mode::CODE_MODE_PLACEHOLDER
+        } else if enabled {
             "Ask about this diff…"
         } else {
             "Assistant is off — enable it in Settings"
@@ -382,6 +431,15 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 |st: &mut AppState| st.submit_assistant_input(),
             )),
     )
+}
+
+/// What a turn that changed files leaves in the transcript; the chip under it opens them.
+fn files_modified_note(count: usize) -> String {
+    if count == 1 {
+        "1 file modified".to_string()
+    } else {
+        format!("{count} files modified")
+    }
 }
 
 /// Appends the Review Assistant settings group, built from the shared setup form.

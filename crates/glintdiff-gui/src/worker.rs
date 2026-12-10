@@ -2031,14 +2031,13 @@ impl AppState {
             self.threads_review_changed();
             // The conversation and its drafts belong to the review; a running turn is dropped.
             if let Some(ws) = &self.workspace {
-                self.assistant_runner = glintdiff_core::assistant::AssistantRunner::load(
+                let runners = glintdiff_core::assistant::runner::AssistantRunners::load(
                     ws,
                     &self.app_config.assistant,
                 );
-                self.assistant = glintdiff_core::assistant::AssistantChat::from_history(
-                    self.assistant_runner.history(),
-                );
-                if let Ok(proposals) = ws.store.list_comment_proposals(ws.session.id, true) {
+                let proposals = ws.store.list_comment_proposals(ws.session.id, true);
+                self.load_assistant_runners(runners);
+                if let Ok(proposals) = proposals {
                     self.assistant.proposals = proposals;
                 }
             }
