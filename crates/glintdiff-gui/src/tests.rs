@@ -85,6 +85,65 @@ fn create_fixture() -> Fixture {
     }
 }
 
+/// A review of `feat/long-history` with `commits` commits after `main`, each its own second,
+/// every one touching `src/pricing.rs`: more than one page of the log and of the file's
+/// history.
+fn long_history_fixture(commits: usize) -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |args: &[&str], date: Option<&str>| {
+        let mut command = Command::new("git");
+        command
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com");
+        if let Some(date) = date {
+            command
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date);
+        }
+        let out = command.output().expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&["init", "-b", "main"], None);
+    std::fs::write(repo.join("src/pricing.rs"), "0\n").unwrap();
+    git(&["add", "."], None);
+    git(&["commit", "-m", "Commit 0"], None);
+    git(&["checkout", "-b", "feat/long-history"], None);
+    for i in 1..commits {
+        std::fs::write(repo.join("src/pricing.rs"), format!("{i}\n")).unwrap();
+        git(&["add", "."], None);
+        let date = format!(
+            "2024-06-01T{:02}:{:02}:{:02}Z",
+            10 + i / 3600,
+            (i / 60) % 60,
+            i % 60
+        );
+        git(&["commit", "-m", &format!("Commit {i}")], Some(&date));
+    }
+    Fixture {
+        _dir: dir,
+        config: GuiConfig {
+            repo_path: repo,
+            cli_base: None,
+            target: DiffTarget::BranchAndWorkingTree,
+            cli_theme: Some("auto".into()),
+            open_pr: None,
+            view: WorkspaceView::Review,
+        },
+    }
+}
+
 /// The scenes of the start page. Each closes the review for good, so it cannot share a
 /// runtime with the scenes of a review.
 const START_PAGE_SCENES: [&str; 12] = [
@@ -22724,6 +22783,642 @@ fn backslash_and_gv_toggle_repo_view_and_keep_each_views_tab() {
     assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
     press(&mut rt, Key::Text("1".into()), plain());
     assert_eq!(rt.state.inspector_tab, InspectorTab::AstSymbols);
+}
+
+#[test]
+fn repo_commits_lists_the_log_filters_it_and_opens_a_commit_in_review() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+
+    // `gc` shows the commits of the review's head.
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert!(rt.state.history.is_commits());
+    assert!(!rt.state.history.log.is_empty());
+
+    // `Enter` opens the commit in the inspector.
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(rt.state.history.inspector.is_some());
+
+    // Its action row reviews the commit.
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert!(matches!(
+        rt.state.config.target,
+        glintdiff_core::git::DiffTarget::SingleCommit { .. }
+    ));
+
+    // `Enter` on a file row opens that file's diff in Review View.
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    let at = rt
+        .state
+        .history
+        .inspector
+        .as_ref()
+        .and_then(|inspector| {
+            inspector
+                .rows
+                .iter()
+                .position(|row| matches!(row, crate::history_ui::InspectorRow::File(0)))
+        })
+        .expect("a file row");
+    rt.update(|s, _| {
+        if let Some(inspector) = s.history.inspector.as_mut() {
+            inspector.cursor = at;
+        }
+    });
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/pricing.rs"));
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
+
+    // The filter narrows the log by message.
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Text("f".into()), plain());
+    settle(&mut rt);
+    assert!(field_has_focus(&rt, crate::history_ui::COMMIT_FILTER_KEY));
+    text_key(&mut rt, "clamp");
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.history.log.len(), 1);
+    assert!(
+        rt.state
+            .history
+            .log
+            .get(0)
+            .is_some_and(|entry| entry.subject.contains("clamp"))
+    );
+}
+
+#[test]
+fn a_reload_keeps_the_commit_pages_and_the_cursor_in_the_window() {
+    let fx = long_history_fixture(220);
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.history.log.len(), 200);
+
+    // `G` is the load-more row; `Enter` appends the next page.
+    press(&mut rt, Key::Text("G".into()), plain());
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.history.log.len(), 220);
+
+    // Deep in the list, `r` keeps every page and the row the reader is on.
+    press(&mut rt, Key::Text("G".into()), plain());
+    settle(&mut rt);
+    let oid = rt
+        .state
+        .history
+        .log
+        .get(rt.state.history.cursor)
+        .map(|entry| entry.oid.clone())
+        .expect("a row under the cursor");
+    press(&mut rt, Key::Text("r".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.history.log.len(), 220);
+    assert_eq!(
+        rt.state
+            .history
+            .log
+            .get(rt.state.history.cursor)
+            .map(|entry| entry.oid.clone()),
+        Some(oid)
+    );
+}
+
+#[test]
+fn a_file_history_error_clears_its_own_loading() {
+    use glintdiff_core::history::FileHistory;
+    use glintdiff_core::worker::WorkerTask;
+
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.history.file = Some(FileHistory::new("src/pricing.rs"));
+    state.history.file.as_mut().unwrap().loading = true;
+    state.history.file_seq = 7;
+    state.history.log.loading = true;
+    state.apply_worker_error(7, WorkerTask::FileHistory, "no".into());
+    assert!(!state.history.file.as_ref().unwrap().loading);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("File history"),
+        "{:?}",
+        state.status_message
+    );
+    // A file history's failure does not touch the log's page.
+    assert!(state.history.log.loading);
+
+    // An answer for another sequence is dropped.
+    state.history.file.as_mut().unwrap().loading = true;
+    state.history.file_seq = 9;
+    state.apply_worker_error(7, WorkerTask::FileHistory, "late".into());
+    assert!(state.history.file.as_ref().unwrap().loading);
+}
+
+#[test]
+fn a_press_on_the_load_more_row_appends_to_the_file_history() {
+    let fx = long_history_fixture(220);
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.history.log.len(), 200);
+
+    // `H` lists the file's history: 220 commits touch it, 50 a page.
+    press(&mut rt, Key::Text("H".into()), plain());
+    settle(&mut rt);
+    let file = rt.state.history.file.as_ref().expect("the file's history");
+    assert_eq!(file.len(), 50);
+    assert!(file.can_load_more());
+
+    // A press on the row does what `Enter` does: the file's history gains a page, the log
+    // keeps its own.
+    click_shown(&mut rt, "commit-more");
+    settle(&mut rt);
+    let file = rt.state.history.file.as_ref().expect("the file's history");
+    assert_eq!(file.len(), 100);
+    assert_eq!(rt.state.history.log.len(), 200);
+}
+
+#[test]
+fn opening_another_file_from_the_inspector_loads_it_in_the_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("src/pricing.rs"));
+
+    // The commit changes `tests/pricing_test.rs` too: its row opens that file.
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    let at = rt
+        .state
+        .history
+        .inspector
+        .as_ref()
+        .and_then(|inspector| {
+            inspector.rows.iter().position(|row| match row {
+                crate::history_ui::InspectorRow::File(index) => {
+                    inspector.detail.files[*index].path == "tests/pricing_test.rs"
+                }
+                _ => false,
+            })
+        })
+        .expect("the test file's row");
+    rt.update(|s, _| {
+        if let Some(inspector) = s.history.inspector.as_mut() {
+            inspector.cursor = at;
+        }
+    });
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+
+    assert_eq!(
+        rt.state.selected_path.as_deref(),
+        Some("tests/pricing_test.rs")
+    );
+    assert_eq!(
+        rt.state.focused.as_ref().map(|f| f.stat.path.as_str()),
+        Some("tests/pricing_test.rs"),
+        "the file that loaded is the one the row named"
+    );
+}
+
+#[test]
+fn a_late_commit_detail_does_not_reopen_a_closed_inspector_in_the_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    let detail = rt.state.history.inspector.as_ref().unwrap().detail.clone();
+    let seq = rt.state.history.inspector_seq;
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(rt.state.history.inspector.is_none());
+    rt.update(|s, _| {
+        s.apply_history_resp(crate::worker::WorkerResp::CommitDetailLoaded {
+            seq,
+            detail: Box::new(detail),
+        });
+    });
+    assert!(rt.state.history.inspector.is_none());
+}
+
+#[test]
+fn the_file_history_has_its_own_sequence_in_the_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    // A log answer and a file answer both carry their own sequence number.
+    let page = glintdiff_core::history::CommitLogPage::default();
+    rt.update(|s, _| {
+        let seq = s.history.log_seq;
+        s.apply_history_resp(crate::worker::WorkerResp::CommitLogLoaded {
+            seq,
+            append: false,
+            query: Box::new(s.history.log.query.clone()),
+            page: Box::new(page),
+        });
+    });
+    assert!(!rt.state.history.log.loading);
+    rt.update(|s, _| {
+        s.show_file_history();
+    });
+    settle(&mut rt);
+    assert!(rt.state.history.file_seq > 0);
+    assert!(rt.state.history.file.is_some());
+}
+
+#[test]
+fn commit_rows_and_pills_fit_the_default_navigator() {
+    use glintdiff_core::history::{CommitLogEntry, RefDecoration, RefKind};
+    use glintdiff_core::references::{Reference, ReferenceKind};
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    let oid = "0123456789abcdef0123456789abcdef01234567".to_string();
+    let long_ref = "a-very-long-branch-name-that-would-otherwise-clip-the-pills";
+    rt.update(|s, _| {
+        s.history.log.entries = vec![CommitLogEntry {
+            oid: oid.clone(),
+            short_oid: "01234567".into(),
+            author_name: "A".into(),
+            author_email: "a@example.com".into(),
+            authored_at: 0,
+            subject: "A commit with a pull request and a long branch name".into(),
+            parents: Vec::new(),
+            refs: vec![RefDecoration {
+                name: long_ref.into(),
+                kind: RefKind::LocalBranch,
+            }],
+            pull_request: Some(Reference {
+                key: "#123".into(),
+                url: Some("https://example.com/pull/123".into()),
+                kind: ReferenceKind::GitHub,
+            }),
+        }];
+        s.history.version += 1;
+        s.history.cursor = 0;
+    });
+    settle(&mut rt);
+    let nav = rt
+        .presented(crate::focus_ui::NAV_PANE_KEY)
+        .expect("the navigator")
+        .0;
+    let inside = |key: &str| {
+        let rect = rt
+            .presented(key)
+            .unwrap_or_else(|| panic!("{key} is drawn"))
+            .0;
+        rect[0] >= nav[0] - 0.5 && rect[0] + rect[2] <= nav[0] + nav[2] + 0.5
+    };
+    for key in [
+        "hist-commits",
+        "hist-merges",
+        "hist-file",
+        "hist-scope",
+        &format!("commit-pr-{oid}"),
+    ] {
+        assert!(inside(key), "{key} lies inside the navigator");
+    }
+}
+
+#[test]
+fn the_load_more_row_can_be_pressed_in_the_window() {
+    use glintdiff_core::history::{CommitLogEntry, HistoryCursor};
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.history.log.entries = (0..200)
+            .map(|i| CommitLogEntry {
+                oid: format!("{i:040x}"),
+                short_oid: format!("{i:08x}"),
+                author_name: "A".to_string(),
+                author_email: "a@example.com".to_string(),
+                authored_at: 0,
+                subject: format!("Commit {i}"),
+                parents: Vec::new(),
+                refs: Vec::new(),
+                pull_request: None,
+            })
+            .collect();
+        s.history.log.next = Some(HistoryCursor {
+            skip: 200,
+            ..HistoryCursor::default()
+        });
+        s.history.log.truncated = false;
+        s.history.cursor = s.history.len() - 1;
+        s.history.version += 1;
+    });
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in(crate::focus_ui::NAV_SCROLL_KEY, "commit-more".to_string());
+    });
+    settle(&mut rt);
+    let rect = rt
+        .presented("commit-more")
+        .expect("the load-more row is drawn")
+        .0;
+    let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    // The page was asked for and answered: no cursor is left after the last page.
+    assert!(rt.state.history.log.next.is_none());
+    assert!(!rt.state.history.log.loading);
+}
+
+#[test]
+fn changing_the_filter_twice_leaves_no_rows_of_the_old_one() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    assert!(!rt.state.history.log.is_empty());
+    // Two applied filters in a row: the second drops the first's rows and cursor at once.
+    rt.update(|s, _| {
+        s.history.filter.text = "clamp".into();
+        s.apply_commit_filter();
+        s.history.filter.text = "initial".into();
+        s.apply_commit_filter();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.history.log.len(), 1);
+    assert!(
+        rt.state
+            .history
+            .log
+            .get(0)
+            .is_some_and(|entry| entry.subject.contains("initial")),
+        "the first filter's page was not appended"
+    );
+}
+
+#[test]
+fn the_file_info_history_action_opens_the_file_history_in_the_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
+    settle(&mut rt);
+    press(&mut rt, Key::Text("2".into()), plain());
+    settle(&mut rt);
+    let at = rt
+        .state
+        .file_info
+        .iter()
+        .position(|row| row.file_history)
+        .expect("the history action");
+    rt.update(|s, _| s.file_info_cursor = at);
+    for _ in 0..3 {
+        if rt.state.focused_pane() == FocusPane::Inspector {
+            break;
+        }
+        press(&mut rt, Key::Tab, plain());
+        settle(&mut rt);
+    }
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(rt.state.history.is_commits());
+    assert!(rt.state.history.file_only());
+    assert_eq!(
+        rt.state
+            .history
+            .file
+            .as_ref()
+            .map(|history| history.path.as_str()),
+        Some("src/pricing.rs")
+    );
+}
+
+#[test]
+fn repo_file_info_opens_a_recent_commit_and_the_inspector_owns_the_keys() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
+    settle(&mut rt);
+    press(&mut rt, Key::Text("2".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
+    let row = rt
+        .state
+        .file_info
+        .iter()
+        .position(|row| row.commit.is_some())
+        .expect("a recent commit row");
+    rt.update(|s, _| s.file_info_cursor = row);
+    for _ in 0..3 {
+        if rt.state.focused_pane() == FocusPane::Inspector {
+            break;
+        }
+        press(&mut rt, Key::Tab, plain());
+        settle(&mut rt);
+    }
+    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
+
+    // Enter on the recent commit opens it in the inspector, which has the keyboard.
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(rt.state.history.inspector.is_some());
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    // `j` moves the inspector, `gg` goes to its action row, Enter reviews the commit.
+    press(&mut rt, Key::Text("j".into()), plain());
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("g".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert!(matches!(
+        rt.state.config.target,
+        glintdiff_core::git::DiffTarget::SingleCommit { .. }
+    ));
+
+    // Esc closes an inspector, whatever the navigator shows.
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(rt.state.history.inspector.is_some());
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(rt.state.history.inspector.is_none());
+}
+
+#[test]
+fn commit_filter_keys_belong_to_the_navigator_in_the_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Text("a".into()), plain());
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.history.log.query.scope,
+        glintdiff_core::history::CommitScope::AllBranches
+    );
+    press(&mut rt, Key::Text("m".into()), plain());
+    settle(&mut rt);
+    assert!(rt.state.history.log.query.hide_merges);
+    // With the main pane focused the same keys are not taken.
+    press(&mut rt, Key::Tab, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    let merges = rt.state.history.log.query.hide_merges;
+    let scope = rt.state.history.log.query.scope.clone();
+    press(&mut rt, Key::Text("m".into()), plain());
+    press(&mut rt, Key::Text("a".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.history.log.query.hide_merges, merges);
+    assert_eq!(rt.state.history.log.query.scope, scope);
+}
+
+#[test]
+fn repo_commits_scrolls_the_cursor_into_view_with_g() {
+    use glintdiff_core::history::CommitLogEntry;
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.history.log.entries = (0..201)
+            .map(|i| CommitLogEntry {
+                oid: format!("{i:040x}"),
+                short_oid: format!("{i:08x}"),
+                author_name: "A".to_string(),
+                author_email: "a@example.com".to_string(),
+                authored_at: 0,
+                subject: format!("Commit {i}"),
+                parents: Vec::new(),
+                refs: Vec::new(),
+                pull_request: None,
+            })
+            .collect();
+        s.history.log.loading = false;
+        s.history.log.next = None;
+        s.history.log.truncated = false;
+        s.history.cursor = 0;
+        s.history.version += 1;
+    });
+    settle(&mut rt);
+    press(&mut rt, Key::Text("G".into()), plain());
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.history.cursor, 200);
+    assert!(
+        rt.state.history.list_in_view.contains(&200),
+        "{:?}",
+        rt.state.history.list_in_view
+    );
+}
+
+#[test]
+fn a_commit_page_for_another_filter_is_dropped_by_the_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    let before = rt.state.history.log.len();
+    let old_query = rt.state.history.log.query.clone();
+    let page = glintdiff_core::history::CommitLogPage::default();
+    rt.update(|s, _| {
+        s.history.log.query.text = "nothing matches this".to_string();
+        s.history.log_seq += 1;
+        let seq = s.history.log_seq;
+        s.apply_history_resp(crate::worker::WorkerResp::CommitLogLoaded {
+            seq,
+            append: true,
+            query: Box::new(old_query),
+            page: Box::new(page),
+        });
+    });
+    assert_eq!(rt.state.history.log.len(), before);
+}
+
+#[test]
+fn the_commit_filter_applies_on_escape_in_the_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Text("f".into()), plain());
+    settle(&mut rt);
+    text_key(&mut rt, "clamp");
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.history.log.query.text, "clamp");
+    assert_eq!(rt.state.history.log.len(), 1);
+}
+
+#[test]
+fn repo_file_info_shows_the_dossier_of_the_file_in_the_pane() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    press(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
+    settle(&mut rt);
+
+    press(&mut rt, Key::Text("2".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
+    let dossier = rt.state.file_dossier.dossier.as_ref().expect("the dossier");
+    assert_eq!(dossier.path, "src/pricing.rs");
+    assert!(rt.find("tab-file-info").is_some());
+    assert!(rt.state.file_info.iter().any(|row| row.commit.is_some()));
 }
 
 #[test]

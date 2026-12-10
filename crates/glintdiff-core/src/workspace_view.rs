@@ -553,6 +553,64 @@ pub const NO_CHANGED_FILE_MESSAGE: &str = "No changed file to open in Review Vie
 pub struct FileInfoRow {
     pub label: &'static str,
     pub value: String,
+    /// The commit this row opens, when it is a recent commit of a file dossier.
+    pub commit: Option<String>,
+    /// A heading above the rows that follow it: the label is empty and the value is the
+    /// heading.
+    pub heading: bool,
+    /// The row opens the file's history in the commits list.
+    pub file_history: bool,
+}
+
+impl FileInfoRow {
+    /// A metadata row.
+    pub fn new(label: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            label,
+            value: value.into(),
+            commit: None,
+            heading: false,
+            file_history: false,
+        }
+    }
+
+    /// A heading above the rows that follow.
+    pub fn heading(value: impl Into<String>) -> Self {
+        Self {
+            label: "",
+            value: value.into(),
+            commit: None,
+            heading: true,
+            file_history: false,
+        }
+    }
+
+    /// The action that opens the file's history in the commits list.
+    pub fn file_history(value: impl Into<String>) -> Self {
+        Self {
+            label: "File history",
+            value: value.into(),
+            commit: None,
+            heading: false,
+            file_history: true,
+        }
+    }
+
+    /// A recent commit of a file dossier, which `Enter` or a click opens.
+    pub fn commit(label: &'static str, value: impl Into<String>, oid: impl Into<String>) -> Self {
+        Self {
+            label,
+            value: value.into(),
+            commit: Some(oid.into()),
+            heading: false,
+            file_history: false,
+        }
+    }
+}
+
+/// `1 addition`, `2 additions`.
+pub fn count_noun(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
 /// The File Info tab's rows for the source file in the pane, built once when that file loads.
@@ -561,48 +619,36 @@ pub fn file_info_rows(
     entry: Option<&crate::git::FileChangeStat>,
 ) -> Vec<FileInfoRow> {
     let mut rows = vec![
-        FileInfoRow {
-            label: "Path",
-            value: source.path.clone(),
-        },
-        FileInfoRow {
-            label: "Content",
-            value: if source.blob.is_binary {
-                "binary".to_string()
+        FileInfoRow::new("Path", source.path.clone()),
+        FileInfoRow::new(
+            "Content",
+            if source.blob.is_binary {
+                "binary"
             } else {
-                "text".to_string()
+                "text"
             },
-        },
-        FileInfoRow {
-            label: "Size",
-            value: format!("{} bytes", source.blob.size),
-        },
-        FileInfoRow {
-            label: "Lines",
-            value: source.blob.text.lines().count().to_string(),
-        },
+        ),
+        FileInfoRow::new("Size", format!("{} bytes", source.blob.size)),
+        FileInfoRow::new("Lines", source.blob.text.lines().count().to_string()),
     ];
     match entry {
         Some(entry) => {
-            rows.push(FileInfoRow {
-                label: "Change",
-                value: format!(
-                    "{} · {} additions, {} deletions",
+            rows.push(FileInfoRow::new(
+                "Change",
+                format!(
+                    "{} · {}, {}",
                     TreeBadge::of(entry).label(),
-                    entry.additions,
-                    entry.deletions
+                    count_noun(entry.additions, "addition"),
+                    count_noun(entry.deletions, "deletion")
                 ),
-            });
+            ));
         }
-        None => rows.push(FileInfoRow {
-            label: "Change",
-            value: "not part of this review".to_string(),
-        }),
+        None => rows.push(FileInfoRow::new("Change", "not part of this review")),
     }
-    rows.push(FileInfoRow {
-        label: "Symbols",
-        value: format!("{} in this file", source.symbols.len()),
-    });
+    rows.push(FileInfoRow::new(
+        "Symbols",
+        format!("{} in this file", source.symbols.len()),
+    ));
     rows
 }
 

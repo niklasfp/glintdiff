@@ -283,6 +283,37 @@ fn worker_msg(resp: WorkerResp) -> Msg {
         WorkerResp::JobDone(ImagePrepared { key, result }) => {
             Msg::WorkerImagePrepared { key, result }
         }
+        WorkerResp::CommitLogLoaded {
+            seq,
+            append,
+            query,
+            page,
+        } => Msg::History(glintdiff_tui::history_view::HistoryMsg::LogLoaded {
+            seq,
+            append,
+            query,
+            result: Ok(page),
+        }),
+        WorkerResp::CommitDetailLoaded { seq, detail } => {
+            Msg::History(glintdiff_tui::history_view::HistoryMsg::DetailLoaded {
+                seq,
+                result: Ok(detail),
+            })
+        }
+        WorkerResp::FileHistoryLoaded {
+            seq, append, page, ..
+        } => Msg::History(glintdiff_tui::history_view::HistoryMsg::FileLoaded {
+            seq,
+            append,
+            result: Ok(page),
+        }),
+        WorkerResp::FileDossierLoaded { seq, path, dossier } => {
+            Msg::History(glintdiff_tui::history_view::HistoryMsg::DossierLoaded {
+                seq,
+                path,
+                result: Ok(dossier),
+            })
+        }
         WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
         WorkerResp::WorktreesLoaded {
             seq,
@@ -307,6 +338,10 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         WorkerResp::SourceLoaded { .. } => "source_loaded",
         WorkerResp::DefinitionResolved { .. } => "definition_resolved",
         WorkerResp::PeekSnippetLoaded { .. } => "peek_loaded",
+        WorkerResp::CommitLogLoaded { .. } => "commit_log",
+        WorkerResp::CommitDetailLoaded { .. } => "commit_detail",
+        WorkerResp::FileHistoryLoaded { .. } => "file_history",
+        WorkerResp::FileDossierLoaded { .. } => "file_dossier",
         WorkerResp::JobDone(_) => "image_prepared",
         WorkerResp::ExternalSynced { .. }
         | WorkerResp::ReviewPublished { .. }
@@ -555,6 +590,43 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     app.input(&mut rec, "switch_to_repo_view", Msg::ToggleWorkspaceView)?;
     app.settle(&mut rec)?;
     rec.memory("repo_view_first_file");
+    // Repo View's commits: the list, its filters, the next page and a commit's inspector.
+    app.input(
+        &mut rec,
+        "open_commits",
+        Msg::History(glintdiff_tui::history_view::HistoryMsg::ToggleSubView),
+    )?;
+    app.settle(&mut rec)?;
+    app.input(
+        &mut rec,
+        "commit_cycle_scope",
+        Msg::History(glintdiff_tui::history_view::HistoryMsg::CycleScope),
+    )?;
+    app.settle(&mut rec)?;
+    app.input(
+        &mut rec,
+        "commit_toggle_merges",
+        Msg::History(glintdiff_tui::history_view::HistoryMsg::ToggleMerges),
+    )?;
+    app.settle(&mut rec)?;
+    if app.model.history.log.can_load_more() {
+        app.model.history.cursor = app.model.history.len().saturating_sub(1);
+        app.input(
+            &mut rec,
+            "commit_load_more",
+            Msg::History(glintdiff_tui::history_view::HistoryMsg::Activate),
+        )?;
+        app.settle(&mut rec)?;
+    }
+    if !app.model.history.is_empty() {
+        app.model.history.cursor = 0;
+        app.input(
+            &mut rec,
+            "open_commit",
+            Msg::History(glintdiff_tui::history_view::HistoryMsg::Activate),
+        )?;
+        app.settle(&mut rec)?;
+    }
     app.input(&mut rec, "switch_to_review_view", Msg::ToggleWorkspaceView)?;
     app.settle(&mut rec)?;
 

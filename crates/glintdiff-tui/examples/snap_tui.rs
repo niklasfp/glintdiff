@@ -125,6 +125,7 @@ const SCENES: &[&str] = &[
     "repo-view-preview",
     "worktrees",
     "worktrees-confirm",
+    "repo-commits",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -277,6 +278,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "inspector" => {
             model.inspector_open = true;
             model.inspector_tab = InspectorTab::AstSymbols;
+        }
+        "repo-commits" => {
+            use glintdiff_core::history::{CommitLogQuery, CommitScope};
+            model.enter_workspace_view(WorkspaceView::Repo);
+            model.nav_scope = NavScope::AllFiles;
+            model.repo_files = ws.list_repo_files()?;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            if let Some(path) = model
+                .repo_files
+                .iter()
+                .find(|path| path.ends_with(".rs"))
+                .cloned()
+            {
+                model.load_source_sync(&ws, &path, false)?;
+            }
+            model.history.sub_view = glintdiff_tui::NavSubView::Commits;
+            let links = model.external.links.clone();
+            let page = ws.commit_log(&CommitLogQuery::first(CommitScope::Head), None, &links)?;
+            model.history.log.replace(page);
+            // The second newest commit is usually a change with files worth showing.
+            let index = model.history.log.len().saturating_sub(2);
+            model.history.cursor = index;
+            if let Some(oid) = model.history.log.get(index).map(|entry| entry.oid.clone()) {
+                let detail = ws.commit_detail(&oid, &links)?;
+                model.history.inspector =
+                    Some(glintdiff_tui::history_view::CommitInspector::new(detail));
+            }
+            // The side panel shows the dossier of the file the pane last showed.
+            if let Some(path) = model.shown_path().map(str::to_string) {
+                let dossier = ws.file_dossier(&path, None, &links)?;
+                model.file_dossier.path = Some(path);
+                model.file_dossier.dossier = Some(dossier);
+                glintdiff_tui::history_view::rebuild_file_info(&mut model);
+            }
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::FileInfo;
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            model.status_message = None;
         }
         "repo-view" | "repo-view-preview" => {
             model.enter_workspace_view(WorkspaceView::Repo);

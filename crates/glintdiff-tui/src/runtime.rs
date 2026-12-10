@@ -68,6 +68,8 @@ enum Flow {
         /// The repository to open it in, when it is not the one open: a pull request of the
         /// Review Queue.
         repository: Option<PathBuf>,
+        /// The file and line to open in the review that starts.
+        file: Option<(String, u32)>,
     },
 }
 
@@ -344,6 +346,7 @@ fn session_loop(
                 target,
                 notice,
                 repository,
+                file,
             }) => {
                 let (next_path, next_base) = match repository {
                     Some(repository) if repository != ui.workspace.context.workdir => {
@@ -370,6 +373,15 @@ fn session_loop(
                     Ok(mut next) => {
                         // The notice is about the app, not the review: it stays.
                         next.model.crash = ui.model.crash.take();
+                        if let Some((path, line)) = &file {
+                            next.model.focused_path = Some(path.clone());
+                            next.model.pending_jump = Some((
+                                path.clone(),
+                                *line,
+                                glintdiff_core::store::DiffSide::New,
+                                None,
+                            ));
+                        }
                         // So is the Review Queue, with what it listed.
                         next.model.queue = std::mem::take(&mut ui.model.queue);
                         if let Some(protocol) = ui.model.preview.graphics {
@@ -743,6 +755,40 @@ fn event_loop(
                 WorkerResp::JobDone(ImagePrepared { key, result }) => {
                     Msg::WorkerImagePrepared { key, result }
                 }
+                WorkerResp::CommitLogLoaded {
+                    seq,
+                    append,
+                    query,
+                    page,
+                } => Msg::History(crate::history_view::HistoryMsg::LogLoaded {
+                    seq,
+                    append,
+                    query,
+                    result: Ok(page),
+                }),
+                WorkerResp::CommitDetailLoaded { seq, detail } => {
+                    Msg::History(crate::history_view::HistoryMsg::DetailLoaded {
+                        seq,
+                        result: Ok(detail),
+                    })
+                }
+                WorkerResp::FileHistoryLoaded {
+                    seq,
+                    path: _,
+                    append,
+                    page,
+                } => Msg::History(crate::history_view::HistoryMsg::FileLoaded {
+                    seq,
+                    append,
+                    result: Ok(page),
+                }),
+                WorkerResp::FileDossierLoaded { seq, path, dossier } => {
+                    Msg::History(crate::history_view::HistoryMsg::DossierLoaded {
+                        seq,
+                        path,
+                        result: Ok(dossier),
+                    })
+                }
                 WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
                 WorkerResp::WorktreesLoaded {
                     seq,
@@ -753,7 +799,15 @@ fn event_loop(
                     worktrees,
                     error,
                 },
-                WorkerResp::Error { task, message, .. } => Msg::WorkerError { task, message },
+                WorkerResp::Error { seq, task, message } => match task {
+                    glintdiff_core::worker::WorkerTask::CommitLog
+                    | glintdiff_core::worker::WorkerTask::CommitDetail
+                    | glintdiff_core::worker::WorkerTask::FileHistory
+                    | glintdiff_core::worker::WorkerTask::FileDossier => {
+                        Msg::WorkerHistoryError { seq, task, message }
+                    }
+                    _ => Msg::WorkerError { task, message },
+                },
             };
             let effects = update(model, msg);
             match execute_effects(
@@ -1212,6 +1266,10 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
     if key.code == KeyCode::Esc && model.symbol_list_focused() && model.symbols.is_filtered() {
         return Some(Msg::SymbolFilter(SymbolFilterMsg::Clear));
     }
+    // Repo View's history surfaces have keys of their own, before the global map.
+    if let Some(msg) = crate::history_view::map_key(model, key) {
+        return Some(msg);
+    }
     // `1`–`4` pick a side panel tab, as many as the view shows.
     if model.overlay == Overlay::None
         && let KeyCode::Char(digit @ '1'..='4') = key.code
@@ -1491,11 +1549,13 @@ fn execute_effects(
                 target,
                 notice,
                 repository,
+                file,
             } => {
                 return Ok(Flow::Switch {
                     target,
                     notice,
                     repository,
+                    file,
                 });
             }
             Effect::StartQueueRun(request) => {
@@ -1578,6 +1638,45 @@ fn execute_effects(
             Effect::RequestRepoFiles => {
                 worker.send(WorkerReq::ListRepoFiles {
                     target: model.target.clone(),
+                });
+            }
+            Effect::RequestCommitLog { seq, query, append } => {
+                worker.send(WorkerReq::LoadCommitLog {
+                    seq,
+                    query: Box::new(query),
+                    append,
+                    rev: None,
+                    links: Box::new(model.external.links.clone()),
+                });
+            }
+            Effect::RequestCommitDetail { seq, rev } => {
+                worker.send(WorkerReq::LoadCommitDetail {
+                    seq,
+                    rev,
+                    links: Box::new(model.external.links.clone()),
+                });
+            }
+            Effect::RequestFileHistory {
+                seq,
+                path,
+                cursor,
+                append,
+            } => {
+                worker.send(WorkerReq::LoadFileHistory {
+                    seq,
+                    path,
+                    cursor,
+                    append,
+                    rev: None,
+                    links: Box::new(model.external.links.clone()),
+                });
+            }
+            Effect::RequestFileDossier { seq, path } => {
+                worker.send(WorkerReq::LoadFileDossier {
+                    seq,
+                    path,
+                    rev: None,
+                    links: Box::new(model.external.links.clone()),
                 });
             }
             Effect::RequestLoadSource { path, allow_large } => {

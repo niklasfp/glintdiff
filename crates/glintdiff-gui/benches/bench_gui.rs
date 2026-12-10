@@ -330,6 +330,25 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     // Review ↔ Repo: the source view of the repository tree and back.
     gui.text_key(&mut rec, "switch_to_repo_view", "\\");
     gui.frames(&mut rec, "repo_view_first_file", 30);
+    // Repo View's commits: the list, its filters, the next page and a commit's inspector.
+    gui.text_key(&mut rec, "open_commits_g", "g");
+    gui.text_key(&mut rec, "open_commits_c", "c");
+    gui.frames(&mut rec, "commits_list", 10);
+    gui.text_key(&mut rec, "commit_cycle_scope", "a");
+    gui.text_key(&mut rec, "commit_toggle_merges", "m");
+    gui.act(&mut rec, "commit_load_more", |s, _| {
+        if s.history.log.can_load_more() {
+            s.history.cursor = s.history.len().saturating_sub(1);
+            s.history_activate();
+        }
+    });
+    gui.act(&mut rec, "open_commit", |s, _| {
+        if !s.history.is_empty() {
+            s.history.cursor = 0;
+            s.history_activate();
+        }
+    });
+    gui.frames(&mut rec, "commit_inspector", 10);
     gui.text_key(&mut rec, "switch_to_review_view", "\\");
     rec.memory("after_repo_round_trip");
 

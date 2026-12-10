@@ -573,6 +573,13 @@ impl GitRepository {
         })
     }
 
+    /// A handle to the repository for a read that needs `gix` itself, such as a revision
+    /// walk. The handle is thread-local and starts with no pack cache of its own; a caller
+    /// that reads many objects may set one on it.
+    pub(crate) fn handle(&self) -> gix::Repository {
+        self.repo.to_thread_local()
+    }
+
     pub fn workdir(&self) -> &Path {
         &self.workdir
     }

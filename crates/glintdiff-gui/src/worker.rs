@@ -622,6 +622,12 @@ impl AppState {
         }
     }
 
+    /// Forgets the jump that was on its way: another review is about to be resolved, and a
+    /// line of the one being left says nothing about it.
+    pub(crate) fn clear_pending_jump(&mut self) {
+        self.background.jump = None;
+    }
+
     /// Asks the worker to resolve `config.target` and list its changes. Everything asked
     /// before is overtaken, and nothing else is asked until the answer is there: it would be
     /// answered against a review the pane does not show yet.
@@ -740,6 +746,9 @@ impl AppState {
         if self.selected_path.as_deref() != Some(path) {
             self.nav_cursor = None;
         }
+        // Another file is selected: the commit inspector is about the one before it.
+        self.history.inspector = None;
+        self.history.inspector_seq += 1;
         self.selected_path = Some(path.to_string());
     }
 
@@ -1460,8 +1469,34 @@ impl AppState {
                     // is asked for once the reload that was on its way has finished.
                     self.ensure_repo_files_loaded();
                 }
+                self.switching_review = false;
                 // The stats the list came without, after the file: the rows in view first.
                 self.request_stats(FIRST_STATS_BATCH);
+                // `r` reads the history again only when the review's head moved; otherwise
+                // the pages that are loaded are still the ones the reader was in.
+                let head = self
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| ws.context.head_oid.clone());
+                if self.history_is_commits()
+                    && !self.history.log.is_empty()
+                    && self.history.log_head != head
+                {
+                    self.history.log_head = head.clone();
+                    self.reload_commit_log();
+                }
+                if self.history.file.is_some()
+                    && self.history.file_head != head
+                    && let Some(file) = &self.history.file
+                {
+                    let path = file.path.clone();
+                    self.history.file_head = head;
+                    self.request_file_history(path, None, false);
+                }
+                self.file_dossier.requested = None;
+                self.file_dossier.dossier = None;
+                self.request_dossier_if_wanted();
+                self.rebuild_file_info();
                 // The worktrees are local; they come after the first file and its stats so the
                 // badge never delays the diff. A later reload keeps the list it has.
                 if self.worktrees_seq == 0 {
@@ -1496,6 +1531,8 @@ impl AppState {
                     // change is settled now, once. No other order depends on them.
                     self.nav_rows_changed();
                 }
+                // The File Info rows show the change and review facts that may have moved.
+                self.rebuild_file_info();
             }
             WorkerResp::FileLoaded {
                 seq,
@@ -1532,6 +1569,7 @@ impl AppState {
                 self.sync_symbol_list();
                 self.sync_preview_after_load(load.preview_kept);
                 self.continue_jump_after_load(&load.path);
+                self.request_dossier_if_wanted();
             }
             WorkerResp::SourceLoaded {
                 seq,
@@ -1544,19 +1582,13 @@ impl AppState {
                 };
                 self.source_highlights = syntax;
                 self.source_gutter = gutter.map(|gutter| *gutter);
-                self.file_info = glintdiff_core::workspace_view::file_info_rows(
-                    &source,
-                    self.entries
-                        .iter()
-                        .find(|entry| entry.stat.path == source.path)
-                        .map(|entry| &entry.stat),
-                );
                 // Parsed lazily, only while `⌘` is held or the code's menu opens.
                 self.source_identifiers = Vec::new();
                 let same_file = self.main_view_mode == MainViewMode::Source
                     && self.source_view.as_ref().map(|sv| sv.path.as_str())
                         == Some(source.path.as_str());
                 self.source_view = Some(*source);
+                self.rebuild_file_info();
                 if same_file {
                     self.main_rows_changed();
                 } else {
@@ -1574,6 +1606,7 @@ impl AppState {
                 self.sync_symbol_list();
                 self.sync_preview_after_load(load.preview_kept);
                 self.continue_jump_after_load(&load.path);
+                self.request_dossier_if_wanted();
             }
             WorkerResp::RepoFilesLoaded { files, truncated } => {
                 if self.background.reload.is_some() {
@@ -1691,6 +1724,10 @@ impl AppState {
                     self.show_peek_snippet(*snippet);
                 }
             }
+            WorkerResp::CommitLogLoaded { .. }
+            | WorkerResp::CommitDetailLoaded { .. }
+            | WorkerResp::FileHistoryLoaded { .. }
+            | WorkerResp::FileDossierLoaded { .. } => self.apply_history_resp(resp),
             WorkerResp::JobDone(job) => match job {},
             WorkerResp::Error { seq, task, message } => self.apply_worker_error(seq, task, message),
         }
@@ -1704,7 +1741,10 @@ impl AppState {
                     return;
                 }
                 match self.background.reload.take() {
-                    Some(pending) => self.reload_failed(pending, &message),
+                    Some(pending) => {
+                        self.switching_review = false;
+                        self.reload_failed(pending, &message);
+                    }
                     None => {
                         // If it was the first list of this start, it is not on its way any
                         // more.
@@ -1750,6 +1790,32 @@ impl AppState {
             WorkerTask::Peek => {
                 if seq == self.background.nav_seq {
                     self.status_message = Some(format!("Peek failed: {message}"));
+                }
+            }
+            WorkerTask::CommitLog => {
+                if seq == self.history.log_seq {
+                    self.history.log.loading = false;
+                    self.status_message = Some(format!("Commits: {message}"));
+                }
+            }
+            WorkerTask::CommitDetail => {
+                if seq == self.history.inspector_seq {
+                    self.history.inspector = None;
+                    self.status_message = Some(format!("Commit: {message}"));
+                }
+            }
+            WorkerTask::FileHistory => {
+                if seq == self.history.file_seq {
+                    if let Some(history) = &mut self.history.file {
+                        history.loading = false;
+                    }
+                    self.status_message = Some(format!("File history: {message}"));
+                }
+            }
+            WorkerTask::FileDossier => {
+                if seq == self.file_dossier.seq {
+                    self.file_dossier.loading = false;
+                    self.file_dossier.error = Some(message);
                 }
             }
         }

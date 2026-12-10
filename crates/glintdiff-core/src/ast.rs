@@ -256,6 +256,24 @@ impl AstLanguage {
         }
     }
 
+    /// The name of the language as a reader knows it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::TypeScript => "TypeScript",
+            Self::Tsx => "TSX",
+            Self::JavaScript => "JavaScript",
+            Self::Python => "Python",
+            Self::Go => "Go",
+            Self::C => "C",
+            Self::Cpp => "C++",
+            Self::Java => "Java",
+            Self::CSharp => "C#",
+            Self::Ruby => "Ruby",
+            Self::Bash => "Shell",
+        }
+    }
+
     /// Detects the language from a file name that has no extension, or whose extension is not
     /// what names it (a dotfile). Matched without case.
     fn from_file_name(name: &str) -> Option<Self> {

@@ -29,6 +29,7 @@ pub mod focus;
 pub mod font_settings;
 pub mod front_matter;
 pub mod git;
+pub mod history;
 pub mod image_diff;
 pub mod issues;
 pub mod link_preview;

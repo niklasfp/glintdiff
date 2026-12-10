@@ -41,7 +41,7 @@ USAGE:
   glintdiff-bench core --repo <PATH> --scenario startup|watch [--base <REF>] [--mode <MODE>]
 
 FIXTURES (generated, deterministic, no network):
-  small, huge-file, many-files, pathological
+  small, huge-file, many-files, pathological; history (built on request, for the history target)
 
 RUN OPTIONS:
   --out <DIR>            Where results.json and summary.md are written (required)

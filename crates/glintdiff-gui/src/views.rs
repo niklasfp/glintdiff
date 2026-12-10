@@ -846,6 +846,9 @@ fn render_dirty_banner(theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    if s.history_is_commits() {
+        return crate::history_ui::render_navigator(s, theme, kit);
+    }
     let filter_pill = |id: &'static str, f: NavFilter| {
         let active = s.nav_filter == f;
         row()
@@ -891,38 +894,68 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .w_full()
         .padding(8.0)
         .gap(6.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-        .child(if s.view() == WorkspaceView::Review {
-            wrap_when_enlarged(row().w_full().gap(4.0).center_y(), theme)
-                .child(scope_pill("scope-changed", NavScope::Changed))
-                .child(scope_pill("scope-all", NavScope::AllFiles))
-                .child(el().grow(1.0))
-                .child(if s.nav_scope == NavScope::Changed {
-                    row()
-                        .key("btn-nav-mode")
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .cursor(Cursor::Pointer)
-                        .fill(theme.bar)
-                        .on_press(|st: &mut AppState| st.nav_mode = st.nav_mode.next())
-                        .child(
-                            text(s.nav_mode.label())
-                                .font(theme.small(kit))
-                                .color(theme.ink_secondary),
-                        )
-                } else {
-                    text(format!("{} files", s.repo_files.len()))
-                        .font(theme.mono_small(kit))
-                        .color(theme.muted)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle);
+    if s.view() == WorkspaceView::Repo {
+        // `Files | Commits`: the navigator's two lists. The commits list has its own header.
+        let sub = |id: &'static str, label: &'static str, commits: bool| {
+            let active = commits == s.history.is_commits();
+            let mut el = text(label)
+                .key(id)
+                .px(7.0)
+                .py(2.0)
+                .radius(4.0)
+                .font(theme.small(kit))
+                .color(if active { theme.accent } else { theme.muted });
+            if active {
+                el = el.fill(theme.selected_bg);
+            }
+            el.cursor(Cursor::Pointer)
+                .on_press(move |st: &mut AppState| {
+                    if st.history.is_commits() != commits {
+                        st.toggle_history_subview();
+                    }
                 })
-        } else {
-            row().w_full().center_y().child(
+        };
+        header = header.child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(sub("nav-files", "Files", false))
+                .child(sub("nav-commits", "Commits", true)),
+        );
+    }
+    header = header.child(if s.view() == WorkspaceView::Review {
+        wrap_when_enlarged(row().w_full().gap(4.0).center_y(), theme)
+            .child(scope_pill("scope-changed", NavScope::Changed))
+            .child(scope_pill("scope-all", NavScope::AllFiles))
+            .child(el().grow(1.0))
+            .child(if s.nav_scope == NavScope::Changed {
+                row()
+                    .key("btn-nav-mode")
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(theme.bar)
+                    .on_press(|st: &mut AppState| st.nav_mode = st.nav_mode.next())
+                    .child(
+                        text(s.nav_mode.label())
+                            .font(theme.small(kit))
+                            .color(theme.ink_secondary),
+                    )
+            } else {
                 text(format!("{} files", s.repo_files.len()))
                     .font(theme.mono_small(kit))
-                    .color(theme.muted),
-            )
-        });
+                    .color(theme.muted)
+            })
+    } else {
+        row().w_full().center_y().child(
+            text(format!("{} files", s.repo_files.len()))
+                .font(theme.mono_small(kit))
+                .color(theme.muted),
+        )
+    });
 
     if s.nav_scope == NavScope::Changed {
         header = header.child(
@@ -1288,6 +1321,9 @@ fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
 }
 
 fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
+    if s.view() == WorkspaceView::Repo && s.history.inspector.is_some() {
+        return crate::history_ui::render_inspector(s, theme, kit, syn);
+    }
     if s.main_view_mode == MainViewMode::Source
         && let Some(ref sv) = s.source_view
     {
@@ -2936,8 +2972,9 @@ fn inspector_tab_key(tab: InspectorTab) -> &'static str {
     }
 }
 
-/// The File Info tab in Repo View: what the file in the pane is, from what both views already
-/// know. Later phases add its history and blame.
+/// The File Info tab in Repo View, from the one core row model
+/// (`workspace_view::file_info_rows` plus the dossier's rows). A dossier's recent commit is
+/// pressable and opens in the commit inspector; the rest is read-only.
 fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     if s.file_info.is_empty() {
         return row()
@@ -2960,11 +2997,27 @@ fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     }
     s.file_info
         .iter()
-        .fold(col().w_full().gap(6.0), |body, info| {
-            body.child(
-                row()
+        .enumerate()
+        .fold(col().w_full().gap(6.0), |body, (index, info)| {
+            if info.heading {
+                return body.child(
+                    text(info.value.clone())
+                        .px(6.0)
+                        .py(4.0)
+                        .font(theme.section_heading(kit))
+                        .color(theme.ink_secondary),
+                );
+            }
+            let selected = s.file_info_cursor == index && s.focused_pane() == FocusPane::Inspector;
+            if info.file_history {
+                let action = row()
+                    .key(format!("file-info-row-{index}"))
                     .w_full()
                     .gap(10.0)
+                    .on_press(move |st: &mut AppState| {
+                        st.file_info_cursor = index;
+                        st.show_file_history();
+                    })
                     .child(
                         text(info.label)
                             .w(84.0)
@@ -2977,9 +3030,56 @@ fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                             .min_w(0.0)
                             .truncate()
                             .font(theme.small(kit))
-                            .color(theme.ink),
-                    ),
-            )
+                            .color(theme.accent),
+                    );
+                return body.child(if selected {
+                    action
+                        .fill(theme.selected_bg)
+                        .border(1.0, theme.border_focus)
+                } else {
+                    action
+                });
+            }
+            let value = match &info.commit {
+                Some(oid) => {
+                    let oid = oid.clone();
+                    crate::links_ui::linked_text(s, &info.value, theme)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(theme.small(kit))
+                        .color(theme.ink)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |st: &mut AppState| {
+                            st.file_info_cursor = index;
+                            st.open_commit(oid.clone());
+                        })
+                }
+                None => text(info.value.clone())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            };
+            let mut row = row()
+                .key(format!("file-info-row-{index}"))
+                .w_full()
+                .gap(10.0)
+                .on_press(move |st: &mut AppState| {
+                    st.file_info_cursor = index;
+                })
+                .child(
+                    text(info.label)
+                        .w(84.0)
+                        .font(theme.small(kit))
+                        .color(theme.muted),
+                )
+                .child(value);
+            if selected {
+                row = row.fill(theme.selected_bg).border(1.0, theme.border_focus);
+            }
+            body.child(row)
         })
 }
 
