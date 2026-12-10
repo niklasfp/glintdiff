@@ -2636,6 +2636,15 @@ fn render_search_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     Span::styled(format!("  [{flags}]"), Style::default().fg(t.muted)),
                 ]));
             }
+            if is_text
+                && model.view() == WorkspaceView::Repo
+                && let Some(note) = glintdiff_core::refs::browse_search_note(model.browse_ref())
+            {
+                lines.push(Line::styled(
+                    format!(" {note}"),
+                    Style::default().fg(t.warn),
+                ));
+            }
             lines.push(Line::styled(
                 format!(" {}", search.status_line()),
                 Style::default().fg(t.muted),
@@ -2993,9 +3002,6 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     "               Tab Details (j/k scroll them, Tab or Esc back to the rows)   p Hide or show the details",
-                ),
-                Line::raw(
-                    " Worktrees:   gw Main and linked worktrees   Enter Switch   c Compare with base   y Copy path",
                 ),
                 Line::raw(
                     " Repo refs:    Enter Browse read-only   c Compare   v Commits   f Filter   Esc Working tree   gw Worktrees",

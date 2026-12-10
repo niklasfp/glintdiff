@@ -555,7 +555,10 @@ pub struct FuzzyItem {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     RequestReload,
-    RequestRepoFiles,
+    RequestRepoFiles {
+        seq: u64,
+        target: DiffTarget,
+    },
     RequestLoadFile {
         stat: FileChangeStat,
         allow_large: bool,
@@ -800,6 +803,12 @@ pub struct AppModel {
     /// or vendored. Read on the worker thread once per listing.
     pub repo_file_info: Vec<RepoFileInfo>,
     pub repo_files_loaded: bool,
+    /// The number of the latest listing request, and what it is of: an answer to another one
+    /// changes nothing.
+    pub repo_files_seq: u64,
+    /// The target the held listing is of, and the one a request on its way is for.
+    pub repo_files_target: Option<DiffTarget>,
+    pub repo_files_pending_target: Option<DiffTarget>,
     /// The repository file listing stopped at its cap, so the tree is incomplete.
     pub repo_files_truncated: bool,
     /// Repo View's tree filters: path substring, one language, hide generated and vendored.
@@ -1544,6 +1553,9 @@ impl AppModel {
             repo_files: Vec::new(),
             repo_file_info: Vec::new(),
             repo_files_loaded: false,
+            repo_files_seq: 0,
+            repo_files_target: None,
+            repo_files_pending_target: None,
             repo_files_truncated: false,
             tree_filters: TreeFilters::default(),
             repo_files_shown: Vec::new(),
@@ -1903,6 +1915,9 @@ impl AppModel {
             if let Some(current) = self.current_jump_location() {
                 self.jump_history.push(current);
             }
+            // A ref remembered in Repo View would show its version of the file, not the one
+            // the review was searched.
+            self.views.memory_of_mut(WorkspaceView::Repo).browse_ref = None;
             self.switch_workspace_view(WorkspaceView::Repo, effects);
             // The switch hands the review's file over; the jump names the file it opens.
             self.pending_repo_handoff = None;
@@ -2066,10 +2081,11 @@ impl AppModel {
                 self.main_view_mode = MainViewMode::Source;
                 self.nav_scope = NavScope::AllFiles;
                 self.pending_repo_handoff = path.map(|path| (path, line));
+                // The held listing belongs to the working tree's target: another view keeps
+                // Repo View's own ref in its memory, and a listing of that ref is not this.
+                self.ensure_repo_files(effects);
                 if self.repo_files_loaded {
                     self.resolve_repo_handoff(effects);
-                } else {
-                    effects.push(Effect::RequestRepoFiles);
                 }
                 self.rebuild_nav_rows();
             }
@@ -2161,12 +2177,43 @@ impl AppModel {
     /// Source view, symbols, previews and blame read that revision, and everything that would
     /// write into the working tree is refused. The file the reader was in is kept when it
     /// exists there; another file is opened when it does not.
+    /// Asks for the repository listing when the held one is of another target. A request
+    /// already on its way for that target is left alone.
+    fn ensure_repo_files(&mut self, effects: &mut Vec<Effect>) {
+        let target = self.repo_target();
+        if self.repo_files_loaded && self.repo_files_target.as_ref() == Some(&target) {
+            return;
+        }
+        if self.repo_files_pending_target.as_ref() == Some(&target) {
+            return;
+        }
+        self.request_repo_files(effects);
+    }
+
+    /// Asks for the repository listing again, whatever is on its way. A browse change makes
+    /// the held listing, and any answer to it, belong to another target.
+    fn request_repo_files(&mut self, effects: &mut Vec<Effect>) {
+        self.repo_files_seq += 1;
+        self.repo_files_loaded = false;
+        self.repo_files_target = None;
+        let target = self.repo_target();
+        self.repo_files_pending_target = Some(target.clone());
+        effects.push(Effect::RequestRepoFiles {
+            seq: self.repo_files_seq,
+            target,
+        });
+    }
+
     pub fn set_browse_ref(
         &mut self,
         browse: Option<glintdiff_core::refs::BrowseRef>,
         effects: &mut Vec<Effect>,
     ) {
-        let keep = self.shown_path().map(str::to_string);
+        // The file the reader asked for last, also while it is still on its way.
+        let keep = self
+            .shown_path()
+            .map(str::to_string)
+            .or_else(|| self.focused_path.clone());
         let browsing = browse.is_some();
         self.views.memory_mut().browse_ref = browse;
         // Nothing in the pane belongs to the revision any more.
@@ -2186,6 +2233,14 @@ impl AppModel {
         self.repo_files_loaded = false;
         self.repo_files_truncated = false;
         self.pending_jump = None;
+        self.pending_comment = None;
+        self.pending_thread = None;
+        // Whatever was asked of the tree that is being left is dropped: its answer would be
+        // another target's file, symbols, definition or dossier.
+        self.file_seq += 1;
+        self.loading_file = false;
+        self.nav_seq += 1;
+        self.file_dossier.seq += 1;
         self.pending_repo_handoff = keep.map(|path| (path, 1));
         if browsing {
             self.history.sub_view = NavSubView::Files;
@@ -2195,7 +2250,8 @@ impl AppModel {
         }
         self.rebuild_nav_rows();
         if self.view() == WorkspaceView::Repo {
-            effects.push(Effect::RequestRepoFiles);
+            // Always asked again: an answer for the tree that was shown may be on its way.
+            self.request_repo_files(effects);
         }
     }
 
@@ -4028,6 +4084,7 @@ pub enum Msg {
         new_syntax: Vec<Vec<SyntaxSpan>>,
     },
     WorkerRepoFilesLoaded {
+        seq: u64,
         files: Vec<RepoFileInfo>,
         truncated: bool,
     },
@@ -4070,6 +4127,7 @@ pub enum Msg {
         outcome: Result<ImportReport, String>,
     },
     WorkerError {
+        seq: u64,
         task: WorkerTask,
         message: String,
     },
@@ -4110,6 +4168,8 @@ fn is_write_effect(effect: &Effect) -> bool {
             | Effect::ReopenComment { .. }
             | Effect::PublishPrReview { .. }
             | Effect::ActOnThread { .. }
+            | Effect::AcceptProposal { .. }
+            | Effect::DismissProposal { .. }
             | Effect::SetIssuePin(_)
     )
 }
@@ -4811,7 +4871,19 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             return effects;
         }
-        Msg::WorkerError { task, message: err } => {
+        Msg::WorkerError {
+            seq,
+            task,
+            message: err,
+        } => {
+            // A listing that was replaced while on its way does not report, and does not clear
+            // the request that replaced it.
+            if task == WorkerTask::RepoFiles {
+                if seq != model.repo_files_seq {
+                    return effects;
+                }
+                model.repo_files_pending_target = None;
+            }
             // Each indicator ends with its own task's failure, or with the worker's.
             if matches!(task, WorkerTask::Publish | WorkerTask::Open) {
                 model.publishing_review = None;
@@ -4839,7 +4911,16 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.status_message = Some(format!("Error: {err}"));
             return effects;
         }
-        Msg::WorkerRepoFilesLoaded { files, truncated } => {
+        Msg::WorkerRepoFilesLoaded {
+            seq,
+            files,
+            truncated,
+        } => {
+            if seq != model.repo_files_seq {
+                // Another listing was asked for while this one was on its way.
+                return effects;
+            }
+            model.repo_files_target = model.repo_files_pending_target.take();
             // Browse-at-Ref opens a file of the revision when the one the reader was in is not
             // there, so the Source view shows the ref rather than the file it replaced.
             let handoff_missing = model
@@ -4948,12 +5029,6 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         return handle_overlay_msg(model, msg);
     }
 
-    // A write is refused at the point of intent, before it changes anything.
-    if model.is_read_only_browse() && is_write_intent(&msg) {
-        model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
-        return effects;
-    }
-
     // Handle `g` two-key Vim chord (`gg` -> top, `gd` -> go to definition, `gt` / `gT` ->
     // next / previous side panel tab).
     let msg = match msg {
@@ -5013,6 +5088,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             other
         }
     };
+    // A write is refused at the point of intent, before it changes anything. The `g` chord
+    // is translated first: `gc` and `gv` are reads of the repository, not the keys they
+    // start from.
+    if model.is_read_only_browse() && is_write_intent(&msg) {
+        model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+        return effects;
+    }
     // A chord that became a movement (`gg`) belongs to the inspector or the commits list
     // when one of them has the keyboard.
     if let Some(history_msg) = crate::history_view::from_nav_msg(model, &msg) {
@@ -5803,8 +5885,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 return effects;
             }
             model.nav_scope = model.nav_scope.toggle();
-            if model.nav_scope == NavScope::AllFiles && !model.repo_files_loaded {
-                effects.push(Effect::RequestRepoFiles);
+            if model.nav_scope == NavScope::AllFiles {
+                model.ensure_repo_files(&mut effects);
             }
             model.rebuild_nav_rows();
         }

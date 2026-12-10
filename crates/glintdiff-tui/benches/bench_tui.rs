@@ -246,9 +246,15 @@ fn worker_msg(resp: WorkerResp) -> Msg {
         WorkerResp::StatsCompleted { seq, stats, error } => {
             Msg::WorkerStatsCompleted { seq, stats, error }
         }
-        WorkerResp::RepoFilesLoaded { files, truncated } => {
-            Msg::WorkerRepoFilesLoaded { files, truncated }
-        }
+        WorkerResp::RepoFilesLoaded {
+            seq,
+            files,
+            truncated,
+        } => Msg::WorkerRepoFilesLoaded {
+            seq,
+            files,
+            truncated,
+        },
         WorkerResp::SourceLoaded {
             seq,
             source,
@@ -331,7 +337,7 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             worktrees,
             error,
         },
-        WorkerResp::Error { task, message, .. } => Msg::WorkerError { task, message },
+        WorkerResp::Error { seq, task, message } => Msg::WorkerError { seq, task, message },
         WorkerResp::RefsLoaded { .. } | WorkerResp::AheadBehindLoaded { .. } => Msg::RequestReload,
     }
 }
@@ -379,9 +385,9 @@ impl App {
                     cli_base: self.model.cli_base.clone(),
                     target: self.model.target.clone(),
                 }),
-                Effect::RequestRepoFiles => Some(WorkerReq::ListRepoFiles {
-                    target: self.model.target.clone(),
-                }),
+                Effect::RequestRepoFiles { seq, target } => {
+                    Some(WorkerReq::ListRepoFiles { seq, target })
+                }
                 Effect::RequestStats { seq, stats } => {
                     Some(WorkerReq::CompleteStats { seq, stats })
                 }

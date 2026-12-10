@@ -642,6 +642,10 @@ pub struct AppState {
     /// or vendored. Read on the worker thread once per listing.
     pub repo_file_info: Vec<RepoFileInfo>,
     pub repo_files_loaded: bool,
+    /// The number of the latest listing request, and what the held listing is of: an answer
+    /// to another request changes nothing.
+    pub repo_files_seq: u64,
+    pub repo_files_target: Option<DiffTarget>,
     /// The repository file listing stopped at its cap, so the tree is incomplete.
     pub repo_files_truncated: bool,
     /// Repo View's tree filters: path substring, one language, hide generated and vendored.
@@ -1017,6 +1021,8 @@ impl AppState {
             repo_files: Vec::new(),
             repo_file_info: Vec::new(),
             repo_files_loaded: false,
+            repo_files_seq: 0,
+            repo_files_target: None,
             repo_files_truncated: false,
             tree_filters: TreeFilters::default(),
             repo_files_shown: Vec::new(),
@@ -1338,10 +1344,13 @@ impl AppState {
                 self.main_view_mode = MainViewMode::Source;
                 self.nav_scope = NavScope::AllFiles;
                 self.pending_repo_handoff = path.map(|path| (path, line));
-                if self.repo_files_loaded {
+                // The held listing may be of another target (the review's, or a ref another
+                // walk remembered): the handoff waits for the answer when it is.
+                self.ensure_repo_files_loaded();
+                if self.repo_files_loaded
+                    && self.repo_files_target.as_ref() == Some(&self.repo_target())
+                {
                     self.resolve_repo_handoff(tx);
-                } else {
-                    self.ensure_repo_files_loaded();
                 }
                 self.nav_rows_changed();
             }
@@ -1632,7 +1641,7 @@ impl AppState {
         self.background.start_search(
             repo,
             context,
-            self.config.target.clone(),
+            self.repo_target(),
             DiffSide::New,
             request,
             seq,
@@ -1698,6 +1707,9 @@ impl AppState {
             if let Some(current) = self.current_jump_location() {
                 self.jump_history.push(current);
             }
+            // A ref remembered in Repo View would show its version of the file, not the one
+            // the review was searched.
+            self.forget_browse_ref();
             self.switch_workspace_view(WorkspaceView::Repo, None);
             self.pending_repo_handoff = None;
         }
@@ -4788,8 +4800,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // Repo View's history surfaces have keys of their own while they are shown.
     // The commit inspector owns its keys while it is open and the main pane has the
     // keyboard, whatever the navigator shows. `Esc` closes it before it leaves a browsed ref.
-    if s.history.inspector.is_some() && s.focused_pane() == FocusPane::Diff && e.key == Key::Escape
-    {
+    if s.history.inspector.is_some() && e.key == Key::Escape {
         s.history.inspector = None;
         s.history.inspector_seq += 1;
         s.status_message = Some("Back to the commit list.".to_string());

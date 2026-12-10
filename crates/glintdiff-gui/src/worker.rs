@@ -155,6 +155,8 @@ pub struct Background {
     jump: Option<PendingJump>,
     /// The list of all repository files was asked for (or is wanted once a reload is done).
     repo_files_requested: bool,
+    /// The target the listing on its way is of.
+    pub repo_files_request_target: Option<DiffTarget>,
     syncing: bool,
     publishing: bool,
     /// The first change list of this start has not arrived yet. When it does, the first file
@@ -183,6 +185,7 @@ impl Default for Background {
             load: None,
             jump: None,
             repo_files_requested: false,
+            repo_files_request_target: None,
             syncing: false,
             publishing: false,
             first_list: false,
@@ -898,19 +901,51 @@ impl AppState {
         }
     }
 
+    /// Drops the file load on its way, and any jump that waited for it: whatever asked for
+    /// them belongs to another target.
+    pub(crate) fn forget_load(&mut self) {
+        self.background.file_seq += 1;
+        self.background.nav_seq += 1;
+        self.background.load = None;
+        self.background.jump = None;
+    }
+
     /// Lazily enumerates all repository files once (cached until next reload). The list
     /// arrives later; until then `repo_files` is empty.
     pub fn ensure_repo_files_loaded(&mut self) {
-        if self.repo_files_loaded || self.background.repo_files_requested || !self.has_worker() {
+        if !self.has_worker() {
             return;
         }
+        let target = self.repo_target();
+        if self.repo_files_loaded && self.repo_files_target.as_ref() == Some(&target) {
+            return;
+        }
+        if self.background.repo_files_request_target.as_ref() == Some(&target) {
+            return;
+        }
+        self.request_repo_files();
+    }
+
+    /// Asks for the repository listing again, whatever is on its way: a browse change makes
+    /// the held listing, and any answer to it, belong to another target.
+    pub(crate) fn request_repo_files(&mut self) {
+        if !self.has_worker() {
+            return;
+        }
+        self.repo_files_seq += 1;
+        self.repo_files_loaded = false;
+        self.repo_files_target = None;
+        let target = self.repo_target();
         self.background.repo_files_requested = true;
+        self.background.repo_files_request_target = Some(target.clone());
         if self.background.reload.is_some() {
             // Asked for when the reload is answered.
             return;
         }
-        let target = self.repo_target();
-        self.send_worker(WorkerReq::ListRepoFiles { target });
+        self.send_worker(WorkerReq::ListRepoFiles {
+            seq: self.repo_files_seq,
+            target,
+        });
     }
 
     /// Syncs GitHub PR metadata and linked Atlassian issues into SQLite cache.
@@ -1708,12 +1743,21 @@ impl AppState {
                 self.request_dossier_if_wanted();
                 self.blame_after_source_loaded();
             }
-            WorkerResp::RepoFilesLoaded { files, truncated } => {
+            WorkerResp::RepoFilesLoaded {
+                seq,
+                files,
+                truncated,
+            } => {
+                if seq != self.repo_files_seq {
+                    // Another listing was asked for while this one was on its way.
+                    return;
+                }
                 if self.background.reload.is_some() {
                     // Listed for the review that is being left: asked for again when the
                     // reload is answered.
                     return;
                 }
+                self.repo_files_target = self.background.repo_files_request_target.take();
                 let handoff_missing = self
                     .pending_repo_handoff
                     .as_ref()
@@ -1894,7 +1938,13 @@ impl AppState {
                 self.status_message = Some(format!("Failed to read {}: {message}", load.path));
             }
             WorkerTask::RepoFiles => {
+                if seq != self.repo_files_seq {
+                    // A listing that was replaced while on its way does not report, and does
+                    // not clear the request that replaced it.
+                    return;
+                }
                 self.background.repo_files_requested = false;
+                self.background.repo_files_request_target = None;
                 self.status_message = Some(format!("Repo file list error: {message}"));
             }
             WorkerTask::Sync => {
@@ -2021,7 +2071,9 @@ impl AppState {
         // After the file, so the pane does not wait for a listing of the whole repository.
         if self.repo_files_loaded || self.background.repo_files_requested {
             self.repo_files_loaded = false;
+            self.repo_files_target = None;
             self.background.repo_files_requested = false;
+            self.background.repo_files_request_target = None;
             self.ensure_repo_files_loaded();
         }
         // A ref can be moved by another program while the review is open.

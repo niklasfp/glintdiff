@@ -154,8 +154,12 @@ impl ReviewUi {
             model.enter_workspace_view(initial_view);
             model.nav_scope = crate::state::NavScope::AllFiles;
             model.rebuild_nav_rows();
+            model.repo_files_seq += 1;
+            let target = model.repo_target();
+            model.repo_files_pending_target = Some(target.clone());
             worker.send(WorkerReq::ListRepoFiles {
-                target: model.repo_target(),
+                seq: model.repo_files_seq,
+                target,
             });
         }
         model.status_message = startup_status(
@@ -714,9 +718,15 @@ fn event_loop(
                 WorkerResp::StatsCompleted { seq, stats, error } => {
                     Msg::WorkerStatsCompleted { seq, stats, error }
                 }
-                WorkerResp::RepoFilesLoaded { files, truncated } => {
-                    Msg::WorkerRepoFilesLoaded { files, truncated }
-                }
+                WorkerResp::RepoFilesLoaded {
+                    seq,
+                    files,
+                    truncated,
+                } => Msg::WorkerRepoFilesLoaded {
+                    seq,
+                    files,
+                    truncated,
+                },
                 WorkerResp::SourceLoaded {
                     seq,
                     source,
@@ -823,7 +833,7 @@ fn event_loop(
                     | glintdiff_core::worker::WorkerTask::FileDossier => {
                         Msg::WorkerHistoryError { seq, task, message }
                     }
-                    _ => Msg::WorkerError { task, message },
+                    _ => Msg::WorkerError { seq, task, message },
                 },
             };
             let effects = update(model, msg);
@@ -1667,7 +1677,7 @@ fn execute_effects(
             Effect::StartSearch { seq, request } => worker.start_search(
                 workspace.git.clone(),
                 workspace.context.clone(),
-                model.target.clone(),
+                model.repo_target(),
                 DiffSide::New,
                 request,
                 seq,
@@ -1764,10 +1774,8 @@ fn execute_effects(
             Effect::RequestStats { seq, stats } => {
                 worker.send(WorkerReq::CompleteStats { seq, stats });
             }
-            Effect::RequestRepoFiles => {
-                worker.send(WorkerReq::ListRepoFiles {
-                    target: model.repo_target(),
-                });
+            Effect::RequestRepoFiles { seq, target } => {
+                worker.send(WorkerReq::ListRepoFiles { seq, target });
             }
             Effect::ListRefs { seq } => worker.send(WorkerReq::ListRefs { seq }),
             Effect::AheadBehind { seq, tips } => {

@@ -213,12 +213,13 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 let next = update(model, Msg::WorkerStatsCompleted { seq, stats, error });
                 apply_effects_sync(next, model, ws);
             }
-            Effect::RequestRepoFiles => {
-                ws.target = model.target.clone();
+            Effect::RequestRepoFiles { seq, target } => {
+                ws.target = target.clone();
                 let listing = ws.list_repo_files_bounded().unwrap();
                 let next = update(
                     model,
                     Msg::WorkerRepoFilesLoaded {
+                        seq,
                         files: glintdiff_core::workspace_view::RepoFileInfo::classify(
                             listing.paths,
                             &ws.attrs,
@@ -522,7 +523,7 @@ fn run_search(
     worker.start_search(
         ws.git.clone(),
         ws.context.clone(),
-        model.target.clone(),
+        model.repo_target(),
         glintdiff_core::store::DiffSide::New,
         request,
         seq,
@@ -1859,6 +1860,7 @@ fn a_failed_parent_load_leaves_the_editor_allowed() {
     let effects = update(
         &mut model,
         Msg::WorkerError {
+            seq: 0,
             task: glintdiff_core::worker::WorkerTask::Source,
             message: "`src/calc.rs` is not in no-such-rev.".into(),
         },
@@ -10324,6 +10326,7 @@ fn a_start_whose_change_list_fails_stops_saying_that_it_is_listing() {
     let _ = update(
         &mut model,
         Msg::WorkerError {
+            seq: 0,
             task: glintdiff_core::worker::WorkerTask::Reload,
             message: "database is locked".into(),
         },
@@ -18040,6 +18043,7 @@ mod activity_indicators {
         let _ = update(
             &mut model,
             Msg::WorkerError {
+                seq: 0,
                 task: WorkerTask::File,
                 message: "unreadable".into(),
             },
@@ -18048,6 +18052,7 @@ mod activity_indicators {
         let _ = update(
             &mut model,
             Msg::WorkerError {
+                seq: 0,
                 task: WorkerTask::Open,
                 message: "stopped".into(),
             },
@@ -18075,6 +18080,7 @@ mod activity_indicators {
         let _ = update(
             &mut model,
             Msg::WorkerError {
+                seq: 0,
                 task: WorkerTask::Sync,
                 message: "GitHub could not be reached".into(),
             },
@@ -18097,6 +18103,7 @@ mod activity_indicators {
         let _ = update(
             &mut model,
             Msg::WorkerError {
+                seq: 0,
                 task: WorkerTask::File,
                 message: "cannot read".into(),
             },
@@ -18105,6 +18112,7 @@ mod activity_indicators {
         let _ = update(
             &mut model,
             Msg::WorkerError {
+                seq: 0,
                 task: WorkerTask::Publish,
                 message: "refused".into(),
             },
@@ -18941,6 +18949,162 @@ fn g_slash_searches_the_repository_and_a_result_opens_in_repo_view_source() {
     assert_eq!(model.view(), WorkspaceView::Review);
 }
 
+/// A repository whose `main` has a word the working tree does not, and whose working tree has
+/// one `main` does not.
+fn ref_and_tree_words_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/calc.rs"),
+        "pub fn refonly() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "main"]);
+    git(repo, &["checkout", "-b", "feat"]);
+    std::fs::write(
+        repo.join("src/calc.rs"),
+        "pub fn treeonly() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "feat"]);
+    dir
+}
+
+#[test]
+fn a_search_reads_the_browsed_ref_and_not_the_working_tree() {
+    let dir = ref_and_tree_words_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.set_browse_ref(
+        Some(glintdiff_core::refs::BrowseRef::new("main", "main")),
+        &mut Vec::new(),
+    );
+
+    // The dialog says whose files it searches.
+    model.open_repo_search();
+    let screen = render_to_string(&mut model, 160, 44);
+    assert!(
+        screen.contains("Searches main, not the working tree"),
+        "{screen}"
+    );
+
+    // A word only the ref has is found while browsing.
+    type_text(&mut model, &mut ws, "refonly");
+    let seq = model.search.as_ref().unwrap().seq;
+    let request = model.search.as_ref().unwrap().request.clone();
+    run_search(&mut ws, &mut model, seq, request);
+    assert!(
+        model
+            .search
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .any(|found| found.path == "src/calc.rs"),
+        "{:?}",
+        model.search.as_ref().unwrap().results
+    );
+
+    // A word only the working tree has is not, while the ref is browsed.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    model.open_repo_search();
+    type_text(&mut model, &mut ws, "treeonly");
+    let seq = model.search.as_ref().unwrap().seq;
+    let request = model.search.as_ref().unwrap().request.clone();
+    run_search(&mut ws, &mut model, seq, request);
+    assert!(
+        model.search.as_ref().unwrap().results.is_empty(),
+        "{:?}",
+        model.search.as_ref().unwrap().results
+    );
+
+    // Back on the working tree it is the other way round.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    model.set_browse_ref(None, &mut Vec::new());
+    model.open_repo_search();
+    type_text(&mut model, &mut ws, "treeonly");
+    let seq = model.search.as_ref().unwrap().seq;
+    let request = model.search.as_ref().unwrap().request.clone();
+    run_search(&mut ws, &mut model, seq, request);
+    assert!(
+        model
+            .search
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .any(|found| found.path == "src/calc.rs"),
+        "{:?}",
+        model.search.as_ref().unwrap().results
+    );
+
+    let _ = update(&mut model, Msg::OverlayCancel);
+    model.open_repo_search();
+    type_text(&mut model, &mut ws, "refonly");
+    let seq = model.search.as_ref().unwrap().seq;
+    let request = model.search.as_ref().unwrap().request.clone();
+    run_search(&mut ws, &mut model, seq, request);
+    assert!(
+        model.search.as_ref().unwrap().results.is_empty(),
+        "{:?}",
+        model.search.as_ref().unwrap().results
+    );
+}
+
+#[test]
+fn a_search_result_found_in_review_view_clears_a_remembered_browse() {
+    let dir = ref_and_tree_words_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // The ref is browsed, then the review is shown again: Repo View remembers it.
+    model.enter_workspace_view(WorkspaceView::Repo);
+    model.set_browse_ref(
+        Some(glintdiff_core::refs::BrowseRef::new("main", "main")),
+        &mut Vec::new(),
+    );
+    model.switch_workspace_view(WorkspaceView::Review, &mut Vec::new());
+    assert!(
+        model
+            .views
+            .memory_of(WorkspaceView::Repo)
+            .browse_ref
+            .is_some()
+    );
+
+    // The search of the review finds its working-tree word.
+    model.open_repo_search();
+    type_text(&mut model, &mut ws, "treeonly");
+    let seq = model.search.as_ref().unwrap().seq;
+    let request = model.search.as_ref().unwrap().request.clone();
+    run_search(&mut ws, &mut model, seq, request);
+    assert!(!model.search.as_ref().unwrap().results.is_empty());
+
+    // Opening it shows the file the search found, not the remembered ref's version.
+    press(&mut model, &mut ws, crossterm::event::KeyCode::Enter);
+    assert_eq!(model.view(), WorkspaceView::Repo);
+    assert!(
+        model
+            .views
+            .memory_of(WorkspaceView::Repo)
+            .browse_ref
+            .is_none(),
+        "the remembered ref is cleared"
+    );
+    assert_eq!(model.shown_path(), Some("src/calc.rs"));
+    let text = model
+        .source_view
+        .as_ref()
+        .map(|view| view.blob.text.clone())
+        .unwrap_or_default();
+    assert!(text.contains("treeonly"), "{text}");
+}
+
 #[test]
 fn a_search_that_is_edited_starts_over_and_drops_the_old_runs_answers() {
     let dir = setup_repo();
@@ -19425,7 +19589,9 @@ mod branches {
         select_short(&mut model, "feat/repo-view");
         let effects = update(&mut model, Msg::SelectOrActivate);
         assert!(
-            matches!(effects.as_slice(), [Effect::RequestRepoFiles]),
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RequestRepoFiles { .. })),
             "{effects:?}"
         );
         let browse = model.browse_ref().expect("browsing").clone();
@@ -19486,6 +19652,146 @@ mod branches {
         ));
     }
 
+    fn info(path: &str) -> glintdiff_core::workspace_view::RepoFileInfo {
+        glintdiff_core::workspace_view::RepoFileInfo {
+            path: path.to_string(),
+            language: None,
+            generated: false,
+            vendored: false,
+        }
+    }
+
+    fn request_seq(effects: &[Effect]) -> u64 {
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::RequestRepoFiles { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("the listing is asked for")
+    }
+
+    #[test]
+    fn a_listing_answer_for_a_replaced_request_changes_nothing() {
+        let (_dir, mut model) = branches_model();
+        // Browse, then return at once: two listings are asked for, the second the latest.
+        select_short(&mut model, "feat/repo-view");
+        let browse_seq = request_seq(&update(&mut model, Msg::SelectOrActivate));
+        let return_seq = request_seq(&update(&mut model, Msg::ReturnToWorkingTree));
+        assert!(return_seq > browse_seq);
+
+        // The browse's answer arrives late, after the return asked again: ignored.
+        let _ = update(
+            &mut model,
+            Msg::WorkerRepoFilesLoaded {
+                seq: browse_seq,
+                files: vec![info("src/refonly.rs")],
+                truncated: false,
+            },
+        );
+        assert!(model.repo_files.is_empty(), "{:?}", model.repo_files);
+        assert!(!model.repo_files_loaded);
+
+        // So does an old failure: the newer request keeps its place.
+        let _ = update(
+            &mut model,
+            Msg::WorkerError {
+                seq: browse_seq,
+                task: glintdiff_core::worker::WorkerTask::RepoFiles,
+                message: "unreadable".to_string(),
+            },
+        );
+        assert!(
+            model.repo_files_pending_target.is_some(),
+            "the newer request is still on its way"
+        );
+
+        // The working tree's answer is the one that fills the tree.
+        let _ = update(
+            &mut model,
+            Msg::WorkerRepoFilesLoaded {
+                seq: return_seq,
+                files: vec![info("src/treeonly.rs")],
+                truncated: false,
+            },
+        );
+        assert_eq!(model.repo_files, ["src/treeonly.rs"]);
+        assert_eq!(
+            model.repo_files_target,
+            Some(DiffTarget::BranchAndWorkingTree)
+        );
+    }
+
+    #[test]
+    fn browsing_before_the_first_listing_arrived_is_not_overwritten_by_it() {
+        let (_dir, mut model) = branches_model();
+        // The first listing of a start is on its way (seq 1), and a ref is browsed at once.
+        model.repo_files_seq = 1;
+        model.repo_files_pending_target = Some(DiffTarget::BranchAndWorkingTree);
+        select_short(&mut model, "feat/repo-view");
+        let browse_seq = request_seq(&update(&mut model, Msg::SelectOrActivate));
+        assert!(browse_seq > 1);
+        let _ = update(
+            &mut model,
+            Msg::WorkerRepoFilesLoaded {
+                seq: 1,
+                files: vec![info("src/treeonly.rs")],
+                truncated: false,
+            },
+        );
+        assert!(
+            model.repo_files.is_empty(),
+            "the first listing answers a tree that is no longer shown"
+        );
+        let _ = update(
+            &mut model,
+            Msg::WorkerRepoFilesLoaded {
+                seq: browse_seq,
+                files: vec![info("src/refonly.rs")],
+                truncated: false,
+            },
+        );
+        assert_eq!(model.repo_files, ["src/refonly.rs"]);
+        assert_eq!(
+            model.repo_files_target,
+            Some(DiffTarget::SingleCommit {
+                rev: "4d81f0c2a4b6d8e0f13579bdf02468ace13579bd".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn a_listing_of_another_target_is_asked_for_when_the_view_or_scope_needs_it() {
+        let (_dir, mut model) = branches_model();
+        model.switch_workspace_view(WorkspaceView::Review, &mut Vec::new());
+        // A ref's listing is held; All files in Review needs the review's target instead.
+        model.repo_files_loaded = true;
+        model.repo_files_target = Some(DiffTarget::SingleCommit {
+            rev: "main".to_string(),
+        });
+        model.nav_scope = NavScope::Changed;
+        let effects = update(&mut model, Msg::ToggleNavScope);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RequestRepoFiles { .. })),
+            "the held listing is of another target: {effects:?}"
+        );
+
+        // Back with a listing of the target that is asked for, nothing is asked again.
+        model.repo_files_loaded = true;
+        model.repo_files_target = Some(DiffTarget::BranchAndWorkingTree);
+        model.repo_files_pending_target = None;
+        model.nav_scope = NavScope::Changed;
+        let effects = update(&mut model, Msg::ToggleNavScope);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RequestRepoFiles { .. })),
+            "{effects:?}"
+        );
+    }
+
     #[test]
     fn a_tree_filter_applies_to_the_browsed_listing_not_to_the_one_left_behind() {
         let (_dir, mut model) = branches_model();
@@ -19503,7 +19809,13 @@ mod branches {
 
         select_short(&mut model, "feat/repo-view");
         let effects = update(&mut model, Msg::SelectOrActivate);
-        assert!(matches!(effects.as_slice(), [Effect::RequestRepoFiles]));
+        let seq = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::RequestRepoFiles { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("the listing is asked for");
         // Nothing of the tree the reader left is still shown or filtered: the answer for the
         // browsed commit is what the filters apply to.
         assert!(model.repo_file_info.is_empty());
@@ -19535,6 +19847,7 @@ mod branches {
         let effects = update(
             &mut model,
             Msg::WorkerRepoFilesLoaded {
+                seq,
                 files,
                 truncated: false,
             },
@@ -19548,7 +19861,7 @@ mod branches {
         assert!(
             effects
                 .iter()
-                .any(|effect| matches!(effect, Effect::RequestRepoFiles)),
+                .any(|effect| matches!(effect, Effect::RequestRepoFiles { .. })),
             "{effects:?}"
         );
         assert!(model.repo_file_info.is_empty());
@@ -19930,6 +20243,108 @@ mod browsing_writes {
     }
 
     #[test]
+    fn the_g_chord_still_works_while_browsing_and_plain_writes_do_not() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (_dir, mut model) = browsing();
+        let press = |model: &mut AppModel, ch: char| {
+            let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            let msg = glintdiff_tui::runtime::map_key(key, model, 10).expect("the key maps");
+            update(model, msg)
+        };
+
+        // `gc` cycles the navigator while a ref is browsed; it is not a comment.
+        press(&mut model, 'g');
+        assert!(model.pending_g);
+        let before = model.history.sub_view;
+        let _effects = press(&mut model, 'c');
+        assert!(!model.pending_g);
+        assert_eq!(model.overlay, Overlay::None, "no composer opened");
+        assert_ne!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL),
+            "gc is not a write"
+        );
+        assert_ne!(model.history.sub_view, before, "gc cycled the navigator");
+
+        // `gv` switches view while a ref is browsed; it is not a review mark.
+        press(&mut model, 'g');
+        press(&mut model, 'v');
+        assert_eq!(model.view(), WorkspaceView::Review);
+
+        // Back in Repo View the remembered ref still makes the view read-only, and the
+        // plain keys are the writes they are.
+        press(&mut model, '\\');
+        assert_eq!(model.view(), WorkspaceView::Repo);
+        assert!(model.is_read_only_browse());
+        let effects = press(&mut model, 'c');
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+        );
+        let effects = press(&mut model, 'v');
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn browsing_drops_the_file_load_on_its_way_and_keeps_the_file_it_was_for() {
+        let (_dir, mut model) = browsing();
+        // A load that has not arrived: no file in the pane yet, the path is the one asked for.
+        model.source_view = None;
+        model.focused_path = Some("src/being-read.rs".to_string());
+        model.loading_file = true;
+        let old_file_seq = model.file_seq;
+        let old_nav_seq = model.nav_seq;
+        let old_dossier_seq = model.file_dossier.seq;
+
+        let mut effects = Vec::new();
+        model.set_browse_ref(
+            Some(glintdiff_core::refs::BrowseRef::new("main", "main")),
+            &mut effects,
+        );
+        assert!(!model.loading_file, "the load is dropped");
+        assert_eq!(model.file_seq, old_file_seq + 1);
+        assert!(model.nav_seq > old_nav_seq, "definitions are dropped");
+        assert!(model.file_dossier.seq > old_dossier_seq, "dossiers too");
+        assert_eq!(
+            model.pending_repo_handoff,
+            Some(("src/being-read.rs".to_string(), 1)),
+            "the file that was being read is the one opened in the ref"
+        );
+
+        // Its answer, arriving late, changes nothing.
+        let source = glintdiff_core::SourceFileView {
+            path: "src/being-read.rs".to_string(),
+            blob: glintdiff_core::git::SourceFileBlob {
+                path: "src/being-read.rs".to_string(),
+                bytes: None,
+                text: "old target\n".to_string(),
+                is_binary: false,
+                truncated: false,
+                size: 11,
+            },
+            symbols: Vec::new(),
+            comments: Vec::new(),
+            preview: None,
+        };
+        let _ = update(
+            &mut model,
+            Msg::WorkerSourceLoaded {
+                seq: old_file_seq,
+                source: Box::new(source),
+                syntax: Vec::new(),
+                gutter: None,
+            },
+        );
+        assert!(model.source_view.is_none(), "the late source is dropped");
+    }
+
+    #[test]
     fn a_thread_action_is_refused_before_it_starts() {
         let (_dir, mut model) = browsing();
         model.overlay = Overlay::ThreadReply {
@@ -20009,14 +20424,65 @@ mod browsing_writes {
     }
 
     #[test]
+    fn esc_closes_the_commit_inspector_first_whichever_pane_has_the_keyboard() {
+        let dir = super::setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        let oid = model.context.head_oid.clone().unwrap();
+        let detail = ws.commit_detail(&oid, &model.external.links).unwrap();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.views.memory_mut().browse_ref =
+            Some(glintdiff_core::refs::BrowseRef::new(oid, "main"));
+        model.history.inspector = Some(glintdiff_tui::history_view::CommitInspector::new(detail));
+        // The navigator has the keyboard, not the pane the inspector was read in.
+        model.focus = FocusPane::Files;
+        let esc = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        let msg = glintdiff_tui::runtime::map_key(esc, &model, 10).unwrap();
+        let _ = update(&mut model, msg);
+        assert!(
+            model.history.inspector.is_none(),
+            "Esc closes the inspector from the navigator too"
+        );
+        assert!(model.is_read_only_browse(), "the browse stays");
+    }
+
+    #[test]
+    fn the_help_overlay_lists_each_key_group_once() {
+        let (_dir, mut model) = browsing();
+        let _ = update(&mut model, Msg::ToggleHelp);
+        let help = render_to_string(&mut model, 156, 60);
+        assert_eq!(
+            help.matches("Worktrees:").count(),
+            1,
+            "the worktrees line is there once: {help}"
+        );
+        assert!(help.contains("Repo refs:"), "{help}");
+        assert!(help.contains("Repo lists:"), "{help}");
+    }
+
+    #[test]
     fn the_ai_tab_says_it_reads_the_review_not_the_ref() {
         let (_dir, mut model) = browsing();
         model.inspector_open = true;
         model.inspector_tab = InspectorTab::Assistant;
+        model.assistant.begin_turn("is this safe?");
+        model
+            .assistant
+            .apply(&glintdiff_core::assistant::AssistantEvent::TextDelta(
+                "the newest line".to_string(),
+            ));
+        model.assistant.finish(None);
         let screen = render_to_string(&mut model, 156, 40);
         assert!(
             screen.contains("The assistant reads the review"),
             "the AI tab says what the assistant read: {screen}"
+        );
+        assert!(
+            screen.contains("the newest line"),
+            "the note's row does not push the newest line out: {screen}"
         );
     }
 }

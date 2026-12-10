@@ -3968,6 +3968,20 @@ fn mount_search(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El
                 .child(text(heading).font(theme.ui_semibold(kit)).color(theme.ink)),
         );
 
+    if is_text
+        && s.is_read_only_browse()
+        && let Some(note) = glintdiff_core::refs::browse_search_note(s.browse_ref())
+    {
+        card = card.child(
+            row().w_full().px(12.0).py(6.0).child(
+                text(note)
+                    .key("repo-search-scope")
+                    .font(theme.small(kit))
+                    .color(theme.warn),
+            ),
+        );
+    }
+
     if is_text {
         let input = TextInput::new(&s.search_input)
             .label("Repository search query")

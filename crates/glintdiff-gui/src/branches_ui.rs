@@ -517,6 +517,10 @@ impl AppState {
         self.source_identifiers.clear();
         self.source_gutter = None;
         self.blame.ready();
+        // Whatever was asked of the tree that is being left is dropped: its answer would be
+        // another target's file, definition or dossier.
+        self.forget_load();
+        self.file_dossier.seq += 1;
         self.file_dossier.dossier = None;
         self.file_info.clear();
         self.repo_files.clear();
@@ -533,7 +537,26 @@ impl AppState {
         }
         self.main_rows_changed();
         self.nav_rows_changed();
-        self.ensure_repo_files_loaded();
+        // Always asked again: an answer for the tree that was shown may be on its way.
+        self.request_repo_files();
+    }
+
+    /// Forgets a ref Repo View remembered, from any view. The pane's content belongs to that
+    /// ref, so it is dropped too: the next file is read from the review.
+    pub fn forget_browse_ref(&mut self) {
+        self.views.memory_of_mut(WorkspaceView::Repo).browse_ref = None;
+        self.source_view = None;
+        self.source_highlights.clear();
+        self.source_rev = None;
+        self.source_identifiers.clear();
+        self.source_gutter = None;
+        self.file_info.clear();
+        self.repo_files.clear();
+        self.repo_file_info.clear();
+        self.repo_files_loaded = false;
+        self.pending_repo_handoff = None;
+        self.main_rows_changed();
+        self.nav_rows_changed();
     }
 
     /// Esc from Browse-at-Ref, or the banner's button: the working tree again.

@@ -103,6 +103,7 @@ pub enum WorkerReq<F: WorkerFrontend> {
         stats: Vec<FileChangeStat>,
     },
     ListRepoFiles {
+        seq: u64,
         target: DiffTarget,
     },
     LoadFile {
@@ -264,6 +265,8 @@ pub enum WorkerResp<F: WorkerFrontend> {
         error: Option<String>,
     },
     RepoFilesLoaded {
+        /// The request this answers.
+        seq: u64,
         /// Every listed file with what Repo View's tree filters need: its language and
         /// whether it is generated or vendored, worked out once here.
         files: Vec<crate::workspace_view::RepoFileInfo>,
@@ -514,14 +517,15 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             let error = ws.complete_stats(&mut stats).err().map(|e| e.to_string());
             WorkerResp::StatsCompleted { seq, stats, error }
         }
-        WorkerReq::ListRepoFiles { target } => {
+        WorkerReq::ListRepoFiles { seq, target } => {
             ws.target = target;
             match ws.list_repo_files_bounded() {
                 Ok(listing) => WorkerResp::RepoFilesLoaded {
+                    seq,
                     files: crate::workspace_view::RepoFileInfo::classify(listing.paths, &ws.attrs),
                     truncated: listing.truncated,
                 },
-                Err(e) => failed(0, WorkerTask::RepoFiles, e),
+                Err(e) => failed(seq, WorkerTask::RepoFiles, e),
             }
         }
         WorkerReq::LoadSource {

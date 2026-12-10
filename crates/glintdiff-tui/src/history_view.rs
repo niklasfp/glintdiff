@@ -379,12 +379,12 @@ pub fn map_key(model: &AppModel, key: KeyEvent) -> Option<Msg> {
             _ => return None,
         }));
     }
-    // The inspector owns the keys while it is open and the main pane has the keyboard,
-    // whatever the navigator shows.
-    if model.history.inspector.is_some() && model.focus == FocusPane::Diff {
+    // The inspector owns its keys while it is open and the main pane has the keyboard,
+    // whatever the navigator shows. `Esc` closes it first whichever pane has the keyboard.
+    if model.history.inspector.is_some() {
         return Some(Msg::History(match key.code {
             KeyCode::Esc => HistoryMsg::Close,
-            KeyCode::Char('y') => HistoryMsg::CopyLink,
+            KeyCode::Char('y') if model.focus == FocusPane::Diff => HistoryMsg::CopyLink,
             _ => return None,
         }));
     }

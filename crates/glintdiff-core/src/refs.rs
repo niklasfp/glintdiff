@@ -802,9 +802,19 @@ pub fn ahead_behind_with_budget(
         .and_then(|oid| oid.parse::<gix::ObjectId>().ok())
         .ok_or_else(|| crate::error::CoreError::InvalidRef(base.to_string()))?;
     let cache = repo.commit_graph_if_enabled().ok().flatten();
-    let use_generations = cache
-        .as_ref()
-        .is_some_and(|graph| graph.generation_numbers_available());
+    // A shallow repository's boundary has parents it does not have, so nothing about the
+    // distance to them can be ordered by generation; a graph that cannot place a commit
+    // leaves it to the sort key as well.
+    let shallow: std::collections::HashSet<gix::ObjectId> = repo
+        .shallow_commits()
+        .ok()
+        .flatten()
+        .map(|commits| commits.iter().copied().collect())
+        .unwrap_or_default();
+    let use_generations = shallow.is_empty()
+        && cache
+            .as_ref()
+            .is_some_and(|graph| graph.generation_numbers_available());
 
     let mut counts = Vec::with_capacity(tips.len());
     let mut pops = 0;
@@ -819,6 +829,7 @@ pub fn ahead_behind_with_budget(
                 &repo,
                 cache.as_ref(),
                 use_generations,
+                &shallow,
                 tip_id,
                 base_id,
                 cap,
@@ -840,21 +851,47 @@ struct Paint {
 const LEFT: u8 = 1 << 0;
 const RIGHT: u8 = 1 << 1;
 
-/// Generation first when it exists, else committer time. Higher values pop first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WalkOrder {
+/// How far the walk looks past the done point when the order cannot be trusted: `SKEW_SLOP`
+/// more pops, restarted whenever one of them un-counts a commit.
+const SKEW_SLOP: usize = 64;
+
+/// What the queue is ordered by: generation number (higher is newer), then commit time. A
+/// commit the commit-graph cannot place, or one whose generation is 0, sits above every commit
+/// it can, because nothing says it is older than what is queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SortKey {
     generation: u32,
     time: i64,
-    /// Earlier enqueued first on a tie, so equal commit times still visit children before
-    /// parents.
+}
+
+impl SortKey {
+    fn of(commit: &gix::revwalk::graph::Commit<Paint>, use_generations: bool) -> Self {
+        Self {
+            generation: if use_generations {
+                commit
+                    .generation
+                    .filter(|generation| *generation > 0)
+                    .unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            },
+            time: commit.commit_time,
+        }
+    }
+}
+
+/// A queued commit: its sort key, and the order it was enqueued in so that equal keys pop
+/// deterministically, children before parents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalkOrder {
+    key: SortKey,
     sequence: u64,
 }
 
 impl Ord for WalkOrder {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.generation
-            .cmp(&other.generation)
-            .then(self.time.cmp(&other.time))
+        self.key
+            .cmp(&other.key)
             .then(other.sequence.cmp(&self.sequence))
     }
 }
@@ -865,186 +902,245 @@ impl PartialOrd for WalkOrder {
     }
 }
 
-fn order_of(
-    commit: &gix::revwalk::graph::Commit<Paint>,
-    use_generations: bool,
+/// One two-colour walk, like `ahead_behind` in Git's `commit-reach.c`: seed the tip LEFT and
+/// the base RIGHT, paint parents with their child's colours, and count a commit popped with
+/// exactly one colour for that side. A commit the other side reaches afterwards is taken back
+/// out of that count and painted with both colours, and its ancestors are repainted, so the
+/// common frontier is never counted. The walk ends when no single-colour commit is queued and
+/// the queue cannot hold anything older than what is counted, so it scales with the divergence
+/// instead of the shared history.
+struct TwoColour<'a, 'cache> {
+    graph: gix::revwalk::Graph<'a, 'cache, gix::revwalk::graph::Commit<Paint>>,
+    queue: gix::revwalk::PriorityQueue<WalkOrder, gix::ObjectId>,
+    /// The queued commits that carry exactly one colour.
+    single_queued: std::collections::HashSet<gix::ObjectId>,
+    /// The commits counted for one side, by their sort key and enqueue order.
+    counted: std::collections::BTreeMap<(SortKey, u64), (gix::ObjectId, u8)>,
+    counted_by_id: std::collections::HashMap<gix::ObjectId, (SortKey, u64)>,
+    ahead: usize,
+    behind: usize,
     sequence: u64,
-) -> WalkOrder {
-    WalkOrder {
-        generation: if use_generations {
-            commit.generation.unwrap_or(0)
+    use_generations: bool,
+    /// Commits whose parents are not in this repository (a shallow clone's boundary).
+    shallow: &'a std::collections::HashSet<gix::ObjectId>,
+    /// The pops the walk still looks past a done point whose order cannot be trusted.
+    skew_slop: usize,
+    /// An un-count restarts `skew_slop`.
+    uncounted_something: bool,
+}
+
+impl<'a, 'cache> TwoColour<'a, 'cache> {
+    fn new(
+        graph: gix::revwalk::Graph<'a, 'cache, gix::revwalk::graph::Commit<Paint>>,
+        use_generations: bool,
+        shallow: &'a std::collections::HashSet<gix::ObjectId>,
+    ) -> Self {
+        Self {
+            graph,
+            queue: gix::revwalk::PriorityQueue::new(),
+            single_queued: std::collections::HashSet::new(),
+            counted: std::collections::BTreeMap::new(),
+            counted_by_id: std::collections::HashMap::new(),
+            ahead: 0,
+            behind: 0,
+            sequence: 0,
+            use_generations,
+            shallow,
+            skew_slop: SKEW_SLOP,
+            uncounted_something: false,
+        }
+    }
+
+    fn count(&mut self, id: gix::ObjectId, key: SortKey, sequence: u64, colour: u8) {
+        if self.counted_by_id.contains_key(&id) {
+            return;
+        }
+        if colour == LEFT {
+            self.ahead += 1;
         } else {
-            0
-        },
-        time: commit.commit_time,
-        sequence,
+            self.behind += 1;
+        }
+        self.counted.insert((key, sequence), (id, colour));
+        self.counted_by_id.insert(id, (key, sequence));
+    }
+
+    /// Takes a commit out of the side it was counted for. Its ancestors are repainted by the
+    /// queue entry the caller adds.
+    fn uncount(&mut self, id: gix::ObjectId) {
+        let Some((key, sequence)) = self.counted_by_id.remove(&id) else {
+            return;
+        };
+        let Some((_, colour)) = self.counted.remove(&(key, sequence)) else {
+            return;
+        };
+        if colour == LEFT {
+            self.ahead = self.ahead.saturating_sub(1);
+        } else {
+            self.behind = self.behind.saturating_sub(1);
+        }
+        self.skew_slop = SKEW_SLOP;
+        self.uncounted_something = true;
+    }
+
+    fn lowest_counted(&self) -> Option<SortKey> {
+        self.counted.first_key_value().map(|((key, _), _)| *key)
+    }
+
+    fn queue(&mut self, id: gix::ObjectId, colour: u8) {
+        let old = self
+            .graph
+            .get(&id)
+            .map(|commit| commit.data.colours)
+            .unwrap_or(0);
+        if old & colour == colour {
+            return;
+        }
+        // The other colour reaches a commit that was counted: it is common after all.
+        if old != 0 && old & colour != colour {
+            self.uncount(id);
+        }
+        let Ok(Some(commit)) = self.graph.get_or_insert_full_commit(id, |commit| {
+            commit.data.colours |= colour;
+        }) else {
+            return;
+        };
+        if commit.data.colours == LEFT | RIGHT {
+            self.single_queued.remove(&id);
+        } else {
+            self.single_queued.insert(id);
+        }
+        let key = SortKey::of(commit, self.use_generations);
+        self.sequence += 1;
+        self.queue.insert(
+            WalkOrder {
+                key,
+                sequence: self.sequence,
+            },
+            id,
+        );
+    }
+
+    /// One pop: count, un-count, or repaint the common frontier. Returns the commit's colour
+    /// before the pop.
+    fn pop(&mut self, order: WalkOrder, id: gix::ObjectId) -> Option<u8> {
+        let Ok(Some(commit)) = self.graph.get_or_insert_full_commit(id, |_| {}) else {
+            return None;
+        };
+        let colours = commit.data.colours;
+        // A shallow clone's boundary has no parents here, whatever the commit says.
+        let parents = if self.shallow.contains(&id) {
+            Vec::new()
+        } else {
+            commit.parents.to_vec()
+        };
+        if colours == LEFT | RIGHT {
+            for parent in parents {
+                self.queue(parent, LEFT | RIGHT);
+            }
+            return Some(colours);
+        }
+        if colours != LEFT && colours != RIGHT {
+            return Some(colours);
+        }
+        self.single_queued.remove(&id);
+        self.count(id, order.key, order.sequence, colours);
+        for parent in parents {
+            self.queue(parent, colours);
+        }
+        Some(colours)
+    }
+
+    /// The walk is done when no single-colour commit is queued and nothing queued can be older
+    /// than the oldest counted commit. The comparison is strict: a commit whose key equals a
+    /// counted one may still be common.
+    fn done(&self) -> bool {
+        if !self.single_queued.is_empty() {
+            return false;
+        }
+        let Some((top, _)) = self.queue.peek() else {
+            return true;
+        };
+        match self.lowest_counted() {
+            Some(lowest) => top.key < lowest,
+            None => true,
+        }
+    }
+
+    /// Whether a done point is trustworthy: a queued commit with no generation may be newer
+    /// than it looks, so the walk looks `SKEW_SLOP` pops further before believing the count.
+    fn may_stop(&mut self) -> bool {
+        let unknown_order = self
+            .queue
+            .peek()
+            .is_some_and(|(order, _)| order.key.generation == u32::MAX);
+        if !unknown_order {
+            return true;
+        }
+        if self.uncounted_something {
+            self.uncounted_something = false;
+            self.skew_slop = SKEW_SLOP;
+        }
+        if self.skew_slop == 0 {
+            return true;
+        }
+        self.skew_slop -= 1;
+        false
     }
 }
 
-/// One two-colour walk, like `ahead_behind` in Git's `commit-reach.c`: seed the tip LEFT and
-/// the base RIGHT, paint parents with their child's colours, and count a commit popped with
-/// exactly one colour for that side. Common ancestry is painted with both colours and not
-/// counted, so the walk ends at the common frontier and scales with the divergence.
+#[allow(clippy::too_many_arguments)]
 fn two_colour_count(
     repo: &gix::Repository,
     cache: Option<&gix::commitgraph::Graph>,
     use_generations: bool,
+    shallow: &std::collections::HashSet<gix::ObjectId>,
     tip: gix::ObjectId,
     base: gix::ObjectId,
     cap: u32,
     budget: usize,
 ) -> (AheadBehind, usize) {
-    let mut graph = repo.revision_graph::<gix::revwalk::graph::Commit<Paint>>(cache);
-    let mut queue = gix::revwalk::PriorityQueue::<WalkOrder, gix::ObjectId>::new();
-    // The queued commits that carry exactly one colour. When it is empty, every queued commit
-    // carries both and the rest is common ancestry that need not be walked.
-    let mut single_queued = std::collections::HashSet::new();
-    let mut ahead = 0u32;
-    let mut behind = 0u32;
-    let mut ahead_capped = false;
-    let mut behind_capped = false;
+    let mut walk = TwoColour::new(
+        repo.revision_graph::<gix::revwalk::graph::Commit<Paint>>(cache),
+        use_generations,
+        shallow,
+    );
+    walk.queue(tip, LEFT);
+    walk.queue(base, RIGHT);
+
     let mut pops = 0usize;
-    let mut stopped = false;
-    // Without generations, an inverted parent time is the one sign of clock skew. Five of them
-    // stop the walk with an unfinished side rather than trust a walk that can no longer be
-    // ordered; the pop budget is the hard bound.
-    let mut skew_slop = 5;
-    let mut sequence = 0u64;
-
-    for (id, colour) in [(tip, LEFT), (base, RIGHT)] {
-        enqueue(
-            &mut graph,
-            &mut queue,
-            &mut single_queued,
-            id,
-            colour,
-            use_generations,
-            &mut sequence,
-        );
-    }
-
-    while !single_queued.is_empty() {
-        if pops >= budget {
-            stopped = true;
+    let mut budget_hit = false;
+    while !walk.queue.is_empty() || !walk.single_queued.is_empty() {
+        // A walk that finished exactly at its budget is finished, not cut.
+        if walk.done() && walk.may_stop() {
             break;
         }
-        let Some((_, id)) = queue.pop() else {
+        if pops >= budget {
+            budget_hit = true;
+            break;
+        }
+        let Some((order, id)) = walk.queue.pop() else {
             break;
         };
         pops += 1;
-        let Ok(Some(commit)) = graph.get_or_insert_full_commit(id, |_| {}) else {
-            continue;
-        };
-        let colours = commit.data.colours;
-        let time = commit.commit_time;
-        let parents = commit.parents.clone();
-        if colours == LEFT | RIGHT {
-            // Common. Its parents are common too; paint them both so a unique path that
-            // reaches one of them does not count it, but only until no single-colour commit
-            // is queued.
-            for parent in parents {
-                enqueue(
-                    &mut graph,
-                    &mut queue,
-                    &mut single_queued,
-                    parent,
-                    LEFT | RIGHT,
-                    use_generations,
-                    &mut sequence,
-                );
-            }
-            continue;
-        }
-        if colours != LEFT && colours != RIGHT {
-            continue;
-        }
-        single_queued.remove(&id);
-        if colours == LEFT {
-            if !ahead_capped {
-                ahead += 1;
-                if ahead >= cap {
-                    ahead_capped = true;
-                }
-            }
-        } else if !behind_capped {
-            behind += 1;
-            if behind >= cap {
-                behind_capped = true;
-            }
-        }
-        if ahead_capped && behind_capped {
-            break;
-        }
-        for parent in parents {
-            if !use_generations
-                && let Ok(Some(parent_commit)) = graph.get_or_insert_full_commit(parent, |_| {})
-                && parent_commit.commit_time > time
-            {
-                skew_slop -= 1;
-                if skew_slop == 0 {
-                    stopped = true;
-                    break;
-                }
-            }
-            enqueue(
-                &mut graph,
-                &mut queue,
-                &mut single_queued,
-                parent,
-                colours,
-                use_generations,
-                &mut sequence,
-            );
-        }
-        if stopped {
-            break;
-        }
+        walk.pop(order, id);
     }
 
+    let cap = cap as usize;
     let mut count = AheadBehind {
-        ahead,
-        behind,
-        ahead_capped,
-        behind_capped,
+        ahead: walk.ahead.min(cap) as u32,
+        behind: walk.behind.min(cap) as u32,
+        ahead_capped: walk.ahead >= cap,
+        behind_capped: walk.behind >= cap,
         ahead_unknown: false,
         behind_unknown: false,
     };
-    if stopped {
-        count.ahead_unknown = !ahead_capped && ahead < cap;
-        count.behind_unknown = !behind_capped && behind < cap;
+    if budget_hit {
+        // The walk stopped before it knew: a side that reached the cap is still `999+`, any
+        // other side is `n/a`.
+        count.ahead_unknown = !count.ahead_capped;
+        count.behind_unknown = !count.behind_capped;
     }
     (count, pops)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enqueue(
-    graph: &mut gix::revwalk::Graph<'_, '_, gix::revwalk::graph::Commit<Paint>>,
-    queue: &mut gix::revwalk::PriorityQueue<WalkOrder, gix::ObjectId>,
-    single_queued: &mut std::collections::HashSet<gix::ObjectId>,
-    id: gix::ObjectId,
-    colour: u8,
-    use_generations: bool,
-    sequence: &mut u64,
-) {
-    let old = graph
-        .get(&id)
-        .map(|commit| commit.data.colours)
-        .unwrap_or(0);
-    if old & colour == colour {
-        return;
-    }
-    let Ok(Some(commit)) = graph.get_or_insert_full_commit(id, |commit| {
-        commit.data.colours |= colour;
-    }) else {
-        return;
-    };
-    if commit.data.colours == LEFT | RIGHT {
-        single_queued.remove(&id);
-    } else {
-        single_queued.insert(id);
-    }
-    *sequence += 1;
-    queue.insert(order_of(commit, use_generations, *sequence), id);
 }
 
 /// A ref the repository is browsed at, in Repo View: a branch, tag or commit read from the
@@ -1098,6 +1194,12 @@ pub const BROWSE_RETURN_HINT: &str = "Esc returns to the working tree";
 /// The AI tab says this while Repo View browses a ref: the assistant reads the review, not the
 /// browsed commit.
 pub const BROWSE_AI_NOTE: &str = "The assistant reads the review, not the browsed ref.";
+
+/// What a search dialog says while Repo View browses a ref: whose files its matches come
+/// from, so a match is never taken for the working tree's.
+pub fn browse_search_note(browse: Option<&BrowseRef>) -> Option<String> {
+    browse.map(|browse| format!("Searches {}, not the working tree", browse.label))
+}
 
 /// Whether Repo View is at a ref that is not the checked-out working tree, so features that
 /// would write into the tree can refuse it. Code Mode, when it lands, wires its own refusal to
@@ -1888,6 +1990,282 @@ mod tests {
         let left = parts.next().unwrap().parse().unwrap();
         let right = parts.next().unwrap().parse().unwrap();
         (left, right)
+    }
+
+    /// Commits `file` with a fixed committer date, for the clock cases.
+    fn commit_file_at(dir: &Path, file: &str, text: &str, message: &str, date: i64) {
+        std::fs::write(dir.join(file), text).unwrap();
+        run_git(dir, &["add", "."]);
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", message])
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .env("GIT_AUTHOR_DATE", format!("{date} +0000"))
+            .env("GIT_COMMITTER_DATE", format!("{date} +0000"))
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A random DAG with merges, built with fast-import: four branch refs, each commit on one
+    /// of them, sometimes merging another branch's tip. Returns `(base, tip)` refs.
+    fn random_graph(dir: &Path, seed: u64, commits: usize, same_time: bool) -> (String, String) {
+        run_git(dir, &["init", "--quiet", "-b", "main"]);
+        let mut rng = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407)
+            | 1;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut script = String::new();
+        let mut time = 1_700_000_000i64;
+        script.push_str(&format!(
+            "commit refs/heads/b0\nmark :1\ncommitter T <t@e> {time} +0000\ndata 2\nr\n\n"
+        ));
+        let mut tips = [1usize; 4];
+        for i in 2..=commits {
+            let branch = (next() % 4) as usize;
+            if !same_time {
+                time += 1;
+            }
+            let parent = tips[branch];
+            let merge = (i > 3 && next() % 3 == 0)
+                .then(|| (next() as usize % (i - 1)) + 1)
+                .filter(|merge| *merge != parent);
+            let message = format!("c{i}\n");
+            script.push_str(&format!(
+                "commit refs/heads/b{branch}\nmark :{i}\ncommitter T <t@e> {time} +0000\ndata {}\n{message}from :{parent}\n",
+                message.len()
+            ));
+            if let Some(merge) = merge {
+                script.push_str(&format!("merge :{merge}\n"));
+            }
+            script.push('\n');
+            tips[branch] = i;
+        }
+        script.push_str("done\n");
+        fast_import(dir, &script);
+        (
+            git_out(dir, &["rev-parse", "refs/heads/b0"]),
+            git_out(dir, &["rev-parse", "refs/heads/b1"]),
+        )
+    }
+
+    /// The walk's count of a small graph, checked to be exact and to equal Git's.
+    fn assert_counts_like_git(dir: &Path, base: &str, tip: &str, label: &str) {
+        let git = GitRepository::discover(dir).unwrap();
+        let expected = rev_list_counts(dir, tip, base);
+        let counts = ahead_behind(
+            &git,
+            base,
+            &[AheadBehindTip {
+                key: "tip".to_string(),
+                oid: tip.to_string(),
+            }],
+        )
+        .unwrap();
+        let count = counts[0].1;
+        assert!(
+            !count.ahead_unknown && !count.behind_unknown,
+            "{label}: a small graph is counted, not given up on: {count:?}"
+        );
+        assert_eq!(
+            (count.ahead, count.behind),
+            expected,
+            "{label}: {}",
+            count.label()
+        );
+    }
+
+    #[test]
+    fn a_partial_commit_graph_still_counts_only_what_is_unique() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        for n in 1..=19 {
+            commit_file(
+                &repo_dir,
+                "history.txt",
+                &format!("{n}\n"),
+                &format!("history {n}"),
+            );
+        }
+        // Twenty commits in the graph, then one new commit on each side of them.
+        run_git(&repo_dir, &["commit-graph", "write", "--reachable"]);
+        run_git(&repo_dir, &["checkout", "-b", "feat"]);
+        commit_file(&repo_dir, "feat.txt", "1\n", "feat 1");
+        let tip = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+        commit_file(&repo_dir, "main.txt", "1\n", "main 1");
+        assert_eq!(rev_list_counts(&repo_dir, "feat", "main"), (1, 1));
+        assert_counts_like_git(&repo_dir, "main", &tip, "one commit each after the graph");
+    }
+
+    #[test]
+    fn a_base_commit_dated_before_its_parent_is_not_counted_twice() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        for n in 1..=19 {
+            commit_file(
+                &repo_dir,
+                "history.txt",
+                &format!("{n}\n"),
+                &format!("history {n}"),
+            );
+        }
+        run_git(&repo_dir, &["checkout", "-b", "feat"]);
+        commit_file(&repo_dir, "feat.txt", "1\n", "feat 1");
+        let tip = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+        // The base's newest commit says it is older than its parent.
+        commit_file_at(&repo_dir, "main.txt", "1\n", "main 1", 1_500_000_000);
+        assert_eq!(rev_list_counts(&repo_dir, "feat", "main"), (1, 1));
+        assert_counts_like_git(&repo_dir, "main", &tip, "a backdated base commit");
+    }
+
+    #[test]
+    fn commits_in_the_same_second_are_counted_exactly() {
+        let root = tempfile::tempdir().unwrap();
+        let repo_dir = root.path().join("repo");
+        std::fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "--quiet", "-b", "main"]);
+        let same = 1_700_500_000;
+        commit_file_at(&repo_dir, "root.txt", "root\n", "root", same);
+        run_git(&repo_dir, &["checkout", "-b", "feat"]);
+        commit_file_at(&repo_dir, "feat.txt", "1\n", "feat 1", same);
+        commit_file_at(&repo_dir, "feat.txt", "2\n", "feat 2", same);
+        let tip = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+        for n in 1..=3 {
+            commit_file_at(
+                &repo_dir,
+                "main.txt",
+                &format!("{n}\n"),
+                &format!("main {n}"),
+                same,
+            );
+        }
+        assert_eq!(rev_list_counts(&repo_dir, "feat", "main"), (2, 3));
+        assert_counts_like_git(&repo_dir, "main", &tip, "equal commit times");
+    }
+
+    #[test]
+    fn randomised_graphs_match_git_in_every_ordering_mode() {
+        for seed in 0..5u64 {
+            let root = tempfile::tempdir().unwrap();
+            let repo = root.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let (base, tip) = random_graph(&repo, seed, 13 + seed as usize, false);
+            assert_counts_like_git(&repo, &base, &tip, "no commit-graph");
+            run_git(&repo, &["commit-graph", "write", "--reachable"]);
+            assert_counts_like_git(&repo, &base, &tip, "full commit-graph");
+
+            // One new commit on each side after the graph was written.
+            run_git(&repo, &["checkout", "-b", "late-feat", &tip]);
+            commit_file(&repo, "late-feat.txt", "1\n", "late feat");
+            let late_tip = git_out(&repo, &["rev-parse", "HEAD"]);
+            run_git(&repo, &["checkout", "b0"]);
+            commit_file(&repo, "late-main.txt", "1\n", "late main");
+            let late_base = git_out(&repo, &["rev-parse", "HEAD"]);
+            assert_counts_like_git(&repo, &late_base, &late_tip, "partial commit-graph");
+        }
+
+        // Equal seconds and a full graph.
+        for seed in 0..3u64 {
+            let root = tempfile::tempdir().unwrap();
+            let repo = root.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let (base, tip) = random_graph(&repo, seed, 12, true);
+            assert_counts_like_git(&repo, &base, &tip, "equal times, no graph");
+            run_git(&repo, &["commit-graph", "write", "--reachable"]);
+            assert_counts_like_git(&repo, &base, &tip, "equal times, full graph");
+        }
+
+        // Two unrelated roots.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let repo = root.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            run_git(&repo, &["init", "--quiet", "-b", "main"]);
+            let mut script = String::new();
+            for (mark, name) in [(1, "left"), (2, "right")] {
+                script.push_str(&format!(
+                    "commit refs/heads/{name}\nmark :{mark}\ncommitter T <t@e> {} +0000\ndata 6\nroot\n\n",
+                    1_700_000_000 + mark
+                ));
+            }
+            for mark in 3..=6 {
+                let name = if mark % 2 == 0 { "left" } else { "right" };
+                let from = if name == "left" { 1 } else { 2 };
+                let message = format!("c{mark}\n");
+                script.push_str(&format!(
+                    "commit refs/heads/{name}\nmark :{mark}\ncommitter T <t@e> {} +0000\ndata {}\n{message}from :{from}\n\n",
+                    1_700_000_000 + mark,
+                    message.len()
+                ));
+            }
+            script.push_str("done\n");
+            fast_import(&repo, &script);
+            assert_counts_like_git(
+                &repo,
+                "right",
+                &git_out(&repo, &["rev-parse", "left"]),
+                "unrelated histories",
+            );
+        }
+
+        // One commit dated before its parent, on a small graph.
+        {
+            let (root, _other) = scratch_repo();
+            let repo_dir = root.path().join("repo");
+            run_git(&repo_dir, &["checkout", "-b", "skewed"]);
+            for n in 1..=3 {
+                commit_file(&repo_dir, "s.txt", &format!("{n}\n"), &format!("s{n}"));
+            }
+            commit_file_at(&repo_dir, "s.txt", "4\n", "s4", 1_400_000_000);
+            let tip = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+            assert_counts_like_git(&repo_dir, "main", &tip, "one skewed commit");
+        }
+    }
+
+    #[test]
+    fn a_shallow_clone_counts_to_its_boundary_like_git() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        for n in 1..=4 {
+            commit_file(&repo_dir, "h.txt", &format!("{n}\n"), &format!("h{n}"));
+        }
+        run_git(&repo_dir, &["checkout", "-b", "feat"]);
+        commit_file(&repo_dir, "f.txt", "1\n", "f1");
+        run_git(&repo_dir, &["checkout", "main"]);
+        commit_file(&repo_dir, "m.txt", "1\n", "m1");
+
+        let clone = root.path().join("shallow");
+        run_git(
+            root.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--depth",
+                "2",
+                "--no-single-branch",
+                &format!("file://{}", repo_dir.display()),
+                clone.to_str().unwrap(),
+            ],
+        );
+        assert!(clone.join(".git/shallow").is_file(), "the clone is shallow");
+        let tip = git_out(&clone, &["rev-parse", "origin/feat"]);
+        assert_counts_like_git(&clone, "origin/main", &tip, "a shallow clone");
     }
 
     #[test]

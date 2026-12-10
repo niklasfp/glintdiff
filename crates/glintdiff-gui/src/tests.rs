@@ -25050,7 +25050,7 @@ fn review_view_keeps_its_own_meaning_for_g_b_and_g_p() {
 #[test]
 fn one_blame_thread_serves_every_file_and_wakes_the_window() {
     let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = std::sync::Arc::clone(&fired);
@@ -25416,7 +25416,7 @@ fn a_widening_blame_does_not_say_blame_read_again() {
 #[test]
 fn a_dead_blame_thread_is_dropped_and_not_repainted() {
     let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     press(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
@@ -25516,7 +25516,7 @@ fn a_working_tree_line_is_marked_not_committed_yet() {
 #[test]
 fn an_overtaken_blame_answer_is_dropped() {
     let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     press(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
@@ -25683,7 +25683,7 @@ fn repo_view_successor_lists_its_tree() {
 #[test]
 fn repo_view_handoff_waits_for_the_file_listing() {
     let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
     assert!(rt.state.focused.is_some(), "the first diff arrived");
@@ -25764,7 +25764,7 @@ fn repo_to_review_handoff_moves_to_the_nearest_line_without_full_context() {
 #[test]
 fn all_files_asks_again_when_a_is_pressed_during_a_reload() {
     let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
 
@@ -25780,7 +25780,7 @@ fn all_files_asks_again_when_a_is_pressed_during_a_reload() {
 #[test]
 fn sync_in_repo_view_does_not_move_the_side_panel_tab() {
     let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
     window_key(&mut rt, Key::Text("\\".into()), plain());
@@ -25817,6 +25817,333 @@ fn alt() -> Mods {
         alt: true,
         ..Mods::default()
     }
+}
+
+/// A review whose `main` has a word the working tree does not, and whose working tree has one
+/// `main` does not.
+fn ref_and_tree_words_fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(
+        repo.join("src/calc.rs"),
+        "pub fn refonly() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "main"]);
+    git(&["checkout", "-b", "feat"]);
+    std::fs::write(
+        repo.join("src/calc.rs"),
+        "pub fn treeonly() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "feat"]);
+    Fixture {
+        _dir: dir,
+        config: GuiConfig {
+            repo_path: repo,
+            cli_base: None,
+            target: DiffTarget::BranchAndWorkingTree,
+            cli_theme: Some("auto".into()),
+            open_pr: None,
+            view: WorkspaceView::Review,
+        },
+    }
+}
+
+/// Opens the search dialog, types `text`, runs it on the search threads and waits for the end.
+fn search_for(rt: &mut Runtime<AppState>, text: &str) {
+    rt.update(|s, _| s.open_repo_search());
+    rt.update(|s, _| {
+        s.search_input = rune::TextEdit::new(text);
+        s.sync_search_input();
+    });
+    rt.update(|s, tx| s.restart_search(Some(tx)));
+    wait_for_search(rt);
+}
+
+/// A review whose `main` has a file the working tree does not, and whose working tree has one
+/// `main` does not, so a listing says which target it came from.
+fn ref_and_tree_paths_fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(repo.join("src/calc.rs"), "pub fn base() {}\n").unwrap();
+    std::fs::write(repo.join("src/refonly.rs"), "pub fn refonly() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "main"]);
+    git(&["checkout", "-b", "feat"]);
+    git(&["rm", "--quiet", "src/refonly.rs"]);
+    std::fs::write(repo.join("src/treeonly.rs"), "pub fn treeonly() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "feat"]);
+    Fixture {
+        _dir: dir,
+        config: GuiConfig {
+            repo_path: repo,
+            cli_base: None,
+            target: DiffTarget::BranchAndWorkingTree,
+            cli_theme: Some("auto".into()),
+            open_pr: None,
+            view: WorkspaceView::Review,
+        },
+    }
+}
+
+fn drain_answers(state: &mut AppState) {
+    // Each request is answered exactly once: receive exactly as many answers as there are.
+    let mut left = state.outstanding_requests();
+    while left > 0 && state.apply_next_answer() {
+        left -= 1;
+    }
+}
+
+#[test]
+fn gui_browsing_before_the_first_listing_arrived_keeps_the_refs_tree() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    // The working tree's listing arrives first, for a tree that is no longer shown.
+    drain_answers(&mut state);
+    assert!(state.repo_files_loaded);
+    assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
+    assert!(!state.repo_files.contains(&"src/treeonly.rs".to_string()));
+    assert_eq!(
+        state.repo_files_target,
+        Some(DiffTarget::SingleCommit {
+            rev: "main".to_string()
+        })
+    );
+}
+
+#[test]
+fn gui_browse_then_escape_at_once_ends_on_the_working_trees_listing() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    state.return_to_working_tree();
+    drain_answers(&mut state);
+    assert!(state.repo_files.contains(&"src/treeonly.rs".to_string()));
+    assert!(!state.repo_files.contains(&"src/refonly.rs".to_string()));
+    assert_eq!(
+        state.repo_files_target,
+        Some(DiffTarget::BranchAndWorkingTree)
+    );
+}
+
+#[test]
+fn gui_browse_review_reload_and_back_keeps_the_refs_tree() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    // Leaves before the listing arrived, reloads the review, comes back.
+    state.switch_workspace_view(WorkspaceView::Review, None);
+    state.reload_repo();
+    drain_answers(&mut state);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    drain_answers(&mut state);
+    assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
+    assert!(!state.repo_files.contains(&"src/treeonly.rs".to_string()));
+    assert_eq!(
+        state.repo_files_target,
+        Some(DiffTarget::SingleCommit {
+            rev: "main".to_string()
+        })
+    );
+}
+
+#[test]
+fn gui_browse_review_compare_and_back_keeps_the_refs_tree() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    state.switch_workspace_view(WorkspaceView::Review, None);
+    state.request_branches();
+    drain_answers(&mut state);
+    select_branch(&mut state, "feat");
+    state.branch_compare();
+    drain_answers(&mut state);
+    assert_eq!(state.views.active(), WorkspaceView::Review);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    drain_answers(&mut state);
+    assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
+    assert!(!state.repo_files.contains(&"src/treeonly.rs".to_string()));
+    assert_eq!(
+        state.repo_files_target,
+        Some(DiffTarget::SingleCommit {
+            rev: "main".to_string()
+        })
+    );
+}
+
+#[test]
+fn gui_all_files_in_review_asks_for_the_reviews_listing_again() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    drain_answers(&mut state);
+    state.switch_workspace_view(WorkspaceView::Review, None);
+    state.set_nav_scope(crate::NavScope::AllFiles);
+    drain_answers(&mut state);
+    assert!(state.repo_files.contains(&"src/treeonly.rs".to_string()));
+    assert_eq!(
+        state.repo_files_target,
+        Some(DiffTarget::BranchAndWorkingTree)
+    );
+    // Back in Repo View the ref is remembered and its own listing is asked for again.
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    drain_answers(&mut state);
+    assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
+    assert_eq!(
+        state.repo_files_target,
+        Some(DiffTarget::SingleCommit {
+            rev: "main".to_string()
+        })
+    );
+}
+
+#[test]
+fn gui_a_search_reads_the_browsed_ref_and_not_the_working_tree() {
+    let fx = ref_and_tree_words_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Repo, None));
+    settle(&mut rt);
+    rt.update(|s, _| s.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main"))));
+
+    // The dialog names the ref whose files it reads.
+    rt.update(|s, _| s.open_repo_search());
+    settle(&mut rt);
+    assert!(
+        drawn_text(&rt).contains("Searches main, not the working tree"),
+        "the search names its scope"
+    );
+    rt.update(|s, _| s.close_search());
+
+    // A word only the ref has is found while browsing.
+    search_for(&mut rt, "refonly");
+    assert!(
+        rt.state
+            .search
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .any(|found| found.path == "src/calc.rs"),
+        "{:?}",
+        rt.state.search.as_ref().unwrap().results
+    );
+
+    // A word only the working tree has is not, while the ref is browsed.
+    rt.update(|s, _| s.close_search());
+    search_for(&mut rt, "treeonly");
+    assert!(
+        rt.state.search.as_ref().unwrap().results.is_empty(),
+        "{:?}",
+        rt.state.search.as_ref().unwrap().results
+    );
+
+    // Back on the working tree it is the other way round.
+    rt.update(|s, _| s.close_search());
+    rt.update(|s, _| s.set_browse_ref(None));
+    search_for(&mut rt, "treeonly");
+    assert!(
+        rt.state
+            .search
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .any(|found| found.path == "src/calc.rs"),
+        "{:?}",
+        rt.state.search.as_ref().unwrap().results
+    );
+    rt.update(|s, _| s.close_search());
+    search_for(&mut rt, "refonly");
+    assert!(
+        rt.state.search.as_ref().unwrap().results.is_empty(),
+        "{:?}",
+        rt.state.search.as_ref().unwrap().results
+    );
+}
+
+#[test]
+fn gui_a_search_result_found_in_review_view_clears_a_remembered_browse() {
+    let fx = ref_and_tree_words_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    // The ref is browsed, then the review is shown again: Repo View remembers it.
+    rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Repo, None));
+    settle(&mut rt);
+    rt.update(|s, _| s.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main"))));
+    rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Review, None));
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .views
+            .memory_of(WorkspaceView::Repo)
+            .browse_ref
+            .is_some()
+    );
+
+    // A match of the review's own working tree opens the file that was searched.
+    search_for(&mut rt, "treeonly");
+    assert!(!rt.state.search.as_ref().unwrap().results.is_empty());
+    rt.update(|s, tx| s.jump_to_search_match(Some(tx)));
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert!(
+        rt.state
+            .views
+            .memory_of(WorkspaceView::Repo)
+            .browse_ref
+            .is_none(),
+        "the remembered ref is cleared"
+    );
+    assert_eq!(rt.state.shown_path(), Some("src/calc.rs"));
+    let text = rt
+        .state
+        .source_view
+        .as_ref()
+        .map(|view| view.blob.text.clone())
+        .unwrap_or_default();
+    assert!(text.contains("treeonly"), "{text}");
 }
 
 #[test]
@@ -26584,7 +26911,7 @@ fn wait_until_settled(rt: &mut Runtime<AppState>) {
 #[test]
 fn a_search_jump_to_a_file_that_is_not_loaded_lands_on_its_line() {
     let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
 
@@ -26618,7 +26945,7 @@ fn a_search_jump_to_a_file_that_is_not_loaded_lands_on_its_line() {
 #[test]
 fn a_search_jump_to_the_file_in_the_pane_keeps_the_match_column() {
     let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
 
@@ -27230,6 +27557,55 @@ fn gui_drafts_and_folds_are_refused_while_browsing() {
         state.status_message.as_deref(),
         Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL)
     );
+}
+
+#[test]
+fn gui_browsing_drops_the_file_load_on_its_way() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.open_repo_file("src/calc.rs", true);
+    assert!(state.pending_load().is_some(), "the file is on its way");
+
+    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    assert!(state.pending_load().is_none(), "the load is dropped");
+    assert_eq!(
+        state.pending_repo_handoff,
+        Some(("src/calc.rs".to_string(), 1)),
+        "the file that was being read is the one opened in the ref"
+    );
+}
+
+#[test]
+fn gui_escape_closes_the_commit_inspector_from_the_navigator_too() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    let detail = state
+        .workspace
+        .as_ref()
+        .and_then(|ws| {
+            ws.context
+                .head_oid
+                .as_deref()
+                .and_then(|oid| ws.commit_detail(oid, &state.external.links).ok())
+        })
+        .expect("a commit");
+    let oid = detail.oid.clone();
+    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
+    state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(oid, "main"));
+    // The navigator has the keyboard, not the pane the inspector was read in.
+    state.focus = FocusPane::Files;
+
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(
+        rt.state.history.inspector.is_none(),
+        "Esc closes the inspector from the navigator too"
+    );
+    assert!(rt.state.is_read_only_browse(), "the browse stays");
 }
 
 #[test]
