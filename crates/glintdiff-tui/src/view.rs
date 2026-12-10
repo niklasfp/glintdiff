@@ -3440,16 +3440,6 @@ fn render_switch_review_confirm(
     discard_selected: bool,
 ) {
     let t = &model.tui_theme;
-    let popup = centered_rect(64, 45, area);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .title(" Switch reviews? ")
-        .borders(Borders::ALL)
-        .style(t.surface_style())
-        .border_style(Style::default().fg(t.border_focus));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
     let mut lines = vec![
         Line::from(vec![Span::styled(
             "Another review will replace this one. This would be lost:",
@@ -3477,24 +3467,47 @@ fn render_switch_review_confirm(
         Span::styled("    ", Style::default()),
         hint("Esc: keep editing", !discard_selected),
     ]));
+    let line_count = lines.len();
+    // The box is exactly as tall as what it says (two border rows around the lines), and
+    // wide enough for the longest line, up to 64% of the window.
+    let needed = u16::try_from(line_count)
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let height = needed.min(area.height);
+    let longest = lines.iter().map(Line::width).max().unwrap_or(0);
+    let width = u16::try_from(longest)
+        .unwrap_or(u16::MAX)
+        .saturating_add(4)
+        .max(area.width.saturating_mul(64) / 100)
+        .min(area.width);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Switch reviews? ")
+        .borders(Borders::ALL)
+        .style(t.surface_style())
+        .border_style(Style::default().fg(t.border_focus));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
     frame.render_widget(Paragraph::new(lines).style(t.surface_style()), inner);
     let y = inner
         .y
-        .saturating_add(u16::try_from(text_lines_before_hint(drafts.len())).unwrap_or(0));
+        .saturating_add(u16::try_from(line_count.saturating_sub(1)).unwrap_or(0));
     model.hits.add_segments(
         inner.x,
         y,
         inner.right(),
         &[
             ("y: discard and switch", Some(Action::DiscardSwitch)),
+            ("    ", None),
             ("Esc: keep editing", Some(Action::Cancel)),
         ],
     );
-}
-
-/// The lines above the answers: the sentence, a blank, one line per draft, a blank.
-fn text_lines_before_hint(drafts: usize) -> usize {
-    2 + drafts + 1
 }
 
 #[cfg(test)]

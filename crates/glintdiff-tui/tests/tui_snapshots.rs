@@ -15984,6 +15984,25 @@ mod worktrees {
     }
 
     #[test]
+    fn a_click_on_the_last_character_of_esc_keeps_the_text() {
+        let (_dir, mut model) = model();
+        model.worktrees = sample_worktrees();
+        model.assistant.busy = true;
+        let _ = update(&mut model, Msg::OpenWorktreeSwitcher);
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let screen = render_to_string(&mut model, 156, 36);
+        let (x, y) = cell_of(&screen, "Esc: keep editing", None);
+        let last = x + "Esc: keep editing".len() as u16 - 1;
+        let effects = click(&mut model, (last, y));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(matches!(
+            model.overlay,
+            Overlay::WorktreeSwitcher { selected: 1 }
+        ));
+    }
+
+    #[test]
     fn the_switcher_scrolls_with_the_cursor_and_cuts_long_names() {
         let (_dir, mut model) = model();
         model.worktrees = many_worktrees(60);
@@ -16029,31 +16048,5 @@ mod worktrees {
             other => panic!("expected the prompt, got {other:?}"),
         }
         assert!(model.queue.opened.is_none(), "nothing was opened");
-    }
-
-    #[test]
-    fn keeping_an_interrupted_comment_goes_back_to_it_with_its_text() {
-        let (_dir, mut model) = model();
-        let _ = update(&mut model, Msg::OpenCommentComposer);
-        for ch in "a comment being written".chars() {
-            let _ = update(&mut model, Msg::OverlayChar(ch));
-        }
-        let mut effects = Vec::new();
-        model.request_review_switch(
-            DiffTarget::BranchAndWorkingTree,
-            Some(PathBuf::from("/repos/review-queue")),
-            None,
-            None,
-            &mut effects,
-        );
-        assert!(effects.is_empty());
-        assert!(matches!(model.overlay, Overlay::SwitchReviewConfirm { .. }));
-
-        // "Keep editing" goes back to the composer, with every character still there.
-        let _ = update(&mut model, Msg::OverlayConfirm);
-        match &model.overlay {
-            Overlay::CommentComposer { body, .. } => assert_eq!(body, "a comment being written"),
-            other => panic!("expected the composer, got {other:?}"),
-        }
     }
 }

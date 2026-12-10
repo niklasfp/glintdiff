@@ -372,6 +372,7 @@ mod tests {
 
     use super::*;
     use crate::git::GitRepository;
+    use crate::{DiffTarget, ReviewWorkspace};
 
     fn run_git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
@@ -559,6 +560,27 @@ mod tests {
         );
         // The worktree already open is no comparison.
         assert!(comparison_target("main", &rows[0]).is_none());
+    }
+
+    #[test]
+    fn a_comparisons_references_come_from_its_branch_not_its_name() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        run_git(&repo_dir, &["branch", "PROJ-9-old"]);
+        let target = DiffTarget::Range {
+            base: "main".to_string(),
+            head: "PROJ-9-old".to_string(),
+            name: Some("PROJ-9-old (worktree PROJ-8-old)".to_string()),
+        };
+        let ws = ReviewWorkspace::open(&repo_dir, None, target).unwrap();
+        assert_eq!(
+            ws.context.branch_name, "PROJ-9-old (worktree PROJ-8-old)",
+            "the session keeps its own name"
+        );
+        assert_eq!(ws.context.branch(), "PROJ-9-old");
+        let keys = ws.extract_branch_issue_keys(None);
+        assert!(keys.iter().any(|key| key == "PROJ-9"), "{keys:?}");
+        assert!(!keys.iter().any(|key| key == "PROJ-8"), "{keys:?}");
     }
 
     #[test]

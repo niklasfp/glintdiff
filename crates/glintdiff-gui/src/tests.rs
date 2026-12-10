@@ -22587,3 +22587,57 @@ fn switching_worktrees_asks_before_it_gives_up_a_comment_being_written() {
         .expect("a repository is open");
     assert_eq!(workdir, repo, "the worktree on screen did not change");
 }
+
+#[test]
+fn a_comparison_over_unsent_text_asks_first_and_discard_applies_it() {
+    let fx = create_worktree_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let before = rt.state.config.target.clone();
+    rt.update(|s, _| {
+        s.assistant_input = rune::TextEdit::new("a question not yet sent");
+    });
+
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("w".into()), plain());
+    window_key(&mut rt, Key::Text("j".into()), plain());
+    window_key(&mut rt, Key::Text("c".into()), plain());
+    assert!(rt.state.switch_awaits_answer());
+    assert_eq!(rt.state.config.target, before, "nothing was switched yet");
+
+    // `Tab` picks "Discard and compare"; `Enter` goes on.
+    window_key(&mut rt, Key::Tab, plain());
+    window_key(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(!rt.state.switch_awaits_answer());
+    assert!(
+        rt.state.assistant_input.text.is_empty(),
+        "the draft went with the review"
+    );
+    assert!(matches!(rt.state.config.target, DiffTarget::Range { .. }));
+}
+
+#[test]
+fn worktree_rows_are_keyed_and_truncated_by_worktree() {
+    let fx = create_fixture();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    settle(&mut rt);
+    let mut rows = glintdiff_core::refs::sample_worktrees();
+    rows[2].name = "a-worktree-with-a-name-that-is-far-too-long-for-its-columns".to_string();
+    rt.update(|s, _| {
+        s.worktrees = rows;
+        s.worktree_ui.open = true;
+        s.worktree_ui.selected = 2;
+    });
+    settle(&mut rt);
+    let keys = built_keys(&rt, "worktree-row-");
+    assert!(
+        keys.iter().any(|key| key == "worktree-row-PROJ-1234"),
+        "{keys:?}"
+    );
+    let drawn = drawn_text(&rt);
+    assert!(drawn.contains("…"), "{drawn}");
+    assert!(drawn.contains("PROJ-1234"), "{drawn}");
+    assert!(rt.find("worktree-glance-review-queue").is_some());
+    assert!(rt.find("worktree-glance-PROJ-1234").is_some());
+}

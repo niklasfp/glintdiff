@@ -63,10 +63,18 @@ pub fn mcp_server_command(
         DiffTarget::UncommittedOnly => "uncommitted",
         DiffTarget::SingleCommit { .. } => "commit",
         DiffTarget::SinceLastReview => "since-last-review",
-        // A range has no mode: it is named by its head. For a pull request review this is the
-        // ref it was fetched into, so the server opens the same commits without the network.
-        DiffTarget::Range { head, .. } => {
+        // A range has no mode: it is named by its head, its base and, when it has one of its
+        // own, its review name. For a pull request this is the ref it was fetched into, so the
+        // server opens the same commits without the network; a comparison reopens the same
+        // session, never the branch's checked-out one.
+        DiffTarget::Range { base, head, name } => {
+            if cli_base.is_none() && !base.trim().is_empty() {
+                cmd.extend(["--base".to_string(), base.clone()]);
+            }
             cmd.extend(["--head".to_string(), head.clone()]);
+            if let Some(name) = name {
+                cmd.extend(["--review-name".to_string(), name.clone()]);
+            }
             cmd.push(mcp_arg.to_string());
             return cmd;
         }
@@ -302,6 +310,34 @@ mod tests {
                 "--mode",
                 "since-last-review",
                 "--mcp"
+            ]
+        );
+
+        // A comparison reopens its own session, with its base and name, and no network.
+        let range = DiffTarget::Range {
+            base: "main".into(),
+            head: "feat/linked".into(),
+            name: Some("feat/linked (worktree linked)".into()),
+        };
+        assert_eq!(
+            mcp_server_command(
+                Path::new("/opt/glintdiff"),
+                Path::new("/work/repo"),
+                None,
+                &range,
+                "mcp",
+            ),
+            vec![
+                "/opt/glintdiff",
+                "--repo",
+                "/work/repo",
+                "--base",
+                "main",
+                "--head",
+                "feat/linked",
+                "--review-name",
+                "feat/linked (worktree linked)",
+                "mcp"
             ]
         );
     }

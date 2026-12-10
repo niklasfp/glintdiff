@@ -925,7 +925,7 @@ mod pull_request_end_to_end {
         );
         let export = String::from_utf8_lossy(&out.stdout);
         assert!(
-            export.contains("# GlintDiff Review — `PR #5 (origin)`"),
+            export.contains("# GlintDiff Review — `contribution`"),
             "{export}"
         );
         let out = glintdiff(&["--repo", repo, "--pr", "5", "export", "--format", "json"]);
@@ -1649,4 +1649,56 @@ fn queue_reads_its_switches_before_any_repository_inside_one_or_not() {
         assert!(out.status.success(), "{dir:?}: {out:?}");
         assert!(stdout.contains("Review Queue"), "{stdout}");
     }
+}
+
+/// The shared switches, parsed by the real clap definition, as the binaries do.
+#[derive(clap::Parser)]
+struct SharedReview {
+    #[command(flatten)]
+    review: glintdiff_core::cli_args::ReviewArgs,
+}
+
+#[test]
+fn the_agents_command_reopens_a_comparisons_own_session_and_base() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    std::fs::write(dir.path().join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "init"]);
+    git(dir.path(), &["branch", "feat/linked"]);
+
+    let target = DiffTarget::Range {
+        base: "main".into(),
+        head: "feat/linked".into(),
+        name: Some("feat/linked (worktree linked)".into()),
+    };
+    let original = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_glintdiff");
+    let cmd = glintdiff_core::assistant::runner::mcp_server_command(
+        Path::new(bin),
+        dir.path(),
+        None,
+        &target,
+        "mcp",
+    );
+    assert_eq!(cmd.last().map(String::as_str), Some("mcp"));
+    let args = &cmd[..cmd.len() - 1];
+    let parsed = <SharedReview as clap::Parser>::try_parse_from(args).expect("the emitted command");
+    let selection = parsed.review.selection().expect("a usable selection");
+    let DiffTarget::Range { head, name, .. } = &selection.target else {
+        panic!("expected a range, got {:?}", selection.target);
+    };
+    assert_eq!(head, "feat/linked");
+    assert_eq!(name.as_deref(), Some("feat/linked (worktree linked)"));
+    assert_eq!(selection.base.as_deref(), Some("main"));
+
+    let reopened =
+        ReviewWorkspace::open(dir.path(), selection.base.as_deref(), selection.target).unwrap();
+    assert_eq!(reopened.session.id, original.session.id);
+    assert_eq!(reopened.context.base_ref, original.context.base_ref);
+    assert_eq!(
+        reopened.context.branch_name,
+        "feat/linked (worktree linked)"
+    );
+    assert_eq!(reopened.context.branch(), "feat/linked");
 }

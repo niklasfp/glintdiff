@@ -376,21 +376,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "worktrees" | "worktrees-confirm" => {
             model.worktrees = glintdiff_core::refs::sample_worktrees();
             model.worktrees_loading = false;
+            model.overlay = glintdiff_tui::Overlay::WorktreeSwitcher { selected: 1 };
             if scene == "worktrees-confirm" {
-                model.overlay = glintdiff_tui::Overlay::SwitchReviewConfirm {
-                    target: DiffTarget::BranchAndWorkingTree,
-                    repository: Some(PathBuf::from("/repos/review-queue")),
-                    notice: Some("Switched to worktree review-queue.".to_string()),
-                    drafts: vec![
-                        "The comment you are writing",
-                        "The answer the assistant is still writing",
-                    ],
-                    discard_selected: false,
-                    previous: None,
-                    queue_open: None,
-                };
-            } else {
-                model.overlay = glintdiff_tui::Overlay::WorktreeSwitcher { selected: 1 };
+                // The question as the app reaches it: a switch while the assistant is still
+                // answering.
+                model.assistant.busy = true;
+                let _ = update(&mut model, glintdiff_tui::Msg::MoveDown);
+                let _ = update(&mut model, glintdiff_tui::Msg::OverlayConfirm);
             }
         }
         "issues" => {

@@ -82,7 +82,7 @@ use crate::providers::{
     build_atlassian_provider, build_github_issue_provider, build_github_provider,
     fetch_github_autolinks,
 };
-use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey};
+use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch};
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, collect_references, is_github_host,
 };
@@ -941,10 +941,10 @@ impl ReviewWorkspace {
         // branch that names its issues is the pull request's head branch, and its own number
         // is known even before the host has been asked.
         let key = self.pull_request_key();
-        let branch = match &key {
-            Some(_) => pr.map_or("", |p| p.head_ref.as_str()),
-            None => self.context.branch_name.as_str(),
-        };
+        // A comparison's session name may hold text the branch does not (its worktree id), and a
+        // pull request's branch comes with the pull request: references are read from the
+        // branch the review compares.
+        let branch = review_branch(&self.context, pr);
         collect_references(
             resolver,
             branch,
@@ -1057,7 +1057,7 @@ impl ReviewWorkspace {
                                 })
                         }
                         None => provider
-                            .fetch_for_branch(&self.context.branch_name)
+                            .fetch_for_branch(self.context.branch())
                             .and_then(|pr| match pr {
                                 Some(pr) => {
                                     Ok(Some(self.store.upsert_pr_cache(self.session.id, &pr)?))

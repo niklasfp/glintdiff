@@ -2435,46 +2435,22 @@ impl AppModel {
     }
 
     /// What switching to another review would lose: text typed and not sent, and an answer
-    /// still being written. One line each, in the words of the desktop app's question. It is
-    /// asked before a worktree switch, before another mode of the checked-out branch, before
-    /// a fetched pull request replaces the review, and before the queue opens another
-    /// repository or pull request.
+    /// still being written. Only what lives outside an overlay is here: a switch is asked for
+    /// while a prompt or the Review Queue is open, and a dialog that holds text is never
+    /// replaced by the question (the prompt is put aside and comes back). One line each, in
+    /// the words of the desktop app's question.
     pub fn unsaved_drafts(&self) -> Vec<&'static str> {
         let mut drafts = Vec::new();
-        if let Overlay::CommentComposer { body, .. } = &self.overlay
-            && !body.trim().is_empty()
-        {
-            drafts.push("The comment you are writing");
-        }
-        if let Overlay::PublishReview { summary_body, .. } = &self.overlay
-            && !summary_body.trim().is_empty()
-        {
-            drafts.push("The review summary you are writing");
-        }
         let kept_reply = self.external.pull_request.as_ref().is_some_and(|pr| {
             pr.threads
                 .iter()
                 .any(|thread| self.thread_actions.kept_reply(&thread.id).is_some())
         });
-        let reply_open = matches!(
-            &self.overlay,
-            Overlay::ThreadReply { body, .. } if !body.trim().is_empty()
-        );
-        if kept_reply || reply_open {
+        if kept_reply {
             drafts.push("The reply to a GitHub thread you are writing");
-        }
-        if let Overlay::AssistantPrompt { input, .. } = &self.overlay
-            && !input.trim().is_empty()
-        {
-            drafts.push("The question to the assistant you have not sent");
         }
         if self.assistant.busy {
             drafts.push("The answer the assistant is still writing");
-        }
-        if let Overlay::Settings(st) = &self.overlay
-            && st.dirty
-        {
-            drafts.push("The settings you changed and have not saved");
         }
         drafts
     }
@@ -3158,7 +3134,6 @@ fn next_in_queue_view(model: &AppModel) -> Option<&str> {
         .flatten()
 }
 
-/// What a review that is not the checked-out branch is called in a sentence.
 /// The choices of the mode switcher (`m`).
 ///
 /// For the checked-out branch: its diff modes and its commits. In a pull request review: the
@@ -5046,7 +5021,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             Msg::OverlayConfirm | Msg::SelectOrActivate => {
                 if let Some((_, target)) = options.get(*selected).cloned() {
                     model.overlay = Overlay::None;
-                    if target.range_head() != model.target.range_head() {
+                    if !target.same_review(&model.target) {
                         // Another review, with its own session, comments and conversation.
                         model.request_review_switch(target, None, None, None, &mut effects);
                     } else {

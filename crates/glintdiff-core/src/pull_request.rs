@@ -527,7 +527,7 @@ impl PullRequestKey {
 pub fn review_branch<'a>(ctx: &'a RepoContext, pr: Option<&'a PullRequestInfo>) -> &'a str {
     match PullRequestKey::from_review_name(&ctx.branch_name) {
         Some(_) => pr.map_or("", |p| p.head_ref.as_str()),
-        None => &ctx.branch_name,
+        None => ctx.branch(),
     }
 }
 
@@ -544,7 +544,7 @@ pub fn review_title<'a>(ctx: &'a RepoContext, pr: Option<&'a PullRequestInfo>) -
 pub fn review_phrase(ctx: &RepoContext) -> String {
     match PullRequestKey::from_review_name(&ctx.branch_name) {
         Some(key) => format!("pull request #{}", key.number()),
-        None => format!("branch `{}`", ctx.branch_name),
+        None => format!("branch `{}`", ctx.branch()),
     }
 }
 
@@ -1764,6 +1764,32 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_is_named_by_its_branch_but_kept_by_its_session_name() {
+        let mut comparison = RepoContext {
+            workdir: "/work".into(),
+            git_dir: "/work/.git".into(),
+            git_common_dir: "/work/.git".into(),
+            branch_name: "feat/PROJ-7-login (worktree PROJ-9-old)".into(),
+            head_branch: Some("feat/PROJ-7-login".into()),
+            head_oid: None,
+            base_ref: "main".into(),
+            base_oid: None,
+            merge_base_oid: None,
+            on_base_branch: false,
+            commits: Vec::new(),
+        };
+        assert_eq!(review_branch(&comparison, None), "feat/PROJ-7-login");
+        assert_eq!(review_title(&comparison, None), "feat/PROJ-7-login");
+        assert_eq!(review_phrase(&comparison), "branch `feat/PROJ-7-login`");
+
+        // A detached comparison keeps the label its glance is looked up by.
+        comparison.branch_name = "HEAD@deadbeef (worktree old-experiment)".into();
+        comparison.head_branch = Some("HEAD@deadbeef".into());
+        assert_eq!(review_branch(&comparison, None), "HEAD@deadbeef");
+        assert_eq!(review_phrase(&comparison), "branch `HEAD@deadbeef`");
+    }
+
+    #[test]
     fn the_review_name_is_never_a_branch_name() {
         let key = PullRequestKey::new("origin", 123).unwrap();
         let name = key.review_name();
@@ -1794,6 +1820,7 @@ mod tests {
             git_dir: "/work/.git".into(),
             git_common_dir: "/work/.git".into(),
             branch_name: name.into(),
+            head_branch: None,
             head_oid: None,
             base_ref: "main".into(),
             base_oid: None,

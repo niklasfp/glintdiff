@@ -646,7 +646,7 @@ impl AppState {
         };
         // The target that is resolved now, also when an earlier switch is still on its way.
         let previous = ws.target.clone();
-        let switches_review = self.config.target.range_head() != previous.range_head();
+        let switches_review = !self.config.target.same_review(&previous);
         let b = &mut self.background;
         b.reload_seq += 1;
         b.file_seq += 1;
