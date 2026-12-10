@@ -11,13 +11,20 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::comment_time::Clock;
+use crate::issues::IssueLink;
+use crate::issues::state::{github_issue_state, github_pull_state};
+use crate::providers::ReviewState;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
+use crate::review_queue::detail::{
+    CheckLine, CheckOutcome, DetailAnswer, DetailCache, DetailOutcome, LatestReview,
+    PreparedDetail, PullRequestDetail,
+};
 use crate::review_queue::provider::QueueEnrichment;
 use crate::review_queue::query::ViewQuery;
 use crate::review_queue::run::{QueueEvent, QueuePart, QueueStep};
 use crate::review_queue::{
     CiRollup, DiffSize, Involvement, Known, LocalFacts, QueueAuthor, QueueItem, QueueItemKey,
-    RequestedReviewer, ReviewQueue, Reviewer, SnoozeUntil, ThreadCount,
+    QueueRow, RequestedReviewer, ReviewQueue, Reviewer, SnoozeUntil, ThreadCount,
 };
 
 /// The host of every sample row.
@@ -396,6 +403,102 @@ fn sample_local_facts() -> Vec<(QueueItemKey, LocalFacts)> {
     ]
 }
 
+/// The details the host would give for a sample row, read from its host alone: `acme/app
+/// #412` has a description, the issue it closes, two reviews and its checks; every other row
+/// has a short description and no checks.
+pub fn sample_detail(item: &QueueItem) -> PullRequestDetail {
+    let rich = item.key.repo_path == "acme/app" && item.key.number == 412;
+    let (body, closing, reviews, checks, checks_state) = if rich {
+        (
+            "Two requests that both find the token expired both refresh it, and the second \
+             refresh revokes the token the first one just stored.\n\n\
+             - [x] Refresh under one lock\n\
+             - [ ] Retry once on a 401\n\n\
+             Part of PROJ-1234."
+                .to_string(),
+            vec![IssueLink {
+                display_key: "#381".to_string(),
+                url: format!("https://{SAMPLE_HOST}/acme/app/issues/381"),
+                title: "Token refresh fails under load".to_string(),
+                state: Some(github_issue_state("open", None)),
+            }],
+            vec![
+                LatestReview {
+                    login: "jon".to_string(),
+                    state: ReviewState::Approved,
+                },
+                LatestReview {
+                    login: "priya".to_string(),
+                    state: ReviewState::ChangesRequested,
+                },
+            ],
+            vec![
+                CheckLine {
+                    name: "build".to_string(),
+                    outcome: CheckOutcome::Passed,
+                },
+                CheckLine {
+                    name: "test (ubuntu)".to_string(),
+                    outcome: CheckOutcome::Passed,
+                },
+                CheckLine {
+                    name: "lint".to_string(),
+                    outcome: CheckOutcome::Passed,
+                },
+            ],
+            CiRollup::Passing,
+        )
+    } else {
+        (
+            format!("{}.", item.title),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            CiRollup::None,
+        )
+    };
+    let checks_total = u32::try_from(checks.len()).unwrap_or(u32::MAX);
+    PullRequestDetail {
+        key: item.key.clone(),
+        title: item.title.clone(),
+        state: github_pull_state("open", item.is_draft, false),
+        head_ref: format!("{}/pr-{}", item.author.login, item.key.number),
+        base_ref: item.base_ref.clone(),
+        body,
+        closing_issues: Known::Known(closing),
+        reviews: Known::Known(reviews),
+        checks_state: Known::Known(checks_state),
+        checks: Known::Known(checks),
+        checks_total,
+        updated_at: item.updated_at,
+        fetched_at: sample_fetched_at(),
+    }
+}
+
+/// The details a scene shows next to `rows`: read from the host for each, or with `loading`
+/// on their way. Filled through [`DetailCache::mark_loading`] and [`DetailCache::apply`] as a
+/// fetch fills them.
+pub fn sample_details<'a>(
+    rows: impl IntoIterator<Item = &'a QueueRow>,
+    loading: bool,
+) -> DetailCache {
+    let mut cache = DetailCache::default();
+    for row in rows {
+        cache.mark_loading(row);
+        if !loading {
+            let prepared = PreparedDetail::prepare(sample_detail(&row.item));
+            cache.apply(
+                DetailAnswer {
+                    key: row.item.key.clone(),
+                    outcome: DetailOutcome::Read(Ok(Box::new(prepared))),
+                },
+                sample_fetched_at(),
+            );
+        }
+    }
+    cache
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +587,36 @@ mod tests {
                 Some("not cloned · snoozed until it changes".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn the_sample_details_read_as_the_host_would_answer() {
+        use crate::review_queue::detail::{DetailStatus, DetailView};
+
+        let queue = sample_queue(SampleQueue::Rows);
+        let view = involvement_view();
+        let rows: Vec<QueueRow> = queue
+            .rows(&view, None)
+            .iter()
+            .map(|row| row.row.clone())
+            .collect();
+        let now = sample_clock().now();
+        let read = sample_details(&rows, false);
+        let token = DetailView::build(&rows[0], &read, SAMPLE_LOGIN, now);
+        assert_eq!(token.status, DetailStatus::Loaded);
+        assert_eq!(token.branches, "main ← maria/pr-412");
+        assert_eq!(token.checks, "3 checks passing");
+        assert_eq!(token.reviewers.len(), 3);
+        let keys: Vec<&str> = token
+            .linked_issues
+            .iter()
+            .map(|issue| issue.display_key.as_str())
+            .collect();
+        assert_eq!(keys, ["#381", "PROJ-1234"]);
+        assert!(rows.iter().all(|row| !read.wants(row, now)));
+
+        let loading = sample_details(&rows[..1], true);
+        let token = DetailView::build(&rows[0], &loading, SAMPLE_LOGIN, now);
+        assert_eq!(token.status, DetailStatus::Loading);
     }
 }

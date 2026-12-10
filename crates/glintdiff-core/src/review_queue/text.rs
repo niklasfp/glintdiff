@@ -61,6 +61,26 @@ pub fn threads_text(threads: &Known<ThreadCount>) -> String {
     }
 }
 
+/// What a view with no rows to show says: still asking, nothing listed (with or without an
+/// account's error above it), no snoozed row, no row at all, or none under the filter.
+/// `count` is the view's rows before the filter, `None` while it has no listing.
+pub fn empty_view_sentence(
+    refreshing: bool,
+    count: Option<usize>,
+    any_error: bool,
+    shows_snoozed: bool,
+) -> &'static str {
+    match count {
+        _ if refreshing => "Asking for the pull requests…",
+        None if any_error => "Nothing is listed yet.",
+        // A view or filter showing snoozed rows asks no host: r would refresh nothing.
+        None | Some(0) if shows_snoozed => "No pull request is snoozed. z on a row snoozes it.",
+        None => "Nothing is listed yet. Press r to refresh.",
+        Some(0) => "No pull request waits in this view.",
+        Some(_) => "No pull request in this view matches the filter.",
+    }
+}
+
 /// `✓`, `✗`, `◔`, nothing for no checks, or `?` while the rollup is unknown.
 pub fn ci_badge(ci: &Known<CiRollup>) -> &'static str {
     match ci {

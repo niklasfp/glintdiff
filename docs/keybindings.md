@@ -66,7 +66,7 @@ has them. `?` shows the key map inside the terminal UI.
 | `gF` (in both apps, and "Filter Files by Path" in the GUI's command palette) | Repo View's file tree filters. In `glintdiff`: a dialog whose path is typed, whose language is picked with `←` / `→`, whose generated and vendored files are hidden with `Space`, and whose rows `Tab` moves between (`Enter` or `Esc` closes it). In `glintdiff-gui`: the path field and the language and generated chips under the navigator's header; the command palette also has "Filter Files by Language", "Show or Hide Generated and Vendored Files" and "Show All Files Again" |
 | `S` / `P` | Sync GitHub PR & Jira context / open the Publish PR Review confirmation |
 | `#` | Open a pull request by number or URL and review it without checking it out (`Enter` opens, `Esc` cancels or stops the fetch; also "Open Pull Request…" in the `glintdiff-gui` command palette) |
-| `Q` (`glintdiff`) | Open the Review Queue over the review: the open pull requests that wait for you across repositories (see [Features](features.md#the-review-queue-terminal-app)). `glintdiff queue` shows it on the whole screen, with the same keys |
+| `Q` | Open the Review Queue over the review: the open pull requests that wait for you across repositories (see [Features](features.md#the-review-queue-terminal-app)). `glintdiff queue` shows it on the whole screen, with the same keys. In `glintdiff-gui` it is the Review Queue page, over the review or Home (also the title bar's queue button while the queue is on, and **Review Queue** in the command palette); its keys are under [In the desktop app](#in-the-desktop-app) |
 | `j` / `k` (`↓` / `↑`), `Ctrl-n` / `Ctrl-p`, `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp`, `g` / `G` in the Review Queue (`glintdiff`) | Move the cursor a row (`j` / `k`, `Ctrl-n` / `Ctrl-p`), a page of rows (`Ctrl-d` / `Ctrl-u` and `PageDown` / `PageUp` alike), or to the first or the last row (`g` / `G`) |
 | `z` / `u` in the Review Queue (`glintdiff`) | Snooze the pull request under the cursor (then `c` until it changes, `t` until tomorrow, or `Tab` / the arrows and `Enter`; `Esc` snoozes nothing) / bring a snoozed one back (in the *Snoozed* view or under an `is:snoozed` filter) |
 | `N` | Open the next pull request of the Review Queue: the row after the one last opened from it, in the view it was opened from, skipping rows with no clone here. At the end of the view the status line says so |
@@ -113,7 +113,11 @@ Every click does what a key does, and the keys work as before:
   does.
 - In the Review Queue a click on a row selects it and a click on the selected row opens it, a
   click on a view's tab shows that view and a click on the filter line starts typing a filter. While
-  the queue is off, only a click on the footer's **Enter: turn the queue on** turns it on.
+  the queue is off, only a click on the footer's **Enter: turn the queue on** turns it on. On
+  the desktop app's Review Queue page a click on a row selects it and shows its details (in a
+  narrow window, **Details ›** shows them), and a double click (or **Open** in the details)
+  opens it; on the start page a click on a row opens
+  it.
 - In a dialog with a list (diff modes, themes, the fuzzy jump, definitions, worktrees) a click
   selects an item and a click on the selected one chooses it, as `Enter` does. In Settings a
   click on a section opens it, a click on a row selects it and a click on the selected row is
@@ -186,7 +190,7 @@ the keyboard:
   has, the editor opens at the line that follows it there. In the Worktree Switcher it opens
   the selected worktree's folder.
 - `v`, `s`, `w`, `o`, `M`, `t`, `a`, `b`, `i`, `]`, `1` / `2` / `3` / `4`, `gt` / `gT`, `A`, `T`,
-  `S`, `P`, `#`, `r`, `N`, `gw`, `/`, `g/`, `gf`, `gr` and `gF` do what the table says.
+  `S`, `P`, `#`, `r`, `N`, `Q`, `gw`, `/`, `g/`, `gf`, `gr` and `gF` do what the table says.
 - `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
   `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘F` / `Ctrl+F` (find in the file the Source view shows; with the bar open and its field blurred it asks for the field back), `⇧⌘F` / `Ctrl+Shift+F` (search the repository), `⌘+` / `⌘-` / `⌘0`
   (code font size), and `+` (or `=`) / `-` / `0` / `1` while an image preview shows.
@@ -205,7 +209,7 @@ the keyboard:
   Request…**, and the recent repositories; `Enter` / `Space` opens the focused row; `x`, `Delete`
   or `Backspace` removes the focused recent repository from the list; `o` opens the folder
   picker; `#` opens the pull request prompt; `/` or `⌘K` / `Ctrl+K` opens the command palette;
-  `T` cycles the theme; `⌘,` / `Ctrl+,` opens Settings. `Esc` returns to the review when the
+  `T` cycles the theme; `Q` opens the Review Queue page; `⌘,` / `Ctrl+,` opens Settings. `Esc` returns to the review when the
   page was toggled over one. While the Review Queue is on, its rows are part of the same
   cursor, between **Open Pull Request…** and the recent repositories, and `Enter` opens the
   pull request of a row; `r` refreshes the queue, `[` / `]` choose the view before or after
@@ -213,6 +217,17 @@ the keyboard:
   long to snooze the row under the cursor (`c` until it changes, `t` until tomorrow, `Tab` /
   `←` / `→` and `Enter`, `Esc` cancels), `u` brings a snoozed row back, and `N` opens the next
   row after the one last opened.
+- **On the Review Queue page** (`Q` over a review or on the start page): `j` / `k`, `↓` / `↑`,
+  `Home` / `End` move the selection, and `PageDown` / `PageUp` and `Ctrl-d` / `Ctrl-u` move it
+  ten rows; its details show on the right; `Enter` / `Space` open the selected pull request the way a row
+  of the start page opens, and `o` opens it in the browser. `[` / `]` and `Tab` / `Shift-Tab`
+  choose the view, `f` or `/` goes to the filter line, `r` refreshes, `z` / `u` snooze and
+  bring back, `N` opens the next row, `S` saves the filter as a view, `E` opens the views
+  in Settings and `T` cycles the theme. `⌘\` / `Ctrl+\` (or `⌘B` / `Ctrl+B`) hides or shows
+  the views on the left. In a narrow window, where the rows and the details take turns, a
+  click on a row selects it, `l` / `→` or **Details ›** shows its details and `h` / `←` the
+  rows again. `Esc`, `q` or `Q` goes back to what the page covered (from the details of a
+  narrow window, first to the rows). While the queue is off, `Enter` turns it on.
 - **In the Open Pull Request prompt**, while the Review Queue is on, the rows of its first view
   are offered under the field and narrowed by what is typed; `↓` / `↑` choose one and `Enter`
   opens it. While no repository is open and a bare number is typed, `↓` / `↑` choose the

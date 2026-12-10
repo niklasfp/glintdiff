@@ -476,9 +476,10 @@ impl AppState {
                 Some(reference) => self.fetch_pull_request_here(reference),
                 None => {
                     let already = format!("{} is already open.", repository_name(&root));
+                    // The repository asked for is the one open behind Home or the page: the
+                    // press is a way back to that review, not a switch.
+                    self.close_review_queue_page();
                     if self.start_page_open {
-                        // The repository on the start page is the one open behind it: the
-                        // press is a way back to that review, not a switch.
                         self.close_start_page();
                     }
                     self.status_message = Some(already);
@@ -822,6 +823,13 @@ impl AppState {
         next.start = std::mem::take(&mut self.start);
         // The Review Queue belongs to the window, not to a review.
         next.queue = std::mem::take(&mut self.queue);
+        // The page or Home covered the review left behind: the new one is what shows, with no
+        // question or card of the queue's left to come back on the next Home.
+        next.queue.page.open = false;
+        next.queue.snooze = None;
+        next.cancel_save_queue_view();
+        next.queue.save_view_notice = None;
+        next.queue_details_dropped();
         // The notice about an earlier crash is about the app, not the review: it stays, and so
         // does a check that has not answered yet.
         next.crash = std::mem::take(&mut self.crash);

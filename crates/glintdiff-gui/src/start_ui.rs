@@ -335,8 +335,11 @@ impl AppState {
         self.queue.snooze = None;
         self.cancel_save_queue_view();
         self.queue.save_view_notice = None;
-        self.stop_review_queue();
-        if self.workspace.is_some() {
+        // The page over Home goes on showing the queue, and keeps the keyboard.
+        if !self.queue_on_screen() {
+            self.stop_review_queue();
+        }
+        if self.workspace.is_some() && !self.queue.page.open {
             let pane = self.focused_pane();
             self.pending_focus = Some(self.pane_element_key(pane));
         }
@@ -573,25 +576,7 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // The question how long to snooze a row is a modal over Home: it takes keys before
     // anything underneath, including the inline Save as view card.
-    if let Some(pending) = &mut s.queue.snooze {
-        match &e.key {
-            Key::Escape => s.cancel_review_queue_snooze(),
-            Key::Tab | Key::Left | Key::Right => {
-                pending.tomorrow_selected = !pending.tomorrow_selected;
-            }
-            Key::Enter => {
-                let until = if pending.tomorrow_selected {
-                    SnoozeUntil::Tomorrow
-                } else {
-                    SnoozeUntil::Changed
-                };
-                s.snooze_review_queue_row(until);
-            }
-            Key::Text(t) if t == "c" => s.snooze_review_queue_row(SnoozeUntil::Changed),
-            Key::Text(t) if t == "t" => s.snooze_review_queue_row(SnoozeUntil::Tomorrow),
-            Key::Text(t) if t == "q" => s.cancel_review_queue_snooze(),
-            _ => {}
-        }
+    if snooze_question_key(s, e) {
         return true;
     }
     // Save as view's card is open on Home: Esc cancels it before closing Home.
@@ -640,6 +625,7 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 focus_prompt(s, tx);
             }
             "T" => s.cycle_theme(true),
+            "Q" => s.open_review_queue_page(),
             "r" if s.review_queue_enabled() => s.refresh_review_queue(),
             "[" | "]" if s.review_queue_enabled() => {
                 s.step_review_queue_view(t == "]");
@@ -682,6 +668,34 @@ pub fn start_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     }
     true
+}
+
+/// The keys of the question how long to snooze a row, while it is asked: `c` until it
+/// changes, `t` until tomorrow, `Tab` or the arrows and `Enter`, `Esc` or `q` for nothing.
+/// Returns whether the question took the key.
+pub(crate) fn snooze_question_key(s: &mut AppState, e: &KeyEvent) -> bool {
+    if let Some(pending) = &mut s.queue.snooze {
+        match &e.key {
+            Key::Escape => s.cancel_review_queue_snooze(),
+            Key::Tab | Key::Left | Key::Right => {
+                pending.tomorrow_selected = !pending.tomorrow_selected;
+            }
+            Key::Enter => {
+                let until = if pending.tomorrow_selected {
+                    SnoozeUntil::Tomorrow
+                } else {
+                    SnoozeUntil::Changed
+                };
+                s.snooze_review_queue_row(until);
+            }
+            Key::Text(t) if t == "c" => s.snooze_review_queue_row(SnoozeUntil::Changed),
+            Key::Text(t) if t == "t" => s.snooze_review_queue_row(SnoozeUntil::Tomorrow),
+            Key::Text(t) if t == "q" => s.cancel_review_queue_snooze(),
+            _ => {}
+        }
+        return true;
+    }
+    false
 }
 
 /// Puts the keyboard in the "Open pull request" prompt when a key just opened it.

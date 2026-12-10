@@ -64,6 +64,27 @@ pub fn render(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> O
     )
 }
 
+/// A pull request description other than the review's own (a row of the Review Queue), cut
+/// at its alerts in `document`, drawn as the PR card draws the review's.
+pub fn render_description(
+    description: &Description,
+    document: &markdown_ui::Document,
+    key: &str,
+    theme: &GuiTheme,
+    kit: &Kit,
+    syn: &SyntaxTheme,
+) -> Option<El> {
+    render_prepared(
+        description,
+        document,
+        key,
+        theme.small(kit),
+        theme,
+        kit,
+        syn,
+    )
+}
+
 /// The body of a comment or a reply, drawn as a description is, in `font`. `key` names it
 /// among the other bodies of its card. A body that was not prepared (it is not among the
 /// comments loaded) is shown as the text it is.

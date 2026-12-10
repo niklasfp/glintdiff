@@ -60,7 +60,8 @@ use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::AppState;
-use crate::start_ui::{START_PAGE_KEY, StartRow};
+use crate::queue_page_ui::QueuePage;
+use crate::start_ui::StartRow;
 use crate::theme::GuiTheme;
 
 /// Rune key of the Review Queue section on Home.
@@ -69,6 +70,8 @@ pub const QUEUE_SECTION_KEY: &str = "start-queue";
 pub const QUEUE_OFF_KEY: &str = "start-queue-off";
 /// Rune key of the card's button that turns the queue on.
 pub const QUEUE_TURN_ON_KEY: &str = "start-queue-turn-on";
+/// Rune key of the button that opens the Review Queue page.
+pub const QUEUE_OPEN_PAGE_KEY: &str = "start-queue-open-page";
 /// Rune key of the filter line's text field.
 pub const QUEUE_FILTER_KEY: &str = "start-queue-filter";
 /// Rune key of the button that saves the chosen view and the filter as a view.
@@ -316,7 +319,7 @@ impl QueueFileWriter {
 pub struct QueueUi {
     /// Builds the providers of a run. `None`: this state never asks a host (see the module
     /// documentation).
-    providers: Option<QueueProviders>,
+    pub(crate) providers: Option<QueueProviders>,
     /// Where the snapshot is kept: a window's only.
     snapshot_file: Option<PathBuf>,
     /// Where the snoozes are kept: a window's only.
@@ -340,7 +343,7 @@ pub struct QueueUi {
     /// Ordered background writer for snapshot, snooze, and delete operations.
     io: Option<QueueFileWriter>,
     /// The run that asks the hosts, while it has not finished.
-    run: Option<ReviewQueueRun>,
+    pub(crate) run: Option<ReviewQueueRun>,
     /// The local join of the rows the queue holds, while it has not finished.
     local_run: Option<ReviewQueueRun>,
     /// The views the tabs show, with their parsed queries.
@@ -356,11 +359,11 @@ pub struct QueueUi {
     /// Why what is typed now does not parse: the rows keep the last filter that did.
     pub(crate) filter_error: Option<String>,
     /// The rows of the chosen view under the filter, worked out when they change.
-    shown: Vec<ShownRow>,
+    pub(crate) shown: Vec<ShownRow>,
     /// How many rows each view has, as its tab says; worked out with the rows.
-    counts: Vec<Option<usize>>,
+    pub(crate) counts: Vec<Option<usize>>,
     /// The accounts of the chosen view as its header says; worked out with the rows.
-    accounts: Vec<AccountStatus>,
+    pub(crate) accounts: Vec<AccountStatus>,
     /// A refresh was asked for before the snapshot was read: it is forced once it has been.
     pending_force: bool,
     /// The rows of the first view that the "Open pull request" prompt suggests.
@@ -368,7 +371,7 @@ pub struct QueueUi {
     /// The prompt's text the suggestions were worked out for.
     suggest_text: Option<String>,
     /// Counts the times the rows were worked out, for the list's version.
-    revision: u64,
+    pub(crate) revision: u64,
     /// How many runs that ask the hosts were started.
     pub(crate) runs_started: usize,
     /// Save as view: the view being named, while its card is open.
@@ -380,6 +383,8 @@ pub struct QueueUi {
     pub save_view_name: rune::TextEdit,
     /// Why Save as view could not start: the filter line is empty or cannot be read.
     pub(crate) save_view_notice: Option<&'static str>,
+    /// The Review Queue page: the queue on the whole window, with a pull request's details.
+    pub(crate) page: QueuePage,
 }
 
 impl QueueUi {
@@ -408,7 +413,7 @@ impl QueueUi {
         self.run.is_some()
     }
 
-    fn chosen(&self) -> Option<&ViewQuery> {
+    pub(crate) fn chosen(&self) -> Option<&ViewQuery> {
         self.views.get(self.view_index()).map(|(_, query)| query)
     }
 }
@@ -429,7 +434,7 @@ impl AppState {
         if !self.app_config.review_queue.enabled {
             self.delete_queue_files();
         }
-        if self.shows_start_page() {
+        if self.queue_on_screen() {
             self.review_queue_home_shown();
         }
         self
@@ -439,7 +444,7 @@ impl AppState {
     /// unless [`Self::with_review_queue_snapshot`] named one first.
     pub fn with_review_queue_providers(mut self, providers: QueueProviders) -> Self {
         self.queue.providers = Some(providers);
-        if self.shows_start_page() {
+        if self.queue_on_screen() {
             self.review_queue_home_shown();
         }
         self
@@ -498,8 +503,23 @@ impl AppState {
         let keep: Vec<&ViewQuery> = views.iter().map(|(_, query)| query).collect();
         // A listing that was dropped must leave the snapshot too.
         let dropped = self.queue.queue.retain_views(&keep);
+        let chosen = self
+            .queue
+            .views
+            .get(self.queue.view_index())
+            .map(|(_, query)| query.clone());
         self.queue.views = views;
         self.queue.view = self.queue.view_index();
+        // The chosen view was removed or moved: what is chosen now is another view. A view
+        // that was only renamed shows the same rows, so its selection stays.
+        let now_chosen = self
+            .queue
+            .views
+            .get(self.queue.view_index())
+            .map(|(_, q)| q);
+        if now_chosen != chosen.as_ref() {
+            self.queue_page_view_changing();
+        }
         self.queue_rows_changed();
         dropped
     }
@@ -596,7 +616,7 @@ impl AppState {
         }
         self.queue_rows_changed();
         let force = std::mem::take(&mut self.queue.pending_force);
-        if self.shows_start_page() && self.review_queue_enabled() {
+        if self.queue_on_screen() && self.review_queue_enabled() {
             self.start_queue_local();
             self.refresh_review_queue_view(force);
         }
@@ -677,6 +697,10 @@ impl AppState {
     /// The palette's "Refresh Review Queue": Home, with the cursor on the queue, and one
     /// forced refresh, not a refresh of a stale view followed by another.
     pub fn refresh_review_queue_on_home(&mut self) {
+        if self.queue.page.open {
+            self.refresh_review_queue();
+            return;
+        }
         if self.shows_start_page() {
             self.show_review_queue();
             self.refresh_review_queue();
@@ -955,8 +979,7 @@ impl AppState {
                 }
             }
         }
-        if !self.shows_start_page() && (self.queue.run.is_some() || self.queue.local_run.is_some())
-        {
+        if !self.queue_on_screen() && (self.queue.run.is_some() || self.queue.local_run.is_some()) {
             self.stop_review_queue();
             changed = true;
         }
@@ -985,18 +1008,29 @@ impl AppState {
             }
         }
         changed |= self.sync_open_pr_suggestions();
+        changed |= self.poll_queue_details();
         changed
     }
 
     // ----- Views and the filter -----------------------------------------------------------
 
-    /// Chooses the view at `index` and asks for what it needs when it is stale.
+    /// Chooses the view at `index` and asks for what it needs when it is stale. On the page
+    /// it starts at its first row.
     pub fn select_review_queue_view(&mut self, index: usize) {
+        self.choose_review_queue_view(index, true);
+    }
+
+    /// [`Self::select_review_queue_view`]; `first_row` false keeps the page's selection on
+    /// the pull request it is on, for a view that lists the rows on screen (Save as view).
+    fn choose_review_queue_view(&mut self, index: usize, first_row: bool) {
         if index >= self.queue.views.len() || index == self.queue.view_index() {
             return;
         }
         self.cancel_save_queue_view();
         self.queue.save_view_notice = None;
+        if first_row {
+            self.queue_page_view_changing();
+        }
         self.queue.view = index;
         self.queue_rows_changed();
         self.refresh_review_queue_view(false);
@@ -1061,6 +1095,7 @@ impl AppState {
             let _ = self.save_queue_snoozes();
         }
         let anchor = self.start_anchor();
+        let page_anchor = self.queue_page_anchor();
         self.queue.revision = self.queue.revision.wrapping_add(1);
         self.queue.suggest_text = None;
         let ui = &mut self.queue;
@@ -1080,6 +1115,7 @@ impl AppState {
             }
         }
         self.restore_start_anchor(anchor);
+        self.restore_queue_page_anchor(page_anchor);
     }
 
     /// What the start page's cursor is on, in terms that outlast the rows moving.
@@ -1258,6 +1294,7 @@ impl AppState {
             };
             if index != self.queue.view_index() {
                 // Choosing the view asks no host: it shows what the queue holds.
+                self.queue_page_view_changing();
                 self.queue.view = index;
                 self.queue_rows_changed();
             } else if self.queue.queue.expire_snoozes(self.clock.now()) {
@@ -1283,10 +1320,12 @@ impl AppState {
             return;
         };
         self.status_message = Some(next_sentence(&view.name, &next));
-        if let Some(at) = self.queue.shown.iter().position(|r| r.row.item.key == next)
-            && self.shows_start_page()
-        {
-            self.set_start_cursor(StartRow::Queue(at));
+        if let Some(at) = self.queue.shown.iter().position(|r| r.row.item.key == next) {
+            if self.queue.page.open {
+                self.select_queue_page_row_in_view(at);
+            } else if self.shows_start_page() {
+                self.set_start_cursor(StartRow::Queue(at));
+            }
         }
         self.open_review_queue_row(&next);
     }
@@ -1485,7 +1524,8 @@ impl AppState {
                     self.save_queue_snapshot();
                 }
                 if let Some(at) = at {
-                    self.select_review_queue_view(at);
+                    // The rows are the ones that were on screen: the selection stays.
+                    self.choose_review_queue_view(at, false);
                 }
                 self.status_message = Some(saved.message);
             }
@@ -1529,7 +1569,7 @@ impl AppState {
                 self.app_config.review_queue.enabled = true;
                 self.status_message =
                     Some(format!("Turned the Review Queue on. {}", saved.message()));
-                if self.shows_start_page() {
+                if self.queue_on_screen() {
                     self.review_queue_home_shown();
                 }
             }
@@ -1554,9 +1594,10 @@ impl AppState {
             self.queue.snooze = None;
             self.cancel_save_queue_view();
             self.queue.save_view_notice = None;
+            self.queue_details_dropped();
             self.queue_rows_changed();
             self.delete_queue_files();
-        } else if enabled && self.shows_start_page() {
+        } else if enabled && self.queue_on_screen() {
             self.review_queue_home_shown();
         }
     }
@@ -1568,8 +1609,9 @@ impl AppState {
             return;
         }
         self.queue.queue.reset_freshness();
+        self.queue_details_reset();
         self.queue_rows_changed();
-        if self.shows_start_page() {
+        if self.queue_on_screen() {
             self.refresh_review_queue_view(false);
         }
     }
@@ -1628,7 +1670,7 @@ fn shown_rows(queue: &ReviewQueue, view: &ViewQuery, filter: Option<&ViewQuery>)
 
 /// The height of a row: two lines and their padding. Every row has it, with or without its
 /// second line, so no row moves when what it says arrives.
-fn row_height(theme: &GuiTheme) -> f32 {
+pub(crate) fn row_height(theme: &GuiTheme) -> f32 {
     theme.fonts.ui.line_height + theme.fonts.small.line_height + 2.0 * 6.0 + 2.0
 }
 
@@ -1735,6 +1777,14 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
                 .font(theme.small(kit))
                 .color(theme.muted),
         )
+        .child(queue_button(
+            QUEUE_OPEN_PAGE_KEY,
+            "Open page",
+            "The Review Queue on the whole window, with the details of a pull request (Q)",
+            theme,
+            kit,
+            |st| st.open_review_queue_page(),
+        ))
         .child(
             row()
                 .key(QUEUE_REFRESH_KEY)
@@ -1806,7 +1856,7 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
         .invalid(ui.filter_error.is_some())
         .on_edit(|st: &mut AppState| &mut st.queue.filter)
         .on_change(|st: &mut AppState, _| st.queue_filter_edited())
-        .on_submit(|_: &mut AppState, tx: &mut Tx| tx.focus_when_shown(START_PAGE_KEY, false))
+        .on_submit(|st: &mut AppState, tx: &mut Tx| tx.focus_when_shown(st.queue_keys_key(), false))
         .build(kit);
 
     let mut section = col()
@@ -1882,19 +1932,12 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
     let count = ui.counts.get(chosen).copied().flatten();
     if ui.shown.is_empty() {
         let refreshing = accounts.iter().any(|account| account.refreshing) || ui.run.is_some();
-        let says = match count {
-            _ if refreshing => "Asking for the pull requests…",
-            None if accounts.iter().any(|account| account.error.is_some()) => {
-                "Nothing is listed yet."
-            }
-            // A view or filter showing snoozed rows asks no host: r would refresh nothing.
-            None | Some(0) if s.queue_view_shows_snoozed() => {
-                "No pull request is snoozed. z on a row snoozes it."
-            }
-            None => "Nothing is listed yet. Press r to refresh.",
-            Some(0) => "No pull request waits in this view.",
-            Some(_) => "No pull request in this view matches the filter.",
-        };
+        let says = glintdiff_core::review_queue::text::empty_view_sentence(
+            refreshing,
+            count,
+            accounts.iter().any(|account| account.error.is_some()),
+            s.queue_view_shows_snoozed(),
+        );
         return section.child(
             text(says)
                 .key(QUEUE_EMPTY_KEY)
@@ -1928,6 +1971,7 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
                     st,
                     index,
                     selected == Some(index),
+                    RowPlace::Home,
                     height,
                     &row_theme,
                     &row_kit,
@@ -1950,9 +1994,27 @@ pub fn render_queue_section(s: &AppState, cursor: StartRow, theme: &GuiTheme, ki
     )
 }
 
+/// Where a row of the queue is drawn: what a press on it does differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowPlace {
+    /// Home: a press moves the start page's cursor to the row and opens it.
+    Home,
+    /// The Review Queue page: a press selects the row and shows its details, a double press
+    /// opens it.
+    Page,
+}
+
 /// One pull request: its repository and number, title, author, size, CI, threads, why the
 /// reviewer is on it and when it changed; what the clone knows on a second line.
-fn queue_row(s: &AppState, index: usize, on: bool, height: f32, theme: &GuiTheme, kit: &Kit) -> El {
+pub(crate) fn queue_row(
+    s: &AppState,
+    index: usize,
+    on: bool,
+    place: RowPlace,
+    height: f32,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
     let Some(shown) = s.queue.shown.get(index) else {
         return el().h(height);
     };
@@ -2053,9 +2115,13 @@ fn queue_row(s: &AppState, index: usize, on: bool, height: f32, theme: &GuiTheme
     // Snooze, or Bring back when this row is snoozed: a button of its own on the row.
     let bring_back = s.queue.queue.snooze_of(&key).is_some();
     let action_key = key.clone();
+    let snooze_key = match place {
+        RowPlace::Home => queue_row_snooze_key(&key),
+        RowPlace::Page => crate::queue_page_ui::page_row_snooze_key(&key),
+    };
     second_row = second_row.child(
         row()
-            .key(queue_row_snooze_key(&key))
+            .key(snooze_key)
             .role("button")
             .label(if bring_back {
                 format!("Bring back {}", item.key.label())
@@ -2076,7 +2142,10 @@ fn queue_row(s: &AppState, index: usize, on: bool, height: f32, theme: &GuiTheme
                     .iter()
                     .position(|r| r.row.item.key == action_key)
                 {
-                    st.set_start_cursor(StartRow::Queue(at));
+                    match place {
+                        RowPlace::Home => st.set_start_cursor(StartRow::Queue(at)),
+                        RowPlace::Page => st.select_queue_page_row(at),
+                    }
                 }
                 if bring_back {
                     st.unsnooze_review_queue_row(&action_key);
@@ -2090,14 +2159,8 @@ fn queue_row(s: &AppState, index: usize, on: bool, height: f32, theme: &GuiTheme
                     .color(theme.muted),
             ),
     );
-    col()
-        .key(queue_row_key(&key))
+    let card = col()
         .role("button")
-        .label(format!(
-            "Open {}, {}",
-            item.key.label(),
-            one_line(&item.title)
-        ))
         .checked(on)
         .w_full()
         .h(height)
@@ -2106,15 +2169,38 @@ fn queue_row(s: &AppState, index: usize, on: bool, height: f32, theme: &GuiTheme
         .gap(2.0)
         .fill(if on { theme.selected_bg } else { theme.bg })
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |st: &mut AppState| {
-            if let Some(at) = st.queue.shown.iter().position(|r| r.row.item.key == key) {
-                st.set_start_cursor(StartRow::Queue(at));
-            }
-            st.open_review_queue_row(&key);
-        })
-        .child(first)
-        .child(second_row)
+        .cursor(rune::Cursor::Pointer);
+    let card = match place {
+        RowPlace::Home => card
+            .key(queue_row_key(&key))
+            .label(format!(
+                "Open {}, {}",
+                item.key.label(),
+                one_line(&item.title)
+            ))
+            .on_press(move |st: &mut AppState| {
+                if let Some(at) = st.queue.shown.iter().position(|r| r.row.item.key == key) {
+                    st.set_start_cursor(StartRow::Queue(at));
+                }
+                st.open_review_queue_row(&key);
+            }),
+        RowPlace::Page => {
+            let opens = key.clone();
+            card.key(crate::queue_page_ui::page_row_key(&key))
+                .label(format!("{}, {}", item.key.label(), one_line(&item.title)))
+                .help("Selects it; a double click opens it (Enter)")
+                // Only selects, also in a narrow window, where the details then take the
+                // rows' place by `→` or the Details button: were they to take it on the first
+                // press, the second of a double click would land on them.
+                .on_press(move |st: &mut AppState| {
+                    if let Some(at) = st.queue.shown.iter().position(|r| r.row.item.key == key) {
+                        st.select_queue_page_row(at);
+                    }
+                })
+                .on_double_press(move |st: &mut AppState| st.open_review_queue_row(&opens))
+        }
+    };
+    card.child(first).child(second_row)
 }
 
 /// Mounts the question how long to snooze a row, while it is asked: a dialog over Home, so
@@ -2123,7 +2209,7 @@ pub fn mount_snooze_question(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays
     let Some(pending) = &s.queue.snooze else {
         return;
     };
-    if !s.shows_start_page() {
+    if !s.queue_on_screen() {
         return;
     }
     let scrim = el()
@@ -2308,7 +2394,7 @@ pub(crate) fn fill_scene_queue(queue: &mut ReviewQueue, scene: QueueScene) {
 }
 
 /// A small button of the section.
-fn queue_button(
+pub(crate) fn queue_button(
     key: &'static str,
     label: &'static str,
     help: &'static str,
@@ -2336,7 +2422,7 @@ fn queue_button(
 
 /// The card of Save as view: the name to give the view, the query it keeps, what that query
 /// does, and Save and Cancel.
-fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, kit: &Kit) -> El {
+pub(crate) fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, kit: &Kit) -> El {
     let views = &s.app_config.review_queue.views;
     let name = TextInput::new(&s.queue.save_view_name)
         .label("Name of the new view")
@@ -2362,7 +2448,7 @@ fn save_view_card(s: &AppState, form: &ViewForm, theme: &GuiTheme, kit: &Kit) ->
                 return false;
             }
             st.cancel_save_queue_view();
-            tx.focus_when_shown(START_PAGE_KEY, false);
+            tx.focus_when_shown(st.queue_keys_key(), false);
             true
         })
         .child(

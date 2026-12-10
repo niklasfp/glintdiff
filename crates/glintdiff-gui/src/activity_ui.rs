@@ -25,13 +25,19 @@ pub const QUEUE_ACTIVITY_KEY: &str = "start-queue-activity";
 /// Rune key of the indicator in the "Open pull request" prompt.
 pub const OPEN_PR_ACTIVITY_KEY: &str = "open-pr-activity";
 
+/// Rune key of the indicator above the rows of the Review Queue page.
+pub const QUEUE_PAGE_ACTIVITY_KEY: &str = "queue-page-activity";
+
 impl AppState {
     /// The external work on its way, the one that started first first: the Review Queue's
-    /// run, a pull request being opened, a sync, a publish, a thread action and an import of
-    /// issue tracker patterns.
+    /// run, the details its page reads, a pull request being opened, a sync, a publish, a
+    /// thread action and an import of issue tracker patterns.
     pub fn activities(&self) -> Vec<Activity> {
         let mut out = Vec::new();
         if let Some(activity) = self.queue.queue.activity() {
+            out.push(activity);
+        }
+        if let Some(activity) = self.queue_detail_activity() {
             out.push(activity);
         }
         if let Some(activity) = self.opening_activity() {
@@ -57,7 +63,7 @@ impl AppState {
 
 /// The mark of `activity`: a loader for uncounted work, a ring filled to the share done for
 /// counted work.
-fn mark(activity: &Activity, theme: &GuiTheme, kit: &Kit) -> El {
+pub(crate) fn mark(activity: &Activity, theme: &GuiTheme, kit: &Kit) -> El {
     let size = (theme.fonts.ui.line_height * 0.8).round().max(10.0);
     match activity.progress {
         Some(progress) => ProgressCircle::new(progress.fraction())

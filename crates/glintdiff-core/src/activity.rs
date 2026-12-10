@@ -32,6 +32,8 @@ pub enum ActivityKind {
     ThreadAction,
     /// Importing issue tracker patterns from GitHub.
     ImportPatterns,
+    /// Reading the details of a pull request the Review Queue lists, from its host.
+    PullRequestDetails,
 }
 
 /// How much of counted work is done.
@@ -138,6 +140,15 @@ impl Activity {
         Self::new(
             ActivityKind::OpenPullRequest,
             format!("Opening the review of pull request {reference}"),
+        )
+    }
+
+    /// Reading the details of the pull request `reference` (`acme/app#12`) from its host,
+    /// for the Review Queue page.
+    pub fn reading_details(reference: &str) -> Self {
+        Self::new(
+            ActivityKind::PullRequestDetails,
+            format!("Reading the details of {reference}"),
         )
     }
 

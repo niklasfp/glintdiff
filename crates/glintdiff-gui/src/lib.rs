@@ -24,6 +24,7 @@ pub mod markdown_ui;
 pub mod panel_toggle;
 pub mod preview;
 pub mod pull_request_ui;
+pub mod queue_page_ui;
 pub mod repository_ui;
 pub mod review_queue_ui;
 pub mod rows;
@@ -2433,6 +2434,7 @@ impl AppState {
         // A review that starts showing another target is the review on screen, not the page
         // that covered it: a pull request opened from there lands on its diff.
         self.close_start_page();
+        self.close_review_queue_page();
         self.config.target = target;
         self.request_reload(then);
     }
@@ -3522,13 +3524,14 @@ impl AppState {
         }
         file.push((
             "Review Queue".to_string(),
-            Some("Home".to_string()),
+            Some(queue_page_ui::QUEUE_PAGE_KEY_LABEL.to_string()),
             PaletteAction::ShowReviewQueue,
         ));
         if self.review_queue_enabled() {
             file.push((
                 "Refresh Review Queue".to_string(),
-                Some("r on Home".to_string()),
+                // `r` refreshes on Home and on the page; in a review it reloads.
+                Some("r on the queue".to_string()),
                 PaletteAction::RefreshReviewQueue,
             ));
             file.push((
@@ -3643,6 +3646,9 @@ impl AppState {
         if self.start_page_open && !stays_on_page {
             self.close_start_page();
         }
+        if self.queue.page.open && !stays_on_page {
+            self.close_review_queue_page();
+        }
 
         match action {
             PaletteAction::SelectFile(path) => self.open_repo_file(&path, false),
@@ -3680,11 +3686,14 @@ impl AppState {
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
             PaletteAction::ShowStartPage => {
-                if !self.start_page_open {
+                // Home is under the page: the page goes, as with the title bar's button.
+                if self.queue.page.open {
+                    self.show_home_from_queue_page();
+                } else if !self.start_page_open {
                     self.toggle_start_page();
                 }
             }
-            PaletteAction::ShowReviewQueue => self.show_review_queue(),
+            PaletteAction::ShowReviewQueue => self.open_review_queue_page(),
             PaletteAction::RefreshReviewQueue => self.refresh_review_queue_on_home(),
             PaletteAction::NextInReviewQueue => self.next_in_review_queue(),
             PaletteAction::GoToDefinition => {
@@ -3998,6 +4007,7 @@ impl AppState {
                 if queue_changed {
                     if github_changed && self.review_queue_enabled() {
                         self.queue.queue.reset_freshness();
+                        self.queue_details_reset();
                     }
                     // Turned off, the queue's saved list is deleted too.
                     self.review_queue_setting_saved(queue_was.enabled);
@@ -4258,7 +4268,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // covers the review: there is no text of the review to select, and Rune would otherwise
     // select the only text there is, the covered diff's.
     if chord_char == Some('a')
-        && (s.focused_pane() == FocusPane::Files || s.shows_start_page())
+        && (s.focused_pane() == FocusPane::Files || s.covers_review())
         && tx.text_selection().is_none()
     {
         return true;
@@ -4269,7 +4279,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if chord_char == Some('c')
         && !s.settings.open
         && !s.about_open
-        && !s.shows_start_page()
+        && !s.covers_review()
         && copy_ui::copy_key(s, e, tx)
     {
         s.pending_g = false;
@@ -4509,6 +4519,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if s.worktree_ui.open {
         s.pending_g = false;
         return worktree_ui::worktree_key(s, e, tx);
+    }
+
+    // The Review Queue page covers Home and the review alike.
+    if s.queue.page.open {
+        s.pending_g = false;
+        return queue_page_ui::queue_page_key(s, e, tx);
     }
 
     // Without a repository the keys are the start page's.
@@ -4756,6 +4772,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if !cmd => match t.as_str() {
             "n" => {
                 s.move_to_hunk(true, tx);
+                true
+            }
+            "Q" => {
+                s.open_review_queue_page();
                 true
             }
             "N" => {
@@ -5052,6 +5072,42 @@ pub const HOME_QUEUE_SNOOZE_SCENE: &str = "home-review-queue-snooze";
 
 /// The scene of the Snoozed view, whose rows offer Bring back.
 pub const HOME_QUEUE_SNOOZED_SCENE: &str = "home-review-queue-snoozed";
+
+/// The scene of the Review Queue page over a review: the views on the left, the rows, and the
+/// details of the first row read from its host.
+pub const QUEUE_PAGE_SCENE: &str = "review-queue-page";
+
+/// The scene of the Review Queue page with its views folded into the switcher above the rows.
+pub const QUEUE_PAGE_COLLAPSED_SCENE: &str = "review-queue-page-collapsed";
+
+/// The scene of the Review Queue page while the selected row's details are on their way.
+pub const QUEUE_PAGE_LOADING_SCENE: &str = "review-queue-page-loading";
+
+/// The scene of the Review Queue page with a pull request that has no clone here selected.
+pub const QUEUE_PAGE_UNCLONED_SCENE: &str = "review-queue-page-uncloned";
+
+/// The scene of the Review Queue page in a narrow window, showing the details in place of the
+/// rows. Rendered at most 560 points wide (`--size 520x720`), as the page is laid out for it.
+pub const QUEUE_PAGE_NARROW_SCENE: &str = "review-queue-page-narrow";
+
+/// The Review Queue page over the review, with the sample queue and its details, against the
+/// scenes' fixed clock.
+fn queue_page_scene(s: &mut AppState, selected: usize, loading: bool, sidebar: Option<bool>) {
+    s.clock = glintdiff_core::review_queue::sample::sample_clock();
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+    s.queue_page_scene(
+        review_queue_ui::QueueScene::Rows,
+        selected,
+        loading,
+        sidebar,
+    );
+}
 
 /// The scene of a review opened from the Review Queue just after it was published: the status
 /// line names the key that opens the next pull request.
@@ -5956,6 +6012,31 @@ pub const SCENES: &[SceneDef] = &[
             glintdiff_core::review_queue::text::published_next_hint("Needs review")
         ));
     }),
+    (QUEUE_PAGE_SCENE, |s| queue_page_scene(s, 0, false, None)),
+    (QUEUE_PAGE_COLLAPSED_SCENE, |s| {
+        queue_page_scene(s, 0, false, Some(false));
+    }),
+    (QUEUE_PAGE_LOADING_SCENE, |s| {
+        queue_page_scene(s, 0, true, None)
+    }),
+    (QUEUE_PAGE_NARROW_SCENE, |s| {
+        queue_page_scene(s, 0, false, None);
+        // One frame is drawn: the width the window would report is the one it is laid out
+        // for.
+        s.queue_page_laid_out(520.0);
+        s.show_queue_page_detail();
+    }),
+    (QUEUE_PAGE_UNCLONED_SCENE, |s| {
+        queue_page_scene(s, 0, false, None);
+        if let Some(at) = s
+            .queue
+            .rows()
+            .iter()
+            .position(|shown| shown.row.item.key.label() == "acme/infra #77")
+        {
+            s.select_queue_page_row(at);
+        }
+    }),
     // What a start from Finder or an application menu shows. These close the review, so no
     // other scene can follow one in the same run.
     (CRASH_NOTICE_SCENE, |s| s.crash_scene(false)),
@@ -6739,6 +6820,8 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_crash_check();
     // A link's preview card: its details are fetched on threads of their own.
     changed |= s.poll_link_cards(tx);
+    // A host either of them found signed out or out of reach holds the other back too.
+    changed |= s.share_host_holds();
     // Open Repository was asked for: the folder picker is shown from here.
     changed |= s.poll_repository(tx);
     // The File menu follows what can act now and the list of recent repositories.
@@ -6747,6 +6830,7 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     changed |= s.preview.poll();
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
+    changed |= s.apply_queue_page_scroll(tx);
     changed |= s.clear_left_selection(tx);
     if let Some(index) = s.pending_nav_scroll.take() {
         let rows = s.nav_rows();

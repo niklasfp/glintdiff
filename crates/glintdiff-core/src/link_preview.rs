@@ -28,17 +28,21 @@ use chrono::{DateTime, Utc};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use crate::comment_time::Clock;
+use crate::config::AtlassianBackend;
 use crate::config::{AppConfig, GitHubBackend, GitHubConfig};
 use crate::error::CoreError;
 use crate::issues::{IssueState, StateCategory};
+use crate::providers::atlassian::JiraRestProvider;
 use crate::providers::github::{GitHubRepoRef, GitHubRestProvider, resolve_github_token};
 use crate::providers::github_queue::{home_host, normalize_host, queue_token};
 use crate::providers::{
-    ExternalReviewContext, IssueInfo, ProviderErrorKind, PullRequestInfo, build_atlassian_provider,
+    ExternalReviewContext, IssueInfo, IssueTrackerProvider, ProviderErrorKind, PullRequestInfo,
+    build_atlassian_provider,
 };
 use crate::references::{
     IssueRoute, LinkResolver, ReferenceKind, is_github_host, is_jira_shaped, issue_route,
 };
+use crate::review_queue::detail::{DetailCache, PreparedDetail};
 use crate::review_queue::{CiRollup, DiffSize, Known, QueueItem, ReviewQueue};
 use crate::store::{ReviewStore, is_bidi_control};
 
@@ -480,6 +484,26 @@ impl CardDetails {
         };
         details
     }
+
+    /// Details of a pull request whose details the Review Queue read, with what its row
+    /// knows (`item`) where the details say nothing: the author, the labels and the size.
+    pub fn from_detail(prepared: &PreparedDetail, item: Option<&QueueItem>) -> Self {
+        let detail = &prepared.detail;
+        let mut details = match item {
+            Some(item) => Self::from_queue_item(item),
+            None => Self::default(),
+        };
+        details.kind = Some(CardKind::PullRequest);
+        details.state = CardState::from_issue_state(&detail.state).or(details.state);
+        details.title = card_line(&detail.title, MAX_TITLE_CHARS);
+        details.updated_at = Some(detail.updated_at);
+        details.excerpt = excerpt(&detail.body, MAX_EXCERPT_CHARS);
+        details = details.with_branches(&detail.base_ref, &detail.head_ref);
+        if let Known::Known(ci) = detail.checks_state {
+            details.ci = Some(ci);
+        }
+        details
+    }
 }
 
 /// What the card of a link shows now.
@@ -758,6 +782,7 @@ pub fn local_card(
     target: &LinkTarget,
     context: &ExternalReviewContext,
     queue: Option<&ReviewQueue>,
+    details: Option<&DetailCache>,
 ) -> Option<CardDetails> {
     let same_url = |url: &str| url.trim_end_matches('/') == target.url.trim_end_matches('/');
     if let Some(pr) = &context.pull_request {
@@ -796,22 +821,22 @@ pub fn local_card(
     }) {
         return Some(CardDetails::from_issue(issue));
     }
-    if let (
-        Some(queue),
-        TargetRoute::GitHub {
-            host,
-            owner,
-            repo,
-            number,
-        },
-    ) = (queue, &target.route)
-    {
-        let repo_path = format!("{owner}/{repo}");
-        return queue
-            .find(host, &repo_path, *number)
-            .map(|row| CardDetails::from_queue_item(&row.item));
+    let TargetRoute::GitHub {
+        host,
+        owner,
+        repo,
+        number,
+    } = &target.route
+    else {
+        return None;
+    };
+    let repo_path = format!("{owner}/{repo}");
+    let row = queue.and_then(|queue| queue.find(host, &repo_path, *number));
+    // What the Review Queue's details read about it says more than its row.
+    if let Some(prepared) = details.and_then(|d| d.find(host, &repo_path, *number)) {
+        return Some(CardDetails::from_detail(prepared, row.map(|row| &row.item)));
     }
-    None
+    row.map(|row| CardDetails::from_queue_item(&row.item))
 }
 
 fn same_host(a: &str, b: &str) -> bool {
@@ -852,8 +877,9 @@ pub struct FetchSetup {
     pub config: AppConfig,
     /// The review database, read (never written, never created) for issues a sync fetched.
     pub db_path: Option<PathBuf>,
-    /// The repository under review, which an MCP server is never started in.
-    pub repository: PathBuf,
+    /// The repository under review, which an MCP server is never started in. Without one (a
+    /// link on the Review Queue page over Home) no MCP server is started at all.
+    pub repository: Option<PathBuf>,
     /// The review's own GitHub repository, whose numbers the cache keeps as `#N`.
     pub github: Option<GitHubRepoRef>,
 }
@@ -903,7 +929,11 @@ pub fn fetch_details(target: &LinkTarget, setup: &FetchSetup) -> FetchOutcome {
             }
         }
         TargetRoute::Jira { key } => {
-            match build_atlassian_provider(&setup.config, &setup.repository) {
+            let provider = match &setup.repository {
+                Some(repository) => build_atlassian_provider(&setup.config, repository),
+                None => jira_rest_only(&setup.config),
+            };
+            match provider {
                 Ok(Some(provider)) => match provider.fetch_issue(key) {
                     Ok(Some(issue)) => {
                         FetchOutcome::Found(Box::new(CardDetails::from_issue(&issue)))
@@ -916,6 +946,20 @@ pub fn fetch_details(target: &LinkTarget, setup: &FetchSetup) -> FetchOutcome {
             }
         }
     }
+}
+
+/// The Jira provider of a fetch with no repository under review: Jira's REST API where the
+/// settings would use it, and none where they name an MCP server, which is never started
+/// without a repository to keep it out of.
+fn jira_rest_only(config: &AppConfig) -> crate::Result<Option<Box<dyn IssueTrackerProvider>>> {
+    let atlassian = &config.atlassian;
+    let mcp_server = atlassian.mcp_server.as_deref().unwrap_or("atlassian");
+    let uses_mcp =
+        atlassian.backend == AtlassianBackend::Mcp && config.mcp_servers.contains_key(mcp_server);
+    if uses_mcp || atlassian.base_url.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(JiraRestProvider::from_config(atlassian)?)))
 }
 
 /// The login a card's request to the GitHub `host` carries, or the outcome in place of a
@@ -1091,6 +1135,61 @@ pub struct LinkPreviews {
     /// Hosts that will not answer for now (a rate limit, no login, offline), with the
     /// outcome every link of theirs gets meanwhile, so hovering more links asks nothing.
     blocked: HashMap<String, (FetchOutcome, Instant)>,
+    /// Holds found here that the Review Queue's details are to hear about
+    /// ([`Self::take_holds`]).
+    shared: Vec<HostHold>,
+}
+
+/// A GitHub host that will not answer anyone for now, which the link cards and the Review
+/// Queue's details tell each other ([`LinkPreviews::take_holds`] and [`LinkPreviews::hold`],
+/// [`DetailCache::take_holds`] and [`DetailCache::hold`]), so neither asks a host the other
+/// already found signed out or out of reach.
+///
+/// Only a failure about every request to the host is shared: no login for it, or no way to
+/// reach it. A rate limit is not: the cards read GitHub's REST API and the details its GraphQL
+/// API, whose budgets GitHub counts apart, so a spent one says nothing about the other. The
+/// details tell the cards only of a host out of reach: they need a login and the cards do not,
+/// since a public repository answers REST without one. Each
+/// side holds a shared host for its own retry time after a failure without one
+/// ([`RETRY_AFTER_FAILURE`], `DETAIL_RETRY_AFTER`), never longer, and never shortens a
+/// hold it already has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostHold {
+    /// The host, as `normalize_host` gives it.
+    pub host: String,
+    pub kind: ProviderErrorKind,
+}
+
+impl HostHold {
+    /// The hold of a failure of `kind` on `host`, when such a failure is about every request
+    /// to the host; `None` otherwise.
+    pub fn of(host: &str, kind: ProviderErrorKind) -> Option<Self> {
+        matches!(
+            kind,
+            ProviderErrorKind::Unauthenticated
+                | ProviderErrorKind::NotConfigured
+                | ProviderErrorKind::Unreachable
+        )
+        .then(|| Self {
+            host: normalize_host(host),
+            kind,
+        })
+    }
+
+    /// What is said about a request this hold kept from being made.
+    pub fn sentence(&self) -> String {
+        match self.kind {
+            ProviderErrorKind::Unreachable => {
+                format!("{} could not be reached: offline?", self.host)
+            }
+            _ => format!("Not signed in to {}.", self.host),
+        }
+    }
+
+    /// The key of `blocked` for this host.
+    fn blocked_key(&self) -> String {
+        format!("github:{}", self.host)
+    }
 }
 
 /// The host a link's details are asked of, which a failure that is about the host holds back.
@@ -1180,6 +1279,35 @@ impl LinkPreviews {
         self.cache.clear();
         self.order.clear();
         self.blocked.clear();
+        self.shared.clear();
+    }
+
+    /// The holds of hosts found here since the last call, for the Review Queue's details.
+    pub fn take_holds(&mut self) -> Vec<HostHold> {
+        std::mem::take(&mut self.shared)
+    }
+
+    /// Holds back the links of a host the Review Queue's details found signed out or out of
+    /// reach, for [`RETRY_AFTER_FAILURE`] from `now`; a longer hold already kept stays.
+    pub fn hold(&mut self, hold: &HostHold, now: Instant) {
+        if HostHold::of(&hold.host, hold.kind).is_none() {
+            return;
+        }
+        let until = now + RETRY_AFTER_FAILURE;
+        let key = hold.blocked_key();
+        if self
+            .blocked
+            .get(&key)
+            .is_some_and(|(_, held)| *held >= until)
+        {
+            return;
+        }
+        let outcome = FetchOutcome::Failed {
+            kind: hold.kind,
+            retry_at: None,
+        };
+        self.blocked.retain(|_, (_, held)| *held > now);
+        self.blocked.insert(key, (outcome, until));
     }
 
     /// The link whose details are to be fetched now: hovered past the dwell, held nowhere,
@@ -1269,6 +1397,12 @@ impl LinkPreviews {
         if ends_host(&outcome)
             && let Some(Cached::Asked { host: Some(host) }) = self.cache.get(&url)
         {
+            if let (Some(github), FetchOutcome::Failed { kind, .. }) =
+                (host.strip_prefix("github:"), &outcome)
+                && let Some(hold) = HostHold::of(github, *kind)
+            {
+                self.shared.push(hold);
+            }
             self.blocked.insert(host.clone(), (outcome.clone(), until));
             self.blocked.retain(|_, (_, until)| *until > now);
         }
@@ -1323,8 +1457,21 @@ impl crate::ReviewWorkspace {
         FetchSetup {
             config: config.clone(),
             db_path: Some(ReviewStore::default_db_path(self.git.git_common_dir())),
-            repository: self.git.workdir().to_path_buf(),
+            repository: Some(self.git.workdir().to_path_buf()),
             github: github.cloned(),
+        }
+    }
+}
+
+impl FetchSetup {
+    /// What a fetch needs with no review open (the Review Queue page over Home): the
+    /// settings alone. No review database is read and no MCP server is started.
+    pub fn without_review(config: &AppConfig) -> Self {
+        Self {
+            config: config.clone(),
+            db_path: None,
+            repository: None,
+            github: None,
         }
     }
 }
@@ -1569,7 +1716,7 @@ mod tests {
     fn local_details_come_from_the_context_and_the_queue_without_a_request() {
         let context = crate::providers::sample_review_context();
         let own = target("https://github.com/acme/widgets/pull/42").unwrap();
-        let details = local_card(&own, &context, None).unwrap();
+        let details = local_card(&own, &context, None, None).unwrap();
         assert_eq!(details.title, "PROJ-1234: Fix login redirect loop");
         assert_eq!(details.ci, Some(CiRollup::Passing));
         assert_eq!(
@@ -1577,11 +1724,11 @@ mod tests {
             Some(("main".into(), "feature/proj-1234-fix-login".into()))
         );
         let issue = target("https://github.com/acme/widgets/issues/37").unwrap();
-        let details = local_card(&issue, &context, None).unwrap();
+        let details = local_card(&issue, &context, None, None).unwrap();
         assert_eq!(details.title, "Redirect loop on an expired session");
         assert_eq!(details.state, Some(CardState::Open));
         let unknown = target("https://github.com/acme/platform/pull/12").unwrap();
-        assert_eq!(local_card(&unknown, &context, None), None);
+        assert_eq!(local_card(&unknown, &context, None, None), None);
 
         let queue = crate::review_queue::sample::sample_queue(
             crate::review_queue::sample::SampleQueue::Rows,
@@ -1596,7 +1743,7 @@ mod tests {
             row.item.key.host, row.item.key.repo_path, row.item.key.number
         );
         let listed = target(&url).unwrap();
-        let details = local_card(&listed, &context, Some(&queue)).unwrap();
+        let details = local_card(&listed, &context, Some(&queue), None).unwrap();
         assert_eq!(details.title, card_line(&row.item.title, MAX_TITLE_CHARS));
         assert_eq!(
             details.author.as_deref(),
@@ -1834,6 +1981,187 @@ mod tests {
     }
 
     #[test]
+    fn a_host_signed_out_or_out_of_reach_is_shared_with_the_details_and_a_rate_limit_is_not() {
+        let mut previews = LinkPreviews::default();
+        let start = Instant::now();
+        let wall = sample_clock().now();
+        let first = target("https://github.com/acme/platform/pull/12").unwrap();
+        previews.peek(first.clone(), None, start);
+        assert_eq!(previews.due(start), Some(first.clone()));
+        previews.answer_at(
+            &first.url,
+            FetchOutcome::Failed {
+                kind: ProviderErrorKind::RateLimited,
+                retry_at: Some(wall + chrono::Duration::minutes(5)),
+            },
+            start,
+            wall,
+        );
+        assert_eq!(
+            previews.take_holds(),
+            Vec::new(),
+            "REST's budget is not GraphQL's"
+        );
+
+        let mut previews = LinkPreviews::default();
+        previews.peek(first.clone(), None, start);
+        assert_eq!(previews.due(start), Some(first.clone()));
+        previews.answer(
+            &first.url,
+            FetchOutcome::Failed {
+                kind: ProviderErrorKind::Unreachable,
+                retry_at: None,
+            },
+            start,
+        );
+        assert_eq!(
+            previews.take_holds(),
+            vec![HostHold {
+                host: "github.com".to_string(),
+                kind: ProviderErrorKind::Unreachable,
+            }]
+        );
+        assert_eq!(previews.take_holds(), Vec::new(), "said once");
+
+        // A Jira failure is not GitHub's.
+        let jira = target("https://jira.example.com/browse/PROJ-1180").unwrap();
+        previews.peek(jira.clone(), None, start);
+        assert_eq!(previews.due(start), Some(jira.clone()));
+        previews.answer(
+            &jira.url,
+            FetchOutcome::Failed {
+                kind: ProviderErrorKind::Unauthenticated,
+                retry_at: None,
+            },
+            start,
+        );
+        assert_eq!(previews.take_holds(), Vec::new());
+    }
+
+    #[test]
+    fn a_hold_the_details_found_keeps_that_host_s_links_for_the_retry_time_only() {
+        let mut previews = LinkPreviews::default();
+        let start = Instant::now();
+        let clock = sample_clock();
+        let signed_out = HostHold::of("github.com", ProviderErrorKind::Unauthenticated).unwrap();
+        previews.hold(&signed_out, start);
+        assert_eq!(previews.take_holds(), Vec::new(), "never told back");
+        let pr = target("https://github.com/acme/platform/pull/12").unwrap();
+        previews.peek(pr.clone(), None, start);
+        assert_eq!(previews.due(start), None);
+        assert_eq!(
+            previews.card(start, &clock).unwrap().note(),
+            Some("Not signed in to GitHub.")
+        );
+        // Another host is asked.
+        let other = LinkTarget::from_url(
+            "https://ghe.acme.test/acme/app/pull/3",
+            &resolver(),
+            None,
+            Some("ghe.acme.test"),
+        )
+        .unwrap();
+        previews.peek(other.clone(), None, start);
+        assert_eq!(previews.due(start), Some(other));
+        let issue = target("https://github.com/acme/widgets/issues/40").unwrap();
+        previews.peek(issue.clone(), None, start);
+        assert_eq!(previews.due(start + RETRY_AFTER_FAILURE), Some(issue));
+
+        // A rate limit of GraphQL's leaves REST alone.
+        let mut previews = LinkPreviews::default();
+        let limited = HostHold {
+            host: "github.com".to_string(),
+            kind: ProviderErrorKind::RateLimited,
+        };
+        previews.hold(&limited, start);
+        previews.peek(pr.clone(), None, start);
+        assert_eq!(previews.due(start), Some(pr.clone()));
+
+        // A longer hold already kept stays.
+        let mut previews = LinkPreviews::default();
+        let wall = clock.now();
+        previews.peek(pr.clone(), None, start);
+        assert_eq!(previews.due(start), Some(pr.clone()));
+        previews.answer_at(
+            &pr.url,
+            FetchOutcome::Failed {
+                kind: ProviderErrorKind::RateLimited,
+                retry_at: Some(wall + chrono::Duration::minutes(10)),
+            },
+            start,
+            wall,
+        );
+        previews.hold(&signed_out, start);
+        let issue = target("https://github.com/acme/widgets/issues/41").unwrap();
+        previews.peek(issue.clone(), None, start);
+        assert_eq!(previews.due(start + RETRY_AFTER_FAILURE), None);
+        assert_eq!(
+            previews.card(start, &clock).unwrap().note(),
+            Some("GitHub's request limit is used up until 11:10.")
+        );
+    }
+
+    #[test]
+    fn the_details_the_review_queue_read_make_a_richer_card_than_its_row() {
+        let context = ExternalReviewContext::default();
+        let queue = crate::review_queue::sample::sample_queue(
+            crate::review_queue::sample::SampleQueue::Rows,
+        );
+        let rows: Vec<_> = queue.all_rows().cloned().collect();
+        let details = crate::review_queue::sample::sample_details(&rows, false);
+        let row = rows
+            .iter()
+            .find(|r| r.item.key.repo_path == "acme/app" && r.item.key.number == 412)
+            .expect("the sample queue lists acme/app#412");
+        let url = format!(
+            "https://{}/{}/pull/{}",
+            row.item.key.host, row.item.key.repo_path, row.item.key.number
+        );
+        let listed = target(&url).unwrap();
+        let card = local_card(&listed, &context, Some(&queue), Some(&details)).unwrap();
+        let read = details.detail(&row.item.key).unwrap();
+        assert!(
+            !card.excerpt.is_empty(),
+            "the description the row does not have"
+        );
+        assert_eq!(
+            card.branches,
+            Some((
+                card_line(&read.detail.base_ref, MAX_NAME_CHARS),
+                card_line(&read.detail.head_ref, MAX_NAME_CHARS)
+            ))
+        );
+        assert_eq!(
+            card.author.as_deref(),
+            Some(row.item.author.login.as_str()),
+            "the row's"
+        );
+        // Without the details, the row's card.
+        let plain = local_card(&listed, &context, Some(&queue), None).unwrap();
+        assert!(plain.excerpt.is_empty());
+    }
+
+    #[test]
+    fn with_no_review_open_no_mcp_server_is_started_for_a_jira_link() {
+        let mut config = AppConfig::default();
+        config.atlassian.backend = AtlassianBackend::Mcp;
+        config.atlassian.base_url = Some("https://jira.example.com".to_string());
+        config.mcp_servers.insert(
+            "atlassian".to_string(),
+            crate::config::McpServerConfig::Stdio {
+                command: "/bin/false".to_string(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        );
+        let jira = target("https://jira.example.com/browse/PROJ-1180").unwrap();
+        assert_eq!(
+            fetch_details(&jira, &FetchSetup::without_review(&config)),
+            FetchOutcome::NoProvider
+        );
+    }
+
+    #[test]
     fn a_kept_outcome_that_runs_out_under_the_pointer_wakes_the_app_to_ask_again() {
         let mut previews = LinkPreviews::default();
         let start = Instant::now();
@@ -1965,7 +2293,7 @@ mod tests {
         let foreign = target("https://evil.example/browse/PROJ-1234").unwrap();
         assert_eq!(foreign.route, TargetRoute::LinkOnly);
         assert!(context.issues.iter().any(|i| i.display_key == "PROJ-1234"));
-        assert_eq!(local_card(&foreign, &context, None), None);
+        assert_eq!(local_card(&foreign, &context, None, None), None);
     }
 
     #[test]
