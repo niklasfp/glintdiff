@@ -1,41 +1,47 @@
 //! The details of one listed pull request, read from its host alone: no clone, no fetch, no
 //! checkout. Both apps show them next to the queue's rows.
 //!
-//! - [`PullRequestDetail`] is what one request to the host adds to a [`QueueRow`]: the
-//!   description, the head branch, the state, the issues it closes, the latest review of each
-//!   reviewer and the checks of its head commit.
+//! - [`PullRequestDetail`] is what one request to the host adds to a [`QueueRow`]: the title
+//!   and description, the head branch, the state, the issues it closes, the latest review of
+//!   each reviewer and the checks of its head commit. A fact the host refused to give is
+//!   `Unknown`, never "none".
+//! - [`PreparedDetail`] is that answer made ready to show, once, on the fetch thread: the
+//!   description through [`Description::prepare`], the linked issues through the
+//!   [`LinkResolver`] of the pull request's repository, and every text from the host made one
+//!   plain line.
 //! - [`DetailCache`] keeps them in memory, per pull request, with the request on its way and a
-//!   failure (kept until a retry is due, so a row that failed is not asked about at every
-//!   selection), and says when a row must be asked about again: its `updated_at` moved past
-//!   the one the details were read at.
+//!   failure, and says when a row must be asked about: nothing was read, or it was read
+//!   before the row last changed, and no request is on its way and no failure is waiting for
+//!   its retry time. A failure that says the host will not answer for now holds every row of
+//!   that host until then.
 //! - [`DetailFetch`] asks on a thread of its own, one pull request at a time, always the one
-//!   selected last: moving between rows never queues up requests.
-//! - [`DetailView`] is what both apps draw, prepared once when the details arrive, never in a
-//!   frame: the description through [`Description::prepare`], the linked issues through the
-//!   [`LinkResolver`] of the pull request's repository, and the words of each line.
+//!   asked for last; the requests it passes over are answered as [`DetailOutcome::Skipped`].
+//! - [`DetailView`] is what both apps draw: the prepared details with the row's own facts,
+//!   cheap to build again when the row changes.
 //!
 //! The fetcher and the cache are the one seam for a shared issue and pull request detail
-//! fetcher: they hold no frontend type, and the view is built from a [`PullRequestDetail`]
+//! fetcher: they hold no frontend type, and the view is built from a [`PreparedDetail`]
 //! whatever filled it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::provider::ReviewQueueProvider;
-use super::run::ProviderSlots;
+use super::run::{ProviderSlots, ends_host};
 use super::text;
-use super::{Known, QueueItemKey, QueueRow, ReviewDecision, Reviewer};
+use super::{CiRollup, Known, QueueItemKey, QueueRow, ReviewDecision, Reviewer};
 use crate::description::Description;
+use crate::error::{CoreError, Result as CoreResult};
 use crate::issues::{IssueLink, IssueState, TrackerDescriptor, TrackerKind};
 use crate::providers::ReviewState;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::github::GitHubRepoRef;
-use crate::references::{LinkResolver, collect_references};
+use crate::references::{LinkResolver, collect_references, is_http_url};
 use crate::worker::WorkerNotify;
 
 /// Pull requests whose details are kept in memory; the oldest asked about goes first.
@@ -51,13 +57,16 @@ pub const MAX_DETAIL_CHECKS: usize = 30;
 /// Issues a pull request closes, listed at most.
 pub const MAX_CLOSING_ISSUES: usize = 10;
 
+/// Latest reviews listed at most.
+pub const MAX_DETAIL_REVIEWS: usize = 30;
+
 /// How one check of the head commit ended, or that it has not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckOutcome {
     Passed,
     Failed,
     Pending,
-    /// Skipped, neutral or cancelled: neither a pass nor a failure.
+    /// Skipped or neutral: neither a pass nor a failure.
     Neutral,
 }
 
@@ -75,20 +84,23 @@ pub struct LatestReview {
     pub state: ReviewState,
 }
 
-/// What one request to the host adds to a listed pull request.
+/// What one request to the host adds to a listed pull request, as the host said it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestDetail {
     pub key: QueueItemKey,
+    pub title: String,
     pub state: IssueState,
     pub head_ref: String,
     pub base_ref: String,
     /// The description as the host has it: untrusted Markdown, prepared before it is shown.
     pub body: String,
-    /// The issues the pull request closes when it is merged, as the host links them.
-    pub closing_issues: Vec<IssueLink>,
-    pub reviews: Vec<LatestReview>,
-    /// The checks of the head commit, at most [`MAX_DETAIL_CHECKS`]; `Unknown` when the host
-    /// did not say.
+    /// The issues the pull request closes when it is merged, at most [`MAX_CLOSING_ISSUES`].
+    pub closing_issues: Known<Vec<IssueLink>>,
+    /// At most [`MAX_DETAIL_REVIEWS`].
+    pub reviews: Known<Vec<LatestReview>>,
+    /// The host's own verdict over every check of the head commit.
+    pub checks_state: Known<CiRollup>,
+    /// The checks of the head commit, at most [`MAX_DETAIL_CHECKS`].
     pub checks: Known<Vec<CheckLine>>,
     /// How many checks there are in all, more than `checks` holds when it was cut.
     pub checks_total: u32,
@@ -97,17 +109,88 @@ pub struct PullRequestDetail {
     pub fetched_at: DateTime<Utc>,
 }
 
-/// Where the details of one pull request stand.
+/// One issue the pull request links to, whatever tracker holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedIssue {
+    pub display_key: String,
+    /// An `http(s)` address, or none.
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub state: Option<IssueState>,
+    /// The tracker's short tag, `GH`, `JIRA`.
+    pub badge: String,
+    /// "closes", or where the reference was found ("PR title, branch name").
+    pub origin: String,
+}
+
+/// The details of one pull request made ready to show.
 #[derive(Clone, Debug, PartialEq)]
-pub enum DetailEntry {
-    /// Asked for, not answered yet.
-    Loading,
-    Loaded(Arc<PullRequestDetail>),
-    /// The host refused or could not be reached. Not asked again before `retry_at`.
-    Failed {
-        error: ProviderError,
-        retry_at: DateTime<Utc>,
-    },
+pub struct PreparedDetail {
+    pub detail: PullRequestDetail,
+    pub description: Description,
+    /// The issues it closes first, then the references of its title, description and branch,
+    /// each once.
+    pub linked_issues: Vec<LinkedIssue>,
+    /// The checks with their names made one plain line.
+    pub check_lines: Vec<CheckLine>,
+}
+
+impl PreparedDetail {
+    /// Prepares `detail`. It parses the description, so it is done once per answer, off the
+    /// UI thread.
+    pub fn prepare(detail: PullRequestDetail) -> Self {
+        let resolver = repository_resolver(&detail.key);
+        let description = Description::prepare(&detail.body, &resolver);
+        let mut linked_issues = closing_issues(&detail);
+        add_references(
+            &mut linked_issues,
+            &resolver,
+            &detail.key,
+            &detail.head_ref,
+            &detail.title,
+            Some(&detail.body),
+        );
+        let check_lines = match &detail.checks {
+            Known::Known(lines) => lines
+                .iter()
+                .map(|line| CheckLine {
+                    name: text::one_line(&line.name),
+                    outcome: line.outcome,
+                })
+                .collect(),
+            Known::Unknown => Vec::new(),
+        };
+        Self {
+            detail,
+            description,
+            linked_issues,
+            check_lines,
+        }
+    }
+}
+
+/// A request that failed, and when the row may be asked about again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailFailure {
+    pub error: ProviderError,
+    pub retry_at: DateTime<Utc>,
+}
+
+/// Where the details of one pull request stand.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DetailEntry {
+    /// What was read last, kept while a newer answer is on its way or failed.
+    pub detail: Option<Arc<PreparedDetail>>,
+    /// A request is on its way.
+    pub loading: bool,
+    /// The last request failed; nothing is asked before its `retry_at`.
+    pub failure: Option<DetailFailure>,
+}
+
+impl DetailEntry {
+    fn is_empty(&self) -> bool {
+        self.detail.is_none() && !self.loading && self.failure.is_none()
+    }
 }
 
 /// The details read so far, per pull request, in memory only.
@@ -116,6 +199,8 @@ pub struct DetailCache {
     entries: HashMap<QueueItemKey, DetailEntry>,
     /// Keys in the order they were last asked about, oldest first.
     order: VecDeque<QueueItemKey>,
+    /// Hosts that said they will not answer for now, by lowercase name.
+    holds: HashMap<String, DetailFailure>,
 }
 
 impl DetailCache {
@@ -124,66 +209,121 @@ impl DetailCache {
     }
 
     /// The details of `key`, when they were read.
-    pub fn detail(&self, key: &QueueItemKey) -> Option<&Arc<PullRequestDetail>> {
-        match self.entries.get(key) {
-            Some(DetailEntry::Loaded(detail)) => Some(detail),
-            _ => None,
-        }
+    pub fn detail(&self, key: &QueueItemKey) -> Option<&Arc<PreparedDetail>> {
+        self.entries
+            .get(key)
+            .and_then(|entry| entry.detail.as_ref())
     }
 
-    /// Whether `row` must be asked about at `now`: nothing is kept for it, what is kept was
-    /// read before the row last changed, or a failure is due for a retry. Never while a
-    /// request is on its way.
+    /// The failure that holds every row of `host` at `now`, if one does.
+    pub fn host_hold(&self, host: &str, now: DateTime<Utc>) -> Option<&DetailFailure> {
+        self.holds
+            .get(&host.to_ascii_lowercase())
+            .filter(|hold| hold.retry_at > now)
+    }
+
+    /// Whether `row` must be asked about at `now`: nothing is kept for it or what is kept was
+    /// read before the row last changed, no request is on its way, no failure of the row
+    /// waits for its retry time and no failure holds its host.
     pub fn wants(&self, row: &QueueRow, now: DateTime<Utc>) -> bool {
-        match self.entries.get(&row.item.key) {
-            None => true,
-            Some(DetailEntry::Loading) => false,
-            Some(DetailEntry::Loaded(detail)) => row.item.updated_at > detail.updated_at,
-            Some(DetailEntry::Failed { retry_at, .. }) => now >= *retry_at,
+        if self.host_hold(&row.item.key.host, now).is_some() {
+            return false;
         }
+        let Some(entry) = self.entries.get(&row.item.key) else {
+            return true;
+        };
+        if entry.loading {
+            return false;
+        }
+        if entry.failure.as_ref().is_some_and(|f| f.retry_at > now) {
+            return false;
+        }
+        entry
+            .detail
+            .as_ref()
+            .is_none_or(|prepared| row.item.updated_at > prepared.detail.updated_at)
     }
 
-    /// Notes that `key` was asked about. A kept answer stays shown while the new one is on
+    /// Notes that `key` was asked about. What was read stays shown while the new answer is on
     /// its way, so moving back to a row never blanks it.
     pub fn mark_loading(&mut self, key: &QueueItemKey) {
         self.touch(key);
-        if !matches!(self.entries.get(key), Some(DetailEntry::Loaded(_))) {
-            self.entries.insert(key.clone(), DetailEntry::Loading);
-        }
+        self.entries.entry(key.clone()).or_default().loading = true;
     }
 
-    /// Takes an answer in. A failure keeps details read before, which are still worth showing,
-    /// and is kept until the host's own retry time or [`DETAIL_RETRY_AFTER`].
-    pub fn apply(
-        &mut self,
-        key: &QueueItemKey,
-        result: Result<PullRequestDetail, ProviderError>,
-        now: DateTime<Utc>,
-    ) {
-        self.touch(key);
-        match result {
-            Ok(detail) => {
-                self.entries
-                    .insert(key.clone(), DetailEntry::Loaded(Arc::new(detail)));
-            }
-            Err(error) => {
-                if matches!(self.entries.get(key), Some(DetailEntry::Loaded(_))) {
-                    return;
+    /// Takes an answer in. A failure keeps what was read before, which is still worth
+    /// showing, and waits for the host's own retry time or [`DETAIL_RETRY_AFTER`]; one that
+    /// says the host will not answer for now holds every row of that host as long.
+    pub fn apply(&mut self, answer: DetailAnswer, now: DateTime<Utc>) {
+        let DetailAnswer { key, outcome } = answer;
+        match outcome {
+            DetailOutcome::Skipped => {
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.loading = false;
+                    if entry.is_empty() {
+                        self.forget(&key);
+                    }
                 }
+            }
+            DetailOutcome::Read(Ok(prepared)) => {
+                self.touch(&key);
+                self.holds.remove(&key.host.to_ascii_lowercase());
+                let entry = self.entries.entry(key).or_default();
+                entry.detail = Some(Arc::new(*prepared));
+                entry.loading = false;
+                entry.failure = None;
+            }
+            DetailOutcome::Read(Err(error)) => {
+                self.touch(&key);
                 let retry_at = error
                     .retry_at
                     .filter(|at| *at > now)
                     .unwrap_or(now + DETAIL_RETRY_AFTER);
-                self.entries
-                    .insert(key.clone(), DetailEntry::Failed { error, retry_at });
+                let failure = DetailFailure { error, retry_at };
+                if ends_host(&failure.error) {
+                    self.holds
+                        .insert(key.host.to_ascii_lowercase(), failure.clone());
+                }
+                let entry = self.entries.entry(key).or_default();
+                entry.loading = false;
+                entry.failure = Some(failure);
             }
         }
     }
 
-    /// Forgets a request that will not be answered (its fetch was dropped).
+    /// Forgets every request on its way: its fetch was dropped and will not answer.
     pub fn cancel_loading(&mut self) {
-        self.entries
-            .retain(|_, entry| !matches!(entry, DetailEntry::Loading));
+        for entry in self.entries.values_mut() {
+            entry.loading = false;
+        }
+        self.drop_empty();
+    }
+
+    /// Forgets every failure, of rows and hosts: the accounts or the settings changed, so
+    /// what failed may work now. What was read stays.
+    pub fn forget_failures(&mut self) {
+        self.holds.clear();
+        for entry in self.entries.values_mut() {
+            entry.failure = None;
+        }
+        self.drop_empty();
+    }
+
+    fn drop_empty(&mut self) {
+        let empty: Vec<QueueItemKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.is_empty())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in empty {
+            self.forget(&key);
+        }
+    }
+
+    fn forget(&mut self, key: &QueueItemKey) {
+        self.entries.remove(key);
+        self.order.retain(|k| k != key);
     }
 
     fn touch(&mut self, key: &QueueItemKey) {
@@ -205,75 +345,144 @@ pub struct DetailRequest {
     pub node_id: String,
 }
 
+/// What became of one [`DetailRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DetailOutcome {
+    Read(Result<Box<PreparedDetail>, ProviderError>),
+    /// A later request was read in its place; nothing was asked of the host.
+    Skipped,
+}
+
 /// The answer to one [`DetailRequest`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailAnswer {
     pub key: QueueItemKey,
-    pub result: Result<PullRequestDetail, ProviderError>,
+    pub outcome: DetailOutcome,
+}
+
+enum Message {
+    Read(DetailRequest),
+    /// Build the providers again before the next request.
+    Reset,
 }
 
 /// Reads details on a thread of its own (`glintdiff-pr-detail`). The providers are built on
-/// that thread, since building one can run `gh`. Requests that arrive while one is read
-/// replace each other: the next one read is the one asked for last. Dropping it stops the
-/// thread once the request it is reading returns.
+/// that thread, since building one can run `gh`, and built again after a request found its
+/// host without a working provider or after [`Self::reset`]. Requests that arrive while one
+/// is read replace each other: the next one read is the one asked for last, and the others
+/// are answered as skipped. Every request is answered, also when the thread could not start
+/// or a provider panicked. Dropping it stops the thread once the request it is reading
+/// returns.
 pub struct DetailFetch {
-    requests: mpsc::Sender<DetailRequest>,
+    requests: mpsc::Sender<Message>,
     answers: mpsc::Receiver<DetailAnswer>,
+    /// For the answers of a fetch whose thread is gone.
+    outbox: mpsc::Sender<DetailAnswer>,
+    alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
 impl DetailFetch {
     pub fn start(
-        providers: impl FnOnce() -> ProviderSlots + Send + 'static,
+        providers: impl Fn() -> ProviderSlots + Send + 'static,
         notify: Option<WorkerNotify>,
     ) -> Self {
-        let (requests, inbox) = mpsc::channel::<DetailRequest>();
+        let (requests, inbox) = mpsc::channel::<Message>();
         let (outbox, answers) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let thread_outbox = outbox.clone();
         let stopped = Arc::clone(&stop);
-        let notify = Arc::new(Mutex::new(notify));
-        let _ = thread::Builder::new()
+        let thread_alive = Arc::clone(&alive);
+        let spawned = thread::Builder::new()
             .name("glintdiff-pr-detail".to_string())
             .spawn(move || {
+                let mut guard = InFlight {
+                    outbox: thread_outbox,
+                    notify,
+                    key: None,
+                    alive: thread_alive,
+                };
                 let mut slots: Option<ProviderSlots> = None;
-                let mut providers = Some(providers);
                 while let Ok(first) = inbox.recv() {
-                    // The latest request wins over every one that waited behind it.
-                    let request = inbox.try_iter().last().unwrap_or(first);
+                    let mut reset = false;
+                    let mut read: Vec<DetailRequest> = Vec::new();
+                    for message in std::iter::once(first).chain(inbox.try_iter()) {
+                        match message {
+                            Message::Read(request) => read.push(request),
+                            Message::Reset => reset = true,
+                        }
+                    }
                     if stopped.load(Ordering::Relaxed) {
                         break;
                     }
-                    let slots = slots.get_or_insert_with(|| {
-                        providers.take().map(|make| make()).unwrap_or_default()
-                    });
-                    let result = fetch_from(slots, &request);
-                    if stopped.load(Ordering::Relaxed)
-                        || outbox
-                            .send(DetailAnswer {
-                                key: request.key,
-                                result,
+                    if reset {
+                        slots = None;
+                    }
+                    // The latest request wins over every one that waited behind it.
+                    let Some(request) = read.pop() else {
+                        continue;
+                    };
+                    for skipped in read {
+                        if skipped.key != request.key
+                            && !guard.send(DetailAnswer {
+                                key: skipped.key,
+                                outcome: DetailOutcome::Skipped,
                             })
-                            .is_err()
-                    {
+                        {
+                            return;
+                        }
+                    }
+                    let usable = slots.as_ref().is_some_and(|slots| {
+                        slot_of(slots, &request.key.host).is_some_and(|slot| slot.is_ok())
+                    });
+                    if !usable {
+                        slots = None;
+                    }
+                    let slots = slots.get_or_insert_with(&providers);
+                    guard.key = Some(request.key.clone());
+                    let result = fetch_from(slots, &request);
+                    guard.key = None;
+                    if stopped.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Ok(notify) = notify.lock()
-                        && let Some(notify) = notify.as_ref()
-                    {
-                        notify();
+                    if !guard.send(DetailAnswer {
+                        key: request.key,
+                        outcome: DetailOutcome::Read(result),
+                    }) {
+                        break;
                     }
                 }
             });
+        if spawned.is_err() {
+            alive.store(false, Ordering::Relaxed);
+        }
         Self {
             requests,
             answers,
+            outbox,
+            alive,
             stop,
         }
     }
 
     /// Asks for `request`; it replaces any request not yet started.
     pub fn request(&self, request: DetailRequest) {
-        let _ = self.requests.send(request);
+        let key = request.key.clone();
+        if !self.alive.load(Ordering::Relaxed)
+            || self.requests.send(Message::Read(request)).is_err()
+        {
+            let _ = self.outbox.send(DetailAnswer {
+                outcome: DetailOutcome::Read(Err(stopped_error(&key.host))),
+                key,
+            });
+        }
+    }
+
+    /// Builds the providers again before the next request: the accounts or the `[github]`
+    /// settings changed.
+    pub fn reset(&self) {
+        let _ = self.requests.send(Message::Reset);
     }
 
     /// The answers that arrived since the last call. Never waits.
@@ -288,13 +497,68 @@ impl Drop for DetailFetch {
     }
 }
 
-/// Reads `request` from the provider of its host.
+/// The fetch thread's sending end. Dropped while the thread unwinds, it answers the request
+/// that was being read, so its row is not left loading; dropped in any way, it marks the
+/// fetch as gone, so later requests are answered at once.
+struct InFlight {
+    outbox: mpsc::Sender<DetailAnswer>,
+    notify: Option<WorkerNotify>,
+    key: Option<QueueItemKey>,
+    alive: Arc<AtomicBool>,
+}
+
+impl InFlight {
+    fn send(&self, answer: DetailAnswer) -> bool {
+        if self.outbox.send(answer).is_err() {
+            return false;
+        }
+        if let Some(notify) = &self.notify {
+            notify();
+        }
+        true
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        if let Some(key) = self.key.take() {
+            let host = key.host.clone();
+            self.send(DetailAnswer {
+                key,
+                outcome: DetailOutcome::Read(Err(stopped_error(&host))),
+            });
+        }
+    }
+}
+
+fn stopped_error(host: &str) -> ProviderError {
+    ProviderError {
+        provider: "review-queue".to_string(),
+        host: Some(host.to_string()),
+        kind: ProviderErrorKind::Other,
+        retry_at: None,
+        message: "Reading the details of this pull request stopped unexpectedly.".to_string(),
+    }
+}
+
+fn slot_of<'a>(
+    slots: &'a ProviderSlots,
+    host: &str,
+) -> Option<&'a CoreResult<Box<dyn ReviewQueueProvider>>> {
+    slots
+        .iter()
+        .find(|(h, _)| h.eq_ignore_ascii_case(host))
+        .map(|(_, slot)| slot)
+}
+
+/// Reads `request` from the provider of its host and prepares the answer.
 fn fetch_from(
     slots: &ProviderSlots,
     request: &DetailRequest,
-) -> Result<PullRequestDetail, ProviderError> {
+) -> Result<Box<PreparedDetail>, ProviderError> {
     let host = &request.key.host;
-    let Some((_, slot)) = slots.iter().find(|(h, _)| h.eq_ignore_ascii_case(host)) else {
+    let Some(slot) = slot_of(slots, host) else {
         return Err(ProviderError {
             provider: "review-queue".to_string(),
             host: Some(host.clone()),
@@ -312,10 +576,11 @@ fn fetch_from(
     };
     provider
         .detail(&request.key, &request.node_id)
+        .map(|detail| Box::new(PreparedDetail::prepare(detail)))
         .map_err(|error| provider_error(&error, host))
 }
 
-fn provider_error(error: &crate::error::CoreError, host: &str) -> ProviderError {
+fn provider_error(error: &CoreError, host: &str) -> ProviderError {
     error
         .provider_error()
         .cloned()
@@ -331,36 +596,29 @@ fn provider_error(error: &crate::error::CoreError, host: &str) -> ProviderError 
 /// Where the details shown stand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DetailStatus {
-    /// Read; nothing more is on its way.
+    /// Read, and the row has not changed since.
     Loaded,
     /// On their way; what the row knows is shown meanwhile.
     Loading,
+    /// The row changed since they were read; newer ones are on their way.
+    Refreshing,
+    /// The row changed since they were read, and reading them again failed: the sentence
+    /// says why.
+    Outdated(String),
     /// They could not be read: the sentence says why, and what the row knows is shown.
     Unavailable(String),
-}
-
-/// One issue the pull request links to, whatever tracker holds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkedIssue {
-    pub display_key: String,
-    pub url: Option<String>,
-    pub title: Option<String>,
-    pub state: Option<IssueState>,
-    /// The tracker's short tag, `GH`, `JIRA`.
-    pub badge: String,
-    /// "closes", or where the reference was found ("PR title, branch name").
-    pub origin: String,
 }
 
 /// A reviewer and what they did or were asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewerLine {
     pub name: String,
-    /// "approved", "changes requested", "commented", "requested", "requested · code owner".
+    /// "approved", "requested changes", "reviewed", "requested", "requested · code owner",
+    /// "approved · re-requested".
     pub status: String,
 }
 
-/// The details of one pull request as both apps show them, prepared once.
+/// The details of one pull request as both apps show them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailView {
     pub key: QueueItemKey,
@@ -395,36 +653,69 @@ pub struct DetailView {
 }
 
 impl DetailView {
-    /// The view of `row` with what `entry` holds; `viewer` is the account's login.
-    pub fn build(row: &QueueRow, entry: Option<&DetailEntry>, viewer: &str) -> Self {
+    /// The view of `row` with what `cache` holds for it at `now`; `viewer` is the account's
+    /// login. Cheap: the expensive part was prepared when the answer arrived.
+    pub fn build(row: &QueueRow, cache: &DetailCache, viewer: &str, now: DateTime<Utc>) -> Self {
         let item = &row.item;
-        let (detail, status) = match entry {
-            Some(DetailEntry::Loaded(detail)) => (Some(detail.as_ref()), DetailStatus::Loaded),
-            Some(DetailEntry::Failed { error, .. }) => {
-                (None, DetailStatus::Unavailable(error.message.clone()))
+        let entry = cache.get(&item.key);
+        let prepared = entry.and_then(|entry| entry.detail.as_deref());
+        let failure = entry
+            .and_then(|entry| entry.failure.as_ref())
+            .or_else(|| cache.host_hold(&item.key.host, now));
+        let loading = entry.is_some_and(|entry| entry.loading);
+        let status = match prepared {
+            Some(p) if item.updated_at > p.detail.updated_at => {
+                if loading {
+                    DetailStatus::Refreshing
+                } else if let Some(failure) = failure {
+                    DetailStatus::Outdated(failure.error.message.clone())
+                } else {
+                    DetailStatus::Loaded
+                }
             }
-            Some(DetailEntry::Loading) | None => (None, DetailStatus::Loading),
+            Some(_) => DetailStatus::Loaded,
+            None if loading => DetailStatus::Loading,
+            None => match failure {
+                Some(failure) => DetailStatus::Unavailable(failure.error.message.clone()),
+                None => DetailStatus::Loading,
+            },
         };
+        let detail = prepared.map(|p| &p.detail);
         let state = detail.map_or_else(
             || crate::issues::state::github_pull_state("open", item.is_draft, false),
             |d| d.state.clone(),
         );
         let branches = match detail {
-            Some(d) if !d.head_ref.is_empty() => format!("{} ← {}", d.base_ref, d.head_ref),
-            _ => item.base_ref.clone(),
+            Some(d) if !d.head_ref.is_empty() => format!(
+                "{} ← {}",
+                text::one_line(&d.base_ref),
+                text::one_line(&d.head_ref)
+            ),
+            _ => text::one_line(&item.base_ref),
         };
-        let resolver = repository_resolver(&item.key);
-        let description = detail.map_or(Description::Empty, |d| {
-            Description::prepare(&d.body, &resolver)
-        });
-        let linked_issues = linked_issues(row, detail, &resolver);
-        let (checks, check_lines) = match detail {
-            Some(d) => (
-                checks_text(&d.checks, d.checks_total),
-                match &d.checks {
-                    Known::Known(lines) => lines.clone(),
-                    Known::Unknown => Vec::new(),
-                },
+        let linked_issues = match prepared {
+            Some(p) => p.linked_issues.clone(),
+            None => {
+                let mut out = Vec::new();
+                add_references(
+                    &mut out,
+                    &repository_resolver(&item.key),
+                    &item.key,
+                    "",
+                    &item.title,
+                    None,
+                );
+                out
+            }
+        };
+        let (checks, check_lines) = match prepared {
+            Some(p) => (
+                checks_text(
+                    &p.detail.checks_state,
+                    &p.check_lines,
+                    p.detail.checks_total,
+                ),
+                p.check_lines.clone(),
             ),
             None => (ci_text(&item.ci), Vec::new()),
         };
@@ -436,7 +727,7 @@ impl DetailView {
             state,
             author: item.author.login.clone(),
             branches,
-            labels: item.labels.clone(),
+            labels: item.labels.iter().map(|l| text::one_line(l)).collect(),
             decision: item.review_decision.map(|d| match d {
                 ReviewDecision::Approved => "Approved",
                 ReviewDecision::ChangesRequested => "Changes requested",
@@ -450,19 +741,26 @@ impl DetailView {
             check_lines,
             threads: text::threads_text(&item.threads),
             local: text::local_line(row),
-            description,
+            description: prepared.map_or(Description::Empty, |p| p.description.clone()),
             linked_issues,
             status,
             fetched_at: detail.map(|d| d.fetched_at),
         }
     }
 
-    /// The sentence the pane says under its header while the details are not shown: `None`
-    /// once they are.
+    /// The sentence the pane says under its header while the details shown are not the
+    /// latest: `None` once they are.
     pub fn status_sentence(&self) -> Option<String> {
         match &self.status {
             DetailStatus::Loaded => None,
             DetailStatus::Loading => Some("Reading the pull request from the host…".to_string()),
+            DetailStatus::Refreshing => Some(
+                "The pull request changed since these details were read. Reading it again…"
+                    .to_string(),
+            ),
+            DetailStatus::Outdated(why) => Some(format!(
+                "{why} These details were read before the pull request last changed."
+            )),
             DetailStatus::Unavailable(why) => {
                 Some(format!("{why} What the queue already knows is shown."))
             }
@@ -485,43 +783,58 @@ fn repository_resolver(key: &QueueItemKey) -> LinkResolver {
     LinkResolver::new(Vec::new(), github)
 }
 
-/// The issues the pull request closes, then the other references of its title, description
-/// and branch, each once.
-fn linked_issues(
-    row: &QueueRow,
-    detail: Option<&PullRequestDetail>,
-    resolver: &LinkResolver,
-) -> Vec<LinkedIssue> {
-    let host = &row.item.key.host;
-    let badge = TrackerDescriptor::new(TrackerKind::GitHub, host, "github").badge;
-    let mut out: Vec<LinkedIssue> = Vec::new();
-    if let Some(detail) = detail {
-        for issue in &detail.closing_issues {
-            out.push(LinkedIssue {
-                display_key: issue.display_key.clone(),
-                url: (!issue.url.is_empty()).then(|| issue.url.clone()),
-                title: (!issue.title.is_empty()).then(|| issue.title.clone()),
+/// The tag of the tracker the queue's pull requests are on. The queue reads GitHub only.
+fn tracker_badge(key: &QueueItemKey) -> String {
+    TrackerDescriptor::new(TrackerKind::GitHub, &key.host, "github").badge
+}
+
+/// The issues the pull request closes, as the host linked them: every text one plain line and
+/// an address only when it is `http(s)`.
+fn closing_issues(detail: &PullRequestDetail) -> Vec<LinkedIssue> {
+    let Known::Known(issues) = &detail.closing_issues else {
+        return Vec::new();
+    };
+    let badge = tracker_badge(&detail.key);
+    issues
+        .iter()
+        .filter_map(|issue| {
+            let display_key = text::one_line(&issue.display_key);
+            if display_key.is_empty() {
+                return None;
+            }
+            let title = text::one_line(&issue.title);
+            Some(LinkedIssue {
+                display_key,
+                url: is_http_url(&issue.url).then(|| issue.url.clone()),
+                title: (!title.is_empty()).then_some(title),
                 state: issue.state.clone(),
                 badge: badge.clone(),
                 origin: "closes".to_string(),
-            });
-        }
-    }
-    let references = collect_references(
-        resolver,
-        detail.map_or("", |d| d.head_ref.as_str()),
-        Some(&row.item.title),
-        detail.map(|d| d.body.as_str()),
-        &[],
-        Some(row.item.key.number),
-    );
-    for reference in references {
+            })
+        })
+        .collect()
+}
+
+/// Adds the references of the branch, title and description that `out` does not hold yet.
+fn add_references(
+    out: &mut Vec<LinkedIssue>,
+    resolver: &LinkResolver,
+    key: &QueueItemKey,
+    branch: &str,
+    title: &str,
+    body: Option<&str>,
+) {
+    let badge = tracker_badge(key);
+    for reference in collect_references(resolver, branch, Some(title), body, &[], Some(key.number))
+    {
         if out
             .iter()
             .any(|known| known.display_key.eq_ignore_ascii_case(&reference.key))
         {
             continue;
         }
+        // A `#123` reference is the repository's own; a key such as `PROJ-1234` belongs to a
+        // tracker that cannot be told without the clone's patterns.
         let badge = if reference.key.contains('#') {
             badge.clone()
         } else {
@@ -536,31 +849,25 @@ fn linked_issues(
             badge,
         });
     }
-    out
 }
 
 fn reviewer_lines(row: &QueueRow, detail: Option<&PullRequestDetail>) -> Vec<ReviewerLine> {
     let mut out: Vec<ReviewerLine> = Vec::new();
-    if let Some(detail) = detail {
-        for review in &detail.reviews {
-            let status = match review.state {
-                ReviewState::Approved => "approved",
-                ReviewState::ChangesRequested => "changes requested",
-                ReviewState::Commented => "commented",
-                ReviewState::Dismissed => "dismissed",
-            };
+    if let Some(Known::Known(reviews)) = detail.map(|d| &d.reviews) {
+        for review in reviews {
             out.push(ReviewerLine {
-                name: review.login.clone(),
-                status: status.to_string(),
+                name: text::one_line(&review.login),
+                status: review.state.phrase().to_string(),
             });
         }
     }
     for request in &row.item.requested {
         let name = match &request.who {
-            Reviewer::User(login) => login.clone(),
-            Reviewer::Team(team) => format!("team: {team}"),
+            Reviewer::User(login) => text::one_line(login),
+            Reviewer::Team(team) => format!("team: {}", text::one_line(team)),
         };
-        if out.iter().any(|line| line.name == name) {
+        if let Some(line) = out.iter_mut().find(|line| line.name == name) {
+            line.status.push_str(" · re-requested");
             continue;
         }
         let status = if request.code_owner {
@@ -577,8 +884,7 @@ fn reviewer_lines(row: &QueueRow, detail: Option<&PullRequestDetail>) -> Vec<Rev
 }
 
 /// The CI rollup of a row, as words.
-fn ci_text(ci: &Known<super::CiRollup>) -> String {
-    use super::CiRollup;
+fn ci_text(ci: &Known<CiRollup>) -> String {
     match ci {
         Known::Unknown => "checks not known yet".to_string(),
         Known::Known(CiRollup::Passing) => "checks passing".to_string(),
@@ -588,39 +894,48 @@ fn ci_text(ci: &Known<super::CiRollup>) -> String {
     }
 }
 
-/// The checks of the details, as words: `9 checks passing`, `2 of 9 checks failing`.
-fn checks_text(checks: &Known<Vec<CheckLine>>, total: u32) -> String {
-    let Known::Known(lines) = checks else {
-        return "checks not known".to_string();
-    };
-    if total == 0 {
-        return "no checks".to_string();
-    }
-    let count = |outcome| lines.iter().filter(|l| l.outcome == outcome).count();
-    let failed = count(CheckOutcome::Failed);
-    let pending = count(CheckOutcome::Pending);
+/// The checks of the details, as words: the host's verdict over all of them, counted from the
+/// lines that were read, and how many were read when not all were: `2 of 41 checks failing ·
+/// 30 shown`.
+fn checks_text(state: &Known<CiRollup>, lines: &[CheckLine], total: u32) -> String {
+    let total = (total as usize).max(lines.len());
     let word = if total == 1 { "check" } else { "checks" };
-    if failed > 0 {
-        format!("{failed} of {total} {word} failing")
-    } else if pending > 0 {
-        format!("{pending} of {total} {word} running")
+    let count = |outcome| lines.iter().filter(|l| l.outcome == outcome).count();
+    let verdict = match state {
+        Known::Unknown => return "checks not known".to_string(),
+        Known::Known(CiRollup::None) => return "no checks".to_string(),
+        Known::Known(CiRollup::Failing) => match count(CheckOutcome::Failed) {
+            0 => "checks failing".to_string(),
+            failed => format!("{failed} of {total} {word} failing"),
+        },
+        Known::Known(CiRollup::Pending) => match count(CheckOutcome::Pending) {
+            0 => "checks running".to_string(),
+            pending => format!("{pending} of {total} {word} running"),
+        },
+        Known::Known(CiRollup::Passing) if total == 0 => "checks passing".to_string(),
+        Known::Known(CiRollup::Passing) => format!("{total} {word} passing"),
+    };
+    if lines.len() < total {
+        format!("{verdict} · {} shown", lines.len())
     } else {
-        format!("{total} {word} passing")
+        verdict
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
     use std::time::{Duration as StdDuration, Instant};
 
     use chrono::TimeZone;
 
     use super::*;
-    use crate::error::{CoreError, Result};
+    use crate::error::Result;
+    use crate::issues::StateCategory;
+    use crate::issues::state::{github_issue_state, github_pull_state};
+    use crate::review_queue::RequestedReviewer;
     use crate::review_queue::provider::{QueueEnrichment, QueueListing, QueueSearch};
     use crate::review_queue::run::tests::item;
-    use crate::review_queue::{CiRollup, RequestedReviewer};
 
     fn row(number: u64) -> QueueRow {
         QueueRow {
@@ -636,33 +951,42 @@ mod tests {
     fn detail_of(row: &QueueRow) -> PullRequestDetail {
         PullRequestDetail {
             key: row.item.key.clone(),
-            state: crate::issues::state::github_pull_state("open", false, false),
+            title: row.item.title.clone(),
+            state: github_pull_state("open", false, false),
             head_ref: "feature/PROJ-1234-login".to_string(),
             base_ref: "main".to_string(),
             body: "Fixes the login.\n\nSee #38 and <b>bold</b>.".to_string(),
-            closing_issues: vec![IssueLink {
+            closing_issues: Known::Known(vec![IssueLink {
                 display_key: "#38".to_string(),
                 url: "https://github.com/acme/app/issues/38".to_string(),
-                title: "Login fails".to_string(),
-                state: Some(crate::issues::state::github_issue_state("open", None)),
-            }],
-            reviews: vec![LatestReview {
+                title: "Login\nfails".to_string(),
+                state: Some(github_issue_state("open", None)),
+            }]),
+            reviews: Known::Known(vec![LatestReview {
                 login: "maria".to_string(),
                 state: ReviewState::Approved,
-            }],
+            }]),
+            checks_state: Known::Known(CiRollup::Failing),
             checks: Known::Known(vec![
                 CheckLine {
                     name: "build".to_string(),
                     outcome: CheckOutcome::Passed,
                 },
                 CheckLine {
-                    name: "test".to_string(),
+                    name: "test\u{202e}\nx".to_string(),
                     outcome: CheckOutcome::Failed,
                 },
             ]),
             checks_total: 2,
             updated_at: row.item.updated_at,
             fetched_at: now(),
+        }
+    }
+
+    fn loaded(row: &QueueRow) -> DetailAnswer {
+        DetailAnswer {
+            key: row.item.key.clone(),
+            outcome: DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(detail_of(row))))),
         }
     }
 
@@ -676,6 +1000,13 @@ mod tests {
         }
     }
 
+    fn failed(row: &QueueRow, kind: ProviderErrorKind, at: Option<DateTime<Utc>>) -> DetailAnswer {
+        DetailAnswer {
+            key: row.item.key.clone(),
+            outcome: DetailOutcome::Read(Err(error(kind, at))),
+        }
+    }
+
     #[test]
     fn a_row_is_asked_about_once_until_it_changes() {
         let mut cache = DetailCache::default();
@@ -686,67 +1017,120 @@ mod tests {
             !cache.wants(&r, now()),
             "never while a request is on its way"
         );
-        cache.apply(&r.item.key, Ok(detail_of(&r)), now());
+        cache.apply(loaded(&r), now());
         assert!(!cache.wants(&r, now()));
         assert!(cache.detail(&r.item.key).is_some());
         r.item.updated_at += Duration::minutes(5);
         assert!(cache.wants(&r, now()), "updated after it was read");
+        cache.mark_loading(&r.item.key);
+        assert!(
+            !cache.wants(&r, now()),
+            "not while the newer details are on their way"
+        );
     }
 
     #[test]
-    fn a_new_request_keeps_the_details_shown() {
+    fn a_failed_refresh_keeps_the_details_and_waits_for_its_retry() {
         let mut cache = DetailCache::default();
-        let r = row(1);
-        cache.apply(&r.item.key, Ok(detail_of(&r)), now());
+        let mut r = row(1);
+        cache.apply(loaded(&r), now());
+        r.item.updated_at += Duration::minutes(5);
         cache.mark_loading(&r.item.key);
-        assert!(matches!(
-            cache.get(&r.item.key),
-            Some(DetailEntry::Loaded(_))
-        ));
-        cache.apply(
-            &r.item.key,
-            Err(error(ProviderErrorKind::Unreachable, None)),
-            now(),
+        assert!(
+            cache.detail(&r.item.key).is_some(),
+            "shown while on its way"
         );
+        cache.apply(failed(&r, ProviderErrorKind::Other, None), now());
         assert!(
             cache.detail(&r.item.key).is_some(),
             "a failure keeps what was read"
         );
-    }
-
-    #[test]
-    fn a_failure_is_retried_when_due() {
-        let mut cache = DetailCache::default();
-        let r = row(1);
-        cache.mark_loading(&r.item.key);
-        cache.apply(
-            &r.item.key,
-            Err(error(ProviderErrorKind::Unreachable, None)),
-            now(),
-        );
         assert!(!cache.wants(&r, now()));
         assert!(!cache.wants(&r, now() + Duration::seconds(59)));
         assert!(cache.wants(&r, now() + DETAIL_RETRY_AFTER));
+    }
 
+    #[test]
+    fn a_failure_waits_for_the_hosts_own_retry_time() {
+        let mut cache = DetailCache::default();
+        let r = row(1);
         let limited = now() + Duration::minutes(10);
-        cache.apply(
-            &r.item.key,
-            Err(error(ProviderErrorKind::RateLimited, Some(limited))),
-            now(),
-        );
+        cache.apply(failed(&r, ProviderErrorKind::Other, Some(limited)), now());
         assert!(!cache.wants(&r, now() + DETAIL_RETRY_AFTER));
         assert!(cache.wants(&r, limited));
-
         // A retry time already past is no reason to wait less than the default.
         cache.apply(
-            &r.item.key,
-            Err(error(
-                ProviderErrorKind::RateLimited,
+            failed(
+                &r,
+                ProviderErrorKind::Other,
                 Some(now() - Duration::minutes(1)),
-            )),
+            ),
             now(),
         );
         assert!(!cache.wants(&r, now()));
+    }
+
+    #[test]
+    fn a_host_that_will_not_answer_holds_every_row_of_it() {
+        let mut cache = DetailCache::default();
+        let (a, b) = (row(1), row(2));
+        let mut other = row(3);
+        other.item.key.host = "ghe.acme.test".to_string();
+        let limited = now() + Duration::minutes(10);
+        cache.apply(
+            failed(&a, ProviderErrorKind::RateLimited, Some(limited)),
+            now(),
+        );
+        assert!(!cache.wants(&b, now()), "another row of the same host");
+        assert!(cache.wants(&other, now()), "another host");
+        assert!(cache.host_hold("GitHub.com", now()).is_some());
+        let view = DetailView::build(&b, &cache, "niklas", now());
+        assert_eq!(
+            view.status,
+            DetailStatus::Unavailable("GitHub could not be reached.".to_string())
+        );
+        assert!(cache.wants(&b, limited));
+
+        // A row-only failure holds nothing else.
+        let mut cache = DetailCache::default();
+        cache.apply(failed(&a, ProviderErrorKind::NotFound, None), now());
+        assert!(cache.wants(&b, now()));
+
+        // An answer from the host ends its hold.
+        let mut cache = DetailCache::default();
+        cache.apply(failed(&a, ProviderErrorKind::Unreachable, None), now());
+        cache.apply(loaded(&a), now());
+        assert!(cache.wants(&b, now()));
+
+        // So does a change of accounts or settings.
+        let mut cache = DetailCache::default();
+        cache.apply(failed(&a, ProviderErrorKind::Unauthenticated, None), now());
+        cache.forget_failures();
+        assert!(cache.wants(&a, now()) && cache.wants(&b, now()));
+    }
+
+    #[test]
+    fn a_skipped_request_can_be_asked_again() {
+        let mut cache = DetailCache::default();
+        let (a, b) = (row(1), row(2));
+        cache.apply(loaded(&b), now());
+        let mut changed = b.clone();
+        changed.item.updated_at += Duration::minutes(1);
+        cache.mark_loading(&a.item.key);
+        cache.mark_loading(&b.item.key);
+        for r in [&a, &b] {
+            cache.apply(
+                DetailAnswer {
+                    key: r.item.key.clone(),
+                    outcome: DetailOutcome::Skipped,
+                },
+                now(),
+            );
+        }
+        assert!(cache.get(&a.item.key).is_none());
+        assert!(cache.wants(&a, now()));
+        assert!(cache.detail(&b.item.key).is_some(), "what was read stays");
+        assert!(cache.wants(&changed, now()));
     }
 
     #[test]
@@ -754,33 +1138,44 @@ mod tests {
         let mut cache = DetailCache::default();
         let rows: Vec<QueueRow> = (1..=DETAIL_CACHE_CAP as u64 + 1).map(row).collect();
         for r in &rows[..DETAIL_CACHE_CAP] {
-            cache.apply(&r.item.key, Ok(detail_of(r)), now());
+            cache.apply(loaded(r), now());
         }
         // Asking about the first again makes the second the oldest.
         cache.mark_loading(&rows[0].item.key);
         let last = &rows[DETAIL_CACHE_CAP];
-        cache.apply(&last.item.key, Ok(detail_of(last)), now());
+        cache.apply(loaded(last), now());
         assert!(cache.detail(&rows[0].item.key).is_some());
         assert!(cache.get(&rows[1].item.key).is_none());
         assert!(cache.detail(&last.item.key).is_some());
     }
 
     #[test]
-    fn a_dropped_request_is_forgotten() {
+    fn a_dropped_fetch_leaves_nothing_loading() {
         let mut cache = DetailCache::default();
         let (a, b) = (row(1), row(2));
         cache.mark_loading(&a.item.key);
-        cache.apply(&b.item.key, Ok(detail_of(&b)), now());
+        cache.apply(loaded(&b), now());
         cache.mark_loading(&b.item.key);
         cache.cancel_loading();
         assert!(cache.get(&a.item.key).is_none());
+        assert!(!cache.get(&b.item.key).unwrap().loading);
         assert!(cache.detail(&b.item.key).is_some());
     }
 
-    /// Answers `detail` from `row`, after the gate opens, and records what it was asked.
+    /// The gate a [`DetailProvider`] waits at before it answers.
+    type Gate = Arc<(Mutex<bool>, Condvar)>;
+
+    fn open(gate: &Gate) {
+        let (open, wake) = &**gate;
+        *open.lock().unwrap() = true;
+        wake.notify_all();
+    }
+
+    /// Records each `detail` call, waits for the gate, then answers from [`detail_of`]; #13 is
+    /// gone, and #66 panics.
     struct DetailProvider {
         calls: Arc<Mutex<Vec<u64>>>,
-        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        gate: Gate,
     }
 
     impl ReviewQueueProvider for DetailProvider {
@@ -807,24 +1202,31 @@ mod tests {
                 open = wake.wait(open).unwrap();
             }
             assert_eq!(node_id, format!("PR_acme/app_{}", key.number));
-            if key.number == 13 {
-                return Err(CoreError::ProviderRequest(error(
+            match key.number {
+                13 => Err(CoreError::ProviderRequest(error(
                     ProviderErrorKind::NotFound,
                     None,
-                )));
+                ))),
+                66 => panic!("a provider that panics"),
+                n => Ok(detail_of(&row(n))),
             }
-            Ok(detail_of(&row(key.number)))
+        }
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} in time");
+            thread::sleep(StdDuration::from_millis(5));
         }
     }
 
     fn wait_for(fetch: &DetailFetch, count: usize) -> Vec<DetailAnswer> {
-        let deadline = Instant::now() + StdDuration::from_secs(10);
         let mut answers = Vec::new();
-        while answers.len() < count {
+        until("answers", || {
             answers.extend(fetch.poll());
-            assert!(Instant::now() < deadline, "no answer in time");
-            thread::sleep(StdDuration::from_millis(5));
-        }
+            answers.len() >= count
+        });
         answers
     }
 
@@ -836,66 +1238,135 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_fetch_reads_the_row_asked_about_last() {
+    struct Started {
+        fetch: DetailFetch,
+        calls: Arc<Mutex<Vec<u64>>>,
+        gate: Gate,
+        builds: Arc<Mutex<u32>>,
+        notified: Arc<Mutex<u32>>,
+    }
+
+    fn start() -> Started {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let provider = DetailProvider {
-            calls: Arc::clone(&calls),
-            gate: Arc::clone(&gate),
-        };
+        let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let builds = Arc::new(Mutex::new(0));
         let notified = Arc::new(Mutex::new(0));
+        let (provider_calls, provider_gate, built) =
+            (Arc::clone(&calls), Arc::clone(&gate), Arc::clone(&builds));
         let counter = Arc::clone(&notified);
         let fetch = DetailFetch::start(
-            move || vec![("GitHub.com".to_string(), Ok(Box::new(provider) as _))],
+            move || {
+                *built.lock().unwrap() += 1;
+                let provider = DetailProvider {
+                    calls: Arc::clone(&provider_calls),
+                    gate: Arc::clone(&provider_gate),
+                };
+                vec![("GitHub.com".to_string(), Ok(Box::new(provider) as _))]
+            },
             Some(Arc::new(move || *counter.lock().unwrap() += 1)),
         );
+        Started {
+            fetch,
+            calls,
+            gate,
+            builds,
+            notified,
+        }
+    }
+
+    #[test]
+    fn the_fetch_reads_the_row_asked_about_last_and_answers_the_others() {
+        let s = start();
+        let mut cache = DetailCache::default();
         // The first is read while the others wait; of those only the last is read.
-        fetch.request(request(1));
-        let deadline = Instant::now() + StdDuration::from_secs(10);
-        while calls.lock().unwrap().is_empty() {
-            assert!(Instant::now() < deadline, "the first request was not read");
-            thread::sleep(StdDuration::from_millis(5));
+        for number in 1..=5 {
+            cache.mark_loading(&row(number).item.key);
         }
+        s.fetch.request(request(1));
+        until("the first request read", || {
+            !s.calls.lock().unwrap().is_empty()
+        });
         for number in 2..=5 {
-            fetch.request(request(number));
+            s.fetch.request(request(number));
         }
-        {
-            let (open, wake) = &*gate;
-            *open.lock().unwrap() = true;
-            wake.notify_all();
+        open(&s.gate);
+        let answers = wait_for(&s.fetch, 5);
+        let read: Vec<u64> = answers
+            .iter()
+            .filter(|a| matches!(a.outcome, DetailOutcome::Read(Ok(_))))
+            .map(|a| a.key.number)
+            .collect();
+        assert_eq!(read, [1, 5]);
+        assert_eq!(*s.calls.lock().unwrap(), [1, 5]);
+        for answer in answers {
+            cache.apply(answer, now());
         }
-        let answers = wait_for(&fetch, 2);
-        assert_eq!(
-            answers.iter().map(|a| a.key.number).collect::<Vec<_>>(),
-            [1, 5]
-        );
-        assert!(answers.iter().all(|a| a.result.is_ok()));
-        assert_eq!(*calls.lock().unwrap(), [1, 5]);
-        assert_eq!(*notified.lock().unwrap(), 2);
+        for number in 1..=5 {
+            assert!(
+                !cache.get(&row(number).item.key).is_some_and(|e| e.loading),
+                "#{number} is not left loading"
+            );
+        }
+        assert!(cache.wants(&row(3), now()), "a skipped row is asked again");
+        until("every answer notified", || *s.notified.lock().unwrap() == 5);
 
-        fetch.request(request(13));
-        let answers = wait_for(&fetch, 1);
-        assert_eq!(
-            answers[0].result.as_ref().unwrap_err().kind,
-            ProviderErrorKind::NotFound
-        );
+        s.fetch.request(request(13));
+        let answers = wait_for(&s.fetch, 1);
+        let DetailOutcome::Read(Err(error)) = &answers[0].outcome else {
+            panic!("a failure, not {:?}", answers[0].outcome);
+        };
+        assert_eq!(error.kind, ProviderErrorKind::NotFound);
+        assert_eq!(*s.builds.lock().unwrap(), 1, "the providers are kept");
     }
 
     #[test]
-    fn a_host_without_an_account_is_said_so() {
-        let fetch = DetailFetch::start(Vec::new, None);
-        fetch.request(request(1));
-        let answers = wait_for(&fetch, 1);
-        let error = answers[0].result.as_ref().unwrap_err();
-        assert_eq!(error.kind, ProviderErrorKind::NotConfigured);
-        assert!(error.message.contains("github.com"), "{}", error.message);
+    fn a_reset_builds_the_providers_again() {
+        let s = start();
+        open(&s.gate);
+        s.fetch.request(request(1));
+        wait_for(&s.fetch, 1);
+        s.fetch.reset();
+        s.fetch.request(request(2));
+        wait_for(&s.fetch, 1);
+        assert_eq!(*s.builds.lock().unwrap(), 2);
     }
 
     #[test]
-    fn a_provider_without_details_says_it_cannot() {
+    fn a_panicking_provider_answers_and_later_requests_are_answered_too() {
+        let s = start();
+        open(&s.gate);
+        s.fetch.request(request(66));
+        let answers = wait_for(&s.fetch, 1);
+        assert!(matches!(answers[0].outcome, DetailOutcome::Read(Err(_))));
+        until("the fetch to be gone", || {
+            !s.fetch.alive.load(Ordering::Relaxed)
+        });
+        s.fetch.request(request(2));
+        let answers = wait_for(&s.fetch, 1);
+        let DetailOutcome::Read(Err(error)) = &answers[0].outcome else {
+            panic!("a failure");
+        };
+        assert_eq!(answers[0].key.number, 2);
+        assert!(error.message.contains("stopped"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_fetch_dropped_while_reading_ends_quietly() {
+        let s = start();
+        s.fetch.request(request(1));
+        until("the request read", || !s.calls.lock().unwrap().is_empty());
+        let Started { fetch, gate, .. } = s;
+        drop(fetch);
+        open(&gate);
+    }
+
+    #[test]
+    fn a_host_without_a_working_provider_is_asked_to_build_again() {
+        let builds = Arc::new(Mutex::new(0));
+        let built = Arc::clone(&builds);
         let fetch = DetailFetch::start(
-            || {
+            move || {
+                *built.lock().unwrap() += 1;
                 vec![(
                     "github.com".to_string(),
                     Err(CoreError::ProviderRequest(error(
@@ -908,10 +1379,29 @@ mod tests {
         );
         fetch.request(request(1));
         let answers = wait_for(&fetch, 1);
+        let DetailOutcome::Read(Err(error)) = &answers[0].outcome else {
+            panic!("a failure");
+        };
+        assert_eq!(error.kind, ProviderErrorKind::Unauthenticated);
+        fetch.request(request(2));
+        wait_for(&fetch, 1);
         assert_eq!(
-            answers[0].result.as_ref().unwrap_err().kind,
-            ProviderErrorKind::Unauthenticated
+            *builds.lock().unwrap(),
+            2,
+            "a signed-out slot is built again"
         );
+    }
+
+    #[test]
+    fn a_host_without_an_account_is_said_so() {
+        let fetch = DetailFetch::start(Vec::new, None);
+        fetch.request(request(1));
+        let answers = wait_for(&fetch, 1);
+        let DetailOutcome::Read(Err(error)) = &answers[0].outcome else {
+            panic!("a failure");
+        };
+        assert_eq!(error.kind, ProviderErrorKind::NotConfigured);
+        assert!(error.message.contains("github.com"), "{}", error.message);
     }
 
     fn requested_row() -> QueueRow {
@@ -939,8 +1429,9 @@ mod tests {
     #[test]
     fn the_view_of_loaded_details() {
         let r = requested_row();
-        let entry = DetailEntry::Loaded(Arc::new(detail_of(&r)));
-        let view = DetailView::build(&r, Some(&entry), "niklas");
+        let mut cache = DetailCache::default();
+        cache.apply(loaded(&r), now());
+        let view = DetailView::build(&r, &cache, "niklas", now());
         assert_eq!(view.status, DetailStatus::Loaded);
         assert_eq!(view.status_sentence(), None);
         assert_eq!(view.title, "PROJ-1234 Fix the login");
@@ -948,7 +1439,7 @@ mod tests {
         assert_eq!(view.branches, "main ← feature/PROJ-1234-login");
         assert_eq!(view.decision, Some("Review required"));
         assert_eq!(view.checks, "1 of 2 checks failing");
-        assert_eq!(view.check_lines.len(), 2);
+        assert_eq!(view.check_lines[1].name, "test x", "a plain line");
         assert_eq!(view.fetched_at, Some(now()));
         match &view.description {
             Description::Markdown(text) => {
@@ -960,7 +1451,7 @@ mod tests {
         assert_eq!(
             view.reviewers,
             [
-                ("maria", "approved"),
+                ("maria", "approved · re-requested"),
                 ("niklas", "requested · code owner"),
                 ("team: acme/core", "requested"),
             ]
@@ -985,13 +1476,59 @@ mod tests {
             "the closing issue is not listed again as a reference: {:?}",
             view.linked_issues
         );
+        assert_eq!(view.linked_issues.len(), 2, "{:?}", view.linked_issues);
+        let key = &view.linked_issues[1];
+        assert_eq!(
+            (
+                key.display_key.as_str(),
+                key.badge.as_str(),
+                key.url.as_deref()
+            ),
+            ("PROJ-1234", "ISSUE", None),
+            "a tracker key without the clone's patterns has no link and no tracker"
+        );
+        assert_eq!(key.origin, "branch name, PR title");
+    }
+
+    #[test]
+    fn a_closing_issue_keeps_only_a_web_address() {
+        let r = row(1);
+        let mut detail = detail_of(&r);
+        detail.closing_issues = Known::Known(vec![
+            IssueLink {
+                display_key: "#5\u{0007}".to_string(),
+                url: "javascript:alert(1)".to_string(),
+                title: String::new(),
+                state: None,
+            },
+            IssueLink {
+                display_key: "\n".to_string(),
+                url: "https://github.com/acme/app/issues/6".to_string(),
+                title: "Dropped: no key".to_string(),
+                state: None,
+            },
+        ]);
+        let prepared = PreparedDetail::prepare(detail);
+        let first = &prepared.linked_issues[0];
+        assert_eq!(first.display_key, "#5");
+        assert_eq!(first.url, None);
+        assert_eq!(first.title, None);
+        assert!(
+            prepared
+                .linked_issues
+                .iter()
+                .all(|issue| issue.title.as_deref() != Some("Dropped: no key"))
+        );
     }
 
     #[test]
     fn the_view_while_the_details_are_on_their_way() {
         let r = requested_row();
-        for entry in [None, Some(DetailEntry::Loading)] {
-            let view = DetailView::build(&r, entry.as_ref(), "niklas");
+        let mut cache = DetailCache::default();
+        let empty = DetailView::build(&r, &cache, "niklas", now());
+        cache.mark_loading(&r.item.key);
+        let loading = DetailView::build(&r, &cache, "niklas", now());
+        for view in [empty, loading] {
             assert_eq!(view.status, DetailStatus::Loading);
             assert!(view.status_sentence().is_some());
             assert_eq!(view.branches, "main");
@@ -1004,18 +1541,46 @@ mod tests {
     }
 
     #[test]
+    fn the_view_of_details_older_than_the_row() {
+        let mut r = requested_row();
+        let mut cache = DetailCache::default();
+        cache.apply(loaded(&r), now());
+        r.item.updated_at += Duration::minutes(3);
+        assert_eq!(
+            DetailView::build(&r, &cache, "niklas", now()).status,
+            DetailStatus::Loaded,
+            "not asked yet"
+        );
+        cache.mark_loading(&r.item.key);
+        let view = DetailView::build(&r, &cache, "niklas", now());
+        assert_eq!(view.status, DetailStatus::Refreshing);
+        assert!(view.status_sentence().is_some());
+        cache.apply(failed(&r, ProviderErrorKind::Other, None), now());
+        let view = DetailView::build(&r, &cache, "niklas", now());
+        assert_eq!(
+            view.status_sentence().as_deref(),
+            Some(
+                "GitHub could not be reached. These details were read before the pull request \
+                 last changed."
+            )
+        );
+        assert_eq!(
+            view.branches, "main ← feature/PROJ-1234-login",
+            "still shown"
+        );
+    }
+
+    #[test]
     fn the_view_of_details_that_could_not_be_read() {
         let r = requested_row();
-        let entry = DetailEntry::Failed {
-            error: error(ProviderErrorKind::Unreachable, None),
-            retry_at: now(),
-        };
-        let view = DetailView::build(&r, Some(&entry), "niklas");
+        let mut cache = DetailCache::default();
+        cache.apply(failed(&r, ProviderErrorKind::NotFound, None), now());
+        let view = DetailView::build(&r, &cache, "niklas", now());
         assert_eq!(
             view.status_sentence().as_deref(),
             Some("GitHub could not be reached. What the queue already knows is shown.")
         );
-        assert_eq!(view.state.category, crate::issues::StateCategory::Open);
+        assert_eq!(view.state.category, StateCategory::Open);
     }
 
     #[test]
@@ -1024,21 +1589,31 @@ mod tests {
             name: "ci".to_string(),
             outcome,
         };
-        assert_eq!(checks_text(&Known::Unknown, 0), "checks not known");
-        assert_eq!(checks_text(&Known::Known(Vec::new()), 0), "no checks");
+        let known = Known::Known;
+        assert_eq!(checks_text(&Known::Unknown, &[], 0), "checks not known");
+        assert_eq!(checks_text(&known(CiRollup::None), &[], 0), "no checks");
         assert_eq!(
-            checks_text(&Known::Known(vec![line(CheckOutcome::Passed)]), 1),
+            checks_text(&known(CiRollup::Passing), &[line(CheckOutcome::Passed)], 1),
             "1 check passing"
         );
         assert_eq!(
             checks_text(
-                &Known::Known(vec![
-                    line(CheckOutcome::Pending),
-                    line(CheckOutcome::Neutral)
-                ]),
+                &known(CiRollup::Pending),
+                &[line(CheckOutcome::Pending), line(CheckOutcome::Neutral)],
                 2
             ),
             "1 of 2 checks running"
+        );
+        // The failing check is among those not read: the host's verdict still says so.
+        let passed = vec![line(CheckOutcome::Passed); 30];
+        assert_eq!(
+            checks_text(&known(CiRollup::Failing), &passed, 41),
+            "checks failing · 30 shown"
+        );
+        // A count the host left out is never less than the lines read.
+        assert_eq!(
+            checks_text(&known(CiRollup::Passing), &passed[..2], 0),
+            "2 checks passing"
         );
     }
 }
