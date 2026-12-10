@@ -1909,7 +1909,6 @@ impl StreamState {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use agent_client_protocol::v1::schema::{PermissionOption, ToolCallUpdate};
@@ -1953,7 +1952,6 @@ ask() {
         on_prompt: &str,
         on_load: &str,
     ) -> PathBuf {
-        let script = dir.join(name);
         let body = format!(
             r#"#!/bin/sh
 LOG="{dir}/received.jsonl"
@@ -1994,11 +1992,7 @@ done
 "#,
             dir = dir.display(),
         );
-        std::fs::write(&script, body).unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
-        script
+        crate::test_support::write_executable(dir, name, &body)
     }
 
     /// A prompt turn that thinks, calls a review tool, asks permission for a file edit (must be
@@ -2066,10 +2060,11 @@ done
     }
 
     /// What GlintDiff kept of a session with this id from an earlier question, in a directory
-    /// that is gone again, as every directory is when its question has been answered.
+    /// that is gone again, as every directory is when its question has been answered. The
+    /// directory's name is one of GlintDiff's own, and no other test can have taken it.
     fn kept_session(id: &str) -> Option<String> {
         let kept = KeptSession {
-            dir_name: format!("glintdiff-assistant-{}", "0123456789abcdef".repeat(2)),
+            dir_name: crate::test_support::gone_private_dir_name(),
             id: id.to_string(),
         };
         Some(kept.stored())
@@ -2287,15 +2282,11 @@ done
     #[test]
     fn early_exit_and_missing_agent_are_reported_plainly() {
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("dying-agent");
-        std::fs::write(
-            &script,
+        let script = crate::test_support::write_executable(
+            dir.path(),
+            "dying-agent",
             "#!/bin/sh\nread -r line\necho 'Please sign in first' >&2\nexit 2\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        );
         let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
         let message = run.result.unwrap_err().to_string();
         assert!(message.contains("ACP handshake"), "{message}");
@@ -3085,18 +3076,14 @@ done
     fn the_private_directory_goes_on_failure_and_cancel_and_reports_leftovers() {
         // The agent dies during the handshake.
         let bin = tempfile::tempdir().unwrap();
-        let script = bin.path().join("some-agent");
-        std::fs::write(
-            &script,
-            format!(
+        let script = crate::test_support::write_executable(
+            bin.path(),
+            "some-agent",
+            &format!(
                 "#!/bin/sh\npwd -P > '{}/agent-cwd.txt'\nread -r line\necho 'Please sign in first' >&2\nexit 2\n",
                 bin.path().display()
             ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        );
         let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
         let message = run.result.unwrap_err().to_string();
         assert!(message.contains("ACP handshake"), "{message}");

@@ -146,24 +146,47 @@ fn help_lists_the_shared_switches_and_version_names_the_app() {
     );
 }
 
+/// Writes `body` to `dir/name` as an executable program, and returns its path.
+///
+/// The body goes to a temporary file that is never run, and a child process copies it into
+/// place, so this process never holds a descriptor open for writing on the path that is run.
+#[cfg(unix)]
+fn write_executable(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join(name);
+    let temporary = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&temporary, body).unwrap();
+    let copied = Command::new("/bin/cp")
+        .arg(&temporary)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(
+        copied.success(),
+        "copying {} failed: {copied}",
+        temporary.display()
+    );
+    std::fs::remove_file(&temporary).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
 /// Only a start that opens a window asks the login shell for its environment. Everything here
 /// stops before a window, with no terminal behind it: the case in which a window start does
 /// ask. `$SHELL` is a stand-in that leaves a file behind when it is run.
 #[cfg(unix)]
 #[test]
 fn starts_that_open_no_window_never_run_the_login_shell() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
 
     let dir = tempfile::tempdir().unwrap();
-    let shell = dir.path().join("shell");
     let ran = dir.path().join("shell-was-run");
-    std::fs::write(
-        &shell,
-        format!("#!/bin/sh\necho ran > '{}'\n", ran.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shell = write_executable(
+        dir.path(),
+        "shell",
+        &format!("#!/bin/sh\necho ran > '{}'\n", ran.display()),
+    );
     let repo = dir.path().to_str().unwrap();
 
     // The way a desktop session starts the app: no terminal on any standard stream, no `TERM`.

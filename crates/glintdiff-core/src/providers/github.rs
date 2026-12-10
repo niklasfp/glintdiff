@@ -4763,12 +4763,11 @@ mod tests {
     #[test]
     fn gh_cli_auth_token_times_out_when_gh_hangs() {
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("fake-gh");
-        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let script = crate::test_support::write_executable(
+            dir.path(),
+            "fake-gh",
+            "#!/bin/sh\nexec sleep 30\n",
+        );
         let started = std::time::Instant::now();
         assert_eq!(
             gh_cli_auth_token_with(
