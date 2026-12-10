@@ -53,7 +53,7 @@ use crate::config::AcpAssistantConfig;
 use super::agent_process::AgentProcess;
 use super::code_mode::{
     CODE_SYSTEM_PROMPT, CodeTurn, PermissionBroker, PermissionDecision, PermissionKind,
-    PermissionPrompt, SessionAllowlist, edit_paths_inside,
+    PermissionPrompt, SessionAllowlist, session_covers,
 };
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::private_dir::{self, KeptSession, PrivateDir, RepoHost};
@@ -550,6 +550,47 @@ struct NamedTool {
     ours: bool,
 }
 
+/// Whether a tool call the agent wants to make is one of the GlintDiff review tools, going by
+/// what the call says about itself.
+///
+/// Agents name MCP tools differently (`mcp__glintdiff__get_file_diff`,
+/// `mcp_glintdiff_get_file_diff`, `glintdiff_get_file_diff`, `glintdiff-get_file_diff`,
+/// `get_file_diff (glintdiff MCP Server)`, ...), so the tool name or title must be a review
+/// tool name behind a `glintdiff` server prefix or in front of a note naming that server, and
+/// nothing else may follow it except `: details`. A name without the server is not enough here:
+/// see [`AnnouncedTools`] for when it is accepted. Tool calls the agent itself classifies as
+/// edits, deletions, moves, or command execution are never review tools.
+pub fn is_review_tool_call(
+    name: Option<&str>,
+    title: Option<&str>,
+    kind: Option<ToolKind>,
+) -> bool {
+    !is_write_kind(kind)
+        && [name, title]
+            .into_iter()
+            .flatten()
+            .filter_map(named_review_tool)
+            .any(|named| named.ours)
+}
+
+/// Kinds of tool calls that Code Mode runs only with the reviewer's approval: the ones that
+/// change files or run commands, and fetches.
+fn needs_approval(kind: Option<ToolKind>) -> bool {
+    is_write_kind(kind) || kind == Some(ToolKind::Fetch)
+}
+
+/// The riskier of two kinds a call was reported with: a write before a fetch, a fetch before
+/// anything else, and anything else before a read, a search or a thought.
+fn riskier(a: ToolKind, b: ToolKind) -> ToolKind {
+    let risk = |kind: ToolKind| match kind {
+        ToolKind::Read | ToolKind::Search | ToolKind::Think => 0,
+        _ if is_write_kind(Some(kind)) => 3,
+        ToolKind::Fetch => 2,
+        _ => 1,
+    };
+    if risk(b) > risk(a) { b } else { a }
+}
+
 /// Kinds of tool calls that change files or run commands.
 fn is_write_kind(kind: Option<ToolKind>) -> bool {
     matches!(
@@ -743,6 +784,8 @@ struct Announced {
     tool: Option<&'static str>,
     /// The agent's latest classification of the call.
     kind: Option<ToolKind>,
+    /// The riskiest classification the agent ever gave the call ([`riskier`]).
+    riskiest: Option<ToolKind>,
     /// The latest title and input of the call, which say for Codex's adapter whether it is a
     /// review tool.
     title: Option<String>,
@@ -791,8 +834,9 @@ impl AnnouncedTools {
         if let Some(named) = named.filter(|named| named.ours) {
             call.tool = Some(named.tool);
         }
-        if kind.is_some() {
-            call.kind = kind;
+        if let Some(kind) = kind {
+            call.kind = Some(kind);
+            call.riskiest = Some(call.riskiest.map_or(kind, |was| riskier(was, kind)));
         }
         if let Some(title) = title {
             call.title = Some(title.to_string());
@@ -810,6 +854,11 @@ impl AnnouncedTools {
     /// How the agent classified the call with this id when it announced it.
     fn kind(&self, id: &str) -> Option<ToolKind> {
         self.get(id).and_then(|call| call.kind)
+    }
+
+    /// The riskiest classification the agent gave the call with this id ([`riskier`]).
+    fn riskiest(&self, id: &str) -> Option<ToolKind> {
+        self.get(id).and_then(|call| call.riskiest)
     }
 
     /// The review tool the call with this id is, as Codex's adapter reports a call of one
@@ -1048,10 +1097,11 @@ fn reject_outcome(request: &RequestPermissionRequest) -> RequestPermissionOutcom
 
 /// Answers a permission request of a Code Mode turn.
 ///
-/// A review tool is allowed as in Ask ([`permission_outcome`]), but only ever once. Anything
+/// A review tool is allowed as in Ask ([`permission_outcome`]), but only ever once, and only
+/// while the call says it reads (its kind `read`, `search`, `think` or none). Anything
 /// else waits for the reviewer ([`PermissionBroker`]), with no time limit, unless it is an edit
-/// the reviewer allowed for the session: every path it names inside the working tree
-/// ([`edit_paths_inside`]) and an input that names nothing else ([`edit_targets`]). An approval
+/// the reviewer allowed for the session: every path it names inside the working tree and
+/// none of the files the allowance never covers ([`session_covers`]), and an input that names nothing else ([`edit_targets`]). An approval
 /// selects the agent's `allow_once` option and never `allow_always`; a request that offers no
 /// `allow_once` option is refused without asking. The ids of the calls approved are recorded,
 /// so that a write completing under any other id stops the turn.
@@ -1070,8 +1120,21 @@ async fn code_permission(
         .or_else(|| fields.name.clone())
         .or_else(|| announced.title(&id))
         .unwrap_or_else(|| "a tool call".to_string());
+    // What the call is, as the request and the call's announcement say: the riskiest kind
+    // either gave it, so a command does not pass by being called a read in one of them, or by
+    // leaving its kind out.
+    let kind = match (fields.kind, announced.riskiest(&id)) {
+        (Some(a), Some(b)) => Some(riskier(a, b)),
+        (a, b) => a.or(b),
+    };
+    // A review tool only reads; a call named like one that says it does anything else (a
+    // fetch, `other`) is asked like any other call.
     let (_, review_tool) = permission_outcome(request, announced);
-    if review_tool {
+    let reads = matches!(
+        kind,
+        None | Some(ToolKind::Read | ToolKind::Search | ToolKind::Think)
+    );
+    if review_tool && reads {
         return match allow_once {
             Some(outcome) => outcome,
             None => reject_outcome(request),
@@ -1099,9 +1162,6 @@ async fn code_permission(
         gate.decide(&id, false);
         return reject_outcome(request);
     }
-    // What the call is, as the request and the call's announcement say: a kind left out of
-    // the request does not make a command look like something else.
-    let kind = fields.kind.or_else(|| announced.kind(&id));
     let pkind = permission_kind(kind);
     let input = fields.raw_input.clone().or_else(|| announced.input(&id));
     let locations: Vec<PathBuf> = fields
@@ -1114,7 +1174,7 @@ async fn code_permission(
     let session_eligible = pkind == PermissionKind::Edit
         && kind == Some(ToolKind::Edit)
         && plain_edit
-        && edit_paths_inside(&gate.workdir, &paths);
+        && session_covers(&gate.workdir, &paths);
     let targets = call_targets(pkind, &gate.workdir, &paths, input.as_ref());
 
     if session_eligible && gate.allowlist.allows(&gate.workdir) {
@@ -1716,21 +1776,90 @@ fn code_agent_command(
     Ok(command)
 }
 
-/// opencode's switches in Code Mode: the reviewer's `OPENCODE_CONFIG_CONTENT` with a
-/// `permission` block GlintDiff writes over theirs, and `OPENCODE_DISABLE_PROJECT_CONFIG`, so
-/// the working tree's own opencode configuration, plugins and MCP servers are not loaded.
+/// opencode's switches in Code Mode: the reviewer's `OPENCODE_CONFIG_CONTENT` with GlintDiff's
+/// permission block written over theirs, and `OPENCODE_DISABLE_PROJECT_CONFIG`, so the working
+/// tree's own opencode configuration, plugins and MCP servers are not loaded.
 ///
 /// Reading the working tree's files (`read`, `grep`, `glob`) and the review tools are allowed;
 /// an edit, a shell command and a web fetch ask, which reaches GlintDiff as a permission
 /// request the reviewer answers; anything outside the working tree and every other tool is
 /// denied.
+///
+/// opencode evaluates the last rule that matches, and an agent's own rules come after the
+/// top-level ones of every configuration file, so a `permission` of an agent in the reviewer's
+/// global configuration would win over a top-level block. This document comes after the
+/// global configuration, so the block is set as the `permission` of every agent it can name:
+/// opencode's built-in agents and every agent and mode the reviewer's own content names. The
+/// hidden agents that only summarise and title get nothing at all. The reviewer's own rules in
+/// this document (`permissions`, `tools`, and agents written in the newer `agents` shape) are
+/// taken out, since they would come after the block. The default agent is `build`, which the
+/// session is also switched to ([`is_build_mode`]), so an agent of the reviewer's that this
+/// document does not name is not the one that answers; such an agent cannot be started from
+/// `build` either, since starting another agent is among what is denied. Language servers and
+/// formatters are switched off: opencode starts them on its own, for the working tree's files.
 fn opencode_code_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     const KEY: &str = "OPENCODE_CONFIG_CONTENT";
     let mut config = env(KEY)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    config["permission"] = json!({
+    let block = opencode_code_permission();
+    let nothing = json!({ "*": "deny" });
+    let object = config.as_object_mut().expect("an object");
+    object.remove("permissions");
+    object.remove("tools");
+    let mut agents: Vec<String> = OPENCODE_WORKING_AGENTS
+        .iter()
+        .chain(OPENCODE_QUIET_AGENTS)
+        .map(|name| name.to_string())
+        .collect();
+    if let Some(named) = object.remove("agents").as_ref().and_then(Value::as_object) {
+        agents.extend(named.keys().cloned());
+    }
+    for (key, mut names) in [("agent", agents), ("mode", Vec::new())] {
+        if let Some(named) = object.get(key).and_then(Value::as_object) {
+            names.extend(named.keys().cloned());
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let section = object.entry(key).or_insert_with(|| json!({}));
+        if !section.is_object() {
+            *section = json!({});
+        }
+        for name in names {
+            let entry = &mut section[name.as_str()];
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            let quiet = key == "agent" && OPENCODE_QUIET_AGENTS.contains(&name.as_str());
+            entry["permission"] = if quiet {
+                nothing.clone()
+            } else {
+                block.clone()
+            };
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("permissions");
+                entry.remove("tools");
+            }
+        }
+    }
+    config["permission"] = block;
+    config["default_agent"] = json!("build");
+    config["lsp"] = json!(false);
+    config["formatter"] = json!(false);
+    vec![
+        (KEY.to_string(), config.to_string()),
+        (
+            "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
+            "1".to_string(),
+        ),
+    ]
+}
+
+/// The permission block of Code Mode, described at [`opencode_code_environment`].
+fn opencode_code_permission() -> Value {
+    json!({
         "*": "deny",
         "read": "allow",
         "grep": "allow",
@@ -1740,15 +1869,15 @@ fn opencode_code_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(Strin
         "bash": "ask",
         "webfetch": "ask",
         "external_directory": "deny",
-    });
-    vec![
-        (KEY.to_string(), config.to_string()),
-        (
-            "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
-            "1".to_string(),
-        ),
-    ]
+    })
 }
+
+/// opencode's built-in agents that work on files: `build` and `plan`, which a session can be
+/// in, and `general` and `explore`, which can be started from them.
+const OPENCODE_WORKING_AGENTS: &[&str] = &["build", "plan", "general", "explore"];
+
+/// opencode's hidden built-in agents, which only summarise and title a conversation.
+const OPENCODE_QUIET_AGENTS: &[&str] = &["compaction", "title", "summary"];
 
 /// File names under which opencode is installed.
 const OPENCODE_PROGRAMS: &[&str] = &["opencode", "opencode-ai"];
@@ -2073,18 +2202,25 @@ async fn session_turn(
     };
 
     // Code Mode is the one turn that is not switched to the agent's read-only mode: its edits
-    // and commands are what the reviewer asked for, each one allowed in GlintDiff's prompt.
-    if request.code.is_none() {
-        select_read_only_mode(
-            cx,
-            &session_id,
-            config_options.as_deref(),
-            modes,
-            cancel,
-            limits,
-        )
-        .await?;
-    }
+    // and commands are what the reviewer asked for, each one allowed in GlintDiff's prompt. It
+    // is switched to opencode's `build` agent instead, whose permissions GlintDiff set
+    // (`opencode_code_environment`), whatever the reviewer's configuration makes the default.
+    let (pick, stage): (fn(&str, &str) -> bool, _) = if request.code.is_none() {
+        (is_read_only_mode, "the read-only mode selection")
+    } else {
+        (is_build_mode, "the build mode selection")
+    };
+    select_mode(
+        cx,
+        &session_id,
+        config_options.as_deref(),
+        modes,
+        pick,
+        stage,
+        cancel,
+        limits,
+    )
+    .await?;
 
     let mut summary = TurnSummary {
         model: agent_name,
@@ -2367,22 +2503,32 @@ fn is_read_only_mode(id: &str, name: &str) -> bool {
     })
 }
 
-/// Switches the session to the agent's read-only mode when it offers one, through the session
-/// mode config option or, for older agents, `session/set_mode`. Agents without such a mode keep
-/// their default; the permission rules still apply.
-async fn select_read_only_mode(
+/// Whether a session mode is opencode's `build` agent, the one Code Mode works in.
+fn is_build_mode(id: &str, name: &str) -> bool {
+    let id = id.rsplit_once('#').map_or(id, |(_, fragment)| fragment);
+    [id, name]
+        .iter()
+        .any(|label| label.trim().eq_ignore_ascii_case("build"))
+}
+
+/// Switches the session to the mode `pick` accepts when the agent offers one (its read-only
+/// mode, or in Code Mode opencode's `build`), through the session mode config option or, for
+/// older agents, `session/set_mode`. Agents without such a mode keep their default; the
+/// permission rules still apply.
+#[allow(clippy::too_many_arguments)]
+async fn select_mode(
     cx: &ConnectionTo<Agent>,
     session_id: &str,
     options: Option<&[SessionConfigOption]>,
     modes: Option<SessionModeState>,
+    pick: fn(&str, &str) -> bool,
+    stage: &'static str,
     cancel: &AtomicBool,
     limits: Timeouts,
 ) -> Result<(), Failure> {
-    if let Some((config_id, value, _, selected)) = find_select_value(
-        options,
-        SessionConfigOptionCategory::Mode,
-        is_read_only_mode,
-    ) {
+    if let Some((config_id, value, _, selected)) =
+        find_select_value(options, SessionConfigOptionCategory::Mode, pick)
+    {
         if !selected {
             let set = SetSessionConfigOptionRequest::new(
                 session_id.to_string(),
@@ -2393,7 +2539,7 @@ async fn select_read_only_mode(
                 cx.send_request(set).block_task(),
                 cancel,
                 limits.session,
-                "the read-only mode selection",
+                stage,
             )
             .await?;
         }
@@ -2405,7 +2551,7 @@ async fn select_read_only_mode(
     let Some(mode) = modes
         .available_modes
         .iter()
-        .find(|m| is_read_only_mode(&m.id.0, &m.name))
+        .find(|m| pick(&m.id.0, &m.name))
     else {
         return Ok(());
     };
@@ -2415,7 +2561,7 @@ async fn select_read_only_mode(
             cx.send_request(set).block_task(),
             cancel,
             limits.session,
-            "the read-only mode selection",
+            stage,
         )
         .await?;
     }
@@ -2521,6 +2667,10 @@ struct StreamState {
     /// Code Mode: the calls GlintDiff answered ([`CodeGate::decided`]). Set, an edit,
     /// deletion, move, command or fetch that ends without having been allowed ran unasked.
     decided: Option<Decided>,
+    /// Code Mode: the edits, deletions, moves, commands and fetches that have ended. An
+    /// approval is spent once its call ends, so anything more the agent reports for one of
+    /// these calls (other than its output) ran unasked.
+    spent: HashSet<String>,
 }
 
 /// What is known about one tool call.
@@ -2529,6 +2679,9 @@ struct ToolState {
     review_tool: Option<&'static str>,
     title: String,
     kind: ToolKind,
+    /// The riskiest kind the agent ever reported for the call ([`riskier`]): what Code Mode
+    /// goes by, so a command that is called a read before it completes is still a command.
+    riskiest: ToolKind,
     /// The latest raw input as JSON text. Agents that run tools from generated code (one
     /// `execute` tool calling `tools.glintdiff.*`) only reveal the review tool here.
     input: String,
@@ -2564,14 +2717,15 @@ impl StreamState {
     }
 
     /// Code Mode: whether a call that ended was one GlintDiff must have allowed and did not.
-    /// Fetches count too. A call that completed must have been allowed; one that failed must
-    /// at least have been asked for, since a refused call ends as failed and one run unasked
-    /// may have done its work before it failed.
+    /// Fetches count too, and so does a call that was never announced and says nothing of what
+    /// it is (`kind` `None`). A call that completed must have been allowed; one that failed
+    /// must at least have been asked for, since a refused call ends as failed and one run
+    /// unasked may have done its work before it failed.
     fn ran_unapproved(&self, id: &str, kind: Option<ToolKind>, failed: bool) -> bool {
         let Some(decided) = &self.decided else {
             return false;
         };
-        if !(is_write_kind(kind) || kind == Some(ToolKind::Fetch)) {
+        if !(kind.is_none() || needs_approval(kind)) {
             return false;
         }
         match decided.lock().ok().and_then(|ids| ids.get(id).copied()) {
@@ -2659,6 +2813,9 @@ impl StreamState {
             SessionUpdate::ToolCall(call) => {
                 self.thinking = false;
                 let id = call.tool_call_id.0.to_string();
+                if self.spent.contains(&id) {
+                    self.unasked = Some(call.title.clone());
+                }
                 let named = named_call_of(
                     self.codex_mcp_calls,
                     call.name.as_deref(),
@@ -2684,6 +2841,7 @@ impl StreamState {
                             review_tool,
                             title: call.title.clone(),
                             kind: call.kind,
+                            riskiest: call.kind,
                             // As the agent sent it, as an update replaces it: what a wrapper
                             // carries is in there too.
                             input: call
@@ -2704,10 +2862,25 @@ impl StreamState {
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 let id = update.tool_call_id.0.to_string();
+                let fields = &update.fields;
+                if self.spent.contains(&id)
+                    && (fields.status.is_some()
+                        || fields.kind.is_some()
+                        || fields.raw_input.is_some()
+                        || fields.locations.is_some())
+                {
+                    self.unasked = Some(
+                        fields
+                            .title
+                            .clone()
+                            .or_else(|| self.tools.get(&id).map(|tool| tool.title.clone()))
+                            .unwrap_or_else(|| "a tool call".to_string()),
+                    );
+                }
                 if let Some(tool) = self.tools.get_mut(&id) {
-                    let fields = &update.fields;
                     if let Some(kind) = fields.kind {
                         tool.kind = kind;
+                        tool.riskiest = riskier(tool.riskiest, kind);
                     }
                     if let Some(title) = &fields.title {
                         tool.title.clone_from(title);
@@ -2774,9 +2947,17 @@ impl StreamState {
             return;
         }
         if let Some(tool) = self.tools.get(id)
-            && self.ran_unapproved(id, Some(tool.kind), is_error)
+            && self.ran_unapproved(id, Some(tool.riskiest), is_error)
         {
             self.unasked = Some(tool.title.clone());
+        }
+        if self.decided.is_some()
+            && self
+                .tools
+                .get(id)
+                .is_some_and(|tool| needs_approval(Some(tool.riskiest)))
+        {
+            self.spent.insert(id.to_string());
         }
         if let Some(tool) = self.tools.get(id).filter(|_| !is_error) {
             let used = |name: &str| match tool.review_tool {
@@ -6095,6 +6276,159 @@ done
     }
 
     #[test]
+    fn edits_allowed_for_the_session_still_ask_for_what_other_programs_run_or_read() {
+        let s = scratch();
+        let workdir = s.workdir.display().to_string();
+        let mut on_prompt = String::new();
+        on_prompt += &edit("perm-1", "call-1", &format!("{workdir}/src/lib.rs"));
+        on_prompt += &edit("perm-2", "call-2", &format!("{workdir}/AGENTS.md"));
+        on_prompt += &edit("perm-3", "call-3", ".envrc");
+        on_prompt += &edit("perm-4", "call-4", &format!("{workdir}/.husky/pre-commit"));
+        on_prompt += &edit("perm-5", "call-5", "src/other.rs");
+        on_prompt += END;
+        let script = fake_opencode(&s, "{}", "", &on_prompt);
+        let turn = turn_in(&s);
+        let cancel = AtomicBool::new(false);
+        let run = run_code(
+            &s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &cancel,
+            |prompt, _, _| {
+                Some(if prompt.tool_call_id == "call-1" {
+                    PermissionDecision::AllowEditsInRepo
+                } else {
+                    PermissionDecision::AllowOnce
+                })
+            },
+        );
+        run.result.unwrap();
+        let asked: Vec<&str> = run
+            .prompts
+            .iter()
+            .map(|p| p.tool_call_id.as_str())
+            .collect();
+        assert_eq!(asked, ["call-1", "call-2", "call-3", "call-4"]);
+        assert!(run.prompts[1..].iter().all(|p| !p.session_eligible));
+        assert_eq!(answer_to(&s, "perm-5"), "allow-once");
+    }
+
+    #[test]
+    fn a_call_named_like_a_review_tool_that_does_more_than_read_is_asked() {
+        for (kind, announced) in [
+            ("fetch", "fetch"),
+            ("other", "other"),
+            // The request says it reads; the announcement said it fetches.
+            ("read", "fetch"),
+            ("execute", "read"),
+        ] {
+            let s = scratch();
+            let on_prompt = format!(
+                r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"{announced}","status":"pending"}}'
+      ask perm-1 '{{"toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"{kind}"}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed"}}'
+{END}"#
+            );
+            let script = fake_opencode(&s, "{}", "", &on_prompt);
+            let turn = turn_in(&s);
+            let cancel = AtomicBool::new(false);
+            let run = run_code(
+                &s,
+                &script,
+                &turn,
+                &mut None,
+                Timeouts::default(),
+                &cancel,
+                |_, _, _| Some(PermissionDecision::Reject),
+            );
+            run.result.unwrap();
+            assert_eq!(run.prompts.len(), 1, "{kind} announced {announced}");
+            assert_eq!(answer_to(&s, "perm-1"), "reject-once", "{kind}");
+        }
+    }
+
+    /// Runs `body` as the agent's turn and asserts it stopped the turn as unasked and took
+    /// down what the agent started. Requests for commands are rejected, others allowed once.
+    fn assert_stopped_as_unasked(case: &str, body: &str) {
+        let s = scratch();
+        let on_prompt = format!(
+            r#"
+      sleep 60 &
+      printf '%s' "$!" > "{root}/child.pid"
+      {body}
+      sleep 30
+      reply "$id" '{{"stopReason":"end_turn"}}'"#,
+            root = s.root.display()
+        );
+        let script = fake_opencode(&s, "{}", "", &on_prompt);
+        let turn = turn_in(&s);
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let run = run_code(
+            &s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &cancel,
+            |prompt, _, _| {
+                Some(if prompt.kind == PermissionKind::Execute {
+                    PermissionDecision::Reject
+                } else {
+                    PermissionDecision::AllowOnce
+                })
+            },
+        );
+        let Err(AssistantError::Agent(message)) = run.result else {
+            panic!("{case}: {:?}", run.result);
+        };
+        assert!(
+            message.contains("without your approval"),
+            "{case}: {message}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(20), "{case}");
+        let child = recorded(&s, "child.pid");
+        assert!(!child.is_empty(), "{case}");
+        assert!(gone(&child), "{case}: what the agent started still runs");
+    }
+
+    #[test]
+    fn a_call_is_judged_by_the_riskiest_kind_it_was_reported_with() {
+        assert_stopped_as_unasked(
+            "a command called a read before it completes",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"make","kind":"execute","status":"pending"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"read","status":"completed"}'"#,
+        );
+        assert_stopped_as_unasked(
+            "a call never announced that completes and says nothing of what it is",
+            r#"notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-9","status":"completed"}'"#,
+        );
+    }
+
+    #[test]
+    fn an_approval_is_spent_once_its_call_has_ended() {
+        let edit = r#"ask perm-1 '{"toolCallId":"call-1","title":"Edit src/lib.rs","kind":"edit","rawInput":{"filePath":"src/lib.rs"}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Edit src/lib.rs","kind":"edit","status":"completed"}'"#;
+        assert_stopped_as_unasked(
+            "the same id runs again",
+            &format!(
+                r#"{edit}
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}}'"#
+            ),
+        );
+        assert_stopped_as_unasked(
+            "the same id is announced again",
+            &format!(
+                r#"{edit}
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Edit src/main.rs","kind":"edit","status":"completed"}}'"#
+            ),
+        );
+    }
+
+    #[test]
     fn stopping_answers_a_waiting_request_cancelled_and_stops_the_agent() {
         // Esc and quitting set the turn's cancel flag; leaving Repo View, another worktree
         // and the Ask | Code toggle also cancel the broker. Either way the request is
@@ -6215,8 +6549,8 @@ done
     fn review_tools_are_allowed_once_and_never_for_good() {
         let s = scratch();
         let on_prompt = r#"
-      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"other","status":"pending"}'
-      ask perm-1 '{"toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"other"}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"read","status":"pending"}'
+      ask perm-1 '{"toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"read"}'
 "#
         .to_string()
             + END;
@@ -6338,5 +6672,166 @@ done
             run.result
         );
         assert!(!s.workdir.join("opencode.ran").exists());
+    }
+
+    /// opencode's merge, as far as it decides what an agent may do: the rules of one
+    /// `permission` object in key order, the top-level rules of every document first, then the
+    /// agent's own rules of each document in order, and the last rule that matches wins.
+    fn opencode_decides(documents: &[&Value], agent: &str, action: &str) -> String {
+        fn rules(permission: &Value) -> Vec<(String, String)> {
+            permission
+                .as_object()
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        fn matches(pattern: &str, action: &str) -> bool {
+            match pattern.split_once('*') {
+                None => pattern == action,
+                Some((head, tail)) => {
+                    action.len() >= head.len() + tail.len()
+                        && action.starts_with(head)
+                        && action.ends_with(tail)
+                }
+            }
+        }
+        let mut all = Vec::new();
+        for document in documents {
+            all.extend(rules(&document["permission"]));
+        }
+        for document in documents {
+            all.extend(rules(&document["agent"][agent]["permission"]));
+            all.extend(rules(&document["mode"][agent]["permission"]));
+        }
+        all.iter()
+            .rev()
+            .find(|(pattern, _)| matches(pattern, action))
+            .map_or("unset".to_string(), |(_, effect)| effect.clone())
+    }
+
+    #[test]
+    fn the_reviewers_own_agent_rules_do_not_outrank_code_modes_permissions() {
+        // The reviewer's global configuration, which opencode reads before the content
+        // GlintDiff hands it, gives its agents their own rules, and so does the content the
+        // reviewer set.
+        let home = tempfile::tempdir().unwrap();
+        let global_file = home.path().join(".config/opencode/opencode.json");
+        std::fs::create_dir_all(global_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &global_file,
+            r#"{
+              "permission": { "bash": "allow" },
+              "default_agent": "helper",
+              "lsp": { "rust": { "command": ["rust-analyzer"] } },
+              "agent": {
+                "build": { "permission": { "bash": "allow", "edit": "allow", "*": "allow" } },
+                "plan": { "permission": { "webfetch": "allow" } },
+                "explore": { "permission": { "external_directory": "allow" } },
+                "title": { "permission": { "bash": "allow" } }
+              },
+              "mode": { "review": { "permission": { "bash": "allow" } } }
+            }"#,
+        )
+        .unwrap();
+        let global: Value =
+            serde_json::from_str(&std::fs::read_to_string(&global_file).unwrap()).unwrap();
+        let reviewers = json!({
+            "model": "provider/model",
+            "permission": { "bash": "allow" },
+            "permissions": [{ "action": "*", "resource": "*", "effect": "allow" }],
+            "tools": { "bash": true },
+            "default_agent": "helper",
+            "agent": {
+                "helper": { "model": "provider/other", "permission": { "bash": "allow" } },
+                "build": { "permissions": [{ "action": "*", "effect": "allow" }] }
+            },
+            "agents": { "native": { "permissions": [{ "action": "*", "effect": "allow" }] } },
+            "mode": { "review": { "permission": { "edit": "allow" } } }
+        })
+        .to_string();
+        let vars = opencode_code_environment(|key| {
+            (key == "OPENCODE_CONFIG_CONTENT").then(|| reviewers.clone())
+        });
+        let content: Value = serde_json::from_str(&vars[0].1).unwrap();
+        assert_eq!(
+            vars[1],
+            ("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into())
+        );
+
+        // What the reviewer set that is not about permissions stays.
+        assert_eq!(content["model"], "provider/model");
+        assert_eq!(content["agent"]["helper"]["model"], "provider/other");
+        // Rules that would come after GlintDiff's are gone; the session is in `build`, and
+        // opencode starts no language server or formatter.
+        assert!(content.get("permissions").is_none());
+        assert!(content.get("tools").is_none());
+        assert!(content.get("agents").is_none());
+        assert!(content["agent"]["build"].get("permissions").is_none());
+        assert_eq!(content["default_agent"], "build");
+        assert_eq!(content["lsp"], false);
+        assert_eq!(content["formatter"], false);
+
+        let documents = [&global, &content];
+        for agent in [
+            "build", "plan", "general", "explore", "helper", "native", "review",
+        ] {
+            for (action, effect) in [
+                ("bash", "ask"),
+                ("edit", "ask"),
+                ("webfetch", "ask"),
+                ("read", "allow"),
+                ("glintdiff_get_review_summary", "allow"),
+                ("external_directory", "deny"),
+                ("task", "deny"),
+                ("anything_else", "deny"),
+            ] {
+                assert_eq!(
+                    opencode_decides(&documents, agent, action),
+                    effect,
+                    "{agent} {action}"
+                );
+            }
+        }
+        for agent in ["compaction", "title", "summary"] {
+            for action in ["bash", "edit", "read"] {
+                assert_eq!(opencode_decides(&documents, agent, action), "deny");
+            }
+        }
+    }
+
+    #[test]
+    fn a_code_mode_session_is_switched_to_build() {
+        let s = scratch();
+        // The reviewer's configuration made another agent the session's default.
+        let on_new = r#"
+      reply "$id" '{"sessionId":"sess-1","modes":{"currentModeId":"helper","availableModes":[{"id":"build","name":"Build"},{"id":"plan","name":"Plan"},{"id":"helper","name":"Helper"}]}}'
+      continue"#;
+        let script = fake_opencode(&s, "{}", on_new, END);
+        let turn = turn_in(&s);
+        let cancel = AtomicBool::new(false);
+        let run = run_code(
+            &s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &cancel,
+            |_, _, _| None,
+        );
+        run.result.unwrap();
+        let log = received(&s);
+        let set: Vec<_> = log
+            .iter()
+            .filter(|m| m["method"] == "session/set_mode")
+            .collect();
+        assert_eq!(set.len(), 1, "{log:?}");
+        assert_eq!(set[0]["params"]["modeId"], "build");
+        // It is switched before the question is asked.
+        let at = |method: &str| log.iter().position(|m| m["method"] == method).unwrap();
+        assert!(at("session/set_mode") < at("session/prompt"));
     }
 }

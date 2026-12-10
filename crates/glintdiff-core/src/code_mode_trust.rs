@@ -180,12 +180,19 @@ pub fn trust_question(workdir: &Path) -> Vec<String> {
     vec![
         format!("Start opencode in Code Mode in {}?", workdir.display()),
         "The agent runs in this worktree and can read its files without asking.".to_string(),
-        "It asks you before every file edit, command and web fetch, and only what you allow runs."
+        "It asks you before every file edit, command and web fetch. GlintDiff knows what a call \
+         does only from what the agent reports."
             .to_string(),
-        "The repository's own opencode configuration, plugins and MCP servers are not loaded. \
-         Instruction files in the worktree, such as AGENTS.md, may still be read by the agent."
+        "The repository's own opencode configuration, plugins and MCP servers are not loaded, \
+         and opencode's language servers and formatters are off. Instruction files in the \
+         worktree, such as AGENTS.md, may still be read by the agent."
             .to_string(),
-        "You are asked once per worktree.".to_string(),
+        "Your own opencode configuration still applies: the MCP servers and plugins it names \
+         start with the agent, without asking."
+            .to_string(),
+        "Trust belongs to this folder's path: you are asked once per worktree, and again if \
+         its folder moves."
+            .to_string(),
     ]
 }
 
@@ -284,8 +291,14 @@ mod tests {
         assert!(lines.contains("/work/repo"));
         assert!(lines.contains("read its files without asking"));
         assert!(lines.contains("asks you before every file edit, command and web fetch"));
+        assert!(lines.contains("only from what the agent reports"));
         assert!(lines.contains("opencode configuration, plugins and MCP servers are not loaded"));
+        assert!(lines.contains("language servers and formatters are off"));
         assert!(lines.contains("may still be read"));
+        assert!(lines.contains("MCP servers and plugins it names start with the agent"));
+        assert!(lines.contains("again if its folder moves"));
+        // Nothing it cannot hold to.
+        assert!(!lines.contains("only what you allow runs"));
         assert!(!lines.contains("docs/"));
     }
 }

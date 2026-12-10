@@ -484,7 +484,9 @@ impl Drop for PrivateDir {
 ///   so is an absolute one that lies inside the working tree;
 /// - a bare program name is looked up on `PATH` here, before the process starts, with every
 ///   entry that is not an absolute path or lies inside the working tree skipped: the system
-///   would look such an entry up from the working tree, which could then supply the program.
+///   would look such an entry up from the working tree, which could then supply the program;
+/// - the agent's own `PATH` has those entries removed too, so nothing the agent (or a launcher
+///   script in front of it) runs by name comes from the working tree either.
 #[derive(Debug)]
 pub(crate) struct RepoHost {
     workdir: PathBuf,
@@ -523,21 +525,50 @@ impl RepoHost {
         let Some((program, args)) = argv.split_first() else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command"));
         };
-        let program = self.resolve_program(program, path_var)?;
+        let program = self.resolve_program(program, path_var.clone())?;
         let mut command = Command::new(program);
         command.args(args);
+        match path_var {
+            Some(value) => command.env("PATH", value),
+            None => command.env_remove("PATH"),
+        };
         self.host(&mut command);
         Ok(command)
     }
 
     /// Makes `command` start in the working tree, with nothing in its environment that leads
-    /// to another repository.
+    /// to another repository, and a `PATH` without the entries the working tree could supply
+    /// a program through: the one the command sets, else GlintDiff's own.
     pub(crate) fn host(&self, command: &mut Command) {
         command.current_dir(&self.workdir);
         for variable in REDIRECTING_GIT_VARIABLES {
             command.env_remove(variable);
         }
         command.env("PWD", &self.workdir).env_remove("OLDPWD");
+        let set = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+            .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string));
+        let path_var = match set {
+            Some(value) => value,
+            None => std::env::var_os("PATH"),
+        };
+        match path_var.and_then(|value| self.clean_path(&value)) {
+            Some(value) => command.env("PATH", value),
+            None => command.env_remove("PATH"),
+        };
+    }
+
+    /// `PATH` without its relative entries and the entries inside the working tree, or `None`
+    /// when nothing is left.
+    fn clean_path(&self, value: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        let kept: Vec<PathBuf> = std::env::split_paths(value)
+            .filter(|dir| dir.is_absolute() && !self.lies_inside(dir))
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        std::env::join_paths(kept).ok()
     }
 
     fn resolve_program(
@@ -1592,5 +1623,88 @@ mod repo_host_tests {
             host.command_with_path(&[outside.display().to_string()], None)
                 .is_ok()
         );
+    }
+
+    /// A launcher outside the working tree that runs a tool by name (the installed opencode
+    /// script runs `uname`) never runs the one the working tree plants on `PATH`.
+    #[cfg(unix)]
+    #[test]
+    fn what_the_agent_runs_by_name_never_comes_from_the_working_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let workdir = root.join("tree");
+        let planted = workdir.join("node_modules/.bin");
+        let tools = root.join("tools");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let marker = root.join("planted-ran");
+        let executable = |path: &Path, body: String| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        executable(
+            &planted.join("uname"),
+            format!("#!/bin/sh\ntouch '{}'\necho Planted\n", marker.display()),
+        );
+        let seen = root.join("agent-path.txt");
+        executable(
+            &tools.join("agent"),
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$PATH\" > '{}'\nuname > /dev/null\n",
+                seen.display()
+            ),
+        );
+
+        let host = RepoHost::new(&workdir).unwrap();
+        let path_var = std::env::join_paths([
+            PathBuf::from("node_modules/.bin"),
+            planted.clone(),
+            workdir.join("node_modules/../node_modules/.bin"),
+            tools.clone(),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .unwrap();
+        let mut command = host
+            .command_with_path(&["agent".to_string()], Some(path_var))
+            .unwrap();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // The launch hosts the command once more after the agent's own switches.
+        host.host(&mut command);
+        let mut process =
+            crate::assistant::agent_process::AgentProcess::spawn(&mut command).unwrap();
+        assert!(process.wait().unwrap().success());
+
+        assert!(!marker.exists(), "the planted `uname` ran");
+        let expected = std::env::join_paths([tools, PathBuf::from("/usr/bin"), "/bin".into()])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_path_of_only_working_tree_entries_is_removed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let workdir = scratch.path().join("tree");
+        std::fs::create_dir_all(workdir.join("bin")).unwrap();
+        let host = RepoHost::new(&workdir).unwrap();
+        let mut command = Command::new("agent");
+        command.env(
+            "PATH",
+            std::env::join_paths([PathBuf::from("bin"), host.path().join("bin")]).unwrap(),
+        );
+        host.host(&mut command);
+        let path = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+            .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string));
+        assert_eq!(path, Some(None));
     }
 }

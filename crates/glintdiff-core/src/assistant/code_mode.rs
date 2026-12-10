@@ -13,7 +13,8 @@
 //! - the permission channel between the agent's request and the reviewer's answer
 //!   ([`PermissionPrompt`], [`PermissionDecision`], [`PermissionBroker`]);
 //! - the reviewer's "Allow edits in repo (session)" ([`SessionAllowlist`]) and the rule for
-//!   which calls it may answer ([`edit_paths_inside`]);
+//!   which calls it may answer ([`session_covers`], with the files it never covers,
+//!   [`kept_from_session`]);
 //! - what a turn changed in the working tree ([`WorkingTreeSnapshot`]).
 //!
 //! The agent process itself is started by [`super::private_dir::RepoHost`], and the protocol
@@ -96,6 +97,8 @@ pub enum CodeModeRefusal {
     Agent,
     /// The reviewer has not trusted this worktree for Code Mode yet.
     Untrusted,
+    /// The worktree's directory and the trust could not be looked at.
+    Unchecked,
 }
 
 impl CodeModeRefusal {
@@ -126,6 +129,10 @@ impl CodeModeRefusal {
                  Settings → Assistant."
             }
             Self::Untrusted => "This worktree has not been trusted for Code Mode yet.",
+            Self::Unchecked => {
+                "Could not look at this worktree, so Code Mode stays off. Open Repo View again \
+                 to try once more."
+            }
         }
     }
 }
@@ -235,6 +242,229 @@ pub fn code_mode_refusal(facts: &CodeModeFacts<'_>) -> Option<CodeModeRefusal> {
         return Some(CodeModeRefusal::Untrusted);
     }
     None
+}
+
+/// What [`code_mode_refusal`] reads from the disk for one working tree: whether its
+/// directory is there and whether the reviewer trusted it. Each frontend has them read off its
+/// UI thread ([`CodeModeDisk`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskFacts {
+    pub worktree: WorktreePresence,
+    pub trusted: bool,
+}
+
+impl DiskFacts {
+    /// Reads them: the worktree's directory and its `.git`, and the trust file.
+    pub fn read(workdir: &Path, trust_file: Option<&Path>) -> Self {
+        Self {
+            worktree: WorktreePresence::check(workdir),
+            trusted: crate::code_mode_trust::CodeModeTrust::is_trusted_in(trust_file, workdir),
+        }
+    }
+}
+
+/// What a frontend shows for Code Mode, going by what it knows without the disk and the
+/// [`DiskFacts`] read so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeModeState {
+    /// Nothing refuses it.
+    Ready,
+    Refused(CodeModeRefusal),
+    /// Nothing else refuses it, and the disk is still being read.
+    Checking,
+}
+
+/// What the `[Ask | Code]` toggle says while the worktree is being looked at.
+pub const CHECKING_WORKTREE: &str = "Checking worktree…";
+
+/// [`code_mode_refusal`] with the disk's part from `disk`: `Some(Some(facts))` once read,
+/// `Some(None)` when they could not be read, `None` while they are being read.
+/// `facts.worktree` and `facts.trusted` are not looked at.
+pub fn code_mode_state(
+    facts: &CodeModeFacts<'_>,
+    disk: Option<Option<DiskFacts>>,
+) -> CodeModeState {
+    let with = |worktree, trusted| {
+        code_mode_refusal(&CodeModeFacts {
+            worktree,
+            trusted,
+            ..*facts
+        })
+    };
+    match disk {
+        Some(Some(read)) => match with(read.worktree, read.trusted) {
+            Some(refusal) => CodeModeState::Refused(refusal),
+            None => CodeModeState::Ready,
+        },
+        Some(None) => match with(WorktreePresence::Present, true) {
+            Some(refusal) => CodeModeState::Refused(refusal),
+            None => CodeModeState::Refused(CodeModeRefusal::Unchecked),
+        },
+        None => match with(WorktreePresence::Present, true) {
+            Some(refusal) => CodeModeState::Refused(refusal),
+            None => CodeModeState::Checking,
+        },
+    }
+}
+
+/// The answer of a look at a working tree ([`CodeModeDisk`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskAnswer {
+    pub workdir: PathBuf,
+    /// `None` when they could not be read: no thread could be started.
+    pub facts: Option<DiskFacts>,
+    /// The look recorded the reviewer's trust first ([`CodeModeDisk::trust`]).
+    pub trusted_now: bool,
+    /// Why the trust could not be recorded, as the reviewer is told.
+    pub trust_error: Option<String>,
+}
+
+#[derive(Debug)]
+struct DiskLook {
+    workdir: PathBuf,
+    answer: std::sync::mpsc::Receiver<DiskAnswer>,
+}
+
+/// The [`DiskFacts`] of the working tree a frontend shows, read on a thread of their own
+/// (`glintdiff-code-mode-check`), never on the UI thread. One per frontend: it looks when it
+/// is asked to keep the facts of a working tree it does not have ([`CodeModeDisk::keep`],
+/// called while Repo View shows; leaving it forgets them, so they are read again when it
+/// opens), and after the reviewer trusted one ([`CodeModeDisk::trust`]). The launch reads them
+/// once more on the turn's own thread.
+#[derive(Debug, Default)]
+pub struct CodeModeDisk {
+    known: Option<(PathBuf, Option<DiskFacts>)>,
+    look: Option<DiskLook>,
+}
+
+impl CodeModeDisk {
+    /// What is known about `workdir`: `Some(Some(_))` read, `Some(None)` could not be read,
+    /// `None` not yet.
+    pub fn facts(&self, workdir: &Path) -> Option<Option<DiskFacts>> {
+        match &self.known {
+            Some((known, facts)) if known == workdir => Some(*facts),
+            _ => None,
+        }
+    }
+
+    /// Whether a look is on its way.
+    pub fn is_checking(&self) -> bool {
+        self.look.is_some()
+    }
+
+    /// Keeps the facts of `workdir` known: starts a look when they are not and none is on its
+    /// way for it. `None` forgets everything, and drops a look on its way.
+    pub fn keep(
+        &mut self,
+        workdir: Option<&Path>,
+        trust_file: Option<&Path>,
+        notify: impl FnOnce() + Send + 'static,
+    ) {
+        let Some(workdir) = workdir else {
+            self.known = None;
+            self.look = None;
+            return;
+        };
+        let looking = self
+            .look
+            .as_ref()
+            .is_some_and(|look| look.workdir == workdir);
+        if self.facts(workdir).is_none() && !looking {
+            self.start(workdir, trust_file.map(Path::to_path_buf), None, notify);
+        }
+    }
+
+    /// Records the reviewer's trust of `workdir` in `trust_file` and reads its facts again, on
+    /// the thread; replaces any look on its way.
+    pub fn trust(
+        &mut self,
+        workdir: &Path,
+        trust_file: &Path,
+        now: chrono::DateTime<chrono::Utc>,
+        notify: impl FnOnce() + Send + 'static,
+    ) {
+        self.start(workdir, Some(trust_file.to_path_buf()), Some(now), notify);
+    }
+
+    fn start(
+        &mut self,
+        workdir: &Path,
+        trust_file: Option<PathBuf>,
+        trust_at: Option<chrono::DateTime<chrono::Utc>>,
+        notify: impl FnOnce() + Send + 'static,
+    ) {
+        let (send, answer) = std::sync::mpsc::channel();
+        let workdir = workdir.to_path_buf();
+        let thread_workdir = workdir.clone();
+        let thread_send = send.clone();
+        let started = std::thread::Builder::new()
+            .name("glintdiff-code-mode-check".to_string())
+            .spawn(move || {
+                let trust_error = match (trust_at, &trust_file) {
+                    (Some(now), Some(file)) => {
+                        crate::code_mode_trust::CodeModeTrust::trust(file, &thread_workdir, now)
+                            .err()
+                            .map(|e| e.to_string())
+                    }
+                    _ => None,
+                };
+                let facts = DiskFacts::read(&thread_workdir, trust_file.as_deref());
+                let _ = thread_send.send(DiskAnswer {
+                    workdir: thread_workdir,
+                    facts: Some(facts),
+                    trusted_now: trust_at.is_some(),
+                    trust_error,
+                });
+                notify();
+            });
+        if started.is_err() {
+            let _ = send.send(DiskAnswer {
+                workdir: workdir.clone(),
+                facts: None,
+                trusted_now: trust_at.is_some(),
+                trust_error: trust_at
+                    .map(|_| "no thread could be started to record it".to_string()),
+            });
+        }
+        self.look = Some(DiskLook { workdir, answer });
+    }
+
+    /// The answer of the look on its way, once it is there; it is then what is known.
+    pub fn poll(&mut self) -> Option<DiskAnswer> {
+        let answer = self.look.as_ref()?.answer.try_recv();
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let look = self.look.take()?;
+                DiskAnswer {
+                    workdir: look.workdir,
+                    facts: None,
+                    trusted_now: false,
+                    trust_error: None,
+                }
+            }
+        };
+        self.look = None;
+        self.known = Some((answer.workdir.clone(), answer.facts));
+        Some(answer)
+    }
+
+    /// Waits for the look on its way and applies it: for headless renders, scenes and tests,
+    /// which draw what the answer shows, never the window.
+    pub fn wait(&mut self) -> Option<DiskAnswer> {
+        let look = self.look.as_ref()?;
+        let answer = look.answer.recv().ok();
+        let look = self.look.take()?;
+        let answer = answer.unwrap_or(DiskAnswer {
+            workdir: look.workdir,
+            facts: None,
+            trusted_now: false,
+            trust_error: None,
+        });
+        self.known = Some((answer.workdir.clone(), answer.facts));
+        Some(answer)
+    }
 }
 
 /// File names of the agents Code Mode is offered for: opencode only, for now.
@@ -425,6 +655,45 @@ impl PermissionBroker {
     }
 }
 
+/// How long the card of a request shows before a key answers it: a key typed for something
+/// else just as the card appears never answers the agent. Pressing its buttons is not held
+/// back.
+pub const PERMISSION_ARMING: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// When the card of the request that waits appeared, for [`PERMISSION_ARMING`]. One per
+/// frontend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PermissionArming {
+    shown: Option<(u64, std::time::Instant)>,
+}
+
+impl PermissionArming {
+    /// The card of the request `id` showed at `at`.
+    pub fn shown_since(id: u64, at: std::time::Instant) -> Self {
+        Self {
+            shown: Some((id, at)),
+        }
+    }
+
+    /// The card of the request `id` shows from `now` on; kept as it was when it already
+    /// showed.
+    pub fn show(&mut self, id: u64, now: std::time::Instant) {
+        if self.shown.map(|(shown, _)| shown) != Some(id) {
+            self.shown = Some((id, now));
+        }
+    }
+
+    /// Whether a key answers the card of the request `id` at `now`.
+    pub fn armed(&self, id: u64, now: std::time::Instant) -> bool {
+        matches!(self.shown, Some((shown, at)) if shown == id
+            && now.saturating_duration_since(at) >= PERMISSION_ARMING)
+    }
+}
+
+/// What the status line says when a key comes before the card is armed.
+pub const TOO_SOON_MESSAGE: &str =
+    "The agent's request has just appeared. Read it, then press the key again to answer.";
+
 /// The reviewer's "Allow edits in repo (session)": in memory only, for one working tree, until
 /// Code Mode is left or another worktree is opened.
 #[derive(Clone, Default)]
@@ -467,8 +736,15 @@ pub fn edit_paths_inside(workdir: &Path, paths: &[PathBuf]) -> bool {
 }
 
 fn path_inside(root: &Path, path: &Path) -> bool {
+    part_inside(root, path).is_some()
+}
+
+/// `path` as a path relative to the working tree `root` (canonical), after symlinks are
+/// resolved, or `None` when it is not inside or lies inside a `.git` directory: the rule of
+/// [`edit_paths_inside`].
+fn part_inside(root: &Path, path: &Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return false;
+        return None;
     }
     let full = if path.is_absolute() {
         path.to_path_buf()
@@ -479,30 +755,148 @@ fn path_inside(root: &Path, path: &Path) -> bool {
     let mut existing = full.as_path();
     let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
     while std::fs::symlink_metadata(existing).is_err() {
-        let Some(name) = existing.file_name() else {
-            return false;
-        };
-        missing.push(name);
-        let Some(parent) = existing.parent() else {
-            return false;
-        };
-        existing = parent;
+        missing.push(existing.file_name()?);
+        existing = existing.parent()?;
     }
     // Follows every symlink, the last part included: a link that leads out is out, and one
     // that leads nowhere does not resolve.
-    let Ok(mut resolved) = existing.canonicalize() else {
-        return false;
-    };
+    let mut resolved = existing.canonicalize().ok()?;
     for name in missing.iter().rev() {
         resolved.push(name);
     }
-    let Ok(inside) = resolved.strip_prefix(root) else {
-        return false;
-    };
-    inside.components().next().is_some()
+    let inside = resolved.strip_prefix(root).ok()?;
+    (inside.components().next().is_some()
         && !inside
             .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git")))
+    .then(|| inside.to_path_buf())
+}
+
+/// A file or directory the session allowance never covers, wherever in the working tree it
+/// is, because another program runs or reads it later: an edit of it is asked for every time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptFromSession {
+    /// The name of the file or directory (a directory covers everything below it).
+    pub name: &'static str,
+    /// Why, as the reviewer is told.
+    pub reason: &'static str,
+}
+
+/// The files and directories the session allowance never covers, by name. The Git hooks
+/// directory a repository's `core.hooksPath` names inside the working tree is never covered
+/// either ([`kept_from_session`]).
+pub const KEPT_FROM_SESSION: &[KeptFromSession] = &[
+    KeptFromSession {
+        name: ".husky",
+        reason: "Git runs the hooks in it on the next commit",
+    },
+    KeptFromSession {
+        name: ".envrc",
+        reason: "direnv runs it when a shell enters the folder",
+    },
+    KeptFromSession {
+        name: "opencode.json",
+        reason: "opencode loads it when it is started in the folder outside Code Mode",
+    },
+    KeptFromSession {
+        name: "opencode.jsonc",
+        reason: "opencode loads it when it is started in the folder outside Code Mode",
+    },
+    KeptFromSession {
+        name: ".opencode",
+        reason: "opencode loads its agents, commands and plugins when it is started in the \
+                 folder outside Code Mode",
+    },
+    KeptFromSession {
+        name: "AGENTS.md",
+        reason: "coding agents read their instructions from it",
+    },
+    KeptFromSession {
+        name: "CLAUDE.md",
+        reason: "Claude Code reads its instructions from it",
+    },
+];
+
+/// The reason the hooks directory is never covered.
+const HOOKS_REASON: &str = "Git runs the hooks in it (core.hooksPath) on the next commit";
+
+/// The reason a file with more than one hard link is never covered.
+const LINKED_REASON: &str = "the file has other names, which an edit of it changes too";
+
+/// Why the session allowance does not cover an edit of `path` inside the working tree
+/// `workdir`, or `None` when it may: a name of [`KEPT_FROM_SESSION`] anywhere in the path, the
+/// directory `core.hooksPath` names inside the working tree or anything below it, and an
+/// existing file with more than one hard link (on Unix), whose other names may lie anywhere.
+/// A path that is not inside the working tree ([`edit_paths_inside`]) is not covered either.
+pub fn kept_from_session(workdir: &Path, path: &Path) -> Option<&'static str> {
+    const OUTSIDE: &str = "it is not inside the working tree";
+    let Ok(root) = workdir.canonicalize() else {
+        return Some(OUTSIDE);
+    };
+    let hooks = hooks_dir_inside(&root);
+    kept_from_session_in(&root, hooks.as_deref(), path)
+}
+
+fn kept_from_session_in(root: &Path, hooks: Option<&Path>, path: &Path) -> Option<&'static str> {
+    let Some(inside) = part_inside(root, path) else {
+        return Some("it is not inside the working tree");
+    };
+    for kept in KEPT_FROM_SESSION {
+        if inside
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(kept.name))
+        {
+            return Some(kept.reason);
+        }
+    }
+    if hooks.is_some_and(|hooks| inside.starts_with(hooks)) {
+        return Some(HOOKS_REASON);
+    }
+    if has_other_links(&root.join(&inside)) {
+        return Some(LINKED_REASON);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn has_other_links(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1)
+}
+
+#[cfg(not(unix))]
+fn has_other_links(_: &Path) -> bool {
+    false
+}
+
+/// The Git hooks directory the repository's configuration names (`core.hooksPath`), as a
+/// path relative to the working tree `root`, when it lies inside it. Read with `gix`, from
+/// every configuration file Git itself reads for the repository.
+fn hooks_dir_inside(root: &Path) -> Option<PathBuf> {
+    let repo = gix::open(root).ok()?;
+    let value = repo.config_snapshot().string("core.hooksPath")?;
+    let value = gix::path::from_bstr(value).ok()?.into_owned();
+    let path = match value.strip_prefix("~") {
+        Ok(rest) => std::env::var_os("HOME").map(PathBuf::from)?.join(rest),
+        Err(_) if value.is_absolute() => value,
+        // Git runs hooks in the working tree, and takes a relative path from there.
+        Err(_) => root.join(value),
+    };
+    part_inside(root, &path)
+}
+
+/// Whether the reviewer's "Allow edits in repo (session)" covers an edit of every one of
+/// `paths`: each inside the working tree ([`edit_paths_inside`]) and none kept from the
+/// session ([`kept_from_session`]).
+pub fn session_covers(workdir: &Path, paths: &[PathBuf]) -> bool {
+    let Ok(root) = workdir.canonicalize() else {
+        return false;
+    };
+    let hooks = hooks_dir_inside(&root);
+    !paths.is_empty()
+        && paths
+            .iter()
+            .all(|path| kept_from_session_in(&root, hooks.as_deref(), path).is_none())
 }
 
 /// The most uncommitted paths a snapshot keeps; more are counted as one change.
@@ -909,6 +1303,194 @@ mod tests {
         assert!(!inside(&["vendor/.git/config"]));
         assert!(!inside(&["."]), "the working tree itself is no file");
         assert!(!inside(&[""]));
+    }
+
+    #[test]
+    fn the_session_allowance_never_covers_what_other_programs_run_or_read() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        gix::init(&repo).unwrap();
+        let covers = |paths: &[&str]| {
+            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            session_covers(&repo, &paths)
+        };
+        assert!(covers(&["src/lib.rs", "README.md"]));
+        assert!(!covers(&[]));
+        assert!(!covers(&["../elsewhere.rs"]));
+        for kept in [
+            ".husky/pre-commit",
+            ".envrc",
+            "web/.envrc",
+            "opencode.json",
+            "opencode.jsonc",
+            ".opencode/plugin/tool.ts",
+            "AGENTS.md",
+            "docs/AGENTS.md",
+            "CLAUDE.md",
+            "agents.md",
+        ] {
+            assert!(!covers(&[kept]), "{kept}");
+            assert!(!covers(&["src/lib.rs", kept]), "{kept} among others");
+            assert!(
+                kept_from_session(&repo, Path::new(kept)).is_some(),
+                "{kept}"
+            );
+        }
+        // Each name has its reason.
+        for kept in KEPT_FROM_SESSION {
+            assert!(!kept.reason.is_empty(), "{}", kept.name);
+        }
+        assert_eq!(kept_from_session(&repo, Path::new("src/lib.rs")), None);
+
+        // A hooks directory the repository's configuration names inside the working tree,
+        // and everything below it, wherever the path is written from.
+        assert!(covers(&[".githooks/pre-commit"]));
+        let config = repo.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[core]\n\thooksPath = .githooks\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(!covers(&[".githooks/pre-commit"]));
+        assert!(!covers(&[".githooks"]));
+        let absolute = repo.canonicalize().unwrap().join(".githooks/post-merge");
+        assert!(!covers(&[absolute.to_str().unwrap()]));
+        assert_eq!(
+            kept_from_session(&repo, Path::new(".githooks/pre-push")),
+            Some(HOOKS_REASON)
+        );
+        assert!(covers(&["src/.githooks.rs"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_session_allowance_never_covers_a_file_with_other_names() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "fn a() {}\n").unwrap();
+        assert!(session_covers(&repo, &[PathBuf::from("src/lib.rs")]));
+        // Another name of the same file, outside the working tree.
+        std::fs::hard_link(repo.join("src/lib.rs"), scratch.path().join("elsewhere")).unwrap();
+        assert!(!session_covers(&repo, &[PathBuf::from("src/lib.rs")]));
+        assert_eq!(
+            kept_from_session(&repo, Path::new("src/lib.rs")),
+            Some(LINKED_REASON)
+        );
+        // A file that does not exist yet has no other names.
+        assert!(session_covers(&repo, &[PathBuf::from("src/new.rs")]));
+    }
+
+    #[test]
+    fn code_mode_waits_for_the_disk_only_when_nothing_else_refuses_it() {
+        let config = opencode();
+        let checked_out = DiffTarget::BranchAndWorkingTree;
+        let workdir = Path::new("/work/repo");
+        let mut ask = facts(&config, &checked_out, workdir);
+        // What is on the disk is never taken from the facts a frontend fills in.
+        ask.worktree = WorktreePresence::Missing;
+        ask.trusted = false;
+        assert_eq!(code_mode_state(&ask, None), CodeModeState::Checking);
+        let read = |worktree, trusted| Some(Some(DiskFacts { worktree, trusted }));
+        assert_eq!(
+            code_mode_state(&ask, read(WorktreePresence::Present, true)),
+            CodeModeState::Ready
+        );
+        assert_eq!(
+            code_mode_state(&ask, read(WorktreePresence::Present, false)),
+            CodeModeState::Refused(CodeModeRefusal::Untrusted)
+        );
+        assert_eq!(
+            code_mode_state(&ask, read(WorktreePresence::Prunable, true)),
+            CodeModeState::Refused(CodeModeRefusal::WorktreeMissing)
+        );
+        assert_eq!(
+            code_mode_state(&ask, Some(None)),
+            CodeModeState::Refused(CodeModeRefusal::Unchecked)
+        );
+        // What refuses it without the disk is said at once.
+        ask.view = WorkspaceView::Review;
+        assert_eq!(
+            code_mode_state(&ask, None),
+            CodeModeState::Refused(CodeModeRefusal::ReviewView)
+        );
+    }
+
+    #[test]
+    fn the_disk_is_read_off_the_calling_thread_and_kept_per_working_tree() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        gix::init(&repo).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let trust_file = scratch.path().join("state/code_mode_trust.json");
+        let mut disk = CodeModeDisk::default();
+        assert_eq!(disk.facts(&repo), None);
+
+        let (woke, wakes) = std::sync::mpsc::channel();
+        let notify = move || {
+            let _ = woke.send(());
+        };
+        disk.keep(Some(&repo), Some(&trust_file), notify.clone());
+        assert!(disk.is_checking());
+        // Asked again while it looks: no second look.
+        disk.keep(Some(&repo), Some(&trust_file), || panic!("a second look"));
+        wakes
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let answer = disk.poll().unwrap();
+        assert_eq!(answer.workdir, repo);
+        let untrusted = DiskFacts {
+            worktree: WorktreePresence::Present,
+            trusted: false,
+        };
+        assert_eq!(answer.facts, Some(untrusted));
+        assert!(!disk.is_checking());
+        assert_eq!(disk.facts(&repo), Some(Some(untrusted)));
+        // Known: kept, no look.
+        disk.keep(Some(&repo), Some(&trust_file), || panic!("looked again"));
+        assert!(!disk.is_checking());
+
+        // Trusting records it on the thread and reads the facts again.
+        disk.trust(&repo, &trust_file, chrono::Utc::now(), notify.clone());
+        let answer = disk.wait().unwrap();
+        assert!(answer.trusted_now);
+        assert_eq!(answer.trust_error, None);
+        assert_eq!(
+            disk.facts(&repo),
+            Some(Some(DiskFacts {
+                worktree: WorktreePresence::Present,
+                trusted: true,
+            }))
+        );
+        assert!(crate::code_mode_trust::CodeModeTrust::is_trusted_in(
+            Some(&trust_file),
+            &repo
+        ));
+
+        // Another working tree is not known; leaving Repo View forgets everything.
+        assert_eq!(disk.facts(scratch.path()), None);
+        disk.keep(None, None, || {});
+        assert_eq!(disk.facts(&repo), None);
+        assert!(!disk.is_checking());
+    }
+
+    #[test]
+    fn a_card_takes_keys_only_once_it_has_shown_a_moment() {
+        let start = std::time::Instant::now();
+        let mut arming = PermissionArming::default();
+        assert!(!arming.armed(1, start + PERMISSION_ARMING));
+        arming.show(1, start);
+        assert!(!arming.armed(1, start));
+        assert!(!arming.armed(1, start + PERMISSION_ARMING / 2));
+        assert!(arming.armed(1, start + PERMISSION_ARMING));
+        // Shown again: not from the start.
+        arming.show(1, start + PERMISSION_ARMING);
+        assert!(arming.armed(1, start + PERMISSION_ARMING));
+        // The next request's card is new.
+        arming.show(2, start + PERMISSION_ARMING);
+        assert!(!arming.armed(2, start + PERMISSION_ARMING));
+        assert!(!arming.armed(1, start + PERMISSION_ARMING * 4));
+        assert!(PermissionArming::shown_since(3, start).armed(3, start + PERMISSION_ARMING));
     }
 
     #[test]
