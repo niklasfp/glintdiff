@@ -351,15 +351,66 @@ impl ReviewServer {
     }
 }
 
-/// Whether a word of the command line is Copilot's option that leaves it the tools of the server
-/// called `glintdiff` and no others: `--available-tools=glintdiff`, or the option and the name
-/// as two words.
+/// Whether the command starts GitHub Copilot CLI with the option that leaves it the tools of the
+/// server called `glintdiff` and no others: `--available-tools=glintdiff`, or the option and the
+/// name as two words with nothing but another option or the end after them.
+///
+/// The word that names Copilot must stand where a program does: only launchers (`env`, `npx`,
+/// `sh -c` and the like), options and variable assignments before it, so that a path ending in
+/// `copilot` given to another agent is not Copilot. The option must be Copilot's own: after that
+/// word, in the same command line (inside one `sh -c` argument when Copilot is started there,
+/// and before a `;`, `|` or `&`), and the only `--available-tools` in it. Anything else gets a
+/// name of its own for the launch, which leaves at worst a Copilot without the review tools.
 fn picks_fixed_server(argv: &[String]) -> bool {
-    let words: Vec<&str> = argv.iter().flat_map(|arg| arg.split_whitespace()).collect();
-    words.iter().enumerate().any(|(i, word)| {
-        *word == format!("--available-tools={MCP_SERVER_NAME}")
-            || (*word == "--available-tools" && words.get(i + 1) == Some(&MCP_SERVER_NAME))
-    })
+    const LAUNCHERS: &[&str] = &[
+        "env", "exec", "npx", "bunx", "pnpx", "pnpm", "dlx", "sh", "bash", "zsh", "dash", "cmd",
+    ];
+    // Each word with the argument it is part of.
+    let words: Vec<(usize, &str)> = argv
+        .iter()
+        .enumerate()
+        .flat_map(|(at, arg)| arg.split_whitespace().map(move |word| (at, word)))
+        .collect();
+    let names = |word: &str, programs: &[&str]| runs_program(&[word.to_string()], programs);
+    let Some(start) = words.iter().position(|(_, word)| {
+        !word.starts_with('-') && !word.contains('=') && names(word, COPILOT_PROGRAMS)
+    }) else {
+        return false;
+    };
+    let launched = words[..start].iter().all(|(_, word)| {
+        word.starts_with('-')
+            || ["/c", "/d", "/s"]
+                .iter()
+                .any(|switch| word.eq_ignore_ascii_case(switch))
+            || word.contains('=')
+            || names(word, LAUNCHERS)
+    });
+    if !launched {
+        return false;
+    }
+    let (arg, _) = words[start];
+    let own_line = argv[arg].split_whitespace().nth(1).is_some();
+    let command: Vec<&str> = words[start + 1..]
+        .iter()
+        .take_while(|(at, word)| (!own_line || *at == arg) && !word.contains([';', '|', '&']))
+        .map(|(_, word)| *word)
+        .collect();
+    let option = "--available-tools";
+    let mut options = command.iter().enumerate().filter(|(_, word)| {
+        word.strip_prefix(option)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    });
+    let (Some((i, word)), None) = (options.next(), options.next()) else {
+        return false;
+    };
+    match word.strip_prefix(option) {
+        Some("") => {
+            command.get(i + 1) == Some(&MCP_SERVER_NAME)
+                && command.get(i + 2).is_none_or(|next| next.starts_with('-'))
+        }
+        Some(value) => value == format!("={MCP_SERVER_NAME}"),
+        None => false,
+    }
 }
 
 /// A review tool as a tool-call label names it.
@@ -1200,7 +1251,10 @@ const CODEX_FEATURES_OFF: &[&str] = &[
 /// that variable, whose other settings are kept. A setting of the reviewer's that would undo
 /// one of these is removed, also when written with a dotted key (`"features.shell_tool":
 /// true`), which the adapter lets win over the table. So is an MCP server of the reviewer's
-/// there called `glintdiff`. A value that is not a JSON object is replaced.
+/// there called `glintdiff`: GlintDiff's server has a name of its own for the launch
+/// ([`ReviewServer`]), so it would not take that one's place, but a session that reads the
+/// review is given no server that only looks like GlintDiff's. A value that is not a JSON
+/// object is replaced.
 fn codex_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     const KEY: &str = "CODEX_CONFIG";
     let mut config = env(KEY)
@@ -3157,6 +3211,8 @@ done
             crate::config::COPILOT_ACP_COMMAND,
             "/opt/bin/copilot --acp --stdio --available-tools glintdiff",
             "sh -c 'copilot --acp --stdio --available-tools=glintdiff'",
+            "env NO_COLOR=1 npx -y @github/copilot --acp --available-tools glintdiff --stdio",
+            "cmd /c copilot.cmd --acp --stdio --available-tools=glintdiff",
         ] {
             let server = ReviewServer::for_launch(&argv(command), None);
             assert_eq!(server.name(), "glintdiff", "{command}");
@@ -3170,6 +3226,16 @@ done
             "copilot --acp --stdio --available-tools=glintdiff2",
             "gemini --acp --include-directories /src/copilot",
             "agy acp --available-tools=glintdiff",
+            // The word that names Copilot is not the program, or the option is not Copilot's.
+            "gemini --acp --include-directories /src/copilot --available-tools=glintdiff",
+            "npx --dir=/src/copilot gemini --acp --available-tools=glintdiff",
+            "sh -c 'copilot --acp --stdio; agy acp --available-tools=glintdiff'",
+            "sh -c 'copilot --acp --stdio' --available-tools=glintdiff",
+            "sh -c 'copilot --acp --stdio && agy acp --available-tools glintdiff'",
+            // More than the server's tools.
+            "copilot --acp --stdio --available-tools glintdiff view",
+            "copilot --acp --available-tools=glintdiff --available-tools=view",
+            "copilot --acp --available-tools glintdiff --available-tools=view",
         ] {
             assert_launch_name(ReviewServer::for_launch(&argv(command), None).name());
         }
