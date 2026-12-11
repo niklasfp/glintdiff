@@ -390,8 +390,12 @@ pub fn map_key(model: &AppModel, key: KeyEvent) -> Option<Msg> {
     if model.pending_g {
         return None;
     }
-    // Esc is the one step back from Browse-at-Ref the banner promises.
-    if key.code == KeyCode::Esc && model.is_read_only_browse() {
+    // Esc is the one step back from Browse-at-Ref the banner promises, unless the side panel
+    // has the keyboard: there it belongs to the tab (the AI tab's `Esc` stops the assistant).
+    if key.code == KeyCode::Esc
+        && model.is_read_only_browse()
+        && model.focus != FocusPane::Inspector
+    {
         return Some(Msg::ReturnToWorkingTree);
     }
     if model.history.sub_view != NavSubView::Branches || model.focus != FocusPane::Files {

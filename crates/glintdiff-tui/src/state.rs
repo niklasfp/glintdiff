@@ -2173,10 +2173,6 @@ impl AppModel {
         }
     }
 
-    /// Browses `browse` in Repo View, or returns to the working tree with `None`: the tree,
-    /// Source view, symbols, previews and blame read that revision, and everything that would
-    /// write into the working tree is refused. The file the reader was in is kept when it
-    /// exists there; another file is opened when it does not.
     /// Asks for the repository listing when the held one is of another target. A request
     /// already on its way for that target is left alone.
     fn ensure_repo_files(&mut self, effects: &mut Vec<Effect>) {
@@ -2204,6 +2200,10 @@ impl AppModel {
         });
     }
 
+    /// Browses `browse` in Repo View, or returns to the working tree with `None`: the tree,
+    /// Source view, symbols, previews and blame read that revision, and everything that would
+    /// write into the working tree is refused. The file the reader was in is kept when it
+    /// exists there; another file is opened when it does not.
     pub fn set_browse_ref(
         &mut self,
         browse: Option<glintdiff_core::refs::BrowseRef>,

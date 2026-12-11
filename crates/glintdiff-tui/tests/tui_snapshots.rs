@@ -20449,6 +20449,92 @@ mod browsing_writes {
         assert!(model.is_read_only_browse(), "the browse stays");
     }
 
+    fn inspector_model() -> (tempfile::TempDir, AppModel) {
+        let dir = super::setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        let oid = model.context.head_oid.clone().unwrap();
+        let detail = ws.commit_detail(&oid, &model.external.links).unwrap();
+        model.enter_workspace_view(WorkspaceView::Repo);
+        model.views.memory_mut().browse_ref =
+            Some(glintdiff_core::refs::BrowseRef::new(oid, "main"));
+        model.history.sub_view = glintdiff_tui::NavSubView::Commits;
+        model.history.inspector = Some(glintdiff_tui::history_view::CommitInspector::new(detail));
+        model.focus = FocusPane::Files;
+        (dir, model)
+    }
+
+    #[test]
+    fn the_commits_lists_keys_reach_it_with_the_inspector_open() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use glintdiff_tui::history_view::HistoryMsg;
+
+        let (_dir, model) = inspector_model();
+        let press = |ch| {
+            glintdiff_tui::runtime::map_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &model,
+                10,
+            )
+        };
+        assert!(matches!(
+            press('f'),
+            Some(Msg::History(HistoryMsg::FocusFilter))
+        ));
+        assert!(matches!(
+            press('a'),
+            Some(Msg::History(HistoryMsg::CycleScope))
+        ));
+        assert!(matches!(
+            press('m'),
+            Some(Msg::History(HistoryMsg::ToggleMerges))
+        ));
+        assert!(matches!(
+            press('H'),
+            Some(Msg::History(HistoryMsg::ToggleFileHistory))
+        ));
+        assert!(
+            model.history.inspector.is_some(),
+            "the inspector stayed open"
+        );
+    }
+
+    #[test]
+    fn esc_leaves_the_inspector_alone_from_the_side_panel_and_a_typed_filter() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use glintdiff_tui::branches_view::BranchMsg;
+        use glintdiff_tui::history_view::HistoryMsg;
+
+        let (_dir, mut model) = inspector_model();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        // The side panel has the keyboard: its tab's `Esc` (the AI tab's stop) is not the
+        // inspector's.
+        model.focus = FocusPane::Inspector;
+        let msg = glintdiff_tui::runtime::map_key(esc, &model, 10);
+        assert!(
+            !matches!(msg.as_ref(), Some(Msg::History(HistoryMsg::Close))),
+            "{msg:?}"
+        );
+        let msg = msg.expect("the side panel's Esc still maps");
+        let _ = update(&mut model, msg);
+        assert!(model.history.inspector.is_some(), "the inspector stays");
+        assert!(model.is_read_only_browse(), "and so does the browse");
+
+        // A Branches filter being typed takes Esc before the inspector does.
+        model.focus = FocusPane::Files;
+        model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+        model.branches.filter_focused = true;
+        let msg = glintdiff_tui::runtime::map_key(esc, &model, 10);
+        assert!(
+            matches!(msg.as_ref(), Some(Msg::Branch(BranchMsg::FilterDone))),
+            "{msg:?}"
+        );
+        let msg = msg.expect("the filter's Esc maps");
+        let _ = update(&mut model, msg);
+        assert!(model.history.inspector.is_some(), "the inspector stays");
+    }
+
     #[test]
     fn the_help_overlay_lists_each_key_group_once() {
         let (_dir, mut model) = browsing();

@@ -544,6 +544,15 @@ impl AppState {
     /// Forgets a ref Repo View remembered, from any view. The pane's content belongs to that
     /// ref, so it is dropped too: the next file is read from the review.
     pub fn forget_browse_ref(&mut self) {
+        if self
+            .views
+            .memory_of(WorkspaceView::Repo)
+            .browse_ref
+            .is_none()
+        {
+            // Nothing remembered: the pane and the listing are the review's and are kept.
+            return;
+        }
         self.views.memory_of_mut(WorkspaceView::Repo).browse_ref = None;
         self.source_view = None;
         self.source_highlights.clear();

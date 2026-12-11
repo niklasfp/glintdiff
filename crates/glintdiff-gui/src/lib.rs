@@ -4800,14 +4800,17 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // Repo View's history surfaces have keys of their own while they are shown.
     // The commit inspector owns its keys while it is open and the main pane has the
     // keyboard, whatever the navigator shows. `Esc` closes it before it leaves a browsed ref.
-    if s.history.inspector.is_some() && e.key == Key::Escape {
+    if s.history.inspector.is_some()
+        && e.key == Key::Escape
+        && s.focused_pane() != FocusPane::Inspector
+    {
         s.history.inspector = None;
         s.history.inspector_seq += 1;
         s.status_message = Some("Back to the commit list.".to_string());
         return true;
     }
     // `Esc` is the one step back from Browse-at-Ref the banner promises.
-    if e.key == Key::Escape && s.is_read_only_browse() {
+    if e.key == Key::Escape && s.is_read_only_browse() && s.focused_pane() != FocusPane::Inspector {
         s.return_to_working_tree();
         return true;
     }

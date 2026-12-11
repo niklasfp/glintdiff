@@ -556,6 +556,12 @@ impl AppState {
         self.background.worker = Some(WorkerHandle::spawn(repo, None, self.config.target.clone()));
     }
 
+    /// Whether a repository listing is wanted or on its way.
+    #[cfg(test)]
+    pub(crate) fn repo_files_requested(&self) -> bool {
+        self.background.repo_files_requested
+    }
+
     /// Requests sent and not answered yet.
     #[cfg(test)]
     pub(crate) fn outstanding_requests(&self) -> usize {
@@ -629,7 +635,7 @@ impl AppState {
         self.background.first_list = false;
         self.background.load = None;
         self.background.jump = None;
-        self.background.repo_files_requested = false;
+        self.clear_repo_files_request();
         self.background.syncing = false;
         self.background.publishing = false;
         // An action on a GitHub thread that was on its way will not be answered.
@@ -899,6 +905,13 @@ impl AppState {
             MainViewMode::Source => self.open_repo_file(path, true),
             MainViewMode::Diff => self.select_file(path),
         }
+    }
+
+    /// Forgets the repository listing that was wanted or on its way: the target it was of
+    /// goes with it, or `ensure_repo_files_loaded` would think it is still on its way.
+    pub(crate) fn clear_repo_files_request(&mut self) {
+        self.background.repo_files_requested = false;
+        self.background.repo_files_request_target = None;
     }
 
     /// Drops the file load on its way, and any jump that waited for it: whatever asked for
@@ -1782,7 +1795,7 @@ impl AppState {
                 }
                 self.nav_rows_changed();
                 self.repo_files_loaded = true;
-                self.background.repo_files_requested = false;
+                self.clear_repo_files_request();
                 self.repo_files_arrived();
                 self.resolve_repo_handoff(None);
             }
@@ -1943,8 +1956,7 @@ impl AppState {
                     // not clear the request that replaced it.
                     return;
                 }
-                self.background.repo_files_requested = false;
-                self.background.repo_files_request_target = None;
+                self.clear_repo_files_request();
                 self.status_message = Some(format!("Repo file list error: {message}"));
             }
             WorkerTask::Sync => {
@@ -2072,8 +2084,7 @@ impl AppState {
         if self.repo_files_loaded || self.background.repo_files_requested {
             self.repo_files_loaded = false;
             self.repo_files_target = None;
-            self.background.repo_files_requested = false;
-            self.background.repo_files_request_target = None;
+            self.clear_repo_files_request();
             self.ensure_repo_files_loaded();
         }
         // A ref can be moved by another program while the review is open.
@@ -2137,7 +2148,8 @@ impl AppState {
             if let Some(load) = self.background.load.take() {
                 self.request_load(load);
             }
-            if std::mem::take(&mut self.background.repo_files_requested) {
+            if self.background.repo_files_requested {
+                self.clear_repo_files_request();
                 self.ensure_repo_files_loaded();
             }
             return;

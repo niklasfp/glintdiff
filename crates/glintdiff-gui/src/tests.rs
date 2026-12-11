@@ -27559,6 +27559,159 @@ fn gui_drafts_and_folds_are_refused_while_browsing() {
     );
 }
 
+/// A state in Repo View's Commits list with a commit inspector open and the navigator focused.
+fn commits_inspector_state() -> (Fixture, AppState) {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    let detail = state
+        .workspace
+        .as_ref()
+        .and_then(|ws| {
+            ws.context
+                .head_oid
+                .as_deref()
+                .and_then(|oid| ws.commit_detail(oid, &state.external.links).ok())
+        })
+        .expect("a commit");
+    state.history.sub_view = glintdiff_core::history::HistorySubView::Commits;
+    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
+    state.inspector_open = true;
+    state.focus = FocusPane::Files;
+    (fx, state)
+}
+
+#[test]
+fn gui_inspector_open_keeps_the_commits_lists_keys() {
+    let (_fx, state) = commits_inspector_state();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+
+    let scope = rt.state.history.log.query.scope.clone();
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    settle(&mut rt);
+    assert_ne!(
+        rt.state.history.log.query.scope, scope,
+        "a cycles the scope"
+    );
+
+    let merges = rt.state.history.log.query.hide_merges;
+    window_key(&mut rt, Key::Text("m".into()), plain());
+    settle(&mut rt);
+    assert_ne!(
+        rt.state.history.log.query.hide_merges, merges,
+        "m toggles merges"
+    );
+
+    let filter = rt.state.history.filter.text.clone();
+    window_key(&mut rt, Key::Text("f".into()), plain());
+    settle(&mut rt);
+    window_key(&mut rt, Key::Text("x".into()), plain());
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.history.filter.text,
+        format!("{filter}x"),
+        "f puts the keyboard in the filter"
+    );
+    assert!(
+        rt.state.history.inspector.is_some(),
+        "the inspector stayed open"
+    );
+}
+
+#[test]
+fn gui_esc_leaves_the_inspector_alone_from_the_side_panel_and_a_typed_filter() {
+    let (_fx, mut state) = commits_inspector_state();
+    state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(
+        state
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.context.head_oid.clone())
+            .expect("a head"),
+        "main",
+    ));
+    state.focus = FocusPane::Inspector;
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(
+        rt.state.history.inspector.is_some(),
+        "the side panel's Esc is its tab's, not the inspector's"
+    );
+    assert!(rt.state.is_read_only_browse(), "and the browse stays");
+
+    // A Branches filter being typed takes Esc before the inspector does.
+    let mut state = commits_inspector_state().1;
+    state.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
+    state.branches = crate::branches_ui::sample_ui();
+    state.branch_rows_changed();
+    state.focus = FocusPane::Files;
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    rt.update(|s, tx| s.focus_branch_filter(tx));
+    settle(&mut rt);
+    for ch in "feat".chars() {
+        window_key(&mut rt, Key::Text(ch.to_string()), plain());
+    }
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.branches.filter_applied, "feat");
+    assert!(rt.state.history.inspector.is_some(), "the inspector stays");
+}
+
+#[test]
+fn gui_forget_browse_ref_keeps_the_listing_when_nothing_is_remembered() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    drain_answers(&mut state);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    drain_answers(&mut state);
+    state.open_repo_file("src/calc.rs", true);
+    drain_answers(&mut state);
+    assert!(state.repo_files_loaded);
+    assert!(state.source_view.is_some());
+
+    state.forget_browse_ref();
+    assert!(
+        state.repo_files_loaded,
+        "no ref was remembered, so the review's listing is kept"
+    );
+    assert!(
+        state.source_view.is_some(),
+        "and so is the file in the pane"
+    );
+}
+
+#[test]
+fn gui_a_failed_restore_asks_for_the_listing_again() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    drain_answers(&mut state);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    drain_answers(&mut state);
+
+    // A reload starts, and a ref is browsed while it is on its way: the ref's listing is
+    // wanted, not sent, and the target it is of is remembered.
+    state.reload_repo();
+    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    assert!(state.repo_files_requested());
+
+    // The reload and its restore both fail: the repository is gone.
+    std::fs::remove_dir_all(&fx.config.repo_path).unwrap();
+    assert!(state.apply_next_answer(), "the reload's failure");
+    assert!(state.apply_next_answer(), "the restore's failure");
+    assert!(
+        state.outstanding_requests() > 0,
+        "the listing was asked for after the failures"
+    );
+    assert_eq!(
+        state.background.repo_files_request_target,
+        Some(state.repo_target()),
+        "and it is for the tree that is shown"
+    );
+}
+
 #[test]
 fn gui_browsing_drops_the_file_load_on_its_way() {
     let fx = ref_and_tree_paths_fixture();

@@ -380,13 +380,19 @@ pub fn map_key(model: &AppModel, key: KeyEvent) -> Option<Msg> {
         }));
     }
     // The inspector owns its keys while it is open and the main pane has the keyboard,
-    // whatever the navigator shows. `Esc` closes it first whichever pane has the keyboard.
+    // whatever the navigator shows. `Esc` closes it from the navigator or the main pane, never
+    // from the side panel (the AI tab's `Esc` stops the assistant), and a filter being typed
+    // takes `Esc` first. Every other key is the navigator's, so it falls through below.
     if model.history.inspector.is_some() {
-        return Some(Msg::History(match key.code {
-            KeyCode::Esc => HistoryMsg::Close,
-            KeyCode::Char('y') if model.focus == FocusPane::Diff => HistoryMsg::CopyLink,
-            _ => return None,
-        }));
+        if key.code == KeyCode::Esc
+            && model.focus != FocusPane::Inspector
+            && !model.branches.filter_focused
+        {
+            return Some(Msg::History(HistoryMsg::Close));
+        }
+        if key.code == KeyCode::Char('y') && model.focus == FocusPane::Diff {
+            return Some(Msg::History(HistoryMsg::CopyLink));
+        }
     }
     if !model.history.is_commits() || model.focus != FocusPane::Files {
         return None;
