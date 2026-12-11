@@ -105,8 +105,8 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             (
                 "Code Mode: ask the agent to change code in this worktree.".to_string(),
                 format!(
-                    "It reads files without asking and asks you before every edit, command and \
-                     web fetch. Agent: {}",
+                    "It reads files without asking, but asks you before opening .env and \
+                     Git-ignored files, and before every edit, command and web fetch. Agent: {}",
                     s.app_config.assistant.summary()
                 ),
             )

@@ -28090,6 +28090,61 @@ fn a_permission_card_counts_from_when_it_is_seen_and_a_held_key_answers_nothing(
 }
 
 #[test]
+fn opening_a_file_the_agent_asks_about_is_allowed_once_or_rejected() {
+    use crate::code_mode_ui::{
+        PERMISSION_ALLOW_EDITS_KEY, PERMISSION_ALLOW_ONCE_KEY, PERMISSION_CARD_KEY,
+        PERMISSION_REJECT_KEY,
+    };
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, PermissionKind, PermissionPrompt,
+    };
+    use glintdiff_core::assistant::{AssistantEvent, RunnerUpdate};
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Look around.");
+    let mut rt = polled_window(state);
+    let request = AssistantEvent::PermissionRequested(PermissionPrompt {
+        id: 1,
+        tool_call_id: "call-1".to_string(),
+        kind: PermissionKind::Read,
+        title: "read".to_string(),
+        targets: vec![".env.local".to_string()],
+        session_eligible: false,
+    });
+    rt.update(|s, tx| {
+        s.apply_code_update(RunnerUpdate::Event(request));
+        s.focus_pane(FocusPane::Inspector, tx);
+        s.pending_focus = Some(PERMISSION_CARD_KEY);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    // The card names the file, and offers nothing for the session.
+    let text = drawn_text(&rt);
+    assert!(text.contains("The agent asks: Read"), "{text}");
+    assert!(text.contains(".env.local"), "{text}");
+    assert!(rt.find(PERMISSION_ALLOW_ONCE_KEY).is_some());
+    assert!(rt.find(PERMISSION_REJECT_KEY).is_some());
+    assert!(rt.find(PERMISSION_ALLOW_EDITS_KEY).is_none());
+
+    // `Y` does not answer it; `y` does.
+    rt.update(|s, _| {
+        s.permission_arming.set(PermissionArming::shown_since(
+            1,
+            std::time::Instant::now() - PERMISSION_ARMING,
+        ));
+    });
+    window_key(&mut rt, Key::Text("Y".into()), plain());
+    assert!(rt.state.code_assistant.waiting_permission().is_some());
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert!(rt.state.code_assistant.waiting_permission().is_none());
+}
+
+#[test]
 fn a_permission_request_leaves_the_keyboard_where_it_is_and_is_answered_by_key_and_button() {
     use crate::code_mode_ui::{
         PERMISSION_ALLOW_EDITS_KEY, PERMISSION_CARD_KEY, PERMISSION_REJECT_KEY,

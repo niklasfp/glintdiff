@@ -53,7 +53,7 @@ use crate::config::AcpAssistantConfig;
 use super::agent_process::AgentProcess;
 use super::code_mode::{
     Approval, CODE_SYSTEM_PROMPT, CodeTurn, PermissionBroker, PermissionDecision, PermissionKind,
-    PermissionPrompt, SessionAllowlist, session_covers,
+    PermissionPrompt, SessionAllowlist, is_ordinary_read, read_needs_asking, session_covers,
 };
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::opencode::{self, OwnedAgent};
@@ -822,6 +822,8 @@ struct Announced {
     /// The latest locations the agent reported for the call: what an approval of it names
     /// besides the locations of the request.
     locations: Vec<PathBuf>,
+    /// Every path the agent has named for the call, in a location or in its input.
+    paths: Vec<PathBuf>,
 }
 
 impl AnnouncedTools {
@@ -900,6 +902,7 @@ impl AnnouncedTools {
         if let Some(input) = input {
             call.input = Some(input.clone());
         }
+        note_paths(&mut call.paths, locations, input);
         if let Some(locations) = locations.filter(|locations| !locations.is_empty()) {
             call.locations = locations
                 .iter()
@@ -911,6 +914,11 @@ impl AnnouncedTools {
     /// The latest locations the agent reported for the call with this id.
     fn locations(&self, id: &str) -> Vec<PathBuf> {
         self.get(id).map(|call| call.locations).unwrap_or_default()
+    }
+
+    /// Every path the agent has named for the call with this id.
+    fn paths(&self, id: &str) -> Vec<PathBuf> {
+        self.get(id).map(|call| call.paths).unwrap_or_default()
     }
 
     /// Whether the call with this id was announced as the GlintDiff server's `tool`.
@@ -1101,6 +1109,24 @@ fn edit_targets(locations: &[PathBuf], input: Option<&Value>) -> (Vec<PathBuf>, 
     (paths, plain)
 }
 
+/// Adds to `paths` every path a report of a call names, in its locations or its input.
+fn note_paths(
+    paths: &mut Vec<PathBuf>,
+    locations: Option<&Vec<ToolCallLocation>>,
+    input: Option<&Value>,
+) {
+    let locations: Vec<PathBuf> = locations
+        .into_iter()
+        .flatten()
+        .map(|location| location.path.clone())
+        .collect();
+    for path in edit_targets(&locations, input).0 {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+}
+
 /// What a call acts on, as the permission card lists it.
 fn call_targets(
     kind: PermissionKind,
@@ -1225,9 +1251,10 @@ fn unlisted_code_tool(
 ///
 /// A review tool is allowed ([`is_review_request`]), but only ever once, and only while the call
 /// says it reads (its kind `read`, `search`, `think` or none). A tool Code Mode's rules do not
-/// allow is refused without asking ([`unlisted_code_tool`]). Anything else waits for the
-/// reviewer ([`PermissionBroker`]), with no time limit, unless it is an edit
-/// the reviewer allowed for the session: a call given no kind but `edit`, every path it names
+/// allow is refused without asking ([`unlisted_code_tool`]). A call given no kind but `read` and
+/// no name but `read` that opens an ordinary file of the working tree ([`is_ordinary_read`]) is
+/// allowed, and so is an edit the reviewer allowed for the session. Anything else waits for the
+/// reviewer ([`PermissionBroker`]), with no time limit. The allowance covers a call given no kind but `edit`, every path it names
 /// inside the working tree and none of the files the allowance never covers
 /// ([`session_covers`]), and an input that names nothing else ([`edit_targets`]). An approval
 /// selects the agent's `allow_once` option and never `allow_always`; a request that offers no
@@ -1242,7 +1269,6 @@ async fn code_permission(
 ) -> RequestPermissionOutcome {
     let fields = &request.tool_call.fields;
     let id = request.tool_call.tool_call_id.0.to_string();
-    gate.note_asked(&id);
     let allow_once = option_of(request, &[PermissionOptionKind::AllowOnce]);
     let title = fields
         .title
@@ -1256,6 +1282,7 @@ async fn code_permission(
     let mut kinds = announced.kinds(&id);
     kinds.note(fields.kind);
     let kind = kinds.riskiest();
+    let pkind = permission_kind(kind);
     // A review tool only reads; a call named like one that says it does anything else (a
     // fetch, `other`) is asked like any other call.
     if is_review_request(request, announced) && kinds.only_reads() {
@@ -1269,6 +1296,7 @@ async fn code_permission(
     }
     // Refuses the call without asking: what the reviewer is told, and the answer.
     let refuse = |notice: String| {
+        gate.note_asked(&id, &kinds);
         gate.decide(&id, None);
         let _ = tell.send(Inbound::Decided {
             call: id.clone(),
@@ -1294,7 +1322,6 @@ async fn code_permission(
             "Refused \"{title}\": the agent asked before it had the question."
         ));
     }
-    let pkind = permission_kind(kind);
     let input = fields.raw_input.clone().or_else(|| announced.input(&id));
     let mut locations: Vec<PathBuf> = fields
         .locations
@@ -1307,7 +1334,15 @@ async fn code_permission(
             locations.push(location);
         }
     }
-    let (paths, plain_edit) = edit_targets(&locations, input.as_ref());
+    let (mut paths, plain_edit) = edit_targets(&locations, input.as_ref());
+    if pkind == PermissionKind::Read {
+        // opencode 1 names the file of a read only when it announces the call.
+        for path in announced.paths(&id) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
     let session_eligible = pkind == PermissionKind::Edit
         && kind == Some(ToolKind::Edit)
         && kinds.only(ToolKind::Edit)
@@ -1316,6 +1351,19 @@ async fn code_permission(
     let targets = call_targets(pkind, &gate.workdir, &paths, input.as_ref());
 
     let approval = Approval::new(&gate.workdir, pkind, &paths, &targets);
+    let named_read = announced
+        .tool_names(&id)
+        .iter()
+        .chain(&fields.name)
+        .all(|name| name.eq_ignore_ascii_case("read"));
+    if pkind == PermissionKind::Read
+        && kinds.only(ToolKind::Read)
+        && named_read
+        && is_ordinary_read(&gate.workdir, &paths)
+    {
+        gate.decide(&id, Some(approval));
+        return allow_once;
+    }
     if session_eligible && gate.allowlist.allows(&gate.workdir) {
         gate.decide(&id, Some(approval));
         let _ = tell.send(Inbound::Decided {
@@ -1328,6 +1376,7 @@ async fn code_permission(
         return allow_once;
     }
 
+    gate.note_asked(&id, &kinds);
     let Some((prompt_id, answer)) = gate.broker.register() else {
         return refuse(format!("Refused \"{title}\": nobody is there to allow it."));
     };
@@ -1444,6 +1493,10 @@ impl CodeSession {
 /// `None` when it was refused.
 type Decided = Arc<Mutex<HashMap<String, Option<Approval>>>>;
 
+/// The calls a Code Mode turn was asked about, by the agent's id, with every kind each had been
+/// given by then.
+type Asked = Arc<Mutex<HashMap<String, KindHistory>>>;
+
 /// What a Code Mode turn's connection answers the agent's permission requests with.
 #[derive(Clone)]
 struct CodeGate {
@@ -1455,9 +1508,11 @@ struct CodeGate {
     /// allowed each. A call that needs an approval and completes under an id that was not
     /// allowed stops the turn.
     decided: Decided,
-    /// The agent's ids of the tool calls it asked about in this turn, answered or not. A
-    /// command, a fetch or a call of no known kind that fails under any other id stops the turn.
-    asked: Arc<Mutex<HashSet<String>>>,
+    /// The agent's ids of the tool calls that were refused or shown to the reviewer in this
+    /// turn, answered or not, and as what. A command, a fetch or a call of no known kind that
+    /// fails under any other id, or that was asked about as something else, stops the turn. A
+    /// call GlintDiff allowed by itself is not here: nobody looked at it.
+    asked: Asked,
     /// The question has been sent. A request before that is refused: nothing the reviewer
     /// asked for can need it, and the stages before have time limits.
     prompting: Arc<AtomicBool>,
@@ -1478,16 +1533,33 @@ impl CodeGate {
         }
     }
 
-    /// Notes that the agent asked about the call `id`.
-    fn note_asked(&self, id: &str) {
+    /// Notes that the call `id`, given `kinds` so far, is refused or shown to the reviewer.
+    fn note_asked(&self, id: &str, kinds: &KindHistory) {
         if let Ok(mut asked) = self.asked.lock() {
-            asked.insert(id.to_string());
+            asked.entry(id.to_string()).or_default().extend(kinds);
         }
     }
 
-    /// Whether the agent asked about the call `id`, whatever the answer was or will be.
-    fn was_asked(&self, id: &str) -> bool {
-        self.asked.lock().is_ok_and(|asked| asked.contains(id))
+    /// Whether the call `id` was refused or shown to the reviewer, whatever the answer was or
+    /// will be, when it had already been given the kind `kind` (or any, for `None`).
+    fn was_asked(&self, id: &str, kind: Option<ToolKind>) -> bool {
+        self.asked.lock().is_ok_and(|asked| {
+            asked
+                .get(id)
+                .is_some_and(|kinds| kind.is_none_or(|kind| kinds.has(kind)))
+        })
+    }
+
+    /// Whether the call `id`, a read that has completed, opened only what it was allowed to:
+    /// every path it named is one its approval names or an ordinary one. One that named no path
+    /// needs an approval.
+    fn read_was_allowed(&self, id: &str, paths: &[PathBuf]) -> bool {
+        self.approval(id)
+            .is_some_and(|approval| approval.covers_read(&self.workdir, paths))
+            || !paths.is_empty()
+                && !paths
+                    .iter()
+                    .any(|path| read_needs_asking(&self.workdir, path))
     }
 
     /// What the call `id` was approved for, if it was.
@@ -1813,8 +1885,8 @@ fn run_agent(
         Failure::Unasked(title) if code_mode => {
             return Err(AssistantError::Agent(format!(
                 "`{command_line}` ran \"{title}\" without your approval, so GlintDiff stopped \
-                 it and everything it started. In Code Mode every edit, command and fetch must \
-                 be asked for first."
+                 it and everything it started. In Code Mode every edit, command and fetch, and \
+                 opening an environment file or one Git ignores, must be asked for first."
             )));
         }
         Failure::RanRefused(title) if code_mode => {
@@ -2041,9 +2113,10 @@ fn opencode_permission(agent: &OwnedAgent) -> Value {
 }
 
 /// The permission block of Code Mode's opencode agent: what [`opencode_permission`] allows, and
-/// reading the working tree's files (`read`, `grep`, `glob`). An edit, a shell command (`bash`,
-/// also for opencode 2's `shell`) and a web fetch ask, which reaches GlintDiff as a permission
-/// request the reviewer answers. Anything outside the working tree is denied, and so are
+/// searching the working tree's files (`grep`, `glob`). Opening a file or folder (`read`) asks,
+/// which reaches GlintDiff as a permission request that it answers itself for an ordinary file
+/// ([`is_ordinary_read`]). So do an edit, a shell command (`bash`, also for opencode 2's
+/// `shell`) and a web fetch, whose requests the reviewer answers. Anything outside the working tree is denied, and so are
 /// sub-agents and every other tool, by the rules [`opencode::only_tools_of`] starts with.
 ///
 /// A tool of opencode's that comes under another tool's rule is not reached by a rule for its
@@ -2054,7 +2127,7 @@ fn opencode_permission(agent: &OwnedAgent) -> Value {
 fn opencode_code_permission(agent: &OwnedAgent) -> Value {
     let mut block = opencode_permission(agent);
     for (tool, rule) in [
-        ("read", json!({ "*": "allow", "mcp:*": "deny" })),
+        ("read", json!({ "*": "ask", "mcp:*": "deny" })),
         ("grep", json!("allow")),
         ("glob", json!("allow")),
         ("edit", json!("ask")),
@@ -3123,6 +3196,8 @@ struct ToolState {
     names: Vec<String>,
     /// Every kind the agent has given the call.
     kinds: KindHistory,
+    /// Every path the agent has named for the call, in a location or in its input.
+    paths: Vec<PathBuf>,
     /// Whether the agent has reported the call completed at any point.
     completed: bool,
     /// Whether opencode said it did not run the call because the session's agent has no such
@@ -3143,6 +3218,16 @@ impl ToolState {
         {
             self.names.push(name.to_string());
         }
+    }
+
+    /// Whether the call reads a file, as its kinds or its names say, and is no review tool.
+    fn is_read(&self) -> bool {
+        !self.ours
+            && (self.kinds.has(ToolKind::Read)
+                || self
+                    .names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case("read")))
     }
 
     /// Code Mode: whether opencode said it ran nothing of the call. For a call that can be an
@@ -3393,6 +3478,13 @@ impl StreamState {
                         on_event,
                     );
                 }
+                if let Some(tool) = self.tools.get_mut(&id) {
+                    note_paths(
+                        &mut tool.paths,
+                        Some(&call.locations),
+                        call.raw_input.as_ref(),
+                    );
+                }
                 self.finish_tool(&id, Some(call.status), on_event);
             }
             SessionUpdate::ToolCallUpdate(update) => {
@@ -3467,6 +3559,11 @@ impl StreamState {
                     );
                 }
                 if let Some(tool) = self.tools.get_mut(&id) {
+                    note_paths(
+                        &mut tool.paths,
+                        fields.locations.as_ref(),
+                        fields.raw_input.as_ref(),
+                    );
                     tool.unavailable |= not_available(fields.raw_output.as_ref());
                     if tool.said_ran_nothing.is_none() {
                         tool.said_ran_nothing = ran_nothing(fields.raw_output.as_ref());
@@ -3522,6 +3619,7 @@ impl StreamState {
                 title: title.to_string(),
                 names: name.map(str::to_string).into_iter().collect(),
                 kinds: KindHistory::of(kind),
+                paths: Vec::new(),
                 completed: false,
                 unavailable: false,
                 said_ran_nothing: None,
@@ -3643,12 +3741,13 @@ impl StreamState {
     ///
     /// One that completed ran unasked when it needed an approval ([`needs_code_approval`]) and
     /// has none, and when the agent ever gave it the name of a tool Code Mode does not allow
-    /// ([`is_code_tool`]), whatever it was approved as. One that completed after its request was
-    /// refused or cancelled stops the turn whatever its kind. Every other call that completed is
-    /// left to the rules of the session's agent.
+    /// ([`is_code_tool`]), whatever it was approved as. So did a read of a path that needs asking
+    /// ([`read_needs_asking`]), or of none it named, without an approval of that. One that
+    /// completed after its request was refused or cancelled stops the turn whatever its kind.
+    /// Every other call that completed is left to the rules of the session's agent.
     ///
     /// One that only ever failed is judged only when it needed an approval, and not when
-    /// GlintDiff was asked about it, or when opencode says it ran nothing
+    /// it was refused or the reviewer was asked about it as what it is, or when opencode says it ran nothing
     /// ([`ToolState::ran_nothing`]). Nor is an edit, deletion or move: opencode's edit tool
     /// fails before it asks when, say, the text to replace is not there. Any other call can have
     /// done something before it failed, and opencode does not say, so that stops the turn.
@@ -3665,6 +3764,8 @@ impl StreamState {
                 self.unasked.get_or_insert_with(|| tool.title.clone());
             } else if gate.was_refused(id) {
                 self.ran_refused.get_or_insert_with(|| tool.title.clone());
+            } else if tool.is_read() && !gate.read_was_allowed(id, &tool.paths) {
+                self.unasked.get_or_insert_with(|| tool.title.clone());
             }
             return;
         }
@@ -3675,7 +3776,7 @@ impl StreamState {
             tool.kinds.riskiest(),
             Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move)
         );
-        if !edit && !tool.ran_nothing() && !gate.was_asked(id) {
+        if !edit && !tool.ran_nothing() && !gate.was_asked(id, tool.kinds.riskiest()) {
             self.failed.get_or_insert_with(|| tool.title.clone());
         }
     }
@@ -7574,7 +7675,7 @@ done
         let mut block = json!({
             "*": "deny",
             "task": "deny",
-            "read": { "*": "allow", "mcp:*": "deny" },
+            "read": { "*": "ask", "mcp:*": "deny" },
             "grep": "allow",
             "glob": "allow",
             "edit": "ask",
@@ -7817,7 +7918,7 @@ done
             r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Edit src/lib.rs","kind":"edit","status":"completed"}'"#,
             r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"curl example.com","kind":"fetch","status":"completed"}'"#,
             // Announced as something else, completed as a deletion.
-            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"pending"}'
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"search","status":"pending"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"delete","status":"completed"}'"#,
             // Never announced at all.
             r#"notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-9","kind":"move","status":"completed"}'"#,
@@ -8016,9 +8117,9 @@ done
     #[test]
     fn a_call_is_judged_by_the_riskiest_kind_it_was_reported_with() {
         assert_stopped_as_unasked(
-            "a command called a read before it completes",
+            "a command called a search before it completes",
             r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"make","kind":"execute","status":"pending"}'
-      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"read","status":"completed"}'"#,
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"search","status":"completed"}'"#,
         );
         assert_stopped_as_unasked(
             "a call never announced that completes and says nothing of what it is",
@@ -8130,14 +8231,14 @@ done
     #[test]
     fn a_call_is_judged_again_on_every_report_after_it_has_ended() {
         assert_stopped_as_unasked(
-            "a read that has ended is reported as an edit",
-            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"pending"}'
+            "a search that has ended is reported as an edit",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"search","status":"pending"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"edit"}'"#,
         );
         assert_stopped_as_unasked(
-            "a read that has ended is announced again as a command",
-            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"completed"}'
+            "a search that has ended is announced again as a command",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"search","status":"completed"}'
       notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"make","kind":"execute","status":"completed"}'"#,
         );
         assert_stopped_as_unasked(
@@ -8665,7 +8766,7 @@ done
 
     #[test]
     fn a_call_that_was_refused_and_completes_anyway_stops_the_agent_whatever_its_kind() {
-        for kind in ["read", "search"] {
+        for kind in ["search", "read"] {
             let announced = format!(
                 r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"websearch","kind":"{kind}","status":"pending"}}'"#
             );
@@ -8678,6 +8779,10 @@ done
                     ("after", format!("{announced}\n{ask}\n{completed}")),
                     ("before", format!("{announced}\n{completed}\n{ask}")),
                 ] {
+                    // A read that named no file has then run unasked already.
+                    if kind == "read" && case == "before" {
+                        continue;
+                    }
                     assert_stopped(
                         &format!("{kind} {decision:?}, completes {case} the answer"),
                         &body,
@@ -8744,10 +8849,10 @@ done
                 ),
             );
             assert_stopped_as_unasked(
-                &format!("{kind}, then a read"),
+                &format!("{kind}, then a search"),
                 &format!(
                     r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"websearch","kind":"{kind}","status":"pending"}}'
-      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"read","status":"completed"}}'"#
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"search","status":"completed"}}'"#
                 ),
             );
             // A review tool's call, whatever opencode says of it.
@@ -8790,7 +8895,7 @@ done
             (
                 "a read, in its announcement",
                 format!(
-                    r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1",{unlisted},"title":"Look","kind":"read","status":"completed"}}'"#
+                    r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1",{unlisted},"title":"Look","kind":"search","status":"completed"}}'"#
                 ),
             ),
         ] {
@@ -8851,13 +8956,13 @@ done
             r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"websearch","kind":"other","status":"completed"}'"#,
         );
         assert_stopped_as_unasked(
-            "announced as a read, called other when it ends",
-            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"pending"}'
+            "announced as a search, called other when it ends",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"search","status":"pending"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"other","status":"completed"}'"#,
         );
         assert_stopped_as_unasked(
-            "a read that has ended is called other",
-            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"completed"}'
+            "a search that has ended is called other",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"search","status":"completed"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"other"}'"#,
         );
         assert_stopped_as_unasked(
@@ -9025,6 +9130,498 @@ done
             summary: "glintdiff_get_file_diff".into(),
         }));
         assert!(!server.is_empty());
+    }
+
+    /// How opencode reports a read. Version 1 names the file when it announces the call and
+    /// asks with a bare `read`; version 2 names the tool, and the file in the request too.
+    #[derive(Clone, Copy, Debug)]
+    enum Wire {
+        One,
+        Two,
+    }
+
+    const WIRES: [Wire; 2] = [Wire::One, Wire::Two];
+
+    /// A working tree that is a repository, with a file of each kind a read can open.
+    fn scratch_with_private_files() -> Scratch {
+        let s = scratch();
+        gix::init(&s.workdir).unwrap();
+        for (path, text) in [
+            (".gitignore", "ignored.txt\n"),
+            ("ignored.txt", "text\n"),
+            ("notes.txt", "text\n"),
+            (".env", "KEY=value\n"),
+        ] {
+            std::fs::write(s.workdir.join(path), text).unwrap();
+        }
+        s
+    }
+
+    /// A read of `path` under the id `call-<n>`, announced and asked for as `perm-<n>`, which
+    /// completes when it is allowed and fails when it is not.
+    fn read(s: &Scratch, wire: Wire, n: usize, path: &str) -> String {
+        let announced = announced_read(s, wire, n, path);
+        let full = s.workdir.join(path).display().to_string();
+        let asked = match wire {
+            Wire::One => r#""title":"read","locations":[],"rawInput":{}"#.to_string(),
+            Wire::Two => format!(
+                r#""name":"read","title":"{path}","locations":[{{"path":"{full}"}}],"rawInput":{{"path":"{path}"}}"#
+            ),
+        };
+        let completed = match wire {
+            Wire::One => format!(r#""title":"{path}""#),
+            Wire::Two => format!(r#""locations":[{{"path":"{full}"}}]"#),
+        };
+        format!(
+            r#"{announced}
+      ask perm-{n} '{{"toolCallId":"call-{n}","kind":"read","status":"pending",{asked}}}'
+      case "$answer" in
+        *allow-once*) notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-{n}","status":"completed",{completed}}}' ;;
+        *) notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-{n}","status":"failed"}}' ;;
+      esac"#
+        )
+    }
+
+    /// The announcement of [`read`].
+    fn announced_read(s: &Scratch, wire: Wire, n: usize, path: &str) -> String {
+        let full = s.workdir.join(path).display().to_string();
+        let (name, input) = match wire {
+            Wire::One => ("", format!(r#"{{"filePath":"{full}"}}"#)),
+            Wire::Two => (r#""name":"read","#, format!(r#"{{"path":"{path}"}}"#)),
+        };
+        format!(
+            r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-{n}",{name}"title":"read","kind":"read","status":"pending","locations":[],"rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-{n}","title":"read","kind":"read","status":"in_progress","locations":[{{"path":"{full}"}}],"rawInput":{input}}}'"#
+        )
+    }
+
+    /// Runs `body` as the agent's turn in `s`, its requests answered by `decision`, with edits
+    /// allowed for the session before it when `session` is set.
+    fn run_in(s: &Scratch, body: &str, session: bool, decision: PermissionDecision) -> Run {
+        let script = fake_opencode(s, "{}", "", &format!("{body}{END}"));
+        let turn = turn_in(s);
+        if session {
+            turn.allowlist.allow(&s.workdir);
+        }
+        run_code(
+            s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| Some(decision),
+        )
+    }
+
+    #[test]
+    fn an_ordinary_read_is_allowed_without_asking() {
+        for wire in WIRES {
+            let s = scratch_with_private_files();
+            let body = ["src/lib.rs", "notes.txt", "src", "."]
+                .iter()
+                .enumerate()
+                .map(|(n, path)| read(&s, wire, n, path))
+                .collect::<String>();
+            let run = run_in(&s, &body, false, PermissionDecision::Reject);
+            assert!(run.result.is_ok(), "{wire:?}: {:?}", run.result);
+            for n in 0..4 {
+                assert_eq!(
+                    answer_to(&s, &format!("perm-{n}")),
+                    "allow-once",
+                    "{wire:?}"
+                );
+            }
+            assert!(run.prompts.is_empty(), "{wire:?}: {:?}", run.prompts);
+            assert!(notices(&run.events).is_empty(), "{:?}", run.events);
+        }
+    }
+
+    #[test]
+    fn opening_an_environment_file_or_one_git_ignores_is_the_reviewers_to_allow() {
+        for wire in WIRES {
+            for path in [".env", "ignored.txt", "missing.txt"] {
+                // With edits allowed for the session too: that covers no read.
+                for session in [false, true] {
+                    for decision in [
+                        PermissionDecision::AllowOnce,
+                        PermissionDecision::AllowEditsInRepo,
+                        PermissionDecision::Reject,
+                    ] {
+                        let s = scratch_with_private_files();
+                        let body = read(&s, wire, 1, path);
+                        let run = run_in(&s, &body, session, decision);
+                        let case = format!("{wire:?} {path} {session} {decision:?}");
+                        assert!(run.result.is_ok(), "{case}: {:?}", run.result);
+                        let [prompt] = run.prompts.as_slice() else {
+                            panic!("{case}: {:?}", run.prompts);
+                        };
+                        // The card names the file and offers to allow it once or reject it.
+                        assert_eq!(prompt.kind, PermissionKind::Read, "{case}");
+                        assert_eq!(prompt.targets, [path.to_string()], "{case}");
+                        assert!(!prompt.session_eligible, "{case}");
+                        let answer = match decision {
+                            PermissionDecision::Reject => "reject-once",
+                            _ => "allow-once",
+                        };
+                        assert_eq!(answer_to(&s, "perm-1"), answer, "{case}");
+                    }
+                }
+            }
+        }
+        // Allowing one read once allows no edit for the session.
+        let s = scratch_with_private_files();
+        let script = fake_opencode(&s, "{}", "", &(read(&s, Wire::Two, 1, ".env") + END));
+        let turn = turn_in(&s);
+        run_code(
+            &s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| Some(PermissionDecision::AllowEditsInRepo),
+        )
+        .result
+        .unwrap();
+        assert!(!turn.allowlist.allows(&s.workdir));
+    }
+
+    #[test]
+    fn a_read_that_is_not_plainly_one_of_one_file_is_the_reviewers_to_allow() {
+        let request = |fields: &str| format!(r#"ask perm-1 '{{"toolCallId":"call-1",{fields}}}'"#);
+        let announced = |fields: &str| {
+            format!(
+                r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","status":"pending",{fields}}}'
+      "#
+            )
+        };
+        let plain = r#""title":"read","kind":"read","rawInput":{"path":"src/lib.rs"}"#;
+        // What each case differs from is allowed.
+        let s = scratch_with_private_files();
+        let run = run_in(&s, &request(plain), false, PermissionDecision::Reject);
+        assert!(run.prompts.is_empty());
+        assert_eq!(answer_to(&s, "perm-1"), "allow-once");
+
+        for (case, body) in [
+            (
+                "no path",
+                request(r#""title":"read","kind":"read","locations":[],"rawInput":{}"#),
+            ),
+            (
+                "no path at all",
+                request(r#""title":"src/lib.rs","kind":"read""#),
+            ),
+            (
+                "another path in its location",
+                request(
+                    r#""title":"read","kind":"read","locations":[{"path":"notes.txt"}],"rawInput":{"path":"src/lib.rs"}"#,
+                ),
+            ),
+            (
+                "another path under another key",
+                request(
+                    r#""title":"read","kind":"read","rawInput":{"path":"src/lib.rs","filePath":"notes.txt"}"#,
+                ),
+            ),
+            (
+                "another path when it was announced",
+                announced(r#""title":"read","kind":"read","rawInput":{"path":"notes.txt"}"#)
+                    + &request(plain),
+            ),
+            (
+                "another path in an earlier location",
+                announced(r#""title":"read","kind":"read","locations":[{"path":"notes.txt"}]"#)
+                    + &announced(
+                        r#""title":"read","kind":"read","locations":[{"path":"src/lib.rs"}]"#,
+                    )
+                    + &request(plain),
+            ),
+            (
+                "two locations",
+                request(
+                    r#""title":"read","kind":"read","locations":[{"path":"src/lib.rs"},{"path":"notes.txt"}]"#,
+                ),
+            ),
+            (
+                "no kind",
+                request(r#""title":"read","rawInput":{"path":"src/lib.rs"}"#),
+            ),
+            (
+                "another kind",
+                request(r#""title":"read","kind":"search","rawInput":{"path":"src/lib.rs"}"#),
+            ),
+            (
+                "announced as another kind",
+                announced(r#""title":"read","kind":"search""#) + &request(plain),
+            ),
+            (
+                "announced as a read, asked as another kind",
+                announced(r#""title":"read","kind":"read","rawInput":{"path":"src/lib.rs"}"#)
+                    + &request(
+                        r#""title":"read","kind":"search","rawInput":{"path":"src/lib.rs"}"#,
+                    ),
+            ),
+            (
+                "announced as a read, then as a thought",
+                announced(r#""title":"read","kind":"read","rawInput":{"path":"src/lib.rs"}"#)
+                    + &announced(r#""title":"read","kind":"think""#)
+                    + &request(plain),
+            ),
+            (
+                "another tool's name",
+                request(
+                    r#""name":"grep","title":"read","kind":"read","rawInput":{"path":"src/lib.rs"}"#,
+                ),
+            ),
+            (
+                "announced under another tool's name",
+                announced(r#""name":"grep","title":"read","kind":"read""#) + &request(plain),
+            ),
+            (
+                "outside the working tree",
+                request(r#""title":"read","kind":"read","rawInput":{"path":"/etc/hosts"}"#),
+            ),
+        ] {
+            for session in [false, true] {
+                let s = scratch_with_private_files();
+                let run = run_in(&s, &body, session, PermissionDecision::Reject);
+                assert!(run.result.is_ok(), "{case}: {:?}", run.result);
+                assert_eq!(run.prompts.len(), 1, "{case}");
+                assert!(!run.prompts[0].session_eligible, "{case}");
+                assert_eq!(answer_to(&s, "perm-1"), "reject-once", "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_that_waits_is_cancelled_by_a_stop_and_refused_before_the_question() {
+        let s = scratch_with_private_files();
+        let script = fake_opencode(&s, "{}", "", &read(&s, Wire::Two, 1, ".env"));
+        let cancel = AtomicBool::new(false);
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &cancel,
+            |_, _, cancel| {
+                cancel.store(true, Ordering::Relaxed);
+                None
+            },
+        );
+        assert!(
+            matches!(run.result, Err(AssistantError::Cancelled)),
+            "{:?}",
+            run.result
+        );
+        assert_eq!(answer_to(&s, "perm-1"), "cancelled");
+
+        // Also one GlintDiff allows by itself once it has sent the question.
+        for path in [".env", "src/lib.rs"] {
+            let s = scratch_with_private_files();
+            let script = fake_opencode(&s, "{}", &read(&s, Wire::Two, 1, path), END);
+            let run = run_code(
+                &s,
+                &script,
+                &turn_in(&s),
+                &mut None,
+                Timeouts::default(),
+                &AtomicBool::new(false),
+                |_, _, _| Some(PermissionDecision::AllowOnce),
+            );
+            assert!(run.result.is_ok(), "{path}: {:?}", run.result);
+            assert!(run.prompts.is_empty(), "{path}");
+            assert_eq!(answer_to(&s, "perm-1"), "reject-once", "{path}");
+        }
+    }
+
+    /// As [`assert_stopped`], in [`scratch_with_private_files`]. `body` gets its scratch
+    /// directory.
+    fn assert_read_stopped(
+        case: &str,
+        body: impl Fn(&Scratch) -> String,
+        says: &str,
+        decision: PermissionDecision,
+    ) {
+        let s = scratch_with_private_files();
+        let body = body(&s) + "\n      sleep 30";
+        let started = Instant::now();
+        let run = run_in(&s, &body, false, decision);
+        let Err(AssistantError::Agent(message)) = run.result else {
+            panic!("{case}: {:?}", run.result);
+        };
+        assert!(message.contains(says), "{case}: {message}");
+        assert!(started.elapsed() < Duration::from_secs(20), "{case}");
+    }
+
+    const UNAPPROVED: &str = "without your approval";
+
+    #[test]
+    fn an_answer_glintdiff_gives_by_itself_approves_nothing_but_that_read() {
+        for wire in WIRES {
+            for (case, report) in [
+                ("an edit", r#""kind":"edit","status":"in_progress""#),
+                ("a command", r#""kind":"execute","status":"in_progress""#),
+                ("a fetch", r#""kind":"fetch","status":"in_progress""#),
+                ("a deletion", r#""kind":"delete","status":"in_progress""#),
+                ("a search", r#""kind":"search","status":"in_progress""#),
+                ("another tool", r#""kind":"other","status":"in_progress""#),
+                (
+                    "a command that fails",
+                    r#""kind":"execute","status":"failed""#,
+                ),
+                (
+                    "a read of another file",
+                    r#""status":"in_progress","locations":[{"path":"notes.txt"}]"#,
+                ),
+                (
+                    "a read of an environment file",
+                    r#""status":"completed","locations":[{"path":".env"}]"#,
+                ),
+            ] {
+                // Of a file nobody was asked about, and of one the reviewer allowed.
+                for path in ["src/lib.rs", "ignored.txt"] {
+                    let asked = |s: &Scratch| {
+                        let ask = read(s, wire, 1, path);
+                        let (ask, _) = ask.split_once("\n      case ").unwrap();
+                        format!(
+                            r#"{ask}
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1",{report}}}'"#
+                        )
+                    };
+                    assert_read_stopped(
+                        &format!("{wire:?} {path}, then {case}"),
+                        asked,
+                        UNAPPROVED,
+                        PermissionDecision::AllowOnce,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_call_passes_for_asked_about_only_as_what_the_reviewer_saw() {
+        // A review tool's call, which GlintDiff allowed by itself, that fails as a command.
+        assert_read_stopped(
+            "a review tool",
+            |_| {
+                r#"notify "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"${SERVER}_get_hunk\",\"kind\":\"read\",\"status\":\"pending\"}"
+      ask perm-1 "{\"toolCallId\":\"call-1\",\"title\":\"${SERVER}_get_hunk\",\"kind\":\"read\"}"
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"make","kind":"execute","status":"failed"}'"#
+                    .to_string()
+            },
+            "tried to run \"make\"",
+            PermissionDecision::AllowOnce,
+        );
+        // A read the reviewer rejected that fails as a command.
+        for wire in WIRES {
+            assert_read_stopped(
+                "a rejected read",
+                |s| {
+                    let ask = read(s, wire, 1, ".env");
+                    let (ask, _) = ask.split_once("\n      case ").unwrap();
+                    format!(
+                        r#"{ask}
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"make","kind":"execute","status":"failed"}}'"#
+                    )
+                },
+                "tried to run \"make\"",
+                PermissionDecision::Reject,
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_of_what_needs_asking_that_ran_without_approval_stops_the_agent() {
+        let completed = r#"
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'"#;
+        for wire in WIRES {
+            for path in [".env", "ignored.txt", "missing.txt", "/etc/hosts"] {
+                assert_read_stopped(
+                    &format!("{wire:?} {path}, never asked about"),
+                    |s| announced_read(s, wire, 1, path) + completed,
+                    UNAPPROVED,
+                    PermissionDecision::AllowOnce,
+                );
+            }
+            assert_read_stopped(
+                &format!("{wire:?}, refused"),
+                |s| {
+                    let ask = read(s, wire, 1, ".env");
+                    let (ask, _) = ask.split_once("\n      case ").unwrap();
+                    format!("{ask}{completed}")
+                },
+                "after it was refused",
+                PermissionDecision::Reject,
+            );
+        }
+        for (case, fields) in [
+            ("no path", r#""title":"read","kind":"read""#),
+            (
+                "named read and called a search",
+                r#""name":"read","title":"read","kind":"search","rawInput":{"path":".env"}"#,
+            ),
+            (
+                "one of two paths",
+                r#""title":"read","kind":"read","locations":[{"path":"src/lib.rs"},{"path":".env"}]"#,
+            ),
+        ] {
+            assert_read_stopped(
+                case,
+                |_| {
+                    format!(
+                        r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","status":"completed",{fields}}}'"#
+                    )
+                },
+                UNAPPROVED,
+                PermissionDecision::AllowOnce,
+            );
+        }
+        // An edit that was approved and then reads a file that needs asking: its approval is
+        // not one of that read.
+        assert_read_stopped(
+            "an approved edit that reads",
+            |_| {
+                r#"ask perm-1 '{"toolCallId":"call-1","title":"Edit ignored.txt","kind":"edit","rawInput":{"filePath":"ignored.txt","content":"x"}}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"read","status":"completed","rawInput":{"path":"ignored.txt"}}'"#
+                    .to_string()
+            },
+            UNAPPROVED,
+            PermissionDecision::AllowOnce,
+        );
+        // An ordinary file opened unasked goes on, also when only an update named it.
+        for wire in WIRES {
+            let s = scratch_with_private_files();
+            let body = announced_read(&s, wire, 1, "notes.txt") + completed;
+            let run = run_in(&s, &body, false, PermissionDecision::Reject);
+            assert!(run.result.is_ok(), "{wire:?}: {:?}", run.result);
+        }
+        // An ordinary file opened unasked, a search and a review tool go on.
+        for (case, fields) in [
+            (
+                "an ordinary file",
+                r#""title":"read","kind":"read","rawInput":{"path":"src/lib.rs"}"#,
+            ),
+            (
+                "a search",
+                r#""name":"grep","title":"grep","kind":"search","rawInput":{"path":".env"}"#,
+            ),
+        ] {
+            let s = scratch_with_private_files();
+            let body = format!(
+                r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","status":"completed",{fields}}}'"#
+            );
+            let run = run_in(&s, &body, false, PermissionDecision::Reject);
+            assert!(run.result.is_ok(), "{case}: {:?}", run.result);
+        }
+        let s = scratch_with_private_files();
+        let body = r#"notify "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"${SERVER}_get_file_diff\",\"kind\":\"read\",\"status\":\"completed\",\"rawInput\":{\"path\":\".env\"}}""#;
+        let run = run_in(&s, body, false, PermissionDecision::Reject);
+        assert!(run.result.is_ok(), "{:?}", run.result);
     }
 
     #[test]
@@ -9426,7 +10023,7 @@ done
             ("bash", "ask"),
             ("edit", "ask"),
             ("webfetch", "ask"),
-            ("read", "allow"),
+            ("read", "ask"),
             ("grep", "allow"),
             ("glob", "allow"),
             (review_tool.as_str(), "allow"),
@@ -9671,7 +10268,7 @@ done
         for tool in ["websearch", "mytool_x", "codesearch", "task"] {
             assert_eq!(decides(tool), Some("deny"), "{tool} in {rules:?}");
         }
-        assert_eq!(decides("read"), Some("allow"), "{rules:?}");
+        assert_eq!(decides("read"), Some("ask"), "{rules:?}");
         assert_eq!(
             decides_on("read", "mcp:notes:note://today"),
             Some("deny"),
@@ -9740,6 +10337,8 @@ done
     struct StandInModel {
         address: std::net::SocketAddr,
         offered: Arc<Mutex<Vec<String>>>,
+        /// Everything it was sent.
+        told: Arc<Mutex<String>>,
     }
 
     impl StandInModel {
@@ -9748,8 +10347,11 @@ done
             let model = Self {
                 address: listener.local_addr().unwrap(),
                 offered: Arc::default(),
+                told: Arc::default(),
             };
             let offered = Arc::clone(&model.offered);
+            let told = Arc::clone(&model.told);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let turn = Arc::new(ScriptedCalls::default());
             let script = Arc::new(script);
             // Ends with the test's process.
@@ -9757,8 +10359,9 @@ done
                 for stream in listener.incoming().flatten() {
                     let (offered, turn, script) =
                         (Arc::clone(&offered), Arc::clone(&turn), Arc::clone(&script));
+                    let (told, calls) = (Arc::clone(&told), Arc::clone(&calls));
                     thread::spawn(move || {
-                        Self::answer(stream, &offered, &turn, &*script);
+                        Self::answer(stream, &offered, &told, &turn, &calls, &*script);
                     });
                 }
             });
@@ -9768,7 +10371,9 @@ done
         fn answer(
             mut stream: std::net::TcpStream,
             offered: &Mutex<Vec<String>>,
+            told: &Mutex<String>,
             turn: &ScriptedCalls,
+            calls: &std::sync::atomic::AtomicUsize,
             script: &dyn Fn(&[String]) -> Vec<ScriptedCall>,
         ) -> Option<()> {
             use std::io::{BufRead, Read};
@@ -9787,6 +10392,9 @@ done
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).ok()?;
+            told.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&body));
             let body: Value = serde_json::from_slice(&body).unwrap_or_default();
             let tools: Vec<String> = body["tools"]
                 .as_array()
@@ -9813,7 +10421,7 @@ done
                 Some((tool, arguments)) => (
                     json!({ "role": "assistant", "tool_calls": [{
                         "index": 0,
-                        "id": format!("call-{tool}"),
+                        "id": format!("call-{}-{tool}", calls.fetch_add(1, Ordering::Relaxed)),
                         "type": "function",
                         "function": { "name": tool, "arguments": arguments.to_string() },
                     }] }),
@@ -9865,8 +10473,55 @@ done
         }
     }
 
-    fn installed_opencode_takes_a_turn(program: &Path, model_name: &str) {
-        let s = scratch();
+    /// What came of a turn of an installed opencode.
+    struct InstalledTurn {
+        result: Result<TurnSummary, AssistantError>,
+        events: Vec<AssistantEvent>,
+        /// The tools it offered the model.
+        offered: Vec<String>,
+        /// Everything it sent the model.
+        told: String,
+    }
+
+    impl InstalledTurn {
+        /// Whether the first call of a tool whose name ends with `tool` failed, once it ended.
+        fn ended(&self, tool: &str) -> Option<bool> {
+            self.events.iter().find_map(|event| match event {
+                AssistantEvent::ToolCallFinished { id, is_error }
+                    if id
+                        .strip_prefix("call-")
+                        .and_then(|id| id.split_once('-'))
+                        .is_some_and(|(_, name)| name.ends_with(tool)) =>
+                {
+                    Some(*is_error)
+                }
+                _ => None,
+            })
+        }
+
+        /// The requests shown to the reviewer.
+        fn cards(&self) -> Vec<&PermissionPrompt> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    AssistantEvent::PermissionRequested(prompt) => Some(prompt),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// A Code Mode turn of `program`, an installed opencode, in `s`, whose stand-in model makes
+    /// `script`'s calls. Its requests are answered by `decision`, with edits allowed for the
+    /// session before it when `session` is set.
+    fn installed_turn(
+        program: &Path,
+        model_name: &str,
+        s: &Scratch,
+        session: bool,
+        decision: PermissionDecision,
+        script: impl Fn(&[String]) -> Vec<ScriptedCall> + Send + Sync + 'static,
+    ) -> InstalledTurn {
         let bin = s.root.join("bin");
         let home = s.root.join("home");
         std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
@@ -9908,44 +10563,7 @@ done
             s.root.join("reviewers-server.txt").display().to_string(),
         ];
 
-        let file = s.workdir.join("src/lib.rs");
-        let directory = s.workdir.clone();
-        let model = StandInModel::start(move |offered| {
-            let mut calls = vec![
-                (
-                    "read".to_string(),
-                    json!({ "filePath": file, "path": file }),
-                ),
-                ("grep".to_string(), json!({ "pattern": "fn" })),
-                ("glob".to_string(), json!({ "pattern": "**/*.rs" })),
-            ];
-            // A review tool of the launch's server, and a tool of the reviewer's.
-            calls.extend(
-                offered
-                    .iter()
-                    .find(|tool| tool.starts_with("glintdiff-") && tool.ends_with("_get_hunk"))
-                    .map(|tool| (tool.clone(), json!({}))),
-            );
-            calls.push(("glintdiff_exec".to_string(), json!({})));
-            // opencode 2 ends its turn after a refusal, so what asks comes last.
-            calls.extend(
-                OFFERED_IN_VAIN
-                    .into_iter()
-                    .filter(|tool| offered.iter().any(|known| known == tool))
-                    .map(|tool| {
-                        let arguments = match tool {
-                            "read_mcp_resource" => {
-                                json!({ "server": "glintdiff", "uri": "note://today" })
-                            }
-                            "opencode_worktree_remove" => json!({ "directory": directory }),
-                            _ => json!({}),
-                        };
-                        (tool.to_string(), arguments)
-                    }),
-            );
-            calls
-        });
-
+        let model = StandInModel::start(script);
         std::fs::write(
             home.join(".config/opencode/opencode.json"),
             json!({
@@ -10012,7 +10630,10 @@ done
             model: None,
         };
 
-        let turn = turn_in(&s);
+        let turn = turn_in(s);
+        if session {
+            turn.allowlist.allow(&s.workdir);
+        }
         let cancel = AtomicBool::new(false);
         let (ended, waits) = std_mpsc::channel::<()>();
         let mut events = Vec::new();
@@ -10035,7 +10656,7 @@ done
                 cancel,
                 &mut |event| {
                     if let AssistantEvent::PermissionRequested(prompt) = &event {
-                        turn.broker.respond(prompt.id, PermissionDecision::Reject);
+                        turn.broker.respond(prompt.id, decision);
                     }
                     events.push(event);
                 },
@@ -10046,12 +10667,81 @@ done
             result
         });
         let offered = model.offered.lock().unwrap().clone();
+        let told = model.told.lock().unwrap().clone();
+        InstalledTurn {
+            result,
+            events,
+            offered,
+            told,
+        }
+    }
+
+    fn installed_opencode_takes_a_turn(program: &Path, model_name: &str) {
+        let s = scratch();
+        let file = s.workdir.join("src/lib.rs");
+        let directory = s.workdir.clone();
+        let script = move |offered: &[String]| {
+            let mut calls = vec![
+                (
+                    "read".to_string(),
+                    json!({ "filePath": file, "path": file }),
+                ),
+                ("grep".to_string(), json!({ "pattern": "fn" })),
+                ("glob".to_string(), json!({ "pattern": "**/*.rs" })),
+            ];
+            // A review tool of the launch's server, and a tool of the reviewer's.
+            calls.extend(
+                offered
+                    .iter()
+                    .find(|tool| tool.starts_with("glintdiff-") && tool.ends_with("_get_hunk"))
+                    .map(|tool| (tool.clone(), json!({}))),
+            );
+            // Tools it does not have, one of them opencode's own for subagents.
+            for tool in ["glintdiff_exec", "task", "subagent"] {
+                calls.push((
+                    tool.to_string(),
+                    json!({ "prompt": "Look", "description": "Look" }),
+                ));
+            }
+            // opencode 2 ends its turn after a refusal, so what asks comes last.
+            calls.extend(
+                OFFERED_IN_VAIN
+                    .into_iter()
+                    .filter(|tool| offered.iter().any(|known| known == tool))
+                    .map(|tool| {
+                        let arguments = match tool {
+                            "read_mcp_resource" => {
+                                json!({ "server": "glintdiff", "uri": "note://today" })
+                            }
+                            "opencode_worktree_remove" => json!({ "directory": directory }),
+                            _ => json!({}),
+                        };
+                        (tool.to_string(), arguments)
+                    }),
+            );
+            calls
+        };
+        let turn = installed_turn(
+            program,
+            model_name,
+            &s,
+            false,
+            PermissionDecision::Reject,
+            script,
+        );
+        let InstalledTurn {
+            result,
+            events,
+            offered,
+            ..
+        } = &turn;
         eprintln!("{} offers {model_name}: {offered:?}", program.display());
 
         // Reading and the review tools did not stop the turn.
         assert!(result.is_ok(), "{result:?}\n{events:?}");
 
         // What it offers.
+        let review_tools: Vec<&str> = review_tool_specs().into_iter().map(|t| t.name).collect();
         let is_review_tool = |tool: &str| {
             review_tools.iter().any(|name| {
                 tool.strip_suffix(name)
@@ -10059,7 +10749,7 @@ done
                     .is_some_and(|random| random.len() == 16)
             })
         };
-        for tool in &offered {
+        for tool in offered {
             assert!(
                 CODE_TOOLS.contains(&tool.as_str())
                     || is_review_tool(tool)
@@ -10085,43 +10775,114 @@ done
         }
 
         // What ran.
-        let ended = |call: &str| {
-            events.iter().find_map(|event| match event {
-                AssistantEvent::ToolCallFinished { id, is_error }
-                    if id
-                        .strip_prefix("call-")
-                        .is_some_and(|tool| tool.ends_with(call)) =>
-                {
-                    Some(*is_error)
-                }
-                _ => None,
-            })
-        };
+        let ended = |tool: &str| turn.ended(tool);
         for tool in ["read", "grep", "glob", "_get_hunk"] {
             assert_eq!(ended(tool), Some(false), "{tool}: {events:?}");
         }
         // Nothing else did, and the reviewer got no card for it.
-        for tool in OFFERED_IN_VAIN.into_iter().chain(["glintdiff_exec"]) {
-            if has(&[tool]) || tool == "glintdiff_exec" {
+        const DENIED: [&str; 3] = ["glintdiff_exec", "task", "subagent"];
+        for tool in OFFERED_IN_VAIN.into_iter().chain(DENIED) {
+            if has(&[tool]) || DENIED.contains(&tool) {
                 assert_eq!(ended(tool), Some(true), "{tool}: {events:?}");
             }
         }
-        let cards = events
-            .iter()
-            .filter(|event| matches!(event, AssistantEvent::PermissionRequested(_)));
-        assert_eq!(cards.count(), 0, "{events:?}");
-        let refused = notices(&events)
+        assert!(turn.cards().is_empty(), "{events:?}");
+        let refused = notices(events)
             .into_iter()
             .filter(|line| line.starts_with("Refused \"opencode_worktree_remove\": "))
             .count();
         assert_eq!(refused, usize::from(has(&["opencode_worktree_remove"])));
         assert!(s.workdir.join("src/lib.rs").is_file());
-        assert!(!home.join(".cache/opencode/bin/rg").exists(), "downloaded");
+        let downloaded = s.root.join("home/.cache/opencode/bin/rg");
+        assert!(!downloaded.exists(), "downloaded");
         // The reviewer's server was started, and nothing of it was called or read.
         let asked = recorded(&s, "reviewers-server.txt");
         assert!(asked.contains("tools/list"), "{asked}");
         assert!(!asked.contains("tools/call"), "{asked}");
         assert!(!asked.contains("resources/read"), "{asked}");
+    }
+
+    /// opencode itself, if it is installed: opening an ordinary file needs no card, and neither
+    /// does an edit the reviewer allowed for the session where opencode says what it is in the
+    /// request; opening an environment file or one Git ignores does, and what the reviewer
+    /// rejects is not read.
+    #[test]
+    fn an_installed_opencode_asks_before_it_opens_what_is_private() {
+        let Some(program) = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("opencode"))
+                .find(|candidate| candidate.is_file())
+        }) else {
+            eprintln!("skipped: opencode is not installed on PATH");
+            return;
+        };
+        let call = |tool: &str, s: &Scratch, path: &str, more: Value| {
+            let mut arguments =
+                json!({ "filePath": s.workdir.join(path), "path": s.workdir.join(path) });
+            for (key, value) in more.as_object().unwrap() {
+                arguments[key] = value.clone();
+            }
+            (tool.to_string(), arguments)
+        };
+        let private = |s: &Scratch| {
+            std::fs::write(s.workdir.join(".gitignore"), "ignored.txt\n").unwrap();
+            for path in [".env", "ignored.txt"] {
+                std::fs::write(s.workdir.join(path), "stand-in-secret\n").unwrap();
+            }
+        };
+
+        let s = scratch();
+        private(&s);
+        let calls = vec![
+            call("read", &s, "src/lib.rs", json!({})),
+            call("read", &s, "src", json!({})),
+            call(
+                "edit",
+                &s,
+                "src/lib.rs",
+                json!({ "oldString": "fn a() {}", "newString": "fn b() {}" }),
+            ),
+        ];
+        let turn = installed_turn(
+            &program,
+            "m",
+            &s,
+            true,
+            PermissionDecision::AllowOnce,
+            move |_| calls.clone(),
+        );
+        assert!(turn.result.is_ok(), "{:?}\n{:?}", turn.result, turn.events);
+        assert_eq!(turn.ended("read"), Some(false), "{:?}", turn.events);
+        assert_eq!(turn.ended("edit"), Some(false), "{:?}", turn.events);
+        assert_eq!(recorded(&s, "tree/src/lib.rs"), "fn b() {}");
+        // opencode 1 asks for an edit without its input, which the allowance does not cover.
+        let version_two = turn.offered.iter().any(|tool| tool == "shell");
+        let cards: Vec<_> = turn.cards().iter().map(|card| card.kind).collect();
+        let expected = match version_two {
+            true => Vec::new(),
+            false => vec![PermissionKind::Edit],
+        };
+        assert_eq!(cards, expected, "{:?}", turn.events);
+
+        for path in [".env", "ignored.txt"] {
+            for decision in [PermissionDecision::Reject, PermissionDecision::AllowOnce] {
+                let s = scratch();
+                private(&s);
+                let calls = vec![call("read", &s, path, json!({}))];
+                let turn =
+                    installed_turn(&program, "m", &s, true, decision, move |_| calls.clone());
+                let case = format!("{path} {decision:?}: {:?}", turn.events);
+                assert!(turn.result.is_ok(), "{:?} {case}", turn.result);
+                let cards = turn.cards();
+                assert_eq!(cards.len(), 1, "{case}");
+                assert_eq!(cards[0].kind, PermissionKind::Read, "{case}");
+                assert_eq!(cards[0].targets, [path.to_string()], "{case}");
+                assert!(!cards[0].session_eligible, "{case}");
+                let allowed = decision.allows();
+                assert_eq!(turn.ended("read"), Some(!allowed), "{case}");
+                assert_eq!(turn.told.contains("stand-in-secret"), allowed, "{case}");
+            }
+        }
     }
 
     #[test]

@@ -60,6 +60,13 @@ impl KindHistory {
         }
     }
 
+    /// Adds every kind of `other`.
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for kind in &other.kinds {
+            self.note(Some(*kind));
+        }
+    }
+
     /// The riskiest kind the call has been given, or `None` while it has been given none.
     pub(crate) fn risk(&self) -> Option<ToolRisk> {
         self.kinds.iter().map(|kind| ToolRisk::of(*kind)).max()

@@ -247,7 +247,7 @@ fn empty_state(model: &AppModel, width: usize) -> Vec<Line<'static>> {
             Style::default().fg(t.warn),
         );
         push(
-            "It reads files without asking and asks you before every edit, command and web fetch. Press A to ask, ga to go back to Ask.",
+            "It reads files without asking, but asks you before opening .env and Git-ignored files, and before every edit, command and web fetch. Press A to ask, ga to go back to Ask.",
             Style::default().fg(t.muted),
         );
         push(
@@ -533,7 +533,7 @@ fn render_code_prompt(model: &AppModel, frame: &mut Frame<'_>, popup: Rect, inpu
         ]),
         Line::raw(""),
         Line::styled(
-            " The agent runs in this worktree and reads its files without asking. Every edit, command and web fetch waits for your answer in the AI tab.",
+            " The agent runs in this worktree and reads its files without asking. Opening a .env or Git-ignored file, and every edit, command and web fetch, waits for your answer in the AI tab.",
             Style::default().fg(t.warn),
         ),
     ];

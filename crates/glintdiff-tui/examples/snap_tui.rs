@@ -135,6 +135,8 @@ const SCENES: &[&str] = &[
     "repo-view-preview",
     "repo-code-mode",
     "repo-permission-prompt",
+    "repo-permission-read",
+    "repo-code-mode-trust",
     "worktrees",
     "worktrees-confirm",
     "repo-commits",
@@ -627,7 +629,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             model.status_message = None;
         }
-        "repo-code-mode" | "repo-permission-prompt" => {
+        "repo-code-mode-trust" => {
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+            model.config.assistant.acp.command = "opencode acp".to_string();
+            model.config.assistant.allow_code_mode = true;
+            model.enter_workspace_view(WorkspaceView::Repo);
+            model.nav_scope = NavScope::AllFiles;
+            model.repo_files = ws.list_repo_files()?;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            model.inspector_tab = glintdiff_core::workspace_view::InspectorTab::Assistant;
+            model.overlay = glintdiff_tui::state::Overlay::CodeModeTrust {
+                workdir: "/work/demo".into(),
+            };
+        }
+        "repo-code-mode" | "repo-permission-prompt" | "repo-permission-read" => {
             // Code Mode in Repo View's AI tab with a canned turn: nothing is started, no
             // trust is recorded, and no agent is asked.
             use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
@@ -664,6 +680,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 targets,
                 session_eligible: true,
             };
+            // The file an agent asks before opening.
+            let open = PermissionPrompt {
+                kind: PermissionKind::Read,
+                session_eligible: false,
+                ..edit(1, "read".to_string(), vec![".env.local".to_string()])
+            };
             let mut events = vec![
                 AssistantEvent::ToolCallStarted {
                     id: "r1".into(),
@@ -677,11 +699,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 AssistantEvent::TextDelta(format!(
                     "I will change `add` in {path} to return a `Result`."
                 )),
-                AssistantEvent::PermissionRequested(edit(
-                    1,
-                    format!("Edit {path}"),
-                    vec![path.clone()],
-                )),
+                AssistantEvent::PermissionRequested(if scene == "repo-permission-read" {
+                    open
+                } else {
+                    edit(1, format!("Edit {path}"), vec![path.clone()])
+                }),
             ];
             if scene == "repo-code-mode" {
                 events.push(AssistantEvent::PermissionResolved {

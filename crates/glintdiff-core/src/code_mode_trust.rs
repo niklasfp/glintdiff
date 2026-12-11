@@ -179,13 +179,17 @@ impl CodeModeTrust {
 pub fn trust_question(workdir: &Path) -> Vec<String> {
     vec![
         format!("Start opencode in Code Mode in {}?", workdir.display()),
-        "The agent runs in this worktree and can read its files without asking.".to_string(),
+        "The agent runs in this worktree and can read its files without asking, but it asks \
+         before opening .env files and files Git ignores. A search, or a command you allow, can \
+         still show what is in them."
+            .to_string(),
         "It asks you before every file edit, command and web fetch. GlintDiff knows what a call \
          does only from what the agent reports."
             .to_string(),
         "The repository's own opencode configuration, plugins, MCP servers and instruction \
-         files are not loaded, and opencode's language servers and formatters are off. The \
-         agent may still read a file such as AGENTS.md."
+         files are not loaded when it starts, and opencode's language servers and formatters \
+         are off. The agent may still read a file such as AGENTS.md, and opencode loads the one \
+         in a subfolder when the agent opens a file there."
             .to_string(),
         "Your own opencode configuration still applies: the MCP servers it names start with \
          the agent, without asking, and so do its plugins with an opencode that cannot leave \
@@ -290,7 +294,9 @@ mod tests {
     fn the_question_says_what_starting_the_agent_permits() {
         let lines = trust_question(Path::new("/work/repo")).join(" ");
         assert!(lines.contains("/work/repo"));
-        assert!(lines.contains("read its files without asking"));
+        assert!(lines.contains("read its files without asking, but it asks before opening .env"));
+        assert!(lines.contains("files Git ignores"));
+        assert!(lines.contains("A search, or a command you allow, can still show"));
         assert!(lines.contains("asks you before every file edit, command and web fetch"));
         assert!(lines.contains("only from what the agent reports"));
         assert!(lines.contains(

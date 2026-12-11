@@ -6663,8 +6663,17 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("repo-branches", |s| repo_branches_scene(s, false)),
     ("repo-browse-ref", |s| repo_branches_scene(s, true)),
-    ("repo-code-mode", |s| code_mode_scene(s, false)),
-    ("repo-permission-prompt", |s| code_mode_scene(s, true)),
+    ("repo-code-mode", |s| code_mode_scene(s, false, false)),
+    ("repo-permission-prompt", |s| {
+        code_mode_scene(s, true, false)
+    }),
+    ("repo-permission-read", |s| code_mode_scene(s, true, true)),
+    ("repo-code-mode-trust", |s| {
+        repo_view_scene(s, false);
+        allow_code_mode(s);
+        s.code_trust = Some(PathBuf::from("/work/demo"));
+        s.status_message = None;
+    }),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
     // the file it shows and names the one it waits for. Last, because the state is held: the
     // scenes above expect a pane that shows the selected file.
@@ -7122,21 +7131,27 @@ fn finished_search(mut search: SearchView) -> SearchView {
     search
 }
 
+/// The settings Code Mode is offered with, and the `AI` tab, for a scene.
+fn allow_code_mode(s: &mut AppState) {
+    s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+    s.app_config.assistant.acp.command = "opencode acp".to_string();
+    s.app_config.assistant.allow_code_mode = true;
+    s.focus = FocusPane::Inspector;
+    s.inspector_tab = InspectorTab::Assistant;
+}
+
 /// Code Mode in Repo View's `AI` tab with a canned turn: nothing is started, no trust is read
-/// or recorded, and no agent is asked. `waiting` leaves the agent's request on screen.
-fn code_mode_scene(s: &mut AppState, waiting: bool) {
+/// or recorded, and no agent is asked. `waiting` leaves the agent's request on screen, which is
+/// one to open a file the agent asks about with `read`, else an edit.
+fn code_mode_scene(s: &mut AppState, waiting: bool, read: bool) {
     use glintdiff_core::assistant::AssistantEvent;
     use glintdiff_core::assistant::code_mode::{
         PermissionDecision, PermissionKind, PermissionPrompt,
     };
     repo_view_scene(s, false);
-    s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
-    s.app_config.assistant.acp.command = "opencode acp".to_string();
-    s.app_config.assistant.allow_code_mode = true;
+    allow_code_mode(s);
     s.enter_code_mode();
     s.status_message = None;
-    s.focus = FocusPane::Inspector;
-    s.inspector_tab = InspectorTab::Assistant;
     s.code_assistant = AssistantChat::default();
     let path = s.selected_path.clone().unwrap_or_default();
     s.code_assistant
@@ -7157,10 +7172,22 @@ fn code_mode_scene(s: &mut AppState, waiting: bool) {
         AssistantEvent::PermissionRequested(PermissionPrompt {
             id: 1,
             tool_call_id: "call-1".into(),
-            kind: PermissionKind::Edit,
-            title: format!("Edit {path}"),
-            targets: vec![path.clone()],
-            session_eligible: true,
+            kind: if read {
+                PermissionKind::Read
+            } else {
+                PermissionKind::Edit
+            },
+            title: if read {
+                "read".to_string()
+            } else {
+                format!("Edit {path}")
+            },
+            targets: vec![if read {
+                ".env.local".to_string()
+            } else {
+                path.clone()
+            }],
+            session_eligible: !read,
         }),
     ];
     if !waiting {

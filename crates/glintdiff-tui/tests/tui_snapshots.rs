@@ -20855,6 +20855,58 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
 }
 
 #[test]
+fn opening_a_file_the_agent_asks_about_is_allowed_once_or_rejected() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        HELD_KEY_GAP, PERMISSION_ARMING, PermissionArming, PermissionDecision, PermissionKind,
+        PermissionPrompt,
+    };
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.focus = glintdiff_tui::state::FocusPane::Inspector;
+    let prompt = PermissionPrompt {
+        kind: PermissionKind::Read,
+        title: "read".to_string(),
+        targets: vec![".env.local".to_string()],
+        ..edit_prompt(1, false)
+    };
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(prompt)),
+    );
+    // The card names the file, and offers nothing for the session.
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("The agent asks: Read"), "{screen}");
+    assert!(screen.contains(".env.local"), "{screen}");
+    assert!(screen.contains("Allow once"), "{screen}");
+    assert!(screen.contains("Reject"), "{screen}");
+    assert!(!screen.contains("Allow edits"), "{screen}");
+
+    let mut press = |ch: char| {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        model.permission_arming =
+            PermissionArming::shown_since(1, std::time::Instant::now() - PERMISSION_ARMING);
+        model.permission_key_at = Some(std::time::Instant::now() - HELD_KEY_GAP);
+        let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        let msg = glintdiff_tui::runtime::map_key(key, &model, 10).unwrap();
+        update(&mut model, msg)
+    };
+    // `Y` does not answer it; `y` does.
+    assert!(press('Y').is_empty());
+    assert_eq!(
+        press('y'),
+        vec![Effect::RespondPermission {
+            id: 1,
+            decision: PermissionDecision::AllowOnce
+        }]
+    );
+    assert!(model.code_assistant.waiting_permission().is_none());
+}
+
+#[test]
 fn a_permission_request_is_answered_by_key_and_by_button() {
     use glintdiff_core::assistant::AssistantEvent;
     use glintdiff_core::assistant::code_mode::PermissionDecision;

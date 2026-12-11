@@ -765,6 +765,11 @@ fn path_inside(root: &Path, path: &Path) -> bool {
 /// resolved, or `None` when it is not inside or lies inside a `.git` directory: the rule of
 /// [`edit_paths_inside`].
 fn part_inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    resolved_inside(root, path).filter(|inside| !inside.as_os_str().is_empty())
+}
+
+/// [`part_inside`], where the working tree itself is inside too, as the empty path.
+fn resolved_inside(root: &Path, path: &Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
@@ -787,10 +792,9 @@ fn part_inside(root: &Path, path: &Path) -> Option<PathBuf> {
         resolved.push(name);
     }
     let inside = resolved.strip_prefix(root).ok()?;
-    (inside.components().next().is_some()
-        && !inside
-            .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git")))
+    (!inside
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git")))
     .then(|| inside.to_path_buf())
 }
 
@@ -1002,13 +1006,134 @@ pub fn session_covers(workdir: &Path, paths: &[PathBuf]) -> bool {
             .all(|path| kept_from_session_in(&root, hooks.as_deref(), path).is_none())
 }
 
-/// What one tool call was approved for, by the reviewer or by the session allowance: the kind
-/// it was asked for as, the paths it named and, for a command or a fetch, what it runs or
-/// fetches. An approval holds only for that ([`Approval::exceeded_by`]).
+/// Whether a read in Code Mode that names `paths` is one GlintDiff allows without asking the
+/// reviewer: they all lead to the same file or folder of the working tree `workdir`, and none of
+/// them needs asking ([`read_needs_asking`]).
+pub fn is_ordinary_read(workdir: &Path, paths: &[PathBuf]) -> bool {
+    let Ok(root) = workdir.canonicalize() else {
+        return false;
+    };
+    let mut resolved = paths.iter().map(|path| resolved_inside(&root, path));
+    let Some(Some(first)) = resolved.next() else {
+        return false;
+    };
+    resolved.all(|path| path.as_ref() == Some(&first))
+        && !paths.iter().any(|path| read_needs_asking(&root, path))
+}
+
+/// Whether Code Mode's agent may open `path` only with the reviewer's approval: unless it is
+/// plain that it is an ordinary file or folder of the working tree `workdir`. It is not when the
+/// path as written, or the one it leads to once symbolic links are followed,
+///
+/// - is not inside the working tree, lies inside a `.git` directory or does not exist (opencode
+///   can open a file with a similar name in its place),
+/// - has a file name that starts with `.env`, ends with `.env` or contains `.env.`, without
+///   regard to case, unless it ends with `.env.example`,
+/// - is ignored by Git, itself or a folder above it, and not tracked,
+/// - lies inside a submodule or another repository, whose own rules are not read here,
+///
+/// and when any of that cannot be told. Nothing here recognises a hard link: it is the file its
+/// path names.
+pub fn read_needs_asking(workdir: &Path, path: &Path) -> bool {
+    reads_unasked(workdir, path) != Some(true)
+}
+
+/// Whether `path` may be opened without asking, or `None` when that cannot be told.
+fn reads_unasked(workdir: &Path, path: &Path) -> Option<bool> {
+    let root = workdir.canonicalize().ok()?;
+    let resolved = resolved_inside(&root, path)?;
+    let is_dir = std::fs::symlink_metadata(root.join(&resolved))
+        .ok()?
+        .is_dir();
+    let written: PathBuf = match path.is_absolute() {
+        true => path.strip_prefix(&root).ok()?,
+        false => path,
+    }
+    .components()
+    .filter(|part| !matches!(part, Component::CurDir))
+    .collect();
+    if [&written, &resolved]
+        .into_iter()
+        .any(|path| is_env_file(path))
+    {
+        return Some(false);
+    }
+    let repo = gix::open(&root).ok()?;
+    if repo.workdir()?.canonicalize().ok()? != root {
+        return None;
+    }
+    let index = repo.index_or_empty().ok()?;
+    let mut rules = repo
+        .excludes(
+            &index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .ok()?;
+    for inside in [&written, &resolved] {
+        if inside.as_os_str().is_empty() {
+            continue;
+        }
+        if inside
+            .ancestors()
+            .any(|part| !part.as_os_str().is_empty() && is_other_repository(&root, &index, part))
+        {
+            return Some(false);
+        }
+        if index.entry_by_path(index_path(inside)?.as_ref()).is_some() {
+            continue;
+        }
+        let mode = if is_dir {
+            gix::index::entry::Mode::DIR
+        } else {
+            gix::index::entry::Mode::FILE
+        };
+        if rules.at_path(inside, Some(mode)).ok()?.is_excluded() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Whether the file name of `path` is one that environment files with secrets have.
+fn is_env_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy().to_lowercase();
+        (name.starts_with(".env") || name.ends_with(".env") || name.contains(".env."))
+            && !name.ends_with(".env.example")
+    })
+}
+
+/// Whether `part`, a path relative to the working tree `root`, is a submodule or has a
+/// repository of its own, or that cannot be told.
+fn is_other_repository(root: &Path, index: &gix::index::State, part: &Path) -> bool {
+    use std::io::ErrorKind;
+    let submodule = index_path(part).is_none_or(|path| {
+        index
+            .entry_by_path(path.as_ref())
+            .is_some_and(|entry| entry.mode == gix::index::entry::Mode::COMMIT)
+    });
+    submodule
+        || match std::fs::symlink_metadata(root.join(part).join(".git")) {
+            Ok(_) => true,
+            Err(error) => !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+        }
+}
+
+/// A path relative to the working tree as the index has it.
+fn index_path(path: &Path) -> Option<gix::bstr::BString> {
+    let path = gix::path::into_bstr(path).ok()?;
+    Some(gix::path::to_unix_separators_on_windows(path).into_owned())
+}
+
+/// What one tool call was approved for, by the reviewer, by the session allowance or as an
+/// ordinary read ([`is_ordinary_read`]): the kind it was asked for as, the paths it named and,
+/// for a command or a fetch, what it runs or fetches. An approval holds only for that
+/// ([`Approval::exceeded_by`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Approval {
     kind: PermissionKind,
-    /// The paths of an edit, deletion or move, each resolved as [`edit_paths_inside`] resolves
+    /// The paths of an edit, deletion, move or read, each resolved as [`edit_paths_inside`] resolves
     /// it, or made absolute from the working tree when it does not resolve.
     paths: BTreeSet<PathBuf>,
     /// The command or address of a command or fetch, as the card showed it.
@@ -1051,19 +1176,33 @@ impl Approval {
         }
     }
 
-    /// Whether this approval holds for paths (an edit, deletion or move) rather than for a
-    /// command or an address.
+    /// Whether this approval holds for paths (an edit, deletion, move or read) rather than for
+    /// a command or an address.
     fn binds_paths(&self) -> bool {
         matches!(
             self.kind,
-            PermissionKind::Edit | PermissionKind::Delete | PermissionKind::Move
+            PermissionKind::Edit
+                | PermissionKind::Delete
+                | PermissionKind::Move
+                | PermissionKind::Read
         )
     }
 
+    /// Whether this is the approval of a read that names every one of `paths`.
+    pub fn covers_read(&self, workdir: &Path, paths: &[PathBuf]) -> bool {
+        let root = workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf());
+        self.kind == PermissionKind::Read
+            && paths
+                .iter()
+                .all(|path| self.paths.contains(&approved_path(&root, path)))
+    }
+
     /// Whether what the agent reports for the approved call after the approval goes beyond
-    /// it: a kind that needs approval other than the one approved, a path the approval of an
-    /// edit, deletion or move did not name, or a command or address other than the approved
-    /// one. `kind` is `None` and `paths` and `targets` are empty when the report does not say.
+    /// it: a kind that needs approval other than the one approved (for a read, any other kind), a
+    /// path the approval of an edit, deletion, move or read did not name, or a command or address
+    /// other than the approved one. `kind` is `None` and `paths` and `targets` are empty when the report does not say.
     pub fn exceeded_by(
         &self,
         workdir: &Path,
@@ -1073,7 +1212,7 @@ impl Approval {
     ) -> bool {
         if let Some(kind) = kind
             && kind != self.kind
-            && kind.needs_approval()
+            && (kind.needs_approval() || self.kind == PermissionKind::Read)
         {
             return true;
         }
@@ -1189,8 +1328,9 @@ impl WorkingTreeSnapshot {
 /// What the agent is told in Code Mode, in place of the review instructions.
 pub const CODE_SYSTEM_PROMPT: &str = "You are a coding agent working in the user's repository \
 through GlintDiff's Code Mode. You run in the checked-out working tree. You may read its files. \
-Every file edit, shell command and web fetch is shown to the user, who allows or rejects it; a \
-rejected call must not be retried in another form. GlintDiff's review tools (the `glintdiff` MCP \
+Every file edit, shell command and web fetch, and opening an environment file (`.env`) or a file \
+Git ignores, is shown to the user, who allows or rejects it; a rejected call must not be retried \
+in another form, and no command or search is a way around one. GlintDiff's review tools (the `glintdiff` MCP \
 server) describe the branch under review and its review comments. Make the change the user asks \
 for, keep it focused, and say briefly what you changed and why.";
 
@@ -1638,6 +1778,343 @@ mod tests {
         );
         // A file that does not exist yet has no other names.
         assert!(session_covers(&repo, &[PathBuf::from("src/new.rs")]));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    fn write(root: &Path, path: &str, text: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// A repository, canonical, with files that are tracked, ignored in each way Git has, and
+    /// named like environment files.
+    fn repo_with_private_files(dir: &Path) -> PathBuf {
+        let dir = dir.canonicalize().unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        let excludes = dir.join("global-ignore");
+        std::fs::write(&excludes, "everywhere.txt\n").unwrap();
+        git(
+            &repo,
+            &["config", "core.excludesFile", excludes.to_str().unwrap()],
+        );
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::write(repo.join(".git/info/exclude"), "excluded.txt\n").unwrap();
+        for path in [
+            "src/lib.rs",
+            "kept.gen",
+            "build/kept.txt",
+            "linked.env.txt",
+            "build/out.txt",
+            "build/deep/x.txt",
+            "loose.gen",
+            "ignored.txt",
+            "web/local.txt",
+            "excluded.txt",
+            "everywhere.txt",
+            "notes.txt",
+            "src/environment.rs",
+            ".env",
+            ".env.local",
+            "prod.env",
+            "web/.env",
+            "upper/.ENV",
+            "upper/Prod.Env.Yaml",
+            ".envrc",
+            ".env.example",
+            "web/prod.ENV.example",
+            "nested/a.txt",
+            "nested/deep/b.txt",
+            "sub/a.txt",
+        ] {
+            write(&repo, path, "text\n");
+        }
+        write(&repo, ".gitignore", "ignored.txt\nbuild/\n*.gen\n");
+        write(&repo, "web/.gitignore", "local.txt\n");
+        git(&repo, &["add", ".gitignore", "src/lib.rs"]);
+        git(&repo, &["add", "-f", "kept.gen", "build/kept.txt"]);
+        git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,1111111111111111111111111111111111111111,sub",
+            ],
+        );
+        git(&repo.join("nested"), &["init", "-q"]);
+        repo
+    }
+
+    #[test]
+    fn opening_an_environment_file_or_one_git_ignores_needs_asking() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = repo_with_private_files(scratch.path());
+        let asks = |path: &str| read_needs_asking(&repo, Path::new(path));
+        let abs = |path: &str| repo.join(path).display().to_string();
+
+        for ordinary in [
+            "src/lib.rs",
+            "./src/lib.rs",
+            "src",
+            "src/",
+            ".",
+            "notes.txt",
+            ".gitignore",
+            "web",
+            // Not environment files.
+            "src/environment.rs",
+            ".env.example",
+            "web/prod.ENV.example",
+            // Match an ignore rule, but are tracked.
+            "kept.gen",
+            "build/kept.txt",
+        ] {
+            assert!(!asks(ordinary), "{ordinary}");
+            assert!(!asks(&abs(ordinary)), "{ordinary}, absolute");
+        }
+        for private in [
+            ".env",
+            ".env.local",
+            "prod.env",
+            "web/.env",
+            "upper/.ENV",
+            "upper/Prod.Env.Yaml",
+            "linked.env.txt",
+            ".envrc",
+            // Ignored by a file of the working tree, also one further down.
+            "ignored.txt",
+            "loose.gen",
+            "web/local.txt",
+            // In an ignored folder, and the folder.
+            "build/out.txt",
+            "build/deep/x.txt",
+            "build/deep",
+            "build",
+            // Ignored by the repository's and the user's own files.
+            "excluded.txt",
+            "everywhere.txt",
+            // In another case: the same file where the file system says so, else none.
+            "IGNORED.TXT",
+            "BUILD/out.txt",
+            "Excluded.txt",
+            // Another repository in this one, and a submodule.
+            "nested",
+            "nested/a.txt",
+            "nested/deep/b.txt",
+            "sub",
+            "sub/a.txt",
+            // Not there.
+            "missing.txt",
+            "src/missing/x.rs",
+            "src/lib.rs/x",
+            // Not inside, or not plainly.
+            ".git/config",
+            ".git",
+            "nested/.git/config",
+            "src/../src/lib.rs",
+            "../repo/src/lib.rs",
+            "../global-ignore",
+            "/etc/hosts",
+            "~/notes.txt",
+            "",
+        ] {
+            assert!(asks(private), "{private}");
+            assert!(
+                private.is_empty() || asks(&abs(private)),
+                "{private}, absolute"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_needs_asking_for_what_it_leads_to_and_for_its_own_name() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = repo_with_private_files(scratch.path());
+        let asks = |path: &str| read_needs_asking(&repo, Path::new(path));
+        let link = |to: &str, name: &str| symlink(repo.join(to), repo.join(name)).unwrap();
+
+        link("src/lib.rs", "to-tracked");
+        link("src", "to-src");
+        for ordinary in ["to-tracked", "to-src", "to-src/lib.rs"] {
+            assert!(!asks(ordinary), "{ordinary}");
+        }
+
+        for (to, name) in [
+            (".env", "to-env"),
+            (".env.local", "to-env-local"),
+            ("prod.env", "to-prod"),
+            ("upper/.ENV", "to-upper"),
+            (".envrc", "to-envrc"),
+            ("ignored.txt", "to-ignored"),
+            ("build/out.txt", "to-out"),
+            ("excluded.txt", "to-excluded"),
+            ("everywhere.txt", "to-everywhere"),
+            ("nested/a.txt", "to-nested-file"),
+            ("sub/a.txt", "to-sub-file"),
+            (".git/config", "to-git"),
+            ("missing.txt", "to-nothing"),
+            // An ordinary file under a name that is not.
+            ("src/lib.rs", "src/.env"),
+            ("src/lib.rs", "build/link.rs"),
+        ] {
+            link(to, name);
+            assert!(asks(name), "{name}");
+        }
+        for (to, name, below) in [
+            ("build", "to-build", "to-build/out.txt"),
+            ("nested", "to-nested", "to-nested/a.txt"),
+            ("web", "to-web", "to-web/local.txt"),
+            ("..", "to-above", "to-above/global-ignore"),
+        ] {
+            link(to, name);
+            assert!(asks(below), "{below}");
+        }
+        assert!(asks("to-build"));
+        assert!(asks("to-nested"));
+        assert!(asks("to-above"));
+
+        // A tracked link to a file that needs asking.
+        git(&repo, &["add", "-f", "to-env"]);
+        assert!(asks("to-env"));
+        // A hard link is not recognised: it is a file of its own name.
+        std::fs::hard_link(repo.join(".env"), repo.join("plain.txt")).unwrap();
+        assert!(!asks("plain.txt"));
+    }
+
+    #[test]
+    fn a_file_needs_asking_when_git_cannot_say_whether_it_ignores_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = repo_with_private_files(scratch.path());
+        let file = Path::new("lib.rs");
+        assert!(!read_needs_asking(&repo, &Path::new("src").join(file)));
+        // The working tree is not the repository's, and there is none.
+        assert!(read_needs_asking(&repo.join("src"), file));
+        let plain = scratch.path().join("plain");
+        write(&plain, "lib.rs", "text\n");
+        assert!(read_needs_asking(&plain, file));
+        assert!(read_needs_asking(&scratch.path().join("missing"), file));
+        // A folder whose own `.git` cannot be looked for.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = repo.join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let asks = read_needs_asking(&repo, Path::new("locked"));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(asks);
+            assert!(!read_needs_asking(&repo, Path::new("locked")));
+        }
+        // A repository whose working tree is another folder (`core.worktree`): its rules are
+        // about that folder.
+        let elsewhere = scratch.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        git(
+            &repo,
+            &["config", "core.worktree", elsewhere.to_str().unwrap()],
+        );
+        assert!(read_needs_asking(&repo, &Path::new("src").join(file)));
+        git(&repo, &["config", "--unset", "core.worktree"]);
+        assert!(!read_needs_asking(&repo, &Path::new("src").join(file)));
+        // An index that cannot be read.
+        std::fs::write(repo.join(".git/index"), "not an index").unwrap();
+        assert!(read_needs_asking(&repo, &Path::new("src").join(file)));
+    }
+
+    #[test]
+    fn a_linked_worktree_has_the_repositorys_ignore_rules() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = repo_with_private_files(scratch.path());
+        git(&repo, &["rm", "-q", "-f", "--cached", "sub"]);
+        git(&repo, &["commit", "-q", "-m", "First"]);
+        let linked = scratch.path().canonicalize().unwrap().join("linked");
+        git(&repo, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        for path in ["excluded.txt", "everywhere.txt", "ignored.txt", "notes.txt"] {
+            write(&linked, path, "text\n");
+            assert_eq!(
+                read_needs_asking(&linked, Path::new(path)),
+                path != "notes.txt",
+                "{path}"
+            );
+        }
+        assert!(!read_needs_asking(&linked, Path::new("src/lib.rs")));
+        assert!(read_needs_asking(&linked, Path::new(".git")));
+    }
+
+    #[test]
+    fn a_read_is_ordinary_only_when_it_names_one_ordinary_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = repo_with_private_files(scratch.path());
+        let ordinary = |paths: &[&str]| {
+            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            is_ordinary_read(&repo, &paths)
+        };
+        let abs = repo.join("src/lib.rs").display().to_string();
+        assert!(ordinary(&["src/lib.rs"]));
+        assert!(ordinary(&[&abs, "src/lib.rs"]), "the same file twice");
+        assert!(ordinary(&["."]));
+        assert!(!ordinary(&[]));
+        assert!(!ordinary(&["src/lib.rs", "notes.txt"]));
+        assert!(!ordinary(&["src/lib.rs", ".env"]));
+        assert!(!ordinary(&["src/lib.rs", "/etc/hosts"]));
+        assert!(!ordinary(&[".env"]));
+        assert!(!is_ordinary_read(
+            &scratch.path().join("missing"),
+            &[PathBuf::from("src/lib.rs")]
+        ));
+    }
+
+    #[test]
+    fn the_approval_of_a_read_holds_for_that_read_only() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = repo_with_private_files(scratch.path());
+        let paths = |paths: &[&str]| -> Vec<PathBuf> { paths.iter().map(PathBuf::from).collect() };
+        let approval = Approval::new(&repo, PermissionKind::Read, &paths(&[".env"]), &[]);
+        let abs = repo.join(".env").display().to_string();
+        assert!(approval.covers_read(&repo, &paths(&[&abs, ".env"])));
+        assert!(!approval.covers_read(&repo, &paths(&[".env", "prod.env"])));
+        assert!(!approval.exceeded_by(&repo, Some(PermissionKind::Read), &paths(&[&abs]), &[]));
+        assert!(approval.exceeded_by(&repo, None, &paths(&["prod.env"]), &[]));
+        for kind in [
+            PermissionKind::Edit,
+            PermissionKind::Delete,
+            PermissionKind::Move,
+            PermissionKind::Execute,
+            PermissionKind::Fetch,
+            PermissionKind::Search,
+            PermissionKind::Other,
+        ] {
+            assert!(
+                approval.exceeded_by(&repo, Some(kind), &[], &[]),
+                "{kind:?}"
+            );
+        }
+        // An approval of anything else is none of a read.
+        let edit = Approval::new(&repo, PermissionKind::Edit, &paths(&[".env"]), &[]);
+        assert!(!edit.covers_read(&repo, &paths(&[".env"])));
     }
 
     #[test]
