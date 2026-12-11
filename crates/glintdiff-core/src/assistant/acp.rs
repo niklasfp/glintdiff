@@ -1931,16 +1931,38 @@ fn not_a_command(prompt: String) -> String {
     }
 }
 
-/// Whether an update says opencode did not run the call because no such tool is available to
-/// the session's agent: a tool its rules deny is left out of the tools it has. (Seen with
-/// opencode 2.4.3.)
-fn not_available(raw_output: Option<&Value>) -> bool {
-    raw_output
+/// Whether an update says opencode did not run the call because GlintDiff's agent has no such
+/// tool: a tool its rules deny is left out of the tools it has. Only opencode's own sentences
+/// count, word for word, since the error of a call that did run can say anything.
+fn not_available(agent: &OwnedAgent, raw_output: Option<&Value>) -> bool {
+    let Some(error) = raw_output
         .and_then(|output| output.get("error"))
         .and_then(Value::as_str)
-        .is_some_and(|error| {
-            error.starts_with("No tool named \"") && error.contains("\" is currently available")
+    else {
+        return false;
+    };
+    // opencode 2.4.3.
+    let named = error
+        .strip_prefix("No tool named \"")
+        .and_then(|rest| {
+            rest.strip_suffix(
+                "\" is currently available. Please use a tool from the available tool list.",
+            )
         })
+        .is_some_and(|name| !name.is_empty() && !name.contains('"'));
+    // opencode 1.18.31, which hands every call it cannot run to a tool of its own called
+    // `invalid`, denied here like the others, and lists the tools the agent has. A list with
+    // anything but GlintDiff's review tools on it is not taken for that.
+    let listed = error
+        .strip_prefix("Model tried to call unavailable tool 'invalid'. Available tools: ")
+        .and_then(|rest| rest.strip_suffix('.'))
+        .is_some_and(|tools| {
+            tools.is_empty()
+                || tools
+                    .split(", ")
+                    .all(|tool| owned_review_call(agent, Some(tool), None).is_some())
+        });
+    named || listed
 }
 
 /// What is known about one tool call.
@@ -2176,8 +2198,10 @@ impl StreamState {
                         on_event,
                     );
                 }
-                if let Some(tool) = self.tools.get_mut(&id) {
-                    tool.unavailable |= not_available(fields.raw_output.as_ref());
+                if let Some(agent) = &self.owned_agent
+                    && let Some(tool) = self.tools.get_mut(&id)
+                {
+                    tool.unavailable |= not_available(agent, fields.raw_output.as_ref());
                 }
                 self.finish_tool(&id, update.fields.status, on_event);
             }
@@ -4968,6 +4992,64 @@ done
             ],
         );
         assert_eq!(stop.as_deref(), Some("unasked: Look"));
+    }
+
+    #[test]
+    fn only_opencodes_own_words_say_that_a_failed_call_ran_nothing() {
+        let agent = OwnedAgent::new("glintdiff-ask");
+        let server = agent.server().to_string();
+        let stop = |error: &str| {
+            let mut state = StreamState {
+                owned_agent: Some(agent.clone()),
+                ..StreamState::default()
+            };
+            stop_after(
+                &mut state,
+                &[
+                    json!({"sessionUpdate": "tool_call", "toolCallId": "b1", "title": "bash", "kind": "execute", "status": "pending", "rawInput": {}}),
+                    json!({"sessionUpdate": "tool_call_update", "toolCallId": "b1", "status": "failed", "kind": "execute", "title": "touch x", "rawOutput": {"error": error}}),
+                ],
+            )
+        };
+        const INVALID: &str = "Model tried to call unavailable tool 'invalid'. Available tools: ";
+
+        for error in [
+            // opencode 2.4.3.
+            "No tool named \"shell\" is currently available. Please use a tool from the available tool list.".to_string(),
+            // opencode 1.18.31, with GlintDiff's server and with one that did not start.
+            format!("{INVALID}{server}_get_file_diff, {server}_get_review_summary."),
+            format!("{INVALID}{server}_get_file_diff."),
+            format!("{INVALID}."),
+        ] {
+            assert_eq!(stop(&error), None, "{error}");
+        }
+
+        for error in [
+            "".to_string(),
+            // 2.4.3: cut short, with more after it or before it, or with more than a name.
+            "No tool named \"shell\" is currently available".to_string(),
+            "No tool named \"shell\" is currently available. Please use a tool from the available tool list. The file was written.".to_string(),
+            "Wrote the file. No tool named \"shell\" is currently available. Please use a tool from the available tool list.".to_string(),
+            "No tool named \"shell\" failed after \"rm\" is currently available. Please use a tool from the available tool list.".to_string(),
+            "No tool named \"\" is currently available. Please use a tool from the available tool list.".to_string(),
+            "No tool named \"shell\" is available to this call.".to_string(),
+            // 1.18.31: another tool, no list, cut short, or with more after it or before it.
+            format!("Model tried to call unavailable tool 'bash'. Available tools: {server}_get_file_diff."),
+            "Model tried to call unavailable tool 'invalid'. No tools are available.".to_string(),
+            "Model tried to call unavailable tool 'invalid'.".to_string(),
+            format!("{INVALID}{server}_get_file_diff"),
+            format!("{INVALID}{server}_get_file_diff. The file was written."),
+            format!("Wrote the file. {INVALID}{server}_get_file_diff."),
+            // A list with a tool that is not a review tool of the server this launch has.
+            format!("{INVALID}bash, {server}_get_file_diff."),
+            format!("{INVALID}{server}_get_file_diff, invalid."),
+            format!("{INVALID}{server}_get_file_diff, {server}_write_file."),
+            format!("{INVALID}{server}_get_file_diff, ."),
+            format!("{INVALID}glintdiff_get_file_diff."),
+            format!("{INVALID}glintdiff-0011223344556677_get_file_diff."),
+        ] {
+            assert_eq!(stop(&error).as_deref(), Some("failed: touch x"), "{error}");
+        }
     }
 
     #[test]
