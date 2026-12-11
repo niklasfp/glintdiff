@@ -25275,11 +25275,16 @@ fn after_a_parent_blame_review_view_allows_the_editor() {
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Review);
     assert_eq!(rt.state.source_rev, None);
+    // An editor that does not exist: the test sees the launch tried, and never opens the
+    // editor of whoever runs the tests.
+    rt.update(|s, _| {
+        s.app_config.editor.command = Some("glintdiff-no-such-editor {path}".to_string());
+    });
     press(&mut rt, Key::Text("e".into()), plain());
     settle(&mut rt);
     let said = rt.state.status_message.clone().unwrap_or_default();
     assert!(
-        !said.contains("another commit's version"),
+        said.starts_with("Failed to launch "),
         "the editor is allowed again: {said}"
     );
 }
