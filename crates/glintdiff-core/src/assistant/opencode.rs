@@ -105,10 +105,21 @@ pub(crate) fn check_version(agent_info: Option<&Implementation>) -> Result<(), S
         .take(MAX_SHOWN_VERSION_CHARS)
         .flat_map(char::escape_default)
         .collect();
+    // A command taken for opencode can start something else; name what answered.
+    let who = agent_info
+        .map(|info| info.title.as_deref().unwrap_or(&info.name).trim())
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("opencode"))
+        .map(|name| {
+            name.chars()
+                .take(MAX_SHOWN_VERSION_CHARS)
+                .flat_map(char::escape_default)
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "opencode".to_string());
     match parse_version(reported) {
         Some(version) if version >= (major, minor, patch, true) => Ok(()),
         Some(_) => Err(format!(
-            "This is opencode {shown}, so nothing was sent to it. {needed}"
+            "This is {who} {shown}, so nothing was sent to it. {needed}"
         )),
         None => Err(format!(
             "opencode gave its version as \"{shown}\", which GlintDiff cannot read, so nothing \
@@ -520,6 +531,15 @@ mod tests {
             );
             assert!(message.contains("nothing was sent to it"), "{message}");
         }
+    }
+
+    #[test]
+    fn an_agent_that_is_not_opencode_is_named_in_the_refusal() {
+        let message = check_version(Some(&Implementation::new("gemini", "0.9.1"))).unwrap_err();
+        assert!(message.contains("This is gemini 0.9.1"), "{message}");
+        let titled = Implementation::new("opencode", "1.18.31").title("OpenCode".to_string());
+        let message = check_version(Some(&titled)).unwrap_err();
+        assert!(message.contains("This is opencode 1.18.31"), "{message}");
     }
 
     #[test]

@@ -1089,6 +1089,12 @@ fn runs_program(argv: &[String], programs: &[&str]) -> bool {
         })
 }
 
+/// Whether `command`, an ACP agent's command as configured, starts opencode the way GlintDiff
+/// recognises it, so that it is held to opencode's rules and version.
+pub(crate) fn runs_opencode(command: &str) -> bool {
+    split_command(command).is_ok_and(|argv| runs_program(&argv, OPENCODE_PROGRAMS))
+}
+
 /// The process that runs the agent, in its private directory: [`PrivateDir::host`] decides the
 /// working directory and what is taken out of the environment. For opencode, the variables that
 /// would put configuration of the reviewer's after GlintDiff's are taken out too
@@ -5854,6 +5860,7 @@ done
         let ask = |version: Option<&str>| {
             let dir = tempfile::tempdir().unwrap();
             let script = fake_opencode(dir.path(), on_prompt);
+            std::fs::write(dir.path().join("says-opencode"), "").unwrap();
             match version {
                 Some(version) => {
                     std::fs::write(dir.path().join("opencode-version"), version).unwrap()
