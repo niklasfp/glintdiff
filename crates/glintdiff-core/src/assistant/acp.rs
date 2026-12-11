@@ -2292,8 +2292,11 @@ fn describe_failure(
              pick another agent under Settings → Assistant."
         )),
         Failure::OpencodeTooOld(version) => AssistantError::Agent(format!(
-            "Code Mode needs opencode 2 or later, and `{command}` reports {}, so nothing was sent \
-             to it.",
+            "Code Mode needs opencode {} or later, and `{command}` reports {}, so nothing was \
+             sent to it.",
+            CODE_MODE_OPENCODE_FLOOR
+                .map(|part| part.to_string())
+                .join("."),
             match version {
                 Some(version) => format!("version \"{version}\""),
                 None => "no version".to_string(),
@@ -2431,7 +2434,7 @@ async fn session_turn(
     {
         return Err(Failure::UnrecognisedOpencode);
     }
-    // Code Mode runs opencode 2 or later only, before any session is made.
+    // Code Mode runs a recent enough opencode only, before any session is made.
     if request.code.is_some()
         && let Some(refusal) = code_mode_version_refusal(init.agent_info.as_ref())
     {
@@ -3111,24 +3114,44 @@ fn not_available(raw_output: Option<&Value>) -> bool {
         .is_some_and(|name| !name.is_empty() && !name.contains('"'))
 }
 
+/// The oldest opencode Code Mode runs: before it, opencode has no `OPENCODE_DISABLE_CLAUDE_CODE`
+/// and reads Claude Code's skills and instructions with no way to turn that off.
+const CODE_MODE_OPENCODE_FLOOR: [u64; 3] = [2, 0, 30];
+
 /// Code Mode's check of what its agent says of itself in its answer to ACP `initialize`
-/// (`agentInfo`): `None` to go on, or the refusal, unless the version it reports is opencode 2
-/// or later: `MAJOR.MINOR.PATCH`, each a number, with nothing after it but a pre-release or build
-/// part (`-…`, `+…`). A version that is missing or reads otherwise is refused too.
+/// (`agentInfo`): `None` to go on, or the refusal, unless the version it reports is
+/// [`CODE_MODE_OPENCODE_FLOOR`] or later: `MAJOR.MINOR.PATCH`, each a number, compared part by
+/// part, with nothing after it but a pre-release part (`-…`), which makes it older than the same
+/// version without one, and a build part (`+…`), which changes nothing. A version that is
+/// missing or reads otherwise is refused too.
 fn code_mode_version_refusal(agent_info: Option<&Implementation>) -> Option<Failure> {
     let version = agent_info
         .map(|info| info.version.trim())
         .filter(|version| !version.is_empty());
-    let release = version
-        .and_then(|version| version.split(['-', '+']).next())
-        .unwrap_or_default();
-    let parts: Vec<&str> = release.split('.').collect();
-    let two_or_later = parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        && parts[0].parse::<u64>().is_ok_and(|major| major >= 2);
-    (!two_or_later).then(|| Failure::OpencodeTooOld(version.map(str::to_string)))
+    let recent_enough = version.is_some_and(|version| {
+        let without_build = version.split('+').next().unwrap_or_default();
+        let (release, pre_release) = match without_build.split_once('-') {
+            Some((release, pre_release)) => (release, Some(pre_release)),
+            None => (without_build, None),
+        };
+        let parts: Option<Vec<u64>> = release
+            .split('.')
+            .map(|part| {
+                (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| part.parse().ok())
+                    .flatten()
+            })
+            .collect();
+        let Some(parts) = parts.filter(|parts| parts.len() == 3) else {
+            return false;
+        };
+        match parts.as_slice().cmp(CODE_MODE_OPENCODE_FLOOR.as_slice()) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => pre_release.is_none(),
+            std::cmp::Ordering::Less => false,
+        }
+    });
+    (!recent_enough).then(|| Failure::OpencodeTooOld(version.map(str::to_string)))
 }
 
 /// What an update says, in Code Mode, about a failed call having run nothing.
@@ -7687,8 +7710,11 @@ done
     }
 
     #[test]
-    fn code_mode_runs_only_an_opencode_that_reports_version_2_or_later() {
+    fn code_mode_runs_only_an_opencode_that_reports_version_2_0_30_or_later() {
         for (version, says) in [
+            ("2.0.0", "version \"2.0.0\""),
+            ("2.0.29", "version \"2.0.29\""),
+            ("2.0.30-beta.1", "version \"2.0.30-beta.1\""),
             ("1.18.31", "version \"1.18.31\""),
             ("1.99.0", "version \"1.99.0\""),
             ("0.9.0", "version \"0.9.0\""),
@@ -7716,7 +7742,7 @@ done
                 panic!("{version}: {:?}", run.result.map(|_| ()));
             };
             assert!(
-                message.starts_with("Code Mode needs opencode 2 or later, and `"),
+                message.starts_with("Code Mode needs opencode 2.0.30 or later, and `"),
                 "{version}: {message}"
             );
             assert!(
@@ -7730,7 +7756,15 @@ done
                 .collect();
             assert_eq!(methods, ["initialize"], "{version}");
         }
-        for version in ["2.4.3", "2.0.0", "10.1.0", "2.5.0-beta.1", "3.0.0+build.7"] {
+        for version in [
+            "2.0.30",
+            "2.1.0",
+            "2.4.3",
+            "10.0.0",
+            "2.0.31+build.7",
+            "2.0.30+build.7",
+            "2.0.31-beta.1",
+        ] {
             let s = scratch();
             std::fs::write(s.root.join("agent-version"), version).unwrap();
             let script = fake_opencode(&s, "{}", "", END);
@@ -10258,10 +10292,9 @@ done
         block
     }
 
-    /// The opencode on the search path, if there is one and it is opencode 2 or later, the
-    /// versions Code Mode runs ([`code_mode_version_refusal`]). It is asked its version with a
-    /// home directory of its own and nothing else of the environment. Says why when there is
-    /// none.
+    /// The opencode on the search path, if there is one and it is a version Code Mode runs
+    /// ([`code_mode_version_refusal`]). It is asked its version with a home directory of its own
+    /// and nothing else of the environment. Says why when there is none.
     fn installed_opencode() -> Option<PathBuf> {
         let Some(program) = std::env::var_os("PATH").and_then(|path| {
             std::env::split_paths(&path)
@@ -10306,8 +10339,11 @@ done
         let info = Implementation::new("opencode", version.clone());
         if code_mode_version_refusal(Some(&info)).is_some() {
             eprintln!(
-                "skipped: {} reports {printed:?}, and Code Mode runs opencode 2 or later",
-                program.display()
+                "skipped: {} reports {printed:?}, and Code Mode runs opencode {} or later",
+                program.display(),
+                CODE_MODE_OPENCODE_FLOOR
+                    .map(|part| part.to_string())
+                    .join(".")
             );
             return None;
         }

@@ -21249,7 +21249,7 @@ fn a_code_mode_turn_refused_for_an_old_opencode_says_why() {
     let _ = update(&mut model, Msg::CodeModeChecked(None));
     model.code_assistant.begin_turn("Add a test.");
     // As the launch refuses an opencode that reports a version before 2.
-    let sentence = "Code Mode needs opencode 2 or later, and `opencode acp` reports version \
+    let sentence = "Code Mode needs opencode 2.0.30 or later, and `opencode acp` reports version \
                     \"1.18.31\", so nothing was sent to it.";
     let _ = update(
         &mut model,

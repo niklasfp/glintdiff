@@ -28426,7 +28426,7 @@ fn a_code_mode_turn_refused_for_an_old_opencode_says_why() {
     state.enter_code_mode();
     state.code_assistant.begin_turn("Add a test.");
     // As the launch refuses an opencode that reports a version before 2.
-    let sentence = "Code Mode needs opencode 2 or later, and `opencode acp` reports version \
+    let sentence = "Code Mode needs opencode 2.0.30 or later, and `opencode acp` reports version \
                     \"1.18.31\", so nothing was sent to it.";
     state.apply_code_update(RunnerUpdate::Finished(Err(AssistantError::Agent(
         sentence.to_string(),
