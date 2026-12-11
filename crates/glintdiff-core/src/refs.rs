@@ -1202,8 +1202,8 @@ pub fn browse_search_note(browse: Option<&BrowseRef>) -> Option<String> {
 }
 
 /// Whether Repo View is at a ref that is not the checked-out working tree, so features that
-/// would write into the tree can refuse it. Code Mode, when it lands, wires its own refusal to
-/// this same predicate; nothing here starts or stops an agent.
+/// would write into the tree can refuse it. Code Mode is refused by this same predicate
+/// ([`crate::assistant::code_mode::code_mode_refusal`]); nothing here starts or stops an agent.
 pub fn is_read_only_browse(browse: Option<&BrowseRef>) -> bool {
     browse.is_some()
 }

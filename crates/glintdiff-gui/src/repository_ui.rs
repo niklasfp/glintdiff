@@ -691,12 +691,13 @@ impl AppState {
                 self.apply_opened(*opened);
             }
             Switch::Target(target) => {
+                // The agent of Code Mode is stopped before another view or review shows.
+                self.leave_code_mode();
                 if let Some(view) = self.repository.switch_to_view.take() {
                     self.switch_workspace_view(view, None);
                 }
                 // The drafts the question was about go with the review they were written in.
                 self.assistant_runners.cancel();
-                self.leave_code_mode();
                 self.assistant_input = rune::TextEdit::default();
                 self.composer_open = false;
                 self.composer_body = rune::TextEdit::default();

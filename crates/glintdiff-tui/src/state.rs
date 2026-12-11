@@ -2266,6 +2266,11 @@ impl AppModel {
         browse: Option<glintdiff_core::refs::BrowseRef>,
         effects: &mut Vec<Effect>,
     ) {
+        // Code Mode works on the working tree only: its agent is stopped before anything of
+        // the ref is asked for, and going back does not start it again.
+        if browse.is_some() {
+            crate::code_mode_view::leave(self, effects);
+        }
         // The file the reader asked for last, also while it is still on its way.
         let keep = self
             .shown_path()
@@ -4320,20 +4325,17 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
     }
     // Code Mode exists only in Repo View, on the checked-out working tree, while it is
-    // allowed: whatever took the workspace elsewhere leaves it, and its agent with it.
+    // allowed: whatever took the workspace elsewhere leaves it, and so does a switch to another
+    // review (another worktree, a pull request, a comparison). Its agent is stopped first, so
+    // before the session is replaced.
     if model.code_mode()
         && (model.view() != WorkspaceView::Repo
+            || model.is_read_only_browse()
             || !model.target.is_checked_out()
-            || !model.config.assistant.allow_code_mode)
-    {
-        crate::code_mode_view::leave(model, &mut effects);
-    }
-    // A switch to another review (another worktree, a pull request, a mode that is a review of
-    // its own) leaves Code Mode first, so its agent is stopped before the session is replaced.
-    if model.code_mode()
-        && effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::SwitchReview { .. }))
+            || !model.config.assistant.allow_code_mode
+            || effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SwitchReview { .. })))
     {
         let mut leave = Vec::new();
         crate::code_mode_view::leave(model, &mut leave);

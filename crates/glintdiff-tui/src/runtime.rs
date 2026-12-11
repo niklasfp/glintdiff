@@ -2124,8 +2124,7 @@ fn execute_effects(
                 let launch = turn_launch(model, workspace, *message);
                 let code = CodeLaunch {
                     view: model.view(),
-                    // The TUI browses no revision in Repo View: its files are the working tree.
-                    browsing_rev: None,
+                    browse: model.browse_ref().cloned(),
                     trust_file: model
                         .config_paths
                         .code_mode_trust_file()

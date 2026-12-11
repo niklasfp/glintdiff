@@ -12,6 +12,7 @@ use crate::code_mode_trust::CodeModeTrust;
 use crate::config::AssistantConfig;
 use crate::git::DiffTarget;
 use crate::pull_request::PullRequestKey;
+use crate::refs::BrowseRef;
 use crate::store::ReviewStore;
 use crate::workspace_view::WorkspaceView;
 
@@ -48,8 +49,8 @@ pub struct TurnLaunch {
 pub struct CodeLaunch {
     /// The view the workspace shows: Code Mode runs only in Repo View.
     pub view: WorkspaceView,
-    /// A revision the repository is browsed at instead of its working tree, if any.
-    pub browsing_rev: Option<String>,
+    /// The branch, tag or commit Repo View browses instead of the working tree, if any.
+    pub browse: Option<BrowseRef>,
     /// [`crate::config_paths::ConfigPaths::code_mode_trust_file`]; `None` trusts nothing.
     pub trust_file: Option<PathBuf>,
 }
@@ -402,7 +403,7 @@ fn run_code_mode_turn(
         allow_code_mode: launch.config.allow_code_mode,
         view: code.view,
         target: &ws.target,
-        browsing_rev: code.browsing_rev.as_deref(),
+        browse: code.browse.as_ref(),
         workdir: Some(&workdir),
         worktree: WorktreePresence::check(&workdir),
         config: &launch.config,
@@ -578,7 +579,7 @@ pub fn launch_refusal(
         allow_code_mode: launch.config.allow_code_mode,
         view: code.view,
         target: &launch.target,
-        browsing_rev: code.browsing_rev.as_deref(),
+        browse: code.browse.as_ref(),
         workdir: Some(&launch.repo_path),
         worktree: WorktreePresence::Present,
         config: &launch.config,
@@ -726,7 +727,7 @@ mod tests {
     fn code_launch(view: WorkspaceView, trust_file: Option<PathBuf>) -> CodeLaunch {
         CodeLaunch {
             view,
-            browsing_rev: None,
+            browse: None,
             trust_file,
         }
     }
@@ -826,7 +827,7 @@ mod tests {
             .contains(super::super::code_mode::CodeModeRefusal::NotAllowed.sentence())
         );
         let mut browsing = code_launch(WorkspaceView::Repo, None);
-        browsing.browsing_rev = Some("v1.0".into());
+        browsing.browse = Some(BrowseRef::new("1f2e3d4c", "v1.0"));
         assert!(
             refused(
                 &mut runners,

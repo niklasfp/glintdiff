@@ -78,9 +78,7 @@ impl AppState {
                 allow_code_mode: self.app_config.assistant.allow_code_mode,
                 view: self.view(),
                 target: &self.config.target,
-                // The desktop app browses no revision in Repo View: its files are the working
-                // tree.
-                browsing_rev: None,
+                browse: self.browse_ref(),
                 workdir: Some(workdir),
                 worktree: WorktreePresence::Present,
                 config: &self.app_config.assistant,
@@ -260,13 +258,15 @@ impl AppState {
         self.assistant_runners.leave_code_mode();
     }
 
-    /// Leaves Code Mode once what it needs no longer holds: another view, a review that is not
-    /// of the checked-out working tree, or the setting turned off. Called every frame.
+    /// Leaves Code Mode once what it needs no longer holds: another view, a ref that is
+    /// browsed, a review that is not of the checked-out working tree, or the setting turned
+    /// off. Called every frame.
     pub(crate) fn keep_code_mode_valid(&mut self) -> bool {
         if self.code_trust.is_some() && self.view() != WorkspaceView::Repo {
             self.code_trust = None;
         }
         let holds = self.view() == WorkspaceView::Repo
+            && !self.is_read_only_browse()
             && self.app_config.assistant.allow_code_mode
             && !matches!(self.config.target, DiffTarget::Range { .. })
             && self.config.target.is_checked_out();
@@ -291,7 +291,7 @@ impl AppState {
         let launch = self.turn_launch(ws, self.assistant_context().question(question));
         let code = CodeLaunch {
             view: self.view(),
-            browsing_rev: None,
+            browse: self.browse_ref().cloned(),
             trust_file: self
                 .config_paths
                 .code_mode_trust_file()
@@ -382,7 +382,6 @@ impl AppState {
             _ => DiffTarget::UncommittedOnly,
         };
         self.switch_workspace_view(WorkspaceView::Review, tx);
-        self.leave_code_mode();
         if self.config.target == target {
             self.request_reload(crate::worker::AfterReload::Reloaded);
         } else {

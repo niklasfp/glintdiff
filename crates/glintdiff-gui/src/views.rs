@@ -192,10 +192,11 @@ pub fn render_app(
     crate::worktree_ui::mount(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
-    // A dialog over the permission card hides it; the start page does too.
+    // A dialog over the permission card hides it; the start page and the Review Queue page do
+    // too.
     crate::code_mode_ui::card_built(
         s,
-        overlays.is_empty() && !s.start_page_open,
+        overlays.is_empty() && !s.start_page_open && !s.queue.page.open,
         std::time::Instant::now(),
     );
     // A link's preview card floats over whatever the link is in.

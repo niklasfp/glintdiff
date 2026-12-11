@@ -29,6 +29,7 @@ use tokio::sync::oneshot;
 
 use crate::config::{AssistantBackend, AssistantConfig};
 use crate::git::{DiffTarget, GitRepository};
+use crate::refs::{BrowseRef, is_read_only_browse};
 use crate::workspace_view::WorkspaceView;
 
 /// What the assistant may do: review read-only, or work on the code with approvals.
@@ -201,9 +202,9 @@ pub struct CodeModeFacts<'a> {
     pub allow_code_mode: bool,
     pub view: WorkspaceView,
     pub target: &'a DiffTarget,
-    /// A revision the repository is browsed at instead of its working tree. Anything here
-    /// refuses Code Mode, whatever revision it names.
-    pub browsing_rev: Option<&'a str>,
+    /// The branch, tag or commit Repo View browses instead of the working tree. Any one
+    /// refuses Code Mode ([`is_read_only_browse`]), also the commit that is checked out.
+    pub browse: Option<&'a BrowseRef>,
     /// The working tree; `None` for a bare repository.
     pub workdir: Option<&'a Path>,
     pub worktree: WorktreePresence,
@@ -226,7 +227,7 @@ pub fn code_mode_refusal(facts: &CodeModeFacts<'_>) -> Option<CodeModeRefusal> {
     if !facts.target.is_checked_out() {
         return Some(CodeModeRefusal::Snapshot);
     }
-    if facts.browsing_rev.is_some() {
+    if is_read_only_browse(facts.browse) {
         return Some(CodeModeRefusal::BrowsingRevision);
     }
     if facts.workdir.is_none() {
@@ -1228,7 +1229,7 @@ mod tests {
             allow_code_mode: true,
             view: WorkspaceView::Repo,
             target,
-            browsing_rev: None,
+            browse: None,
             workdir: Some(workdir),
             worktree: WorktreePresence::Present,
             config,
@@ -1258,6 +1259,8 @@ mod tests {
             head: "refs/glintdiff/pr/origin/7/head".into(),
             name: Some("PR #7 (origin)".into()),
         };
+        let tag = BrowseRef::new("1f2e3d4c", "v1.0");
+        let head = BrowseRef::new("HEAD", "main");
         let cases: Vec<(CodeModeFacts<'_>, CodeModeRefusal)> = vec![
             (
                 CodeModeFacts {
@@ -1282,14 +1285,14 @@ mod tests {
             ),
             (
                 CodeModeFacts {
-                    browsing_rev: Some("v1.0"),
+                    browse: Some(&tag),
                     ..ok
                 },
                 CodeModeRefusal::BrowsingRevision,
             ),
             (
                 CodeModeFacts {
-                    browsing_rev: Some("HEAD"),
+                    browse: Some(&head),
                     ..ok
                 },
                 CodeModeRefusal::BrowsingRevision,

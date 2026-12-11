@@ -64,8 +64,7 @@ pub fn state(model: &AppModel) -> CodeModeState {
             allow_code_mode: model.config.assistant.allow_code_mode,
             view: model.view(),
             target: &model.target,
-            // The TUI browses no revision in Repo View: its files are the working tree.
-            browsing_rev: None,
+            browse: model.browse_ref(),
             workdir: Some(workdir),
             worktree: WorktreePresence::Present,
             config: &model.config.assistant,
@@ -139,6 +138,10 @@ pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
         return;
     }
     match refusal {
+        // Nor may it start on a ref that is browsed since.
+        None if model.is_read_only_browse() => {
+            model.status_message = Some(CodeModeRefusal::BrowsingRevision.sentence().to_string());
+        }
         None => {
             model.assistant_mode = AssistantMode::Code;
             model.inspector_open = true;
@@ -295,6 +298,9 @@ pub fn takes_permission_keys(model: &AppModel) -> bool {
         && model.inspector_open
         && model.focus == FocusPane::Inspector
         && model.inspector_tab == InspectorTab::Assistant
+        // A filter of the navigator that still takes what is typed keeps its keys.
+        && !model.history.filter_focused
+        && !model.branches.filter_focused
         && model.code_assistant.waiting_permission().is_some()
 }
 

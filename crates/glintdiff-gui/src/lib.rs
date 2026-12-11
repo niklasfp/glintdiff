@@ -1350,6 +1350,8 @@ impl AppState {
         if self.view() == view {
             return;
         }
+        // Code Mode belongs to Repo View: its agent is stopped before another view shows.
+        self.leave_code_mode();
         // The commit inspector belongs to Repo View; another view closes it.
         self.history.inspector = None;
         self.history.inspector_seq += 1;
@@ -1909,6 +1911,8 @@ impl AppState {
         if self.view() == view {
             return;
         }
+        // Code Mode belongs to Repo View: its agent is stopped before another view shows.
+        self.leave_code_mode();
         self.remember_view_state();
         self.views.set_active(view);
         self.restore_view_state();
@@ -2529,6 +2533,10 @@ impl AppState {
     }
 
     pub(crate) fn switch_target(&mut self, target: DiffTarget, then: AfterReload) {
+        // Another review is not the worktree Code Mode works in: its agent is stopped first.
+        if !target.same_review(&self.config.target) {
+            self.leave_code_mode();
+        }
         // A review that starts showing another target is the review on screen, not the page
         // that covered it: a pull request opened from there lands on its diff.
         self.close_start_page();

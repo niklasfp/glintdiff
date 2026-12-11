@@ -20695,7 +20695,6 @@ mod browsing_writes {
     }
 }
 
-
 /// A model in Repo View with Code Mode allowed and opencode as the agent.
 fn code_mode_model(ws: &ReviewWorkspace) -> AppModel {
     use glintdiff_core::config::{AcpAssistantConfig, AssistantBackend};
@@ -21235,4 +21234,300 @@ fn switching_to_another_worktree_leaves_code_mode_before_the_review_is_switched(
         .unwrap_or_else(|| panic!("{effects:?}"));
     assert!(leave < switch, "{effects:?}");
     assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+}
+
+/// Code Mode next to Browse-at-Ref: the `Branches` navigator with Code Mode on, and a request
+/// of the agent waiting in the `AI` tab.
+mod code_mode_and_browsing {
+    use super::*;
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        AssistantMode, CodeModeRefusal, CodeModeState, PermissionDecision,
+    };
+    use glintdiff_core::refs::BrowseRef;
+    use glintdiff_tui::branches_view::{BranchMsg, BranchRow};
+    use glintdiff_tui::code_mode_view;
+    use glintdiff_tui::history_view::{CommitInspector, HistoryMsg};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    /// Code Mode on, the `Branches` list with the keyboard, request 1 waiting.
+    fn waiting() -> (tempfile::TempDir, ReviewWorkspace, AppModel) {
+        let dir = setup_repo();
+        let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut model = code_mode_model(&ws);
+        model.worktrees = glintdiff_core::refs::sample_worktrees();
+        model.branches.refs = glintdiff_core::refs::sample_refs();
+        model.branches.now = glintdiff_core::refs::SAMPLE_NOW;
+        model.branches.base = Some("main".to_string());
+        model.history.sub_view = glintdiff_tui::NavSubView::Branches;
+        model.branches.rebuild(&model.worktrees);
+        model.focus = FocusPane::Files;
+        let _ = update(&mut model, Msg::CodeModeChecked(None));
+        assert!(model.code_mode());
+        let _ = update(
+            &mut model,
+            Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(1, true))),
+        );
+        (dir, ws, model)
+    }
+
+    fn select(model: &mut AppModel, short: &str) {
+        model.branches.cursor = model
+            .branches
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(row, BranchRow::Ref(index)
+                    if model.branches.refs.rows[*index].short_name == short)
+            })
+            .expect("the ref is listed");
+    }
+
+    fn mapped(model: &AppModel, code: KeyCode) -> Option<Msg> {
+        glintdiff_tui::runtime::map_key(KeyEvent::new(code, KeyModifiers::NONE), model, 10)
+    }
+
+    fn press(model: &mut AppModel, code: KeyCode) -> Vec<Effect> {
+        let msg = mapped(model, code).unwrap_or_else(|| panic!("{code:?} maps to nothing"));
+        update(model, msg)
+    }
+
+    /// `effects` stop the agent of Code Mode before anything else.
+    fn stops_the_agent_first(effects: &[Effect]) {
+        assert_eq!(effects.first(), Some(&Effect::LeaveCodeMode), "{effects:?}");
+    }
+
+    /// Code Mode is off, and asking for it says a ref is browsed.
+    fn refused_while_browsing(model: &mut AppModel) {
+        assert!(model.is_read_only_browse());
+        assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+        assert_eq!(
+            code_mode_view::state(model),
+            CodeModeState::Refused(CodeModeRefusal::BrowsingRevision)
+        );
+        assert_eq!(
+            update(model, Msg::ToggleAssistantMode),
+            vec![Effect::CheckCodeMode]
+        );
+        let answer = code_mode_view::check_now(model).expect("nothing to wait for");
+        let _ = update(model, answer);
+        assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(CodeModeRefusal::BrowsingRevision.sentence())
+        );
+        // Nor does a check that was passed before the ref was browsed start it.
+        model.status_message = None;
+        let _ = update(model, Msg::CodeModeChecked(None));
+        assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(CodeModeRefusal::BrowsingRevision.sentence())
+        );
+    }
+
+    #[test]
+    fn browsing_a_ref_leaves_code_mode_before_the_ref_is_shown_and_refuses_it() {
+        for name in ["feat/repo-view", "origin/feat/repo-view", "v1.0.0"] {
+            let (_dir, _ws, mut model) = waiting();
+            select(&mut model, name);
+            let effects = press(&mut model, KeyCode::Enter);
+            stops_the_agent_first(&effects);
+            assert!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::RequestRepoFiles { .. })),
+                "{effects:?}"
+            );
+            let screen = render_to_string(&mut model, 160, 40);
+            assert!(!screen.contains("Allow once"), "{screen}");
+            assert!(!screen.contains("CODE MODE"), "{screen}");
+            refused_while_browsing(&mut model);
+
+            // Back on the working tree it stays off until it is asked for again.
+            let effects = update(&mut model, Msg::ReturnToWorkingTree);
+            assert!(!effects.contains(&Effect::LeaveCodeMode), "{effects:?}");
+            assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+            assert_ne!(
+                code_mode_view::state(&model),
+                CodeModeState::Refused(CodeModeRefusal::BrowsingRevision)
+            );
+        }
+    }
+
+    #[test]
+    fn a_remembered_ref_refuses_code_mode_when_repo_view_shows_it_again() {
+        let (_dir, _ws, mut model) = waiting();
+        select(&mut model, "v1.0.0");
+        let _ = press(&mut model, KeyCode::Enter);
+        let _ = update(&mut model, Msg::ToggleWorkspaceView);
+        assert_eq!(model.view(), WorkspaceView::Review);
+        assert!(!model.is_read_only_browse());
+        let _ = update(&mut model, Msg::ToggleWorkspaceView);
+        assert_eq!(model.view(), WorkspaceView::Repo);
+        refused_while_browsing(&mut model);
+
+        // Whatever set the ref, Code Mode does not stay on over it.
+        let (_dir, _ws, mut model) = waiting();
+        model.views.memory_mut().browse_ref = Some(BrowseRef::new("1f2e3d4c", "v1.0.0"));
+        stops_the_agent_first(&update(&mut model, Msg::ToggleHelp));
+        assert!(!model.code_mode());
+    }
+
+    #[test]
+    fn comparing_a_ref_stops_code_modes_agent_before_the_review_is_switched() {
+        let (_dir, _ws, mut model) = waiting();
+        select(&mut model, "feat/repo-view");
+        let effects = press(&mut model, KeyCode::Char('c'));
+        stops_the_agent_first(&effects);
+        assert!(
+            matches!(
+                effects.last(),
+                Some(Effect::SwitchReview {
+                    target: DiffTarget::Range { .. },
+                    ..
+                })
+            ),
+            "{effects:?}"
+        );
+        assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+    }
+
+    #[test]
+    fn opening_a_pull_request_here_or_in_another_repository_stops_code_modes_agent_first() {
+        use glintdiff_core::pull_request::{OpenedPullRequest, PullRequestKey};
+
+        // A row of the Review Queue is fetched through the same prompt.
+        for elsewhere in [None, Some(std::path::PathBuf::from("/work/acme-app"))] {
+            let (_dir, _ws, mut model) = waiting();
+            let _ = update(&mut model, Msg::OpenPullRequestPrompt);
+            let _ = update(&mut model, Msg::OverlayChar('7'));
+            let _ = update(&mut model, Msg::OverlayConfirm);
+            let Overlay::OpenPullRequest { repository, .. } = &mut model.overlay else {
+                panic!("the prompt waits for the fetch: {:?}", model.overlay);
+            };
+            repository.clone_from(&elsewhere);
+            // While it is fetched Code Mode goes on.
+            assert!(model.code_mode());
+            let key = PullRequestKey::new("origin", 7).unwrap();
+            let effects = update(
+                &mut model,
+                Msg::PullRequestOpened(Box::new(Ok(OpenedPullRequest {
+                    key: key.clone(),
+                    target: key.target(),
+                    pull_request: pull_request_info(),
+                    head_oid: "0".repeat(40),
+                    head_in_fork: false,
+                    notices: Vec::new(),
+                }))),
+            );
+            stops_the_agent_first(&effects);
+            assert!(
+                matches!(
+                    effects.last(),
+                    Some(Effect::SwitchReview { repository, .. }) if *repository == elsewhere
+                ),
+                "{effects:?}"
+            );
+            assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+        }
+    }
+
+    #[test]
+    fn ga_and_the_cards_keys_work_next_to_the_branches_list_and_the_commit_inspector() {
+        // `ga` in the Branches list, where `a` alone and the list's own keys mean other things.
+        let (_dir, ws, mut model) = waiting();
+        let _ = press(&mut model, KeyCode::Char('g'));
+        assert_eq!(
+            press(&mut model, KeyCode::Char('a')),
+            vec![Effect::LeaveCodeMode]
+        );
+
+        // In the list the card's keys answer nothing.
+        let (_dir2, _ws2, mut model) = waiting();
+        for ch in ['y', 'Y', 'n'] {
+            let msg = mapped(&model, KeyCode::Char(ch));
+            assert!(!matches!(msg, Some(Msg::PermissionKey(_))), "{ch}: {msg:?}");
+        }
+
+        // With a commit open, `y` in the main pane copies its link and `Esc` closes it; in the
+        // side panel `y` answers the card and `Esc` stops the assistant.
+        let oid = model.context.head_oid.clone().unwrap();
+        let detail = ws.commit_detail(&oid, &model.external.links).unwrap();
+        model.history.inspector = Some(CommitInspector::new(detail));
+        model.focus = FocusPane::Diff;
+        assert!(matches!(
+            mapped(&model, KeyCode::Char('y')),
+            Some(Msg::History(HistoryMsg::CopyLink))
+        ));
+        assert!(matches!(
+            mapped(&model, KeyCode::Esc),
+            Some(Msg::History(HistoryMsg::Close))
+        ));
+        model.focus = FocusPane::Inspector;
+        for (ch, decision) in [
+            ('y', PermissionDecision::AllowOnce),
+            ('Y', PermissionDecision::AllowEditsInRepo),
+            ('n', PermissionDecision::Reject),
+        ] {
+            let msg = mapped(&model, KeyCode::Char(ch));
+            assert!(
+                matches!(&msg, Some(Msg::PermissionKey(d)) if *d == decision),
+                "{ch}: {msg:?}"
+            );
+        }
+        assert!(matches!(
+            mapped(&model, KeyCode::Esc),
+            Some(Msg::AssistantCancel)
+        ));
+
+        // While a ref is browsed, `Esc` in the side panel is still the assistant's, and from
+        // the other panes it goes back to the working tree.
+        model.history.inspector = None;
+        model.views.memory_mut().browse_ref = Some(BrowseRef::new(oid, "main"));
+        assert!(matches!(
+            mapped(&model, KeyCode::Esc),
+            Some(Msg::AssistantCancel)
+        ));
+        model.focus = FocusPane::Diff;
+        assert!(matches!(
+            mapped(&model, KeyCode::Esc),
+            Some(Msg::ReturnToWorkingTree)
+        ));
+    }
+
+    #[test]
+    fn a_key_typed_into_a_navigators_filter_never_answers_the_card() {
+        for commits in [false, true] {
+            let (_dir, _ws, mut model) = waiting();
+            if commits {
+                model.history.sub_view = glintdiff_tui::NavSubView::Commits;
+                let _ = update(&mut model, Msg::History(HistoryMsg::FocusFilter));
+            } else {
+                let _ = update(&mut model, Msg::Branch(BranchMsg::FocusFilter));
+            }
+            // However the side panel got the keyboard, the field still takes what is typed.
+            model.focus = FocusPane::Inspector;
+            for ch in ['y', 'Y', 'n'] {
+                let msg = mapped(&model, KeyCode::Char(ch));
+                assert!(!matches!(msg, Some(Msg::PermissionKey(_))), "{ch}: {msg:?}");
+            }
+
+            // A press on the side panel takes the keyboard from the field, too.
+            model.focus = FocusPane::Files;
+            let screen = render_to_string(&mut model, 160, 40);
+            let at = cell_of(&screen, "Edit src/calc.rs", None);
+            let _ = click(&mut model, at);
+            assert_eq!(model.focus, FocusPane::Inspector);
+            assert!(!model.history.filter_focused && !model.branches.filter_focused);
+            assert!(matches!(
+                mapped(&model, KeyCode::Char('y')),
+                Some(Msg::PermissionKey(PermissionDecision::AllowOnce))
+            ));
+            assert!(matches!(
+                mapped(&model, KeyCode::Esc),
+                Some(Msg::AssistantCancel)
+            ));
+        }
+    }
 }
