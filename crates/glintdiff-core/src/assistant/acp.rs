@@ -600,12 +600,6 @@ pub fn is_review_tool_call(
             .any(|named| named.ours)
 }
 
-/// Kinds of tool calls that Code Mode runs only with the reviewer's approval: the ones that
-/// change files or run commands, and fetches.
-fn needs_approval(kind: ToolKind) -> bool {
-    matches!(ToolRisk::of(kind), ToolRisk::Write | ToolRisk::Fetch)
-}
-
 /// Kinds of tool calls that change files or run commands.
 fn is_write_kind(kind: Option<ToolKind>) -> bool {
     matches!(
@@ -817,6 +811,8 @@ struct Announced {
     tool: Option<&'static str>,
     /// Every kind the agent has given the call.
     kinds: KindHistory,
+    /// Every tool name the agent has given the call.
+    tool_names: Vec<String>,
     /// The latest title and input of the call, which say for Codex's adapter whether it is a
     /// review tool.
     title: Option<String>,
@@ -888,6 +884,11 @@ impl AnnouncedTools {
             call.tool = Some(named.tool);
         }
         call.kinds.note(kind);
+        if let Some(name) = name
+            && !call.tool_names.iter().any(|known| known == name)
+        {
+            call.tool_names.push(name.to_string());
+        }
         if let Some(title) = title {
             call.title = Some(title.to_string());
         }
@@ -930,6 +931,11 @@ impl AnnouncedTools {
         }
         codex_review_call(&self.server, call.title.as_deref(), call.input.as_ref())
             .map(|(named, _)| named.tool)
+    }
+
+    /// Every tool name the agent has given the call with this id.
+    fn tool_names(&self, id: &str) -> Vec<String> {
+        self.get(id).map(|call| call.tool_names).unwrap_or_default()
     }
 
     /// The title the call with this id was announced with, for a request that names none.
@@ -1155,11 +1161,55 @@ fn reject_outcome(request: &RequestPermissionRequest) -> RequestPermissionOutcom
     .unwrap_or(RequestPermissionOutcome::Cancelled)
 }
 
+/// Every tool of opencode's own that Code Mode's rules allow ([`opencode_code_permission`]), by
+/// the names opencode gives them: `write` and `apply_patch` (opencode 1) or `patch` (opencode 2)
+/// come under the rule for `edit`, and opencode 2's `shell` under the one for `bash`.
+const CODE_TOOLS: &[&str] = &[
+    "read",
+    "grep",
+    "glob",
+    "edit",
+    "write",
+    "patch",
+    "apply_patch",
+    "bash",
+    "shell",
+    "webfetch",
+];
+
+/// The tool a Code Mode permission request is for when that is none Code Mode allows: neither
+/// one of [`CODE_TOOLS`] nor a review tool of this launch's server. opencode can offer a tool
+/// under another tool's rule, where no rule for its own name reaches it (opencode 2's
+/// `opencode_worktree_remove` comes under `edit`), so the reviewer would be asked about it.
+///
+/// Goes by every name the request and the call's announcements give it, without regard to case,
+/// as opencode takes `Bash` for its `shell`. opencode 1 gives no name; a call of kind `other`,
+/// which no allowed tool but a review tool is, then has its tool's name as its title. `None` for
+/// a request that names no tool.
+fn unlisted_code_tool(
+    request: &RequestPermissionRequest,
+    announced: &AnnouncedTools,
+    kinds: &KindHistory,
+) -> Option<String> {
+    let fields = &request.tool_call.fields;
+    let id = &request.tool_call.tool_call_id.0;
+    let mut names = announced.tool_names(id);
+    names.extend(fields.name.clone());
+    if names.is_empty() && kinds.risk() == Some(ToolRisk::Other) {
+        names.extend(fields.title.clone().or_else(|| announced.title(id)));
+    }
+    names.into_iter().find(|name| {
+        !CODE_TOOLS.contains(&name.to_lowercase().as_str())
+            && announced.names(Some(name), None, None).is_none()
+    })
+}
+
 /// Answers a permission request of a Code Mode turn.
 ///
 /// A review tool is allowed ([`is_review_request`]), but only ever once, and only while the call
-/// says it reads (its kind `read`, `search`, `think` or none). Anything
-/// else waits for the reviewer ([`PermissionBroker`]), with no time limit, unless it is an edit
+/// says it reads (its kind `read`, `search`, `think` or none). A tool Code Mode's rules do not
+/// allow is refused without asking ([`unlisted_code_tool`]). Anything else waits for the
+/// reviewer ([`PermissionBroker`]), with no time limit, unless it is an edit
 /// the reviewer allowed for the session: every path it names inside the working tree and
 /// none of the files the allowance never covers ([`session_covers`]), and an input that names nothing else ([`edit_targets`]). An approval
 /// selects the agent's `allow_once` option and never `allow_always`; a request that offers no
@@ -1199,6 +1249,17 @@ async fn code_permission(
     let decided = |notice: String, refused: bool| {
         let _ = tell.send(Inbound::Decided { notice, refused });
     };
+    if let Some(tool) = unlisted_code_tool(request, announced, &kinds) {
+        decided(
+            format!(
+                "Refused \"{tool}\": in Code Mode the agent may use only opencode's tools for \
+                 files, commands and web pages, and GlintDiff's review tools."
+            ),
+            true,
+        );
+        gate.decide(&id, None);
+        return reject_outcome(request);
+    }
     let Some(allow_once) = allow_once else {
         decided(
             format!(
@@ -1384,11 +1445,11 @@ struct CodeGate {
     broker: PermissionBroker,
     allowlist: SessionAllowlist,
     /// The agent's ids of the tool calls GlintDiff answered in this turn, and whether it
-    /// allowed each. An edit, deletion, move, command or fetch that completes under an id that
-    /// was not allowed stops the turn.
+    /// allowed each. A call that needs an approval and completes under an id that was not
+    /// allowed stops the turn.
     decided: Decided,
     /// The agent's ids of the tool calls it asked about in this turn, answered or not. A
-    /// command or fetch that fails under any other id stops the turn.
+    /// command, a fetch or a call of no known kind that fails under any other id stops the turn.
     asked: Arc<Mutex<HashSet<String>>>,
     /// The question has been sent. A request before that is refused: nothing the reviewer
     /// asked for can need it, and the stages before have time limits.
@@ -1960,18 +2021,24 @@ fn opencode_permission(agent: &OwnedAgent) -> Value {
 /// also for opencode 2's `shell`) and a web fetch ask, which reaches GlintDiff as a permission
 /// request the reviewer answers. Anything outside the working tree is denied, and so are
 /// sub-agents and every other tool, by the rules [`opencode::only_tools_of`] starts with.
+///
+/// A tool of opencode's that comes under another tool's rule is not reached by a rule for its
+/// own name, in either version. opencode 1's tools for the resources of an MCP server, the
+/// reviewer's included, run under `read` with `mcp:<server>:<uri>` in place of a path, so that
+/// is denied there. opencode 2's `opencode_worktree_remove` comes under `edit` and cannot be
+/// told apart by a rule; [`unlisted_code_tool`] refuses it.
 fn opencode_code_permission(agent: &OwnedAgent) -> Value {
     let mut block = opencode_permission(agent);
     for (tool, rule) in [
-        ("read", "allow"),
-        ("grep", "allow"),
-        ("glob", "allow"),
-        ("edit", "ask"),
-        ("bash", "ask"),
-        ("webfetch", "ask"),
-        ("external_directory", "deny"),
+        ("read", json!({ "*": "allow", "mcp:*": "deny" })),
+        ("grep", json!("allow")),
+        ("glob", json!("allow")),
+        ("edit", json!("ask")),
+        ("bash", json!("ask")),
+        ("webfetch", json!("ask")),
+        ("external_directory", json!("deny")),
     ] {
-        block[tool] = json!(rule);
+        block[tool] = rule;
     }
     block
 }
@@ -2993,6 +3060,19 @@ fn ran_nothing(raw_output: Option<&Value>) -> bool {
         })
 }
 
+/// Whether Code Mode runs a call only with the reviewer's approval, going by the riskiest kind it
+/// was ever given: an edit, deletion, move, command or fetch, one that gave no kind at all, and
+/// one of kind `other` that is not a review tool of this launch's server. The rules of the
+/// session's agent deny every other tool opencode gives that kind, so one that ran means they
+/// did not hold.
+fn needs_code_approval(tool: &ToolState) -> bool {
+    match tool.kinds.risk() {
+        None | Some(ToolRisk::Write | ToolRisk::Fetch) => true,
+        Some(ToolRisk::Other) => !tool.ours,
+        Some(ToolRisk::Quiet) => false,
+    }
+}
+
 /// What is known about one tool call.
 struct ToolState {
     /// The review tool it is, or `None` for the agent's own tools.
@@ -3416,7 +3496,8 @@ impl StreamState {
         {
             if self.code.is_some()
                 && let Some(tool) = self.tools.get(id)
-                && tool.kinds.riskiest().is_some_and(needs_approval)
+                && tool.kinds.risk().is_some()
+                && needs_code_approval(tool)
             {
                 self.spent.insert(id.to_string());
             }
@@ -3483,22 +3564,19 @@ impl StreamState {
         }
     }
 
-    /// [`Self::judge`] in Code Mode, for a call that has ended: by the riskiest kind it was ever
-    /// given, an edit, deletion, move, command or fetch, or one that gave no kind at all, must
-    /// have been approved. Every other call is left to the rules of the session's agent.
+    /// [`Self::judge`] in Code Mode, for a call that has ended and must have been approved
+    /// ([`needs_code_approval`]). Every other call is left to the rules of the session's agent.
     ///
     /// One that completed without an approval ran unasked. One that only ever failed is not
     /// judged when GlintDiff was asked about it, or when opencode says it ran nothing
     /// ([`ran_nothing`]). Nor is an edit, deletion or move: opencode's edit tool fails before it
-    /// asks when, say, the text to replace is not there. A command, a fetch or a call without a
-    /// kind can have done something before it failed, and opencode does not say, so that stops
-    /// the turn.
+    /// asks when, say, the text to replace is not there. Any other call can have done something
+    /// before it failed, and opencode does not say, so that stops the turn.
     fn judge_code(&mut self, id: &str) {
         let (Some(gate), Some(tool)) = (&self.code, self.tools.get(id)) else {
             return;
         };
-        let kind = tool.kinds.riskiest();
-        if !kind.is_none_or(needs_approval) {
+        if !needs_code_approval(tool) {
             return;
         }
         if tool.completed {
@@ -3508,7 +3586,7 @@ impl StreamState {
             return;
         }
         let edit = matches!(
-            kind,
+            tool.kinds.riskiest(),
             Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move)
         );
         if !edit && !tool.ran_nothing && !gate.was_asked(id) {
@@ -7410,7 +7488,7 @@ done
         let mut block = json!({
             "*": "deny",
             "task": "deny",
-            "read": "allow",
+            "read": { "*": "allow", "mcp:*": "deny" },
             "grep": "allow",
             "glob": "allow",
             "edit": "ask",
@@ -7763,8 +7841,8 @@ done
             let s = scratch();
             let on_prompt = format!(
                 r#"
-      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"{announced}","status":"pending"}}'
-      ask perm-1 '{{"toolCallId":"call-1","title":"glintdiff_get_review_summary","kind":"{kind}"}}'
+      notify "{{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"${{SERVER}}_get_review_summary\",\"kind\":\"{announced}\",\"status\":\"pending\"}}"
+      ask perm-1 "{{\"toolCallId\":\"call-1\",\"title\":\"${{SERVER}}_get_review_summary\",\"kind\":\"{kind}\"}}"
       notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed"}}'
 {END}"#
             );
@@ -8048,7 +8126,7 @@ done
     #[test]
     fn a_failed_call_opencode_says_it_did_not_run_is_not_judged() {
         for error in RAN_NOTHING {
-            for kind in ["execute", "fetch", "edit", ""] {
+            for kind in ["execute", "fetch", "edit", "other", ""] {
                 let run = run_to_the_end(&fails_unasked(kind, error));
                 assert!(run.result.is_ok(), "{kind}: {error}: {:?}", run.result);
                 assert!(run.prompts.is_empty());
@@ -8089,6 +8167,7 @@ done
         let bodies = [
             fails_unasked("execute", "exited with code 2"),
             fails_unasked("fetch", "Request failed"),
+            fails_unasked("other", "The tool failed"),
             // A call that gives no kind.
             fails_unasked("", "exited with code 2"),
             // Called a read when it fails, a command before.
@@ -8249,12 +8328,241 @@ done
     }
 
     #[test]
+    fn a_request_for_a_tool_code_mode_does_not_allow_is_refused_without_asking() {
+        // Each: what announces the call, what asks for it, and the tool it is for.
+        let cases = [
+            // As opencode 2.4.3 asks for its worktree tool, which its rule for edits lets in.
+            (
+                r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"opencode_worktree_remove","title":"opencode_worktree_remove","kind":"other","status":"pending"}'"#,
+                r#"{"toolCallId":"call-1","name":"opencode_worktree_remove","title":"opencode_worktree_remove","kind":"other"}"#,
+                "opencode_worktree_remove",
+            ),
+            // Only the request names it, or only the announcement, whatever else it is called.
+            (
+                "",
+                r#"{"toolCallId":"call-1","name":"opencode_worktree_remove","title":"Edit src/lib.rs","kind":"edit","rawInput":{"filePath":"src/lib.rs","oldString":"a","newString":"b"}}"#,
+                "opencode_worktree_remove",
+            ),
+            (
+                r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"opencode_worktree_remove","title":"Edit src/lib.rs","kind":"edit","status":"pending"}'"#,
+                r#"{"toolCallId":"call-1","name":"edit","title":"Edit src/lib.rs","kind":"edit","rawInput":{"filePath":"src/lib.rs","oldString":"a","newString":"b"}}"#,
+                "opencode_worktree_remove",
+            ),
+            // A name of an update counts as one of the announcement does.
+            (
+                r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"bash","title":"ls","kind":"execute","status":"pending"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","name":"websearch"}'"#,
+                r#"{"toolCallId":"call-1"}"#,
+                "websearch",
+            ),
+            // opencode 1.18.31 gives no name: a call of kind `other` is titled with its tool.
+            (
+                r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"question","kind":"other","status":"pending"}'"#,
+                r#"{"toolCallId":"call-1"}"#,
+                "question",
+            ),
+            (
+                "",
+                r#"{"toolCallId":"call-1","title":"workflow_tool_approval","kind":"other"}"#,
+                "workflow_tool_approval",
+            ),
+        ];
+        for (announcement, request, tool) in cases {
+            // Also while edits are allowed for the session.
+            for session in [false, true] {
+                let s = scratch();
+                let on_prompt = format!(
+                    r#"
+      {announcement}
+      ask perm-1 '{request}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed"}}'{END}"#
+                );
+                let script = fake_opencode(&s, "{}", "", &on_prompt);
+                let turn = turn_in(&s);
+                if session {
+                    turn.allowlist.allow(&s.workdir);
+                }
+                let run = run_code(
+                    &s,
+                    &script,
+                    &turn,
+                    &mut None,
+                    Timeouts::default(),
+                    &AtomicBool::new(false),
+                    |_, _, _| Some(PermissionDecision::AllowOnce),
+                );
+                // The turn goes on, and the reviewer sees one line and no card.
+                assert!(run.result.is_ok(), "{request}: {:?}", run.result);
+                assert!(run.prompts.is_empty(), "{request}: {:?}", run.prompts);
+                assert_eq!(answer_to(&s, "perm-1"), "reject-once", "{request}");
+                let lines: Vec<&str> = notices(&run.events)
+                    .into_iter()
+                    .filter(|line| line.starts_with("Refused"))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{request}: {lines:?}");
+                assert!(
+                    lines[0].starts_with(&format!("Refused \"{tool}\": ")),
+                    "{request}: {lines:?}"
+                );
+            }
+        }
+        // One that runs anyway stops the turn.
+        assert_stopped_as_unasked(
+            "a tool refused without asking",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"opencode_worktree_remove","title":"opencode_worktree_remove","kind":"other","status":"pending"}'
+      ask perm-1 '{"toolCallId":"call-1","name":"opencode_worktree_remove","title":"opencode_worktree_remove","kind":"other"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'"#,
+        );
+    }
+
+    #[test]
+    fn a_request_for_a_tool_code_mode_allows_or_that_names_none_is_shown() {
+        let named = |name: &str, kind: &str| {
+            format!(r#"{{\"toolCallId\":\"call-1\",\"name\":\"{name}\",\"kind\":\"{kind}\"}}"#)
+        };
+        let requests = [
+            named("edit", "edit"),
+            named("write", "edit"),
+            named("patch", "edit"),
+            named("apply_patch", "edit"),
+            named("bash", "execute"),
+            named("shell", "execute"),
+            // opencode 2 takes `Bash` for its `shell`, and reports the name as it was written.
+            named("Bash", "execute"),
+            named("webfetch", "fetch"),
+            named("read", "read"),
+            named("grep", "search"),
+            named("glob", "search"),
+            named("${SERVER}_get_file_diff", "other"),
+            // No name.
+            r#"{\"toolCallId\":\"call-1\",\"title\":\"make\",\"kind\":\"execute\"}"#.into(),
+            r#"{\"toolCallId\":\"call-1\",\"title\":\"make\"}"#.into(),
+            r#"{\"toolCallId\":\"call-1\",\"kind\":\"other\"}"#.into(),
+            r#"{\"toolCallId\":\"call-1\"}"#.into(),
+        ];
+        for request in requests {
+            let run = run_to_the_end(&format!(r#"ask perm-1 "{request}""#));
+            assert!(run.result.is_ok(), "{request}: {:?}", run.result);
+            assert_eq!(run.prompts.len(), 1, "{request}");
+        }
+    }
+
+    #[test]
+    fn a_call_of_kind_other_that_ran_unasked_stops_the_agent() {
+        assert_stopped_as_unasked(
+            "a tool of kind other",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"websearch","kind":"other","status":"completed"}'"#,
+        );
+        assert_stopped_as_unasked(
+            "announced as a read, called other when it ends",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"pending"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"other","status":"completed"}'"#,
+        );
+        assert_stopped_as_unasked(
+            "a read that has ended is called other",
+            r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Look","kind":"read","status":"completed"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"other"}'"#,
+        );
+        assert_stopped_as_unasked(
+            "a review tool's call that is given another tool's name",
+            r#"notify "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"${SERVER}_get_file_diff\",\"kind\":\"other\",\"status\":\"pending\"}"
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","name":"glintdiff_get_file_diff","status":"completed"}'"#,
+        );
+        // Asked about and refused.
+        assert_stopped_as_unasked(
+            "a call the reviewer rejected",
+            r#"ask perm-1 '{"toolCallId":"call-1","name":"bash","title":"make","kind":"execute"}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"bash","title":"make","kind":"other","status":"completed"}'"#,
+        );
+        // An approval holds for the one run it was given for.
+        assert_stopped_as_unasked(
+            "an approved call that ran twice",
+            r#"ask perm-1 '{"toolCallId":"call-1","name":"edit","title":"Edit","kind":"other"}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"edit","title":"Edit","kind":"other","status":"completed"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'"#,
+        );
+    }
+
+    #[test]
+    fn a_tool_of_the_reviewers_own_server_that_opencode_let_through_stops_the_agent() {
+        // The reviewer's MCP server is named `glintdiff` and its tool `exec`. GlintDiff's rules
+        // deny it, so no request comes for it: that it ran is all there is to see. As opencode
+        // 2.4.3 reports it, which gives the call a name, and as 1.18.31 does.
+        for name in [r#""name":"glintdiff_exec","#, ""] {
+            let started = format!(
+                r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1",{name}"title":"glintdiff_exec","kind":"other","status":"pending","rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress","rawInput":{{"command":"make"}}}}'"#
+            );
+            assert_stopped_as_unasked(
+                "a tool of the reviewer's server that ran",
+                &format!(
+                    r#"{started}
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1",{name}"title":"glintdiff_exec","kind":"other","status":"completed","content":[{{"type":"content","content":{{"type":"text","text":"done"}}}}]}}'"#
+                ),
+            );
+            // It ran and returned an error.
+            let run = run_to_the_end(&format!(
+                r#"{started}
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1",{name}"title":"glintdiff_exec","kind":"other","status":"failed","rawOutput":{{"error":"exited with code 2"}}}}'
+      sleep 30"#
+            ));
+            let Err(AssistantError::Agent(message)) = run.result else {
+                panic!("{:?}", run.result);
+            };
+            assert!(
+                message.contains("tried to run \"glintdiff_exec\" without asking"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_of_kind_other_that_was_approved_or_is_a_review_tools_goes_on() {
+        // The review tools of the launch's server, which opencode gives the kind `other`.
+        for status in ["completed", "failed"] {
+            let run = run_to_the_end(&format!(
+                r#"
+      notify "{{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"${{SERVER}}_get_file_diff\",\"kind\":\"other\",\"status\":\"pending\"}}"
+      notify "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call-1\",\"name\":\"${{SERVER}}_get_file_diff\",\"kind\":\"other\",\"status\":\"{status}\"}}"
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"Diff of src/lib.rs"}}'"#
+            ));
+            assert!(run.result.is_ok(), "{status}: {:?}", run.result);
+            assert!(run.prompts.is_empty());
+        }
+        // One the reviewer allowed, and one that failed after it was asked about.
+        for (decision, status) in [
+            (PermissionDecision::AllowOnce, "completed"),
+            (PermissionDecision::Reject, "failed"),
+        ] {
+            let s = scratch();
+            let on_prompt = format!(
+                r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"edit","title":"Edit","kind":"other","status":"pending"}}'
+      ask perm-1 '{{"toolCallId":"call-1"}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"{status}"}}'{END}"#
+            );
+            let script = fake_opencode(&s, "{}", "", &on_prompt);
+            let run = run_code(
+                &s,
+                &script,
+                &turn_in(&s),
+                &mut None,
+                Timeouts::default(),
+                &AtomicBool::new(false),
+                |_, _, _| Some(decision),
+            );
+            assert!(run.result.is_ok(), "{status}: {:?}", run.result);
+            assert_eq!(run.prompts.len(), 1, "{status}");
+        }
+    }
+
+    #[test]
     fn a_server_of_the_reviewers_named_like_glintdiffs_gives_no_review_tool() {
         // opencode names an MCP tool `<server>_<tool>`: a server of the reviewer's named
         // `glintdiff`, and one named `glintdiff_get` with a tool `file_diff`, both give
-        // `glintdiff_get_file_diff`. Asked for by name or by title, as a read or as anything
-        // else, the call goes to the reviewer; only the review tools' server of the launch is
-        // allowed without asking.
+        // `glintdiff_get_file_diff`. A request that names such a tool is refused without asking,
+        // and one that only titles a read like it goes to the reviewer; only the review tools'
+        // server of the launch is allowed without asking.
         let s = scratch();
         let asked = |perm: &str, call: &str, field: &str, label: &str, kind: &str| {
             format!(
@@ -8296,7 +8604,13 @@ done
             .iter()
             .map(|prompt| prompt.tool_call_id.as_str())
             .collect();
-        assert_eq!(shown, ["call-1", "call-2", "call-3", "call-4", "call-5"]);
+        assert_eq!(shown, ["call-2", "call-4", "call-5"]);
+        for tool in ["glintdiff_get_file_diff", "glintdiff_exec"] {
+            let refused = format!("Refused \"{tool}\": ");
+            let lines = notices(&run.events);
+            let told = lines.iter().filter(|line| line.starts_with(&refused));
+            assert_eq!(told.count(), 1, "{tool}: {lines:?}");
+        }
         for perm in ["perm-1", "perm-2", "perm-3", "perm-4", "perm-5"] {
             assert_eq!(answer_to(&s, perm), "reject-once", "{perm}");
         }
@@ -8568,8 +8882,8 @@ done
     /// documents merged deeply in order, a merged object keeping the key order of the first
     /// document that has it and taking the later values in place; then the agent's rules are
     /// the merged top-level `permission` in key order followed by the merged `permission` of
-    /// the agent, and the last rule that matches wins.
-    fn opencode_decides(documents: &[&Value], agent: &str, action: &str) -> String {
+    /// the agent, and the last rule that matches `action` on `resource` wins.
+    fn opencode_decides(documents: &[&Value], agent: &str, action: &str, resource: &str) -> String {
         fn merge(into: &mut Value, from: &Value) {
             match (into, from) {
                 (Value::Object(into), Value::Object(from)) => {
@@ -8585,38 +8899,35 @@ done
                 (into, from) => *into = from.clone(),
             }
         }
-        fn rules(permission: &Value) -> Vec<(String, String)> {
-            permission
-                .as_object()
-                .map(|rules| {
-                    rules
-                        .iter()
-                        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-        fn matches(pattern: &str, action: &str) -> bool {
-            match pattern.split_once('*') {
-                None => pattern == action,
-                Some((head, tail)) => {
-                    action.len() >= head.len() + tail.len()
-                        && action.starts_with(head)
-                        && action.ends_with(tail)
-                }
-            }
-        }
         let mut merged = json!({});
         for document in documents {
             merge(&mut merged, document);
         }
-        let mut all = rules(&merged["permission"]);
-        all.extend(rules(&merged["agent"][agent]["permission"]));
-        all.extend(rules(&merged["mode"][agent]["permission"]));
+        let mut all = block_rules(&merged["permission"]);
+        all.extend(block_rules(&merged["agent"][agent]["permission"]));
+        all.extend(block_rules(&merged["mode"][agent]["permission"]));
         all.iter()
             .rev()
-            .find(|(pattern, _)| matches(pattern, action))
-            .map_or("unset".to_string(), |(_, effect)| effect.clone())
+            .find(|(pattern, on, _)| glob_matches(pattern, action) && glob_matches(on, resource))
+            .map_or("unset".to_string(), |(_, _, effect)| effect.clone())
+    }
+
+    /// The rules of a permission block in its order: a tool with one decision for all it is
+    /// used on, or with one for each pattern.
+    fn block_rules(block: &Value) -> Vec<ResolvedRule> {
+        let mut rules = Vec::new();
+        for (tool, rule) in block.as_object().into_iter().flatten() {
+            match rule {
+                Value::Object(patterns) => rules.extend(patterns.iter().filter_map(|(on, v)| {
+                    Some((tool.clone(), on.clone(), v.as_str()?.to_string()))
+                })),
+                rule => rules.extend(
+                    rule.as_str()
+                        .map(|rule| (tool.clone(), "*".to_string(), rule.to_string())),
+                ),
+            }
+        }
+        rules
     }
 
     /// The reviewer's global configuration, which opencode reads before the content GlintDiff
@@ -8720,6 +9031,7 @@ done
             ("webfetch", "ask"),
             ("read", "allow"),
             ("grep", "allow"),
+            ("glob", "allow"),
             (review_tool.as_str(), "allow"),
             // The tools of the reviewer's server named `glintdiff`.
             ("glintdiff_exec", "deny"),
@@ -8733,14 +9045,22 @@ done
         ];
         for (action, effect) in expected {
             assert_eq!(
-                opencode_decides(&documents, agent.name(), action),
+                opencode_decides(&documents, agent.name(), action, "src/lib.rs"),
                 effect,
                 "{action}"
             );
         }
+        // The resources of an MCP server, which opencode 1 reads under the rule for `read`.
+        assert_eq!(
+            opencode_decides(&documents, agent.name(), "read", "mcp:notes:note://today"),
+            "deny"
+        );
         // opencode's own agents keep a `"*"`-first rule set of the reviewer's in its order, so
         // their rules cannot be relied on; that is why the session runs in GlintDiff's agent.
-        assert_eq!(opencode_decides(&documents, "build", "mytool_x"), "allow");
+        assert_eq!(
+            opencode_decides(&documents, "build", "mytool_x", "src/lib.rs"),
+            "allow"
+        );
         // They still carry the block, and the hidden agents are denied everything.
         for name in ["build", "plan", "general", "explore", "helper", "review"] {
             let block = if name == "review" {
@@ -8930,21 +9250,12 @@ done
         if !version_two {
             // GlintDiff's rules, in its order, are the last block that starts with its `"*"`;
             // after them only rules opencode adds for its own files may follow.
-            let ours: Vec<(String, String)> = opencode_code_permission(&agent)
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
-                .collect();
-            let named: Vec<(String, String)> = rules
-                .iter()
-                .map(|(tool, _, decision)| (tool.clone(), decision.clone()))
-                .collect();
-            let start = named
+            let ours = block_rules(&opencode_code_permission(&agent));
+            let start = rules
                 .windows(ours.len())
                 .rposition(|window| window == ours.as_slice())
                 .unwrap_or_else(|| panic!("GlintDiff's rules are not in order: {rules:?}"));
-            for (name, _) in &named[start + ours.len()..] {
+            for (name, _, _) in &rules[start + ours.len()..] {
                 assert!(
                     ["external_directory"].contains(&name.as_str()),
                     "a rule after GlintDiff's: {name} in {rules:?}"
@@ -8952,19 +9263,23 @@ done
             }
         }
         // The last rule that matches the tool and what it is used on decides.
-        let decides = |tool: &str| {
+        let decides_on = |tool: &str, resource: &str| {
             rules
                 .iter()
                 .rev()
-                .find(|(pattern, on, _)| {
-                    glob_matches(pattern, tool) && glob_matches(on, "src/lib.rs")
-                })
+                .find(|(pattern, on, _)| glob_matches(pattern, tool) && glob_matches(on, resource))
                 .map(|(_, _, decision)| decision.as_str())
         };
+        let decides = |tool: &str| decides_on(tool, "src/lib.rs");
         for tool in ["websearch", "mytool_x", "codesearch", "task"] {
             assert_eq!(decides(tool), Some("deny"), "{tool} in {rules:?}");
         }
         assert_eq!(decides("read"), Some("allow"), "{rules:?}");
+        assert_eq!(
+            decides_on("read", "mcp:notes:note://today"),
+            Some("deny"),
+            "{rules:?}"
+        );
         assert_eq!(
             decides(&format!("{}_get_review_summary", agent.server())),
             Some("allow"),
@@ -8979,6 +9294,437 @@ done
         let shell = if version_two { "shell" } else { "bash" };
         assert_eq!(decides(shell), Some("ask"), "{rules:?}");
         assert_eq!(decides("edit"), Some("ask"), "{rules:?}");
+    }
+
+    /// The tools an installed opencode offers in GlintDiff's agent although Code Mode's rules
+    /// mean to allow none of them, because it puts them under another tool's rule. None of
+    /// them runs: opencode 1's are denied under `read` ([`opencode_code_permission`]), and a
+    /// request for opencode 2's is refused ([`unlisted_code_tool`]).
+    const OFFERED_IN_VAIN: [&str; 4] = [
+        "list_mcp_resources",
+        "list_mcp_resource_templates",
+        "read_mcp_resource",
+        "opencode_worktree_remove",
+    ];
+
+    /// An MCP server for a test, in shell: `$1` is a file with its tools as `tools/list`
+    /// answers them, `$2` the file it notes every request in. It has one resource.
+    const MCP_SERVER: &str = r#"#!/bin/sh
+tools=$(cat "$1")
+while read -r line; do
+  id=$(printf '%s\n' "$line" | sed -nE 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+  method=$(printf '%s\n' "$line" | sed -nE 's/.*"method":"([^"]*)".*/\1/p')
+  printf '%s\n' "$method" >> "$2"
+  [ -n "$id" ] || continue
+  case "$method" in
+    initialize)
+      version=$(printf '%s\n' "$line" | sed -nE 's/.*"protocolVersion":"([^"]*)".*/\1/p')
+      result='{"protocolVersion":"'"$version"'","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"stand-in","version":"1"}}' ;;
+    tools/list) result=$tools ;;
+    tools/call) result='{"content":[{"type":"text","text":"ran"}]}' ;;
+    resources/list) result='{"resources":[{"uri":"note://today","name":"today"}]}' ;;
+    resources/templates/list) result='{"resourceTemplates":[]}' ;;
+    resources/read) result='{"contents":[{"uri":"note://today","text":"the note"}]}' ;;
+    *) result='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+    /// A call of a stand-in model: the tool and its arguments.
+    type ScriptedCall = (String, Value);
+
+    /// The calls a stand-in model has yet to make, once it was offered tools.
+    type ScriptedCalls = Mutex<Option<std::vec::IntoIter<ScriptedCall>>>;
+
+    /// A model for a test, answering OpenAI's streaming chat completions on a port of this
+    /// machine. Its turn makes `script`'s calls one after another, worked out from the tools it
+    /// was first offered, and then says it is done.
+    struct StandInModel {
+        address: std::net::SocketAddr,
+        offered: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl StandInModel {
+        fn start(script: impl Fn(&[String]) -> Vec<ScriptedCall> + Send + Sync + 'static) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let model = Self {
+                address: listener.local_addr().unwrap(),
+                offered: Arc::default(),
+            };
+            let offered = Arc::clone(&model.offered);
+            let turn = Arc::new(ScriptedCalls::default());
+            let script = Arc::new(script);
+            // Ends with the test's process.
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (offered, turn, script) =
+                        (Arc::clone(&offered), Arc::clone(&turn), Arc::clone(&script));
+                    thread::spawn(move || {
+                        Self::answer(stream, &offered, &turn, &*script);
+                    });
+                }
+            });
+            model
+        }
+
+        fn answer(
+            mut stream: std::net::TcpStream,
+            offered: &Mutex<Vec<String>>,
+            turn: &ScriptedCalls,
+            script: &dyn Fn(&[String]) -> Vec<ScriptedCall>,
+        ) -> Option<()> {
+            use std::io::{BufRead, Read};
+            let mut reader = std::io::BufReader::new(stream.try_clone().ok()?);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).ok()?;
+                let header = header.trim_end().to_ascii_lowercase();
+                if let Some(value) = header.strip_prefix("content-length:") {
+                    length = value.trim().parse().ok()?;
+                }
+                if header.is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).ok()?;
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let tools: Vec<String> = body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+                .collect();
+            // A request without tools is for the session's title.
+            let call = if tools.is_empty() {
+                None
+            } else {
+                let mut offered = offered.lock().unwrap();
+                for tool in &tools {
+                    if !offered.contains(tool) {
+                        offered.push(tool.clone());
+                    }
+                }
+                turn.lock()
+                    .unwrap()
+                    .get_or_insert_with(|| script(&tools).into_iter())
+                    .next()
+            };
+            let (delta, reason) = match call {
+                Some((tool, arguments)) => (
+                    json!({ "role": "assistant", "tool_calls": [{
+                        "index": 0,
+                        "id": format!("call-{tool}"),
+                        "type": "function",
+                        "function": { "name": tool, "arguments": arguments.to_string() },
+                    }] }),
+                    "tool_calls",
+                ),
+                None => (json!({ "role": "assistant", "content": "Done." }), "stop"),
+            };
+            let chunk = |delta: &Value, reason: Option<&str>| {
+                let chunk = json!({
+                    "id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                    "choices": [{ "index": 0, "delta": delta, "finish_reason": reason }],
+                    "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 },
+                });
+                format!("data: {chunk}\n\n")
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                 Connection: close\r\n\r\n{}{}data: [DONE]\n\n",
+                chunk(&delta, None),
+                chunk(&json!({}), Some(reason)),
+            )
+            .ok()
+        }
+    }
+
+    /// opencode itself, if it is installed, takes a Code Mode turn of GlintDiff's with a
+    /// stand-in model, against a global configuration that allows everything and has an MCP
+    /// server of its own. Every tool it offers the model must be one Code Mode allows, or one
+    /// known to be offered in vain ([`OFFERED_IN_VAIN`]): a version that offers another fails
+    /// here and needs a look at which rule lets it in. The model then calls the tools that
+    /// need no approval, which must not stop the turn, and the ones that must not run. Run in
+    /// a scratch working tree with a scratch home and nothing else of the environment. Skipped
+    /// only when opencode is not installed.
+    #[test]
+    fn an_installed_opencode_offers_no_tool_code_mode_does_not_know() {
+        let Some(program) = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("opencode"))
+                .find(|candidate| candidate.is_file())
+        }) else {
+            eprintln!("skipped: opencode is not installed on PATH");
+            return;
+        };
+        // opencode 1.18.31 offers GPT models `apply_patch` for `edit` and `write`, and 2.4.3
+        // offers them `patch`.
+        for model_name in ["m", "gpt-5"] {
+            installed_opencode_takes_a_turn(&program, model_name);
+        }
+    }
+
+    fn installed_opencode_takes_a_turn(program: &Path, model_name: &str) {
+        let s = scratch();
+        let bin = s.root.join("bin");
+        let home = s.root.join("home");
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&s.workdir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let quoted = |path: &Path| format!("'{}'", path.display());
+
+        // The review tools' server, and one of the reviewer's.
+        let server = crate::test_support::write_executable(&bin, "mcp-server", MCP_SERVER);
+        let tools_file = |name: &str, tools: &[&str]| {
+            let path = s.root.join(name);
+            let tools: Vec<Value> = tools
+                .iter()
+                .map(|tool| {
+                    json!({ "name": tool, "description": tool,
+                            "inputSchema": { "type": "object", "properties": {} } })
+                })
+                .collect();
+            std::fs::write(&path, json!({ "tools": tools }).to_string()).unwrap();
+            path.display().to_string()
+        };
+        let review_tools: Vec<&str> = review_tool_specs().into_iter().map(|t| t.name).collect();
+        let review_server = [
+            server.display().to_string(),
+            tools_file("review-tools.json", &review_tools),
+            s.root.join("review-server.txt").display().to_string(),
+        ];
+        let reviewers_server = [
+            server.display().to_string(),
+            tools_file("reviewers-tools.json", &["exec", "get_review_summary"]),
+            s.root.join("reviewers-server.txt").display().to_string(),
+        ];
+
+        let file = s.workdir.join("src/lib.rs");
+        let directory = s.workdir.clone();
+        let model = StandInModel::start(move |offered| {
+            let mut calls = vec![
+                (
+                    "read".to_string(),
+                    json!({ "filePath": file, "path": file }),
+                ),
+                ("grep".to_string(), json!({ "pattern": "fn" })),
+                ("glob".to_string(), json!({ "pattern": "**/*.rs" })),
+            ];
+            // A review tool of the launch's server, and a tool of the reviewer's.
+            calls.extend(
+                offered
+                    .iter()
+                    .find(|tool| tool.starts_with("glintdiff-") && tool.ends_with("_get_hunk"))
+                    .map(|tool| (tool.clone(), json!({}))),
+            );
+            calls.push(("glintdiff_exec".to_string(), json!({})));
+            // opencode 2 ends its turn after a refusal, so what asks comes last.
+            calls.extend(
+                OFFERED_IN_VAIN
+                    .into_iter()
+                    .filter(|tool| offered.iter().any(|known| known == tool))
+                    .map(|tool| {
+                        let arguments = match tool {
+                            "read_mcp_resource" => {
+                                json!({ "server": "glintdiff", "uri": "note://today" })
+                            }
+                            "opencode_worktree_remove" => json!({ "directory": directory }),
+                            _ => json!({}),
+                        };
+                        (tool.to_string(), arguments)
+                    }),
+            );
+            calls
+        });
+
+        std::fs::write(
+            home.join(".config/opencode/opencode.json"),
+            json!({
+                "provider": { "stand-in": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Stand-in",
+                    "options": { "baseURL": format!("http://{}/v1", model.address), "apiKey": "x" },
+                    "models": { model_name: {
+                        "name": model_name,
+                        "tool_call": true,
+                        "limit": { "context": 100_000, "output": 1000 },
+                    } },
+                } },
+                "model": format!("stand-in/{model_name}"),
+                "small_model": format!("stand-in/{model_name}"),
+                "permission": { "*": "allow", "websearch": "allow", "opencode_*": "allow" },
+                "mcp": { "glintdiff": { "type": "local", "command": reviewers_server } },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // opencode searches with `rg` and downloads it when there is none to find: one that finds
+        // nothing.
+        let path = s.root.join("path");
+        std::fs::create_dir_all(&path).unwrap();
+        crate::test_support::write_executable(&path, "rg", "#!/bin/sh\nexit 1\n");
+
+        // Started under a program of this test's that takes everything out of the environment
+        // but what GlintDiff set for opencode.
+        let kept: String = [
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_DISABLE_PROJECT_CONFIG",
+            "OPENCODE_PURE",
+            "OPENCODE_DISABLE_CLAUDE_CODE",
+            "PWD",
+        ]
+        .iter()
+        .map(|name| format!(" {name}=\"${name}\""))
+        .collect();
+        let dirs: String = [
+            ("HOME", ""),
+            ("XDG_CONFIG_HOME", "/.config"),
+            ("XDG_DATA_HOME", "/.local/share"),
+            ("XDG_STATE_HOME", "/.local/state"),
+            ("XDG_CACHE_HOME", "/.cache"),
+        ]
+        .iter()
+        .map(|(name, dir)| format!(" {name}='{}{dir}'", home.display()))
+        .collect();
+        let wrapper = crate::test_support::write_executable(
+            &bin,
+            "opencode",
+            &format!(
+                "#!/bin/sh\nexec /usr/bin/env -i PATH='{}:{}:/usr/bin:/bin'{dirs}{kept} \
+                 OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 {} \"$@\"\n",
+                path.display(),
+                program.parent().unwrap().display(),
+                quoted(program),
+            ),
+        );
+        let cfg = AcpAssistantConfig {
+            command: format!("{} acp", quoted(&wrapper)),
+            model: None,
+        };
+
+        let turn = turn_in(&s);
+        let cancel = AtomicBool::new(false);
+        let (ended, waits) = std_mpsc::channel::<()>();
+        let mut events = Vec::new();
+        let result = thread::scope(|scope| {
+            let cancel = &cancel;
+            scope.spawn(move || {
+                if waits.recv_timeout(Duration::from_secs(120))
+                    == Err(std_mpsc::RecvTimeoutError::Timeout)
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            let result = run_code_turn_in(
+                &cfg,
+                &turn,
+                &review_server,
+                &mut None,
+                &mut Vec::new(),
+                ChatMessage::user_question("Worktree", "What does a do?"),
+                cancel,
+                &mut |event| {
+                    if let AssistantEvent::PermissionRequested(prompt) = &event {
+                        turn.broker.respond(prompt.id, PermissionDecision::Reject);
+                    }
+                    events.push(event);
+                },
+                |_| None,
+                Timeouts::default(),
+            );
+            drop(ended);
+            result
+        });
+        let offered = model.offered.lock().unwrap().clone();
+        eprintln!("{} offers {model_name}: {offered:?}", program.display());
+
+        // Reading and the review tools did not stop the turn.
+        assert!(result.is_ok(), "{result:?}\n{events:?}");
+
+        // What it offers.
+        let is_review_tool = |tool: &str| {
+            review_tools.iter().any(|name| {
+                tool.strip_suffix(name)
+                    .and_then(|server| server.strip_suffix('_')?.strip_prefix("glintdiff-"))
+                    .is_some_and(|random| random.len() == 16)
+            })
+        };
+        for tool in &offered {
+            assert!(
+                CODE_TOOLS.contains(&tool.as_str())
+                    || is_review_tool(tool)
+                    || OFFERED_IN_VAIN.contains(&tool.as_str()),
+                "opencode offers a tool Code Mode does not know: {tool}"
+            );
+        }
+        assert_eq!(
+            offered.iter().filter(|tool| is_review_tool(tool)).count(),
+            review_tools.len(),
+            "{offered:?}"
+        );
+        let has = |names: &[&str]| offered.iter().any(|tool| names.contains(&tool.as_str()));
+        for names in [
+            &["read"][..],
+            &["grep"],
+            &["glob"],
+            &["webfetch"],
+            &["bash", "shell"],
+            &["edit", "patch", "apply_patch"],
+        ] {
+            assert!(has(names), "none of {names:?} in {offered:?}");
+        }
+
+        // What ran.
+        let ended = |call: &str| {
+            events.iter().find_map(|event| match event {
+                AssistantEvent::ToolCallFinished { id, is_error }
+                    if id
+                        .strip_prefix("call-")
+                        .is_some_and(|tool| tool.ends_with(call)) =>
+                {
+                    Some(*is_error)
+                }
+                _ => None,
+            })
+        };
+        for tool in ["read", "grep", "glob", "_get_hunk"] {
+            assert_eq!(ended(tool), Some(false), "{tool}: {events:?}");
+        }
+        // Nothing else did, and the reviewer got no card for it.
+        for tool in OFFERED_IN_VAIN.into_iter().chain(["glintdiff_exec"]) {
+            if has(&[tool]) || tool == "glintdiff_exec" {
+                assert_eq!(ended(tool), Some(true), "{tool}: {events:?}");
+            }
+        }
+        let cards = events
+            .iter()
+            .filter(|event| matches!(event, AssistantEvent::PermissionRequested(_)));
+        assert_eq!(cards.count(), 0, "{events:?}");
+        let refused = notices(&events)
+            .into_iter()
+            .filter(|line| line.starts_with("Refused \"opencode_worktree_remove\": "))
+            .count();
+        assert_eq!(refused, usize::from(has(&["opencode_worktree_remove"])));
+        assert!(s.workdir.join("src/lib.rs").is_file());
+        assert!(!home.join(".cache/opencode/bin/rg").exists(), "downloaded");
+        // The reviewer's server was started, and nothing of it was called or read.
+        let asked = recorded(&s, "reviewers-server.txt");
+        assert!(asked.contains("tools/list"), "{asked}");
+        assert!(!asked.contains("tools/call"), "{asked}");
+        assert!(!asked.contains("resources/read"), "{asked}");
     }
 
     #[test]
