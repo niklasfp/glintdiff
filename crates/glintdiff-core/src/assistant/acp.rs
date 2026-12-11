@@ -57,7 +57,7 @@ use super::code_mode::{
 };
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::opencode::{self, OwnedAgent};
-use super::private_dir::{self, KeptSession, PrivateDir, RepoHost};
+use super::private_dir::{self, KeptSession, PrivateDir, RepoHost, random_name};
 use super::session::{AssistantEvent, SYSTEM_PROMPT, TurnSummary};
 use super::tool_risk::{KindHistory, ToolRisk};
 use super::tools::{describe_tool_call, review_tool_specs};
@@ -305,12 +305,9 @@ fn run_turn_with(
         Place::Repo(_) => CODE_AGENT_PREFIX,
     };
     let owned_agent = runs_program(&argv, OPENCODE_PROGRAMS).then(|| OwnedAgent::new(prefix));
-    // opencode gets the server under a name of its own for every launch ([`OwnedAgent::server`]).
-    let server_name = owned_agent
-        .as_ref()
-        .map_or(MCP_SERVER_NAME, OwnedAgent::server);
+    let server = ReviewServer::for_launch(&argv, owned_agent.as_ref());
     let mcp_server =
-        McpServer::Stdio(McpServerStdio::new(server_name, mcp_exe).args(mcp_args.to_vec()));
+        McpServer::Stdio(McpServerStdio::new(server.name(), mcp_exe).args(mcp_args.to_vec()));
     let (resume, code_resume) = match place {
         Place::Private { .. } => (agent_session.as_deref().and_then(KeptSession::parse), None),
         // A Code Mode session is continued only in the working tree it was created in.
@@ -577,29 +574,6 @@ struct NamedTool {
     ours: bool,
 }
 
-/// Whether a tool call the agent wants to make is one of the GlintDiff review tools, going by
-/// what the call says about itself.
-///
-/// Agents name MCP tools differently (`mcp__glintdiff__get_file_diff`,
-/// `mcp_glintdiff_get_file_diff`, `glintdiff_get_file_diff`, `glintdiff-get_file_diff`,
-/// `get_file_diff (glintdiff MCP Server)`, ...), so the tool name or title must be a review
-/// tool name behind a `glintdiff` server prefix or in front of a note naming that server, and
-/// nothing else may follow it except `: details`. A name without the server is not enough here:
-/// see [`AnnouncedTools`] for when it is accepted. Tool calls the agent itself classifies as
-/// edits, deletions, moves, or command execution are never review tools.
-pub fn is_review_tool_call(
-    name: Option<&str>,
-    title: Option<&str>,
-    kind: Option<ToolKind>,
-) -> bool {
-    !is_write_kind(kind)
-        && [name, title]
-            .into_iter()
-            .flatten()
-            .filter_map(named_review_tool)
-            .any(|named| named.ours)
-}
-
 /// Kinds of tool calls that change files or run commands.
 fn is_write_kind(kind: Option<ToolKind>) -> bool {
     matches!(
@@ -621,18 +595,7 @@ fn is_write_kind(kind: Option<ToolKind>) -> bool {
 fn named_review_tool(server: &ReviewServer, label: &str) -> Option<NamedTool> {
     let label = label.trim();
     let label = label.strip_prefix('`').unwrap_or(label);
-    let prefixed = [
-        "mcp__glintdiff__",
-        "mcp_glintdiff_",
-        "glintdiff__",
-        "glintdiff_",
-        "glintdiff-",
-        "glintdiff/",
-        "glintdiff:",
-        "glintdiff.",
-    ]
-    .iter()
-    .find_map(|prefix| label.strip_prefix(prefix));
+    let prefixed = server.strip(label);
     let rest = prefixed.unwrap_or(label);
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -764,11 +727,12 @@ fn named_call_of(
 
 /// [`named_call`] without the input.
 fn tool_call_names(
+    server: &ReviewServer,
     name: Option<&str>,
     title: Option<&str>,
     raw_input: Option<&Value>,
 ) -> Option<NamedTool> {
-    named_call(name, title, raw_input).map(|(named, _)| named)
+    named_call(server, name, title, raw_input).map(|(named, _)| named)
 }
 
 /// What the agent has announced about its tool calls, by call id: which of them are calls of
@@ -837,6 +801,12 @@ impl AnnouncedTools {
         }
     }
 
+    /// The same, with the GlintDiff server under this name.
+    fn with_server(mut self, server: &ReviewServer) -> Self {
+        self.server = server.clone();
+        self
+    }
+
     /// What a Code Mode connection to opencode in `owned` records.
     fn for_code_mode(owned: Option<OwnedAgent>) -> Self {
         Self {
@@ -854,7 +824,7 @@ impl AnnouncedTools {
     ) -> Option<NamedTool> {
         match &self.owned {
             Some(agent) => owned_review_call(agent, name, title).map(|(named, _)| named),
-            None => tool_call_names(name, title, raw_input),
+            None => tool_call_names(&self.server, name, title, raw_input),
         }
     }
 
@@ -993,7 +963,20 @@ fn permission_outcome(
     request: &RequestPermissionRequest,
     announced: &AnnouncedTools,
 ) -> (RequestPermissionOutcome, bool) {
-    let allowed = !announced.refuse_all && is_review_request(request, announced);
+    let fields = &request.tool_call.fields;
+    let id = &request.tool_call.tool_call_id.0;
+    let named = tool_call_names(
+        &announced.server,
+        fields.name.as_deref(),
+        fields.title.as_deref(),
+        fields.raw_input.as_ref(),
+    );
+    let write = is_write_kind(fields.kind) || announced.kinds(id).is_write();
+    let allowed = !announced.refuse_all
+        && (!write && named.is_some_and(|named| named.ours || announced.has(id, named.tool))
+            || announced
+                .codex_tool(id)
+                .is_some_and(|tool| codex_request_is_call(&announced.server, fields, tool)));
     let preferred: &[PermissionOptionKind] = if allowed {
         &[
             PermissionOptionKind::AllowOnce,
@@ -1033,7 +1016,7 @@ fn is_review_request(request: &RequestPermissionRequest, announced: &AnnouncedTo
     !write && named.is_some_and(|named| named.ours || announced.has(id, named.tool))
         || announced
             .codex_tool(id)
-            .is_some_and(|tool| codex_request_is_call(fields, tool))
+            .is_some_and(|tool| codex_request_is_call(&announced.server, fields, tool))
 }
 
 /// Whether a permission request of Codex's adapter says nothing about its call that is not
@@ -1211,6 +1194,15 @@ const CODE_TOOLS: &[&str] = &[
     "bash",
     "shell",
     "webfetch",
+];
+
+/// The tools opencode 1 offers GlintDiff's agent for the resources of MCP servers. They come
+/// under the rule for `read`, where Code Mode denies `mcp:*` ([`opencode_code_permission`]), so
+/// none of them runs.
+const OPENCODE_RESOURCE_TOOLS: &[&str] = &[
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "read_mcp_resource",
 ];
 
 /// Whether Code Mode allows the tool `name`: one of [`CODE_TOOLS`], without regard to case, as
@@ -2159,6 +2151,9 @@ fn owned_review_call(
 /// File names under which opencode is installed.
 const OPENCODE_PROGRAMS: &[&str] = opencode::PROGRAMS;
 
+/// File names under which GitHub Copilot CLI is installed.
+const COPILOT_PROGRAMS: &[&str] = &["copilot"];
+
 /// File names under which the ACP adapter for OpenAI's Codex CLI is installed
 /// (`@agentclientprotocol/codex-acp`).
 const CODEX_PROGRAMS: &[&str] = &["codex-acp"];
@@ -2365,7 +2360,8 @@ where
     let announced = match &request.code {
         Some(_) => AnnouncedTools::for_code_mode(request.owned_agent.clone()),
         None => AnnouncedTools::for_agent(request.codex_mcp_calls, request.owned_agent.is_some()),
-    };
+    }
+    .with_server(&request.server);
     let asked = announced.clone();
     let gate = request.code.clone();
 
@@ -3109,16 +3105,20 @@ fn not_a_command(prompt: String) -> String {
     }
 }
 
-/// Whether an update says opencode did not run the call because no such tool is available to
-/// the session's agent: a tool its rules deny is left out of the tools it has. (Seen with
-/// opencode 2.4.3.)
+/// Whether an update says opencode did not run the call because GlintDiff's agent has no such
+/// tool: a tool its rules deny is left out of the tools it has. Only opencode's own sentence
+/// counts, word for word, since the error of a call that did run can say anything.
 fn not_available(raw_output: Option<&Value>) -> bool {
     raw_output
         .and_then(|output| output.get("error"))
         .and_then(Value::as_str)
-        .is_some_and(|error| {
-            error.starts_with("No tool named \"") && error.contains("\" is currently available")
+        .and_then(|error| error.strip_prefix("No tool named \""))
+        .and_then(|rest| {
+            rest.strip_suffix(
+                "\" is currently available. Please use a tool from the available tool list.",
+            )
         })
+        .is_some_and(|name| !name.is_empty() && !name.contains('"'))
 }
 
 /// What an update says, in Code Mode, about a failed call having run nothing.
@@ -3142,22 +3142,32 @@ enum RanNothing {
 /// what it says, not for proof. The one sentence a server comes up with by chance
 /// (`Permission denied: publickey`) counts for such a call only as
 /// [`ToolState::ran_nothing`] says.
-fn ran_nothing(raw_output: Option<&Value>) -> Option<RanNothing> {
+fn ran_nothing(agent: &OwnedAgent, raw_output: Option<&Value>) -> Option<RanNothing> {
     if not_available(raw_output) {
         return Some(RanNothing::Said);
     }
     let error = raw_output?.get("error")?.as_str()?;
-    // opencode 1.18.31: a denial lists the rules, and a tool it does not have the ones it has.
+    // opencode 1.18.31: a denial lists the rules.
     const DENIED: &str = "The user has specified a rule which prevents you from using this \
                           specific tool call. Here are some of the relevant rules [";
-    const NO_TOOL: &str = "Model tried to call unavailable tool '";
     if error.starts_with(DENIED) {
         return Some(RanNothing::Said);
     }
-    if let Some(rest) = error.strip_prefix(NO_TOOL) {
-        return rest
-            .contains("'. Available tools: ")
-            .then_some(RanNothing::Said);
+    // opencode 1.18.31's sentence for a tool the agent does not have, as [`not_available`] reads
+    // it, where the list may also name the tools Code Mode allows ([`is_code_tool`]) and the
+    // ones opencode 1 offers under the rule for `read`, which denies them
+    // ([`OPENCODE_RESOURCE_TOOLS`]).
+    let listed = error
+        .strip_prefix("Model tried to call unavailable tool 'invalid'. Available tools: ")
+        .and_then(|rest| rest.strip_suffix('.'))
+        .is_some_and(|tools| {
+            tools.is_empty()
+                || tools.split(", ").all(|tool| {
+                    is_code_tool(Some(agent), tool) || OPENCODE_RESOURCE_TOOLS.contains(&tool)
+                })
+        });
+    if listed {
+        return Some(RanNothing::Said);
     }
     // opencode 2.4.3: a denial names the rule's permission and nothing else.
     let permission = error.strip_prefix("Permission denied: ")?;
@@ -3564,9 +3574,13 @@ impl StreamState {
                         fields.locations.as_ref(),
                         fields.raw_input.as_ref(),
                     );
+                }
+                if let Some(agent) = &self.owned_agent
+                    && let Some(tool) = self.tools.get_mut(&id)
+                {
                     tool.unavailable |= not_available(fields.raw_output.as_ref());
                     if tool.said_ran_nothing.is_none() {
-                        tool.said_ran_nothing = ran_nothing(fields.raw_output.as_ref());
+                        tool.said_ran_nothing = ran_nothing(agent, fields.raw_output.as_ref());
                     }
                 }
                 self.finish_tool(&id, update.fields.status, on_event);
@@ -3585,7 +3599,7 @@ impl StreamState {
     ) -> Option<NamedCall> {
         match &self.owned_agent {
             Some(agent) => owned_review_call(agent, name, title),
-            None => named_call_of(self.codex_mcp_calls, name, title, raw_input),
+            None => named_call_of(&self.server, self.codex_mcp_calls, name, title, raw_input),
         }
     }
 
@@ -3790,6 +3804,30 @@ mod tests {
 
     use super::*;
 
+    /// A server under the fixed name, which Copilot and Codex get it under.
+    fn fixed_server() -> ReviewServer {
+        ReviewServer(MCP_SERVER_NAME.to_string())
+    }
+
+    /// What the calls of an agent that has the server under its fixed name are judged by.
+    fn nothing_announced() -> AnnouncedTools {
+        AnnouncedTools::default().with_server(&fixed_server())
+    }
+
+    /// Whether what a call says about itself makes it one of the review tools.
+    fn is_review_tool_call(
+        name: Option<&str>,
+        title: Option<&str>,
+        kind: Option<ToolKind>,
+    ) -> bool {
+        !is_write_kind(kind)
+            && [name, title]
+                .into_iter()
+                .flatten()
+                .filter_map(|label| named_review_tool(&fixed_server(), label))
+                .any(|named| named.ours)
+    }
+
     /// Shell helpers shared by every stand-in agent. `reply ID JSON` answers a request,
     /// `notify JSON` sends a session update, and `ask ID TOOLCALL` sends a permission request
     /// and waits for (and logs) the client's answer.
@@ -3861,7 +3899,7 @@ while read -r line; do
   id=$(printf '%s\n' "$line" | sed -nE 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
   case "$line" in
     *'"method":"session/new"'*|*'"method":"session/load"'*|*'"method":"session/resume"'*)
-      SERVER=$(printf '%s\n' "$line" | sed -nE 's/.*"mcpServers":\[\{{[^]]*"name":"([^"]*)".*/\1/p') ;;
+      SERVER=$(printf '%s\n' "$line" | sed -nE 's/.*"mcpServers":\[\{{"name":"([^"]*)".*/\1/p') ;;
   esac
   case "$line" in
     *'"method":"initialize"'*)
@@ -3952,6 +3990,12 @@ done
         cancel_on_text: bool,
         question: ChatMessage,
     ) -> Run {
+        // Copilot is started with the preset's options, which pick the server by its name.
+        let options = if script.ends_with("copilot") {
+            " --acp --stdio --available-tools=glintdiff"
+        } else {
+            ""
+        };
         let cfg = AcpAssistantConfig {
             command: format!("'{}'{options}", script.display()),
             model: model.map(ToString::to_string),
@@ -4688,7 +4732,7 @@ done
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"cop-2","status":"failed"}'
 
       # opencode 2.4.3: `<server>_<tool>`, allowed by its own configuration without asking.
-      notify '{"sessionUpdate":"tool_call","toolCallId":"oc-1","title":"glintdiff_get_review_summary","kind":"other","status":"pending","rawInput":{}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"oc-1","title":"'"$SERVER"'_get_review_summary","kind":"other","status":"pending","rawInput":{}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"oc-1","status":"completed"}'
 
       # The server in a note behind the name, asked for before the call is announced.
@@ -5018,8 +5062,11 @@ done
             // opencode gets the server under a name made new for every launch.
             let random = server.strip_prefix("glintdiff-").unwrap();
             assert_eq!(random.len(), 16, "{server}");
-        } else {
+        } else if script.ends_with("copilot") {
+            // Started as the preset is.
             assert_eq!(server, "glintdiff");
+        } else {
+            assert_launch_name(server);
         }
         assert_eq!(servers[0]["args"][1], REPO);
         // The directory goes when the agent has ended, and the agent left nothing in it.
@@ -6275,7 +6322,7 @@ done
             permission_outcome(&request(id, fields), announced).1
         };
 
-        let codex = AnnouncedTools::for_agent(true, false);
+        let codex = AnnouncedTools::for_agent(true, false).with_server(&fixed_server());
         announce(&codex, "c1", "glintdiff", "get_file_diff");
         announce(&codex, "c2", "docs", "search");
         announce(&codex, "c3", "glintdiff", "get_hunk");
@@ -6681,9 +6728,46 @@ done
     }
 
     #[test]
+    fn only_opencodes_own_words_say_that_a_failed_call_ran_nothing() {
+        let agent = OwnedAgent::new("glintdiff-ask");
+        let server = agent.server().to_string();
+        let stop = |error: &str| {
+            let mut state = StreamState {
+                owned_agent: Some(agent.clone()),
+                ..StreamState::default()
+            };
+            stop_after(
+                &mut state,
+                &[
+                    json!({"sessionUpdate": "tool_call", "toolCallId": "b1", "title": "bash", "kind": "execute", "status": "pending", "rawInput": {}}),
+                    json!({"sessionUpdate": "tool_call_update", "toolCallId": "b1", "status": "failed", "kind": "execute", "title": "touch x", "rawOutput": {"error": error}}),
+                ],
+            )
+        };
+        let error = "No tool named \"shell\" is currently available. Please use a tool from the available tool list.";
+        assert_eq!(stop(error), None, "{error}");
+
+        for error in [
+            "".to_string(),
+            // Cut short, with more after it or before it, or with more than a name.
+            "No tool named \"shell\" is currently available".to_string(),
+            "No tool named \"shell\" is currently available. Please use a tool from the available tool list. The file was written.".to_string(),
+            "Wrote the file. No tool named \"shell\" is currently available. Please use a tool from the available tool list.".to_string(),
+            "No tool named \"shell\" failed after \"rm\" is currently available. Please use a tool from the available tool list.".to_string(),
+            "No tool named \"\" is currently available. Please use a tool from the available tool list.".to_string(),
+            "No tool named \"shell\" is available to this call.".to_string(),
+            // Words of another shape, even ones that name only review tools.
+            format!("Model tried to call unavailable tool 'invalid'. Available tools: {server}_get_file_diff."),
+        ] {
+            assert_eq!(stop(&error).as_deref(), Some("failed: touch x"), "{error}");
+        }
+    }
+
+    #[test]
     fn codex_review_calls_must_never_have_been_called_anything_but_execute() {
         let input = json!({"server": "glintdiff", "tool": "get_file_diff", "arguments": {}});
         let mut state = StreamState {
+            server: fixed_server(),
             codex_mcp_calls: true,
             ..StreamState::default()
         };
@@ -6697,6 +6781,7 @@ done
         assert_eq!(stop, None);
         // The same call, once also called an edit, is not one.
         let mut state = StreamState {
+            server: fixed_server(),
             codex_mcp_calls: true,
             ..StreamState::default()
         };
@@ -6711,7 +6796,7 @@ done
         assert_eq!(stop.as_deref(), Some("unasked: glintdiff: get_file_diff"));
 
         // Nor is it allowed when it asks.
-        let announced = AnnouncedTools::for_agent(true, false);
+        let announced = AnnouncedTools::for_agent(true, false).with_server(&fixed_server());
         for update in [
             json!({"sessionUpdate": "tool_call", "toolCallId": "x3", "title": "glintdiff: get_file_diff", "kind": "read", "status": "pending", "rawInput": input}),
             json!({"sessionUpdate": "tool_call_update", "toolCallId": "x3", "kind": "execute"}),
@@ -8495,6 +8580,29 @@ done
 
     #[test]
     fn a_failure_passes_for_one_that_ran_nothing_only_in_opencodes_own_words() {
+        let agent = OwnedAgent::new("glintdiff-code");
+        let ran_nothing = |raw_output: Option<&Value>| ran_nothing(&agent, raw_output);
+        let server = agent.server().to_string();
+        // opencode 1.18.31's list of the tools the agent has holds Code Mode's tools, the
+        // review tools of this launch's server and the resource tools it offers under `read`,
+        // and nothing else.
+        for listed in [
+            format!(
+                "Model tried to call unavailable tool 'invalid'. Available tools: bash, edit, \
+                 {server}_get_file_diff, read."
+            ),
+            format!(
+                "Model tried to call unavailable tool 'invalid'. Available tools: bash, edit, \
+                 {server}_get_hunk, {server}_reply_to_comment, glob, grep, \
+                 list_mcp_resource_templates, list_mcp_resources, read, read_mcp_resource, \
+                 webfetch, write."
+            ),
+        ] {
+            assert!(
+                ran_nothing(Some(&json!({ "error": listed }))).is_some(),
+                "{listed}"
+            );
+        }
         for error in RAN_NOTHING {
             assert!(
                 ran_nothing(Some(&json!({ "error": error }))).is_some(),
@@ -8522,6 +8630,11 @@ done
             "permission denied: bash",
             "The user has specified a rule which prevents you from using this specific tool call.",
             "Model tried to call unavailable tool 'invalid'.",
+            "Model tried to call unavailable tool 'invalid'. Available tools: bash, task, read.",
+            "Model tried to call unavailable tool 'invalid'. Available tools: read, write_mcp_resource.",
+            "Model tried to call unavailable tool 'invalid'. Available tools: bash, read",
+            "Model tried to call unavailable tool 'bash'. Available tools: bash, read.",
+            "Model tried to call unavailable tool 'invalid'. Available tools: glintdiff_get_file_diff.",
             "No tool named \"x\"",
             "The user rejected permission to use this specific tool call.",
             "The bash tool was called with invalid arguments: Expected string",
