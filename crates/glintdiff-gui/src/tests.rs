@@ -12029,9 +12029,24 @@ fn load_anyway_holds_through_a_comment_a_mark_and_a_reload_on_the_readers_row() 
         scroll_main_to(&mut rt, 6_000.0);
         let offset = main_offset(&rt);
         assert!(offset > 5_000.0, "{layout:?}: the diff scrolled: {offset}");
+        // The reading position is where the cursor line is drawn, not the offset: Rune
+        // re-bases the offset when rows above the viewport are measured, and keeps what is
+        // shown where it is.
+        let top_of = |rt: &Runtime<AppState>, line: u32| {
+            span_of_key(rt, &rt.state.diff_line_key(DiffSide::New, line)).map(|(top, _)| top)
+        };
         let edited = LARGE_EDITS.step_by(500).map(|line| line as u32);
+        let tops: Vec<_> = edited
+            .clone()
+            .map(|line| (line, top_of(&rt, line)))
+            .collect();
         let line = cursor_on_a_line_in_view(&mut rt, edited);
-        assert_eq!(main_offset(&rt), offset, "{layout:?}");
+        let top = tops
+            .iter()
+            .find(|(l, _)| *l == line)
+            .and_then(|(_, top)| *top);
+        assert!(top.is_some(), "{layout:?}");
+        assert_eq!(top_of(&rt, line), top, "{layout:?}");
         let cursor = (DiffSide::New, line);
         assert_eq!(cursor_line(&rt), Some(cursor));
 
@@ -12044,7 +12059,7 @@ fn load_anyway_holds_through_a_comment_a_mark_and_a_reload_on_the_readers_row() 
                 hunks,
                 "{layout:?}: {what}"
             );
-            assert_eq!(main_offset(rt), offset, "{layout:?}: {what}");
+            assert_eq!(top_of(rt, line), top, "{layout:?}: {what}");
             assert_eq!(cursor_line(rt), Some(cursor), "{layout:?}: {what}");
         };
 

@@ -993,7 +993,7 @@ fn linked_image(image: El, url: String) -> El {
         .role("link")
         .help(url.clone())
         .cursor(Cursor::Pointer)
-        .on_press_tx(move |st: &mut AppState, tx: &mut Tx| st.open_preview_link(&url, tx))
+        .on_press(move |st: &mut AppState, tx: &mut Tx| st.open_preview_link(&url, tx))
 }
 
 /// A Markdown style in the theme's colours and the configured fonts: body text in the
@@ -1124,7 +1124,7 @@ fn render_pictures(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .fill(theme.bar)
                 .border(1.0, theme.border_subtle)
                 .cursor(Cursor::Pointer)
-                .on_press_tx(move |st: &mut AppState, tx: &mut Tx| st.zoom_preview(step, tx))
+                .on_press(move |st: &mut AppState, tx: &mut Tx| st.zoom_preview(step, tx))
                 .child(text(caption).font(theme.small(kit)).color(theme.ink)),
         );
     }

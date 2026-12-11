@@ -21,7 +21,7 @@ use glintdiff_core::pull_request::{review_phrase, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
-    Anim, ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, Icon, KeyEvent, Phase, PointerEvent,
+    ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, Icon, KeyEvent, Phase, PointerEvent,
     ScrollSpec, Spring, Tx, col, el, icon, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
@@ -858,7 +858,7 @@ fn render_toolbar(
                         theme.border_subtle
                     },
                 )
-                .on_press_tx(|st: &mut AppState, tx: &mut Tx| {
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
                     if st.palette_open {
                         st.palette_open = false;
                     } else {
@@ -1600,7 +1600,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                     .radius(5.0)
                     .fill(theme.bar)
                     .border(1.0, theme.border_subtle)
-                    .on_press_tx(|st: &mut AppState, tx: &mut Tx| {
+                    .on_press(|st: &mut AppState, tx: &mut Tx| {
                         st.open_composer(None, None);
                         tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
                     })
@@ -1642,7 +1642,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                     .radius(5.0)
                     .fill(theme.bar)
                     .border(1.0, theme.border_subtle)
-                    .on_press_tx(|st: &mut AppState, tx| st.jump_back(Some(tx)))
+                    .on_press(|st: &mut AppState, tx: &mut Tx| st.jump_back(Some(tx)))
                     .child(text("←").font(theme.small(kit)).color(
                         if s.jump_history.can_go_back() {
                             theme.ink
@@ -1659,7 +1659,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                     .radius(5.0)
                     .fill(theme.bar)
                     .border(1.0, theme.border_subtle)
-                    .on_press_tx(|st: &mut AppState, tx| st.jump_forward(Some(tx)))
+                    .on_press(|st: &mut AppState, tx: &mut Tx| st.jump_forward(Some(tx)))
                     .child(text("→").font(theme.small(kit)).color(
                         if s.jump_history.can_go_forward() {
                             theme.ink
@@ -2170,21 +2170,9 @@ pub(crate) fn rows_land_at_once() -> GrowthSpec {
 }
 
 /// The column in a main pane's scroll view: the rows of its list, or what stands in for
-/// them. It takes a new height in the frame it is laid out, as its rows do.
-///
-/// Its height changes every time rows are laid out and measured. Left to ease to it, as an
-/// element does by default, it would be moving through all the frames in which the rows
-/// around the viewport are laid out, and while anything in a scroll view moves, Rune holds a
-/// row that was scrolled to (`Tx::scroll_into_view`) in view but not in place: a line that
-/// was jumped to would then move by as much as the rows above it turn out taller or shorter
-/// than they were taken to be.
+/// them.
 fn main_content(key: &'static str, gap: f32) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .padding(10.0)
-        .gap(gap)
-        .frame_motion(Anim::INSTANT)
+    col().key(key).w_full().padding(10.0).gap(gap)
 }
 
 /// Space between the blocks of the diff pane (file comments, gap rows, hunk cards).
@@ -2843,7 +2831,7 @@ fn render_hunk_header(
                 .py(2.0)
                 .radius(4.0)
                 .fill(theme.panel)
-                .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
                     if st.main_rows_are(stamp) {
                         st.open_composer(None, Some(hunk_index));
                         tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
@@ -3299,7 +3287,7 @@ fn published_controls(s: &AppState, c: &ReviewComment, theme: &GuiTheme, kit: &K
             .radius(4.0)
             .fill(theme.panel)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+            .on_press(move |st: &mut AppState, tx: &mut Tx| {
                 st.reply_to_published(cid);
                 if st.thread_dialog.is_some() {
                     tx.focus_when_shown(crate::thread_actions_ui::THREAD_REPLY_INPUT_KEY, false);
@@ -3387,7 +3375,7 @@ pub(crate) fn render_inline_comment_card(
                                 .radius(4.0)
                                 .fill(theme.panel)
                                 .cursor(Cursor::Pointer)
-                                .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                                .on_press(move |st: &mut AppState, tx: &mut Tx| {
                                     st.open_comment_editor(cid);
                                     if st.composer_open {
                                         tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
@@ -4577,7 +4565,7 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .py(4.0)
                 .radius(5.0)
                 .fill(theme.accent)
-                .on_press_tx(|st: &mut AppState, tx: &mut Tx| {
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
                     st.open_publish_modal();
                     if st.publish_open {
                         tx.focus_when_shown(PUBLISH_INPUT_KEY, false);
@@ -4709,7 +4697,7 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .radius(4.0)
                     .fill(theme.panel)
                     .cursor(Cursor::Pointer)
-                    .on_background_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                    .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
                         if st.acts_on_drawn_repository() {
                             st.jump_to_pr_thread(&thread_id, Some(tx));
                         }
@@ -5217,7 +5205,7 @@ fn mount_def_picker(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
                     theme.border_subtle
                 },
             )
-            .on_press_tx(move |st: &mut AppState, tx| {
+            .on_press(move |st: &mut AppState, tx: &mut Tx| {
                 st.def_picker = None;
                 if peek_only || !m_clone.is_changed_file {
                     st.open_peek_snippet(&m_clone);
@@ -5385,7 +5373,7 @@ fn mount_peek_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
                 .py(5.0)
                 .radius(5.0)
                 .fill(theme.accent)
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
                     st.peek_snippet = None;
                     st.navigate_to_target(
                         jump_sym.path.clone(),
@@ -5769,7 +5757,7 @@ fn mount_about_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut V
                         .fill(theme.panel)
                         .border(1.0, theme.border_subtle)
                         .cursor(Cursor::Pointer)
-                        .on_press_tx(|_st: &mut AppState, tx: &mut Tx| {
+                        .on_press(|_st: &mut AppState, tx: &mut Tx| {
                             let _ = tx.open_url(glintdiff_core::APP_REPO_URL);
                         })
                         .child(
