@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -280,6 +280,7 @@ pub fn restore_terminal_after_panic() {
         return;
     }
     release_mouse(&mut io::stdout());
+    let _ = execute!(io::stdout(), DisableFocusChange);
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
@@ -489,6 +490,7 @@ pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
 fn release_picker(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
     if TERMINAL_HELD.swap(false, Ordering::SeqCst) {
         release_mouse(terminal.backend_mut());
+        let _ = execute!(terminal.backend_mut(), DisableFocusChange);
         let _ = disable_raw_mode();
         let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
         let _ = terminal.show_cursor();
@@ -631,6 +633,9 @@ fn take_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
     TERMINAL_HELD.store(true, Ordering::SeqCst);
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    // Where the terminal reports it, a permission card counts as seen only while the terminal
+    // has the keyboard ([`crate::code_mode_view::terminal_focus`]).
+    let _ = execute!(stdout, EnableFocusChange);
     let backend = CrosstermBackend::new(stdout);
     Ok(Terminal::new(backend)?)
 }
@@ -642,6 +647,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, model
             let _ = io::Write::write_all(terminal.backend_mut(), protocol.clear_sequence());
         }
         release_mouse(terminal.backend_mut());
+        let _ = execute!(terminal.backend_mut(), DisableFocusChange);
         let _ = disable_raw_mode();
         let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
         let _ = terminal.show_cursor();
@@ -1086,6 +1092,8 @@ fn next_input(
                 }
                 return Ok(Some(msg));
             }
+            Event::FocusGained => return Ok(Some(Msg::TerminalFocus(true))),
+            Event::FocusLost => return Ok(Some(Msg::TerminalFocus(false))),
             Event::Resize(..) => {
                 *last_resize_at = Some(Instant::now());
                 return Ok(None);
@@ -2040,10 +2048,12 @@ fn execute_effects(
                 TERMINAL_HELD.store(false, Ordering::SeqCst);
                 // The editor gets the mouse too; the event loop takes it back if it should.
                 release_mouse(terminal.backend_mut());
+                let _ = execute!(terminal.backend_mut(), DisableFocusChange);
                 let _ = disable_raw_mode();
                 let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
                 let status = Command::new(&cmd).args(&args).status();
                 let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+                let _ = execute!(terminal.backend_mut(), EnableFocusChange);
                 let _ = enable_raw_mode();
                 TERMINAL_HELD.store(true, Ordering::SeqCst);
                 let _ = terminal.clear();

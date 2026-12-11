@@ -197,17 +197,29 @@ pub fn answer(model: &mut AppModel, decision: PermissionDecision, effects: &mut 
 }
 
 /// After a frame: the card it showed counts from the first frame that showed it, and one it did
-/// not show (another tab, a dialog over it) counts again from when it is seen.
+/// not show (another tab, a dialog over it, a terminal without the keyboard) counts again from
+/// when it is seen.
 pub fn card_drawn(model: &mut AppModel, now: std::time::Instant) {
     let visible = model.permission_card_drawn.get().filter(|_| {
-        matches!(
-            model.overlay,
-            Overlay::None | Overlay::AssistantPrompt { .. }
-        )
+        model.terminal_focused
+            && matches!(
+                model.overlay,
+                Overlay::None | Overlay::AssistantPrompt { .. }
+            )
     });
     match visible {
         Some(id) => model.permission_arming.show(id, now),
         None => model.permission_arming.hide(),
+    }
+}
+
+/// The terminal got or lost the keyboard, where it reports that: while the reviewer is in
+/// another window the card is not taken for seen, and it counts again from the first frame
+/// after the terminal has the keyboard back.
+pub fn terminal_focus(model: &mut AppModel, focused: bool) {
+    model.terminal_focused = focused;
+    if !focused {
+        model.permission_arming.hide();
     }
 }
 

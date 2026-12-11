@@ -20,7 +20,7 @@ use glintdiff_core::pull_request::open_pull_request;
 use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_gui::cli::{self, Invocation};
 use glintdiff_gui::repository_ui::{FileMenu, menu_items};
-use glintdiff_gui::{AppState, GuiConfig, app_spec, login_env, nav_modifiers};
+use glintdiff_gui::{AppState, GuiConfig, app_spec, code_mode_ui, login_env, nav_modifiers};
 use rune::{App, Titlebar};
 
 /// Reads the command line into the startup config, whether `--repo` named the repository, the
@@ -227,6 +227,9 @@ fn main() {
     // Quitting normally: a panic this run had was caught, and is no crash.
     .on_quit(|_: &mut AppState, _| crash::discard_reports_of_this_run())
     .on_modifiers(nav_modifiers)
+    // A permission card counts as seen only while the window shows and has the keyboard.
+    .on_visibility(code_mode_ui::window_visibility)
+    .on_focus(code_mode_ui::window_focus)
     .args(rune_args)
     .run();
 }

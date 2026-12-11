@@ -945,6 +945,10 @@ pub struct AppModel {
     /// [`glintdiff_core::assistant::code_mode::HELD_KEY_GAP`] has passed is a held key's
     /// repeat and answers nothing.
     pub permission_key_at: Option<std::time::Instant>,
+    /// Whether the terminal has the keyboard, as it last said (focus reporting): a permission
+    /// card counts as seen only while it does. A terminal that does not report focus never
+    /// says otherwise.
+    pub terminal_focused: bool,
 
     pub overlay: Overlay,
     pub dirty_banner: bool,
@@ -1655,6 +1659,7 @@ impl AppModel {
             permission_arming: Default::default(),
             permission_card_drawn: Default::default(),
             permission_key_at: None,
+            terminal_focused: true,
             overlay: Overlay::None,
             dirty_banner: false,
             crash: None,
@@ -4153,6 +4158,8 @@ pub enum Msg {
         column: u16,
         row: u16,
     },
+    /// The terminal got (`true`) or lost the keyboard.
+    TerminalFocus(bool),
     /// The pointer moved to the cell at `column`, `row` and so onto another link, or off one.
     PointerMoved {
         column: u16,
@@ -4458,6 +4465,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::WatcherDirty => {
             model.dirty_banner = true;
+            return effects;
+        }
+        Msg::TerminalFocus(focused) => {
+            crate::code_mode_view::terminal_focus(model, focused);
             return effects;
         }
         Msg::PointerMoved { column, row } => {

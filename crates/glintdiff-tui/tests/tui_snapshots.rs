@@ -21016,6 +21016,49 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
 }
 
 #[test]
+fn a_permission_card_is_not_seen_while_the_terminal_does_not_have_the_keyboard() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
+    use glintdiff_core::workspace_view::InspectorTab;
+    use std::time::Instant;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.focus = glintdiff_tui::state::FocusPane::Inspector;
+    model.inspector_tab = InspectorTab::Assistant;
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(1, true))),
+    );
+    let _ = render_to_string(&mut model, 160, 36);
+    assert!(
+        model
+            .permission_arming
+            .armed(1, Instant::now() + PERMISSION_ARMING)
+    );
+
+    // The reviewer went to another window: the card does not count, also over the frames
+    // drawn meanwhile.
+    let _ = update(&mut model, Msg::TerminalFocus(false));
+    assert_eq!(model.permission_arming, PermissionArming::default());
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("Edit src/calc.rs"), "{screen}");
+    assert_eq!(model.permission_arming, PermissionArming::default());
+    // Back: it counts from the frame after.
+    let before = Instant::now();
+    let _ = update(&mut model, Msg::TerminalFocus(true));
+    let _ = render_to_string(&mut model, 160, 36);
+    assert!(!model.permission_arming.armed(1, before));
+    assert!(
+        model
+            .permission_arming
+            .armed(1, Instant::now() + PERMISSION_ARMING)
+    );
+}
+
+#[test]
 fn a_permission_card_counts_from_when_it_is_seen_and_a_held_key_answers_nothing() {
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
     use glintdiff_core::assistant::AssistantEvent;

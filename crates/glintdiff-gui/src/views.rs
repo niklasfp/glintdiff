@@ -193,10 +193,14 @@ pub fn render_app(
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
     // A dialog over the permission card hides it; the start page and the Review Queue page do
-    // too.
+    // too, and so does a window that is off screen or does not have the keyboard.
     crate::code_mode_ui::card_built(
         s,
-        overlays.is_empty() && !s.start_page_open && !s.queue.page.open,
+        overlays.is_empty()
+            && !s.start_page_open
+            && !s.queue.page.open
+            && s.window_visible
+            && s.window_focused,
         std::time::Instant::now(),
     );
     // A link's preview card floats over whatever the link is in.

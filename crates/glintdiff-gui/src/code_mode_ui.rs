@@ -418,14 +418,39 @@ fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> String {
 }
 
 /// After the view is built: the card it showed counts from the first frame that showed it, and
-/// one it did not show, or that a dialog or the start page covers (`uncovered` false), counts
-/// again from when it is seen.
+/// one it did not show, or that a dialog or the start page covers or that is in a window off
+/// screen or without the keyboard (`uncovered` false), counts again from when it is seen.
 pub fn card_built(s: &AppState, uncovered: bool, now: std::time::Instant) {
     let mut arming = s.permission_arming.get();
     match s.permission_card_built.get().filter(|_| uncovered) {
         Some(id) => arming.show(id, now),
         None => arming.hide(),
     }
+    s.permission_arming.set(arming);
+}
+
+/// The window went off screen (minimised, hidden, covered whole) or came back
+/// (`rune::App::on_visibility`). A card off screen is not seen, though the window may still
+/// build frames: it counts again from the first frame once the window is back.
+pub fn window_visibility(s: &mut AppState, visible: bool, _: &mut Tx) {
+    s.window_visible = visible;
+    if !visible {
+        hide_card(s);
+    }
+}
+
+/// The window got or lost the keyboard (`rune::App::on_focus`). While the reviewer is in
+/// another application the card is not taken for seen either.
+pub fn window_focus(s: &mut AppState, focused: bool, _: &mut Tx) {
+    s.window_focused = focused;
+    if !focused {
+        hide_card(s);
+    }
+}
+
+fn hide_card(s: &AppState) {
+    let mut arming = s.permission_arming.get();
+    arming.hide();
     s.permission_arming.set(arming);
 }
 

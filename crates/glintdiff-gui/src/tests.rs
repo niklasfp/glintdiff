@@ -28000,6 +28000,67 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
 }
 
 #[test]
+fn a_permission_card_is_not_seen_while_the_window_is_off_screen_or_without_the_keyboard() {
+    use crate::code_mode_ui::PERMISSION_CARD_KEY;
+    use glintdiff_core::assistant::RunnerUpdate;
+    use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
+    use std::time::Instant;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Rename the function.");
+    state.inspector_tab = InspectorTab::Assistant;
+    // The window's hooks, as `main` gives them.
+    let mut rt = rune::App::new(crate::app_spec(|| unreachable!("the state is given")))
+        .init(move || state)
+        .on_visibility(crate::code_mode_ui::window_visibility)
+        .on_focus(crate::code_mode_ui::window_focus)
+        .headless_runtime((1320.0, 820.0), Env::new(true, 2.0));
+    frames(&mut rt);
+    rt.window_focus(true);
+    rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(1, true))));
+    frames(&mut rt);
+    assert!(rt.find(PERMISSION_CARD_KEY).is_some());
+    assert!(
+        rt.state
+            .permission_arming
+            .get()
+            .armed(1, Instant::now() + PERMISSION_ARMING)
+    );
+
+    type Away = fn(&mut Runtime<AppState>, bool);
+    let ways: [(&str, Away); 2] = [
+        ("off screen", |rt, back| rt.set_live_visible(back)),
+        ("without the keyboard", |rt, back| rt.window_focus(back)),
+    ];
+    for (how, away) in ways {
+        // Gone: it does not count, also over the frames the window may still build.
+        away(&mut rt, false);
+        assert_eq!(
+            rt.state.permission_arming.get(),
+            PermissionArming::default(),
+            "{how}"
+        );
+        frames(&mut rt);
+        assert_eq!(
+            rt.state.permission_arming.get(),
+            PermissionArming::default(),
+            "{how}"
+        );
+        // Back: it counts from then.
+        let before = Instant::now();
+        away(&mut rt, true);
+        frames(&mut rt);
+        let arming = rt.state.permission_arming.get();
+        assert!(!arming.armed(1, before), "{how}");
+        assert!(arming.armed(1, Instant::now() + PERMISSION_ARMING), "{how}");
+    }
+}
+
+#[test]
 fn a_permission_card_counts_from_when_it_is_seen_and_a_held_key_answers_nothing() {
     use crate::code_mode_ui::PERMISSION_CARD_KEY;
     use glintdiff_core::assistant::ChatEntry;

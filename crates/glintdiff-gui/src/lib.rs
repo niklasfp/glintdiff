@@ -796,6 +796,11 @@ pub struct AppState {
     pub permission_arming: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
     /// The request whose card the frame being built shows, if any.
     pub permission_card_built: std::cell::Cell<Option<u64>>,
+    /// Whether the window is on screen, as the window last said ([`code_mode_ui::window_visibility`]).
+    /// A permission card counts as seen only while it is and the window has the keyboard.
+    pub window_visible: bool,
+    /// Whether the window has the keyboard, as the window last said ([`code_mode_ui::window_focus`]).
+    pub window_focused: bool,
 
     pub settings: GuiSettingsState,
     /// Font picker inputs, installed-font list and the families applied to Rune.
@@ -1121,6 +1126,8 @@ impl AppState {
             code_wanted: false,
             permission_arming: Default::default(),
             permission_card_built: Default::default(),
+            window_visible: true,
+            window_focused: true,
             settings: GuiSettingsState::default(),
             fonts_ui: FontSettingsUi::default(),
             patterns_ui: PatternsUi::default(),

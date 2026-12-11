@@ -848,6 +848,8 @@ impl AppState {
         next.diff_layout = self.diff_layout;
         next.diff_opts.ignore_whitespace = self.diff_opts.ignore_whitespace;
         next.nav_modifier_held = self.nav_modifier_held;
+        next.window_visible = self.window_visible;
+        next.window_focused = self.window_focused;
         next.background.set_wait(self.background.waits());
         // Stamps and keys of rows go on counting, so none of the repository left behind
         // names a row of the new one.
