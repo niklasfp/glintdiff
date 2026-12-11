@@ -27685,11 +27685,26 @@ fn gui_forget_browse_ref_keeps_the_listing_when_nothing_is_remembered() {
 
 #[test]
 fn gui_a_failed_restore_asks_for_the_listing_again() {
-    let fx = ref_and_tree_paths_fixture();
+    let mut fx = ref_and_tree_paths_fixture();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&fx.config.repo_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["branch", "base", "main"]);
+    fx.config.cli_base = Some("base".into());
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     drain_answers(&mut state);
     state.switch_workspace_view(WorkspaceView::Repo, None);
     drain_answers(&mut state);
+
+    // The base the review was opened with is deleted, so neither the reload nor its restore
+    // resolves. (The repository itself stays: the open review holds files in it, which
+    // Windows does not let anything delete.)
+    git(&["branch", "-D", "base"]);
 
     // A reload starts, and a ref is browsed while it is on its way: the ref's listing is
     // wanted, not sent, and the target it is of is remembered.
@@ -27697,10 +27712,29 @@ fn gui_a_failed_restore_asks_for_the_listing_again() {
     state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
     assert!(state.repo_files_requested());
 
-    // The reload and its restore both fail: the repository is gone.
-    std::fs::remove_dir_all(&fx.config.repo_path).unwrap();
     assert!(state.apply_next_answer(), "the reload's failure");
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Reload failed")),
+        "{:?}",
+        state.status_message
+    );
+    assert_eq!(
+        state.outstanding_requests(),
+        1,
+        "only the restore is on its way, the listing still waits"
+    );
     assert!(state.apply_next_answer(), "the restore's failure");
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Reload failed")),
+        "{:?}",
+        state.status_message
+    );
     assert!(
         state.outstanding_requests() > 0,
         "the listing was asked for after the failures"
