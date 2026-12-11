@@ -50,7 +50,9 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
         frame.render_widget(Block::default().style(t.surface_style()), area);
     }
 
-    let header_height = 1 + u16::from(model.dirty_banner) + u16::from(model.crash.is_some());
+    let browsing = model.is_read_only_browse();
+    let header_height =
+        1 + u16::from(model.dirty_banner) + u16::from(model.crash.is_some()) + u16::from(browsing);
     let v_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -296,6 +298,27 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         );
         lines.push(unlink_clipped(banner, area.width));
     }
+    if let Some(browse) = model
+        .browse_ref()
+        .filter(|_| model.view() == WorkspaceView::Repo)
+    {
+        let banner = format!(" {} ", browse.banner());
+        let hint = format!(" {} ", glintdiff_core::refs::BROWSE_RETURN_HINT);
+        let y = area.y.saturating_add(lines.len() as u16);
+        model.hits.add_segments(
+            area.x,
+            y,
+            area.right(),
+            &[
+                (banner.as_str(), Some(Action::ReturnToWorkingTree)),
+                (hint.as_str(), None),
+            ],
+        );
+        lines.push(Line::from(vec![
+            Span::styled(banner, t.banner_style()),
+            Span::styled(hint, Style::default().fg(t.muted)),
+        ]));
+    }
     if model.dirty_banner {
         let text = " Changes detected — press r to reload ";
         let y = area.y.saturating_add(lines.len() as u16);
@@ -476,6 +499,12 @@ fn nav_title(model: &AppModel) -> String {
 fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     if model.view() == WorkspaceView::Repo && model.history.is_commits() {
         crate::history_view::render_navigator(model, frame, area);
+        return;
+    }
+    if model.view() == WorkspaceView::Repo
+        && model.history.sub_view == crate::state::NavSubView::Branches
+    {
+        crate::branches_view::render_navigator(model, frame, area);
         return;
     }
     let t = model.tui_theme.clone();
@@ -2607,6 +2636,15 @@ fn render_search_overlay(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
                     Span::styled(format!("  [{flags}]"), Style::default().fg(t.muted)),
                 ]));
             }
+            if is_text
+                && model.view() == WorkspaceView::Repo
+                && let Some(note) = glintdiff_core::refs::browse_search_note(model.browse_ref())
+            {
+                lines.push(Line::styled(
+                    format!(" {note}"),
+                    Style::default().fg(t.warn),
+                ));
+            }
             lines.push(Line::styled(
                 format!(" {}", search.status_line()),
                 Style::default().fg(t.muted),
@@ -2879,13 +2917,10 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               h/l Collapse / expand a group or folder, go to the pane beside   Enter / Space Activate row",
                 ),
                 Line::raw(
-                    " Code nav:     gd / Ctrl-] Go to definition   K Peek definition   Ctrl-o/i Jump back/forward",
-                ),
-                Line::raw(
                     " Panes:        Tab / Shift-Tab Cycle pane   b / [ Toggle files   i Toggle side panel   \\ / gv Review / Repo",
                 ),
                 Line::raw(
-                    " Repo commits: gc Commits   a Scope   f Filter   m Merges   H File history   Enter Open   Esc Back",
+                    " Repo lists:   gc Files / Commits / Branches   Commits: a Scope  f Filter  m Merges  H History  Enter Open  Esc Back",
                 ),
                 Line::from(format!(
                     "               1-4 Side panel tab, Review View: {review_tabs}"
@@ -2915,6 +2950,9 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Images:       I Compare a changed image (Side by side / Flip / Difference)   < / > Old / new in Flip",
                 ),
                 Line::raw(
+                    " Worktrees:    gw Main and linked worktrees   Enter Switch   c Compare with base   y Copy path",
+                ),
+                Line::raw(
                     " Navigator:    t Cycle Triage/Tree/Flat   a Changed / All files   u Unreviewed only   f Flagged/Stale only",
                 ),
                 Line::raw(
@@ -2922,6 +2960,9 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     "               , Settings panel   e Open in $EDITOR   r Reload Git refs & working tree   q Quit",
+                ),
+                Line::raw(
+                    " Providers:    S Sync GitHub PR & Atlassian Jira/Confluence   P Publish PR review (confirm modal)",
                 ),
                 Line::raw(
                     "               ! Crash report of the last run, when there is one (y Copy  o Report on GitHub  d Dismiss)",
@@ -2936,16 +2977,16 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               U Edit the selected comment (in the diff: the card under the cursor)",
                 ),
                 Line::raw(
-                    "               z Fold or open the selected comment's card in the diff   y Copy its link if published",
+                    "               H Show all comments, only yours, or only GitHub's threads (All / Mine / GitHub)",
                 ),
                 Line::raw(
-                    "               H Show all comments, only yours, or only GitHub's threads (All / Mine / GitHub)",
+                    "               z Fold or open the selected comment's card in the diff   y Copy its link if published",
                 ),
                 Line::raw(
                     " Fuzzy jump:   ↑/↓, Tab/Shift-Tab or Ctrl-n/p Move the selection   Enter Jump   Esc Close",
                 ),
                 Line::raw(
-                    " Providers:    S Sync GitHub PR & Atlassian Jira/Confluence   P Publish PR review (confirm modal)",
+                    " Code nav:     gd / Ctrl-] Go to definition   K Peek definition   Ctrl-o/i Jump back/forward",
                 ),
                 Line::raw(
                     "               # Open a pull request by number or URL (reviewed without checking it out)",
@@ -2963,7 +3004,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               Tab Details (j/k scroll them, Tab or Esc back to the rows)   p Hide or show the details",
                 ),
                 Line::raw(
-                    " Worktrees:   gw Main and linked worktrees   Enter Switch   c Compare with base   y Copy path",
+                    " Repo refs:    Enter Browse read-only   c Compare   v Commits   f Filter   Esc Working tree   gw Worktrees",
                 ),
                 Line::raw(
                     " AST Symbols:  Enter Jump to symbol   / Filter the list (fn: struct: by kind)   Esc Clear filter",

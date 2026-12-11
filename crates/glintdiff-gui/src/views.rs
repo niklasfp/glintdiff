@@ -15,6 +15,7 @@ use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow};
+use glintdiff_core::history::HistorySubView;
 use glintdiff_core::providers::{ReviewVerdict, build_publish_request_from_comments};
 use glintdiff_core::pull_request::{review_phrase, review_title};
 use glintdiff_core::references::IssuePin;
@@ -79,6 +80,13 @@ pub fn render_app(
 
     if let Some(notice) = crate::crash_ui::render_crash_notice(s, theme, kit) {
         root = root.child(notice);
+    }
+    if s.view() == WorkspaceView::Repo
+        && s.is_read_only_browse()
+        && !s.covers_review()
+        && let Some(banner) = render_browse_banner(s, theme, kit)
+    {
+        root = root.child(banner);
     }
     if s.dirty_banner && !s.covers_review() {
         root = root.child(render_dirty_banner(theme, kit));
@@ -909,6 +917,43 @@ fn render_toolbar(
     frame
 }
 
+/// The banner of Browse-at-Ref: what is read, that it is read-only, and the one step back.
+fn render_browse_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let browse = s.browse_ref()?;
+    Some(
+        row()
+            .key("browse-ref-banner")
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .gap(10.0)
+            .center_y()
+            .fill(theme.info.alpha(0.18))
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.info)
+            .child(
+                text(browse.banner())
+                    .font(theme.ui_semibold(kit))
+                    .color(theme.info),
+            )
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .key("browse-ref-return")
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(theme.selected_bg)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|st: &mut AppState| st.return_to_working_tree())
+                    .child(
+                        text("Return to working tree")
+                            .font(theme.small(kit))
+                            .color(theme.accent),
+                    ),
+            ),
+    )
+}
+
 fn render_dirty_banner(theme: &GuiTheme, kit: &Kit) -> El {
     row()
         .key("dirty-banner")
@@ -1013,6 +1058,9 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     if s.history_is_commits() {
         return crate::history_ui::render_navigator(s, theme, kit);
     }
+    if s.branches_shown() {
+        return crate::branches_ui::render_navigator(s, theme, kit);
+    }
     let filter_pill = |id: &'static str, f: NavFilter| {
         let active = s.nav_filter == f;
         row()
@@ -1060,9 +1108,10 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle);
     if s.view() == WorkspaceView::Repo {
-        // `Files | Commits`: the navigator's two lists. The commits list has its own header.
-        let sub = |id: &'static str, label: &'static str, commits: bool| {
-            let active = commits == s.history.is_commits();
+        // `Files | Commits | Branches`: the navigator's three lists. The commits and branches
+        // lists have their own headers.
+        let sub = |id: &'static str, label: &'static str, target: HistorySubView| {
+            let active = s.history.sub_view == target;
             let mut el = text(label)
                 .key(id)
                 .px(7.0)
@@ -1075,8 +1124,8 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             }
             el.cursor(Cursor::Pointer)
                 .on_press(move |st: &mut AppState| {
-                    if st.history.is_commits() != commits {
-                        st.toggle_history_subview();
+                    if st.history.sub_view != target {
+                        st.select_history_subview(target);
                     }
                 })
         };
@@ -1085,8 +1134,9 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .w_full()
                 .gap(4.0)
                 .center_y()
-                .child(sub("nav-files", "Files", false))
-                .child(sub("nav-commits", "Commits", true)),
+                .child(sub("nav-files", "Files", HistorySubView::Files))
+                .child(sub("nav-commits", "Commits", HistorySubView::Commits))
+                .child(sub("nav-branches", "Branches", HistorySubView::Branches)),
         );
     }
     header = header.child(if s.view() == WorkspaceView::Review {
@@ -3917,6 +3967,20 @@ fn mount_search(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El
                 .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
                 .child(text(heading).font(theme.ui_semibold(kit)).color(theme.ink)),
         );
+
+    if is_text
+        && s.is_read_only_browse()
+        && let Some(note) = glintdiff_core::refs::browse_search_note(s.browse_ref())
+    {
+        card = card.child(
+            row().w_full().px(12.0).py(6.0).child(
+                text(note)
+                    .key("repo-search-scope")
+                    .font(theme.small(kit))
+                    .color(theme.warn),
+            ),
+        );
+    }
 
     if is_text {
         let input = TextInput::new(&s.search_input)

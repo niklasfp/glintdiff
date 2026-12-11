@@ -499,6 +499,37 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     });
     gui.frames(&mut rec, "tree_filtered_drawn", 40);
 
+    // Repo View's branches: the list, its filter, the movement keys and Browse-at-Ref.
+    gui.text_key(&mut rec, "open_branches_g", "g");
+    gui.text_key(&mut rec, "open_branches_c", "c");
+    gui.frames(&mut rec, "branches_list", 10);
+    gui.settle(&mut rec);
+    gui.text_key(&mut rec, "branch_filter_f", "f");
+    gui.text_key(&mut rec, "branch_filter_type", "main");
+    gui.key(&mut rec, "branch_filter_done", Key::Enter, Mods::default());
+    gui.key(
+        &mut rec,
+        "branch_move",
+        Key::Text("j".into()),
+        Mods::default(),
+    );
+    gui.settle(&mut rec);
+    if !gui.rt.state.branches_shown() {
+        return Err("the Branches navigator is not shown: gc did not reach it".to_string());
+    }
+    let rows = gui.rt.state.branch_rows();
+    let index = (0..rows.len())
+        .find(|index| {
+            matches!(
+                rows.get(*index),
+                Some(glintdiff_gui::rows::BranchRow::Ref(_))
+            )
+        })
+        .ok_or_else(|| "the Branches navigator has no ref row to browse".to_string())?;
+    gui.rt.state.branches.cursor = index;
+    gui.key(&mut rec, "branch_browse", Key::Enter, Mods::default());
+    gui.frames(&mut rec, "browse_ref_source", 10);
+    gui.key(&mut rec, "branch_return", Key::Escape, Mods::default());
     gui.text_key(&mut rec, "switch_to_review_view", "\\");
     rec.memory("after_repo_round_trip");
 

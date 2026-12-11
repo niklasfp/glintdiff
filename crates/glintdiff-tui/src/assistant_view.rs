@@ -104,7 +104,11 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     }
     bottom.push(status_line(model, width));
 
-    let transcript_height = height.saturating_sub(bottom.len());
+    // The browsing note takes a row of its own, so the newest line stays in view.
+    let note = model
+        .is_read_only_browse()
+        .then_some(glintdiff_core::refs::BROWSE_AI_NOTE);
+    let transcript_height = height.saturating_sub(bottom.len() + usize::from(note.is_some()));
     // The header row comes first, then a row per draft or citation.
     let first = area
         .y
@@ -137,6 +141,13 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     lines.truncate(transcript_height);
     while lines.len() < transcript_height {
         lines.push(Line::raw(""));
+    }
+    if let Some(note) = note {
+        // The assistant answers about the review; the browsed ref is not what it read.
+        lines.insert(
+            0,
+            Line::styled(format!(" {note}"), Style::default().fg(t.warn)),
+        );
     }
     lines.extend(bottom);
     frame.render_widget(Paragraph::new(lines).style(t.panel_style()), area);

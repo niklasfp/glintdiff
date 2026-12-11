@@ -290,6 +290,14 @@ impl AppState {
         // A cursor is where it was put at once: a mark that fades in behind a held key would
         // trail the cursor it marks.
         tx.instant();
+        // The Branches navigator owns the movement keys while it has the keyboard.
+        if self.view() == crate::WorkspaceView::Repo
+            && self.history.sub_view == glintdiff_core::history::HistorySubView::Branches
+            && self.focused_pane() == FocusPane::Files
+        {
+            self.branch_move(step, tx);
+            return true;
+        }
         // The commit inspector and the commits list own the movement keys while they have
         // the keyboard, whatever the navigator sub-view.
         if self.history_move(step, tx) {
@@ -712,6 +720,9 @@ impl AppState {
 
     /// `X`: flags the hunk under the cursor.
     pub fn flag_cursor_hunk(&mut self, tx: &mut Tx) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         let Some(hunk) = self.hunk_for_key(tx) else {
             return;
         };

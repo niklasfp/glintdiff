@@ -289,26 +289,51 @@ impl AppState {
         self.view() == crate::WorkspaceView::Repo && self.history.is_commits()
     }
 
-    /// `gc`: show the `Commits` navigator, or go back to `Files`.
+    /// `gc`: the next navigator sub-view: `Files`, `Commits`, `Branches`.
     pub fn toggle_history_subview(&mut self) {
+        // Leaving Review View resets the navigator to `Files` first, as the toggle always
+        // has: the cycle starts there rather than where the review left it.
         if self.view() != crate::WorkspaceView::Repo {
             self.switch_workspace_view(crate::WorkspaceView::Repo, None);
             self.history.sub_view = HistorySubView::Files;
         }
-        self.history.sub_view = self.history.sub_view.toggled();
+        self.select_history_subview(self.history.sub_view.toggled());
+    }
+
+    /// Shows `view` in the navigator, loading what it needs.
+    pub fn select_history_subview(&mut self, view: HistorySubView) {
+        if self.view() != crate::WorkspaceView::Repo {
+            self.switch_workspace_view(crate::WorkspaceView::Repo, None);
+            self.history.sub_view = HistorySubView::Files;
+        }
+        if self.history.sub_view == view {
+            return;
+        }
+        self.history.sub_view = view;
         self.history.cursor = 0;
         self.history.version += 1;
-        if self.history.is_commits() {
-            self.nav_scope = crate::NavScope::AllFiles;
-            self.focus = FocusPane::Files;
-            if self.history.log.is_empty() && !self.history.log.loading {
-                self.reload_commit_log();
+        self.focus = FocusPane::Files;
+        match view {
+            HistorySubView::Commits => {
+                self.nav_scope = crate::NavScope::AllFiles;
+                self.history.file = None;
+                if self.history.log.is_empty() && !self.history.log.loading {
+                    self.reload_commit_log();
+                }
             }
-        } else {
-            self.history.file = None;
-            self.history.inspector = None;
-            self.history.inspector_seq += 1;
-            self.nav_rows_changed();
+            HistorySubView::Branches => {
+                self.nav_scope = crate::NavScope::AllFiles;
+                self.history.file = None;
+                self.history.inspector = None;
+                self.history.inspector_seq += 1;
+                self.request_branches();
+            }
+            HistorySubView::Files => {
+                self.history.file = None;
+                self.history.inspector = None;
+                self.history.inspector_seq += 1;
+                self.nav_rows_changed();
+            }
         }
     }
 
@@ -838,6 +863,18 @@ pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             .on_press(|st: &mut AppState| {
                 if st.history.sub_view != HistorySubView::Commits {
                     st.toggle_history_subview();
+                }
+            }),
+        )
+        .child(
+            pill(
+                "hist-branches",
+                "Branches".to_string(),
+                s.history.sub_view == HistorySubView::Branches,
+            )
+            .on_press(|st: &mut AppState| {
+                if st.history.sub_view != HistorySubView::Branches {
+                    st.select_history_subview(HistorySubView::Branches);
                 }
             }),
         )

@@ -96,7 +96,7 @@ fn parse_fixture(name: &str) -> Result<RepoKind, String> {
         let known: Vec<&str> = RepoKind::ALL
             .iter()
             .map(|k| k.name())
-            .chain([RepoKind::History.name()])
+            .chain([RepoKind::History.name(), RepoKind::Refs.name()])
             .collect();
         format!(
             "unknown fixture '{name}' (expected one of: {})",

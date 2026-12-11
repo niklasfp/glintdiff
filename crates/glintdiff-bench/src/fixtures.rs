@@ -7,12 +7,12 @@
 //! database lands in the scratch repository and never in a real one.
 
 use std::fmt::Write as _;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Bumped whenever generated content changes, so cached fixture repositories are rebuilt.
-pub const FIXTURE_VERSION: &str = "3";
+pub const FIXTURE_VERSION: &str = "4";
 
 /// Branch that holds the base commit of every fixture repository.
 pub const BASE_BRANCH: &str = "main";
@@ -775,6 +775,9 @@ pub enum RepoKind {
     /// A generated history: 300 commits that touch one file, for the commit log, a file's
     /// history and its dossier, and for the blame of a viewport and of the whole file.
     History,
+    /// Branches with a divergence, a merge and one branch past the ahead/behind cap, for
+    /// the `refs` criterion target.
+    Refs,
 }
 
 impl RepoKind {
@@ -795,14 +798,16 @@ impl RepoKind {
             Self::ManyFiles => "many-files",
             Self::Pathological => "pathological",
             Self::History => "history",
+            Self::Refs => "refs",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        // `History` is not measured by the runner but is still built by `fixtures --fixture`.
+        // `History` and `Refs` are not measured by the runner but are still built by
+        // `fixtures --fixture`.
         Self::ALL
             .into_iter()
-            .chain([Self::History])
+            .chain([Self::History, Self::Refs])
             .find(|kind| kind.name() == name)
     }
 
@@ -817,6 +822,9 @@ impl RepoKind {
                 "minified JS, very long lines, generated file, lockfiles, binary files"
             }
             Self::History => "300 commits touching one file, then a review of it",
+            Self::Refs => {
+                "1,050 commits on a branch past the count cap, plus a divergence and a merge"
+            }
         }
     }
 }
@@ -955,6 +963,7 @@ pub fn build_repo(kind: RepoKind, repo: &Path) -> io::Result<()> {
         RepoKind::ManyFiles => build_many_files(repo),
         RepoKind::Pathological => build_pathological(repo),
         RepoKind::History => build_history(repo),
+        RepoKind::Refs => build_refs(repo),
     }
 }
 
@@ -980,6 +989,125 @@ fn build_history(repo: &Path) -> io::Result<()> {
     text = mutate_lines_surely(&text, 900, Mutation::LIGHT);
     write_file(repo, "src/history.rs", &text)?;
     commit_all(repo, "feat: change the history file")
+}
+
+/// Commits the `refs` fixture's cap branch generates, one more than the count cap.
+pub const REFS_CAP_COMMITS: usize = 1_050;
+
+/// Shared commits the `refs` fixture's main branch has beyond its base.
+pub const REFS_SHARED_COMMITS: usize = 50_000;
+
+fn build_refs(repo: &Path) -> io::Result<()> {
+    // A shared history large enough that a walk of it per row would be visibly wrong, built
+    // with fast-import so the fixture is generated in seconds. Main has 50,000 commits; the
+    // branches below diverge at fixed points, one merges main back in, one reaches the cap.
+    let mut script = String::new();
+    let base_time = 1_600_000_000i64;
+    for i in 1..=REFS_SHARED_COMMITS {
+        let message = format!("main {i}\n");
+        write!(
+            script,
+            "commit refs/heads/main\nmark :{i}\ncommitter GlintDiff Bench <bench@glintdiff.invalid> {} +0000\ndata {}\n{message}\n",
+            base_time + i as i64,
+            message.len(),
+        )
+        .unwrap();
+    }
+    let mut mark = REFS_SHARED_COMMITS;
+    let mut branch = |script: &mut String,
+                      name: &str,
+                      from: usize,
+                      commits: usize,
+                      prefix: &str|
+     -> usize {
+        for n in 0..commits {
+            mark += 1;
+            let message = format!("{prefix} {n}\n");
+            let from_line = if n == 0 {
+                format!("from :{from}\n")
+            } else {
+                String::new()
+            };
+            write!(
+                script,
+                "commit refs/heads/{name}\nmark :{mark}\ncommitter GlintDiff Bench <bench@glintdiff.invalid> {} +0000\ndata {}\n{message}{from_line}\n",
+                base_time + REFS_SHARED_COMMITS as i64 + mark as i64,
+                message.len(),
+            )
+            .unwrap();
+        }
+        mark
+    };
+
+    // 3 ahead of the fork.
+    branch(
+        &mut script,
+        "bench/diverged",
+        REFS_SHARED_COMMITS - 10,
+        3,
+        "diverged",
+    );
+    // Past the 999 cap: 1,050 unique commits.
+    branch(
+        &mut script,
+        "bench/cap",
+        REFS_SHARED_COMMITS - 10,
+        REFS_CAP_COMMITS,
+        "cap",
+    );
+    // Four commits and a merge of main at five commits back: 5 ahead, 5 behind the final main.
+    let merged_tip = branch(
+        &mut script,
+        "bench/merged",
+        REFS_SHARED_COMMITS - 10,
+        4,
+        "merged",
+    );
+    let merge_at = REFS_SHARED_COMMITS - 5;
+    write!(
+        script,
+        "reset refs/heads/merge-point\nfrom :{merge_at}\n\ncommit refs/heads/bench/merged\nmark :{}\ncommitter GlintDiff Bench <bench@glintdiff.invalid> {} +0000\ndata {}\nmerge main\nfrom :{merged_tip}\nmerge refs/heads/merge-point\n\nreset refs/heads/merge-point\n\n",
+        mark + 1,
+        base_time + REFS_SHARED_COMMITS as i64 + mark as i64 + 10,
+        "merge main\n".len(),
+    )
+    .unwrap();
+    write!(
+        script,
+        "reset refs/heads/old\nfrom :{}\n\ndone\n",
+        REFS_SHARED_COMMITS - 3
+    )
+    .unwrap();
+    fast_import(repo, &script)?;
+
+    run_git(repo, &["tag", "v1.0.0"])?;
+    run_git(repo, &["tag", "-a", "v1.1.0", "-m", "Release 1.1.0"])?;
+    Ok(())
+}
+
+fn fast_import(repo: &Path, script: &str) -> io::Result<()> {
+    let mut child = Command::new("git")
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+        .arg("fast-import")
+        .arg("--quiet")
+        .current_dir(repo)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(script.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "git fast-import failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )))
+    }
 }
 
 fn start_change_branch(repo: &Path) -> io::Result<()> {

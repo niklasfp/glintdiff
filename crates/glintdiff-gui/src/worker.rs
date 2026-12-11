@@ -155,6 +155,8 @@ pub struct Background {
     jump: Option<PendingJump>,
     /// The list of all repository files was asked for (or is wanted once a reload is done).
     repo_files_requested: bool,
+    /// The target the listing on its way is of.
+    pub repo_files_request_target: Option<DiffTarget>,
     syncing: bool,
     publishing: bool,
     /// The first change list of this start has not arrived yet. When it does, the first file
@@ -183,6 +185,7 @@ impl Default for Background {
             load: None,
             jump: None,
             repo_files_requested: false,
+            repo_files_request_target: None,
             syncing: false,
             publishing: false,
             first_list: false,
@@ -553,6 +556,12 @@ impl AppState {
         self.background.worker = Some(WorkerHandle::spawn(repo, None, self.config.target.clone()));
     }
 
+    /// Whether a repository listing is wanted or on its way.
+    #[cfg(test)]
+    pub(crate) fn repo_files_requested(&self) -> bool {
+        self.background.repo_files_requested
+    }
+
     /// Requests sent and not answered yet.
     #[cfg(test)]
     pub(crate) fn outstanding_requests(&self) -> usize {
@@ -626,7 +635,7 @@ impl AppState {
         self.background.first_list = false;
         self.background.load = None;
         self.background.jump = None;
-        self.background.repo_files_requested = false;
+        self.clear_repo_files_request();
         self.background.syncing = false;
         self.background.publishing = false;
         // An action on a GitHub thread that was on its way will not be answered.
@@ -766,17 +775,18 @@ impl AppState {
             MainViewMode::Source => WorkerReq::LoadSource {
                 seq,
                 path: load.path.clone(),
-                target,
+                target: self.repo_target(),
                 allow_large,
                 rev: load.rev.clone(),
-                gutter: (self.view() == WorkspaceView::Repo)
-                    .then(|| {
-                        self.entries
-                            .iter()
-                            .find(|entry| entry.stat.path == load.path)
-                            .map(|entry| Box::new(entry.stat.clone()))
-                    })
-                    .flatten(),
+                gutter: (self.view() == WorkspaceView::Repo
+                    && !glintdiff_core::refs::is_read_only_browse(self.browse_ref()))
+                .then(|| {
+                    self.entries
+                        .iter()
+                        .find(|entry| entry.stat.path == load.path)
+                        .map(|entry| Box::new(entry.stat.clone()))
+                })
+                .flatten(),
                 diff_opts: self.diff_opts.clone(),
             },
         };
@@ -897,19 +907,58 @@ impl AppState {
         }
     }
 
+    /// Forgets the repository listing that was wanted or on its way: the target it was of
+    /// goes with it, or `ensure_repo_files_loaded` would think it is still on its way.
+    pub(crate) fn clear_repo_files_request(&mut self) {
+        self.background.repo_files_requested = false;
+        self.background.repo_files_request_target = None;
+    }
+
+    /// Drops the file load on its way, and any jump that waited for it: whatever asked for
+    /// them belongs to another target.
+    pub(crate) fn forget_load(&mut self) {
+        self.background.file_seq += 1;
+        self.background.nav_seq += 1;
+        self.background.load = None;
+        self.background.jump = None;
+    }
+
     /// Lazily enumerates all repository files once (cached until next reload). The list
     /// arrives later; until then `repo_files` is empty.
     pub fn ensure_repo_files_loaded(&mut self) {
-        if self.repo_files_loaded || self.background.repo_files_requested || !self.has_worker() {
+        if !self.has_worker() {
             return;
         }
+        let target = self.repo_target();
+        if self.repo_files_loaded && self.repo_files_target.as_ref() == Some(&target) {
+            return;
+        }
+        if self.background.repo_files_request_target.as_ref() == Some(&target) {
+            return;
+        }
+        self.request_repo_files();
+    }
+
+    /// Asks for the repository listing again, whatever is on its way: a browse change makes
+    /// the held listing, and any answer to it, belong to another target.
+    pub(crate) fn request_repo_files(&mut self) {
+        if !self.has_worker() {
+            return;
+        }
+        self.repo_files_seq += 1;
+        self.repo_files_loaded = false;
+        self.repo_files_target = None;
+        let target = self.repo_target();
         self.background.repo_files_requested = true;
+        self.background.repo_files_request_target = Some(target.clone());
         if self.background.reload.is_some() {
             // Asked for when the reload is answered.
             return;
         }
-        let target = self.config.target.clone();
-        self.send_worker(WorkerReq::ListRepoFiles { target });
+        self.send_worker(WorkerReq::ListRepoFiles {
+            seq: self.repo_files_seq,
+            target,
+        });
     }
 
     /// Syncs GitHub PR metadata and linked Atlassian issues into SQLite cache.
@@ -1019,7 +1068,7 @@ impl AppState {
         self.background.nav_seq += 1;
         let seq = self.background.nav_seq;
         let changed_stats = self.entries.iter().map(|e| e.stat.clone()).collect();
-        let target = self.config.target.clone();
+        let target = self.repo_target();
         self.send_worker(WorkerReq::ResolveDefinition {
             seq,
             document,
@@ -1043,7 +1092,7 @@ impl AppState {
         };
         self.background.nav_seq += 1;
         let seq = self.background.nav_seq;
-        let target_mode = self.config.target.clone();
+        let target_mode = self.repo_target();
         self.send_worker(WorkerReq::LoadPeekSnippet {
             seq,
             document,
@@ -1707,15 +1756,37 @@ impl AppState {
                 self.request_dossier_if_wanted();
                 self.blame_after_source_loaded();
             }
-            WorkerResp::RepoFilesLoaded { files, truncated } => {
+            WorkerResp::RepoFilesLoaded {
+                seq,
+                files,
+                truncated,
+            } => {
+                if seq != self.repo_files_seq {
+                    // Another listing was asked for while this one was on its way.
+                    return;
+                }
                 if self.background.reload.is_some() {
                     // Listed for the review that is being left: asked for again when the
                     // reload is answered.
                     return;
                 }
+                self.repo_files_target = self.background.repo_files_request_target.take();
+                let handoff_missing = self
+                    .pending_repo_handoff
+                    .as_ref()
+                    .is_some_and(|(path, _)| !files.iter().any(|listed| &listed.path == path));
                 self.repo_files = files.iter().map(|info| info.path.clone()).collect();
                 self.repo_file_info = files;
+                // Browsing a ref with nothing open lands on the ref's first file.
+                let first_browse_file = (self.is_read_only_browse()
+                    && (self.pending_repo_handoff.is_none() || handoff_missing)
+                    && self.source_view.is_none())
+                .then(|| self.repo_files.first().cloned())
+                .flatten();
                 self.repo_files_truncated = truncated;
+                if let Some(path) = first_browse_file {
+                    self.pending_repo_handoff = Some((path, 1));
+                }
                 if let Some(notice) = glintdiff_core::workspace_view::repo_files_notice(
                     truncated,
                     glintdiff_core::git::MAX_REPO_FILES,
@@ -1724,7 +1795,7 @@ impl AppState {
                 }
                 self.nav_rows_changed();
                 self.repo_files_loaded = true;
-                self.background.repo_files_requested = false;
+                self.clear_repo_files_request();
                 self.repo_files_arrived();
                 self.resolve_repo_handoff(None);
             }
@@ -1781,6 +1852,15 @@ impl AppState {
                 worktrees,
                 error,
             } => self.apply_worktrees(seq, worktrees, error),
+            WorkerResp::RefsLoaded { seq, refs, error } => {
+                self.apply_branches_loaded(seq, refs, error)
+            }
+            WorkerResp::AheadBehindLoaded {
+                seq,
+                base,
+                counts,
+                error,
+            } => self.apply_branch_counts(seq, base, counts, error),
             WorkerResp::DefinitionResolved {
                 seq,
                 query_name,
@@ -1871,7 +1951,12 @@ impl AppState {
                 self.status_message = Some(format!("Failed to read {}: {message}", load.path));
             }
             WorkerTask::RepoFiles => {
-                self.background.repo_files_requested = false;
+                if seq != self.repo_files_seq {
+                    // A listing that was replaced while on its way does not report, and does
+                    // not clear the request that replaced it.
+                    return;
+                }
+                self.clear_repo_files_request();
                 self.status_message = Some(format!("Repo file list error: {message}"));
             }
             WorkerTask::Sync => {
@@ -1998,8 +2083,13 @@ impl AppState {
         // After the file, so the pane does not wait for a listing of the whole repository.
         if self.repo_files_loaded || self.background.repo_files_requested {
             self.repo_files_loaded = false;
-            self.background.repo_files_requested = false;
+            self.repo_files_target = None;
+            self.clear_repo_files_request();
             self.ensure_repo_files_loaded();
+        }
+        // A ref can be moved by another program while the review is open.
+        if self.branches_shown() || !self.branches.refs.is_empty() {
+            self.request_branches();
         }
 
         match pending.then {
@@ -2058,7 +2148,8 @@ impl AppState {
             if let Some(load) = self.background.load.take() {
                 self.request_load(load);
             }
-            if std::mem::take(&mut self.background.repo_files_requested) {
+            if self.background.repo_files_requested {
+                self.clear_repo_files_request();
                 self.ensure_repo_files_loaded();
             }
             return;

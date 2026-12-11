@@ -983,6 +983,148 @@ impl PartialEq for PaletteRows {
     }
 }
 
+// ----- The Branches navigator -------------------------------------------------------------
+
+/// One row of the Branches navigator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BranchRow {
+    /// The heading of a section that has rows.
+    Section(&'static str),
+    /// A worktree, by its index in `AppState::worktrees`.
+    Worktree(usize),
+    /// A branch or tag, by its index in `AppState::branches.refs.rows`.
+    Ref(usize),
+    /// A sentence in place of rows: the list was cut, or there is nothing to show.
+    Note(String),
+}
+
+/// The rows of the Branches navigator, in the order they are shown.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BranchRows {
+    rows: Vec<BranchRow>,
+}
+
+impl BranchRows {
+    pub fn build(
+        refs: &glintdiff_core::refs::RefList,
+        worktrees: &[glintdiff_core::refs::WorktreeInfo],
+        filter: &str,
+    ) -> Self {
+        let needle = filter.to_lowercase();
+        let matches = |text: &str| needle.is_empty() || text.to_lowercase().contains(&needle);
+        let mut rows = Vec::new();
+
+        let worktree_indexes: Vec<usize> = worktrees
+            .iter()
+            .enumerate()
+            .filter(|(_, worktree)| {
+                matches(&worktree.name)
+                    || worktree.head_branch.as_deref().is_some_and(matches)
+                    || worktree.issue_keys.iter().any(|key| matches(key))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if !worktree_indexes.is_empty() {
+            rows.push(BranchRow::Section("Worktrees"));
+            rows.extend(worktree_indexes.into_iter().map(BranchRow::Worktree));
+        }
+
+        for kind in [
+            glintdiff_core::refs::RefKind::LocalBranch,
+            glintdiff_core::refs::RefKind::RemoteBranch,
+            glintdiff_core::refs::RefKind::Tag,
+        ] {
+            let indexes: Vec<usize> = refs
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.kind == kind)
+                .filter(|(_, row)| matches(&row.short_name) || matches(&row.tip_subject))
+                .map(|(index, _)| index)
+                .collect();
+            if indexes.is_empty() {
+                continue;
+            }
+            rows.push(BranchRow::Section(kind.label()));
+            rows.extend(indexes.into_iter().map(BranchRow::Ref));
+        }
+
+        if refs.truncated {
+            rows.push(BranchRow::Note(
+                "More refs exist than are listed.".to_string(),
+            ));
+        }
+        if rows.is_empty() {
+            rows.push(BranchRow::Note(if filter.is_empty() {
+                "No branches or tags.".to_string()
+            } else {
+                "No branch or tag matches the filter.".to_string()
+            }));
+        }
+        Self { rows }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn rows(&self) -> &[BranchRow] {
+        &self.rows
+    }
+
+    pub fn get(&self, index: usize) -> Option<&BranchRow> {
+        self.rows.get(index)
+    }
+
+    pub fn is_actionable(&self, index: usize) -> bool {
+        matches!(
+            self.rows.get(index),
+            Some(BranchRow::Worktree(_) | BranchRow::Ref(_))
+        )
+    }
+
+    /// The row's identity for the list: a ref by its full name, a worktree by its key.
+    pub fn key(&self, index: usize, s: &AppState) -> String {
+        match self.rows.get(index) {
+            Some(BranchRow::Section(label)) => format!("branch-section-{label}"),
+            Some(BranchRow::Worktree(index)) => s
+                .worktrees
+                .get(*index)
+                .map(|worktree| format!("branch-worktree-{}", worktree.key()))
+                .unwrap_or_else(|| format!("branch-worktree-{index}")),
+            Some(BranchRow::Ref(index)) => s
+                .branches
+                .refs
+                .rows
+                .get(*index)
+                .map(|entry| format!("branch-ref-{}", entry.full_name))
+                .unwrap_or_else(|| format!("branch-ref-{index}")),
+            Some(BranchRow::Note(note)) => format!("branch-note-{note}"),
+            None => format!("branch-row-{index}"),
+        }
+    }
+
+    /// The cursor position of the first actionable row from `index` on, else the last.
+    pub fn nearest_actionable(&self, index: usize) -> Option<usize> {
+        (index..self.rows.len())
+            .find(|row| self.is_actionable(*row))
+            .or_else(|| {
+                (0..index.min(self.rows.len()))
+                    .rev()
+                    .find(|row| self.is_actionable(*row))
+            })
+    }
+
+    /// The position of the row whose key is `key`.
+    pub fn position_of(&self, key: &str, s: &AppState) -> Option<usize> {
+        (0..self.rows.len()).find(|index| self.key(*index, s) == key)
+    }
+}
+
 // ----- The models in the application state ------------------------------------------------
 
 /// A model with what it was built for, and a number that changes whenever it is built again.
@@ -1085,6 +1227,7 @@ pub struct RowCache {
     diff: Slot<(u64, DiffLayoutMode), DiffRows>,
     source: Slot<u64, SourceLines>,
     nav: Slot<NavKey, NavRows>,
+    branches: Slot<(u64, String), BranchRows>,
     palette: Slot<PaletteKey, PaletteRows>,
     search: Slot<SearchKey, SearchRows>,
     /// The navigator rows in view, as last reported by the list.
@@ -1135,6 +1278,26 @@ impl AppState {
         self.rows.main_rev += 1;
         // The comments of the file are drawn from their prepared bodies.
         self.refresh_comment_bodies();
+    }
+
+    /// The Branches navigator's rows changed: another listing, another filter or another
+    /// worktree list.
+    pub fn branch_rows_changed(&mut self) {
+        self.branches.version += 1;
+    }
+
+    /// The Branches navigator's rows, built once per listing and filter.
+    pub fn branch_rows_versioned(&self) -> (Rc<BranchRows>, u64) {
+        let key = (self.branches.version, self.branches.filter_applied.clone());
+        let refs = &self.branches.refs;
+        let worktrees = &self.worktrees;
+        let filter = self.branches.filter_applied.clone();
+        self.rows.branches.get(
+            key,
+            &self.rows.builds,
+            || BranchRows::build(refs, worktrees, &filter),
+            |held, fresh| held == fresh,
+        )
     }
 
     /// [`Self::main_rows_changed`] for a file the pane did not show before (another file, or

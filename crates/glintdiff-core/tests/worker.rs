@@ -165,6 +165,7 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         diff_opts: DiffOptions::default(),
     });
     worker.send(WorkerReq::ListRepoFiles {
+        seq: 4,
         target: target.clone(),
     });
 
@@ -209,12 +210,14 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
     assert_eq!((seq, source.path.as_str(), syntax), (3, "lib.rs", 7));
 
     let Resp::RepoFilesLoaded {
+        seq,
         files,
         truncated: _,
     } = next(&worker)
     else {
         panic!("the file list");
     };
+    assert_eq!(seq, 4);
     let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(paths, vec!["blob.bin", "lib.rs"]);
     let lib = files.iter().find(|file| file.path == "lib.rs").unwrap();

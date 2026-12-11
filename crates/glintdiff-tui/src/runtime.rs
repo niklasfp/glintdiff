@@ -154,8 +154,12 @@ impl ReviewUi {
             model.enter_workspace_view(initial_view);
             model.nav_scope = crate::state::NavScope::AllFiles;
             model.rebuild_nav_rows();
+            model.repo_files_seq += 1;
+            let target = model.repo_target();
+            model.repo_files_pending_target = Some(target.clone());
             worker.send(WorkerReq::ListRepoFiles {
-                target: model.target.clone(),
+                seq: model.repo_files_seq,
+                target,
             });
         }
         model.status_message = startup_status(
@@ -714,9 +718,15 @@ fn event_loop(
                 WorkerResp::StatsCompleted { seq, stats, error } => {
                     Msg::WorkerStatsCompleted { seq, stats, error }
                 }
-                WorkerResp::RepoFilesLoaded { files, truncated } => {
-                    Msg::WorkerRepoFilesLoaded { files, truncated }
-                }
+                WorkerResp::RepoFilesLoaded {
+                    seq,
+                    files,
+                    truncated,
+                } => Msg::WorkerRepoFilesLoaded {
+                    seq,
+                    files,
+                    truncated,
+                },
                 WorkerResp::SourceLoaded {
                     seq,
                     source,
@@ -802,6 +812,20 @@ fn event_loop(
                     worktrees,
                     error,
                 },
+                WorkerResp::RefsLoaded { seq, refs, error } => {
+                    Msg::Branch(crate::branches_view::BranchMsg::RefsLoaded { seq, refs, error })
+                }
+                WorkerResp::AheadBehindLoaded {
+                    seq,
+                    base,
+                    counts,
+                    error,
+                } => Msg::Branch(crate::branches_view::BranchMsg::CountsLoaded {
+                    seq,
+                    base,
+                    counts,
+                    error,
+                }),
                 WorkerResp::Error { seq, task, message } => match task {
                     glintdiff_core::worker::WorkerTask::CommitLog
                     | glintdiff_core::worker::WorkerTask::CommitDetail
@@ -809,7 +833,7 @@ fn event_loop(
                     | glintdiff_core::worker::WorkerTask::FileDossier => {
                         Msg::WorkerHistoryError { seq, task, message }
                     }
-                    _ => Msg::WorkerError { task, message },
+                    _ => Msg::WorkerError { seq, task, message },
                 },
             };
             let effects = update(model, msg);
@@ -1297,6 +1321,9 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
     if let Some(msg) = crate::history_view::map_key(model, key) {
         return Some(msg);
     }
+    if let Some(msg) = crate::branches_view::map_key(model, key) {
+        return Some(msg);
+    }
     // `1`–`4` pick a side panel tab, as many as the view shows.
     if model.overlay == Overlay::None
         && let KeyCode::Char(digit @ '1'..='4') = key.code
@@ -1650,7 +1677,7 @@ fn execute_effects(
             Effect::StartSearch { seq, request } => worker.start_search(
                 workspace.git.clone(),
                 workspace.context.clone(),
-                model.target.clone(),
+                model.repo_target(),
                 DiffSide::New,
                 request,
                 seq,
@@ -1747,10 +1774,12 @@ fn execute_effects(
             Effect::RequestStats { seq, stats } => {
                 worker.send(WorkerReq::CompleteStats { seq, stats });
             }
-            Effect::RequestRepoFiles => {
-                worker.send(WorkerReq::ListRepoFiles {
-                    target: model.target.clone(),
-                });
+            Effect::RequestRepoFiles { seq, target } => {
+                worker.send(WorkerReq::ListRepoFiles { seq, target });
+            }
+            Effect::ListRefs { seq } => worker.send(WorkerReq::ListRefs { seq }),
+            Effect::AheadBehind { seq, tips } => {
+                worker.send(WorkerReq::AheadBehind { seq, tips });
             }
             Effect::RequestCommitLog { seq, query, append } => {
                 worker.send(WorkerReq::LoadCommitLog {
@@ -1796,7 +1825,8 @@ fn execute_effects(
                 allow_large,
                 rev,
             } => {
-                let gutter = if model.view() == WorkspaceView::Repo {
+                let gutter = if model.view() == WorkspaceView::Repo && !model.is_read_only_browse()
+                {
                     model
                         .entries
                         .iter()
@@ -1808,7 +1838,7 @@ fn execute_effects(
                 worker.send(WorkerReq::LoadSource {
                     seq: model.file_seq,
                     path,
-                    target: model.target.clone(),
+                    target: model.repo_target(),
                     allow_large,
                     rev,
                     gutter,
@@ -2016,7 +2046,7 @@ fn execute_effects(
                         seq,
                         document,
                         changed_stats,
-                        target: model.target.clone(),
+                        target: model.repo_target(),
                         line,
                         col,
                         side,
@@ -2029,7 +2059,7 @@ fn execute_effects(
                     worker.send(WorkerReq::LoadPeekSnippet {
                         seq,
                         document,
-                        target_mode: model.target.clone(),
+                        target_mode: model.repo_target(),
                         definition: target,
                     });
                 }

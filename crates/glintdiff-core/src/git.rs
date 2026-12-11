@@ -685,6 +685,19 @@ impl GitRepository {
         resolve_commit_oid(&repo, rev).ok().map(|id| id.to_string())
     }
 
+    /// The repository's default base branch and its commit, from the base cascade the review
+    /// uses without an explicit `--base`: `origin/HEAD`, then `main`, `master`, and their
+    /// remote forms. `None` when nothing resolves (a repository without a commit).
+    ///
+    /// Read-only: it only resolves revisions. The Branches list counts ahead/behind against
+    /// it, so no branch is compared with a hard-coded `main`.
+    pub fn default_base(&self) -> Option<(String, String)> {
+        let repo = self.repo.to_thread_local();
+        let head = repo.head_id().ok().map(|id| id.detach());
+        let (name, oid) = resolve_base_ref(&repo, None, None, None, head).ok()?;
+        Some((name, oid?.to_string()))
+    }
+
     /// The full names of the refs under `prefix` (which ends in `/`).
     pub fn ref_names_under(&self, prefix: &str) -> Result<Vec<String>> {
         let repo = self.repo.to_thread_local();

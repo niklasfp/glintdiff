@@ -31,6 +31,8 @@ pub enum Hit {
     Tab(InspectorTab),
     /// A row of the file navigator: its index in `nav_rows`.
     NavRow(usize),
+    /// A row of the Branches navigator: its index in its rows.
+    BranchRow(usize),
     /// A line's gutter mark in Repo View's Source: the row the line is in and the line.
     Gutter { row: usize, line: u32 },
     /// A line's blame in Repo View's Source: the row the line is in and the line.
@@ -81,6 +83,8 @@ pub enum Action {
     DismissCrash,
     /// `r`, from the banner that says the files changed.
     Reload,
+    /// `Esc`, from the banner that says another ref is browsed.
+    ReturnToWorkingTree,
     /// `b`, from the header.
     ToggleFiles,
     /// `i`, from the header.
@@ -106,6 +110,7 @@ impl Action {
             Self::ReportCrash => Msg::ReportCrashOnGitHub,
             Self::DismissCrash => Msg::DismissCrashNotice,
             Self::Reload => Msg::RequestReload,
+            Self::ReturnToWorkingTree => Msg::ReturnToWorkingTree,
             Self::ToggleFiles => Msg::ToggleNavPane,
             Self::ToggleSidePanel => Msg::ToggleInspector,
             Self::SetWorkspaceView(view) => Msg::SetWorkspaceView(view),
@@ -272,7 +277,24 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
                 effects.extend(crate::state::update(model, Msg::ShowInspectorTab(tab)));
             }
         }
+        Hit::BranchRow(index) => {
+            let was = model.branches.cursor == index;
+            model.branches.cursor = index;
+            model.branches.wheel_anchor = None;
+            if was && had_keyboard {
+                effects.extend(crate::state::update(
+                    model,
+                    Msg::Branch(crate::branches_view::BranchMsg::Activate),
+                ));
+            }
+            return effects;
+        }
         Hit::NavRow(index) => {
+            if model.view() == crate::state::WorkspaceView::Repo
+                && model.history.sub_view == glintdiff_core::history::HistorySubView::Branches
+            {
+                return effects;
+            }
             if model.view() == crate::state::WorkspaceView::Repo && model.history.is_commits() {
                 let was = model.history.cursor == index;
                 model.history.cursor = index;
@@ -486,6 +508,15 @@ pub(crate) fn wheel(model: &mut AppModel, column: u16, row: u16, down: bool) -> 
                     .saturating_sub(model.history.viewport.max(1));
                 model.history.scroll = step(model.history.scroll, down).min(max);
                 model.history.wheel_anchor = Some(model.history.cursor);
+                return Vec::new();
+            }
+            if model.branches_shown() {
+                let max = model
+                    .branches
+                    .len()
+                    .saturating_sub(model.branches.viewport.max(1));
+                model.branches.scroll = step(model.branches.scroll, down).min(max);
+                model.branches.wheel_anchor = Some(model.branches.cursor);
                 return Vec::new();
             }
             scroll_nav(model, down);

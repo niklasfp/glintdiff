@@ -45,6 +45,10 @@ name = "history"
 harness = false
 
 [[bench]]
+name = "refs"
+harness = false
+
+[[bench]]
 name = "nav"
 harness = false
 

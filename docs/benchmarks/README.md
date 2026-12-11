@@ -27,6 +27,7 @@ below.
 | `nav` | Building and flattening the directory tree for 5,000 and 100,000 paths; go-to-definition with an empty and a filled symbol index |
 | `blame` | Repo View's blame on the generated `history` fixture: the lines of a viewport window and the whole file |
 | `history` | A page of the commit log, one file's history across renames and its dossier, on the generated `history` fixture |
+| `refs` | Listing the branches and tags of the generated `refs` fixture, and bounded ahead/behind counts of a divergence, a merged branch and one past the cap |
 | `classify` | Parsing `.gitattributes`, and bucketing 5,000 paths with 0, 10 and 200 attribute rules |
 | `description` | Preparing a pull request description for display (HTML removed, references and URLs linked) and parsing the result, at 1 KiB, 15 KiB and 122 KiB |
 | `front_matter` | Finding and reading the front matter of a Markdown file into preview rows, YAML and TOML, at 2, 16 and 64 keys, and parsing a file with its block |
@@ -96,7 +97,7 @@ without that variable reads the user's file for that one phase and then ignores 
 | Scenario | Processes | What is recorded |
 | --- | --- | --- |
 | `startup` | `core`, `tui`, `gui`, `gui-app` | Start of `main` to first frame, by phase, over several launches |
-| `interactions` | `tui`, `gui` | Frame times in both layouts; input-to-frame latency for opening the largest diff, scrolling by wheel and by cursor line, hunk navigation, layout, whitespace, context expansion, go to definition, "load anyway" on a file over the cap, file switching, navigator modes and folders, the whole-repository tree with source views, toggling the blame gutter and reading it to the end of the file, and the palette; memory at checkpoints |
+| `interactions` | `tui`, `gui` | Frame times in both layouts; input-to-frame latency for opening the largest diff, scrolling by wheel and by cursor line, hunk navigation, layout, whitespace, context expansion, go to definition, "load anyway" on a file over the cap, file switching, navigator modes and folders, the whole-repository tree with source views, toggling the blame gutter and reading it to the end of the file, the Branches navigator's filter and Browse-at-Ref, and the palette; memory at checkpoints |
 | `session` | `tui`, `gui` | Three passes over up to 300 files, opening and scrolling each, with memory after every 100 files |
 | `watch` | `core` | Starting the file watcher on the working tree, its memory, false reports while idle, and the time from a file being created to the watcher reporting it |
 
@@ -200,6 +201,7 @@ line, with no network access. `glintdiff-bench fixtures --out <DIR>` builds them
 | `many-files` | 5,000 files, 3,000 changed: 2,400 modified, 300 added, 200 deleted, 100 renamed |
 | `pathological` | 1.5 MiB of minified JavaScript on one line; a bundle with 25,000-byte lines; 300 lines of 1,900 bytes each; a 600 KiB generated file; `Cargo.lock` and `package-lock.json`; changed, added and deleted binary files, one over the load cap |
 | `history` | 300 commits that touch one file of about 1,400 lines, for the `history` and `blame` targets and the frontends' blame step, plus one committed change to it on `bench/changes`. Built on request (`--fixture history`), not measured by the end-to-end runner |
+| `refs` | Branches for the `refs` target on a 50,000-commit shared history: a divergence, a branch that merged the base in, and one 1,050 commits past the ahead/behind cap, with an annotated and a lightweight tag. Built on request (`--fixture refs`), not measured by the end-to-end runner |
 
 Every fixture has a base commit on `main` and its changes committed on `bench/changes`;
 `history`, which is built on request, keeps its 300 commits of one file under them. They

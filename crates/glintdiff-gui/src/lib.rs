@@ -7,6 +7,7 @@
 pub mod activity_ui;
 pub mod assistant_ui;
 pub mod blame_ui;
+pub mod branches_ui;
 pub mod cli;
 pub mod comments_ui;
 pub mod compare_ui;
@@ -412,6 +413,14 @@ pub enum PaletteAction {
     ToggleGeneratedFiles,
     /// Show the whole repository tree again.
     ClearFileFilters,
+    /// Browse the selected branch or tag read-only in Repo View.
+    BrowseAtRef,
+    /// Compare the selected branch or tag with the review's base, in Review View.
+    CompareRef,
+    /// Show the commits of the selected branch or tag.
+    ViewBranchCommits,
+    /// Leave Browse-at-Ref and show the working tree again.
+    ReturnToWorkingTree,
 }
 
 /// The commands Repo View's palette lists first, in its own group.
@@ -586,6 +595,9 @@ pub struct AppState {
     pub views: WorkspaceViews,
     /// Repo View's `Commits` navigator, the commit inspector and the `File Info` dossier.
     pub history: history_ui::HistoryUi,
+    /// Repo View's `Branches` navigator: the worktrees, local and remote branches and tags,
+    /// with their filter and lazily counted ahead/behind.
+    pub branches: branches_ui::BranchUi,
     pub file_dossier: history_ui::FileInfoUi,
     pub main_view_mode: MainViewMode,
     pub source_view: Option<SourceFileView>,
@@ -630,6 +642,10 @@ pub struct AppState {
     /// or vendored. Read on the worker thread once per listing.
     pub repo_file_info: Vec<RepoFileInfo>,
     pub repo_files_loaded: bool,
+    /// The number of the latest listing request, and what the held listing is of: an answer
+    /// to another request changes nothing.
+    pub repo_files_seq: u64,
+    pub repo_files_target: Option<DiffTarget>,
     /// The repository file listing stopped at its cap, so the tree is incomplete.
     pub repo_files_truncated: bool,
     /// Repo View's tree filters: path substring, one language, hide generated and vendored.
@@ -975,6 +991,7 @@ impl AppState {
             },
             views,
             history: history_ui::HistoryUi::new(),
+            branches: branches_ui::BranchUi::new(),
             file_dossier: history_ui::FileInfoUi::default(),
             source_view: None,
             source_rev: None,
@@ -1004,6 +1021,8 @@ impl AppState {
             repo_files: Vec::new(),
             repo_file_info: Vec::new(),
             repo_files_loaded: false,
+            repo_files_seq: 0,
+            repo_files_target: None,
             repo_files_truncated: false,
             tree_filters: TreeFilters::default(),
             repo_files_shown: Vec::new(),
@@ -1325,10 +1344,13 @@ impl AppState {
                 self.main_view_mode = MainViewMode::Source;
                 self.nav_scope = NavScope::AllFiles;
                 self.pending_repo_handoff = path.map(|path| (path, line));
-                if self.repo_files_loaded {
+                // The held listing may be of another target (the review's, or a ref another
+                // walk remembered): the handoff waits for the answer when it is.
+                self.ensure_repo_files_loaded();
+                if self.repo_files_loaded
+                    && self.repo_files_target.as_ref() == Some(&self.repo_target())
+                {
                     self.resolve_repo_handoff(tx);
-                } else {
-                    self.ensure_repo_files_loaded();
                 }
                 self.nav_rows_changed();
             }
@@ -1619,7 +1641,7 @@ impl AppState {
         self.background.start_search(
             repo,
             context,
-            self.config.target.clone(),
+            self.repo_target(),
             DiffSide::New,
             request,
             seq,
@@ -1685,6 +1707,9 @@ impl AppState {
             if let Some(current) = self.current_jump_location() {
                 self.jump_history.push(current);
             }
+            // A ref remembered in Repo View would show its version of the file, not the one
+            // the review was searched.
+            self.forget_browse_ref();
             self.switch_workspace_view(WorkspaceView::Repo, None);
             self.pending_repo_handoff = None;
         }
@@ -2030,6 +2055,9 @@ impl AppState {
 
     /// Promotes an agent's draft comment to a local review comment (human decision).
     pub fn accept_proposal(&mut self, proposal_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -2067,6 +2095,9 @@ impl AppState {
 
     /// Dismisses an agent's draft comment without creating a review comment.
     pub fn dismiss_proposal(&mut self, proposal_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -2149,6 +2180,9 @@ impl AppState {
     /// Pins the review's primary issue, clears it, or goes back to deducing it. The choice
     /// is stored for this review and survives a restart.
     pub fn set_issue_pin(&mut self, pin: IssuePin) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -2173,6 +2207,9 @@ impl AppState {
 
     /// Opens the explicit human-confirmation modal for publishing a GitHub PR review.
     pub fn open_publish_modal(&mut self) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if self.is_publishing() {
             // One review at a time: the one on its way is answered first.
             self.status_message = Some("A review is already being published.".to_string());
@@ -2439,9 +2476,23 @@ impl AppState {
         self.request_reload(then);
     }
 
+    /// Whether Repo View is reading a ref that is not the checked-out tree, refusing a write
+    /// with the sentence in core. The one answer both the keys and the assistant drafts use.
+    pub(crate) fn browsing_is_read_only(&mut self) -> bool {
+        if !self.is_read_only_browse() {
+            return false;
+        }
+        self.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+        true
+    }
+
     /// Why the focused file cannot be opened in an editor, when it cannot: a pull request is
     /// read from Git, and the files on disk are the checked-out branch.
     fn editor_unavailable(&mut self) -> bool {
+        if self.is_read_only_browse() {
+            self.status_message = Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
+            return true;
+        }
         if self.config.target.is_checked_out() {
             return false;
         }
@@ -2473,6 +2524,9 @@ impl AppState {
 
     /// Marks the currently focused file Reviewed (or toggles back to Unreviewed).
     pub fn toggle_focused_file_reviewed(&mut self) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if self.switching_review {
             self.status_message = Some("Switching to the commit…".to_string());
             return;
@@ -2503,6 +2557,9 @@ impl AppState {
 
     /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
     pub fn toggle_hunk_reviewed(&mut self, hunk_index: usize) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if self.switching_review {
             self.status_message = Some("Switching to the commit…".to_string());
             return;
@@ -2646,8 +2703,14 @@ impl AppState {
         if self.view() != WorkspaceView::Repo {
             return false;
         }
-        self.status_message =
-            Some(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL.to_string());
+        self.status_message = Some(
+            if glintdiff_core::refs::is_read_only_browse(self.browse_ref()) {
+                glintdiff_core::refs::BROWSE_WRITE_REFUSAL
+            } else {
+                glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
+            }
+            .to_string(),
+        );
         true
     }
 
@@ -2671,6 +2734,9 @@ impl AppState {
     /// Opens comment `comment_id` in the composer, on its stored label and body. A comment
     /// published to GitHub is not opened: the status bar says why.
     pub fn open_comment_editor(&mut self, comment_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -2742,6 +2808,9 @@ impl AppState {
 
     /// Persists the comment from the composer modal into `.git/glintdiff.db`.
     pub fn submit_composer(&mut self) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         let body = self.composer_body.text.trim().to_string();
         if body.is_empty() {
             return;
@@ -2799,6 +2868,9 @@ impl AppState {
 
     /// Resolves a review comment (human-owned action).
     pub fn resolve_comment(&mut self, comment_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -2818,6 +2890,9 @@ impl AppState {
 
     /// Reopens a review comment.
     pub fn reopen_comment(&mut self, comment_id: i64) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if !self.acts_on_drawn_repository() {
             return;
         }
@@ -3350,6 +3425,22 @@ impl AppState {
                     Some("i"),
                     PaletteAction::ToggleInspector,
                 ),
+                ("Browse at Ref", Some("Enter"), PaletteAction::BrowseAtRef),
+                (
+                    "Compare Ref with Base",
+                    Some("c"),
+                    PaletteAction::CompareRef,
+                ),
+                (
+                    "View Branch Commits",
+                    Some("v"),
+                    PaletteAction::ViewBranchCommits,
+                ),
+                (
+                    "Return to Working Tree",
+                    Some("Esc"),
+                    PaletteAction::ReturnToWorkingTree,
+                ),
                 (
                     "Switch to Repo View",
                     Some("\\ / gv"),
@@ -3682,6 +3773,37 @@ impl AppState {
             PaletteAction::Reload => self.reload_repo(),
             PaletteAction::OpenRepository => self.choose_repository(),
             PaletteAction::SwitchWorktree => self.open_worktree_switcher(),
+            PaletteAction::BrowseAtRef => {
+                if self.branches_shown() {
+                    self.branch_activate();
+                } else {
+                    self.status_message =
+                        Some("Open the Branches navigator to browse a ref.".to_string());
+                }
+            }
+            PaletteAction::CompareRef => {
+                if self.branches_shown() {
+                    self.branch_compare();
+                } else {
+                    self.status_message =
+                        Some("Open the Branches navigator to compare a ref.".to_string());
+                }
+            }
+            PaletteAction::ViewBranchCommits => {
+                if self.branches_shown() {
+                    self.branch_view_commits();
+                } else {
+                    self.status_message =
+                        Some("Open the Branches navigator to show a branch's commits.".to_string());
+                }
+            }
+            PaletteAction::ReturnToWorkingTree => {
+                if self.is_read_only_browse() {
+                    self.return_to_working_tree();
+                } else {
+                    self.status_message = Some("The working tree is already shown.".to_string());
+                }
+            }
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
@@ -4677,12 +4799,19 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     // Repo View's history surfaces have keys of their own while they are shown.
     // The commit inspector owns its keys while it is open and the main pane has the
-    // keyboard, whatever the navigator shows.
-    if s.history.inspector.is_some() && s.focused_pane() == FocusPane::Diff && e.key == Key::Escape
+    // keyboard, whatever the navigator shows. `Esc` closes it before it leaves a browsed ref.
+    if s.history.inspector.is_some()
+        && e.key == Key::Escape
+        && s.focused_pane() != FocusPane::Inspector
     {
         s.history.inspector = None;
         s.history.inspector_seq += 1;
         s.status_message = Some("Back to the commit list.".to_string());
+        return true;
+    }
+    // `Esc` is the one step back from Browse-at-Ref the banner promises.
+    if e.key == Key::Escape && s.is_read_only_browse() && s.focused_pane() != FocusPane::Inspector {
+        s.return_to_working_tree();
         return true;
     }
     if s.history_is_commits()
@@ -4709,6 +4838,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => {}
         }
+    }
+
+    // The Branches navigator's own keys: filter, compare and branch commits.
+    if crate::branches_ui::branch_key(s, e, tx) {
+        return true;
     }
 
     // The keys that move a cursor go to the pane that has the keyboard: `j` / `k` and the
@@ -6430,6 +6564,8 @@ pub const SCENES: &[SceneDef] = &[
         s.tree_filters.hide_generated = true;
         s.nav_rows_changed();
     }),
+    ("repo-branches", |s| repo_branches_scene(s, false)),
+    ("repo-browse-ref", |s| repo_branches_scene(s, true)),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
     // the file it shows and names the one it waits for. Last, because the state is held: the
     // scenes above expect a pane that shows the selected file.
@@ -6713,6 +6849,75 @@ fn repo_commits_scene(s: &mut AppState) {
     s.inspector_open = true;
     s.inspector_tab = InspectorTab::FileInfo;
     s.focus = FocusPane::Diff;
+    s.status_message = None;
+}
+
+/// The Branches navigator, filled synchronously from the samples so the scene shows the
+/// sections, the filter and the counts in one frame; with `browse`, the banner and tree of a
+/// read-only ref.
+fn repo_branches_scene(s: &mut AppState, browse: bool) {
+    s.switch_workspace_view(WorkspaceView::Repo, None);
+    if browse {
+        // Browse a ref that is not the checked-out head, with Repo View's Files sub-view and
+        // the banner a reader reaches: the tree and the Source view come from that commit.
+        let Some(ws) = s.workspace.as_ref() else {
+            return;
+        };
+        let refs = glintdiff_core::refs::list_refs(&ws.git, 1_796_600_000).unwrap_or_default();
+        let browse = refs
+            .rows
+            .iter()
+            .find(|row| row.is_branch() && !row.is_head)
+            .or_else(|| refs.rows.iter().find(|row| row.is_tag()))
+            .and_then(glintdiff_core::refs::BrowseRef::of_entry)
+            .unwrap_or_else(|| {
+                glintdiff_core::refs::BrowseRef::new(
+                    ws.context.head_oid.clone().unwrap_or_default(),
+                    "HEAD",
+                )
+            });
+        s.set_browse_ref(Some(browse));
+        if s.source_view.is_none()
+            && let Some(path) = s
+                .repo_files
+                .iter()
+                .find(|path| path.ends_with(".rs"))
+                .cloned()
+        {
+            s.open_repo_file(&path, true);
+        }
+        s.history.sub_view = glintdiff_core::history::HistorySubView::Files;
+        s.inspector_open = false;
+        s.focus = FocusPane::Files;
+        s.status_message = None;
+        return;
+    }
+
+    s.ensure_repo_files_loaded();
+    if let Some(path) = s
+        .repo_files
+        .iter()
+        .find(|path| path.ends_with(".rs"))
+        .cloned()
+    {
+        s.open_repo_file(&path, true);
+    }
+    s.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
+    s.worktrees = glintdiff_core::refs::sample_worktrees();
+    s.branches = crate::branches_ui::sample_ui();
+    s.branch_rows_changed();
+    let rows = s.branch_rows();
+    if let Some(position) = (0..rows.len()).find(|index| {
+        matches!(
+            rows.get(*index),
+            Some(crate::rows::BranchRow::Ref(at))
+                if s.branches.refs.rows.get(*at).is_some_and(|entry| entry.short_name == "feat/repo-view")
+        )
+    }) {
+        s.branches.cursor = position;
+    }
+    s.inspector_open = false;
+    s.focus = FocusPane::Files;
     s.status_message = None;
 }
 
