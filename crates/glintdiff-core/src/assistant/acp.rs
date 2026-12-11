@@ -855,6 +855,9 @@ enum Failure {
     /// The agent says it is opencode, but its command was not recognised as opencode, so it
     /// was started without GlintDiff's agent and settings.
     UnrecognisedOpencode,
+    /// The agent was started as opencode, but is older than GlintDiff supports or did not say
+    /// which version it is: the sentence of [`opencode::check_version`].
+    UnsupportedOpencode(String),
     /// The agent wants its user to sign in first (ACP `auth_required`). GlintDiff never signs
     /// in on the agent's behalf: that is the agent's own sign-in, done with its own command.
     SignIn(String),
@@ -1361,6 +1364,9 @@ fn describe_failure(
              to it. Start it with a command that names `opencode` (such as `opencode acp`), or \
              pick another agent under Settings → Assistant."
         )),
+        Failure::UnsupportedOpencode(reason) => {
+            AssistantError::Agent(format!("`{command}` started opencode. {reason}"))
+        }
         Failure::SignIn(message) => AssistantError::Agent(format!(
             "`{command}` is not signed in ({message}). Sign in with the agent's own command, \
              then ask again."
@@ -1471,6 +1477,9 @@ async fn session_turn(
         })
     {
         return Err(Failure::UnrecognisedOpencode);
+    }
+    if request.owned_agent.is_some() {
+        opencode::check_version(init.agent_info.as_ref()).map_err(Failure::UnsupportedOpencode)?;
     }
     let agent_name = init
         .agent_info
@@ -2061,37 +2070,19 @@ fn not_a_command(prompt: String) -> String {
 }
 
 /// Whether an update says opencode did not run the call because GlintDiff's agent has no such
-/// tool: a tool its rules deny is left out of the tools it has. Only opencode's own sentences
-/// count, word for word, since the error of a call that did run can say anything.
-fn not_available(agent: &OwnedAgent, raw_output: Option<&Value>) -> bool {
-    let Some(error) = raw_output
+/// tool: a tool its rules deny is left out of the tools it has. Only opencode's own sentence
+/// counts, word for word, since the error of a call that did run can say anything.
+fn not_available(raw_output: Option<&Value>) -> bool {
+    raw_output
         .and_then(|output| output.get("error"))
         .and_then(Value::as_str)
-    else {
-        return false;
-    };
-    // opencode 2.4.3.
-    let named = error
-        .strip_prefix("No tool named \"")
+        .and_then(|error| error.strip_prefix("No tool named \""))
         .and_then(|rest| {
             rest.strip_suffix(
                 "\" is currently available. Please use a tool from the available tool list.",
             )
         })
-        .is_some_and(|name| !name.is_empty() && !name.contains('"'));
-    // opencode 1.18.31, which hands every call it cannot run to a tool of its own called
-    // `invalid`, denied here like the others, and lists the tools the agent has. A list with
-    // anything but GlintDiff's review tools on it is not taken for that.
-    let listed = error
-        .strip_prefix("Model tried to call unavailable tool 'invalid'. Available tools: ")
-        .and_then(|rest| rest.strip_suffix('.'))
-        .is_some_and(|tools| {
-            tools.is_empty()
-                || tools
-                    .split(", ")
-                    .all(|tool| owned_review_call(agent, Some(tool), None).is_some())
-        });
-    named || listed
+        .is_some_and(|name| !name.is_empty() && !name.contains('"'))
 }
 
 /// What is known about one tool call.
@@ -2327,10 +2318,10 @@ impl StreamState {
                         on_event,
                     );
                 }
-                if let Some(agent) = &self.owned_agent
+                if self.owned_agent.is_some()
                     && let Some(tool) = self.tools.get_mut(&id)
                 {
-                    tool.unavailable |= not_available(agent, fields.raw_output.as_ref());
+                    tool.unavailable |= not_available(fields.raw_output.as_ref());
                 }
                 self.finish_tool(&id, update.fields.status, on_event);
             }
@@ -2557,8 +2548,10 @@ ask() {
     /// `session/new`, `session/resume`, `session/load` and `session/set_config_option` as
     /// opencode 2.4.3 does: with its agents as the session's modes, that one current. Files in
     /// `dir` change that: `no-owned-agent` (the configuration is ignored), `stuck-on-build`
-    /// (the agent is offered but `build` stays selected), and `says-opencode` (the agent
-    /// introduces itself as opencode, whatever its program is called).
+    /// (the agent is offered but `build` stays selected), `says-opencode` (the agent
+    /// introduces itself as opencode, whatever its program is called), `opencode-version` (the
+    /// version it reports, 2.4.3 when started as opencode and 1.0 otherwise) and `no-version`
+    /// (it reports none).
     fn fake_agent_named(
         dir: &Path,
         name: &str,
@@ -2580,6 +2573,10 @@ SELECTED=$AGENT
 if [ -e "{dir}/stuck-on-build" ]; then SELECTED=build; fi
 INFO=mock-agent
 if [ -e "{dir}/says-opencode" ]; then INFO=OpenCode; fi
+VERSION='"version":"1.0"'
+if [ -n "$OPENCODE_CONFIG_CONTENT" ]; then VERSION='"version":"2.4.3"'; fi
+if [ -e "{dir}/opencode-version" ]; then VERSION='"version":"'"$(cat "{dir}/opencode-version")"'"'; fi
+if [ -e "{dir}/no-version" ]; then VERSION='"novalue":0'; fi
 oc_options() {{
   printf '{{"configOptions":[{{"id":"mode","name":"Session Mode","category":"mode","type":"select","currentValue":"%s","options":[{{"value":"%s","name":"%s"}},{{"value":"build","name":"Build"}},{{"value":"plan","name":"Plan"}}]}}]}}' "$1" "$AGENT" "$AGENT"
 }}
@@ -2592,7 +2589,7 @@ while read -r line; do
   esac
   case "$line" in
     *'"method":"initialize"'*)
-      reply "$id" '{{"protocolVersion":1,"agentCapabilities":{caps},"agentInfo":{{"name":"'"$INFO"'","version":"1.0"}}}}' ;;
+      reply "$id" '{{"protocolVersion":1,"agentCapabilities":{caps},"agentInfo":{{"name":"'"$INFO"'",'"$VERSION"'}}}}' ;;
     *'"method":"session/new"'*)
       if [ -e "{dir}/needs-sign-in" ]; then
         printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"Authentication required"}}}}\n' "$id"
@@ -4208,7 +4205,10 @@ done
             Some("1")
         );
         assert!(set(&opencode, "OPENCODE_CONFIG_CONTENT").is_some());
-        assert_eq!(set(&opencode, "OPENCODE_PURE").as_deref(), Some("1"));
+        assert_eq!(
+            set(&opencode, "OPENCODE_DISABLE_CLAUDE_CODE").as_deref(),
+            Some("1")
+        );
         let mut overriding = opencode::OVERRIDING_VARIABLES.to_vec();
         overriding.sort_unstable();
         assert_eq!(
@@ -4912,7 +4912,6 @@ done
                 "CODEX_CONFIG",
                 "OPENCODE_CONFIG_CONTENT",
                 "OPENCODE_DISABLE_PROJECT_CONFIG",
-                "OPENCODE_PURE",
                 "OPENCODE_DISABLE_CLAUDE_CODE"
             ]
         );
@@ -5260,7 +5259,7 @@ done
         let none = |_: &str| None;
         let agent = OwnedAgent::new(OPENCODE_AGENT_PREFIX);
         let env = agent_environment_for(&argv("opencode acp"), Some(&agent), none);
-        assert_eq!(env.len(), 4);
+        assert_eq!(env.len(), 3);
         assert_eq!(env[0].0, "OPENCODE_CONFIG_CONTENT");
         let config: Value = serde_json::from_str(&env[0].1).unwrap();
         // The session runs in an agent of GlintDiff's own, under a name no other configuration
@@ -5296,8 +5295,6 @@ done
                 "1".to_string()
             )
         );
-        // Without this one opencode 1.x loads the external plugins a configuration names.
-        assert_eq!(env[2], ("OPENCODE_PURE".to_string(), "1".to_string()));
         // Every launch gets a new agent.
         let again = agent_environment(&argv("opencode acp"), none);
         let again: Value = serde_json::from_str(&again[0].1).unwrap();
@@ -5311,7 +5308,7 @@ done
         ] {
             assert_eq!(
                 agent_environment(&argv(command), none).len(),
-                4,
+                3,
                 "{command}"
             );
         }
@@ -5433,42 +5430,20 @@ done
                 ],
             )
         };
-        const INVALID: &str = "Model tried to call unavailable tool 'invalid'. Available tools: ";
-
-        for error in [
-            // opencode 2.4.3.
-            "No tool named \"shell\" is currently available. Please use a tool from the available tool list.".to_string(),
-            // opencode 1.18.31, with GlintDiff's server and with one that did not start.
-            format!("{INVALID}{server}_get_file_diff, {server}_get_review_summary."),
-            format!("{INVALID}{server}_get_file_diff."),
-            format!("{INVALID}."),
-        ] {
-            assert_eq!(stop(&error), None, "{error}");
-        }
+        let error = "No tool named \"shell\" is currently available. Please use a tool from the available tool list.";
+        assert_eq!(stop(error), None, "{error}");
 
         for error in [
             "".to_string(),
-            // 2.4.3: cut short, with more after it or before it, or with more than a name.
+            // Cut short, with more after it or before it, or with more than a name.
             "No tool named \"shell\" is currently available".to_string(),
             "No tool named \"shell\" is currently available. Please use a tool from the available tool list. The file was written.".to_string(),
             "Wrote the file. No tool named \"shell\" is currently available. Please use a tool from the available tool list.".to_string(),
             "No tool named \"shell\" failed after \"rm\" is currently available. Please use a tool from the available tool list.".to_string(),
             "No tool named \"\" is currently available. Please use a tool from the available tool list.".to_string(),
             "No tool named \"shell\" is available to this call.".to_string(),
-            // 1.18.31: another tool, no list, cut short, or with more after it or before it.
-            format!("Model tried to call unavailable tool 'bash'. Available tools: {server}_get_file_diff."),
-            "Model tried to call unavailable tool 'invalid'. No tools are available.".to_string(),
-            "Model tried to call unavailable tool 'invalid'.".to_string(),
-            format!("{INVALID}{server}_get_file_diff"),
-            format!("{INVALID}{server}_get_file_diff. The file was written."),
-            format!("Wrote the file. {INVALID}{server}_get_file_diff."),
-            // A list with a tool that is not a review tool of the server this launch has.
-            format!("{INVALID}bash, {server}_get_file_diff."),
-            format!("{INVALID}{server}_get_file_diff, invalid."),
-            format!("{INVALID}{server}_get_file_diff, {server}_write_file."),
-            format!("{INVALID}{server}_get_file_diff, ."),
-            format!("{INVALID}glintdiff_get_file_diff."),
-            format!("{INVALID}glintdiff-0011223344556677_get_file_diff."),
+            // Words of another shape, even ones that name only review tools.
+            format!("Model tried to call unavailable tool 'invalid'. Available tools: {server}_get_file_diff."),
         ] {
             assert_eq!(stop(&error).as_deref(), Some("failed: touch x"), "{error}");
         }
@@ -5870,6 +5845,70 @@ done
         assert!(request(&log, "session/new").is_none(), "{log:?}");
     }
 
+    #[test]
+    fn opencode_older_than_the_floor_or_without_a_readable_version_gets_no_question() {
+        let on_prompt = r#"
+      notify '{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"Looks fine."}}'
+      reply "$id" '{"stopReason":"end_turn"}'
+"#;
+        let ask = |version: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let script = fake_opencode(dir.path(), on_prompt);
+            match version {
+                Some(version) => {
+                    std::fs::write(dir.path().join("opencode-version"), version).unwrap()
+                }
+                None => std::fs::write(dir.path().join("no-version"), "").unwrap(),
+            }
+            let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
+            let asked = request(&received(dir.path()), "session/new").is_some();
+            (run.result.map(|_| text_of(&run.events)), asked)
+        };
+
+        for (version, says) in [
+            (Some("1.18.31"), "This is opencode 1.18.31"),
+            (Some("2.0.29"), "This is opencode 2.0.29"),
+            (Some("latest"), "which GlintDiff cannot read"),
+            (Some(""), "did not say which version"),
+            (None, "did not say which version"),
+        ] {
+            let (result, asked) = ask(version);
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains(says), "{version:?}: {message}");
+            assert!(
+                message.contains("GlintDiff needs opencode 2.0.30 or later"),
+                "{message}"
+            );
+            assert!(!asked, "{version:?}: a session was started");
+        }
+        for version in ["2.0.30", "2.4.3"] {
+            let (result, asked) = ask(Some(version));
+            assert_eq!(result.unwrap(), "Looks fine.", "{version}");
+            assert!(asked, "{version}");
+        }
+    }
+
+    #[test]
+    fn another_agent_is_not_held_to_opencodes_version() {
+        let on_prompt = r#"
+      notify '{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"Looks fine."}}'
+      reply "$id" '{"stopReason":"end_turn"}'
+"#;
+        for version in [Some("1.18.31"), Some("latest"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = fake_agent(dir.path(), "{}", on_prompt, "");
+            match version {
+                Some(version) => {
+                    std::fs::write(dir.path().join("opencode-version"), version).unwrap()
+                }
+                None => std::fs::write(dir.path().join("no-version"), "").unwrap(),
+            }
+            let run = run_with(&script, &mut None, &mut Vec::new(), None, false);
+            run.result.unwrap();
+            assert_eq!(text_of(&run.events), "Looks fine.", "{version:?}");
+        }
+    }
+
     /// Whether an opencode permission pattern, in which `*` stands for any text, matches
     /// `value`.
     fn wildcard(pattern: &str, value: &str) -> bool {
@@ -5887,8 +5926,7 @@ done
     }
 
     /// An agent's rules as `opencode debug agents` prints them: `(action, resource, effect)`,
-    /// in order. opencode 2.x writes `{action, resource, effect}`; 1.x wrote
-    /// `{permission, pattern, action}`.
+    /// in order.
     fn rules_of(agent: &Value) -> Vec<(String, String, String)> {
         let list = agent
             .get("permissions")
@@ -5897,12 +5935,13 @@ done
             .unwrap_or_else(|| panic!("no rules in {agent}"));
         list.iter()
             .map(|rule| {
-                let text = |key: &str| rule[key].as_str().unwrap_or_default().to_string();
-                if rule.get("effect").is_some() {
-                    (text("action"), text("resource"), text("effect"))
-                } else {
-                    (text("permission"), text("pattern"), text("action"))
-                }
+                let text = |key: &str| {
+                    rule[key]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("no {key} in rule {rule}"))
+                        .to_string()
+                };
+                (text("action"), text("resource"), text("effect"))
             })
             .collect()
     }

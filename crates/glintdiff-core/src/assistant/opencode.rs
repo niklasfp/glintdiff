@@ -20,11 +20,15 @@
 //!
 //! What this does not reach: a managed configuration of the machine (it is merged after
 //! GlintDiff's), and plugins the reviewer installed, which opencode loads and runs as the
-//! reviewer's own code and which can change the configuration it reads. [`PURE`] leaves the
-//! external plugins out where opencode reads it (1.x); opencode 2.4.3 has no such switch.
+//! reviewer's own code and which can change the configuration it reads; opencode has no
+//! switch that leaves them out.
+//!
+//! Only opencode [`MIN_VERSION`] and later is started for a question: [`check_version`] reads
+//! the version opencode reports in the ACP handshake.
 
 use std::process::Command;
 
+use agent_client_protocol::v1::schema::Implementation;
 use serde_json::{Map, Value, json};
 
 use super::private_dir::random_name;
@@ -43,8 +47,7 @@ pub(crate) const PROGRAMS: &[&str] = &["opencode", "opencode-ai"];
 ///
 /// `OPENCODE_FLAGS` turns experimental features on, and `OPENCODE_TEST_HOME` takes the home
 /// directory, and with it the global configuration, from elsewhere.
-/// `OPENCODE_TEST_MANAGED_CONFIG_DIR` (1.x) names a managed configuration, which is merged after
-/// GlintDiff's, and `OPENCODE_CLI_CONFIG_CONTENT` (2.x) is configuration of yet another source.
+/// `OPENCODE_CLI_CONFIG_CONTENT` is configuration of yet another source.
 pub(crate) const OVERRIDING_VARIABLES: &[&str] = &[
     "OPENCODE_PERMISSION",
     "OPENCODE_CONFIG",
@@ -53,7 +56,6 @@ pub(crate) const OVERRIDING_VARIABLES: &[&str] = &[
     "OPENCODE_CONFIG_PROJECT_DISABLE",
     "OPENCODE_FLAGS",
     "OPENCODE_TEST_HOME",
-    "OPENCODE_TEST_MANAGED_CONFIG_DIR",
     "OPENCODE_CLI_CONFIG_CONTENT",
 ];
 
@@ -65,14 +67,73 @@ pub(crate) const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
 /// the empty repository there.
 pub(crate) const DISABLE_PROJECT_CONFIG: &str = "OPENCODE_DISABLE_PROJECT_CONFIG";
 
-/// The variable that keeps opencode 1.x from loading the external plugins a configuration
-/// names. Its internal plugins and the MCP servers handed over ACP, GlintDiff's among them,
-/// are not affected. opencode 2.4.3 does not read it.
-pub(crate) const PURE: &str = "OPENCODE_PURE";
-
 /// The variable that keeps opencode from Claude Code's instructions and skills (`CLAUDE.md`,
 /// `~/.claude/skills`), which it otherwise reads.
 pub(crate) const DISABLE_CLAUDE_CODE: &str = "OPENCODE_DISABLE_CLAUDE_CODE";
+
+/// The oldest opencode GlintDiff starts for a session, as (major, minor, patch).
+///
+/// 2.0.30 is the first version that reads [`DISABLE_CLAUDE_CODE`]: older ones read Claude
+/// Code's instructions and skills from the home directory, and nothing can keep them from it.
+/// It also has every other switch GlintDiff sets and answers a call of a tool the agent does
+/// not have with the sentence GlintDiff recognises.
+pub(crate) const MIN_VERSION: (u64, u64, u64) = (2, 0, 30);
+
+/// The longest version text a refusal repeats; the rest of what an agent sent is left out.
+const MAX_SHOWN_VERSION_CHARS: usize = 40;
+
+/// Whether the agent that answered the ACP handshake with `agent_info` is an opencode
+/// GlintDiff starts sessions with: [`MIN_VERSION`] or later. The caller has already decided
+/// the agent is opencode, so a missing or unreadable version is refused too. The error is the
+/// sentence the reviewer is told, complete on its own.
+pub(crate) fn check_version(agent_info: Option<&Implementation>) -> Result<(), String> {
+    let (major, minor, patch) = MIN_VERSION;
+    let needed = format!(
+        "GlintDiff needs opencode {major}.{minor}.{patch} or later. Update opencode, then try \
+         again."
+    );
+    let reported = agent_info
+        .map(|info| info.version.trim())
+        .filter(|version| !version.is_empty());
+    let Some(reported) = reported else {
+        return Err(format!(
+            "opencode did not say which version it is, so nothing was sent to it. {needed}"
+        ));
+    };
+    let shown: String = reported
+        .chars()
+        .take(MAX_SHOWN_VERSION_CHARS)
+        .flat_map(char::escape_default)
+        .collect();
+    match parse_version(reported) {
+        Some(version) if version >= (major, minor, patch, true) => Ok(()),
+        Some(_) => Err(format!(
+            "This is opencode {shown}, so nothing was sent to it. {needed}"
+        )),
+        None => Err(format!(
+            "opencode gave its version as \"{shown}\", which GlintDiff cannot read, so nothing \
+             was sent to it. {needed}"
+        )),
+    }
+}
+
+/// `major.minor.patch` with an optional `v` before it and an optional `-pre-release` or
+/// `+build` after it, as (major, minor, patch, released): a pre-release comes before the
+/// release of the same number. Anything else is unreadable.
+fn parse_version(text: &str) -> Option<(u64, u64, u64, bool)> {
+    let text = text.strip_prefix('v').unwrap_or(text);
+    let (core, released) = match text.find(['-', '+']) {
+        Some(cut) => (&text[..cut], text[cut..].starts_with('+')),
+        None => (text, true),
+    };
+    let mut parts = core.split('.').map(|part| {
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<u64>().ok())
+            .flatten()
+    });
+    let version = (parts.next()??, parts.next()??, parts.next()??, released);
+    parts.next().is_none().then_some(version)
+}
 
 /// opencode's built-in agents that take part in a session, which get the session's block too.
 const BUILT_IN_AGENTS: &[&str] = &["build", "plan", "general", "explore"];
@@ -240,7 +301,6 @@ pub(crate) fn environment(
             config_content(reviewer.as_deref(), agent, description, permission),
         ),
         (DISABLE_PROJECT_CONFIG.to_string(), "1".to_string()),
-        (PURE.to_string(), "1".to_string()),
         (DISABLE_CLAUDE_CODE.to_string(), "1".to_string()),
     ]
 }
@@ -435,6 +495,85 @@ mod tests {
         }
     }
 
+    fn info(version: &str) -> Implementation {
+        Implementation::new("OpenCode", version)
+    }
+
+    #[test]
+    fn opencode_older_than_the_floor_is_refused() {
+        for version in [
+            "1.18.31",
+            "1.19.6",
+            "2.0.0",
+            "2.0.29",
+            "2.0.30-beta.1",
+            "0.0.0-dev-1234",
+        ] {
+            let message = check_version(Some(&info(version))).unwrap_err();
+            assert!(
+                message.contains(&format!("This is opencode {version}")),
+                "{message}"
+            );
+            assert!(
+                message.contains("GlintDiff needs opencode 2.0.30 or later"),
+                "{message}"
+            );
+            assert!(message.contains("nothing was sent to it"), "{message}");
+        }
+    }
+
+    #[test]
+    fn opencode_at_or_after_the_floor_is_allowed() {
+        for version in [
+            "2.0.30",
+            "2.0.31",
+            "2.1.0",
+            "2.4.3",
+            "v2.4.3",
+            " 2.4.3 ",
+            "2.1.0-beta.1",
+            "2.4.3+build.7",
+            "3.0.0",
+            "10.0.0",
+        ] {
+            assert_eq!(check_version(Some(&info(version))), Ok(()), "{version}");
+        }
+    }
+
+    #[test]
+    fn opencode_that_does_not_say_its_version_or_says_it_unreadably_is_refused() {
+        let missing = check_version(None).unwrap_err();
+        assert!(missing.contains("did not say which version"), "{missing}");
+        assert!(missing.contains("2.0.30 or later"), "{missing}");
+        let empty = check_version(Some(&info("  "))).unwrap_err();
+        assert!(empty.contains("did not say which version"), "{empty}");
+        for version in [
+            "latest",
+            "2",
+            "2.4",
+            "2.4.3.1",
+            "2..3",
+            "2.4.x",
+            "two.four.three",
+            "2.4.-3",
+            "-2.4.3",
+            "+2.4.3",
+            "vv2.4.3",
+            "2.4.3 extra",
+            "99999999999999999999.0.0",
+            "2.4.３",
+        ] {
+            let message = check_version(Some(&info(version))).unwrap_err();
+            assert!(message.contains("cannot read"), "{version}: {message}");
+            assert!(message.contains("2.0.30 or later"), "{message}");
+        }
+        // What the agent sent is repeated only in part, and with control characters escaped.
+        let message =
+            check_version(Some(&info(&format!("x\u{1b}[31m{}", "9".repeat(500))))).unwrap_err();
+        assert!(!message.contains('\u{1b}'), "{message}");
+        assert!(message.len() < 400, "{message}");
+    }
+
     #[test]
     fn the_environment_carries_the_config_and_the_project_switch() {
         let agent = OwnedAgent::new("glintdiff-ask");
@@ -447,12 +586,7 @@ mod tests {
         let keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(
             keys,
-            [
-                CONFIG_CONTENT,
-                DISABLE_PROJECT_CONFIG,
-                PURE,
-                DISABLE_CLAUDE_CODE
-            ]
+            [CONFIG_CONTENT, DISABLE_PROJECT_CONFIG, DISABLE_CLAUDE_CODE]
         );
         assert!(env[1..].iter().all(|(_, value)| value == "1"));
         let config: Value = serde_json::from_str(&env[0].1).unwrap();
