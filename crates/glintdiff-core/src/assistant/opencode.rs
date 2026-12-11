@@ -97,7 +97,8 @@ pub(crate) fn check_version(agent_info: Option<&Implementation>) -> Result<(), S
         .filter(|version| !version.is_empty());
     let Some(reported) = reported else {
         return Err(format!(
-            "opencode did not say which version it is, so nothing was sent to it. {needed}"
+            "opencode did not say which version it is, so no session was started and the \
+             question was not sent. {needed}"
         ));
     };
     let shown: String = reported
@@ -119,11 +120,12 @@ pub(crate) fn check_version(agent_info: Option<&Implementation>) -> Result<(), S
     match parse_version(reported) {
         Some(version) if version >= (major, minor, patch, true) => Ok(()),
         Some(_) => Err(format!(
-            "This is {who} {shown}, so nothing was sent to it. {needed}"
+            "This is {who} {shown}, so no session was started and the question was not \
+             sent. {needed}"
         )),
         None => Err(format!(
-            "opencode gave its version as \"{shown}\", which GlintDiff cannot read, so nothing \
-             was sent to it. {needed}"
+            "opencode gave its version as \"{shown}\", which GlintDiff cannot read, so no \
+             session was started and the question was not sent. {needed}"
         )),
     }
 }
@@ -529,7 +531,10 @@ mod tests {
                 message.contains("GlintDiff needs opencode 2.0.30 or later"),
                 "{message}"
             );
-            assert!(message.contains("nothing was sent to it"), "{message}");
+            assert!(
+                message.contains("so no session was started and the question was not sent"),
+                "{message}"
+            );
         }
     }
 

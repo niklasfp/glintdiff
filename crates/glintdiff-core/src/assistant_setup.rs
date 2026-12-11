@@ -452,7 +452,7 @@ pub fn help(cfg: &AssistantConfig) -> &'static str {
             "Runs your installed opencode, 2.0.30 or later, with its own sign-in, in an agent of \
              GlintDiff's own that may call GlintDiff's review tools only: file edits, shell \
              commands and other tools are refused, and an answer stops if opencode runs one. An \
-             older opencode is refused before anything is sent to it."
+             older opencode is refused before a session starts."
         }
         AssistantBackend::Acp => {
             "Runs an agent that speaks the Agent Client Protocol (agy, opencode, Gemini CLI, \
