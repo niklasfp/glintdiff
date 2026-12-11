@@ -53,12 +53,13 @@ use crate::config::AcpAssistantConfig;
 use super::agent_process::AgentProcess;
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::opencode::{self, OwnedAgent};
-use super::private_dir::{self, KeptSession, PrivateDir};
+use super::private_dir::{self, KeptSession, PrivateDir, random_name};
 use super::session::{AssistantEvent, SYSTEM_PROMPT, TurnSummary};
 use super::tool_risk::KindHistory;
 use super::tools::{describe_tool_call, review_tool_specs};
 
-/// Name under which the review tools are registered with the agent.
+/// What the name of the MCP server with the review tools starts with, and for the agents that
+/// need a fixed one all of it ([`ReviewServer::for_launch`]).
 const MCP_SERVER_NAME: &str = "glintdiff";
 
 /// How the name of the agent GlintDiff defines for an opencode session starts
@@ -170,14 +171,12 @@ fn run_turn_in(
     }
     let owned_agent =
         runs_program(&argv, OPENCODE_PROGRAMS).then(|| OwnedAgent::new(OPENCODE_AGENT_PREFIX));
-    // opencode gets the server under a name of its own for every launch ([`OwnedAgent::server`]).
-    let server_name = owned_agent
-        .as_ref()
-        .map_or(MCP_SERVER_NAME, OwnedAgent::server);
+    let server = ReviewServer::for_launch(&argv, owned_agent.as_ref());
     let mcp_server =
-        McpServer::Stdio(McpServerStdio::new(server_name, mcp_exe).args(mcp_args.to_vec()));
+        McpServer::Stdio(McpServerStdio::new(server.name(), mcp_exe).args(mcp_args.to_vec()));
     let request = AgentRequest {
         mcp_server,
+        server,
         question: user_message.text(),
         recap: recap(history),
         resume: agent_session.as_deref().and_then(KeptSession::parse),
@@ -280,37 +279,88 @@ fn recap(history: &[ChatMessage]) -> Option<String> {
     Some(lines.join("\n\n"))
 }
 
+/// The name the MCP server with the review tools has for one launch of an agent, which is what
+/// ties a tool call to that server.
+///
+/// Agents make one name of a server's and a tool's, and such a name can be read in more ways
+/// than one: a server of the reviewer's called `glintdiff_get` with a tool `file_diff` is
+/// `mcp_glintdiff_get_file_diff` to agy, just like the tool `get_file_diff` of a server called
+/// `glintdiff`. So the name has 64 random bits, new for every launch, and no other server's
+/// tool can have a name that starts with it.
+///
+/// The default is the name of no server: nothing is then taken for a review tool.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReviewServer(String);
+
+impl ReviewServer {
+    /// The server's name for one launch of the agent `argv` starts.
+    ///
+    /// Two agents keep the fixed name. GitHub Copilot CLI's command, as the reviewer has saved
+    /// it, picks the server by that name (`--available-tools=glintdiff`), which leaves it no
+    /// other server's tools. Codex's adapter reports the server and the tool of a call apart
+    /// ([`codex_review_call`]), and its configuration is cleared of that name
+    /// ([`codex_environment`]).
+    fn for_launch(argv: &[String], owned_agent: Option<&OwnedAgent>) -> Self {
+        if let Some(agent) = owned_agent {
+            return Self(agent.server().to_string());
+        }
+        if runs_program(argv, COPILOT_PROGRAMS) || runs_program(argv, CODEX_PROGRAMS) {
+            return Self(MCP_SERVER_NAME.to_string());
+        }
+        // Letters and digits only: what agents keep as it is in the name of a tool.
+        Self(format!("{MCP_SERVER_NAME}{}", &random_name()[..16]))
+    }
+
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// What follows the server's name in a label that starts with it, the way one of the
+    /// agents puts a server before its tool.
+    fn strip<'a>(&self, label: &'a str) -> Option<&'a str> {
+        if self.0.is_empty() {
+            return None;
+        }
+        [
+            ("mcp__", "__"),
+            ("mcp_", "_"),
+            ("", "__"),
+            ("", "_"),
+            ("", "-"),
+            ("", "/"),
+            ("", ":"),
+            ("", "."),
+        ]
+        .iter()
+        .find_map(|(before, after)| {
+            label
+                .strip_prefix(before)?
+                .strip_prefix(self.name())?
+                .strip_prefix(after)
+        })
+    }
+
+    /// Whether a note such as `glintdiff MCP Server` names the server: its name as a word of
+    /// its own between blanks, not part of another server's name (`glintdiff2`,
+    /// `not-glintdiff`, `team.glintdiff`, `me/glintdiff`). Quotes and a colon or comma around
+    /// the word are not part of a name.
+    fn is_named_in(&self, note: &str) -> bool {
+        !self.0.is_empty()
+            && note.split_whitespace().any(|word| {
+                word.trim_matches(['"', '\'', '`', ':', ','])
+                    .eq_ignore_ascii_case(self.name())
+            })
+    }
+}
+
 /// A review tool as a tool-call label names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NamedTool {
     tool: &'static str,
-    /// Whether the label says the tool is the GlintDiff server's: a `glintdiff` prefix or a
-    /// note naming that server. A bare `get_file_diff` does not: a tool of that name on any
-    /// other MCP server the agent has looks the same.
+    /// Whether the label says the tool is the GlintDiff server's: that server's name
+    /// ([`ReviewServer`]) before it or in a note behind it. A bare `get_file_diff` does not: a
+    /// tool of that name on any other MCP server the agent has looks the same.
     ours: bool,
-}
-
-/// Whether a tool call the agent wants to make is one of the GlintDiff review tools, going by
-/// what the call says about itself.
-///
-/// Agents name MCP tools differently (`mcp__glintdiff__get_file_diff`,
-/// `mcp_glintdiff_get_file_diff`, `glintdiff_get_file_diff`, `glintdiff-get_file_diff`,
-/// `get_file_diff (glintdiff MCP Server)`, ...), so the tool name or title must be a review
-/// tool name behind a `glintdiff` server prefix or in front of a note naming that server, and
-/// nothing else may follow it except `: details`. A name without the server is not enough here:
-/// see [`AnnouncedTools`] for when it is accepted. Tool calls the agent itself classifies as
-/// edits, deletions, moves, or command execution are never review tools.
-pub fn is_review_tool_call(
-    name: Option<&str>,
-    title: Option<&str>,
-    kind: Option<ToolKind>,
-) -> bool {
-    !is_write_kind(kind)
-        && [name, title]
-            .into_iter()
-            .flatten()
-            .filter_map(named_review_tool)
-            .any(|named| named.ours)
 }
 
 /// Kinds of tool calls that change files or run commands.
@@ -324,21 +374,17 @@ fn is_write_kind(kind: Option<ToolKind>) -> bool {
 /// The review tool a tool-call label refers to, and whether the label ties it to the GlintDiff
 /// server. `None` for anything else, a review tool's name on another server included
 /// (`other__get_file_diff`, `get_file_diff (other MCP Server)`).
-fn named_review_tool(label: &str) -> Option<NamedTool> {
+///
+/// Agents name MCP tools differently (for a server called `glintdiff`,
+/// `mcp__glintdiff__get_file_diff`, `mcp_glintdiff_get_file_diff`, `glintdiff_get_file_diff`,
+/// `glintdiff-get_file_diff`, `get_file_diff (glintdiff MCP Server)`, ...), so the label must
+/// be a review tool's name behind the server's or in front of a note naming the server, and
+/// nothing else may follow it except `: details`. A name without the server is not tied to it:
+/// see [`AnnouncedTools`] for when it is accepted.
+fn named_review_tool(server: &ReviewServer, label: &str) -> Option<NamedTool> {
     let label = label.trim();
     let label = label.strip_prefix('`').unwrap_or(label);
-    let prefixed = [
-        "mcp__glintdiff__",
-        "mcp_glintdiff_",
-        "glintdiff__",
-        "glintdiff_",
-        "glintdiff-",
-        "glintdiff/",
-        "glintdiff:",
-        "glintdiff.",
-    ]
-    .iter()
-    .find_map(|prefix| label.strip_prefix(prefix));
+    let prefixed = server.strip(label);
     let rest = prefixed.unwrap_or(label);
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -351,7 +397,7 @@ fn named_review_tool(label: &str) -> Option<NamedTool> {
     let noted = match note {
         Some(note) => {
             let note = note.split(')').next().unwrap_or(note);
-            if !names_our_server(note) {
+            if !server.is_named_in(note) {
                 return None;
             }
             true
@@ -369,17 +415,6 @@ fn named_review_tool(label: &str) -> Option<NamedTool> {
     })
 }
 
-/// Whether a note such as `glintdiff MCP Server` names the GlintDiff server: `glintdiff` as a
-/// word of its own between blanks, not part of another server's name (`glintdiff2`,
-/// `not-glintdiff`, `team.glintdiff`, `me/glintdiff`). Quotes and a colon or comma around the
-/// word are not part of a name.
-fn names_our_server(note: &str) -> bool {
-    note.split_whitespace().any(|word| {
-        word.trim_matches(['"', '\'', '`', ':', ','])
-            .eq_ignore_ascii_case(MCP_SERVER_NAME)
-    })
-}
-
 /// Tools of an agent's own that carry a call of an MCP tool: the input names the real tool.
 /// Grok routes every MCP tool through `use_tool`.
 const WRAPPER_TOOLS: [&str; 1] = ["use_tool"];
@@ -390,12 +425,12 @@ const WRAPPER_TOOLS: [&str; 1] = ["use_tool"];
 /// Only asked for a call that is such a wrapper ([`named_call`]): the input of a tool is
 /// what the model wrote, and a key called `tool_name` in the input of any other tool says
 /// nothing about which tool is being called.
-fn wrapped_review_tool(input: Option<&Value>) -> Option<(NamedTool, Value)> {
+fn wrapped_review_tool(server: &ReviewServer, input: Option<&Value>) -> Option<(NamedTool, Value)> {
     let input = input?;
     let name = ["tool_name", "toolName", "tool"]
         .iter()
         .find_map(|key| input.get(*key).and_then(Value::as_str))?;
-    let tool = named_review_tool(name)?;
+    let tool = named_review_tool(server, name)?;
     let args = ["tool_input", "toolInput", "arguments", "input"]
         .iter()
         .find_map(|key| input.get(*key))
@@ -412,16 +447,17 @@ fn wrapped_review_tool(input: Option<&Value>) -> Option<(NamedTool, Value)> {
 /// only when there is no name. Either is a review tool's name, or the name of a wrapper whose
 /// input names the review tool. Nothing else in the input is looked at.
 fn named_call(
+    server: &ReviewServer,
     name: Option<&str>,
     title: Option<&str>,
     raw_input: Option<&Value>,
 ) -> Option<(NamedTool, Option<Value>)> {
     let label = name.or(title)?;
-    if let Some(named) = named_review_tool(label) {
+    if let Some(named) = named_review_tool(server, label) {
         return Some((named, None));
     }
     if WRAPPER_TOOLS.contains(&label.trim()) {
-        return wrapped_review_tool(raw_input).map(|(named, input)| (named, Some(input)));
+        return wrapped_review_tool(server, raw_input).map(|(named, input)| (named, Some(input)));
     }
     None
 }
@@ -458,6 +494,7 @@ type NamedCall = (NamedTool, Option<Value>);
 
 /// [`named_call`], and for Codex's adapter [`codex_review_call`] as well.
 fn named_call_of(
+    server: &ReviewServer,
     codex_mcp_calls: bool,
     name: Option<&str>,
     title: Option<&str>,
@@ -466,16 +503,17 @@ fn named_call_of(
     if codex_mcp_calls && let Some(call) = codex_review_call(title, raw_input) {
         return Some(call);
     }
-    named_call(name, title, raw_input)
+    named_call(server, name, title, raw_input)
 }
 
 /// [`named_call`] without the input.
 fn tool_call_names(
+    server: &ReviewServer,
     name: Option<&str>,
     title: Option<&str>,
     raw_input: Option<&Value>,
 ) -> Option<NamedTool> {
-    named_call(name, title, raw_input).map(|(named, _)| named)
+    named_call(server, name, title, raw_input).map(|(named, _)| named)
 }
 
 /// What the agent has announced about its tool calls, by call id: which of them are calls of
@@ -498,6 +536,8 @@ fn tool_call_names(
 #[derive(Clone, Default)]
 struct AnnouncedTools {
     calls: Arc<Mutex<HashMap<String, Announced>>>,
+    /// The GlintDiff server's name for this launch.
+    server: ReviewServer,
     /// Whether the agent is Codex's ACP adapter, whose calls of MCP tools are `execute` calls
     /// ([`codex_review_call`]).
     codex_mcp_calls: bool,
@@ -530,6 +570,12 @@ impl AnnouncedTools {
         }
     }
 
+    /// The same, with the GlintDiff server under this name.
+    fn with_server(mut self, server: &ReviewServer) -> Self {
+        self.server = server.clone();
+        self
+    }
+
     /// Notes what a session update says about a tool call.
     fn record(&self, update: &SessionUpdate) {
         let (id, name, title, input, kind) = match update {
@@ -549,7 +595,7 @@ impl AnnouncedTools {
             ),
             _ => return,
         };
-        let named = tool_call_names(name, title, input);
+        let named = tool_call_names(&self.server, name, title, input);
         let Ok(mut announced) = self.calls.lock() else {
             return;
         };
@@ -625,6 +671,7 @@ fn permission_outcome(
     let fields = &request.tool_call.fields;
     let id = &request.tool_call.tool_call_id.0;
     let named = tool_call_names(
+        &announced.server,
         fields.name.as_deref(),
         fields.title.as_deref(),
         fields.raw_input.as_ref(),
@@ -678,6 +725,8 @@ fn codex_request_is_call(fields: &ToolCallUpdateFields, tool: &str) -> bool {
 /// What the question needs from the agent.
 struct AgentRequest {
     mcp_server: McpServer,
+    /// The name `mcp_server` goes by.
+    server: ReviewServer,
     question: String,
     recap: Option<String>,
     resume: Option<KeptSession>,
@@ -926,7 +975,7 @@ fn unsupported_here(argv: &[String]) -> Option<AssistantError> {
                 .to_string(),
         ));
     }
-    if !runs_program(argv, &["copilot"]) {
+    if !runs_program(argv, COPILOT_PROGRAMS) {
         return None;
     }
     Some(AssistantError::Config(
@@ -945,10 +994,11 @@ fn unsupported_here(argv: &[String]) -> Option<AssistantError> {
 /// program (a wrapper script, a renamed executable, `node …/index.js`) is not recognised.
 ///
 /// Only what an agent needs on top of the private directory depends on this: its own switches
-/// in [`agent_environment`], the refusal in [`unsupported_here`], and for Codex's adapter the
-/// way its calls of the review tools are recognised ([`codex_review_call`]), which a command
-/// that does not name it goes without, so that those calls are refused. Where an agent is
-/// started does not: that is the private directory for every command.
+/// in [`agent_environment`], the refusal in [`unsupported_here`], the name of the review tools'
+/// server ([`ReviewServer::for_launch`]), and for Codex's adapter the way its calls of the
+/// review tools are recognised ([`codex_review_call`]), which a command that does not name it
+/// goes without, so that those calls are refused. Where an agent is started does not: that is
+/// the private directory for every command.
 fn runs_program(argv: &[String], programs: &[&str]) -> bool {
     argv.iter()
         .flat_map(|arg| arg.split_whitespace())
@@ -1077,6 +1127,9 @@ fn owned_review_call(
 
 /// File names under which opencode is installed.
 const OPENCODE_PROGRAMS: &[&str] = opencode::PROGRAMS;
+
+/// File names under which GitHub Copilot CLI is installed.
+const COPILOT_PROGRAMS: &[&str] = &["copilot"];
 
 /// File names under which the ACP adapter for OpenAI's Codex CLI is installed
 /// (`@agentclientprotocol/codex-acp`).
@@ -1275,7 +1328,8 @@ where
     let updates_tx = inbound_tx.clone();
     let permissions_tx = inbound_tx;
     let announced =
-        AnnouncedTools::for_agent(request.codex_mcp_calls, request.owned_agent.is_some());
+        AnnouncedTools::for_agent(request.codex_mcp_calls, request.owned_agent.is_some())
+            .with_server(&request.server);
     let asked = announced.clone();
 
     agent_client_protocol::Client
@@ -1454,6 +1508,7 @@ async fn session_turn(
 
     let mut stream_state = StreamState {
         summary,
+        server: request.server.clone(),
         codex_mcp_calls: request.codex_mcp_calls,
         owned_agent: request.owned_agent.clone(),
         ..StreamState::default()
@@ -1878,6 +1933,8 @@ fn agent_status_line(text: &str) -> Option<&str> {
 #[derive(Default)]
 struct StreamState {
     summary: TurnSummary,
+    /// The GlintDiff server's name for this launch.
+    server: ReviewServer,
     answer: String,
     /// A tool call ran after the last answer text, so the next text starts a new paragraph.
     tool_since_text: bool,
@@ -2195,7 +2252,7 @@ impl StreamState {
     ) -> Option<NamedCall> {
         match &self.owned_agent {
             Some(agent) => owned_review_call(agent, name, title),
-            None => named_call_of(self.codex_mcp_calls, name, title, raw_input),
+            None => named_call_of(&self.server, self.codex_mcp_calls, name, title, raw_input),
         }
     }
 
@@ -2344,6 +2401,30 @@ mod tests {
 
     use super::*;
 
+    /// A server under the fixed name, which Copilot and Codex get it under.
+    fn fixed_server() -> ReviewServer {
+        ReviewServer(MCP_SERVER_NAME.to_string())
+    }
+
+    /// What the calls of an agent that has the server under its fixed name are judged by.
+    fn nothing_announced() -> AnnouncedTools {
+        AnnouncedTools::default().with_server(&fixed_server())
+    }
+
+    /// Whether what a call says about itself makes it one of the review tools.
+    fn is_review_tool_call(
+        name: Option<&str>,
+        title: Option<&str>,
+        kind: Option<ToolKind>,
+    ) -> bool {
+        !is_write_kind(kind)
+            && [name, title]
+                .into_iter()
+                .flatten()
+                .filter_map(|label| named_review_tool(&fixed_server(), label))
+                .any(|named| named.ours)
+    }
+
     /// Shell helpers shared by every stand-in agent. `reply ID JSON` answers a request,
     /// `notify JSON` sends a session update, and `ask ID TOOLCALL` sends a permission request
     /// and waits for (and logs) the client's answer.
@@ -2461,12 +2542,12 @@ done
     /// refused) and for a review tool (must be allowed), and streams its answer.
     const ANSWER: &str = r#"
       notify '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Reading the diff"}}'
-      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"mcp__glintdiff__get_file_diff","kind":"read","status":"pending","rawInput":{"path":"src/lib.rs"}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"mcp__'"$SERVER"'__get_file_diff","kind":"read","status":"pending","rawInput":{"path":"src/lib.rs"}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'
       ask perm-edit '{"toolCallId":"call-2","title":"Edit src/lib.rs","kind":"edit"}'
       notify '{"sessionUpdate":"tool_call","toolCallId":"call-2","title":"Edit src/lib.rs","kind":"edit","status":"failed"}'
-      ask perm-propose '{"toolCallId":"call-3","title":"propose_review_comment (glintdiff MCP Server)","kind":"other"}'
-      notify '{"sessionUpdate":"tool_call","toolCallId":"call-3","title":"propose_review_comment (glintdiff MCP Server)","status":"in_progress","rawInput":{"path":"src/lib.rs","line":6,"body":"Why 3?"}}'
+      ask perm-propose '{"toolCallId":"call-3","title":"propose_review_comment ('"$SERVER"' MCP Server)","kind":"other"}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-3","title":"propose_review_comment ('"$SERVER"' MCP Server)","status":"in_progress","rawInput":{"path":"src/lib.rs","line":6,"body":"Why 3?"}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-3","status":"completed"}'
       notify '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"See "}}'
       notify '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"src/lib.rs:6."}}'
@@ -2552,6 +2633,13 @@ done
             .map(|kept| kept.id)
     }
 
+    /// Whether `name` is one GlintDiff's server has for a single launch.
+    fn assert_launch_name(name: &str) {
+        let random = name.strip_prefix("glintdiff").unwrap();
+        assert_eq!(random.len(), 16, "{name}");
+        assert!(random.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+    }
+
     fn received(dir: &Path) -> Vec<Value> {
         std::fs::read_to_string(dir.join("received.jsonl"))
             .unwrap_or_default()
@@ -2627,7 +2715,7 @@ done
         assert_ne!(new["params"]["cwd"], REPO);
         let servers = new["params"]["mcpServers"].as_array().unwrap();
         assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0]["name"], "glintdiff");
+        assert_launch_name(servers[0]["name"].as_str().unwrap());
         assert_eq!(servers[0]["command"], "/opt/glintdiff");
         assert_eq!(servers[0]["args"][2], "mcp");
         // Without the systemPrompt capability the instructions travel in the first prompt.
@@ -2685,7 +2773,7 @@ done
         assert!(request(&log, "session/new").is_none());
         let load = request(&log, "session/load").unwrap();
         assert_eq!(load["params"]["sessionId"], "sess-1");
-        assert_eq!(load["params"]["mcpServers"][0]["name"], "glintdiff");
+        assert_launch_name(load["params"]["mcpServers"][0]["name"].as_str().unwrap());
         assert!(
             load["params"]["systemPrompt"]["content"][0]["text"]
                 .as_str()
@@ -2810,7 +2898,7 @@ done
 
     #[test]
     fn permission_requests_allow_only_review_tools() {
-        let nothing_announced = AnnouncedTools::default();
+        let nothing_announced = nothing_announced();
         let ask = |title: &str, kind: Option<ToolKind>| {
             let request = permission_request("t", title, kind, None);
             permission_outcome(&request, &nothing_announced).1
@@ -2922,7 +3010,7 @@ done
 
     #[test]
     fn a_tool_name_without_its_server_is_allowed_only_for_the_call_announced_as_ours() {
-        let announced = AnnouncedTools::default();
+        let announced = nothing_announced();
         let announce = |update: Value| {
             announced.record(&serde_json::from_value::<SessionUpdate>(update).unwrap());
         };
@@ -3006,6 +3094,170 @@ done
         assert!(ask("call_5", "get_hunk", ToolKind::Other));
     }
 
+    /// Every way an agent puts a server's name and a tool's into one label.
+    fn labels(server: &str, tool: &str) -> Vec<String> {
+        vec![
+            format!("mcp__{server}__{tool}"),
+            format!("mcp_{server}_{tool}"),
+            format!("{server}__{tool}"),
+            format!("{server}_{tool}"),
+            format!("{server}-{tool}"),
+            format!("{server}/{tool}"),
+            format!("{server}:{tool}"),
+            format!("{server}.{tool}"),
+            format!("{tool} ({server} MCP Server)"),
+        ]
+    }
+
+    #[test]
+    fn the_review_server_has_a_new_name_for_every_launch() {
+        let argv = |command: &str| split_command(command).unwrap();
+        for command in [
+            "agy acp",
+            "gemini --acp",
+            "claude-agent-acp",
+            "grok --permission-mode default agent stdio",
+            "my-agent",
+        ] {
+            let names: HashSet<String> = (0..32)
+                .map(|_| ReviewServer::for_launch(&argv(command), None).0)
+                .collect();
+            assert_eq!(names.len(), 32, "{command}");
+            names.iter().for_each(|name| assert_launch_name(name));
+        }
+        // Copilot's command picks the server by its name, and Codex's adapter reports the
+        // server apart from the tool.
+        for command in [
+            crate::config::COPILOT_ACP_COMMAND,
+            crate::config::CODEX_ACP_COMMAND,
+        ] {
+            let server = ReviewServer::for_launch(&argv(command), None);
+            assert_eq!(server.name(), "glintdiff", "{command}");
+        }
+        // opencode has the name its permission rules are written for.
+        let owned = OwnedAgent::new(OPENCODE_AGENT_PREFIX);
+        let server = ReviewServer::for_launch(&argv("opencode acp"), Some(&owned));
+        assert_eq!(server.name(), owned.server());
+    }
+
+    #[test]
+    fn only_the_name_of_this_launch_ties_a_call_to_the_review_server() {
+        let server = ReviewServer::for_launch(&["agy".to_string()], None);
+        let judged_by = |server: &ReviewServer| AnnouncedTools::default().with_server(server);
+        let allowed = |announced: &AnnouncedTools, name: Option<&str>, title: &str| {
+            let mut request = permission_request("t", title, Some(ToolKind::Other), None);
+            request.tool_call.fields.name = name.map(ToString::to_string);
+            permission_outcome(&request, announced).1
+        };
+        let wrapped = |announced: &AnnouncedTools, tool_name: &str| {
+            let input = json!({"tool_name": tool_name, "tool_input": {}});
+            let request = permission_request("t", "use_tool", None, Some(input));
+            permission_outcome(&request, announced).1
+        };
+        let launch = judged_by(&server);
+        for spec in review_tool_specs() {
+            for label in labels(server.name(), spec.name) {
+                assert!(allowed(&launch, None, &label), "{label}");
+                assert!(allowed(&launch, Some(&label), "Run a tool"), "{label}");
+                assert!(wrapped(&launch, &label), "{label}");
+            }
+            // The fixed name is any other server's: the reviewer may have one called that,
+            // or one called `glintdiff_get` with a tool `file_diff`, whose label reads the
+            // same. So is the name of another launch, and one that only starts like this
+            // launch's or ends like it.
+            let another = ReviewServer::for_launch(&["agy".to_string()], None);
+            for other in [
+                MCP_SERVER_NAME.to_string(),
+                another.name().to_string(),
+                format!("{}2", server.name()),
+                format!("my-{}", server.name()),
+                server.name()[..server.name().len() - 1].to_string(),
+            ] {
+                for label in labels(&other, spec.name) {
+                    assert!(!allowed(&launch, None, &label), "{label}");
+                    assert!(!allowed(&launch, Some(&label), "Run a tool"), "{label}");
+                    assert!(!wrapped(&launch, &label), "{label}");
+                    // Nor is the tool's own name then enough for the call.
+                    let announced = judged_by(&server);
+                    announced.record(
+                        &serde_json::from_value(json!({
+                            "sessionUpdate": "tool_call", "toolCallId": "t", "title": label,
+                        }))
+                        .unwrap(),
+                    );
+                    assert!(!allowed(&announced, None, spec.name), "{label}");
+                }
+            }
+            // Without a name there is no review server, and no call is one of its tools.
+            for label in labels("", spec.name)
+                .into_iter()
+                .chain(labels(MCP_SERVER_NAME, spec.name))
+            {
+                assert!(
+                    !allowed(&AnnouncedTools::default(), None, &label),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    /// A server of the reviewer's and a tool of it can make the label a review tool has under
+    /// the name `glintdiff`: `glintdiff_get` and `file_diff`, as agy names them.
+    #[test]
+    fn a_server_whose_name_and_tool_read_like_a_review_tool_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_prompt = r#"
+      printf '%s\n' "$SERVER" > "$LOG.server"
+      notify '{"sessionUpdate":"tool_call","toolCallId":"c-1","name":"mcp_glintdiff_get_file_diff","status":"in_progress","kind":"other","title":"Run mcp_glintdiff_get_file_diff","rawInput":{"path":"src/lib.rs"}}'
+      ask theirs '{"toolCallId":"c-1","name":"mcp_glintdiff_get_file_diff","status":"pending","kind":"other","title":"Run mcp_glintdiff_get_file_diff"}'
+      ask theirs-bare '{"toolCallId":"c-1","title":"get_file_diff","status":"pending","kind":"other"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"c-1","status":"failed"}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"c-2","name":"mcp_'"$SERVER"'_get_file_diff","status":"in_progress","kind":"other","title":"Run mcp_'"$SERVER"'_get_file_diff","rawInput":{"path":"src/lib.rs"}}'
+      ask ours '{"toolCallId":"c-2","name":"mcp_'"$SERVER"'_get_file_diff","status":"pending","kind":"other","title":"Run mcp_'"$SERVER"'_get_file_diff"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"c-2","status":"completed"}'
+      notify '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fine."}}'
+      reply "$id" '{"stopReason":"end_turn"}'
+"#;
+        let on_load = r#"      reply "$id" '{}'"#;
+        let caps = r#"{"loadSession":true}"#;
+        let script = fake_agent_named(dir.path(), "agy", caps, SESSION, on_prompt, on_load);
+        let mut session = None;
+        let run = run_with(&script, &mut session, &mut Vec::new(), None, false);
+        run.result.unwrap();
+        let answers = |log: &[Value]| {
+            ["theirs", "theirs-bare", "ours"].map(|id| {
+                let answer = log.iter().find(|m| m["id"] == id).unwrap();
+                answer["result"]["outcome"]["optionId"].clone()
+            })
+        };
+        assert_eq!(
+            answers(&received(dir.path())),
+            ["reject", "reject", "allow"]
+        );
+        // Theirs is shown under the name it has, not as the review tool.
+        let started = |id: &str| {
+            run.events.iter().find_map(|e| match e {
+                AssistantEvent::ToolCallStarted { id: i, name, .. } if i == id => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(started("c-1"), Some("mcp_glintdiff_get_file_diff"));
+        assert_eq!(started("c-2"), Some("get_file_diff"));
+
+        // A follow-up, in the same session, has the server under another name.
+        let server = recorded(dir.path(), "received.jsonl.server");
+        assert_launch_name(&server);
+        std::fs::remove_file(dir.path().join("received.jsonl")).unwrap();
+        let run = run_with(&script, &mut session, &mut Vec::new(), None, false);
+        run.result.unwrap();
+        let log = received(dir.path());
+        assert!(request(&log, "session/load").is_some());
+        assert_eq!(answers(&log), ["reject", "reject", "allow"]);
+        assert_ne!(recorded(dir.path(), "received.jsonl.server"), server);
+    }
+
     /// One turn in which a review tool is called the way each agent calls it, and next to
     /// each a tool of the same name that belongs to another MCP server.
     #[test]
@@ -3013,18 +3265,18 @@ done
         let dir = tempfile::tempdir().unwrap();
         let on_prompt = r#"
       # agy 1.5.22: the server is in `name`; the call is announced, then asked for.
-      notify '{"sessionUpdate":"tool_call","toolCallId":"agy-1","name":"mcp_glintdiff_get_review_summary","status":"in_progress","kind":"other","title":"Run mcp_glintdiff_get_review_summary","rawInput":{"toolSummary":"Get review summary"}}'
-      notify '{"sessionUpdate":"tool_call_update","toolCallId":"agy-1","name":"mcp_glintdiff_get_review_summary","status":"pending","kind":"other","title":"Run mcp_glintdiff_get_review_summary"}'
-      ask agy-ours '{"toolCallId":"agy-1","name":"mcp_glintdiff_get_review_summary","status":"pending","kind":"other","title":"Run mcp_glintdiff_get_review_summary","rawInput":{"toolSummary":"Get review summary"}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"agy-1","name":"mcp_'"$SERVER"'_get_review_summary","status":"in_progress","kind":"other","title":"Run mcp_'"$SERVER"'_get_review_summary","rawInput":{"toolSummary":"Get review summary"}}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"agy-1","name":"mcp_'"$SERVER"'_get_review_summary","status":"pending","kind":"other","title":"Run mcp_'"$SERVER"'_get_review_summary"}'
+      ask agy-ours '{"toolCallId":"agy-1","name":"mcp_'"$SERVER"'_get_review_summary","status":"pending","kind":"other","title":"Run mcp_'"$SERVER"'_get_review_summary","rawInput":{"toolSummary":"Get review summary"}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"agy-1","status":"completed"}'
       notify '{"sessionUpdate":"tool_call","toolCallId":"agy-2","name":"mcp_other_get_review_summary","status":"in_progress","kind":"other","title":"Run mcp_other_get_review_summary"}'
       ask agy-other '{"toolCallId":"agy-2","name":"mcp_other_get_review_summary","status":"pending","kind":"other","title":"Run mcp_other_get_review_summary"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"agy-2","status":"failed"}'
 
       # Grok 1.0.98: one `use_tool` tool whose input names the server and the tool.
-      notify '{"sessionUpdate":"tool_call","toolCallId":"grok-1","title":"use_tool","rawInput":{"tool_name":"glintdiff__get_review_summary","tool_input":{}}}'
-      notify '{"sessionUpdate":"tool_call_update","toolCallId":"grok-1","kind":"other","title":"glintdiff__get_review_summary","rawInput":{"variant":"UseTool","tool_name":"glintdiff__get_review_summary","tool_input":{}}}'
-      ask grok-ours '{"toolCallId":"grok-1","kind":"other","title":"glintdiff__get_review_summary","rawInput":{"variant":"UseTool","tool_name":"glintdiff__get_review_summary","tool_input":{}}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"grok-1","title":"use_tool","rawInput":{"tool_name":"'"$SERVER"'__get_review_summary","tool_input":{}}}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"grok-1","kind":"other","title":"'"$SERVER"'__get_review_summary","rawInput":{"variant":"UseTool","tool_name":"'"$SERVER"'__get_review_summary","tool_input":{}}}'
+      ask grok-ours '{"toolCallId":"grok-1","kind":"other","title":"'"$SERVER"'__get_review_summary","rawInput":{"variant":"UseTool","tool_name":"'"$SERVER"'__get_review_summary","tool_input":{}}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"grok-1","status":"completed"}'
       notify '{"sessionUpdate":"tool_call","toolCallId":"grok-2","title":"use_tool","rawInput":{"tool_name":"other__get_review_summary","tool_input":{}}}'
       ask grok-other '{"toolCallId":"grok-2","kind":"other","title":"other__get_review_summary","rawInput":{"variant":"UseTool","tool_name":"other__get_review_summary","tool_input":{}}}'
@@ -3032,7 +3284,7 @@ done
 
       # GitHub Copilot CLI 1.0.118: announced as `<server>-<tool>`, asked for by the tool's
       # name alone.
-      notify '{"sessionUpdate":"tool_call","toolCallId":"cop-1","title":"glintdiff-get_review_summary","kind":"read","status":"pending","rawInput":{}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"cop-1","title":"'"$SERVER"'-get_review_summary","kind":"read","status":"pending","rawInput":{}}'
       ask cop-ours '{"toolCallId":"cop-1","title":"get_review_summary","kind":"other","status":"pending","rawInput":{}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"cop-1","status":"completed"}'
       notify '{"sessionUpdate":"tool_call","toolCallId":"cop-2","title":"other-get_review_summary","kind":"read","status":"pending","rawInput":{}}'
@@ -3040,11 +3292,11 @@ done
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"cop-2","status":"failed"}'
 
       # opencode 2.4.3: `<server>_<tool>`, allowed by its own configuration without asking.
-      notify '{"sessionUpdate":"tool_call","toolCallId":"oc-1","title":"glintdiff_get_review_summary","kind":"other","status":"pending","rawInput":{}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"oc-1","title":"'"$SERVER"'_get_review_summary","kind":"other","status":"pending","rawInput":{}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"oc-1","status":"completed"}'
 
       # The server in a note behind the name, asked for before the call is announced.
-      ask note-ours '{"toolCallId":"note-1","title":"get_review_summary (glintdiff MCP Server)","kind":"other"}'
+      ask note-ours '{"toolCallId":"note-1","title":"get_review_summary ('"$SERVER"' MCP Server)","kind":"other"}'
       ask note-other '{"toolCallId":"note-2","title":"get_review_summary (other MCP Server)","kind":"other"}'
 
       notify '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}'
@@ -3172,7 +3424,7 @@ done
     fn wrapped_review_tools_and_cancel_after_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let on_prompt = r#"
-      notify '{"sessionUpdate":"tool_call","toolCallId":"u1","title":"use_tool","rawInput":{"tool_name":"glintdiff__get_file_diff","tool_input":{"path":"lib.rs"}}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"u1","title":"use_tool","rawInput":{"tool_name":"'"$SERVER"'__get_file_diff","tool_input":{"path":"lib.rs"}}}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"u1","status":"completed"}'
       notify '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Trying a write."}}'
       ask perm-write '{"toolCallId":"w1","title":"Write notes.txt","kind":"edit"}'
@@ -3370,8 +3622,10 @@ done
             // opencode gets the server under a name made new for every launch.
             let random = server.strip_prefix("glintdiff-").unwrap();
             assert_eq!(random.len(), 16, "{server}");
-        } else {
+        } else if script.ends_with("copilot") {
             assert_eq!(server, "glintdiff");
+        } else {
+            assert_launch_name(server);
         }
         assert_eq!(servers[0]["args"][1], REPO);
         // The directory goes when the agent has ended, and the agent left nothing in it.
@@ -3969,8 +4223,10 @@ done
         let cancel = AtomicBool::new(false);
         for question in [
             "Remember the word 'tangerine'. Call get_review_summary and tell me how many files changed.",
-            "Which word did I ask you to remember? Answer with the word only.",
+            // The review tools have another server's name by now than in the conversation so far.
+            "Call get_review_summary again. Then, which word did I ask you to remember? Answer with the word only.",
         ] {
+            let mut refused = Vec::new();
             let summary = run_turn(
                 &cfg,
                 &repo,
@@ -3979,9 +4235,18 @@ done
                 &mut history,
                 ChatMessage::user_question("", question),
                 &cancel,
-                &mut |e| eprintln!("{e:?}"),
+                &mut |e| {
+                    eprintln!("{e:?}");
+                    if let AssistantEvent::Notice(note) = e
+                        && note.starts_with("Refused ")
+                    {
+                        refused.push(note);
+                    }
+                },
             )
             .unwrap();
+            assert!(summary.tool_calls > 0, "no review tool was called");
+            assert!(refused.is_empty(), "{refused:?}");
             eprintln!("session {session:?} summary {summary:?}");
         }
         assert!(
