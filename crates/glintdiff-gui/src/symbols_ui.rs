@@ -374,7 +374,7 @@ fn symbol_row_el(s: &AppState, index: usize, current: bool, theme: &GuiTheme, ki
             },
         )
         .hover_border(theme.accent)
-        .on_press_tx(move |st: &mut AppState, tx| st.activate_symbol(item_index, Some(tx)));
+        .on_press(move |st: &mut AppState, tx: &mut Tx| st.activate_symbol(item_index, Some(tx)));
 
     if let Some(change) = item.change {
         let color = match change {

@@ -8,7 +8,7 @@ use glintdiff_core::diff::{InlineSpan, LineCut, cut_long_line};
 use glintdiff_core::store::DiffSide;
 use rune::{Color, Cursor, El, Link, LinkPaint, Span, TextStyle, rich, text};
 use rune_kit::Kit;
-use rune_kit::syntax::{Highlight, Syntax, SyntaxTheme, highlight, known, lang_for_path};
+use rune_kit::syntax::{Highlight, Highlighter, Syntax, SyntaxTheme, known, lang_for_path};
 
 use crate::AppState;
 use crate::theme::{GuiTheme, from_rgb};
@@ -18,9 +18,10 @@ const MAX_HIGHLIGHT_BYTES: usize = 128 * 1024;
 
 /// Resolves a `rune_kit::syntax` language name from a repo-relative file path.
 ///
-/// `rune_kit`'s table matches a file name or extension case-sensitively, and it lists neither
-/// `.svg` nor `Containerfile`, `GNUmakefile` or a shell dotfile. Those are resolved here, so a
-/// file is coloured as the same kind of file in both apps.
+/// `rune_kit`'s table lists neither `Containerfile`, `GNUmakefile` nor a shell dotfile, and it
+/// names any other extension that looks like code `auto`, a lexer that guesses. Those names are
+/// resolved here and `auto` is never taken, so a file of a language neither table knows is
+/// left plain rather than guessed at.
 pub fn resolve_language(path: &str) -> Option<String> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let lower = name.to_ascii_lowercase();
@@ -31,9 +32,12 @@ pub fn resolve_language(path: &str) -> Option<String> {
     ]
     .into_iter()
     .flatten()
-    .find(|lang| known(lang))
+    .find(|lang| *lang != GUESSED_LANGUAGE && known(lang))
     .map(str::to_string)
 }
+
+/// The name `rune_kit` gives a file of code whose language it does not know.
+const GUESSED_LANGUAGE: &str = "auto";
 
 /// The language of a name `rune_kit`'s table does not list: a Dockerfile or Containerfile with a
 /// suffix, `GNUmakefile`, a shell dotfile, `Podfile`, or a file of the XML or Markdown family
@@ -111,7 +115,7 @@ pub fn highlight_document(path: &str, source: &str) -> Vec<Vec<Highlight>> {
         return per_line;
     }
 
-    let tokens = highlight(Some(lang.as_str()), &joined);
+    let tokens = Highlighter::builtin().highlight(Some(lang.as_str()), &joined);
     if tokens.is_empty() {
         return per_line;
     }

@@ -391,7 +391,7 @@ pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 };
                 let id = c.id;
                 frame(comment_card_key(id))
-                    .on_background_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                    .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
                         // An id is one of the repository the card was drawn for.
                         if st.acts_on_drawn_repository() {
                             st.jump_to_comment(id, Some(tx));
@@ -435,7 +435,7 @@ pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 }
                 let jump = id.clone();
                 frame(crate::github_ui::thread_card_key(&id))
-                    .on_background_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                    .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
                         if st.acts_on_drawn_repository() {
                             st.jump_to_thread(&jump, Some(tx));
                         }

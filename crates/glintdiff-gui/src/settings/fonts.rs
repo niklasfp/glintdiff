@@ -14,7 +14,7 @@ use glintdiff_core::font_settings::{
     MAX_FONT_CATALOG_ENTRIES, ResolvedFonts, field_info,
 };
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
-use rune_kit::syntax::highlight;
+use rune_kit::syntax::Highlighter;
 use rune_kit::{Kit, TextInput};
 
 use glintdiff_core::settings_changes::SettingId;
@@ -564,7 +564,7 @@ fn code_preview(theme: &GuiTheme, kit: &Kit) -> El {
             '-' => (theme.del_bg, theme.del_emph_bg, theme.del_sign),
             _ => (theme.bg, theme.bg, theme.muted),
         };
-        let highlights = highlight(Some(line.language), line.text);
+        let highlights = Highlighter::builtin().highlight(Some(line.language), line.text);
         lines = lines.child(
             row()
                 .w_full()

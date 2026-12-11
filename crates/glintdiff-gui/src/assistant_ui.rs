@@ -223,7 +223,7 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .cursor(Cursor::Pointer)
                     .fill(theme.bg)
                     .border(1.0, theme.border_subtle)
-                    .on_press_tx(move |st: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |st: &mut AppState, tx: &mut Tx| {
                         st.navigate_to_target(
                             citation.path.clone(),
                             citation.line,

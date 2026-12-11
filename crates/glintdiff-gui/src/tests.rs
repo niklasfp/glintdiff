@@ -7470,6 +7470,10 @@ fn a_home_round_trip_keeps_the_keyboard_in_its_pane() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "Windows takes the toolbar's ⌘, ⚙ and ▾ from wider fallback fonts; the documentation screenshot this guards is drawn on macOS"
+)]
 fn the_review_progress_is_not_cut_with_a_pull_request_and_an_issue() {
     use glintdiff_core::references::PrimaryIssue;
 
@@ -12029,9 +12033,28 @@ fn load_anyway_holds_through_a_comment_a_mark_and_a_reload_on_the_readers_row() 
         scroll_main_to(&mut rt, 6_000.0);
         let offset = main_offset(&rt);
         assert!(offset > 5_000.0, "{layout:?}: the diff scrolled: {offset}");
+        // The reading position is where the cursor line is drawn, not the offset: Rune
+        // re-bases the offset when rows above the viewport are measured, and keeps what is
+        // shown where it is.
+        let top_of = |rt: &Runtime<AppState>, line: u32| {
+            span_of_key(rt, &rt.state.diff_line_key(DiffSide::New, line)).map(|(top, _)| top)
+        };
+        // Within half a point: a top is an offset less a sum of measured heights, which can
+        // differ in its last bits after a row is measured again.
+        let same_top =
+            |a: Option<f32>, b: Option<f32>| a.zip(b).is_some_and(|(a, b)| (a - b).abs() < 0.5);
         let edited = LARGE_EDITS.step_by(500).map(|line| line as u32);
+        let tops: Vec<_> = edited
+            .clone()
+            .map(|line| (line, top_of(&rt, line)))
+            .collect();
         let line = cursor_on_a_line_in_view(&mut rt, edited);
-        assert_eq!(main_offset(&rt), offset, "{layout:?}");
+        let top = tops
+            .iter()
+            .find(|(l, _)| *l == line)
+            .and_then(|(_, top)| *top);
+        assert!(top.is_some(), "{layout:?}");
+        assert!(same_top(top_of(&rt, line), top), "{layout:?}");
         let cursor = (DiffSide::New, line);
         assert_eq!(cursor_line(&rt), Some(cursor));
 
@@ -12044,7 +12067,7 @@ fn load_anyway_holds_through_a_comment_a_mark_and_a_reload_on_the_readers_row() 
                 hunks,
                 "{layout:?}: {what}"
             );
-            assert_eq!(main_offset(rt), offset, "{layout:?}: {what}");
+            assert!(same_top(top_of(rt, line), top), "{layout:?}: {what}");
             assert_eq!(cursor_line(rt), Some(cursor), "{layout:?}: {what}");
         };
 

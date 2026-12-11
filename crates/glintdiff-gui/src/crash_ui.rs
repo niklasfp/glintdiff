@@ -233,12 +233,10 @@ pub fn render_crash_notice(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<
                 button(CRASH_VIEW_KEY, "View Report", true, theme, kit)
                     .on_press(|st: &mut AppState| st.view_crash_report()),
             )
-            .child(
-                button(CRASH_COPY_KEY, "Copy Report", false, theme, kit).on_press_tx(copy_report),
-            )
+            .child(button(CRASH_COPY_KEY, "Copy Report", false, theme, kit).on_press(copy_report))
             .child(
                 button(CRASH_REPORT_KEY, "Report on GitHub…", false, theme, kit)
-                    .on_press_tx(report_on_github),
+                    .on_press(report_on_github),
             )
             .child(
                 button(CRASH_DISMISS_KEY, "Dismiss", false, theme, kit)
@@ -319,7 +317,7 @@ pub fn mount_crash_report(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
                 .child(el().grow(1.0))
                 .child(
                     button("crash-dialog-copy", "Copy Report", false, theme, kit)
-                        .on_press_tx(copy_report),
+                        .on_press(copy_report),
                 )
                 .child(
                     button(
@@ -329,7 +327,7 @@ pub fn mount_crash_report(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
                         theme,
                         kit,
                     )
-                    .on_press_tx(report_on_github),
+                    .on_press(report_on_github),
                 )
                 .child(
                     button(CRASH_CLOSE_KEY, "Close", true, theme, kit)

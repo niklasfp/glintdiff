@@ -1370,7 +1370,7 @@ fn render_detail(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme, n
                 .radius(5.0)
                 .fill(theme.bg)
                 .border(1.0, theme.border_subtle)
-                .on_press_tx(move |st: &mut AppState, tx: &mut Tx| st.open_link(&url, tx))
+                .on_press(move |st: &mut AppState, tx: &mut Tx| st.open_link(&url, tx))
                 .child(text("Open in browser").font(small).color(theme.ink)),
         );
     }
