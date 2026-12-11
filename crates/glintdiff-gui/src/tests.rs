@@ -12035,6 +12035,10 @@ fn load_anyway_holds_through_a_comment_a_mark_and_a_reload_on_the_readers_row() 
         let top_of = |rt: &Runtime<AppState>, line: u32| {
             span_of_key(rt, &rt.state.diff_line_key(DiffSide::New, line)).map(|(top, _)| top)
         };
+        // Within half a point: a top is an offset less a sum of measured heights, which can
+        // differ in its last bits after a row is measured again.
+        let same_top =
+            |a: Option<f32>, b: Option<f32>| a.zip(b).is_some_and(|(a, b)| (a - b).abs() < 0.5);
         let edited = LARGE_EDITS.step_by(500).map(|line| line as u32);
         let tops: Vec<_> = edited
             .clone()
@@ -12046,7 +12050,7 @@ fn load_anyway_holds_through_a_comment_a_mark_and_a_reload_on_the_readers_row() 
             .find(|(l, _)| *l == line)
             .and_then(|(_, top)| *top);
         assert!(top.is_some(), "{layout:?}");
-        assert_eq!(top_of(&rt, line), top, "{layout:?}");
+        assert!(same_top(top_of(&rt, line), top), "{layout:?}");
         let cursor = (DiffSide::New, line);
         assert_eq!(cursor_line(&rt), Some(cursor));
 
@@ -12059,7 +12063,7 @@ fn load_anyway_holds_through_a_comment_a_mark_and_a_reload_on_the_readers_row() 
                 hunks,
                 "{layout:?}: {what}"
             );
-            assert_eq!(top_of(rt, line), top, "{layout:?}: {what}");
+            assert!(same_top(top_of(rt, line), top), "{layout:?}: {what}");
             assert_eq!(cursor_line(rt), Some(cursor), "{layout:?}: {what}");
         };
 

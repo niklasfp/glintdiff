@@ -20,8 +20,8 @@ const MAX_HIGHLIGHT_BYTES: usize = 128 * 1024;
 ///
 /// `rune_kit`'s table lists neither `Containerfile`, `GNUmakefile` nor a shell dotfile, and it
 /// names any other extension that looks like code `auto`, a lexer that guesses. Those names are
-/// resolved here and `auto` is never taken, so a file is coloured as the same kind of file in
-/// both apps.
+/// resolved here and `auto` is never taken, so a file of a language neither table knows is
+/// left plain rather than guessed at.
 pub fn resolve_language(path: &str) -> Option<String> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let lower = name.to_ascii_lowercase();
