@@ -28451,6 +28451,21 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
 }
 
 #[test]
+fn code_mode_does_not_stay_on_over_a_ref_whatever_browses_it() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = polled_window(code_mode_over_branches(&fx, home.path()));
+    frames(&mut rt);
+    assert!(rt.state.code_mode());
+    rt.state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(
+        "0".repeat(40),
+        "v1.0.0",
+    ));
+    frames(&mut rt);
+    assert!(!rt.state.code_mode());
+}
+
+#[test]
 fn comparing_a_ref_leaves_code_mode() {
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();

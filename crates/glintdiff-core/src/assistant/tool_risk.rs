@@ -100,6 +100,16 @@ impl KindHistory {
         self.risk() == Some(ToolRisk::Write)
     }
 
+    /// Whether the call has ever been given the kind `kind`.
+    pub(crate) fn has(&self, kind: ToolKind) -> bool {
+        self.kinds.contains(&kind)
+    }
+
+    /// Whether the call has ever been given a kind of the risk `risk`.
+    pub(crate) fn any(&self, risk: ToolRisk) -> bool {
+        self.kinds.iter().any(|kind| ToolRisk::of(*kind) == risk)
+    }
+
     /// Whether every kind the call has been given is `kind`; true for a call given none.
     pub(crate) fn only(&self, kind: ToolKind) -> bool {
         self.kinds.iter().all(|seen| *seen == kind)
@@ -198,6 +208,17 @@ mod tests {
             history.note(Some(kind));
             assert!(!history.only_reads(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn every_kind_a_call_was_given_is_kept() {
+        let mut history = KindHistory::of(Some(ToolKind::Other));
+        history.note(Some(ToolKind::Execute));
+        assert!(history.has(ToolKind::Other) && history.has(ToolKind::Execute));
+        assert!(!history.has(ToolKind::Edit));
+        assert!(history.any(ToolRisk::Other) && history.any(ToolRisk::Write));
+        assert!(!history.any(ToolRisk::Fetch));
+        assert!(!KindHistory::default().any(ToolRisk::Other));
     }
 
     #[test]

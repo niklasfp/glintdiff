@@ -21367,6 +21367,13 @@ mod code_mode_and_browsing {
         assert_eq!(model.view(), WorkspaceView::Repo);
         refused_while_browsing(&mut model);
 
+        // It is left as the ref is set, before anything of the ref is asked for.
+        let (_dir, _ws, mut model) = waiting();
+        let mut effects = Vec::new();
+        model.set_browse_ref(Some(BrowseRef::new("1f2e3d4c", "v1.0.0")), &mut effects);
+        stops_the_agent_first(&effects);
+        assert!(!model.code_mode());
+
         // Whatever set the ref, Code Mode does not stay on over it.
         let (_dir, _ws, mut model) = waiting();
         model.views.memory_mut().browse_ref = Some(BrowseRef::new("1f2e3d4c", "v1.0.0"));
@@ -21436,7 +21443,7 @@ mod code_mode_and_browsing {
     #[test]
     fn ga_and_the_cards_keys_work_next_to_the_branches_list_and_the_commit_inspector() {
         // `ga` in the Branches list, where `a` alone and the list's own keys mean other things.
-        let (_dir, ws, mut model) = waiting();
+        let (_dir, _ws, mut model) = waiting();
         let _ = press(&mut model, KeyCode::Char('g'));
         assert_eq!(
             press(&mut model, KeyCode::Char('a')),
@@ -21444,7 +21451,7 @@ mod code_mode_and_browsing {
         );
 
         // In the list the card's keys answer nothing.
-        let (_dir2, _ws2, mut model) = waiting();
+        let (_dir2, ws, mut model) = waiting();
         for ch in ['y', 'Y', 'n'] {
             let msg = mapped(&model, KeyCode::Char(ch));
             assert!(!matches!(msg, Some(Msg::PermissionKey(_))), "{ch}: {msg:?}");

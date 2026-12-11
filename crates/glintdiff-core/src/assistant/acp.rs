@@ -816,6 +816,8 @@ struct Announced {
     /// The latest title and input of the call, which say for Codex's adapter whether it is a
     /// review tool.
     title: Option<String>,
+    /// Every title the agent has given the call.
+    titles: Vec<String>,
     input: Option<Value>,
     /// The latest locations the agent reported for the call: what an approval of it names
     /// besides the locations of the request.
@@ -891,6 +893,9 @@ impl AnnouncedTools {
         }
         if let Some(title) = title {
             call.title = Some(title.to_string());
+            if !call.titles.iter().any(|known| known == title) {
+                call.titles.push(title.to_string());
+            }
         }
         if let Some(input) = input {
             call.input = Some(input.clone());
@@ -936,6 +941,11 @@ impl AnnouncedTools {
     /// Every tool name the agent has given the call with this id.
     fn tool_names(&self, id: &str) -> Vec<String> {
         self.get(id).map(|call| call.tool_names).unwrap_or_default()
+    }
+
+    /// Every title the agent has given the call with this id.
+    fn titles(&self, id: &str) -> Vec<String> {
+        self.get(id).map(|call| call.titles).unwrap_or_default()
     }
 
     /// The title the call with this id was announced with, for a request that names none.
@@ -1177,15 +1187,22 @@ const CODE_TOOLS: &[&str] = &[
     "webfetch",
 ];
 
-/// The tool a Code Mode permission request is for when that is none Code Mode allows: neither
-/// one of [`CODE_TOOLS`] nor a review tool of this launch's server. opencode can offer a tool
-/// under another tool's rule, where no rule for its own name reaches it (opencode 2's
-/// `opencode_worktree_remove` comes under `edit`), so the reviewer would be asked about it.
+/// Whether Code Mode allows the tool `name`: one of [`CODE_TOOLS`], without regard to case, as
+/// opencode takes `Bash` for its `shell`, or a review tool of this launch's server.
+fn is_code_tool(agent: Option<&OwnedAgent>, name: &str) -> bool {
+    CODE_TOOLS.contains(&name.to_lowercase().as_str())
+        || agent.is_some_and(|agent| owned_review_call(agent, Some(name), None).is_some())
+}
+
+/// The tool a Code Mode permission request is for when that is none Code Mode allows
+/// ([`is_code_tool`]). opencode can offer a tool under another tool's rule, where no rule for
+/// its own name reaches it (opencode 2's `opencode_worktree_remove` comes under `edit`), so the
+/// reviewer would be asked about it.
 ///
-/// Goes by every name the request and the call's announcements give it, without regard to case,
-/// as opencode takes `Bash` for its `shell`. opencode 1 gives no name; a call of kind `other`,
-/// which no allowed tool but a review tool is, then has its tool's name as its title. `None` for
-/// a request that names no tool.
+/// Goes by every name the request and the call's announcements give it. opencode 1 gives no
+/// name; a call ever given the kind `other`, which no allowed tool but a review tool is, then
+/// has its tool's name as a title, so every title it was given counts. `None` for a request
+/// that names no tool.
 fn unlisted_code_tool(
     request: &RequestPermissionRequest,
     announced: &AnnouncedTools,
@@ -1195,13 +1212,13 @@ fn unlisted_code_tool(
     let id = &request.tool_call.tool_call_id.0;
     let mut names = announced.tool_names(id);
     names.extend(fields.name.clone());
-    if names.is_empty() && kinds.risk() == Some(ToolRisk::Other) {
-        names.extend(fields.title.clone().or_else(|| announced.title(id)));
+    if names.is_empty() && kinds.any(ToolRisk::Other) {
+        names.extend(announced.titles(id));
+        names.extend(fields.title.clone());
     }
-    names.into_iter().find(|name| {
-        !CODE_TOOLS.contains(&name.to_lowercase().as_str())
-            && announced.names(Some(name), None, None).is_none()
-    })
+    names
+        .into_iter()
+        .find(|name| !is_code_tool(announced.owned.as_ref(), name))
 }
 
 /// Answers a permission request of a Code Mode turn.
@@ -1210,8 +1227,9 @@ fn unlisted_code_tool(
 /// says it reads (its kind `read`, `search`, `think` or none). A tool Code Mode's rules do not
 /// allow is refused without asking ([`unlisted_code_tool`]). Anything else waits for the
 /// reviewer ([`PermissionBroker`]), with no time limit, unless it is an edit
-/// the reviewer allowed for the session: every path it names inside the working tree and
-/// none of the files the allowance never covers ([`session_covers`]), and an input that names nothing else ([`edit_targets`]). An approval
+/// the reviewer allowed for the session: a call given no kind but `edit`, every path it names
+/// inside the working tree and none of the files the allowance never covers
+/// ([`session_covers`]), and an input that names nothing else ([`edit_targets`]). An approval
 /// selects the agent's `allow_once` option and never `allow_always`; a request that offers no
 /// `allow_once` option is refused without asking. The ids of the calls approved are recorded
 /// with what each was approved for, so that a write completing under any other id, or going
@@ -1243,41 +1261,38 @@ async fn code_permission(
     if is_review_request(request, announced) && kinds.only_reads() {
         return match allow_once {
             Some(outcome) => outcome,
-            None => reject_outcome(request),
+            None => {
+                gate.decide(&id, None);
+                reject_outcome(request)
+            }
         };
     }
-    let decided = |notice: String, refused: bool| {
-        let _ = tell.send(Inbound::Decided { notice, refused });
+    // Refuses the call without asking: what the reviewer is told, and the answer.
+    let refuse = |notice: String| {
+        gate.decide(&id, None);
+        let _ = tell.send(Inbound::Decided {
+            call: id.clone(),
+            notice,
+            refused: true,
+        });
+        reject_outcome(request)
     };
     if let Some(tool) = unlisted_code_tool(request, announced, &kinds) {
-        decided(
-            format!(
-                "Refused \"{tool}\": in Code Mode the agent may use only opencode's tools for \
-                 files, commands and web pages, and GlintDiff's review tools."
-            ),
-            true,
-        );
-        gate.decide(&id, None);
-        return reject_outcome(request);
+        return refuse(format!(
+            "Refused \"{tool}\": in Code Mode the agent may use only opencode's tools for files, \
+             commands and web pages, and GlintDiff's review tools."
+        ));
     }
     let Some(allow_once) = allow_once else {
-        decided(
-            format!(
-                "Refused \"{title}\": the agent offered no way to allow it just once, and Code \
-                 Mode never allows a call for good."
-            ),
-            true,
-        );
-        gate.decide(&id, None);
-        return reject_outcome(request);
+        return refuse(format!(
+            "Refused \"{title}\": the agent offered no way to allow it just once, and Code Mode \
+             never allows a call for good."
+        ));
     };
     if !gate.prompting.load(Ordering::Relaxed) || gate.stopped.load(Ordering::Relaxed) {
-        decided(
-            format!("Refused \"{title}\": the agent asked before it had the question."),
-            true,
-        );
-        gate.decide(&id, None);
-        return reject_outcome(request);
+        return refuse(format!(
+            "Refused \"{title}\": the agent asked before it had the question."
+        ));
     }
     let pkind = permission_kind(kind);
     let input = fields.raw_input.clone().or_else(|| announced.input(&id));
@@ -1295,6 +1310,7 @@ async fn code_permission(
     let (paths, plain_edit) = edit_targets(&locations, input.as_ref());
     let session_eligible = pkind == PermissionKind::Edit
         && kind == Some(ToolKind::Edit)
+        && kinds.only(ToolKind::Edit)
         && plain_edit
         && session_covers(&gate.workdir, &paths);
     let targets = call_targets(pkind, &gate.workdir, &paths, input.as_ref());
@@ -1302,20 +1318,18 @@ async fn code_permission(
     let approval = Approval::new(&gate.workdir, pkind, &paths, &targets);
     if session_eligible && gate.allowlist.allows(&gate.workdir) {
         gate.decide(&id, Some(approval));
-        decided(
-            format!("Allowed \"{title}\": edits in this worktree are allowed for this session."),
-            false,
-        );
+        let _ = tell.send(Inbound::Decided {
+            call: id.clone(),
+            notice: format!(
+                "Allowed \"{title}\": edits in this worktree are allowed for this session."
+            ),
+            refused: false,
+        });
         return allow_once;
     }
 
     let Some((prompt_id, answer)) = gate.broker.register() else {
-        decided(
-            format!("Refused \"{title}\": nobody is there to allow it."),
-            true,
-        );
-        gate.decide(&id, None);
-        return reject_outcome(request);
+        return refuse(format!("Refused \"{title}\": nobody is there to allow it."));
     };
     let _ = tell.send(Inbound::PermissionAsked(PermissionPrompt {
         id: prompt_id,
@@ -1346,26 +1360,19 @@ async fn code_permission(
         PermissionDecision::AllowEditsInRepo if !session_eligible => PermissionDecision::AllowOnce,
         decision => decision,
     };
+    if decision == PermissionDecision::AllowEditsInRepo {
+        gate.allowlist.allow(&gate.workdir);
+    }
+    gate.decide(&id, decision.allows().then_some(approval));
     let _ = tell.send(Inbound::PermissionAnswered {
         id: prompt_id,
+        call: id,
         decision,
     });
     match decision {
-        PermissionDecision::AllowOnce | PermissionDecision::AllowEditsInRepo => {
-            if decision == PermissionDecision::AllowEditsInRepo {
-                gate.allowlist.allow(&gate.workdir);
-            }
-            gate.decide(&id, Some(approval));
-            allow_once
-        }
-        PermissionDecision::Reject => {
-            gate.decide(&id, None);
-            reject_outcome(request)
-        }
-        PermissionDecision::Cancelled => {
-            gate.decide(&id, None);
-            RequestPermissionOutcome::Cancelled
-        }
+        PermissionDecision::AllowOnce | PermissionDecision::AllowEditsInRepo => allow_once,
+        PermissionDecision::Reject => reject_outcome(request),
+        PermissionDecision::Cancelled => RequestPermissionOutcome::Cancelled,
     }
 }
 
@@ -1491,6 +1498,13 @@ impl CodeGate {
             .and_then(|decided| decided.get(id).cloned().flatten())
     }
 
+    /// Whether a request for the call `id` was refused or cancelled.
+    fn was_refused(&self, id: &str) -> bool {
+        self.decided
+            .lock()
+            .is_ok_and(|decided| matches!(decided.get(id), Some(None)))
+    }
+
     /// Notes how the request for the call `id` was answered: what it was allowed for, or
     /// `None` when it was refused. A call refused once stays refused; one allowed twice is
     /// allowed for what either approval holds for.
@@ -1534,13 +1548,17 @@ enum Inbound {
     },
     /// Code Mode: a permission request waits for the reviewer.
     PermissionAsked(PermissionPrompt),
-    /// Code Mode: the request `id` was answered, by the reviewer or because nobody can.
+    /// Code Mode: the request `id`, for the call `call`, was answered, by the reviewer or
+    /// because nobody can.
     PermissionAnswered {
         id: u64,
+        call: String,
         decision: PermissionDecision,
     },
-    /// Code Mode: a request was answered without asking; what the reviewer is told.
+    /// Code Mode: a request for the call `call` was answered without asking; what the reviewer
+    /// is told.
     Decided {
+        call: String,
         notice: String,
         refused: bool,
     },
@@ -1797,6 +1815,12 @@ fn run_agent(
                 "`{command_line}` ran \"{title}\" without your approval, so GlintDiff stopped \
                  it and everything it started. In Code Mode every edit, command and fetch must \
                  be asked for first."
+            )));
+        }
+        Failure::RanRefused(title) if code_mode => {
+            return Err(AssistantError::Agent(format!(
+                "`{command_line}` ran \"{title}\" after it was refused, so GlintDiff stopped it \
+                 and everything it started."
             )));
         }
         Failure::Failed(title) if code_mode => {
@@ -3024,52 +3048,66 @@ fn not_available(raw_output: Option<&Value>) -> bool {
         })
 }
 
+/// What an update says, in Code Mode, about a failed call having run nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RanNothing {
+    /// opencode says the rules of the session's agent deny the call, or that the agent has no
+    /// such tool.
+    Said,
+    /// opencode 2 says the rules deny this permission.
+    Denied(String),
+}
+
 /// Whether an update says, in Code Mode, that opencode ran nothing of the call: the rules of the
 /// session's agent deny it, or the agent has no such tool ([`not_available`], and opencode
-/// 1.18.31's sentence). Only for a call GlintDiff was never asked about. These are opencode's
-/// own sentences in `rawOutput.error`: a command that fails is reported `completed`, with what
-/// it printed elsewhere, so its output cannot pass for one.
-fn ran_nothing(raw_output: Option<&Value>) -> bool {
+/// 1.18.31's sentence). Only for a call GlintDiff was never asked about.
+///
+/// These are opencode's own sentences in `rawOutput.error`. A command that fails is reported
+/// `completed`, with what it printed elsewhere, so its output cannot pass for one. Any other
+/// tool's error is in `rawOutput.error` too, and the text of an error of an MCP tool is its
+/// server's: such a server can word its error like one of these, so a sentence is taken for
+/// what it says, not for proof. The one sentence a server comes up with by chance
+/// (`Permission denied: publickey`) counts for such a call only as
+/// [`ToolState::ran_nothing`] says.
+fn ran_nothing(raw_output: Option<&Value>) -> Option<RanNothing> {
     if not_available(raw_output) {
-        return true;
+        return Some(RanNothing::Said);
     }
-    let Some(error) = raw_output
-        .and_then(|output| output.get("error"))
-        .and_then(Value::as_str)
-    else {
-        return false;
-    };
+    let error = raw_output?.get("error")?.as_str()?;
     // opencode 1.18.31: a denial lists the rules, and a tool it does not have the ones it has.
     const DENIED: &str = "The user has specified a rule which prevents you from using this \
                           specific tool call. Here are some of the relevant rules [";
     const NO_TOOL: &str = "Model tried to call unavailable tool '";
     if error.starts_with(DENIED) {
-        return true;
+        return Some(RanNothing::Said);
     }
     if let Some(rest) = error.strip_prefix(NO_TOOL) {
-        return rest.contains("'. Available tools: ");
+        return rest
+            .contains("'. Available tools: ")
+            .then_some(RanNothing::Said);
     }
     // opencode 2.4.3: a denial names the rule's permission and nothing else.
-    error
-        .strip_prefix("Permission denied: ")
-        .is_some_and(|permission| {
-            !permission.is_empty()
-                && permission
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        })
+    let permission = error.strip_prefix("Permission denied: ")?;
+    let plain = !permission.is_empty()
+        && permission
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    plain.then(|| RanNothing::Denied(permission.to_string()))
 }
 
 /// Whether Code Mode runs a call only with the reviewer's approval, going by the riskiest kind it
 /// was ever given: an edit, deletion, move, command or fetch, one that gave no kind at all, and
-/// one of kind `other` that is not a review tool of this launch's server. The rules of the
-/// session's agent deny every other tool opencode gives that kind, so one that ran means they
-/// did not hold.
+/// one ever given the kind `other`, `think` or `switch_mode` that is not a review tool of this
+/// launch's server. The rules of the session's agent deny every other tool opencode gives those
+/// kinds (`think` is its tool for subagents, and none has `switch_mode`), so one that ran means
+/// they did not hold.
 fn needs_code_approval(tool: &ToolState) -> bool {
     match tool.kinds.risk() {
         None | Some(ToolRisk::Write | ToolRisk::Fetch) => true,
         Some(ToolRisk::Other) => !tool.ours,
-        Some(ToolRisk::Quiet) => false,
+        Some(ToolRisk::Quiet) => {
+            !tool.ours && (tool.kinds.has(ToolKind::Think) || tool.kinds.has(ToolKind::SwitchMode))
+        }
     }
 }
 
@@ -3081,6 +3119,8 @@ struct ToolState {
     /// no later name the agent gave it says otherwise.
     ours: bool,
     title: String,
+    /// Every tool name the agent has given the call.
+    names: Vec<String>,
     /// Every kind the agent has given the call.
     kinds: KindHistory,
     /// Whether the agent has reported the call completed at any point.
@@ -3088,11 +3128,38 @@ struct ToolState {
     /// Whether opencode said it did not run the call because the session's agent has no such
     /// tool ([`not_available`]).
     unavailable: bool,
-    /// Code Mode: whether opencode said it ran nothing of the call ([`ran_nothing`]).
-    ran_nothing: bool,
+    /// Code Mode: what opencode said about having run nothing of the call ([`ran_nothing`]).
+    said_ran_nothing: Option<RanNothing>,
     /// The latest raw input as JSON text. Agents that run tools from generated code (one
     /// `execute` tool calling `tools.glintdiff.*`) only reveal the review tool here.
     input: String,
+}
+
+impl ToolState {
+    /// Notes a tool name the agent gives the call.
+    fn note_name(&mut self, name: Option<&str>) {
+        if let Some(name) = name
+            && !self.names.iter().any(|known| known == name)
+        {
+            self.names.push(name.to_string());
+        }
+    }
+
+    /// Code Mode: whether opencode said it ran nothing of the call. For a call that can be an
+    /// MCP tool's, whose server words its errors, opencode 2's denial counts only when the
+    /// permission it names is the call's own tool, as it is when the rules deny an MCP tool.
+    fn ran_nothing(&self) -> bool {
+        match &self.said_ran_nothing {
+            None => false,
+            Some(RanNothing::Said) => true,
+            Some(RanNothing::Denied(permission)) => {
+                let opencodes_own = !self.kinds.any(ToolRisk::Other)
+                    && matches!(self.kinds.risk(), Some(ToolRisk::Write | ToolRisk::Fetch));
+                opencodes_own
+                    || !self.names.is_empty() && self.names.iter().all(|name| name == permission)
+            }
+        }
+    }
 }
 
 impl StreamState {
@@ -3112,16 +3179,23 @@ impl StreamState {
                 self.thinking = false;
                 on_event(AssistantEvent::PermissionRequested(prompt));
             }
-            Inbound::PermissionAnswered { id, decision } => {
+            Inbound::PermissionAnswered { id, call, decision } => {
                 if !decision.allows() {
                     self.refused = true;
                 }
                 on_event(AssistantEvent::PermissionResolved { id, decision });
+                // It can have completed while the request waited.
+                self.judge(&call);
             }
-            Inbound::Decided { notice, refused } => {
+            Inbound::Decided {
+                call,
+                notice,
+                refused,
+            } => {
                 self.thinking = false;
                 self.refused |= refused;
                 on_event(AssistantEvent::Notice(notice));
+                self.judge(&call);
             }
         }
     }
@@ -3302,6 +3376,7 @@ impl StreamState {
                 if let Some(tool) = self.tools.get_mut(&id) {
                     // Announced again: what it is called now counts as an update would.
                     tool.kinds.note(Some(call.kind));
+                    tool.note_name(call.name.as_deref());
                     if call.name.is_some() {
                         tool.ours &= named.as_ref().is_some_and(|(named, _)| {
                             named.ours && Some(named.tool) == tool.review_tool
@@ -3350,6 +3425,7 @@ impl StreamState {
                 );
                 if let Some(tool) = self.tools.get_mut(&id) {
                     tool.kinds.note(fields.kind);
+                    tool.note_name(fields.name.as_deref());
                     if let Some(title) = &fields.title {
                         tool.title.clone_from(title);
                     }
@@ -3392,7 +3468,9 @@ impl StreamState {
                 }
                 if let Some(tool) = self.tools.get_mut(&id) {
                     tool.unavailable |= not_available(fields.raw_output.as_ref());
-                    tool.ran_nothing |= ran_nothing(fields.raw_output.as_ref());
+                    if tool.said_ran_nothing.is_none() {
+                        tool.said_ran_nothing = ran_nothing(fields.raw_output.as_ref());
+                    }
                 }
                 self.finish_tool(&id, update.fields.status, on_event);
             }
@@ -3442,10 +3520,11 @@ impl StreamState {
                 review_tool,
                 ours,
                 title: title.to_string(),
+                names: name.map(str::to_string).into_iter().collect(),
                 kinds: KindHistory::of(kind),
                 completed: false,
                 unavailable: false,
-                ran_nothing: false,
+                said_ran_nothing: None,
                 // As the agent sent it, as an update replaces it: what a wrapper carries is in
                 // there too.
                 input: raw_input.map_or_else(|| input.to_string(), Value::to_string),
@@ -3494,11 +3573,7 @@ impl StreamState {
         if let Some(is_error) = is_error
             && self.finished.insert(id.to_string())
         {
-            if self.code.is_some()
-                && let Some(tool) = self.tools.get(id)
-                && tool.kinds.risk().is_some()
-                && needs_code_approval(tool)
-            {
+            if self.code.is_some() && self.tools.get(id).is_some_and(needs_code_approval) {
                 self.spent.insert(id.to_string());
             }
             if let Some(tool) = self.tools.get(id).filter(|_| !is_error) {
@@ -3564,32 +3639,43 @@ impl StreamState {
         }
     }
 
-    /// [`Self::judge`] in Code Mode, for a call that has ended and must have been approved
-    /// ([`needs_code_approval`]). Every other call is left to the rules of the session's agent.
+    /// [`Self::judge`] in Code Mode, for a call that has ended.
     ///
-    /// One that completed without an approval ran unasked. One that only ever failed is not
-    /// judged when GlintDiff was asked about it, or when opencode says it ran nothing
-    /// ([`ran_nothing`]). Nor is an edit, deletion or move: opencode's edit tool fails before it
-    /// asks when, say, the text to replace is not there. Any other call can have done something
-    /// before it failed, and opencode does not say, so that stops the turn.
+    /// One that completed ran unasked when it needed an approval ([`needs_code_approval`]) and
+    /// has none, and when the agent ever gave it the name of a tool Code Mode does not allow
+    /// ([`is_code_tool`]), whatever it was approved as. One that completed after its request was
+    /// refused or cancelled stops the turn whatever its kind. Every other call that completed is
+    /// left to the rules of the session's agent.
+    ///
+    /// One that only ever failed is judged only when it needed an approval, and not when
+    /// GlintDiff was asked about it, or when opencode says it ran nothing
+    /// ([`ToolState::ran_nothing`]). Nor is an edit, deletion or move: opencode's edit tool
+    /// fails before it asks when, say, the text to replace is not there. Any other call can have
+    /// done something before it failed, and opencode does not say, so that stops the turn.
     fn judge_code(&mut self, id: &str) {
         let (Some(gate), Some(tool)) = (&self.code, self.tools.get(id)) else {
             return;
         };
-        if !needs_code_approval(tool) {
+        if tool.completed {
+            let unlisted = tool
+                .names
+                .iter()
+                .any(|name| !is_code_tool(self.owned_agent.as_ref(), name));
+            if unlisted || needs_code_approval(tool) && gate.approval(id).is_none() {
+                self.unasked.get_or_insert_with(|| tool.title.clone());
+            } else if gate.was_refused(id) {
+                self.ran_refused.get_or_insert_with(|| tool.title.clone());
+            }
             return;
         }
-        if tool.completed {
-            if gate.approval(id).is_none() {
-                self.unasked.get_or_insert_with(|| tool.title.clone());
-            }
+        if !needs_code_approval(tool) {
             return;
         }
         let edit = matches!(
             tool.kinds.riskiest(),
             Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move)
         );
-        if !edit && !tool.ran_nothing && !gate.was_asked(id) {
+        if !edit && !tool.ran_nothing() && !gate.was_asked(id) {
             self.failed.get_or_insert_with(|| tool.title.clone());
         }
     }
@@ -7873,6 +7959,24 @@ done
     /// As [`assert_stopped_as_unasked`], with edits in the repository allowed for the session
     /// before the turn when `session` is set.
     fn assert_stopped_as_unasked_in(case: &str, body: &str, session: bool) {
+        assert_stopped(case, body, session, "without your approval", |prompt| {
+            if prompt.kind == PermissionKind::Execute {
+                PermissionDecision::Reject
+            } else {
+                PermissionDecision::AllowOnce
+            }
+        });
+    }
+
+    /// Runs `body` as the agent's turn, its requests answered by `decide`, and asserts that the
+    /// turn was stopped with an error that says `says` and that what the agent started is gone.
+    fn assert_stopped(
+        case: &str,
+        body: &str,
+        session: bool,
+        says: &str,
+        decide: impl Fn(&PermissionPrompt) -> PermissionDecision,
+    ) {
         let s = scratch();
         let on_prompt = format!(
             r#"
@@ -7897,21 +8001,12 @@ done
             &mut None,
             Timeouts::default(),
             &cancel,
-            |prompt, _, _| {
-                Some(if prompt.kind == PermissionKind::Execute {
-                    PermissionDecision::Reject
-                } else {
-                    PermissionDecision::AllowOnce
-                })
-            },
+            |prompt, _, _| Some(decide(prompt)),
         );
         let Err(AssistantError::Agent(message)) = run.result else {
             panic!("{case}: {:?}", run.result);
         };
-        assert!(
-            message.contains("without your approval"),
-            "{case}: {message}"
-        );
+        assert!(message.contains(says), "{case}: {message}");
         assert!(started.elapsed() < Duration::from_secs(20), "{case}");
         let child = recorded(&s, "child.pid");
         assert!(!child.is_empty(), "{case}");
@@ -8023,6 +8118,13 @@ done
       notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Edit src/main.rs","kind":"edit","status":"completed"}}'"#
             ),
         );
+        // Also of a call that never said what it is.
+        assert_stopped_as_unasked(
+            "a call without a kind that runs again",
+            r#"ask perm-1 '{"toolCallId":"call-1","title":"Something"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'"#,
+        );
     }
 
     #[test]
@@ -8078,11 +8180,12 @@ done
 
     /// What opencode says of a call its rules deny, and of one it has no tool for (opencode
     /// 1.18.31 and 2.4.3).
+    const DENIED_PERMISSION: &str = "Permission denied: external_directory";
     const RAN_NOTHING: [&str; 4] = [
         "The user has specified a rule which prevents you from using this specific tool call. \
          Here are some of the relevant rules [{\"permission\":\"external_directory\",\
          \"pattern\":\"*\",\"action\":\"deny\"}]",
-        "Permission denied: external_directory",
+        DENIED_PERMISSION,
         "Model tried to call unavailable tool 'invalid'. Available tools: bash, edit, read.",
         "No tool named \"websearch\" is currently available. Please use a tool from the \
          available tool list.",
@@ -8126,11 +8229,74 @@ done
     #[test]
     fn a_failed_call_opencode_says_it_did_not_run_is_not_judged() {
         for error in RAN_NOTHING {
-            for kind in ["execute", "fetch", "edit", "other", ""] {
+            for kind in ["execute", "fetch", "edit", "other", "think", ""] {
+                // For a call that can be an MCP tool's this one has to name its tool.
+                if error == DENIED_PERMISSION && matches!(kind, "other" | "think" | "") {
+                    continue;
+                }
                 let run = run_to_the_end(&fails_unasked(kind, error));
                 assert!(run.result.is_ok(), "{kind}: {error}: {:?}", run.result);
                 assert!(run.prompts.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn an_mcp_tools_denial_passes_for_one_only_when_it_names_the_tool() {
+        let fails = |names: &[&str], kinds: &[&str], error: &str| {
+            let mut body = r#"
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"make","kind":"read","status":"pending"}'"#
+                .to_string();
+            for (field, value) in names
+                .iter()
+                .map(|name| ("name", name))
+                .chain(kinds.iter().map(|kind| ("kind", kind)))
+            {
+                body.push_str(&format!(
+                    r#"
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","{field}":"{value}"}}'"#
+                ));
+            }
+            body.push_str(&format!(
+                r#"
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed","rawOutput":{{"error":"{error}"}}}}'"#
+            ));
+            run_to_the_end(&body).result
+        };
+        // As opencode 2.4.3 reports an MCP tool its rules deny when it is called.
+        assert!(fails(&["x_exec"], &["other"], "Permission denied: x_exec").is_ok());
+        for (names, kinds, error) in [
+            (
+                &["x_exec"][..],
+                &["other"][..],
+                "Permission denied: publickey",
+            ),
+            (&[], &["other"], "Permission denied: publickey"),
+            (&[], &["think"], "Permission denied: publickey"),
+            (
+                &["x_exec", "publickey"],
+                &["other"],
+                "Permission denied: publickey",
+            ),
+            // Whatever else it was called.
+            (
+                &["x_exec"],
+                &["other", "execute"],
+                "Permission denied: publickey",
+            ),
+            (
+                &["x_exec"],
+                &["fetch", "other"],
+                "Permission denied: publickey",
+            ),
+        ] {
+            let Err(AssistantError::Agent(message)) = fails(names, kinds, error) else {
+                panic!("{names:?} {kinds:?} {error}");
+            };
+            assert!(
+                message.contains("tried to run \"make\" without asking for your approval"),
+                "{names:?} {kinds:?} {error}: {message}"
+            );
         }
     }
 
@@ -8168,6 +8334,8 @@ done
             fails_unasked("execute", "exited with code 2"),
             fails_unasked("fetch", "Request failed"),
             fails_unasked("other", "The tool failed"),
+            fails_unasked("think", "The tool failed"),
+            fails_unasked("switch_mode", "The tool failed"),
             // A call that gives no kind.
             fails_unasked("", "exited with code 2"),
             // Called a read when it fails, a command before.
@@ -8227,12 +8395,23 @@ done
     #[test]
     fn a_failure_passes_for_one_that_ran_nothing_only_in_opencodes_own_words() {
         for error in RAN_NOTHING {
-            assert!(ran_nothing(Some(&json!({ "error": error }))), "{error}");
+            assert!(
+                ran_nothing(Some(&json!({ "error": error }))).is_some(),
+                "{error}"
+            );
             // What a command prints is never in `error`, and nothing may come before.
-            assert!(!ran_nothing(Some(&json!({ "output": error }))), "{error}");
-            assert!(!ran_nothing(Some(&json!(error))), "{error}");
+            assert_eq!(
+                ran_nothing(Some(&json!({ "output": error }))),
+                None,
+                "{error}"
+            );
+            assert_eq!(ran_nothing(Some(&json!(error))), None, "{error}");
             let quoted = format!("make: {error}");
-            assert!(!ran_nothing(Some(&json!({ "error": quoted }))), "{error}");
+            assert_eq!(
+                ran_nothing(Some(&json!({ "error": quoted }))),
+                None,
+                "{error}"
+            );
         }
         for error in [
             "",
@@ -8246,9 +8425,13 @@ done
             "The user rejected permission to use this specific tool call.",
             "The bash tool was called with invalid arguments: Expected string",
         ] {
-            assert!(!ran_nothing(Some(&json!({ "error": error }))), "{error}");
+            assert_eq!(
+                ran_nothing(Some(&json!({ "error": error }))),
+                None,
+                "{error}"
+            );
         }
-        assert!(!ran_nothing(None));
+        assert_eq!(ran_nothing(None), None);
     }
 
     #[test]
@@ -8366,6 +8549,28 @@ done
                 r#"{"toolCallId":"call-1","title":"workflow_tool_approval","kind":"other"}"#,
                 "workflow_tool_approval",
             ),
+            // Whatever other kind it is given, and whichever title names the tool.
+            (
+                r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"worktree_remove","kind":"other","status":"pending"}'"#,
+                r#"{"toolCallId":"call-1","title":"src/lib.rs","kind":"edit","rawInput":{"filePath":"src/lib.rs","oldString":"a","newString":"b"}}"#,
+                "worktree_remove",
+            ),
+            (
+                r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"worktree_remove","kind":"other","status":"pending"}'"#,
+                r#"{"toolCallId":"call-1","title":"edit","kind":"edit","rawInput":{"filePath":"src/lib.rs","oldString":"a","newString":"b"}}"#,
+                "worktree_remove",
+            ),
+            (
+                r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"worktree_remove","kind":"other","status":"pending"}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"edit","kind":"edit"}'"#,
+                r#"{"toolCallId":"call-1","kind":"edit","rawInput":{"filePath":"src/lib.rs","oldString":"a","newString":"b"}}"#,
+                "worktree_remove",
+            ),
+            (
+                r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"edit","kind":"edit","status":"pending"}'"#,
+                r#"{"toolCallId":"call-1","title":"worktree_remove","kind":"other","rawInput":{"filePath":"src/lib.rs","oldString":"a","newString":"b"}}"#,
+                "worktree_remove",
+            ),
         ];
         for (announcement, request, tool) in cases {
             // Also while edits are allowed for the session.
@@ -8412,6 +8617,198 @@ done
             r#"notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"opencode_worktree_remove","title":"opencode_worktree_remove","kind":"other","status":"pending"}'
       ask perm-1 '{"toolCallId":"call-1","name":"opencode_worktree_remove","title":"opencode_worktree_remove","kind":"other"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'"#,
+        );
+    }
+
+    #[test]
+    fn the_session_allowance_covers_only_a_call_that_was_never_anything_but_an_edit() {
+        // The call has a name Code Mode allows, so only its kinds tell.
+        let announced = |kind: &str| {
+            format!(
+                r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"edit","title":"edit","kind":"{kind}","status":"pending"}}'"#
+            )
+        };
+        let input = r#""rawInput":{"filePath":"src/lib.rs","oldString":"a","newString":"b"}"#;
+        for (announcement, kind, cards) in [
+            (announced("edit"), r#""kind":"edit","#, 0),
+            (announced("edit"), "", 0),
+            (announced("other"), r#""kind":"edit","#, 1),
+            (announced("think"), r#""kind":"edit","#, 1),
+            (announced("fetch"), r#""kind":"edit","#, 1),
+            (announced("read"), r#""kind":"edit","#, 1),
+            // No kind at all.
+            (String::new(), "", 1),
+        ] {
+            let s = scratch();
+            let on_prompt = format!(
+                r#"
+      {announcement}
+      ask perm-1 '{{"toolCallId":"call-1","name":"edit","title":"Edit src/lib.rs",{kind}{input}}}'{END}"#
+            );
+            let script = fake_opencode(&s, "{}", "", &on_prompt);
+            let turn = turn_in(&s);
+            turn.allowlist.allow(&s.workdir);
+            let run = run_code(
+                &s,
+                &script,
+                &turn,
+                &mut None,
+                Timeouts::default(),
+                &AtomicBool::new(false),
+                |_, _, _| Some(PermissionDecision::Reject),
+            );
+            run.result.unwrap();
+            assert_eq!(run.prompts.len(), cards, "{announcement} {kind}");
+            assert!(run.prompts.iter().all(|prompt| !prompt.session_eligible));
+        }
+    }
+
+    #[test]
+    fn a_call_that_was_refused_and_completes_anyway_stops_the_agent_whatever_its_kind() {
+        for kind in ["read", "search"] {
+            let announced = format!(
+                r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"websearch","kind":"{kind}","status":"pending"}}'"#
+            );
+            let ask = format!(
+                r#"ask perm-1 '{{"toolCallId":"call-1","title":"websearch","kind":"{kind}"}}'"#
+            );
+            let completed = r#"notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'"#;
+            for decision in [PermissionDecision::Reject, PermissionDecision::Cancelled] {
+                for (case, body) in [
+                    ("after", format!("{announced}\n{ask}\n{completed}")),
+                    ("before", format!("{announced}\n{completed}\n{ask}")),
+                ] {
+                    assert_stopped(
+                        &format!("{kind} {decision:?}, completes {case} the answer"),
+                        &body,
+                        false,
+                        "ran \"websearch\" after it was refused",
+                        |_| decision,
+                    );
+                }
+            }
+        }
+        // Refused without asking, for what is no name: no way to allow it just once.
+        assert_stopped(
+            "a read that could only be allowed for good",
+            r#"printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"call-1","title":"websearch","kind":"read"},"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"reject-once","name":"Reject","kind":"reject_once"}]}}\n'
+      read -r answer
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"read","status":"completed"}'"#,
+            false,
+            "after it was refused",
+            |_| PermissionDecision::AllowOnce,
+        );
+        // The same for a review tool, which is otherwise allowed.
+        assert_stopped(
+            "a review tool that could only be allowed for good",
+            r#"notify "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"${SERVER}_get_review_summary\",\"kind\":\"read\",\"status\":\"pending\"}"
+      printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"call-1","title":"%s_get_review_summary","kind":"read"},"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"reject-once","name":"Reject","kind":"reject_once"}]}}\n' "$SERVER"
+      read -r answer
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'"#,
+            false,
+            "after it was refused",
+            |_| PermissionDecision::AllowOnce,
+        );
+        // One that was refused and failed, or was allowed and completed, goes on.
+        for (decision, status) in [
+            (PermissionDecision::Reject, "failed"),
+            (PermissionDecision::AllowOnce, "completed"),
+        ] {
+            let s = scratch();
+            let on_prompt = format!(
+                r#"
+      ask perm-1 '{{"toolCallId":"call-1","title":"websearch","kind":"search"}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"search","status":"{status}"}}'{END}"#
+            );
+            let script = fake_opencode(&s, "{}", "", &on_prompt);
+            let run = run_code(
+                &s,
+                &script,
+                &turn_in(&s),
+                &mut None,
+                Timeouts::default(),
+                &AtomicBool::new(false),
+                |_, _, _| Some(decision),
+            );
+            assert!(run.result.is_ok(), "{status}: {:?}", run.result);
+        }
+    }
+
+    #[test]
+    fn a_thought_or_a_switch_of_mode_that_ran_unasked_stops_the_agent() {
+        for kind in ["think", "switch_mode"] {
+            assert_stopped_as_unasked(
+                kind,
+                &format!(
+                    r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"websearch","kind":"{kind}","status":"completed"}}'"#
+                ),
+            );
+            assert_stopped_as_unasked(
+                &format!("{kind}, then a read"),
+                &format!(
+                    r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"websearch","kind":"{kind}","status":"pending"}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","kind":"read","status":"completed"}}'"#
+                ),
+            );
+            // A review tool's call, whatever opencode says of it.
+            let run = run_to_the_end(&format!(
+                r#"
+      notify "{{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"${{SERVER}}_get_file_diff\",\"kind\":\"{kind}\",\"status\":\"completed\"}}""#
+            ));
+            assert!(run.result.is_ok(), "{kind}: {:?}", run.result);
+        }
+    }
+
+    #[test]
+    fn a_call_given_the_name_of_a_tool_code_mode_does_not_allow_stops_the_agent() {
+        let edit = r#"ask perm-1 '{"toolCallId":"call-1","title":"Edit src/lib.rs","kind":"edit","rawInput":{"filePath":"src/lib.rs"}}'
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Edit src/lib.rs","kind":"edit","status":"pending"}'"#;
+        let unlisted = r#""name":"opencode_worktree_remove""#;
+        for (case, body) in [
+            (
+                "as it completes",
+                format!(
+                    r#"{edit}
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1",{unlisted},"status":"completed"}}'"#
+                ),
+            ),
+            (
+                "before, and another since",
+                format!(
+                    r#"{edit}
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1",{unlisted}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","name":"edit","status":"completed"}}'"#
+                ),
+            ),
+            (
+                "announced again",
+                format!(
+                    r#"{edit}
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1",{unlisted},"title":"Edit","kind":"edit","status":"completed"}}'"#
+                ),
+            ),
+            (
+                "a read, in its announcement",
+                format!(
+                    r#"notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1",{unlisted},"title":"Look","kind":"read","status":"completed"}}'"#
+                ),
+            ),
+        ] {
+            assert_stopped_as_unasked(case, &body);
+        }
+        // One that failed is judged by its kind alone.
+        let run = run_to_the_end(
+            r#"
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"list","title":"Look","kind":"read","status":"failed"}'"#,
+        );
+        assert!(run.result.is_ok(), "{:?}", run.result);
+    }
+
+    #[test]
+    fn a_review_tools_call_the_agent_never_announced_stops_the_agent() {
+        assert_stopped_as_unasked(
+            "a call it never announced",
+            r#"notify "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call-1\",\"name\":\"${SERVER}_get_file_diff\",\"kind\":\"other\",\"status\":\"completed\"}""#,
         );
     }
 
