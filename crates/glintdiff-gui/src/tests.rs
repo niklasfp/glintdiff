@@ -7470,6 +7470,10 @@ fn a_home_round_trip_keeps_the_keyboard_in_its_pane() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "Windows takes the toolbar's ⌘, ⚙ and ▾ from wider fallback fonts; the documentation screenshot this guards is drawn on macOS"
+)]
 fn the_review_progress_is_not_cut_with_a_pull_request_and_an_issue() {
     use glintdiff_core::references::PrimaryIssue;
 
