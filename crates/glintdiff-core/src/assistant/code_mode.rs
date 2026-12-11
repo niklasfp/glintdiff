@@ -1017,8 +1017,7 @@ pub fn is_ordinary_read(workdir: &Path, paths: &[PathBuf]) -> bool {
     let Some(Some(first)) = resolved.next() else {
         return false;
     };
-    resolved.all(|path| path.as_ref() == Some(&first))
-        && !paths.iter().any(|path| read_needs_asking(&root, path))
+    resolved.all(|path| path.as_ref() == Some(&first)) && !reads_need_asking(&root, paths)
 }
 
 /// Whether Code Mode's agent may open `path` only with the reviewer's approval: unless it is
@@ -1031,30 +1030,62 @@ pub fn is_ordinary_read(workdir: &Path, paths: &[PathBuf]) -> bool {
 ///   regard to case, unless it ends with `.env.example`,
 /// - is ignored by Git, itself or a folder above it, and not tracked,
 /// - lies inside a submodule or another repository, whose own rules are not read here,
+/// - has a part with a `:` in it, which on Windows names a stream of the file before it,
 ///
 /// and when any of that cannot be told. Nothing here recognises a hard link: it is the file its
 /// path names.
 pub fn read_needs_asking(workdir: &Path, path: &Path) -> bool {
-    reads_unasked(workdir, path) != Some(true)
+    reads_need_asking(workdir, &[path.to_path_buf()])
 }
 
-/// Whether `path` may be opened without asking, or `None` when that cannot be told.
-fn reads_unasked(workdir: &Path, path: &Path) -> Option<bool> {
+/// Whether any of `paths` needs asking ([`read_needs_asking`]), with the repository opened once.
+/// `false` for no paths.
+pub fn reads_need_asking(workdir: &Path, paths: &[PathBuf]) -> bool {
+    !paths.is_empty() && reads_unasked(workdir, paths) != Some(true)
+}
+
+/// Whether every one of `paths` may be opened without asking, or `None` when that cannot be told.
+///
+/// Each path is looked at in every form it can name the same file in: as written and as it
+/// resolves, each also composed and decomposed (Unicode NFC and NFD). The file systems of macOS
+/// find a file under either form, while Git, with `core.precomposeUnicode` (which `git init`
+/// sets there), composes a name before it matches it against the ignore rules and the index,
+/// and without it matches the bytes as written. A name decomposed on disk (as the Finder, archives
+/// and downloads write it) that an ignore rule names composed would otherwise be opened unasked.
+/// Each form is judged on its own: one form that is tracked does not excuse another that is
+/// ignored.
+fn reads_unasked(workdir: &Path, paths: &[PathBuf]) -> Option<bool> {
     let root = workdir.canonicalize().ok()?;
-    let resolved = resolved_inside(&root, path)?;
-    let is_dir = std::fs::symlink_metadata(root.join(&resolved))
-        .ok()?
-        .is_dir();
-    let written: PathBuf = match path.is_absolute() {
-        true => path.strip_prefix(&root).ok()?,
-        false => path,
+    let mut forms: Vec<(PathBuf, bool)> = Vec::new();
+    let mut seen: Vec<&PathBuf> = Vec::new();
+    for path in paths {
+        if seen.contains(&path) {
+            continue;
+        }
+        seen.push(path);
+        let resolved = resolved_inside(&root, path)?;
+        let is_dir = std::fs::symlink_metadata(root.join(&resolved))
+            .ok()?
+            .is_dir();
+        let written: PathBuf = match path.is_absolute() {
+            true => path.strip_prefix(&root).ok()?,
+            false => path,
+        }
+        .components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .collect();
+        for form in [written, resolved]
+            .iter()
+            .flat_map(|path| unicode_forms(path))
+        {
+            if !forms.iter().any(|(known, _)| *known == form) {
+                forms.push((form, is_dir));
+            }
+        }
     }
-    .components()
-    .filter(|part| !matches!(part, Component::CurDir))
-    .collect();
-    if [&written, &resolved]
-        .into_iter()
-        .any(|path| is_env_file(path))
+    if forms
+        .iter()
+        .any(|(path, _)| is_env_file(path) || names_a_stream(path))
     {
         return Some(false);
     }
@@ -1070,7 +1101,7 @@ fn reads_unasked(workdir: &Path, path: &Path) -> Option<bool> {
             gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
         )
         .ok()?;
-    for inside in [&written, &resolved] {
+    for (inside, is_dir) in &forms {
         if inside.as_os_str().is_empty() {
             continue;
         }
@@ -1083,7 +1114,7 @@ fn reads_unasked(workdir: &Path, path: &Path) -> Option<bool> {
         if index.entry_by_path(index_path(inside)?.as_ref()).is_some() {
             continue;
         }
-        let mode = if is_dir {
+        let mode = if *is_dir {
             gix::index::entry::Mode::DIR
         } else {
             gix::index::entry::Mode::FILE
@@ -1093,6 +1124,30 @@ fn reads_unasked(workdir: &Path, path: &Path) -> Option<bool> {
         }
     }
     Some(true)
+}
+
+/// `path` as written, composed and decomposed (Unicode NFC and NFD), each once. A path that is
+/// not Unicode is only itself.
+fn unicode_forms(path: &Path) -> Vec<PathBuf> {
+    use gix::utils::str::{decompose, precompose_path};
+    let mut forms = vec![path.to_path_buf()];
+    let composed = precompose_path(path.into()).into_owned();
+    let decomposed = path
+        .to_str()
+        .map(|text| PathBuf::from(decompose(text.into()).into_owned()));
+    for form in std::iter::once(composed).chain(decomposed) {
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    forms
+}
+
+/// Whether a part of `path` has a `:` in it: on Windows `name:stream` is a stream of the file
+/// `name`, which the rules for `name` would not reach.
+fn names_a_stream(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str().as_encoded_bytes().contains(&b':'))
 }
 
 /// Whether the file name of `path` is one that environment files with secrets have.
@@ -1945,6 +2000,81 @@ mod tests {
                 "{private}, absolute"
             );
         }
+    }
+
+    #[test]
+    fn a_file_git_ignores_needs_asking_under_its_name_in_either_unicode_form() {
+        // `café.txt` composed (NFC) and decomposed (NFD).
+        let composed = "caf\u{e9}.txt";
+        let decomposed = "cafe\u{301}.txt";
+        for precompose in ["true", "false"] {
+            for (rule, on_disk) in [(composed, decomposed), (decomposed, composed)] {
+                let scratch = tempfile::tempdir().unwrap();
+                let repo = scratch.path().canonicalize().unwrap().join("repo");
+                std::fs::create_dir(&repo).unwrap();
+                git(&repo, &["init", "-q"]);
+                git(&repo, &["config", "core.precomposeUnicode", precompose]);
+                write(&repo, ".gitignore", &format!("{rule}\n"));
+                write(&repo, "src/lib.rs", "fn a() {}\n");
+                write(&repo, on_disk, "text\n");
+                git(&repo, &["add", ".gitignore", "src/lib.rs"]);
+                let case = format!("precompose {precompose}, rule {rule:?}, on disk {on_disk:?}");
+                for name in [composed, decomposed] {
+                    assert!(
+                        read_needs_asking(&repo, Path::new(name)),
+                        "{case}: {name:?}"
+                    );
+                    assert!(
+                        read_needs_asking(&repo, &repo.join(name)),
+                        "{case}: {name:?}, absolute"
+                    );
+                    assert!(
+                        reads_need_asking(&repo, &[PathBuf::from("src/lib.rs"), name.into()]),
+                        "{case}: {name:?} with another"
+                    );
+                }
+                assert!(!read_needs_asking(&repo, Path::new("src/lib.rs")), "{case}");
+            }
+        }
+
+        // A form that is tracked does not excuse another that is ignored.
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        write(&repo, ".gitignore", &format!("{decomposed}\n"));
+        write(&repo, composed, "text\n");
+        git(&repo, &["add", "-f", ".gitignore", composed]);
+        assert!(read_needs_asking(&repo, Path::new(composed)));
+    }
+
+    /// On Windows `name:stream` names a stream of the file `name`. A file of that name here, which
+    /// Git tracks and nothing else would ask for, still needs asking.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_with_a_colon_in_a_part_needs_asking() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = repo_with_private_files(scratch.path());
+        let paths = ["notes.txt:secret", "notes.txt::$DATA", "src:x/lib.rs"];
+        for path in paths {
+            write(&repo, path, "text\n");
+        }
+        git(
+            &repo,
+            &["add", "-f", "--"]
+                .into_iter()
+                .chain(paths)
+                .collect::<Vec<_>>(),
+        );
+        for path in paths {
+            assert!(read_needs_asking(&repo, Path::new(path)), "{path}");
+            assert!(
+                read_needs_asking(&repo, &repo.join(path)),
+                "{path}, absolute"
+            );
+        }
+        assert!(!read_needs_asking(&repo, Path::new("notes.txt")));
+        assert!(!reads_need_asking(&repo, &[]));
     }
 
     #[cfg(unix)]

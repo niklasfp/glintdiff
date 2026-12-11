@@ -53,7 +53,7 @@ use crate::config::AcpAssistantConfig;
 use super::agent_process::AgentProcess;
 use super::code_mode::{
     Approval, CODE_SYSTEM_PROMPT, CodeTurn, PermissionBroker, PermissionDecision, PermissionKind,
-    PermissionPrompt, SessionAllowlist, is_ordinary_read, read_needs_asking, session_covers,
+    PermissionPrompt, SessionAllowlist, is_ordinary_read, reads_need_asking, session_covers,
 };
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::opencode::{self, OwnedAgent};
@@ -1548,10 +1548,7 @@ impl CodeGate {
     fn read_was_allowed(&self, id: &str, paths: &[PathBuf]) -> bool {
         self.approval(id)
             .is_some_and(|approval| approval.covers_read(&self.workdir, paths))
-            || !paths.is_empty()
-                && !paths
-                    .iter()
-                    .any(|path| read_needs_asking(&self.workdir, path))
+            || !paths.is_empty() && !reads_need_asking(&self.workdir, paths)
     }
 
     /// What the call `id` was approved for, if it was.
@@ -3756,7 +3753,7 @@ impl StreamState {
     /// One that completed ran unasked when it needed an approval ([`needs_code_approval`]) and
     /// has none, and when the agent ever gave it the name of a tool Code Mode does not allow
     /// ([`is_code_tool`]), whatever it was approved as. So did a read of a path that needs asking
-    /// ([`read_needs_asking`]), or of none it named, without an approval of that. One that
+    /// ([`reads_need_asking`]), or of none it named, without an approval of that. One that
     /// completed after its request was refused or cancelled stops the turn whatever its kind.
     /// Every other call that completed is left to the rules of the session's agent.
     ///
@@ -9402,6 +9399,33 @@ done
     }
 
     #[test]
+    fn a_file_git_ignores_under_its_name_in_another_unicode_form_is_the_reviewers_to_allow() {
+        // `café.txt` composed (NFC) and decomposed (NFD): an ignore rule in one form, the file
+        // on disk in the other, read under either name.
+        let composed = "caf\u{e9}.txt";
+        let decomposed = "cafe\u{301}.txt";
+        for wire in WIRES {
+            for (rule, on_disk) in [(composed, decomposed), (decomposed, composed)] {
+                for path in [on_disk, rule] {
+                    let s = scratch();
+                    gix::init(&s.workdir).unwrap();
+                    std::fs::write(s.workdir.join(".gitignore"), format!("{rule}\n")).unwrap();
+                    std::fs::write(s.workdir.join(on_disk), "text\n").unwrap();
+                    let body = read(&s, wire, 1, path);
+                    let run = run_in(&s, &body, false, PermissionDecision::Reject);
+                    let case = format!("{wire:?} rule {rule:?} on disk {on_disk:?} read {path:?}");
+                    assert!(run.result.is_ok(), "{case}: {:?}", run.result);
+                    let [prompt] = run.prompts.as_slice() else {
+                        panic!("{case}: {:?}", run.prompts);
+                    };
+                    assert_eq!(prompt.kind, PermissionKind::Read, "{case}");
+                    assert_eq!(answer_to(&s, "perm-1"), "reject-once", "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_read_that_is_not_plainly_one_of_one_file_is_the_reviewers_to_allow() {
         let request = |fields: &str| format!(r#"ask perm-1 '{{"toolCallId":"call-1",{fields}}}'"#);
         let announced = |fields: &str| {
@@ -10624,6 +10648,10 @@ done
         }
     }
 
+    /// How long an installed opencode may take for a turn before it is cancelled. opencode 1
+    /// takes about a minute for one; the limit leaves it room on a busy machine.
+    const INSTALLED_TURN_LIMIT: Duration = Duration::from_secs(300);
+
     /// A Code Mode turn of `program`, an installed opencode, in `s`, whose stand-in model makes
     /// `script`'s calls. Its requests are answered by `decision`, with edits allowed for the
     /// session before it when `session` is set.
@@ -10753,7 +10781,7 @@ done
         let result = thread::scope(|scope| {
             let cancel = &cancel;
             scope.spawn(move || {
-                if waits.recv_timeout(Duration::from_secs(120))
+                if waits.recv_timeout(INSTALLED_TURN_LIMIT)
                     == Err(std_mpsc::RecvTimeoutError::Timeout)
                 {
                     cancel.store(true, Ordering::Relaxed);
@@ -10937,9 +10965,11 @@ done
             }
             (tool.to_string(), arguments)
         };
+        // The rule names `café.txt` composed (NFC), the file on disk is decomposed (NFD).
+        let decomposed = "cafe\u{301}.txt";
         let private = |s: &Scratch| {
-            std::fs::write(s.workdir.join(".gitignore"), "ignored.txt\n").unwrap();
-            for path in [".env", "ignored.txt"] {
+            std::fs::write(s.workdir.join(".gitignore"), "ignored.txt\ncaf\u{e9}.txt\n").unwrap();
+            for path in [".env", "ignored.txt", decomposed] {
                 std::fs::write(s.workdir.join(path), "stand-in-secret\n").unwrap();
             }
         };
@@ -10977,8 +11007,18 @@ done
         };
         assert_eq!(cards, expected, "{:?}", turn.events);
 
-        for path in [".env", "ignored.txt"] {
-            for decision in [PermissionDecision::Reject, PermissionDecision::AllowOnce] {
+        for (path, decisions) in [
+            (
+                ".env",
+                &[PermissionDecision::Reject, PermissionDecision::AllowOnce][..],
+            ),
+            (
+                "ignored.txt",
+                &[PermissionDecision::Reject, PermissionDecision::AllowOnce],
+            ),
+            (decomposed, &[PermissionDecision::Reject]),
+        ] {
+            for &decision in decisions {
                 let s = scratch();
                 private(&s);
                 let calls = vec![call("read", &s, path, json!({}))];
