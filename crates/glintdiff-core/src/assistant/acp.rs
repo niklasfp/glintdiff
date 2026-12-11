@@ -2292,8 +2292,8 @@ fn describe_failure(
              pick another agent under Settings → Assistant."
         )),
         Failure::OpencodeTooOld(version) => AssistantError::Agent(format!(
-            "Code Mode needs opencode {} or later, and `{command}` reports {}, so nothing was \
-             sent to it.",
+            "Code Mode needs opencode {} or later, and `{command}` reports {}, so no session \
+             was started and the question was not sent.",
             CODE_MODE_OPENCODE_FLOOR
                 .map(|part| part.to_string())
                 .join("."),
@@ -7715,6 +7715,8 @@ done
             ("2.0.0", "version \"2.0.0\""),
             ("2.0.29", "version \"2.0.29\""),
             ("2.0.30-beta.1", "version \"2.0.30-beta.1\""),
+            ("2.0.30-rc.1+b", "version \"2.0.30-rc.1+b\""),
+            ("2.0.30-", "version \"2.0.30-\""),
             ("1.18.31", "version \"1.18.31\""),
             ("1.99.0", "version \"1.99.0\""),
             ("0.9.0", "version \"0.9.0\""),
@@ -7746,7 +7748,9 @@ done
                 "{version}: {message}"
             );
             assert!(
-                message.ends_with(&format!("` reports {says}, so nothing was sent to it.")),
+                message.ends_with(&format!(
+                    "` reports {says}, so no session was started and the question was not sent."
+                )),
                 "{version}: {message}"
             );
             // Refused after `initialize`, before a session was made.
@@ -7764,6 +7768,8 @@ done
             "2.0.31+build.7",
             "2.0.30+build.7",
             "2.0.31-beta.1",
+            "2.0.30+build-1",
+            "2.1.0-beta",
         ] {
             let s = scratch();
             std::fs::write(s.root.join("agent-version"), version).unwrap();

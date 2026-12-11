@@ -21059,6 +21059,62 @@ fn a_permission_card_is_not_seen_while_the_terminal_does_not_have_the_keyboard()
 }
 
 #[test]
+fn a_permission_card_key_right_after_the_terminal_comes_back_answers_nothing() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, PermissionDecision,
+    };
+    use glintdiff_core::workspace_view::InspectorTab;
+    use std::time::Instant;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.focus = glintdiff_tui::state::FocusPane::Inspector;
+    model.inspector_tab = InspectorTab::Assistant;
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(1, true))),
+    );
+    let armed = |model: &mut AppModel| {
+        model.permission_arming =
+            PermissionArming::shown_since(1, Instant::now() - PERMISSION_ARMING);
+        model.permission_key_at = None;
+    };
+    let key =
+        |model: &mut AppModel| update(model, Msg::PermissionKey(PermissionDecision::AllowOnce));
+
+    // Away and back, and back alone (a terminal that reports the keyboard twice): the card
+    // counts again from the frame after, so a key at once, or on that frame, is held back.
+    let comings_back: [&[bool]; 2] = [&[false, true], &[true]];
+    for focus in comings_back {
+        armed(&mut model);
+        for &focused in focus {
+            let _ = update(&mut model, Msg::TerminalFocus(focused));
+        }
+        assert!(key(&mut model).is_empty(), "{focus:?}");
+        let _ = render_to_string(&mut model, 160, 36);
+        model.permission_key_at = None;
+        assert!(key(&mut model).is_empty(), "{focus:?}");
+        assert_eq!(
+            model.code_assistant.waiting_permission().map(|p| p.id),
+            Some(1),
+            "{focus:?}"
+        );
+    }
+    // Once it has shown for the moment, the key answers.
+    armed(&mut model);
+    assert_eq!(
+        key(&mut model),
+        vec![Effect::RespondPermission {
+            id: 1,
+            decision: PermissionDecision::AllowOnce
+        }]
+    );
+}
+
+#[test]
 fn a_permission_card_counts_from_when_it_is_seen_and_a_held_key_answers_nothing() {
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
     use glintdiff_core::assistant::AssistantEvent;
@@ -21248,9 +21304,9 @@ fn a_code_mode_turn_refused_for_an_old_opencode_says_why() {
     let mut model = code_mode_model(&ws);
     let _ = update(&mut model, Msg::CodeModeChecked(None));
     model.code_assistant.begin_turn("Add a test.");
-    // As the launch refuses an opencode that reports a version before 2.
+    // As the launch refuses an opencode that reports a version before 2.0.30.
     let sentence = "Code Mode needs opencode 2.0.30 or later, and `opencode acp` reports version \
-                    \"1.18.31\", so nothing was sent to it.";
+                    \"1.18.31\", so no session was started and the question was not sent.";
     let _ = update(
         &mut model,
         Msg::CodeFinished(Err(AssistantError::Agent(sentence.to_string()))),

@@ -28061,6 +28061,79 @@ fn a_permission_card_is_not_seen_while_the_window_is_off_screen_or_without_the_k
 }
 
 #[test]
+fn a_permission_card_key_right_after_the_window_comes_back_answers_nothing() {
+    use crate::code_mode_ui::PERMISSION_CARD_KEY;
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, PermissionDecision,
+    };
+    use glintdiff_core::assistant::{ChatEntry, RunnerUpdate};
+    use std::time::Instant;
+
+    let decision_of = |s: &AppState| {
+        s.code_assistant
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ChatEntry::Permission { prompt, decision } if prompt.id == 1 => Some(*decision),
+                _ => None,
+            })
+    };
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Rename the function.");
+    state.inspector_tab = InspectorTab::Assistant;
+    // The window's hooks and keys, as `main` gives them.
+    let mut rt = rune::App::new(crate::app_spec(|| unreachable!("the state is given")))
+        .init(move || state)
+        .on_visibility(crate::code_mode_ui::window_visibility)
+        .on_focus(crate::code_mode_ui::window_focus)
+        .headless_runtime((1320.0, 820.0), Env::new(true, 2.0));
+    rt.on_key = Some(handle_key);
+    frames(&mut rt);
+    rt.window_focus(true);
+    rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(1, true))));
+    rt.update(|s, tx| {
+        s.focus_pane(FocusPane::Inspector, tx);
+        s.pending_focus = Some(PERMISSION_CARD_KEY);
+    });
+    frames(&mut rt);
+    assert_eq!(focused_element(&rt).as_deref(), Some(PERMISSION_CARD_KEY));
+    let armed = |rt: &mut Runtime<AppState>| {
+        rt.update(|s, _| {
+            s.permission_arming.set(PermissionArming::shown_since(
+                1,
+                Instant::now() - PERMISSION_ARMING,
+            ))
+        })
+    };
+
+    // Away and back: the card counts again from the first frame after, so a key on those
+    // frames is held back.
+    type Report = fn(&mut Runtime<AppState>, bool);
+    let reports: [(&str, Report); 2] = [
+        ("the keyboard", |rt, on| rt.window_focus(on)),
+        ("on screen", |rt, on| rt.set_live_visible(on)),
+    ];
+    for (how, report) in reports {
+        armed(&mut rt);
+        report(&mut rt, false);
+        report(&mut rt, true);
+        window_key(&mut rt, Key::Text("y".into()), plain());
+        assert_eq!(decision_of(&rt.state), Some(None), "{how}");
+    }
+    // Once it has shown for the moment, the key answers.
+    armed(&mut rt);
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert_eq!(
+        decision_of(&rt.state),
+        Some(Some(PermissionDecision::AllowOnce))
+    );
+}
+
+#[test]
 fn a_permission_card_counts_from_when_it_is_seen_and_a_held_key_answers_nothing() {
     use crate::code_mode_ui::PERMISSION_CARD_KEY;
     use glintdiff_core::assistant::ChatEntry;
@@ -28425,9 +28498,9 @@ fn a_code_mode_turn_refused_for_an_old_opencode_says_why() {
     state.inspector_tab = InspectorTab::Assistant;
     state.enter_code_mode();
     state.code_assistant.begin_turn("Add a test.");
-    // As the launch refuses an opencode that reports a version before 2.
+    // As the launch refuses an opencode that reports a version before 2.0.30.
     let sentence = "Code Mode needs opencode 2.0.30 or later, and `opencode acp` reports version \
-                    \"1.18.31\", so nothing was sent to it.";
+                    \"1.18.31\", so no session was started and the question was not sent.";
     state.apply_code_update(RunnerUpdate::Finished(Err(AssistantError::Agent(
         sentence.to_string(),
     ))));

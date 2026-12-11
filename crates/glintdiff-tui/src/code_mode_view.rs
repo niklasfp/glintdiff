@@ -215,12 +215,11 @@ pub fn card_drawn(model: &mut AppModel, now: std::time::Instant) {
 
 /// The terminal got or lost the keyboard, where it reports that: while the reviewer is in
 /// another window the card is not taken for seen, and it counts again from the first frame
-/// after the terminal has the keyboard back.
+/// after the terminal has the keyboard back. Every report starts the count again, one that the
+/// terminal has the keyboard included.
 pub fn terminal_focus(model: &mut AppModel, focused: bool) {
     model.terminal_focused = focused;
-    if !focused {
-        model.permission_arming.hide();
-    }
+    model.permission_arming.hide();
 }
 
 /// `y`, `Y` or `n` on the card: the answer, once the card has shown for a moment; before that

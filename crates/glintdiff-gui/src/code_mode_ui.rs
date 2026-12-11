@@ -432,20 +432,18 @@ pub fn card_built(s: &AppState, uncovered: bool, now: std::time::Instant) {
 /// The window went off screen (minimised, hidden, covered whole) or came back
 /// (`rune::App::on_visibility`). A card off screen is not seen, though the window may still
 /// build frames: it counts again from the first frame once the window is back.
+/// Every report starts the count again, one that the window shows included.
 pub fn window_visibility(s: &mut AppState, visible: bool, _: &mut Tx) {
     s.window_visible = visible;
-    if !visible {
-        hide_card(s);
-    }
+    hide_card(s);
 }
 
 /// The window got or lost the keyboard (`rune::App::on_focus`). While the reviewer is in
-/// another application the card is not taken for seen either.
+/// another application the card is not taken for seen either, and every report starts the
+/// count again, one that the window has the keyboard included.
 pub fn window_focus(s: &mut AppState, focused: bool, _: &mut Tx) {
     s.window_focused = focused;
-    if !focused {
-        hide_card(s);
-    }
+    hide_card(s);
 }
 
 fn hide_card(s: &AppState) {

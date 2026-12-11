@@ -626,18 +626,28 @@ fn picker_loop(
 }
 
 /// Takes the terminal over: raw mode, the alternate screen, the event loop's thread noted for
-/// [`restore_terminal_after_panic`].
+/// [`restore_terminal_after_panic`]. When a step fails, what the steps before it changed is
+/// given back, as [`restore_terminal`] does, before the error is returned.
 fn take_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
     let _ = TUI_THREAD.set(std::thread::current().id());
     enable_raw_mode()?;
     TERMINAL_HELD.store(true, Ordering::SeqCst);
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    // Where the terminal reports it, a permission card counts as seen only while the terminal
-    // has the keyboard ([`crate::code_mode_view::terminal_focus`]).
-    let _ = execute!(stdout, EnableFocusChange);
-    let backend = CrosstermBackend::new(stdout);
-    Ok(Terminal::new(backend)?)
+    let taken = (|| -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        // Where the terminal reports it, a permission card counts as seen only while the
+        // terminal has the keyboard ([`crate::code_mode_view::terminal_focus`]).
+        let _ = execute!(stdout, EnableFocusChange);
+        let backend = CrosstermBackend::new(stdout);
+        Ok(Terminal::new(backend)?)
+    })();
+    if taken.is_err() && TERMINAL_HELD.swap(false, Ordering::SeqCst) {
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, DisableFocusChange);
+        let _ = disable_raw_mode();
+        let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+    }
+    taken
 }
 
 /// Gives the terminal back, also after an error.
