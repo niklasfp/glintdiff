@@ -104,15 +104,19 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
     }
     bottom.push(status_line(model, width));
 
-    // The browsing note takes a row of its own, so the newest line stays in view.
+    // The browsing note takes a row of its own, so the newest line stays in view; a tab with
+    // no row to give it keeps the rows it has.
     let note = model
         .is_read_only_browse()
-        .then_some(glintdiff_core::refs::BROWSE_AI_NOTE);
-    let transcript_height = height.saturating_sub(bottom.len() + usize::from(note.is_some()));
-    // The header row comes first, then a row per draft or citation.
+        .then_some(glintdiff_core::refs::BROWSE_AI_NOTE)
+        .filter(|_| height > bottom.len());
+    let note_row = usize::from(note.is_some());
+    let transcript_height = height.saturating_sub(bottom.len() + note_row);
+    // The header row comes first, after the transcript and the note, then a row per draft or
+    // citation.
     let first = area
         .y
-        .saturating_add(transcript_height as u16)
+        .saturating_add((transcript_height + note_row) as u16)
         .saturating_add(1);
     for (offset, idx) in selectable_rows.enumerate() {
         model.hits.add_row(

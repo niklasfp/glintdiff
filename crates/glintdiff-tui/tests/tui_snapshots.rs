@@ -20464,6 +20464,122 @@ mod browsing_writes {
         (dir, model)
     }
 
+    /// A draft comment of the assistant, for the rows a click can reach.
+    fn draft(id: i64, label: &str) -> glintdiff_core::store::CommentProposal {
+        glintdiff_core::store::CommentProposal {
+            id,
+            session_id: 1,
+            path: Some("tests/calc_test.rs".to_string()),
+            anchor_kind: glintdiff_core::store::AnchorKind::Line,
+            side: glintdiff_core::store::DiffSide::New,
+            start_line: Some(1),
+            end_line: Some(1),
+            hunk_hash: None,
+            label: label.to_string(),
+            blocking: false,
+            body: "a comment".to_string(),
+            snippet: None,
+            author_name: "Assistant".to_string(),
+            state: glintdiff_core::store::ProposalState::Pending,
+            comment_id: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Three drafts and two citations in the assistant tab, which is shown.
+    fn assistant_rows(model: &mut AppModel) {
+        model.inspector_open = true;
+        model.inspector_tab = InspectorTab::Assistant;
+        model.focus = FocusPane::Inspector;
+        model.assistant.proposals = vec![draft(1, "alfa"), draft(2, "bravo"), draft(3, "charlie")];
+        model.assistant.begin_turn("is this safe?");
+        model
+            .assistant
+            .apply(&glintdiff_core::assistant::AssistantEvent::TextDelta(
+                "See src/calc.rs:2 and Cargo.lock:2.".to_string(),
+            ));
+        model.assistant.finish(None);
+        assert_eq!(model.assistant_citations().len(), 2);
+    }
+
+    const ASSISTANT_ROWS: [&str; 5] = [
+        "● Alfa",
+        "● Bravo",
+        "● Charlie",
+        "↪ src/calc.rs:2",
+        "↪ Cargo.lock:2",
+    ];
+
+    fn click_each_assistant_row(model: &mut AppModel, width: u16, height: u16, label: &str) {
+        let screen = render_to_string(model, width, height);
+        for (index, needle) in ASSISTANT_ROWS.iter().enumerate() {
+            let cell = super::cell_of(&screen, needle, None);
+            let _ = super::click(model, cell);
+            assert_eq!(
+                model.inspector_cursor, index,
+                "{label}: clicking {needle:?} at {cell:?} for row {index}\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_an_assistant_row_selects_that_row_while_browsing_and_not() {
+        let (_dir, mut model) = browsing();
+        assistant_rows(&mut model);
+        click_each_assistant_row(&mut model, 140, 30, "browsing");
+
+        // Without a ref the note is not there, and the rows start where they always did.
+        let (_dir, mut model) = browsing();
+        assistant_rows(&mut model);
+        model.set_browse_ref(None, &mut Vec::new());
+        assert!(!model.is_read_only_browse());
+        click_each_assistant_row(&mut model, 140, 30, "not browsing");
+    }
+
+    #[test]
+    fn a_short_assistant_tab_keeps_its_last_row_and_clickable_rows() {
+        let (_dir, mut model) = browsing();
+        assistant_rows(&mut model);
+        // The panel cuts the note, so only its start is matched.
+        let note_start = "The assistant reads";
+        // Nine rows of terminal: the tab has room for its header, one row and the status
+        // line, and none for the note.
+        let screen = render_to_string(&mut model, 100, 9);
+        assert!(
+            !screen.contains(note_start),
+            "the note does not take a row that is not there:\n{screen}"
+        );
+        assert!(
+            screen.contains("Assistant off"),
+            "the status line is the tab's last row and stays:\n{screen}"
+        );
+        // The one draft the tiny tab shows is where a click finds it, and neither row beside
+        // it is its row.
+        let cell = super::cell_of(&screen, "Alfa", None);
+        let row_hit = |row: u16| {
+            model
+                .hits
+                .at(cell.0, row)
+                .into_iter()
+                .any(|hit| hit == glintdiff_tui::mouse::Hit::SideRow(0))
+        };
+        assert!(row_hit(cell.1), "the draft's row is reachable:\n{screen}");
+        assert!(
+            !row_hit(cell.1.saturating_sub(1)),
+            "the row above it is not:\n{screen}"
+        );
+        assert!(!row_hit(cell.1 + 1), "the row below it is not:\n{screen}");
+        let _ = super::click(&mut model, cell);
+        assert_eq!(model.inspector_cursor, 0);
+
+        // One row more and the note has its own row, and it is drawn.
+        let screen = render_to_string(&mut model, 100, 10);
+        assert!(
+            screen.contains(note_start),
+            "the note shows when there is a row for it:\n{screen}"
+        );
+    }
+
     #[test]
     fn the_commits_lists_keys_reach_it_with_the_inspector_open() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
