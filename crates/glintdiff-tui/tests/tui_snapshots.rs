@@ -21240,6 +21240,35 @@ fn leaving_repo_view_leaves_code_mode_and_the_chip_opens_the_changes_in_review()
 }
 
 #[test]
+fn a_code_mode_turn_refused_for_an_old_opencode_says_why() {
+    use glintdiff_core::assistant::AssistantError;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.code_assistant.begin_turn("Add a test.");
+    // As the launch refuses an opencode that reports a version before 2.
+    let sentence = "Code Mode needs opencode 2 or later, and `opencode acp` reports version \
+                    \"1.18.31\", so nothing was sent to it.";
+    let _ = update(
+        &mut model,
+        Msg::CodeFinished(Err(AssistantError::Agent(sentence.to_string()))),
+    );
+    assert!(!model.code_assistant.busy);
+    assert!(matches!(
+        model.code_assistant.entries.last(),
+        Some(glintdiff_core::assistant::chat::ChatEntry::Error { text }) if text == sentence
+    ));
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(format!("Code Mode: {sentence}").as_str())
+    );
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("Code Mode needs"), "{screen}");
+}
+
+#[test]
 fn ga_switches_the_assistants_mode_also_where_a_alone_is_a_scope() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use glintdiff_tui::history_view::HistoryMsg;

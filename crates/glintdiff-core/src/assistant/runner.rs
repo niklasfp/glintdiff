@@ -931,7 +931,7 @@ reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
 while read -r line; do
   id=$(printf '%s\n' "$line" | sed -nE 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*) reply "$id" '{"protocolVersion":1,"agentCapabilities":{}}' ;;
+    *'"method":"initialize"'*) reply "$id" '{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"OpenCode","version":"2.4.3"}}' ;;
     *'"method":"session/new"'*)
       agent=$(printf '%s' "$OPENCODE_CONFIG_CONTENT" | sed -nE 's/.*"default_agent":"([^"]*)".*/\1/p')
       reply "$id" "{\"sessionId\":\"sess-1\",\"modes\":{\"currentModeId\":\"$agent\",\"availableModes\":[{\"id\":\"$agent\",\"name\":\"$agent\"}]}}" ;;

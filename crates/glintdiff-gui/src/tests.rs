@@ -28415,6 +28415,32 @@ fn the_files_modified_chip_opens_what_the_agent_changed_in_review_view() {
 }
 
 #[test]
+fn a_code_mode_turn_refused_for_an_old_opencode_says_why() {
+    use glintdiff_core::assistant::{AssistantError, RunnerUpdate};
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.inspector_tab = InspectorTab::Assistant;
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Add a test.");
+    // As the launch refuses an opencode that reports a version before 2.
+    let sentence = "Code Mode needs opencode 2 or later, and `opencode acp` reports version \
+                    \"1.18.31\", so nothing was sent to it.";
+    state.apply_code_update(RunnerUpdate::Finished(Err(AssistantError::Agent(
+        sentence.to_string(),
+    ))));
+    assert!(!state.code_assistant.busy);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(format!("Code Mode: {sentence}").as_str())
+    );
+    let rt = polled_window(state);
+    assert!(drawn_text(&rt).contains(sentence), "{}", drawn_text(&rt));
+}
+
+#[test]
 fn ga_switches_the_assistants_mode_also_from_the_commits_list() {
     use crate::code_mode_ui::CODE_TRUST_KEY;
 
