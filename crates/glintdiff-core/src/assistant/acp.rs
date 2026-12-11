@@ -58,8 +58,8 @@ use super::session::{AssistantEvent, SYSTEM_PROMPT, TurnSummary};
 use super::tool_risk::KindHistory;
 use super::tools::{describe_tool_call, review_tool_specs};
 
-/// What the name of the MCP server with the review tools starts with, and for the agents that
-/// need a fixed one all of it ([`ReviewServer::for_launch`]).
+/// What the name of the MCP server with the review tools starts with, and all of it for a
+/// command that picks that server by name ([`ReviewServer::for_launch`]).
 const MCP_SERVER_NAME: &str = "glintdiff";
 
 /// How the name of the agent GlintDiff defines for an opencode session starts
@@ -295,16 +295,14 @@ struct ReviewServer(String);
 impl ReviewServer {
     /// The server's name for one launch of the agent `argv` starts.
     ///
-    /// Two agents keep the fixed name. GitHub Copilot CLI's command, as the reviewer has saved
-    /// it, picks the server by that name (`--available-tools=glintdiff`), which leaves it no
-    /// other server's tools. Codex's adapter reports the server and the tool of a call apart
-    /// ([`codex_review_call`]), and its configuration is cleared of that name
-    /// ([`codex_environment`]).
+    /// GitHub Copilot CLI started with `--available-tools=glintdiff`, as the reviewer has saved
+    /// its command, keeps the fixed name: that option picks the server by it, and leaves Copilot
+    /// no other server's tools. Every other command gets a name of its own.
     fn for_launch(argv: &[String], owned_agent: Option<&OwnedAgent>) -> Self {
         if let Some(agent) = owned_agent {
             return Self(agent.server().to_string());
         }
-        if runs_program(argv, COPILOT_PROGRAMS) || runs_program(argv, CODEX_PROGRAMS) {
+        if runs_program(argv, COPILOT_PROGRAMS) && picks_fixed_server(argv) {
             return Self(MCP_SERVER_NAME.to_string());
         }
         // Letters and digits only: what agents keep as it is in the name of a tool.
@@ -351,6 +349,17 @@ impl ReviewServer {
                     .eq_ignore_ascii_case(self.name())
             })
     }
+}
+
+/// Whether a word of the command line is Copilot's option that leaves it the tools of the server
+/// called `glintdiff` and no others: `--available-tools=glintdiff`, or the option and the name
+/// as two words.
+fn picks_fixed_server(argv: &[String]) -> bool {
+    let words: Vec<&str> = argv.iter().flat_map(|arg| arg.split_whitespace()).collect();
+    words.iter().enumerate().any(|(i, word)| {
+        *word == format!("--available-tools={MCP_SERVER_NAME}")
+            || (*word == "--available-tools" && words.get(i + 1) == Some(&MCP_SERVER_NAME))
+    })
 }
 
 /// A review tool as a tool-call label names it.
@@ -469,15 +478,23 @@ fn named_call(
 /// title `<server>: <tool>`, and `{"server": …, "tool": …, "arguments": …}` as its input, so by
 /// the rule for every other agent a review tool would be a command and refused. For this one
 /// adapter, and only when its command names it ([`CODEX_PROGRAMS`]), a call counts as the review
-/// tool when the title and the input say the same: GlintDiff's server and that review tool.
+/// tool when the title and the input say the same: GlintDiff's server, under the name it has
+/// for this launch ([`ReviewServer`]), and that review tool.
 /// The model writes neither. A command's input is the command line, not a server and a tool,
 /// and Codex is started without its shell ([`agent_environment`]). Every other `execute` call
 /// is refused as before, and stops the answer if it completes.
-fn codex_review_call(title: Option<&str>, raw_input: Option<&Value>) -> Option<NamedCall> {
+fn codex_review_call(
+    server: &ReviewServer,
+    title: Option<&str>,
+    raw_input: Option<&Value>,
+) -> Option<NamedCall> {
     let input = raw_input?;
-    let server = input.get("server")?.as_str()?;
+    let named = input.get("server")?.as_str()?;
     let tool = input.get("tool")?.as_str()?;
-    if server != MCP_SERVER_NAME || title? != format!("{MCP_SERVER_NAME}: {tool}") {
+    if server.name().is_empty()
+        || named != server.name()
+        || title? != format!("{}: {tool}", server.name())
+    {
         return None;
     }
     let tool = review_tool_specs()
@@ -500,7 +517,7 @@ fn named_call_of(
     title: Option<&str>,
     raw_input: Option<&Value>,
 ) -> Option<NamedCall> {
-    if codex_mcp_calls && let Some(call) = codex_review_call(title, raw_input) {
+    if codex_mcp_calls && let Some(call) = codex_review_call(server, title, raw_input) {
         return Some(call);
     }
     named_call(server, name, title, raw_input)
@@ -633,7 +650,8 @@ impl AnnouncedTools {
         if !call.kinds.only(ToolKind::Execute) {
             return None;
         }
-        codex_review_call(call.title.as_deref(), call.input.as_ref()).map(|(named, _)| named.tool)
+        codex_review_call(&self.server, call.title.as_deref(), call.input.as_ref())
+            .map(|(named, _)| named.tool)
     }
 
     /// The title the call with this id was announced with, for a request that names none.
@@ -681,7 +699,7 @@ fn permission_outcome(
         && (!write && named.is_some_and(|named| named.ours || announced.has(id, named.tool))
             || announced
                 .codex_tool(id)
-                .is_some_and(|tool| codex_request_is_call(fields, tool)));
+                .is_some_and(|tool| codex_request_is_call(&announced.server, fields, tool)));
     let preferred: &[PermissionOptionKind] = if allowed {
         &[
             PermissionOptionKind::AllowOnce,
@@ -711,13 +729,13 @@ fn permission_outcome(
 /// Whether a permission request of Codex's adapter says nothing about its call that is not
 /// the announced call of the review tool `tool`: no name, the kind `execute` or none, and the
 /// title and input of that call or none.
-fn codex_request_is_call(fields: &ToolCallUpdateFields, tool: &str) -> bool {
-    let title = format!("{MCP_SERVER_NAME}: {tool}");
+fn codex_request_is_call(server: &ReviewServer, fields: &ToolCallUpdateFields, tool: &str) -> bool {
+    let title = format!("{}: {tool}", server.name());
     fields.name.is_none()
         && matches!(fields.kind, None | Some(ToolKind::Execute))
         && fields.title.as_deref().is_none_or(|t| t == title)
         && fields.raw_input.as_ref().is_none_or(|input| {
-            codex_review_call(Some(&title), Some(input))
+            codex_review_call(server, Some(&title), Some(input))
                 .is_some_and(|(named, _)| named.tool == tool)
         })
 }
@@ -1177,12 +1195,12 @@ const CODEX_FEATURES_OFF: &[&str] = &[
 ///
 /// `CODEX_CONFIG` is a JSON object the adapter merges into the configuration of each session.
 /// GlintDiff sets the `features` of [`CODEX_FEATURES_OFF`] to `false` and `agents.enabled` to
-/// `false` (sub-agents, also those of `multi_agent_v2`), switches web search off, and asks for the read-only sandbox with approval on request, on top of the object the
-/// reviewer set in that variable, whose other settings are kept. A setting of the reviewer's
-/// that would undo one of these is removed, also when written with a dotted key
-/// (`"features.shell_tool": true`), which the adapter lets win over the table. So is a
-/// `glintdiff` MCP server of the reviewer's there: the adapter would drop GlintDiff's own
-/// server for it. A value that is not a JSON object is replaced.
+/// `false` (sub-agents, also those of `multi_agent_v2`), switches web search off, and asks for
+/// the read-only sandbox with approval on request, on top of the object the reviewer set in
+/// that variable, whose other settings are kept. A setting of the reviewer's that would undo
+/// one of these is removed, also when written with a dotted key (`"features.shell_tool":
+/// true`), which the adapter lets win over the table. So is an MCP server of the reviewer's
+/// there called `glintdiff`. A value that is not a JSON object is replaced.
 fn codex_environment(env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     const KEY: &str = "CODEX_CONFIG";
     let mut config = env(KEY)
@@ -2308,7 +2326,9 @@ impl StreamState {
             && tool.kinds.only(ToolKind::Execute)
             && serde_json::from_str::<Value>(&tool.input)
                 .ok()
-                .is_some_and(|input| codex_review_call(Some(&tool.title), Some(&input)).is_some())
+                .is_some_and(|input| {
+                    codex_review_call(&self.server, Some(&tool.title), Some(&input)).is_some()
+                })
     }
 
     /// Notes the status a call reports, shows the call as finished the first time it ends, and
@@ -2490,7 +2510,7 @@ while read -r line; do
   id=$(printf '%s\n' "$line" | sed -nE 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
   case "$line" in
     *'"method":"session/new"'*|*'"method":"session/load"'*|*'"method":"session/resume"'*)
-      SERVER=$(printf '%s\n' "$line" | sed -nE 's/.*"mcpServers":\[\{{[^]]*"name":"([^"]*)".*/\1/p') ;;
+      SERVER=$(printf '%s\n' "$line" | sed -nE 's/.*"mcpServers":\[\{{"name":"([^"]*)".*/\1/p') ;;
   esac
   case "$line" in
     *'"method":"initialize"'*)
@@ -2581,8 +2601,14 @@ done
         cancel_on_text: bool,
         question: ChatMessage,
     ) -> Run {
+        // Copilot is started with the preset's options, which pick the server by its name.
+        let options = if script.ends_with("copilot") {
+            " --acp --stdio --available-tools=glintdiff"
+        } else {
+            ""
+        };
         let cfg = AcpAssistantConfig {
-            command: format!("'{}'", script.display()),
+            command: format!("'{}'{options}", script.display()),
             model: model.map(ToString::to_string),
         };
         let mcp = vec![
@@ -3117,6 +3143,7 @@ done
             "gemini --acp",
             "claude-agent-acp",
             "grok --permission-mode default agent stdio",
+            "codex-acp",
             "my-agent",
         ] {
             let names: HashSet<String> = (0..32)
@@ -3125,14 +3152,26 @@ done
             assert_eq!(names.len(), 32, "{command}");
             names.iter().for_each(|name| assert_launch_name(name));
         }
-        // Copilot's command picks the server by its name, and Codex's adapter reports the
-        // server apart from the tool.
+        // Copilot's preset picks the server by its name.
         for command in [
             crate::config::COPILOT_ACP_COMMAND,
-            crate::config::CODEX_ACP_COMMAND,
+            "/opt/bin/copilot --acp --stdio --available-tools glintdiff",
+            "sh -c 'copilot --acp --stdio --available-tools=glintdiff'",
         ] {
             let server = ReviewServer::for_launch(&argv(command), None);
             assert_eq!(server.name(), "glintdiff", "{command}");
+        }
+        // Nothing else does: not Codex's adapter, not Copilot without that option, and not
+        // a command that only mentions it.
+        for command in [
+            crate::config::CODEX_ACP_COMMAND,
+            "copilot --acp --stdio",
+            "copilot --acp --stdio --available-tools=glintdiff,view",
+            "copilot --acp --stdio --available-tools=glintdiff2",
+            "gemini --acp --include-directories /src/copilot",
+            "agy acp --available-tools=glintdiff",
+        ] {
+            assert_launch_name(ReviewServer::for_launch(&argv(command), None).name());
         }
         // opencode has the name its permission rules are written for.
         let owned = OwnedAgent::new(OPENCODE_AGENT_PREFIX);
@@ -3623,6 +3662,7 @@ done
             let random = server.strip_prefix("glintdiff-").unwrap();
             assert_eq!(random.len(), 16, "{server}");
         } else if script.ends_with("copilot") {
+            // Started as the preset is.
             assert_eq!(server, "glintdiff");
         } else {
             assert_launch_name(server);
@@ -4790,7 +4830,9 @@ done
 
     #[test]
     fn codex_review_calls_need_the_title_and_the_input_to_agree() {
-        let call = |title: &str, input: Value| codex_review_call(Some(title), Some(&input));
+        let server = fixed_server();
+        let call =
+            |title: &str, input: Value| codex_review_call(&server, Some(title), Some(&input));
         let input = |server: &str, tool: &str| json!({"server": server, "tool": tool, "arguments": {"path": "calc.py"}});
         let (named, args) = call(
             "glintdiff: get_file_diff",
@@ -4813,8 +4855,33 @@ done
             )
             .is_none()
         );
-        assert!(codex_review_call(None, Some(&input("glintdiff", "get_file_diff"))).is_none());
-        assert!(codex_review_call(Some("glintdiff: get_file_diff"), None).is_none());
+        assert!(
+            codex_review_call(&server, None, Some(&input("glintdiff", "get_file_diff"))).is_none()
+        );
+        assert!(codex_review_call(&server, Some("glintdiff: get_file_diff"), None).is_none());
+        // Only under the server's name: nothing is one without a name, and the fixed name is
+        // another server's when this launch has a name of its own.
+        let unnamed = ReviewServer::default();
+        let launch = ReviewServer::for_launch(&["codex-acp".to_string()], None);
+        let theirs = || input("glintdiff", "get_file_diff");
+        assert!(
+            codex_review_call(&unnamed, Some("glintdiff: get_file_diff"), Some(&theirs()))
+                .is_none()
+        );
+        assert!(
+            codex_review_call(
+                &unnamed,
+                Some(": get_file_diff"),
+                Some(&input("", "get_file_diff"))
+            )
+            .is_none()
+        );
+        assert!(
+            codex_review_call(&launch, Some("glintdiff: get_file_diff"), Some(&theirs())).is_none()
+        );
+        let ours = input(launch.name(), "get_file_diff");
+        let title = format!("{}: get_file_diff", launch.name());
+        assert!(codex_review_call(&launch, Some(&title), Some(&ours)).is_some());
 
         // For every other agent a command stays a command, whatever it is titled.
         assert!(!is_review_tool_call(
@@ -4852,7 +4919,7 @@ done
             permission_outcome(&request(id, fields), announced).1
         };
 
-        let codex = AnnouncedTools::for_agent(true, false);
+        let codex = AnnouncedTools::for_agent(true, false).with_server(&fixed_server());
         announce(&codex, "c1", "glintdiff", "get_file_diff");
         announce(&codex, "c2", "docs", "search");
         announce(&codex, "c3", "glintdiff", "get_hunk");
@@ -4883,6 +4950,25 @@ done
         codex.record(&edit);
         assert!(!allowed(&codex, "c3", json!({})));
 
+        // Under a name of its own for the launch, the title that repeats the call is the one
+        // with that name, and the fixed name says something else.
+        let launch = ReviewServer::for_launch(&["codex-acp".to_string()], None);
+        let named = AnnouncedTools::for_agent(true, false).with_server(&launch);
+        announce(&named, "n1", launch.name(), "get_file_diff");
+        announce(&named, "n2", "glintdiff", "get_file_diff");
+        assert!(allowed(&named, "n1", json!({})));
+        assert!(allowed(
+            &named,
+            "n1",
+            json!({"title": format!("{}: get_file_diff", launch.name())})
+        ));
+        assert!(!allowed(
+            &named,
+            "n1",
+            json!({"title": "glintdiff: get_file_diff"})
+        ));
+        assert!(!allowed(&named, "n2", json!({})));
+
         // Any other agent reporting the same call is held to the rule for commands.
         let other = AnnouncedTools::default();
         announce(&other, "c1", "glintdiff", "get_file_diff");
@@ -4897,7 +4983,7 @@ done
     #[test]
     fn codex_turn_names_the_session_and_runs_review_tools_it_asked_for() {
         // A turn as codex-acp 2.13.0 runs it: each review tool is announced as a command
-        // titled `glintdiff: <tool>`, asked for by its id, and completed.
+        // titled `<server>: <tool>`, asked for by its id, and completed.
         let bin = tempfile::tempdir().unwrap();
         let on_prompt = format!(
             r#"
@@ -4912,13 +4998,13 @@ done
 "#,
             diff = codex_mcp_call(
                 "exec-1",
-                "glintdiff",
+                r#"'"$SERVER"'"#,
                 "get_file_diff",
                 r#"{"path":"calc.py"}"#
             ),
             propose = codex_mcp_call(
                 "exec-2",
-                "glintdiff",
+                r#"'"$SERVER"'"#,
                 "propose_review_comment",
                 r#"{"path":"calc.py","line":2,"body":"Empty list?"}"#
             ),
@@ -5001,8 +5087,13 @@ done
             ),
             (codex_mcp_call("exec-1", "docs", "search", "{}"), true),
             (
-                codex_mcp_call("exec-1", "glintdiff", "get_review_summary", "{}"),
+                codex_mcp_call("exec-1", r#"'"$SERVER"'"#, "get_review_summary", "{}"),
                 false,
+            ),
+            // A server of the reviewer's called like GlintDiff's used to be.
+            (
+                codex_mcp_call("exec-1", "glintdiff", "get_review_summary", "{}"),
+                true,
             ),
         ] {
             let bin = tempfile::tempdir().unwrap();
@@ -5239,6 +5330,7 @@ done
     fn codex_review_calls_must_never_have_been_called_anything_but_execute() {
         let input = json!({"server": "glintdiff", "tool": "get_file_diff", "arguments": {}});
         let mut state = StreamState {
+            server: fixed_server(),
             codex_mcp_calls: true,
             ..StreamState::default()
         };
@@ -5252,6 +5344,7 @@ done
         assert_eq!(stop, None);
         // The same call, once also called an edit, is not one.
         let mut state = StreamState {
+            server: fixed_server(),
             codex_mcp_calls: true,
             ..StreamState::default()
         };
@@ -5266,7 +5359,7 @@ done
         assert_eq!(stop.as_deref(), Some("unasked: glintdiff: get_file_diff"));
 
         // Nor is it allowed when it asks.
-        let announced = AnnouncedTools::for_agent(true, false);
+        let announced = AnnouncedTools::for_agent(true, false).with_server(&fixed_server());
         for update in [
             json!({"sessionUpdate": "tool_call", "toolCallId": "x3", "title": "glintdiff: get_file_diff", "kind": "read", "status": "pending", "rawInput": input}),
             json!({"sessionUpdate": "tool_call_update", "toolCallId": "x3", "kind": "execute"}),
