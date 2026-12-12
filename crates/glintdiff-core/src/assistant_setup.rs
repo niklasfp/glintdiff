@@ -448,6 +448,12 @@ pub fn help(cfg: &AssistantConfig) -> &'static str {
             "Calls any OpenAI-compatible server: OpenAI, Azure OpenAI, OpenRouter, LiteLLM, \
              Ollama, vLLM, or LM Studio."
         }
+        AssistantBackend::Acp if crate::assistant::acp::runs_opencode(&cfg.acp.command) => {
+            "Runs your installed opencode, 2.0.30 or later, with its own sign-in, in an agent of \
+             GlintDiff's own that may call GlintDiff's review tools only: file edits, shell \
+             commands and other tools are refused, and an answer stops if opencode runs one. An \
+             older opencode is refused before a session starts."
+        }
         AssistantBackend::Acp => {
             "Runs an agent that speaks the Agent Client Protocol (agy, opencode, Gemini CLI, \
              Claude Code through claude-agent-acp, Grok) with its own sign-in. It may call \
@@ -653,8 +659,20 @@ mod tests {
         assert_eq!(cfg.acp.command, "opencode acp");
         assert_eq!(value(&cfg, F::AcpAgent), "opencode");
         assert_eq!(problem(&cfg), None);
+        // The opencode preset says which versions are started, the one GlintDiff checks.
+        let (major, minor, patch) = crate::assistant::opencode::MIN_VERSION;
+        assert!(
+            help(&cfg).contains(&format!("opencode, {major}.{minor}.{patch} or later")),
+            "{}",
+            help(&cfg)
+        );
         cycle(&mut cfg, F::AcpAgent, 1);
         assert_eq!(cfg.acp.command, "gemini --acp");
+        assert!(help(&cfg).starts_with("Runs an agent that speaks"));
+        // Any command that starts opencode is held to its version, so it says so too.
+        cfg.acp.command = "npx -y opencode-ai@latest acp".to_string();
+        assert!(help(&cfg).contains("2.0.30 or later"), "{}", help(&cfg));
+        cfg.acp.command = "gemini --acp".to_string();
         cycle(&mut cfg, F::AcpAgent, -2);
         assert_eq!(cfg.acp.command, "agy acp");
 
