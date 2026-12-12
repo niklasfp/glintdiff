@@ -1128,7 +1128,8 @@ pub fn switch_confirm_key(s: &mut AppState, e: &KeyEvent) -> bool {
                 s.cancel_switch();
             }
         }
-        // Nothing else reaches what is under the dialog.
+        // Nothing else answers: a focused button is answered with `Enter`, as the selection
+        // says, and not with `Space`.
         _ => {}
     }
     true
@@ -1140,14 +1141,7 @@ pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays:
         return;
     };
 
-    let scrim = el()
-        .key("switch-repository-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        // A click beside the dialog is no answer.
-        .on_press(|_: &mut AppState| {});
+    let scrim = crate::dialog_ui::scrim("switch-repository-scrim", theme);
 
     let mut lost = col().key("switch-repository-drafts").w_full().gap(3.0);
     for draft in pending.drafts() {
@@ -1185,16 +1179,12 @@ pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays:
         .key(SWITCH_DIALOG_KEY)
         .role("dialog")
         .label(pending.title())
-        .focusable(true)
-        .no_focus_ring()
-        .on_key(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| switch_confirm_key(st, e))
         .w(520.0)
         .radius(9.0)
         .padding(16.0)
         .gap(10.0)
         .fill(theme.bg)
         .border(1.0, theme.warn)
-        .on_press(|_: &mut AppState| {})
         .child(
             text(pending.title())
                 .font(theme.ui_semibold(kit))
@@ -1239,7 +1229,7 @@ pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays:
         .h_full()
         .pt(120.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal_trap(dialog, SWITCH_DIALOG_KEY));
 
     overlays.push(scrim);
     overlays.push(layer);

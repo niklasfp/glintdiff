@@ -353,9 +353,6 @@ pub fn thread_dialog_key(s: &mut AppState, e: &KeyEvent) -> bool {
     match &e.key {
         Key::Escape => s.cancel_thread_dialog(),
         Key::Enter if confirming => s.confirm_thread_action(),
-        // `Tab` would take the keyboard to what is behind the scrim; an input method that
-        // composes keeps it.
-        Key::Tab if confirming || s.thread_reply.preedit().is_none() => {}
         Key::Text(t) if confirming && !e.mods.cmd && !e.mods.ctrl => match t.as_str() {
             "y" => s.confirm_thread_action(),
             "n" => s.cancel_thread_dialog(),
@@ -473,13 +470,7 @@ pub(crate) fn mount_thread_dialog(
     }
     let place = glintdiff_core::review_threads::location_label(thread);
 
-    let scrim = el()
-        .key("thread-dialog-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.cancel_thread_dialog());
+    let scrim = crate::dialog_ui::scrim("thread-dialog-scrim", theme);
 
     let button = |key: &'static str, label: String, fill, ink, step: Step| {
         row()
@@ -506,7 +497,6 @@ pub(crate) fn mount_thread_dialog(
         .gap(10.0)
         .fill(theme.bg)
         .border(1.0, theme.github_border)
-        .on_press(|_: &mut AppState| {})
         // `Esc` reaches the dialog before its focused field.
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| thread_dialog_key(st, e));
 
@@ -635,7 +625,11 @@ pub(crate) fn mount_thread_dialog(
         .h_full()
         .pt(88.0)
         .items_center()
-        .child(card);
+        .child(crate::dialog_ui::modal(
+            card,
+            THREAD_CONFIRM_KEY,
+            AppState::cancel_thread_dialog,
+        ));
     overlays.push(scrim);
     overlays.push(layer);
 }

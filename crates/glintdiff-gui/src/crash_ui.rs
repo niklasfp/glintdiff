@@ -254,13 +254,7 @@ pub fn mount_crash_report(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         return;
     };
 
-    let scrim = el()
-        .key("crash-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.close_crash_report());
+    let scrim = crate::dialog_ui::scrim("crash-scrim", theme);
 
     let dialog = col()
         .key(CRASH_DIALOG_KEY)
@@ -272,7 +266,6 @@ pub fn mount_crash_report(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         .gap(10.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
-        .on_press(|_: &mut AppState| {})
         .child(
             text("Crash report")
                 .font(theme.ui_semibold(kit))
@@ -342,7 +335,11 @@ pub fn mount_crash_report(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         .h_full()
         .pt(72.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            CRASH_DIALOG_KEY,
+            AppState::close_crash_report,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);

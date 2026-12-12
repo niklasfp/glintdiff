@@ -779,13 +779,7 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         return;
     };
     let small = theme.small(kit);
-    let scrim = el()
-        .key("code-trust-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.cancel_code_trust());
+    let scrim = crate::dialog_ui::scrim("code-trust-scrim", theme);
     let mut card = col()
         .key(CODE_TRUST_KEY)
         .role("dialog")
@@ -798,7 +792,6 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         .radius(9.0)
         .fill(theme.bg)
         .border(1.0, theme.warn)
-        .on_press(|_: &mut AppState| {})
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| trust_key(st, e))
         .child(
             text("Trust this worktree for Code Mode?")
@@ -868,7 +861,11 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         .h_full()
         .pt(88.0)
         .items_center()
-        .child(card);
+        .child(crate::dialog_ui::modal(
+            card,
+            CODE_TRUST_KEY,
+            AppState::cancel_code_trust,
+        ));
     overlays.push(scrim);
     overlays.push(layer);
 }

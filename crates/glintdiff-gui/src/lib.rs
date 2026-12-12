@@ -15,6 +15,7 @@ pub mod compare_ui;
 pub mod copy_ui;
 pub mod crash_ui;
 pub mod description_ui;
+pub mod dialog_ui;
 pub mod focus_ui;
 pub mod front_matter_ui;
 pub mod github_ui;
@@ -4500,10 +4501,9 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // `⌘C` / `Ctrl+C`: a selection of code is copied as code, and with nothing selected the
-    // cursor's line; any other selection is Rune's to copy.
+    // cursor's line; any other selection is Rune's to copy. Not while a dialog covers the diff.
     if chord_char == Some('c')
-        && !s.settings.open
-        && !s.about_open
+        && !s.dialog_open()
         && !s.covers_review()
         && copy_ui::copy_key(s, e, tx)
     {

@@ -3775,13 +3775,7 @@ fn mount_palette(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<E
         return;
     }
 
-    let scrim = el()
-        .key("palette-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.palette_open = false);
+    let scrim = crate::dialog_ui::scrim("palette-scrim", theme);
 
     let input = TextInput::new(&s.palette_query)
         .label("Command palette filter")
@@ -3832,7 +3826,6 @@ fn mount_palette(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<E
         .fill(theme.bg)
         .border(1.0, theme.border)
         .clip_rounded(9.0)
-        .on_press(|_: &mut AppState| {})
         // The search field keeps the focus, and the list keys reach the palette before it.
         .on_key_preview(crate::palette_key)
         .child(
@@ -3871,7 +3864,11 @@ fn mount_palette(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<E
         .h_full()
         .pt(52.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            "command-palette",
+            |st: &mut AppState| st.palette_open = false,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);
@@ -3942,13 +3939,7 @@ fn mount_search(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El
         return;
     };
     let is_text = search.is_text();
-    let scrim = el()
-        .key("search-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.close_search());
+    let scrim = crate::dialog_ui::scrim("search-scrim", theme);
 
     let heading = if is_text {
         "Search Repository".to_string()
@@ -3966,7 +3957,6 @@ fn mount_search(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El
         .fill(theme.bg)
         .border(1.0, theme.border)
         .clip_rounded(9.0)
-        .on_press(|_: &mut AppState| {})
         .on_key_preview(crate::search_key)
         .child(
             row()
@@ -4143,7 +4133,11 @@ fn mount_search(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El
         .h_full()
         .pt(52.0)
         .items_center()
-        .child(card);
+        .child(crate::dialog_ui::modal(
+            card,
+            "repo-search",
+            AppState::close_search,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);
@@ -4225,16 +4219,7 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         return;
     }
 
-    let scrim = el()
-        .key("composer-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| {
-            st.composer_open = false;
-            st.composer_body = rune::TextEdit::default();
-        });
+    let scrim = crate::dialog_ui::scrim("composer-scrim", theme);
 
     let input = TextInput::new(&s.composer_body)
         .label("Review comment")
@@ -4301,7 +4286,6 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         .gap(10.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
-        .on_press(|_: &mut AppState| {})
         // `Esc` and `Tab` reach the composer before its focused field.
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| crate::composer_key(st, e))
         .child(
@@ -4368,7 +4352,14 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         .h_full()
         .pt(88.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            "comment-composer",
+            |st: &mut AppState| {
+                st.composer_open = false;
+                st.composer_body = rune::TextEdit::default();
+            },
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);
@@ -5049,16 +5040,7 @@ fn mount_publish_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
         ReviewVerdict::Comment => theme.accent,
     };
 
-    let scrim = el()
-        .key("publish-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| {
-            st.publish_open = false;
-            st.publish_summary = rune::TextEdit::default();
-        });
+    let scrim = crate::dialog_ui::scrim("publish-scrim", theme);
 
     let input = TextInput::new(&s.publish_summary)
         .label("Review summary")
@@ -5078,7 +5060,6 @@ fn mount_publish_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
         .gap(10.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
-        .on_press(|_: &mut AppState| {})
         // `Esc` and `Tab` reach the dialog before its focused field.
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| crate::publish_key(st, e))
         .child(
@@ -5181,7 +5162,14 @@ fn mount_publish_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
         .h_full()
         .pt(88.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            "publish-review-dialog",
+            |st: &mut AppState| {
+                st.publish_open = false;
+                st.publish_summary = rune::TextEdit::default();
+            },
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);
@@ -5192,13 +5180,7 @@ fn mount_def_picker(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         return;
     };
 
-    let scrim = el()
-        .key("def-picker-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.def_picker = None);
+    let scrim = crate::dialog_ui::scrim("def-picker-scrim", theme);
 
     let mut list = col().w_full().gap(3.0);
     for (idx, m) in picker.matches.iter().take(12).enumerate() {
@@ -5280,7 +5262,6 @@ fn mount_def_picker(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         .gap(10.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
-        .on_press(|_: &mut AppState| {})
         .child(
             row()
                 .w_full()
@@ -5316,7 +5297,11 @@ fn mount_def_picker(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         .h_full()
         .pt(84.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            "def-picker-dialog",
+            |st: &mut AppState| st.def_picker = None,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);
@@ -5329,13 +5314,7 @@ fn mount_peek_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
     let syn = syntax_theme(theme, kit);
     let sym = &snippet.symbol;
 
-    let scrim = el()
-        .key("peek-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.peek_snippet = None);
+    let scrim = crate::dialog_ui::scrim("peek-scrim", theme);
 
     let mut code_col = col()
         .w_full()
@@ -5457,7 +5436,6 @@ fn mount_peek_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         .gap(8.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
-        .on_press(|_: &mut AppState| {})
         .child(
             row()
                 .w_full()
@@ -5512,7 +5490,11 @@ fn mount_peek_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         .h_full()
         .pt(72.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            "peek-definition-dialog",
+            |st: &mut AppState| st.peek_snippet = None,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);
@@ -5532,13 +5514,7 @@ fn mount_theme_picker(
     let entries = s.theme_picker_entries(system_dark);
     let selected = s.theme_picker_index.min(entries.len().saturating_sub(1));
 
-    let scrim = el()
-        .key("theme-picker-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.cancel_theme_picker());
+    let scrim = crate::dialog_ui::scrim("theme-picker-scrim", theme);
 
     let mut list = col().w_full().padding(8.0).gap(4.0);
     let mut last_group: Option<ThemePickerGroup> = None;
@@ -5657,7 +5633,6 @@ fn mount_theme_picker(
         .fill(theme.bg)
         .border(1.0, theme.border)
         .clip_rounded(9.0)
-        .on_press(|_: &mut AppState| {})
         .child(
             row()
                 .w_full()
@@ -5697,7 +5672,11 @@ fn mount_theme_picker(
         .pt(52.0)
         .pr(16.0)
         .items_end()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            "theme-picker",
+            AppState::cancel_theme_picker,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);
@@ -5708,13 +5687,7 @@ fn mount_about_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut V
         return;
     }
 
-    let scrim = el()
-        .key("about-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.about_open = false);
+    let scrim = crate::dialog_ui::scrim("about-scrim", theme);
 
     let dialog = col()
         .key("about-dialog")
@@ -5726,7 +5699,6 @@ fn mount_about_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut V
         .gap(12.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
-        .on_press(|_: &mut AppState| {})
         .child(
             row()
                 .w_full()
@@ -5818,7 +5790,11 @@ fn mount_about_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut V
         .h_full()
         .pt(96.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            "about-dialog",
+            |st: &mut AppState| st.about_open = false,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);

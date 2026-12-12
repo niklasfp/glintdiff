@@ -311,13 +311,7 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         return;
     }
 
-    let scrim = el()
-        .key(WORKTREE_SCRIM_KEY)
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.close_worktree_switcher());
+    let scrim = crate::dialog_ui::scrim(WORKTREE_SCRIM_KEY, theme);
 
     let base = s
         .workspace
@@ -459,7 +453,6 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         .gap(10.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
-        .on_press(|_: &mut AppState| {})
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, tx: &mut Tx| worktree_key(st, e, tx))
         .child(heading)
         .child(list)
@@ -472,7 +465,11 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         .h_full()
         .pt(96.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            WORKTREE_DIALOG_KEY,
+            AppState::close_worktree_switcher,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);
