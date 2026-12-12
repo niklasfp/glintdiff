@@ -20977,6 +20977,25 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
     );
     assert!(screen.contains("Trust and start Code Mode"), "{screen}");
     assert!(screen.contains("AGENTS.md"), "{screen}");
+    assert!(screen.contains("every Code Mode agent"), "{screen}");
+    assert!(
+        screen.contains("caught only after it has happened"),
+        "{screen}"
+    );
+    assert!(screen.contains("again if its folder moves"), "{screen}");
+    // With an agent whose question is longer, the words wrap onto more rows and the keys stay
+    // on screen below them.
+    let opencode = model.config.assistant.acp.command.clone();
+    model.config.assistant.acp.command = "copilot --acp --stdio".to_string();
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("not only GitHub Copilot CLI"), "{screen}");
+    assert!(screen.contains("again if its folder moves"), "{screen}");
+    assert!(
+        screen.contains("Enter: Trust and start Code Mode"),
+        "{screen}"
+    );
+    assert!(screen.contains("Esc: Cancel"), "{screen}");
+    model.config.assistant.acp.command = opencode;
 
     // `Esc` keeps Code Mode off; `Enter` records the trust and checks once more.
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

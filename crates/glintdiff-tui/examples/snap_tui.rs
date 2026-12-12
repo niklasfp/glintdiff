@@ -137,6 +137,9 @@ const SCENES: &[&str] = &[
     "repo-permission-prompt",
     "repo-permission-read",
     "repo-code-mode-trust",
+    "repo-code-mode-trust-codex",
+    "repo-code-mode-trust-copilot",
+    "repo-code-mode-trust-claude",
     "repo-code-mode-agent-note",
     "repo-code-quick-actions",
     "worktrees",
@@ -631,9 +634,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             model.status_message = None;
         }
-        "repo-code-mode-trust" => {
+        "repo-code-mode-trust"
+        | "repo-code-mode-trust-codex"
+        | "repo-code-mode-trust-copilot"
+        | "repo-code-mode-trust-claude" => {
             model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
-            model.config.assistant.acp.command = "opencode acp".to_string();
+            // The question names the agent the command starts and what holds for it.
+            model.config.assistant.acp.command = match scene.as_str() {
+                "repo-code-mode-trust-codex" => "codex-acp",
+                "repo-code-mode-trust-copilot" => "copilot --acp --stdio",
+                "repo-code-mode-trust-claude" => "claude-agent-acp",
+                _ => "opencode acp",
+            }
+            .to_string();
             model.config.assistant.allow_code_mode = true;
             model.enter_workspace_view(WorkspaceView::Repo);
             model.nav_scope = NavScope::AllFiles;

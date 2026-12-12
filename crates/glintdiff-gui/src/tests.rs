@@ -28088,7 +28088,14 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(rt.find(CODE_TRUST_KEY).is_some());
-    assert!(drawn_text(&rt).contains("AGENTS.md"), "{}", drawn_text(&rt));
+    let drawn = drawn_text(&rt);
+    assert!(drawn.contains("AGENTS.md"), "{drawn}");
+    assert!(drawn.contains("every Code Mode agent"), "{drawn}");
+    assert!(
+        drawn.contains("caught only after it has happened"),
+        "{drawn}"
+    );
+    assert!(drawn.contains("again if its folder moves"), "{drawn}");
     assert_eq!(focused_element(&rt).as_deref(), Some(CODE_TRUST_KEY));
     window_key(&mut rt, Key::Escape, plain());
     assert!(rt.find(CODE_TRUST_KEY).is_none());

@@ -636,24 +636,25 @@ pub fn render_trust_dialog(
     }
     let confirm = format!("Enter: {TRUST_CONFIRM_LABEL}");
     let cancel = format!("Esc: {TRUST_CANCEL_LABEL}");
-    lines.push(Line::from(vec![
+    let buttons = Line::from(vec![
         Span::styled(
             confirm.clone(),
             Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
         ),
         Span::raw("    "),
         Span::styled(cancel.clone(), Style::default().fg(t.ink_secondary)),
-    ]));
+    ]);
+    let text = Paragraph::new(lines)
+        .style(t.surface_style())
+        .wrap(Wrap { trim: false });
     let width = area.width.saturating_mul(70) / 100;
     let width = width.max(40).min(area.width);
-    let inner_width = usize::from(width.saturating_sub(4)).max(1);
-    let wrapped: usize = lines
-        .iter()
-        .map(|line| line.width().max(1).div_ceil(inner_width))
-        .sum();
-    let height = u16::try_from(wrapped)
+    // The rows the text takes as it is wrapped, word by word, then the buttons' own row and
+    // the border: the buttons are drawn apart, so they stay on screen however the text wraps.
+    let text_rows = text.line_count(width.saturating_sub(4).max(1));
+    let height = u16::try_from(text_rows)
         .unwrap_or(u16::MAX)
-        .saturating_add(2)
+        .saturating_add(3)
         .min(area.height);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -670,12 +671,19 @@ pub fn render_trust_dialog(
         .border_style(Style::default().fg(t.warn));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
+    let button_row = Rect {
+        y: inner.bottom().saturating_sub(1),
+        height: inner.height.min(1),
+        ..inner
+    };
     frame.render_widget(
-        Paragraph::new(lines)
-            .style(t.surface_style())
-            .wrap(Wrap { trim: false }),
-        inner,
+        text,
+        Rect {
+            height: inner.height.saturating_sub(1),
+            ..inner
+        },
     );
+    frame.render_widget(Paragraph::new(buttons).style(t.surface_style()), button_row);
     model.hits.add(popup, crate::mouse::Hit::Dialog);
     let y = inner.bottom().saturating_sub(1);
     model.hits.add_segments(

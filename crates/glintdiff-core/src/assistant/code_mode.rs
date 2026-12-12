@@ -493,6 +493,22 @@ pub enum CodeAgent {
 }
 
 impl CodeAgent {
+    /// Every agent Code Mode is offered for, in the order the reviewer is told of them.
+    pub const ALL: [Self; 4] = [
+        Self::Opencode,
+        Self::Codex,
+        Self::Copilot,
+        Self::ClaudeAgent,
+    ];
+
+    /// Whether the agent opens the working tree's files without asking GlintDiff first, so
+    /// that a read of a file [`read_needs_asking`] names is seen only after it happened, when
+    /// it stops the turn. opencode asks before such a read, and Codex reads only through the
+    /// review tools.
+    pub fn reads_without_asking(self) -> bool {
+        matches!(self, Self::Copilot | Self::ClaudeAgent)
+    }
+
     /// The file names each agent's program is installed under.
     const PROGRAMS: [(&'static [&'static str], Self); 4] = [
         (&["opencode", "opencode-ai"], Self::Opencode),

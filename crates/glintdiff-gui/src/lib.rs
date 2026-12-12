@@ -6724,10 +6724,17 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("repo-permission-read", |s| code_mode_scene(s, true, true)),
     ("repo-code-mode-trust", |s| {
-        repo_view_scene(s, false);
-        allow_code_mode(s);
-        s.code_trust = Some(PathBuf::from("/work/demo"));
-        s.status_message = None;
+        code_trust_scene(s, "opencode acp")
+    }),
+    // The same question for each other agent: it names the agent and what holds for it.
+    ("repo-code-mode-trust-codex", |s| {
+        code_trust_scene(s, "codex-acp")
+    }),
+    ("repo-code-mode-trust-copilot", |s| {
+        code_trust_scene(s, "copilot --acp --stdio")
+    }),
+    ("repo-code-mode-trust-claude", |s| {
+        code_trust_scene(s, "claude-agent-acp")
     }),
     // Code Mode asked for with headless Claude Code, which has none: the `AI` tab says why
     // and offers Settings → Assistant.
@@ -7211,6 +7218,15 @@ fn allow_code_mode(s: &mut AppState) {
     s.app_config.assistant.allow_code_mode = true;
     s.focus = FocusPane::Inspector;
     s.inspector_tab = InspectorTab::Assistant;
+}
+
+/// The question before Code Mode first starts in a worktree, with the agent `command` starts.
+fn code_trust_scene(s: &mut AppState, command: &str) {
+    repo_view_scene(s, false);
+    allow_code_mode(s);
+    s.app_config.assistant.acp.command = command.to_string();
+    s.code_trust = Some(PathBuf::from("/work/demo"));
+    s.status_message = None;
 }
 
 /// Code Mode in Repo View's `AI` tab with a canned turn: nothing is started, no trust is read
