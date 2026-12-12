@@ -187,7 +187,7 @@ pub fn render_app(
         system_reduced_motion,
         &mut overlays,
     );
-    mount_about_modal(s, theme, kit, &mut overlays);
+    crate::about_ui::mount(s, theme, kit, system_reduced_motion, &mut overlays);
     crate::crash_ui::mount_crash_report(s, theme, kit, &mut overlays);
     crate::worktree_ui::mount(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
@@ -5676,124 +5676,6 @@ fn mount_theme_picker(
             dialog,
             "theme-picker",
             AppState::cancel_theme_picker,
-        ));
-
-    overlays.push(scrim);
-    overlays.push(layer);
-}
-
-fn mount_about_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
-    if !s.about_open {
-        return;
-    }
-
-    let scrim = crate::dialog_ui::scrim("about-scrim", theme);
-
-    let dialog = col()
-        .key("about-dialog")
-        .role("dialog")
-        .label("About GlintDiff")
-        .w(420.0)
-        .radius(10.0)
-        .padding(20.0)
-        .gap(12.0)
-        .fill(theme.bg)
-        .border(1.0, theme.border)
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    row().px(10.0).py(5.0).radius(6.0).fill(theme.accent).child(
-                        text("GlintDiff")
-                            .font(theme.ui_semibold(kit))
-                            .color(theme.on_accent),
-                    ),
-                )
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(
-                            text(format!("Version {}", glintdiff_core::APP_VERSION))
-                                .font(theme.ui_semibold(kit))
-                                .color(theme.ink),
-                        )
-                        .child(
-                            text(format!("Commit {}", glintdiff_core::APP_GIT_SHA))
-                                .font(theme.mono_small(kit))
-                                .color(theme.muted),
-                        ),
-                ),
-        )
-        .child(
-            text("Fast, low-memory Git branch review tool built in Rust with native GPU rendering (Rune) and a shared SQLite review store.")
-                .wrap()
-                .font(theme.small(kit))
-                .color(theme.ink_secondary),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    text("License: MIT")
-                        .font(theme.small(kit))
-                        .color(theme.muted),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("about-repo-link")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(theme.panel)
-                        .border(1.0, theme.border_subtle)
-                        .cursor(Cursor::Pointer)
-                        .on_press(|_st: &mut AppState, tx: &mut Tx| {
-                            let _ = tx.open_url(glintdiff_core::APP_REPO_URL);
-                        })
-                        .child(
-                            text("github.com/niklasfp/glintdiff ↗")
-                                .font(theme.small(kit))
-                                .color(theme.accent),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("about-close")
-                        .px(14.0)
-                        .py(5.0)
-                        .radius(5.0)
-                        .fill(theme.accent)
-                        .cursor(Cursor::Pointer)
-                        .on_press(|st: &mut AppState| st.about_open = false)
-                        .child(
-                            text("Close")
-                                .font(theme.small(kit))
-                                .color(theme.on_accent),
-                        ),
-                ),
-        );
-
-    let layer = col()
-        .key("about-layer")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .pt(96.0)
-        .items_center()
-        .child(crate::dialog_ui::modal(
-            dialog,
-            "about-dialog",
-            |st: &mut AppState| st.about_open = false,
         ));
 
     overlays.push(scrim);

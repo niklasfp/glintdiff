@@ -20,6 +20,16 @@ pub enum ColorSupport {
 }
 
 impl ColorSupport {
+    /// The colour depth as the About dialog's diagnostics name it.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TrueColor => "truecolor",
+            Self::Ansi256 => "256 colors",
+            Self::Ansi16 => "16 colors",
+            Self::NoColor => "no colour",
+        }
+    }
+
     /// Detects terminal color depth from standard environment variables
     /// (`NO_COLOR`, `COLORTERM`, `TERM`, `TERM_PROGRAM`, `WT_SESSION`).
     pub fn detect() -> Self {

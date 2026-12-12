@@ -147,6 +147,7 @@ impl ReviewUi {
 
         // Images are drawn only where the terminal has a graphics protocol.
         model.preview.graphics = GraphicsProtocol::detect();
+        model.terminal_term = std::env::var("TERM").ok().filter(|term| !term.is_empty());
         // Issue and pull request links become terminal hyperlinks where the terminal takes
         // them.
         model.links.enabled = detect_hyperlinks();
@@ -988,6 +989,7 @@ fn event_loop(
         model.opening_activity = worker.pull_request_activity();
         model.spin = Spin::now(&model.config.ui.animations);
         model.queue.spin = model.spin;
+        model.about.tick(&model.config.ui.animations);
         terminal.draw(|frame| render(model, frame))?;
         let debounce_until = sync_terminal_images(terminal, model, images, last_resize_at)?;
         sync_terminal_links(terminal, model)?;
@@ -1332,6 +1334,13 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
     if model.symbol_filter_has_keyboard() {
         return crate::symbols_view::map_filter_key(key);
     }
+    // About GlintDiff has keys of its own: its tabs, copy, GitHub and close.
+    if model.overlay == Overlay::About {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Some(Msg::Quit);
+        }
+        return crate::about_view::map_key(key, model.about.tab);
+    }
     // The Review Queue has keys of its own. `Ctrl-C` closes it, as it closes every dialog
     // (`Msg::Quit` over an overlay), and does not quit the app.
     if model.overlay == Overlay::ReviewQueue {
@@ -1391,6 +1400,7 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
             KeyCode::Char('f') => return Some(Msg::OpenFindInFile),
             KeyCode::Char('r') => return Some(Msg::OpenReferences),
             KeyCode::Char('F') => return Some(Msg::OpenTreeFilters),
+            KeyCode::Char('?') => return Some(Msg::OpenAbout),
             _ => {}
         }
     }
@@ -1439,8 +1449,13 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
         };
     }
 
+    if matches!(overlay, Overlay::About) {
+        return None;
+    }
+
     // Text-entry overlays capture printable keys directly.
     match overlay {
+        Overlay::About => {}
         Overlay::ThreadActionConfirm { .. } => {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Some(Msg::OverlayCancel),
@@ -2250,6 +2265,10 @@ fn execute_effects(
                     Ok(()) => format!("Opened {url}"),
                     Err(e) => format!("Could not open {url}: {e}"),
                 });
+            }
+            Effect::CopyAboutDiagnostics(text) => {
+                let _ = io::Write::write_all(terminal.backend_mut(), osc52_copy(&text).as_bytes())
+                    .and_then(|()| io::Write::flush(terminal.backend_mut()));
             }
             Effect::CopyCrashReport(text) => {
                 let written =

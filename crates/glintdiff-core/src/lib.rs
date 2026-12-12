@@ -3,6 +3,7 @@
 //! for GlintDiff.
 #![forbid(unsafe_code)]
 
+pub mod about;
 pub mod activity;
 pub mod assistant;
 pub mod assistant_setup;

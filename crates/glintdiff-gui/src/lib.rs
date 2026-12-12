@@ -4,6 +4,7 @@
 //! concurrently with `glintdiff` (TUI/CLI) and `glintdiff-mcp`.
 #![forbid(unsafe_code)]
 
+pub mod about_ui;
 pub mod activity_ui;
 pub mod assistant_ui;
 pub mod blame_ui;
@@ -743,6 +744,19 @@ pub struct AppState {
     pub theme_picker_saved_spec: Option<String>,
     pub theme_picker_index: usize,
     pub about_open: bool,
+    /// The About dialog's tab, and how far its opening motion has come (in seconds), which the
+    /// poll advances while the dialog is open. The motion shows the still frame under reduced
+    /// motion.
+    pub about_tab: glintdiff_core::about::AboutTab,
+    pub(crate) about_motion_seconds: f64,
+    /// When the motion began on the window's clock; `None` until the first poll after the
+    /// dialog opened, and in a state whose motion a scene settled.
+    pub(crate) about_motion_started: Option<f64>,
+    /// Whether the system asked for reduced motion, as the last frame's view read it: the poll
+    /// has no other way to know, and it must not wake for a motion the view does not draw.
+    pub(crate) system_reduced_motion: std::cell::Cell<bool>,
+    /// When Copy diagnostics copied the tab, for how long its confirmation stays.
+    pub(crate) about_copied_at: Option<f64>,
     pub pending_focus: Option<&'static str>,
     pub dirty_banner: bool,
     pub status_message: Option<String>,
@@ -1109,6 +1123,11 @@ impl AppState {
             theme_picker_saved_spec: None,
             theme_picker_index: 0,
             about_open: false,
+            about_tab: glintdiff_core::about::AboutTab::About,
+            about_motion_seconds: glintdiff_core::about::MOTION_SECONDS,
+            about_motion_started: None,
+            system_reduced_motion: std::cell::Cell::new(false),
+            about_copied_at: None,
             pending_focus: None,
             dirty_banner: false,
             status_message: initial_status,
@@ -2436,13 +2455,49 @@ impl AppState {
         }
     }
 
-    /// Opens the About GlintDiff dialog.
+    /// Opens the About GlintDiff dialog, on its About tab and with its motion at the start.
     pub fn open_about_modal(&mut self) {
         self.palette_open = false;
         self.composer_open = false;
         self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = true;
+        self.about_tab = glintdiff_core::about::AboutTab::About;
+        self.about_motion_seconds = 0.0;
+        self.about_motion_started = None;
+        self.about_copied_at = None;
+    }
+
+    /// Closes the About dialog. The next open starts on About.
+    pub fn close_about_modal(&mut self) {
+        self.about_open = false;
+        self.about_tab = glintdiff_core::about::AboutTab::About;
+        self.about_motion_seconds = glintdiff_core::about::MOTION_SECONDS;
+        self.about_motion_started = None;
+        self.about_copied_at = None;
+    }
+
+    /// The frame of the About dialog's opening motion, at the still frame once it is over or
+    /// when the app reduces motion.
+    pub(crate) fn about_frame(
+        &self,
+        system_reduced_motion: bool,
+    ) -> glintdiff_core::about::MotionFrame {
+        let reduced = self
+            .effective_animations()
+            .is_reduced_motion(system_reduced_motion);
+        if reduced {
+            glintdiff_core::about::still_frame()
+        } else {
+            glintdiff_core::about::motion(self.about_motion_seconds)
+        }
+    }
+
+    /// Shows the last frame of the About motion at once, as a scene or a test that draws a
+    /// settled dialog does.
+    pub fn settle_about_motion(&mut self) {
+        self.about_motion_seconds = glintdiff_core::about::MOTION_SECONDS;
+        self.about_motion_started = Some(f64::NEG_INFINITY);
     }
 
     /// Builds grouped visual entries for the theme selector popover.
@@ -4278,6 +4333,7 @@ fn is_builtin_theme_id(id: &str) -> bool {
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let system_dark = cx.system_dark();
     let system_reduced_motion = cx.system_reduced_motion();
+    s.system_reduced_motion.set(system_reduced_motion);
     let anim = s.effective_animations();
     let reduced_motion = anim.is_reduced_motion(system_reduced_motion);
     cx.reduced_motion(reduced_motion);
@@ -4600,7 +4656,13 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if s.about_open {
         return match e.key {
             Key::Escape | Key::Enter => {
-                s.about_open = false;
+                s.close_about_modal();
+                true
+            }
+            Key::Left | Key::Right => {
+                let step = if e.key == Key::Left { -1 } else { 1 };
+                s.about_tab = s.about_tab.step(step);
+                s.about_copied_at = None;
                 true
             }
             _ => false,
@@ -5734,6 +5796,32 @@ fn commented_binary_scene(s: &mut AppState, preview: bool) {
     }
 }
 
+/// The About dialog with its opening motion over: the frame both apps draw on a still render.
+pub const ABOUT_SCENE: &str = "about";
+
+/// The About dialog on its Credits tab.
+pub const ABOUT_CREDITS_SCENE: &str = "about-credits";
+
+/// The About dialog on its Diagnostics tab.
+pub const ABOUT_DIAGNOSTICS_SCENE: &str = "about-diagnostics";
+
+/// Opens the About dialog on `tab`, with the motion at its last frame so a scene is
+/// deterministic.
+fn about_scene(s: &mut AppState, tab: glintdiff_core::about::AboutTab) {
+    s.peek_snippet = None;
+    s.def_picker = None;
+    s.open_about_modal();
+    s.settle_about_motion();
+    s.about_tab = tab;
+    // A headless render makes no renderer choice; the scene shows what a window started with
+    // the default setting would say.
+    s.renderer = Some(renderer::RendererChoice::resolve(
+        None,
+        None,
+        glintdiff_core::config::Renderer::Auto,
+    ));
+}
+
 /// Named headless `--scene` presets for `--snap` visual regression verification.
 pub const SCENES: &[SceneDef] = &[
     ("diff", |s| {
@@ -6211,10 +6299,14 @@ pub const SCENES: &[SceneDef] = &[
         s.settings.home_filter = TextEdit::new("repo:acme/app");
         s.home_filter_edited();
     }),
-    ("about", |s| {
-        s.peek_snippet = None;
-        s.def_picker = None;
-        s.open_about_modal();
+    (ABOUT_SCENE, |s| {
+        about_scene(s, glintdiff_core::about::AboutTab::About)
+    }),
+    (ABOUT_CREDITS_SCENE, |s| {
+        about_scene(s, glintdiff_core::about::AboutTab::Credits)
+    }),
+    (ABOUT_DIAGNOSTICS_SCENE, |s| {
+        about_scene(s, glintdiff_core::about::AboutTab::Diagnostics)
     }),
     ("settings", |s| {
         s.open_settings();
@@ -7307,9 +7399,52 @@ fn code_mode_scene(s: &mut AppState, waiting: bool, read: bool) {
     }
 }
 
+impl AppState {
+    /// Advances the About dialog's opening motion on the window's clock and clears the copy
+    /// confirmation after a moment. Asks for the next frame only while one of them is on its
+    /// way, so the dialog costs nothing once its picture stands still.
+    fn poll_about(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !self.about_open {
+            return false;
+        }
+        let mut changed = false;
+        if self.about_motion_seconds < glintdiff_core::about::MOTION_SECONDS {
+            if self
+                .effective_animations()
+                .is_reduced_motion(self.system_reduced_motion.get())
+            {
+                self.about_motion_seconds = glintdiff_core::about::MOTION_SECONDS;
+                changed = true;
+            } else {
+                let started = *self.about_motion_started.get_or_insert_with(|| {
+                    changed = true;
+                    now
+                });
+                let elapsed = (now - started).max(0.0);
+                if elapsed > self.about_motion_seconds {
+                    self.about_motion_seconds = elapsed.min(glintdiff_core::about::MOTION_SECONDS);
+                    changed = true;
+                }
+                if self.about_motion_seconds < glintdiff_core::about::MOTION_SECONDS {
+                    tx.wake_after(std::time::Duration::from_millis(16));
+                }
+            }
+        }
+        if let Some(at) = self.about_copied_at {
+            if now - at >= glintdiff_core::about::COPIED_SECONDS {
+                self.about_copied_at = None;
+                changed = true;
+            } else {
+                tx.wake_after(std::time::Duration::from_millis(100));
+            }
+        }
+        changed
+    }
+}
+
 /// The application's `poll` hook: takes what background threads have finished since the last
 /// frame. Rune runs it at the start of a frame and again after the handlers of that frame.
-pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
+pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     // What was built by now is what the frame before showed.
     s.frame_begins();
     let mut changed = s.poll_watcher();
@@ -7338,6 +7473,8 @@ pub fn poll_state(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_crash_check();
     // A link's preview card: its details are fetched on threads of their own.
     changed |= s.poll_link_cards(tx);
+    // The About dialog's opening motion, and how long its copy confirmation stays.
+    changed |= s.poll_about(now, tx);
     // A host either of them found signed out or out of reach holds the other back too.
     changed |= s.share_host_holds();
     // Open Repository was asked for: the folder picker is shown from here.

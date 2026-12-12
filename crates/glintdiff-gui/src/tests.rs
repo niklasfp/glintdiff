@@ -29871,3 +29871,158 @@ fn the_worktree_switchers_letters_leave_chords_alone() {
     window_key(&mut rt, Key::Text("j".into()), plain());
     assert_ne!(rt.state.worktree_ui.selected, selected);
 }
+
+#[test]
+fn the_about_dialog_switches_its_tabs_by_key_and_press() {
+    let fx = create_fixture();
+    let case = dialog_cases(std::path::Path::new("."))
+        .into_iter()
+        .find(|case| case.name == "about")
+        .unwrap();
+    let (mut rt, _) = window_with_dialog(&fx, &case);
+
+    assert!(drawn_text(&rt).contains("Mark files and hunks reviewed"));
+    assert_eq!(rt.state.about_tab, glintdiff_core::about::AboutTab::About);
+
+    press(&mut rt, Key::Right, plain());
+    assert_eq!(rt.state.about_tab, glintdiff_core::about::AboutTab::Credits);
+    let text = drawn_text(&rt);
+    assert!(text.contains("open-source projects"), "{text}");
+    for name in ["Rune", "ratatui", "gix", "imara-diff", "tree-sitter"] {
+        assert!(text.contains(name), "{name}: {text}");
+    }
+
+    press(&mut rt, Key::Right, plain());
+    assert_eq!(
+        rt.state.about_tab,
+        glintdiff_core::about::AboutTab::Diagnostics
+    );
+    let text = drawn_text(&rt);
+    for label in ["Version", "Commit", "System", "Renderer", "Theme", "Config"] {
+        assert!(text.contains(label), "{label}: {text}");
+    }
+
+    // A press on a tab's word goes back; switching tabs clears the copy confirmation.
+    click_text(&mut rt, "About");
+    frames(&mut rt);
+    assert_eq!(rt.state.about_tab, glintdiff_core::about::AboutTab::About);
+    press(&mut rt, Key::Left, plain());
+    assert_eq!(
+        rt.state.about_tab,
+        glintdiff_core::about::AboutTab::Diagnostics
+    );
+
+    press(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.about_open);
+    assert_eq!(rt.state.about_tab, glintdiff_core::about::AboutTab::About);
+}
+
+#[test]
+fn copy_diagnostics_from_the_about_dialog_puts_markdown_on_the_clipboard() {
+    let fx = create_fixture();
+    let case = dialog_cases(std::path::Path::new("."))
+        .into_iter()
+        .find(|case| case.name == "about")
+        .unwrap();
+    let (mut rt, _) = window_with_dialog(&fx, &case);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    // The version chip copies just its text.
+    click_text(&mut rt, glintdiff_core::APP_VERSION);
+    frames(&mut rt);
+    assert_eq!(
+        clipboard.text().map(|text| text.to_string()),
+        Some(glintdiff_core::APP_VERSION.to_string())
+    );
+
+    press(&mut rt, Key::Right, plain());
+    press(&mut rt, Key::Right, plain());
+    click_text(&mut rt, "Copy diagnostics");
+    frames(&mut rt);
+    let copied = clipboard
+        .text()
+        .map(|text| text.to_string())
+        .expect("the diagnostics reached the clipboard");
+    assert!(copied.starts_with("## GlintDiff diagnostics"), "{copied}");
+    assert!(copied.contains("**Version:**"), "{copied}");
+    assert!(copied.contains("**Renderer:**"), "{copied}");
+    assert!(copied.contains("**Theme:**"), "{copied}");
+    assert!(copied.contains("**Config:**"), "{copied}");
+    assert!(!copied.contains("/Users/"), "{copied}");
+    assert!(
+        drawn_text(&rt).contains("✓ Copied"),
+        "the button did not confirm: {}",
+        drawn_text(&rt)
+    );
+    assert_eq!(
+        rt.state.about_tab,
+        glintdiff_core::about::AboutTab::Diagnostics
+    );
+}
+
+#[test]
+fn the_about_dialog_draws_the_still_frame_under_reduced_motion() {
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    assert!(rt.state.about_frame(true).done);
+    assert!(
+        rt.state.about_frame(false).done,
+        "the scene settled the motion"
+    );
+
+    // Under the system's reduced motion the poll lands the motion at once, so the window does
+    // not keep waking for frames it would not draw.
+    rt.set_system_reduced_motion(true);
+    frames(&mut rt);
+    rt.update(|s, _| s.open_about_modal());
+    frames(&mut rt);
+    assert!(rt.find("about-icon").is_some());
+    assert_eq!(
+        rt.state.about_motion_seconds,
+        glintdiff_core::about::MOTION_SECONDS,
+        "reduce motion left the motion running"
+    );
+    assert_eq!(
+        rt.state.about_frame(false),
+        glintdiff_core::about::still_frame()
+    );
+
+    // `[ui.animations] mode = "off"` lands it too, without asking the system.
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.app_config.ui.animations.mode = glintdiff_core::config::AnimationMode::Off;
+    state.open_about_modal();
+    assert!(state.about_frame(false).done);
+}
+
+#[test]
+fn the_about_dialog_fits_a_narrow_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = Runtime::new(state, crate::view, (560.0, 700.0), Env::new(true, 2.0));
+    rt.poll = Some(crate::poll_state);
+    settle(&mut rt);
+    rt.update(|s, _| s.open_about_modal());
+    frames(&mut rt);
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some("about-dialog"))
+        .map(|element| element.rect)
+        .expect("the About dialog is drawn");
+    assert!(
+        rect[2] <= 560.0,
+        "the card is wider than the window: {rect:?}"
+    );
+    let text = drawn_text(&rt);
+    for word in [
+        "About",
+        "Credits",
+        "Diagnostics",
+        "Copy diagnostics",
+        "Close",
+    ] {
+        assert!(text.contains(word), "{word}: {text}");
+    }
+}

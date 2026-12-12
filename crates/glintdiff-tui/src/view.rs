@@ -2901,8 +2901,12 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
 
     let t = &model.tui_theme;
     let popup = centered_rect(72, 65, area);
-    // A thread action's confirmation clears only the rows it takes.
-    if !matches!(model.overlay, Overlay::ThreadActionConfirm { .. }) {
+    // A thread action's confirmation clears only the rows it takes, and the About dialog
+    // clears exactly its own box.
+    if !matches!(
+        model.overlay,
+        Overlay::ThreadActionConfirm { .. } | Overlay::About
+    ) {
         frame.render_widget(Clear, popup);
     }
 
@@ -2910,6 +2914,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     // grows; its draw clamps what is kept (see below).
     let mut keep_help_scroll: Option<usize> = None;
     match &model.overlay {
+        Overlay::About => crate::about_view::render(model, frame, area),
         Overlay::None
         | Overlay::Settings(_)
         | Overlay::OpenPullRequest { .. }
@@ -2993,7 +2998,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Actions:      c New inline comment   m Diff mode switcher   / Fuzzy jump (files & AST)   T Theme picker",
                 ),
                 Line::raw(
-                    "               , Settings panel   e Open in $EDITOR   r Reload Git refs & working tree   q Quit",
+                    "               , Settings panel   e Open in $EDITOR   r Reload Git refs & working tree   g? About   q Quit",
                 ),
                 Line::raw(
                     " Providers:    S Sync GitHub PR & Atlassian Jira/Confluence   P Publish PR review (confirm modal)",
