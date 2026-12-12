@@ -30907,13 +30907,14 @@ fn mermaid_diagram_zooms_pans_and_leaves_document_scroll_alone() {
             Some(1.0)
         );
 
-        // Modifier + wheel and a pinch zoom about the diagram while it is on screen.
+        // Modifier + wheel zooms about the pointer: the node under it stays put.
         let scroll_at = rt.state.preview.preview_scroll_pos().offset[1];
-        rt.pointer_move(at[0], at[1]);
+        let anchor = rect_center(element_rect(&rt, "hover:n:A"));
+        rt.pointer_move(anchor[0], anchor[1]);
         settle_frames(&mut rt);
         rt.wheel_event(
             rune::WheelEvent::new(0.0, 80.0)
-                .at(at[0], at[1])
+                .at(anchor[0], anchor[1])
                 .mods(Mods {
                     cmd: true,
                     ..Mods::default()
@@ -30921,6 +30922,11 @@ fn mermaid_diagram_zooms_pans_and_leaves_document_scroll_alone() {
                 .phase(rune::GesturePhase::Began),
         );
         settle_frames(&mut rt);
+        let anchored = rect_center(element_rect(&rt, "hover:n:A"));
+        assert!(
+            (anchored[0] - anchor[0]).abs() < 2.0 && (anchored[1] - anchor[1]).abs() < 2.0,
+            "dark={dark} node moved from {anchor:?} to {anchored:?}"
+        );
         let pinched = rt
             .state
             .preview
@@ -30933,7 +30939,7 @@ fn mermaid_diagram_zooms_pans_and_leaves_document_scroll_alone() {
             "modifier wheel must not scroll the document"
         );
         rt.wheel_ended();
-        rt.magnify_event(rune::MagnifyEvent::new(0.3).at(at[0], at[1]));
+        rt.magnify_event(rune::MagnifyEvent::new(0.3).at(anchor[0], anchor[1]));
         settle_frames(&mut rt);
         let pinched_more = rt
             .state
@@ -31001,6 +31007,44 @@ fn mermaid_diagram_zooms_pans_and_leaves_document_scroll_alone() {
             "dark={dark} zoomed hover"
         );
 
+        // The pointer wins over focus: a click left the first diagram focused, and `+`
+        // over the second zooms the second.
+        rt.update(|_, tx| tx.focus("mermaid-view-0-0", true));
+        let on_second = rect_center(element_rect(&rt, "mermaid-view-0-1"));
+        rt.pointer_move(on_second[0], on_second[1]);
+        settle_frames(&mut rt);
+        let first_before = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 0))
+            .unwrap();
+        let second_before = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 1))
+            .unwrap();
+        window_key(&mut rt, Key::Text("+".into()), plain());
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 0)),
+            Some(first_before),
+            "dark={dark} the focused diagram must not zoom while the pointer is on the other"
+        );
+        let second_after = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 1))
+            .unwrap();
+        assert!(
+            (second_after - second_before * 1.25).abs() < 1e-3,
+            "dark={dark} hovered zoom {second_before} -> {second_after}"
+        );
+
         // Focus reaches the diagram without the pointer sitting on it.
         rt.pointer_move(2.0, 2.0);
         rt.update(|_, tx| tx.focus("mermaid-view-0-0", true));
@@ -31022,11 +31066,33 @@ fn mermaid_diagram_zooms_pans_and_leaves_document_scroll_alone() {
             (focused_after - focused_before * 1.25).abs() < 1e-3,
             "dark={dark} focused zoom {focused_before} -> {focused_after}"
         );
-
         assert_eq!(
             crate::mermaid_ui::parse_count(),
             parses_after_load,
             "zoom and pan must not parse, dark={dark}"
         );
+
+        // Reloading the file on screen keeps the zoom and which fence shows its source.
+        rt.update(|s, _| s.preview.toggle_mermaid_source((0, 1)));
+        rt.update(|s, _| s.sync_preview_after_load(true));
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 0)),
+            Some(focused_after),
+            "dark={dark}"
+        );
+        assert!(rt.state.preview.mermaid_source_is_shown((0, 1)));
+        rt.update(|s, _| s.sync_preview_after_load(false));
+        assert!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 0))
+                .is_none(),
+            "dark={dark} another file starts fitted"
+        );
+        assert!(!rt.state.preview.mermaid_source_is_shown((0, 1)));
     }
 }

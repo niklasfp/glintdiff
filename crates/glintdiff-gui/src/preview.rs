@@ -391,15 +391,19 @@ impl PreviewUi {
         self.diagram_views.seed(id, scale, offset);
     }
 
-    fn clear_file(&mut self) {
+    fn clear_file(&mut self, keep_diagram_view: bool) {
         self.old = None;
         self.new = None;
         self.old_zoom = StageZoom::default();
         self.new_zoom = StageZoom::default();
         self.markdown = None;
         self.mermaid = None;
-        self.mermaid_source_shown.clear();
-        self.diagram_views.clear();
+        // A reload of the file on screen keeps each diagram's zoom and which fences show
+        // their source. Another file starts fitted.
+        if !keep_diagram_view {
+            self.mermaid_source_shown.clear();
+            self.diagram_views.clear();
+        }
         self.mermaid_theme_inputs = None;
         self.ready_seen = 0;
         self.pending_scroll = None;
@@ -512,7 +516,7 @@ impl AppState {
             Some(versions) => self.preview.compare.file_reloaded(versions),
             None => self.preview.compare.clear_file(),
         }
-        self.preview.clear_file();
+        self.preview.clear_file(kept);
         let active = match self.preview_subject() {
             Some(subject) if subject.unavailable.is_none() => {
                 // A changed Markdown file keeps its text diff as the primary view.

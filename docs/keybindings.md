@@ -209,7 +209,7 @@ the keyboard:
   cancel, and a press on the card gives the text the keyboard back.
 - `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
   `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘F` / `Ctrl+F` (find in the file the Source view shows; with the bar open and its field blurred it asks for the field back), `⇧⌘F` / `Ctrl+Shift+F` (search the repository), `⌘+` / `⌘-` / `⌘0`
-  (code font size), and `+` (or `=`) / `-` / `0` / `1` while an image preview shows.
+  (code font size), `+` (or `=`) / `-` / `0` / `1` while an image preview shows, and `+` (or `=`) / `-` / `0` while the pointer is on a Mermaid diagram card or that diagram has focus.
 - `Esc` takes down the preview card the pointer opened over an issue or pull request link
   before it does anything else.
 - `I`, `<` and `>` while the preview of a changed image shows, from any pane. Everywhere else

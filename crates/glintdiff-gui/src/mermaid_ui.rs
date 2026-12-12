@@ -149,13 +149,14 @@ impl DiagramViews {
             DiagramId::Standalone => standalone_open,
         };
         let ids: Vec<DiagramId> = map.keys().copied().filter(|id| accepts(*id)).collect();
+        // The pointer wins. A diagram keeps focus after a click, and `+` over another card
+        // must zoom the one under the pointer.
+        let hovered =
+            |id: &DiagramId| tx.is_hovered(&id.card_key()) || tx.is_hovered(&id.view_key());
         ids.iter()
             .copied()
-            .find(|id| tx.focus_within(&id.view_key()))
-            .or_else(|| {
-                ids.into_iter()
-                    .find(|id| tx.is_hovered(&id.card_key()) || tx.is_hovered(&id.view_key()))
-            })
+            .find(|id| hovered(id))
+            .or_else(|| ids.into_iter().find(|id| tx.focus_within(&id.view_key())))
     }
 
     pub(crate) fn zoom(&self, id: DiagramId, step: DiagramZoom) -> bool {
@@ -168,6 +169,9 @@ impl DiagramViews {
     }
 
     fn wheel(&self, id: DiagramId, ev: WheelEvent, tx: &mut Tx) -> bool {
+        // A plain Ctrl+wheel is a pinch (`MagnifyEvent`) wherever `on_magnify` is set, which
+        // this card is. What arrives here with Ctrl is the rare event that was not turned
+        // into one. ⌘+wheel stays a wheel.
         let pinch = (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.alt;
         if !pinch {
             return false;
@@ -715,11 +719,12 @@ fn diagram_body(
         .focusable(true)
         .focus_ring(1.0, 0.0, theme.border_focus)
         .cursor(cursor)
-        .on_key(move |st: &mut AppState, ev: &KeyEvent, _: &mut Tx| {
+        .on_key(move |st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
             let Some(step) = diagram_zoom_key(ev) else {
                 return false;
             };
-            st.preview.diagram_views.zoom(id, step)
+            // The same rule as the window keys: the card under the pointer, else this one.
+            st.preview.zoom_mermaid_at_pointer(step, tx)
         })
         .on_wheel(move |st: &mut AppState, ev: WheelEvent, tx: &mut Tx| {
             st.preview.diagram_views.wheel(id, ev, tx)
