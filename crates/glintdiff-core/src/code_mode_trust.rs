@@ -215,10 +215,12 @@ pub fn trust_question(workdir: &Path, agent: CodeAgent) -> Vec<String> {
              .env file or a file Git ignores stops its answer and the agent, after the fact.",
             "It asks you before every file edit. GlintDiff knows what a call does only from what \
              the agent reports.",
-            "Copilot loads the worktree's instruction files. It would also run its hooks and \
-             start its MCP servers, so it is not started in a worktree that has .github/hooks, \
+            "Copilot loads the worktree's instruction files, skills and custom agents, but its \
+             skill and sub-agent tools are off. It would also run the worktree's hooks and start \
+             its MCP servers, so it is not started in a worktree that has .github/hooks, \
              .github/copilot, .mcp.json, .github/mcp.json or .claude settings files.",
-            "Your own Copilot configuration still applies: your hooks run as your own code, and \
+            "Your own Copilot configuration still applies: the MCP servers it names start with \
+             the agent, with their tools hidden from it, your hooks run as your own code, and \
              approvals you saved make a change complete without asking, which stops the answer.",
         ],
         CodeAgent::ClaudeAgent => &[
@@ -230,8 +232,10 @@ pub fn trust_question(workdir: &Path, agent: CodeAgent) -> Vec<String> {
              the agent reports.",
             "The worktree's Claude Code settings, hooks and CLAUDE.md are not loaded when it \
              starts. The agent may still read a file such as CLAUDE.md.",
-            "Your own Claude Code settings still apply: your hooks run as your own code, and an \
-             allow rule of yours makes a change complete without asking, which stops the answer.",
+            "Your own Claude Code configuration still applies: the MCP servers it names start \
+             with the agent, and it asks you before it calls one of their tools; your hooks run \
+             as your own code, and an allow rule of yours makes a change complete without \
+             asking, which stops the answer.",
         ],
     };
     lines.extend(sentences.iter().map(|s| s.to_string()));
@@ -375,8 +379,12 @@ mod tests {
         let copilot = trust_question(Path::new("/w"), CodeAgent::Copilot).join(" ");
         assert!(copilot.contains(".github/hooks"));
         assert!(copilot.contains("after the fact"));
+        assert!(
+            copilot.contains("MCP servers it names start with the agent, with their tools hidden")
+        );
         let claude = trust_question(Path::new("/w"), CodeAgent::ClaudeAgent).join(" ");
         assert!(claude.contains("CLAUDE.md are not loaded"));
         assert!(claude.contains("after the fact"));
+        assert!(claude.contains("asks you before it calls one of their tools"));
     }
 }
