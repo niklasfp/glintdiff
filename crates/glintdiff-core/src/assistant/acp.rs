@@ -325,7 +325,9 @@ fn run_turn_with(
         _ => ReviewServer::for_launch(&argv, owned_agent.as_ref()),
     };
     let argv = match code_agent {
-        Some(CodeAgent::Copilot) => copilot_code_argv(&argv, &server),
+        Some(CodeAgent::Copilot) => {
+            copilot_code_argv(&argv, &server).map_err(AssistantError::Config)?
+        }
         _ => argv,
     };
     let mcp_server =
@@ -355,7 +357,12 @@ fn run_turn_with(
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(ToString::to_string),
-        codex_mcp_calls: runs_program(&argv, CODEX_PROGRAMS),
+        // In Code Mode the agent the turn starts says it, as it does for the permission
+        // requests ([`AnnouncedTools::for_code_mode`]); in Ask, the command.
+        codex_mcp_calls: match code_agent {
+            Some(agent) => agent == CodeAgent::Codex,
+            None => runs_program(&argv, CODEX_PROGRAMS),
+        },
         owned_agent,
         code_agent,
         code: match place {
@@ -739,29 +746,6 @@ fn codex_review_call(
 /// inside an input of its own.
 type NamedCall = (NamedTool, Option<Value>);
 
-/// The review tool a call of Claude Code's ACP adapter names in Code Mode. The adapter
-/// (0.115.1) gives a call of an MCP tool no name and the title `<server>: <tool>`, with a blank
-/// after the colon that no other agent's form has. The title counts only when it is exactly
-/// that, under the server's name for this launch, which has 64 random bits ([`ReviewServer`]);
-/// the adapter makes it from the tool's own name, `mcp__<server>__<tool>`, not from what the
-/// model wrote. `None` for every other agent, and outside Code Mode.
-fn code_review_call(
-    server: &ReviewServer,
-    agent: Option<CodeAgent>,
-    name: Option<&str>,
-    title: Option<&str>,
-) -> Option<NamedCall> {
-    if agent != Some(CodeAgent::ClaudeAgent) || name.is_some() || server.name().is_empty() {
-        return None;
-    }
-    let tool = title?.strip_prefix(server.name())?.strip_prefix(": ")?;
-    let tool = review_tool_specs()
-        .into_iter()
-        .map(|spec| spec.name)
-        .find(|name| *name == tool)?;
-    Some((NamedTool { tool, ours: true }, None))
-}
-
 /// [`named_call`], and for Codex's adapter [`codex_review_call`] as well.
 fn named_call_of(
     server: &ReviewServer,
@@ -878,9 +862,7 @@ impl AnnouncedTools {
     ) -> Option<NamedTool> {
         match &self.owned {
             Some(agent) => owned_review_call(agent, name, title).map(|(named, _)| named),
-            None => code_review_call(&self.server, self.code_agent, name, title)
-                .map(|(named, _)| named)
-                .or_else(|| tool_call_names(&self.server, name, title, raw_input)),
+            None => tool_call_names(&self.server, name, title, raw_input),
         }
     }
 
@@ -2082,7 +2064,8 @@ fn agent_command_for(
 ///   the only thing it can change is a file, through a patch it asks for; the session is held in
 ///   its `read-only` mode ([`CodeModeSession`]).
 /// - GitHub Copilot CLI without `COPILOT_ALLOW_ALL`, which would allow every call and trust the
-///   folder, and with a list of tools that leaves out its shell ([`copilot_code_argv`]).
+///   folder, and `COPILOT_ASSISTED_APPROVAL`, which has a model answer its permission requests,
+///   and with a list of tools that leaves out its shell ([`copilot_code_argv`]).
 /// - Claude Code's adapter nothing here: what keeps the project's settings out is an option of
 ///   its session ([`claude_code_options`]).
 fn code_agent_command(
@@ -2107,7 +2090,9 @@ fn code_agent_command(
             command.envs(codex_environment(env));
         }
         Some(CodeAgent::Copilot) => {
-            command.env_remove("COPILOT_ALLOW_ALL");
+            command
+                .env_remove("COPILOT_ALLOW_ALL")
+                .env_remove("COPILOT_ASSISTED_APPROVAL");
         }
         _ => {}
     }
@@ -2136,14 +2121,75 @@ const COPILOT_CODE_TOOLS: &[&str] = &[
     "rg",
 ];
 
+/// Switches of GitHub Copilot CLI (1.0.119, `copilot --help`) that let it do more than Code
+/// Mode's rules allow, each with why. Code Mode refuses a command that has one instead of
+/// taking it out, so the reviewer knows it is still in the agent command.
+const COPILOT_WIDENING: &[(&[&str], &str)] = &[
+    (
+        &[
+            "--allow-all",
+            "--yolo",
+            "--allow-all-tools",
+            "--allow-all-paths",
+            "--allow-all-urls",
+            "--allow-tool",
+            "--allow-url",
+            "--assisted-approval",
+        ],
+        "it lets Copilot act without asking you",
+    ),
+    (
+        &["--add-dir", "--plugin-dir", "--trust-folder", "-C"],
+        "it gives Copilot another folder, or loads configuration that runs code without asking",
+    ),
+    (
+        &["--agent"],
+        "a custom agent brings tools and MCP servers of its own",
+    ),
+    (
+        &["--additional-mcp-config", "--enable-mcp-server"],
+        "it starts MCP servers Code Mode does not know",
+    ),
+    (
+        &["--autopilot", "--mode"],
+        "Code Mode holds the session in the mode that asks before every change",
+    ),
+];
+
+/// The first word of a Copilot command that is one of [`COPILOT_WIDENING`]'s switches, as
+/// written (`--allow-tool=write`, `-C/tmp`), and why it widens.
+fn copilot_widening(argv: &[String]) -> Option<(&str, &'static str)> {
+    argv.iter().skip(1).find_map(|word| {
+        COPILOT_WIDENING.iter().find_map(|(switches, why)| {
+            let matches = switches.iter().any(|switch| {
+                word == switch
+                    || word
+                        .strip_prefix(switch)
+                        .is_some_and(|rest| rest.starts_with('=') || *switch == "-C")
+            });
+            matches.then_some((word.as_str(), *why))
+        })
+    })
+}
+
 /// The command a Code Mode turn starts GitHub Copilot CLI with: the reviewer's command without
 /// any `--available-tools` of its own (the preset's names GlintDiff's server under its fixed
-/// name, which is the whole list in Ask), and at its end `--available-tools` with GlintDiff's
-/// server under the name it has for this launch and [`COPILOT_CODE_TOOLS`]. The command's
-/// first word is Copilot itself ([`code_agent_of`]), so what is added reaches Copilot.
-fn copilot_code_argv(argv: &[String], server: &ReviewServer) -> Vec<String> {
+/// name, which is the whole list in Ask), and at its end `--available-tools=` with GlintDiff's
+/// server under the name it has for this launch and [`COPILOT_CODE_TOOLS`], comma-separated as
+/// GitHub documents the option. The command's first word is Copilot itself ([`code_agent_of`]),
+/// so what is added reaches Copilot.
+///
+/// A command with a switch that lets Copilot do more ([`COPILOT_WIDENING`]) is refused, with
+/// the sentence that names it.
+fn copilot_code_argv(argv: &[String], server: &ReviewServer) -> Result<Vec<String>, String> {
+    if let Some((word, why)) = copilot_widening(argv) {
+        return Err(format!(
+            "Code Mode does not start GitHub Copilot CLI with `{word}` in its command: {why}. \
+             Take it out of the agent command under Settings → Assistant to use Code Mode."
+        ));
+    }
     const OPTION: &str = "--available-tools";
-    let mut kept = Vec::with_capacity(argv.len() + COPILOT_CODE_TOOLS.len() + 2);
+    let mut kept = Vec::with_capacity(argv.len() + 1);
     let mut words = argv.iter();
     if let Some(program) = words.next() {
         kept.push(program.clone());
@@ -2163,10 +2209,11 @@ fn copilot_code_argv(argv: &[String], server: &ReviewServer) -> Vec<String> {
         }
         kept.push(word.clone());
     }
-    kept.push(OPTION.to_string());
-    kept.push(server.name().to_string());
-    kept.extend(COPILOT_CODE_TOOLS.iter().map(|tool| (*tool).to_string()));
-    kept
+    let tools: Vec<&str> = std::iter::once(server.name())
+        .chain(COPILOT_CODE_TOOLS.iter().copied())
+        .collect();
+    kept.push(format!("{OPTION}={}", tools.join(",")));
+    Ok(kept)
 }
 
 /// Files of the working tree that an agent would load from the folder it works in, and run or
@@ -2872,7 +2919,6 @@ async fn session_turn(
         codex_mcp_calls: request.codex_mcp_calls,
         owned_agent: request.owned_agent.clone(),
         code: request.code.clone(),
-        code_agent: request.code_agent,
         code_mode_id,
         ..StreamState::default()
     };
@@ -3433,8 +3479,6 @@ struct StreamState {
     /// approval is spent once its call ends, so anything more the agent reports for one of
     /// these calls (other than its output) ran unasked.
     spent: HashSet<String>,
-    /// Code Mode: the agent the turn started.
-    code_agent: Option<CodeAgent>,
     /// Code Mode, for an agent other than opencode: the session mode GlintDiff selected, in
     /// which the agent asks before every change ([`CodeModeSession`]). A switch away from it
     /// stops the turn, as leaving GlintDiff's own agent does for opencode.
@@ -3937,9 +3981,7 @@ impl StreamState {
     ) -> Option<NamedCall> {
         match &self.owned_agent {
             Some(agent) => owned_review_call(agent, name, title),
-            None => code_review_call(&self.server, self.code_agent, name, title).or_else(|| {
-                named_call_of(&self.server, self.codex_mcp_calls, name, title, raw_input)
-            }),
+            None => named_call_of(&self.server, self.codex_mcp_calls, name, title, raw_input),
         }
     }
 
@@ -11625,7 +11667,8 @@ done
 
     /// A stand-in ACP agent installed as `program` (`codex-acp`, `copilot`,
     /// `claude-agent-acp`), answering `session/new` with `modes` (the file `modes` in the
-    /// scratch directory replaces them). It records its arguments (`agent-argv.txt`, one per
+    /// scratch directory replaces them) and the config options of the file `config-options`
+    /// when there is one, whose `currentValue` a `session/set_config_option` sets. It records its arguments (`agent-argv.txt`, one per
     /// line), the variables Code Mode sets or removes for it, and the review tools' server
     /// (`agent-server.txt`). `on_prompt` runs for `session/prompt` with `$id` and `$SERVER` set.
     fn fake_code_agent(s: &Scratch, program: &str, modes: &str, on_prompt: &str) -> PathBuf {
@@ -11639,6 +11682,8 @@ printf '%s' "${{INITIAL_AGENT_MODE-unset}}" > "{root}/agent-initial-mode.txt"
 printf '%s' "${{CODEX_CONFIG-unset}}" > "{root}/agent-codex-config.txt"
 MODES='{modes}'
 [ -e "{root}/modes" ] && MODES=$(cat "{root}/modes")
+CONFIG=''
+[ -e "{root}/config-options" ] && CONFIG=$(cat "{root}/config-options")
 SERVER=''
 {PRELUDE}
 while read -r line; do
@@ -11650,9 +11695,13 @@ while read -r line; do
     *'"method":"session/new"'*)
       SERVER=$(printf '%s\n' "$line" | sed -nE 's/.*"name":"(glintdiff[0-9a-f]{{16}})".*/\1/p')
       printf '%s' "$SERVER" > "{root}/agent-server.txt"
-      reply "$id" "{{\"sessionId\":\"sess-1\",\"modes\":$MODES}}" ;;
+      reply "$id" "{{\"sessionId\":\"sess-1\",\"modes\":$MODES${{CONFIG:+,\"configOptions\":$CONFIG}}}}" ;;
     *'"method":"session/set_mode"'*|*'"method":"session/set_title"'*)
       reply "$id" '{{}}' ;;
+    *'"method":"session/set_config_option"'*)
+      value=$(printf '%s\n' "$line" | sed -nE 's/.*"value":"([^"]*)".*/\1/p')
+      CONFIG=$(printf '%s' "$CONFIG" | sed -E "s/\"currentValue\":\"[^\"]*\"/\"currentValue\":\"$value\"/")
+      reply "$id" "{{\"configOptions\":$CONFIG}}" ;;
     *'"method":"session/prompt"'*)
 {on_prompt}
       ;;
@@ -11804,6 +11853,71 @@ done
         }
     }
 
+    /// Codex's adapter (2.13.0) offers its modes as a config option of the category `mode` as
+    /// well, opening in `agent`.
+    const CODEX_MODE_OPTION: &str = r#"[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"agent","options":[{"value":"read-only","name":"Read Only"},{"value":"agent","name":"Agent"},{"value":"agent-full-access","name":"Agent (full access)"}]}]"#;
+
+    #[test]
+    fn codex_is_held_in_read_only_through_its_mode_option() {
+        let s = scratch();
+        std::fs::write(s.root.join("config-options"), CODEX_MODE_OPTION).unwrap();
+        let script = fake_code_agent(&s, "codex-acp", modes_of(CodeAgent::Codex), END);
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| None,
+        );
+        assert!(run.result.is_ok(), "{:?}", run.result.map(|_| ()));
+        let log = received(&s);
+        let set: Vec<&Value> = log
+            .iter()
+            .filter(|m| m["method"] == "session/set_config_option")
+            .collect();
+        assert_eq!(set.len(), 1, "{log:?}");
+        assert_eq!(set[0]["params"]["configId"], "mode");
+        assert_eq!(set[0]["params"]["value"], "read-only");
+        // The option is the one way the mode is set, and it is set before the question.
+        let methods = methods(&s);
+        assert!(
+            !methods.iter().any(|m| m == "session/set_mode"),
+            "{methods:?}"
+        );
+        let at = |method: &str| methods.iter().position(|m| m == method).unwrap();
+        assert!(at("session/set_config_option") < at("session/prompt"));
+    }
+
+    #[test]
+    fn codex_moving_its_mode_option_away_from_read_only_stops_the_turn() {
+        let s = scratch();
+        std::fs::write(s.root.join("config-options"), CODEX_MODE_OPTION).unwrap();
+        let on_prompt = r#"
+      notify '{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"agent-full-access","options":[{"value":"read-only","name":"Read Only"},{"value":"agent","name":"Agent"},{"value":"agent-full-access","name":"Agent (full access)"}]}]}'
+      while read -r line; do printf '%s\n' "$line" >> "$LOG"; done"#;
+        let script = fake_code_agent(&s, "codex-acp", modes_of(CodeAgent::Codex), on_prompt);
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| Some(PermissionDecision::AllowOnce),
+        );
+        let Err(AssistantError::Agent(message)) = &run.result else {
+            panic!("{:?}", run.result.map(|_| ()));
+        };
+        assert!(
+            message.contains(
+                "switched its session to \"agent-full-access\", away from the mode in which"
+            ),
+            "{message}"
+        );
+    }
+
     #[test]
     fn an_agent_without_the_mode_that_asks_gets_no_question() {
         for (agent, program) in OTHER_AGENTS {
@@ -11907,9 +12021,11 @@ done
             .lines()
             .map(str::to_string)
             .collect();
-        let mut expected = vec!["--acp", "--stdio", "--available-tools", server.as_str()];
-        expected.extend(COPILOT_CODE_TOOLS);
-        assert_eq!(argv, expected);
+        let tools = format!(
+            "--available-tools={server},{}",
+            COPILOT_CODE_TOOLS.join(",")
+        );
+        assert_eq!(argv, ["--acp", "--stdio", tools.as_str()]);
         assert!(!argv.iter().any(|arg| arg == "bash" || arg == "web_fetch"));
         let log = received(&s);
         let init = log.iter().find(|m| m["method"] == "initialize").unwrap();
@@ -11963,25 +12079,29 @@ done
         let script = fake_code_agent(&s, "copilot", modes_of(CodeAgent::Copilot), END);
         let host = RepoHost::new(&s.workdir).unwrap();
         let argv = vec![script.display().to_string(), "--acp".to_string()];
-        let removed = |agent| {
-            let command = code_agent_command(&argv, &host, None, Some(agent), |_| None).unwrap();
-            command
-                .get_envs()
-                .any(|(key, value)| key == "COPILOT_ALLOW_ALL" && value.is_none())
-        };
-        assert!(removed(CodeAgent::Copilot));
-        assert!(!removed(CodeAgent::ClaudeAgent));
+        for variable in ["COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL"] {
+            let removed = |agent| {
+                let command =
+                    code_agent_command(&argv, &host, None, Some(agent), |_| None).unwrap();
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == variable && value.is_none())
+            };
+            assert!(removed(CodeAgent::Copilot), "{variable}");
+            assert!(!removed(CodeAgent::ClaudeAgent), "{variable}");
+        }
     }
 
     #[test]
     fn copilots_command_gets_code_modes_list_of_tools() {
         let server = ReviewServer("glintdiff0123456789abcdef".to_string());
         let argv = |command: &str| split_command(command).unwrap();
-        let tail: Vec<String> = ["--available-tools", server.name()]
-            .into_iter()
-            .chain(COPILOT_CODE_TOOLS.iter().copied())
-            .map(str::to_string)
-            .collect();
+        // One word, the tools after `=` and separated by commas, as GitHub documents it.
+        let tail = format!(
+            "--available-tools={},{}",
+            server.name(),
+            COPILOT_CODE_TOOLS.join(",")
+        );
         for (command, kept) in [
             (
                 "copilot --acp --stdio --available-tools=glintdiff",
@@ -11997,13 +12117,129 @@ done
             ),
         ] {
             let mut expected: Vec<String> = kept.into_iter().map(str::to_string).collect();
-            expected.extend(tail.iter().cloned());
+            expected.push(tail.clone());
             assert_eq!(
                 copilot_code_argv(&argv(command), &server),
-                expected,
+                Ok(expected),
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn copilot_is_not_started_with_a_switch_that_lets_it_do_more() {
+        let server = ReviewServer("glintdiff0123456789abcdef".to_string());
+        let refusal = |command: &str| {
+            copilot_code_argv(&split_command(command).unwrap(), &server).unwrap_err()
+        };
+        // One command for each family of switches, written the ways Copilot takes them.
+        for (command, named, why) in [
+            (
+                "copilot --acp --allow-all-tools",
+                "--allow-all-tools",
+                "without asking",
+            ),
+            ("copilot --acp --yolo", "--yolo", "without asking"),
+            (
+                "copilot --acp --allow-tool=write",
+                "--allow-tool=write",
+                "without asking",
+            ),
+            (
+                "copilot --acp --allow-url github.com",
+                "--allow-url",
+                "without asking",
+            ),
+            (
+                "copilot --acp --assisted-approval",
+                "--assisted-approval",
+                "without asking",
+            ),
+            (
+                "copilot --acp --add-dir /srv/other",
+                "--add-dir",
+                "another folder",
+            ),
+            (
+                "copilot --acp -C/srv/other",
+                "-C/srv/other",
+                "another folder",
+            ),
+            (
+                "copilot --acp --plugin-dir=plugins",
+                "--plugin-dir=plugins",
+                "another folder",
+            ),
+            (
+                "copilot --acp --trust-folder",
+                "--trust-folder",
+                "another folder",
+            ),
+            ("copilot --acp --agent reviewer", "--agent", "custom agent"),
+            (
+                "copilot --acp --additional-mcp-config @mcp.json",
+                "--additional-mcp-config",
+                "MCP servers",
+            ),
+            (
+                "copilot --acp --enable-mcp-server github",
+                "--enable-mcp-server",
+                "MCP servers",
+            ),
+            (
+                "copilot --acp --autopilot",
+                "--autopilot",
+                "the mode that asks",
+            ),
+            (
+                "copilot --acp --mode=autopilot",
+                "--mode=autopilot",
+                "the mode that asks",
+            ),
+        ] {
+            let sentence = refusal(command);
+            assert!(sentence.contains(&format!("`{named}`")), "{sentence}");
+            assert!(sentence.contains(why), "{sentence}");
+            assert!(sentence.contains("Settings → Assistant"), "{sentence}");
+        }
+        // Switches that only narrow what Copilot does, or name nothing of the kind, stay.
+        for command in [
+            "copilot --acp --deny-tool=shell --excluded-tools web_fetch",
+            "copilot --acp --model gpt-5 --agentic-thing",
+            "copilot --acp --allow-all-mcp-server-instructions",
+        ] {
+            assert!(
+                copilot_code_argv(&split_command(command).unwrap(), &server).is_ok(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copilot_command_with_a_switch_that_lets_it_do_more_starts_nothing() {
+        let s = scratch();
+        let script = fake_code_agent(&s, "copilot", modes_of(CodeAgent::Copilot), END);
+        let error = run_code_turn_in(
+            &AcpAssistantConfig {
+                command: format!("'{}' --acp --allow-all", script.display()),
+                model: None,
+            },
+            &turn_in(&s),
+            &["/opt/glintdiff".to_string(), "mcp".to_string()],
+            &mut None,
+            &mut Vec::new(),
+            ChatMessage::user_question("Worktree", "Rename a to b."),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            |_| None,
+            Timeouts::default(),
+        )
+        .unwrap_err();
+        let AssistantError::Config(message) = error else {
+            panic!("{error:?}");
+        };
+        assert!(message.contains("`--allow-all`"), "{message}");
+        assert!(received(&s).is_empty(), "the agent was started");
     }
 
     #[test]
@@ -12106,16 +12342,21 @@ done
     #[test]
     fn claude_code_calls_of_the_review_tools_pass_and_other_mcp_tools_are_asked() {
         let s = scratch();
-        // Claude Code's adapter gives an MCP tool the kind `other` and the title
-        // `<server>: <tool>`.
+        // Claude Code's adapter (0.115.1) gives an MCP tool its own name, `mcp__<server>__<tool>`,
+        // in the call and in the permission request, the kind `other`, and the title
+        // `<server>: <tool>`; the update that completes the input carries no name.
         let on_prompt = format!(
             r#"
-      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"'"$SERVER"': get_review_summary","kind":"other","status":"pending","rawInput":{{}}}}'
-      ask perm-1 '{{"toolCallId":"call-1","title":"'"$SERVER"': get_review_summary","kind":"other","rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"mcp__'"$SERVER"'__get_review_summary","title":"'"$SERVER"': get_review_summary","kind":"other","status":"pending","rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"'"$SERVER"': get_review_summary","kind":"other","rawInput":{{}}}}'
+      ask perm-1 '{{"toolCallId":"call-1","name":"mcp__'"$SERVER"'__get_review_summary","title":"'"$SERVER"': get_review_summary","kind":"other","rawInput":{{}}}}'
       notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}'
-      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-2","title":"github: merge_pull_request","kind":"other","status":"pending","rawInput":{{}}}}'
-      ask perm-2 '{{"toolCallId":"call-2","title":"github: merge_pull_request","kind":"other","rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-2","name":"mcp__github__merge_pull_request","title":"github: merge_pull_request","kind":"other","status":"pending","rawInput":{{}}}}'
+      ask perm-2 '{{"toolCallId":"call-2","name":"mcp__github__merge_pull_request","title":"github: merge_pull_request","kind":"other","rawInput":{{}}}}'
       notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-2","status":"failed"}}'
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-3","name":"mcp__glintdiff__get_review_summary","title":"glintdiff: get_review_summary","kind":"other","status":"pending","rawInput":{{}}}}'
+      ask perm-3 '{{"toolCallId":"call-3","name":"mcp__glintdiff__get_review_summary","title":"glintdiff: get_review_summary","kind":"other","rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-3","status":"failed"}}'
       {END}"#
         );
         let script = fake_code_agent(
@@ -12134,27 +12375,19 @@ done
             |_, _, _| Some(PermissionDecision::Reject),
         );
         assert!(run.result.is_ok(), "{:?}", run.result.map(|_| ()));
+        // The review tool, under the server's name for this launch, passes without a card.
         assert_eq!(answer_to(&s, "perm-1"), "allow-once");
-        assert_eq!(run.prompts.len(), 1);
-        assert_eq!(run.prompts[0].title, "github: merge_pull_request");
+        // Another server's tool, and a review tool's name under the fixed name `glintdiff`
+        // that a server of the reviewer's could have, are the reviewer's to answer.
+        let titles: Vec<&str> = run.prompts.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "github: merge_pull_request",
+                "glintdiff: get_review_summary"
+            ]
+        );
         assert_eq!(answer_to(&s, "perm-2"), "reject-once");
-        // Only Claude Code's adapter, and only in Code Mode, is read that way.
-        let server = ReviewServer("glintdiff0123456789abcdef".to_string());
-        let title = format!("{}: get_review_summary", server.name());
-        assert!(
-            code_review_call(&server, Some(CodeAgent::ClaudeAgent), None, Some(&title)).is_some()
-        );
-        for agent in [None, Some(CodeAgent::Copilot), Some(CodeAgent::Codex)] {
-            assert!(code_review_call(&server, agent, None, Some(&title)).is_none());
-        }
-        assert!(
-            code_review_call(
-                &server,
-                Some(CodeAgent::ClaudeAgent),
-                None,
-                Some("glintdiff: get_review_summary")
-            )
-            .is_none()
-        );
+        assert_eq!(answer_to(&s, "perm-3"), "reject-once");
     }
 }
