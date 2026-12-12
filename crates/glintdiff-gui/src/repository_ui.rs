@@ -147,12 +147,15 @@ pub struct FileMenu {
     pub can_close: bool,
     /// The repositories of Open Recent, the most recent first: path and label.
     pub recent: Vec<(PathBuf, String)>,
+    /// A dialog is open over the window: no item acts until it closes, as no key of the
+    /// window does.
+    pub dialog_open: bool,
 }
 
 impl FileMenu {
     /// Open Recent and Clear Recent can act.
     pub fn has_recent(&self) -> bool {
-        !self.recent.is_empty()
+        !self.dialog_open && !self.recent.is_empty()
     }
 }
 
@@ -998,6 +1001,7 @@ impl AppState {
                 .iter()
                 .map(|r| (r.path.clone(), self.config_paths.display(&r.path)))
                 .collect(),
+            dialog_open: self.dialog_open(),
         }
     }
 
@@ -1054,13 +1058,16 @@ pub const SETTINGS_KEY_LABEL: &str = if cfg!(target_os = "macos") {
 
 /// The custom items of the menu bar for `menu`: About GlintDiff, and the File menu with Open
 /// Repository, Open Pull Request, Open Recent (with Clear Recent) and Close Repository. An
-/// item that cannot act is disabled.
+/// item that cannot act is disabled, and every item while a dialog is open.
 pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
     let mut open = MenuItem::new("Open Repository…", |s: &mut AppState, _| {
-        s.choose_repository();
+        if !s.dialog_open() {
+            s.choose_repository();
+        }
     })
     .id("file-open-repository")
-    .menu("File");
+    .menu("File")
+    .enabled(!menu.dialog_open);
     if let Ok(shortcut) = OPEN_REPOSITORY_SHORTCUT.parse() {
         // The window sees the key first, so a dialog that is open keeps its keys.
         open = open.key_equivalent(shortcut).keys_first();
@@ -1073,7 +1080,9 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
         .map(|(index, (path, label))| {
             let path = path.clone();
             MenuItem::with_action(label.clone(), move |s: &mut AppState, _: &mut Tx| {
-                s.open_recent(&path);
+                if !s.dialog_open() {
+                    s.open_recent(&path);
+                }
             })
             .id(format!("file-open-recent-{index}"))
         })
@@ -1082,32 +1091,44 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
         recent.push(MenuItem::separator());
     }
     recent.push(
-        MenuItem::new("Clear Recent", |s: &mut AppState, _| s.clear_recents())
-            .id("file-clear-recent")
-            .enabled(menu.has_recent()),
+        MenuItem::new("Clear Recent", |s: &mut AppState, _| {
+            if !s.dialog_open() {
+                s.clear_recents();
+            }
+        })
+        .id("file-clear-recent")
+        .enabled(menu.has_recent()),
     );
 
     vec![
         MenuItem::about("About GlintDiff", |s: &mut AppState, _| {
-            s.open_about_modal();
-        }),
+            if !s.dialog_open() {
+                s.open_about_modal();
+            }
+        })
+        .enabled(!menu.dialog_open),
         open,
         MenuItem::new("Open Pull Request…", |s: &mut AppState, _| {
-            s.open_pull_request_prompt();
+            if !s.dialog_open() {
+                s.open_pull_request_prompt();
+            }
         })
         .id("file-open-pull-request")
-        .menu("File"),
+        .menu("File")
+        .enabled(!menu.dialog_open),
         MenuItem::submenu("Open Recent", recent)
             .id("file-open-recent")
             .menu("File")
             .enabled(menu.has_recent()),
         MenuItem::separator().menu("File"),
         MenuItem::new("Close Repository", |s: &mut AppState, _| {
-            s.close_repository();
+            if !s.dialog_open() {
+                s.close_repository();
+            }
         })
         .id("file-close-repository")
         .menu("File")
-        .enabled(menu.can_close),
+        .enabled(menu.can_close && !menu.dialog_open),
     ]
 }
 
@@ -1128,7 +1149,8 @@ pub fn switch_confirm_key(s: &mut AppState, e: &KeyEvent) -> bool {
                 s.cancel_switch();
             }
         }
-        // Nothing else reaches what is under the dialog.
+        // Nothing else answers: a focused button is answered with `Enter`, as the selection
+        // says, and not with `Space`.
         _ => {}
     }
     true
@@ -1140,14 +1162,7 @@ pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays:
         return;
     };
 
-    let scrim = el()
-        .key("switch-repository-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        // A click beside the dialog is no answer.
-        .on_press(|_: &mut AppState| {});
+    let scrim = crate::dialog_ui::scrim("switch-repository-scrim", theme);
 
     let mut lost = col().key("switch-repository-drafts").w_full().gap(3.0);
     for draft in pending.drafts() {
@@ -1185,16 +1200,12 @@ pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays:
         .key(SWITCH_DIALOG_KEY)
         .role("dialog")
         .label(pending.title())
-        .focusable(true)
-        .no_focus_ring()
-        .on_key(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| switch_confirm_key(st, e))
         .w(520.0)
         .radius(9.0)
         .padding(16.0)
         .gap(10.0)
         .fill(theme.bg)
         .border(1.0, theme.warn)
-        .on_press(|_: &mut AppState| {})
         .child(
             text(pending.title())
                 .font(theme.ui_semibold(kit))
@@ -1239,7 +1250,7 @@ pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays:
         .h_full()
         .pt(120.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal_trap(dialog, SWITCH_DIALOG_KEY));
 
     overlays.push(scrim);
     overlays.push(layer);

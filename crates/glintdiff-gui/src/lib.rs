@@ -15,6 +15,7 @@ pub mod compare_ui;
 pub mod copy_ui;
 pub mod crash_ui;
 pub mod description_ui;
+pub mod dialog_ui;
 pub mod focus_ui;
 pub mod front_matter_ui;
 pub mod github_ui;
@@ -4469,10 +4470,14 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // Open Repository: `⌘O` on macOS, and `Ctrl+Shift+O` (`⌘⇧O`) everywhere. `Ctrl-o`
-    // alone stays "jump back", on macOS too, where `⌘` is not Ctrl.
+    // alone stays "jump back", on macOS too, where `⌘` is not Ctrl. The window's chords do
+    // nothing behind an open dialog, as nothing behind it takes a key; `⌘K` and `⌘,` still
+    // close their own dialog.
     if chord_char == Some('o') && (e.mods.shift || (e.mods.logo && !e.mods.ctrl)) {
         s.pending_g = false;
-        s.choose_repository();
+        if !s.dialog_open() {
+            s.choose_repository();
+        }
         return true;
     }
 
@@ -4482,7 +4487,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.close_search();
         } else if s.palette_open {
             s.palette_open = false;
-        } else {
+        } else if !s.dialog_open() {
             s.open_palette();
             tx.focus_when_shown(PALETTE_INPUT_KEY, false);
         }
@@ -4500,10 +4505,9 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // `⌘C` / `Ctrl+C`: a selection of code is copied as code, and with nothing selected the
-    // cursor's line; any other selection is Rune's to copy.
+    // cursor's line; any other selection is Rune's to copy. Not while a dialog covers the diff.
     if chord_char == Some('c')
-        && !s.settings.open
-        && !s.about_open
+        && !s.dialog_open()
         && !s.covers_review()
         && copy_ui::copy_key(s, e, tx)
     {
@@ -4525,14 +4529,15 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if chord_char == Some(',') {
         if s.settings.open {
             s.cancel_settings();
-        } else {
+        } else if !s.dialog_open() {
             s.open_settings();
         }
         return true;
     }
 
-    // `⌘+` / `⌘-` / `⌘0` (or Ctrl): code font size, as in editors and terminals.
-    if !s.settings.open {
+    // `⌘+` / `⌘-` / `⌘0` (or Ctrl): code font size, as in editors and terminals. Not behind a
+    // dialog, whose own keys come next.
+    if !s.dialog_open() {
         let zoom = match chord_char {
             Some('=' | '+') => Some(Some(2)),
             Some('-') => Some(Some(-2)),

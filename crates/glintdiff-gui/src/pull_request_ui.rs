@@ -384,13 +384,7 @@ pub fn mount_open_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
     let searching = s.open_pr.searching.as_deref();
     let busy = fetching.is_some() || searching.is_some();
 
-    let scrim = el()
-        .key("open-pr-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.close_open_pull_request());
+    let scrim = crate::dialog_ui::scrim("open-pr-scrim", theme);
 
     let mut dialog = col()
         .key("open-pr-dialog")
@@ -409,7 +403,6 @@ pub fn mount_open_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
                 theme.border
             },
         )
-        .on_press(|_: &mut AppState| {})
         // One `Esc` closes the prompt from its field, which would otherwise only lose the focus.
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| open_pull_request_key(st, e))
         .child(
@@ -556,7 +549,11 @@ pub fn mount_open_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
         .h_full()
         .pt(88.0)
         .items_center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            "open-pr-dialog",
+            AppState::close_open_pull_request,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);

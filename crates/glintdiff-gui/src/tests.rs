@@ -26997,8 +26997,10 @@ fn an_overtaken_search_and_a_cancelled_one_do_not_answer_the_next() {
             .all(|found| found.path != "stale.txt")
     );
 
-    // Closing the dialog stops the run on its way: nothing of it is left to poll.
-    rt.state.close_search();
+    // Closing the dialog stops the run on its way: nothing of it is left to poll. It is
+    // closed through the runtime, so the window takes the dialog down and the keyboard is
+    // no longer in its field.
+    rt.update(|s, _| s.close_search());
     assert!(rt.state.background.poll_search().is_empty());
 
     // A new search after that still answers.
@@ -28957,4 +28959,582 @@ fn code_modes_keys_work_next_to_the_branches_list_and_the_commit_inspector() {
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(!rt.state.code_mode());
+}
+
+/// A dialog of the window: how a test opens it and tells whether it is open.
+struct DialogCase {
+    name: &'static str,
+    /// The key of the dialog's card, the element that is the modal.
+    card: &'static str,
+    open: Box<dyn Fn(&mut AppState)>,
+    is_open: fn(&AppState) -> bool,
+    /// Whether a press beside the card closes the dialog.
+    closes_outside: bool,
+}
+
+fn scene_named(name: &str) -> fn(&mut AppState) {
+    SCENES
+        .iter()
+        .find(|(scene, _)| *scene == name)
+        .unwrap_or_else(|| panic!("no scene {name}"))
+        .1
+}
+
+/// Every dialog of the window, each opened the way its scene opens it. `elsewhere` is the
+/// repository the question before a switch asks about.
+fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
+    fn scene(name: &'static str) -> Box<dyn Fn(&mut AppState)> {
+        Box::new(scene_named(name))
+    }
+    let elsewhere = elsewhere.to_path_buf();
+    vec![
+        DialogCase {
+            name: "palette",
+            card: "command-palette",
+            open: scene("palette"),
+            is_open: |s| s.palette_open,
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "repo-search",
+            card: "repo-search",
+            open: scene("repo-search"),
+            is_open: |s| s.search_open,
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "composer",
+            card: "comment-composer",
+            open: scene("composer"),
+            is_open: |s| s.composer_open,
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "publish",
+            card: "publish-review-dialog",
+            open: Box::new(|s| {
+                s.external.pull_request = Some(sample_pull_request());
+                s.open_publish_modal();
+            }),
+            is_open: |s| s.publish_open,
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "thread-reply",
+            card: crate::thread_actions_ui::THREAD_CONFIRM_KEY,
+            open: scene("thread-reply"),
+            is_open: |s| s.thread_dialog.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "thread-resolve-confirm",
+            card: crate::thread_actions_ui::THREAD_CONFIRM_KEY,
+            open: scene("thread-resolve-confirm"),
+            is_open: |s| s.thread_dialog.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "open-pr",
+            card: "open-pr-dialog",
+            open: scene("open-pr"),
+            is_open: |s| s.open_pr.open,
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "snooze",
+            card: crate::review_queue_ui::QUEUE_SNOOZE_KEY,
+            open: scene(crate::HOME_QUEUE_SNOOZE_SCENE),
+            is_open: |s| s.queue.snooze.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "code-mode-trust",
+            card: crate::code_mode_ui::CODE_TRUST_KEY,
+            open: scene("repo-code-mode-trust"),
+            is_open: |s| s.code_trust.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "def-picker",
+            card: "def-picker-dialog",
+            open: Box::new(|s| {
+                let definition = |path: &str, line: u32| glintdiff_core::nav::DefinitionMatch {
+                    path: path.to_string(),
+                    line,
+                    end_line: line + 2,
+                    name: "apply_discount".to_string(),
+                    kind: glintdiff_core::ast::SymbolKind::Function,
+                    container: None,
+                    signature: None,
+                    doc_comment: None,
+                    origin: glintdiff_core::nav::MatchOrigin::ChangedFile,
+                    is_changed_file: true,
+                    side: glintdiff_core::store::DiffSide::New,
+                    score: 1,
+                };
+                s.def_picker = Some(crate::DefinitionPickerState {
+                    query_name: "apply_discount".to_string(),
+                    matches: vec![
+                        definition("src/pricing.rs", 1),
+                        definition("src/calc.rs", 4),
+                    ],
+                    selected: 0,
+                    peek_only: false,
+                });
+            }),
+            is_open: |s| s.def_picker.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "peek",
+            card: "peek-definition-dialog",
+            open: scene("peek"),
+            is_open: |s| s.peek_snippet.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "themes",
+            card: "theme-picker",
+            open: scene("themes"),
+            is_open: |s| s.theme_picker_open,
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "settings",
+            card: crate::settings::SETTINGS_DIALOG_KEY,
+            open: scene("settings"),
+            is_open: |s| s.settings.open,
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "about",
+            card: "about-dialog",
+            open: scene("about"),
+            is_open: |s| s.about_open,
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "crash-report",
+            card: crate::crash_ui::CRASH_DIALOG_KEY,
+            open: scene(crate::CRASH_REPORT_SCENE),
+            is_open: |s| s.crash_report_open(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "worktrees",
+            card: crate::worktree_ui::WORKTREE_DIALOG_KEY,
+            open: scene("worktrees"),
+            is_open: |s| s.worktree_ui.open,
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "switch-confirm",
+            card: crate::repository_ui::SWITCH_DIALOG_KEY,
+            open: Box::new(move |s| {
+                s.open_composer(None, None);
+                s.composer_body = rune::TextEdit::new("Half a thought about");
+                s.open_repository(elsewhere.clone());
+            }),
+            is_open: |s| s.switch_awaits_answer(),
+            closes_outside: false,
+        },
+    ]
+}
+
+/// The path of the element keyed `key` that is not leaving the window.
+fn element_path(rt: &Runtime<AppState>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .map(|e| e.path)
+}
+
+/// The path of the element that has the keyboard.
+fn focused_element_path(rt: &Runtime<AppState>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.focused && !e.exiting)
+        .map(|e| e.path)
+}
+
+fn inside(path: &str, root: &str) -> bool {
+    path == root || path.starts_with(&format!("{root}/"))
+}
+
+/// Every key in the accessibility tree.
+fn accessible_keys(rt: &Runtime<AppState>) -> Vec<String> {
+    fn walk(node: &serde_json::Value, keys: &mut Vec<String>) {
+        if let Some(key) = node["key"].as_str() {
+            keys.push(key.to_string());
+        }
+        for child in node["children"].as_array().into_iter().flatten() {
+            walk(child, keys);
+        }
+    }
+    let mut keys = Vec::new();
+    walk(&rt.accessibility_json(), &mut keys);
+    keys
+}
+
+/// A window with `case` open over the review (or over Home, for the dialogs of Home), with
+/// the file navigator holding the keyboard before it opened.
+fn window_with_dialog(fx: &Fixture, case: &DialogCase) -> (Runtime<AppState>, String) {
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    frames(&mut rt);
+    rt.update(|s, _| (case.open)(s));
+    frames(&mut rt);
+    assert!((case.is_open)(&rt.state), "{} did not open", case.name);
+    let card = element_path(&rt, case.card)
+        .unwrap_or_else(|| panic!("{}: no card {:?}", case.name, case.card));
+    (rt, card)
+}
+
+#[test]
+fn every_dialog_keeps_tab_inside_and_hides_the_window_behind_it() {
+    let fx = create_fixture();
+    let repos = tempfile::tempdir().unwrap();
+    let elsewhere = scratch_repository(
+        repos.path(),
+        "platform",
+        "feature/retry",
+        PLATFORM_FILE,
+        None,
+    );
+    for case in dialog_cases(&elsewhere) {
+        let (mut rt, card) = window_with_dialog(&fx, &case);
+        let name = case.name;
+
+        // The card is the modal: it is live, and everything that is not the card, inside it
+        // or above it in the tree is inert and out of the accessibility tree.
+        let elements = rt.elements();
+        let live: Vec<&str> = elements
+            .iter()
+            .filter(|e| !e.exiting && !e.inert)
+            .map(|e| e.path.as_str())
+            .filter(|path| !inside(path, &card) && !inside(&card, path))
+            .collect();
+        assert!(live.is_empty(), "{name}: live behind the dialog: {live:?}");
+        let (role, _, states) = accessible(&rt, case.card);
+        assert_eq!(role, "dialog", "{name}");
+        assert!(states.iter().any(|s| s == "modal"), "{name}: {states:?}");
+        let keys = accessible_keys(&rt);
+        for behind in [
+            crate::focus_ui::NAV_PANE_KEY,
+            crate::focus_ui::MAIN_PANE_KEY,
+            crate::start_ui::START_PAGE_KEY,
+        ] {
+            assert!(
+                !keys.iter().any(|k| k == behind),
+                "{name}: {behind} is in the accessibility tree"
+            );
+        }
+
+        // `Tab` and `Shift-Tab` move the keyboard only within the dialog (or are the
+        // dialog's own key, and leave it where it is). They never put it on the card itself,
+        // which shows no ring and takes no text, once it was on a control of the dialog.
+        for mods in [plain(), shift()] {
+            for _ in 0..8 {
+                let before = focused_element_path(&rt);
+                window_key(&mut rt, Key::Tab, mods);
+                assert!((case.is_open)(&rt.state), "{name}: Tab closed the dialog");
+                let focused = focused_element_path(&rt);
+                assert!(
+                    focused.as_deref().is_some_and(|f| inside(f, &card)),
+                    "{name}: the keyboard left the dialog for {focused:?}"
+                );
+                assert!(
+                    focused.as_deref() != Some(card.as_str()) || before == focused,
+                    "{name}: Tab put the keyboard on the card, from {before:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn escape_closes_every_dialog_and_the_keyboard_goes_back() {
+    let fx = create_fixture();
+    let repos = tempfile::tempdir().unwrap();
+    let elsewhere = scratch_repository(
+        repos.path(),
+        "platform",
+        "feature/retry",
+        PLATFORM_FILE,
+        None,
+    );
+    for case in dialog_cases(&elsewhere) {
+        let (mut rt, _) = window_with_dialog(&fx, &case);
+        let name = case.name;
+        window_key(&mut rt, Key::Escape, plain());
+        frames(&mut rt);
+        assert!(!(case.is_open)(&rt.state), "{name}: Esc left it open");
+        assert!(rt.find(case.card).is_none(), "{name}");
+        if case.name == "snooze" {
+            // Home has the keyboard behind the question.
+            continue;
+        }
+        let focused = focused_element_path(&rt);
+        if case.name == "switch-confirm" {
+            // The question was asked over the comment being written, which keeps it.
+            assert!(rt.state.composer_open, "{name}");
+            let composer = element_path(&rt, "comment-composer").unwrap();
+            assert!(
+                focused.as_deref().is_some_and(|f| inside(f, &composer)),
+                "{name}: the keyboard went to {focused:?}, not back to the composer"
+            );
+            continue;
+        }
+        let nav = element_path(&rt, crate::focus_ui::NAV_PANE_KEY);
+        assert!(
+            nav.is_some() && focused == nav,
+            "{name}: the keyboard went to {focused:?}, not back to the file navigator"
+        );
+    }
+}
+
+#[test]
+fn a_press_beside_a_dialog_closes_it_unless_it_waits_for_an_answer() {
+    let fx = create_fixture();
+    let repos = tempfile::tempdir().unwrap();
+    let elsewhere = scratch_repository(
+        repos.path(),
+        "platform",
+        "feature/retry",
+        PLATFORM_FILE,
+        None,
+    );
+    for case in dialog_cases(&elsewhere) {
+        let (mut rt, _) = window_with_dialog(&fx, &case);
+        let name = case.name;
+        let selected = rt.state.selected_path.clone();
+        // A row of the file navigator that is not the selected one, beside every dialog (the
+        // left edge of the window over Home).
+        let row = rt.elements().into_iter().filter_map(|e| e.key).find(|key| {
+            key.strip_prefix("file-row-")
+                .is_some_and(|path| Some(path) != selected.as_deref())
+        });
+        let (x, y) = row.and_then(|key| rt.find(&key)).unwrap_or((6.0, 420.0));
+        assert!(x < 300.0, "{name}: the press would land on the dialog");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frames(&mut rt);
+        assert_eq!(
+            (case.is_open)(&rt.state),
+            !case.closes_outside,
+            "{name}: a press beside it"
+        );
+        // The press is the dialog's: the file navigator under it does not take it.
+        assert_eq!(rt.state.selected_path, selected, "{name}");
+    }
+}
+
+#[test]
+fn the_window_behind_a_dialog_does_not_scroll_or_copy() {
+    use crate::preview::DIFF_SCROLL_KEY;
+    let fx = create_rows_fixture(0);
+    let mut rt = selection_runtime(&fx, LONG, DiffLayoutMode::SideBySide);
+    rt.update(|s, tx| {
+        s.active_diff_cursor = Some((DiffSide::New, 100, None));
+        s.focus_pane(FocusPane::Diff, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt.find(DIFF_SCROLL_KEY).expect("the diff pane");
+    // Without a dialog the wheel scrolls the diff and `⌘C` copies the cursor line.
+    rt.wheel(x, y, -90.0);
+    frames(&mut rt);
+    let offset = main_offset(&rt);
+    assert!(offset > 0.0, "the diff did not scroll");
+    assert!(copy_text(&mut rt).is_some());
+
+    // The theme picker, which the copy key did not stay out from behind before.
+    rt.update(|s, _| s.open_theme_picker(true));
+    frames(&mut rt);
+    for _ in 0..4 {
+        rt.wheel(x, y, -90.0);
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.theme_picker_open);
+    assert_eq!(
+        main_offset(&rt),
+        offset,
+        "the wheel scrolled the diff behind"
+    );
+    rt.update(|s, _| s.status_message = None);
+    assert_eq!(
+        copy_text(&mut rt),
+        None,
+        "the cursor line was copied from behind"
+    );
+    assert_eq!(rt.state.status_message, None);
+}
+
+#[test]
+fn escape_in_a_settings_field_leaves_the_field_before_it_closes_settings() {
+    let fx = create_fixture();
+    let case = dialog_cases(std::path::Path::new("."))
+        .into_iter()
+        .find(|case| case.name == "settings")
+        .unwrap();
+    let (mut rt, card) = window_with_dialog(&fx, &case);
+    // Settings opens with the keyboard on the dialog, not in its search field.
+    assert_eq!(focused_element_path(&rt).as_deref(), Some(card.as_str()));
+
+    rt.update(|_, tx| tx.focus(crate::settings::SETTINGS_SEARCH_INPUT_KEY, false));
+    frames(&mut rt);
+    assert!(focused_element_path(&rt).is_some_and(|f| f.contains("settings-search-input")));
+    // The first `Esc` takes the keyboard out of the field and keeps Settings open.
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(rt.state.settings.open);
+    assert_eq!(focused_element_path(&rt).as_deref(), Some(card.as_str()));
+    // The second closes Settings.
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.settings.open);
+}
+
+#[test]
+fn tab_in_a_dialogs_only_field_keeps_the_keyboard_in_the_field() {
+    let fx = create_fixture();
+    let repos = tempfile::tempdir().unwrap();
+    let elsewhere = scratch_repository(
+        repos.path(),
+        "platform",
+        "feature/retry",
+        PLATFORM_FILE,
+        None,
+    );
+    for name in ["thread-reply", "open-pr"] {
+        let case = dialog_cases(&elsewhere)
+            .into_iter()
+            .find(|case| case.name == name)
+            .unwrap();
+        let (mut rt, _) = window_with_dialog(&fx, &case);
+        let text = |s: &AppState| match name {
+            "thread-reply" => s.thread_reply.text.clone(),
+            _ => s.open_pr.input.text.clone(),
+        };
+        let before = text(&rt.state);
+        window_key(&mut rt, Key::Tab, plain());
+        window_key(&mut rt, Key::Text("x".into()), plain());
+        assert!((case.is_open)(&rt.state), "{name}");
+        assert_eq!(
+            text(&rt.state),
+            format!("{before}x"),
+            "{name}: typing after Tab"
+        );
+    }
+}
+
+#[test]
+fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
+    let fx = create_fixture();
+    let repos = tempfile::tempdir().unwrap();
+    let elsewhere = scratch_repository(
+        repos.path(),
+        "platform",
+        "feature/retry",
+        PLATFORM_FILE,
+        None,
+    );
+    let command_o = Mods {
+        cmd: true,
+        logo: true,
+        ..Mods::default()
+    };
+    for case in dialog_cases(&elsewhere) {
+        let name = case.name;
+        // Every item of the File menu and of the app menu waits for the dialog to close.
+        let (mut rt, _) = window_with_dialog(&fx, &case);
+        let items = crate::repository_ui::menu_items(&rt.state.file_menu());
+        let enabled = items.iter().filter(|item| item.is_enabled()).count();
+        // The separator is the one item that is never disabled.
+        assert_eq!(enabled, 1, "{name}: a menu item acts behind the dialog");
+
+        // `⌘O` opens no folder picker, `⌘K` no palette over the dialog, `⌘,` no Settings,
+        // and the zoom keys leave the code font alone; each leaves the dialog open, but for
+        // the dialog that is its own.
+        let size = rt.state.app_config.ui.fonts.code.size;
+        window_key(&mut rt, Key::Command('o'), command_o);
+        assert!(rt.file_dialog().is_none(), "{name}: ⌘O");
+        for chord in ['=', '-', '0'] {
+            window_key(&mut rt, Key::Command(chord), command());
+        }
+        assert_eq!(rt.state.app_config.ui.fonts.code.size, size, "{name}: zoom");
+        assert!((case.is_open)(&rt.state), "{name}: a chord closed it");
+
+        let palette_was_open = rt.state.palette_open || rt.state.search_open;
+        window_key(&mut rt, Key::Command('k'), command());
+        if palette_was_open {
+            assert!(
+                !(case.is_open)(&rt.state),
+                "{name}: ⌘K closes its own dialog"
+            );
+            continue;
+        }
+        assert!(!rt.state.palette_open, "{name}: ⌘K opened the palette");
+        assert!((case.is_open)(&rt.state), "{name}: ⌘K");
+
+        let settings_was_open = rt.state.settings.open;
+        window_key(&mut rt, Key::Command(','), command());
+        if settings_was_open {
+            assert!(!rt.state.settings.open, "{name}: ⌘, closes Settings");
+            continue;
+        }
+        assert!(!rt.state.settings.open, "{name}: ⌘, opened Settings");
+        assert!((case.is_open)(&rt.state), "{name}: ⌘,");
+    }
+}
+
+#[test]
+fn an_item_of_a_menu_drawn_before_a_dialog_opened_does_nothing_behind_it() {
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    // The menu as it was before the dialog opened, with its items still enabled: the platform
+    // can run one in the frame the dialog opens.
+    let items = crate::repository_ui::menu_items(&rt.state.file_menu());
+    rt.update(|s, _| s.open_theme_picker(true));
+    frames(&mut rt);
+    assert!(rt.state.theme_picker_open);
+    for item in &items {
+        if let Some(action) = item.action() {
+            rt.update(|s, tx| action.call(s, tx));
+        }
+    }
+    frames(&mut rt);
+    assert!(rt.file_dialog().is_none(), "Open Repository");
+    assert!(!rt.state.about_open, "About");
+    assert!(rt.state.workspace.is_some(), "Close Repository");
+    assert!(rt.state.theme_picker_open, "an item closed the dialog");
+}
+
+#[test]
+fn the_worktree_switchers_letters_leave_chords_alone() {
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let setup = SCENES
+        .iter()
+        .find(|(scene, _)| *scene == "worktrees")
+        .expect("the worktrees scene")
+        .1;
+    rt.update(|s, _| setup(s));
+    settle(&mut rt);
+    let selected = rt.state.worktree_ui.selected;
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    for mods in [command(), ctrl] {
+        window_key(&mut rt, Key::Text("j".into()), mods);
+    }
+    assert_eq!(
+        rt.state.worktree_ui.selected, selected,
+        "a chord moved the cursor"
+    );
+    assert!(rt.state.worktree_ui.open);
+    // The plain letter still moves it.
+    window_key(&mut rt, Key::Text("j".into()), plain());
+    assert_ne!(rt.state.worktree_ui.selected, selected);
 }

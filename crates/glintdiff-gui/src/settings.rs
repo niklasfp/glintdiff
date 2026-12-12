@@ -36,6 +36,9 @@ pub mod views;
 /// Focus key for the Settings sidebar search input (`⌘F` / `/`).
 pub const SETTINGS_SEARCH_INPUT_KEY: &str = "settings-search-input";
 
+/// Key of the Settings dialog, which has the keyboard when it opens.
+pub const SETTINGS_DIALOG_KEY: &str = "settings-dialog";
+
 /// Sidebar sections in the desktop Settings dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -695,13 +698,7 @@ pub fn mount_settings_modal(
         system_dark,
     };
 
-    let scrim = el()
-        .key("settings-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.cancel_settings());
+    let scrim = crate::dialog_ui::scrim("settings-scrim", theme);
 
     let sidebar = render_sidebar(s, theme, kit, &query, &marks);
     let content = render_right_pane(
@@ -716,16 +713,18 @@ pub fn mount_settings_modal(
     let footer = render_footer(s, theme, kit, system_dark, &marks);
 
     let dialog = col()
-        .key("settings-dialog")
+        .key(SETTINGS_DIALOG_KEY)
         .role("dialog")
         .label("GlintDiff Settings")
+        // The keyboard goes to the dialog, not to the search field that comes first in it,
+        // so the keys stay the dialog's until a field is chosen.
+        .on_mount(|_: &mut AppState, tx: &mut Tx| tx.focus(SETTINGS_DIALOG_KEY, false))
         .w(900.0)
         .h(620.0)
         .radius(12.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
         .clip_rounded(12.0)
-        .on_press(|_: &mut AppState| {})
         .child(
             row()
                 .w_full()
@@ -742,7 +741,11 @@ pub fn mount_settings_modal(
         .w_full()
         .h_full()
         .center()
-        .child(dialog);
+        .child(crate::dialog_ui::modal(
+            dialog,
+            SETTINGS_DIALOG_KEY,
+            AppState::cancel_settings,
+        ));
 
     overlays.push(scrim);
     overlays.push(layer);

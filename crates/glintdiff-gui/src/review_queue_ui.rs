@@ -2357,13 +2357,7 @@ pub fn mount_snooze_question(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays
     if !s.queue_on_screen() {
         return;
     }
-    let scrim = el()
-        .key("start-queue-snooze-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(theme.scrim)
-        .on_press(|st: &mut AppState| st.cancel_review_queue_snooze());
+    let scrim = crate::dialog_ui::scrim("start-queue-snooze-scrim", theme);
     let layer = col()
         .key("start-queue-snooze-layer")
         .absolute(0.0, 0.0)
@@ -2371,7 +2365,11 @@ pub fn mount_snooze_question(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays
         .h_full()
         .pt(88.0)
         .items_center()
-        .child(snooze_question(pending, theme, kit));
+        .child(crate::dialog_ui::modal(
+            snooze_question(pending, theme, kit),
+            QUEUE_SNOOZE_KEY,
+            AppState::cancel_review_queue_snooze,
+        ));
     overlays.push(scrim);
     overlays.push(layer);
 }
@@ -2414,7 +2412,6 @@ fn snooze_question(pending: &PendingSnooze, theme: &GuiTheme, kit: &Kit) -> El {
         .radius(9.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
-        .on_press(|_: &mut AppState| {})
         .child(
             text(format!("Snooze {}", one_line(&pending.key.label())))
                 .font(theme.ui_semibold(kit))
