@@ -29485,3 +29485,56 @@ fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
         assert!((case.is_open)(&rt.state), "{name}: ⌘,");
     }
 }
+
+#[test]
+fn an_item_of_a_menu_drawn_before_a_dialog_opened_does_nothing_behind_it() {
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    // The menu as it was before the dialog opened, with its items still enabled: the platform
+    // can run one in the frame the dialog opens.
+    let items = crate::repository_ui::menu_items(&rt.state.file_menu());
+    rt.update(|s, _| s.open_theme_picker(true));
+    frames(&mut rt);
+    assert!(rt.state.theme_picker_open);
+    for item in &items {
+        if let Some(action) = item.action() {
+            rt.update(|s, tx| action.call(s, tx));
+        }
+    }
+    frames(&mut rt);
+    assert!(rt.file_dialog().is_none(), "Open Repository");
+    assert!(!rt.state.about_open, "About");
+    assert!(rt.state.workspace.is_some(), "Close Repository");
+    assert!(rt.state.theme_picker_open, "an item closed the dialog");
+}
+
+#[test]
+fn the_worktree_switchers_letters_leave_chords_alone() {
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let setup = SCENES
+        .iter()
+        .find(|(scene, _)| *scene == "worktrees")
+        .expect("the worktrees scene")
+        .1;
+    rt.update(|s, _| setup(s));
+    settle(&mut rt);
+    let selected = rt.state.worktree_ui.selected;
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    for mods in [command(), ctrl] {
+        window_key(&mut rt, Key::Text("j".into()), mods);
+    }
+    assert_eq!(
+        rt.state.worktree_ui.selected, selected,
+        "a chord moved the cursor"
+    );
+    assert!(rt.state.worktree_ui.open);
+    // The plain letter still moves it.
+    window_key(&mut rt, Key::Text("j".into()), plain());
+    assert_ne!(rt.state.worktree_ui.selected, selected);
+}

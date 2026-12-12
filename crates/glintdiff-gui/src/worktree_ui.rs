@@ -266,7 +266,7 @@ pub(crate) fn worktree_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool 
             move_cursor(s, -1, tx);
             true
         }
-        Key::Text(t) => match t.as_str() {
+        Key::Text(t) if !e.mods.cmd && !e.mods.ctrl => match t.as_str() {
             "j" => {
                 move_cursor(s, 1, tx);
                 true

@@ -1061,7 +1061,9 @@ pub const SETTINGS_KEY_LABEL: &str = if cfg!(target_os = "macos") {
 /// item that cannot act is disabled, and every item while a dialog is open.
 pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
     let mut open = MenuItem::new("Open Repository…", |s: &mut AppState, _| {
-        s.choose_repository();
+        if !s.dialog_open() {
+            s.choose_repository();
+        }
     })
     .id("file-open-repository")
     .menu("File")
@@ -1078,7 +1080,9 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
         .map(|(index, (path, label))| {
             let path = path.clone();
             MenuItem::with_action(label.clone(), move |s: &mut AppState, _: &mut Tx| {
-                s.open_recent(&path);
+                if !s.dialog_open() {
+                    s.open_recent(&path);
+                }
             })
             .id(format!("file-open-recent-{index}"))
         })
@@ -1087,19 +1091,27 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
         recent.push(MenuItem::separator());
     }
     recent.push(
-        MenuItem::new("Clear Recent", |s: &mut AppState, _| s.clear_recents())
-            .id("file-clear-recent")
-            .enabled(menu.has_recent()),
+        MenuItem::new("Clear Recent", |s: &mut AppState, _| {
+            if !s.dialog_open() {
+                s.clear_recents();
+            }
+        })
+        .id("file-clear-recent")
+        .enabled(menu.has_recent()),
     );
 
     vec![
         MenuItem::about("About GlintDiff", |s: &mut AppState, _| {
-            s.open_about_modal();
+            if !s.dialog_open() {
+                s.open_about_modal();
+            }
         })
         .enabled(!menu.dialog_open),
         open,
         MenuItem::new("Open Pull Request…", |s: &mut AppState, _| {
-            s.open_pull_request_prompt();
+            if !s.dialog_open() {
+                s.open_pull_request_prompt();
+            }
         })
         .id("file-open-pull-request")
         .menu("File")
@@ -1110,7 +1122,9 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
             .enabled(menu.has_recent()),
         MenuItem::separator().menu("File"),
         MenuItem::new("Close Repository", |s: &mut AppState, _| {
-            s.close_repository();
+            if !s.dialog_open() {
+                s.close_repository();
+            }
         })
         .id("file-close-repository")
         .menu("File")
