@@ -13,7 +13,7 @@ use glintdiff_core::assistant_setup::{self, AssistantField};
 use glintdiff_core::config::{
     ANIMATION_SPEED_PRESETS, AnimationConfig, AnimationMode, AppConfig, MAX_ANIMATION_SPEED_SCALE,
     MAX_CONTEXT_LINES, MAX_SIDE_BY_SIDE_MIN_COLS, MIN_ANIMATION_SPEED_SCALE, MIN_CONTEXT_LINES,
-    MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus, ValidationIssue, blocks_settings_save,
+    MIN_SIDE_BY_SIDE_MIN_COLS, Renderer, SecretStatus, ValidationIssue, blocks_settings_save,
 };
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::preview::{PreviewClass, PreviewMode};
@@ -315,6 +315,11 @@ fn queue_refresh_step(minutes: u32) -> usize {
         .min_by_key(|(_, step)| step.abs_diff(minutes))
         .map_or(0, |(index, _)| index)
 }
+
+const RENDERER_KEYWORDS: &str = "appearance window renderer rendering draw drawing gpu cpu graphics \
+     driver software metal vulkan direct3d virtual machine remote desktop automatic";
+/// What the Renderer row says under its title.
+pub(crate) const RENDERER_DESCRIPTION: &str = "Takes effect the next time GlintDiff starts.";
 
 const TERMINAL_MOUSE_KEYWORDS: &str =
     "workspace terminal tui mouse click scroll wheel select text capture";
@@ -630,6 +635,7 @@ fn section_match_count(
                     (SettingId::InspectorOpen, INSPECTOR_KEYWORDS),
                     (SettingId::RememberRecent, RECENT_KEYWORDS),
                     (SettingId::TerminalMouse, TERMINAL_MOUSE_KEYWORDS),
+                    (SettingId::Renderer, RENDERER_KEYWORDS),
                     (SettingId::ReviewQueueEnabled, QUEUE_KEYWORDS),
                     (SettingId::ReviewQueueRefresh, QUEUE_REFRESH_KEYWORDS),
                     (SettingId::Theme, THEME_KEYWORDS),
@@ -1149,6 +1155,7 @@ fn append_appearance_groups(
     let show_inspector = marks.shows(SettingId::InspectorOpen, query, INSPECTOR_KEYWORDS);
     let show_recent = marks.shows(SettingId::RememberRecent, query, RECENT_KEYWORDS);
     let show_mouse = marks.shows(SettingId::TerminalMouse, query, TERMINAL_MOUSE_KEYWORDS);
+    let show_renderer = marks.shows(SettingId::Renderer, query, RENDERER_KEYWORDS);
     let show_queue = marks.shows(SettingId::ReviewQueueEnabled, query, QUEUE_KEYWORDS);
     let show_queue_refresh =
         marks.shows(SettingId::ReviewQueueRefresh, query, QUEUE_REFRESH_KEYWORDS);
@@ -1229,6 +1236,16 @@ fn append_appearance_groups(
     }
     if !workspace_rows.is_empty() {
         theme_window_groups.push(settings_group("Workspace", workspace_rows, theme, kit));
+    }
+    if show_renderer {
+        let row = marks.wrap(
+            SettingId::Renderer,
+            "settings-renderer",
+            theme,
+            kit,
+            renderer_row(s, theme, kit),
+        );
+        theme_window_groups.push(settings_group("Drawing", vec![row], theme, kit));
     }
 
     let mut queue_rows = Vec::new();
@@ -1446,6 +1463,80 @@ fn append_appearance_groups(
     );
 
     body
+}
+
+/// The notes under the Renderer row, each with whether it is a problem: a value of
+/// `[ui] renderer` this version does not know, and what comes before the setting in this run
+/// when the switch or Rune's variable does.
+pub(crate) fn renderer_notes(s: &AppState) -> Vec<(String, bool)> {
+    let mut notes = Vec::new();
+    let written = s.settings.draft.ui.renderer.trim();
+    if Renderer::parse(written).is_none() {
+        notes.push((
+            format!(
+                "config.toml has renderer = \"{written}\", which is not one of these: the window \
+             draws as with Automatic."
+            ),
+            true,
+        ));
+    }
+    if let Some(note) = s
+        .renderer
+        .as_ref()
+        .and_then(|choice| choice.override_note())
+    {
+        notes.push((note, false));
+    }
+    notes
+}
+
+fn renderer_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let chosen = Renderer::parse(&s.settings.draft.ui.renderer);
+    let labels: Vec<&str> = Renderer::ALL.iter().map(|r| r.label()).collect();
+    let seg = SegmentedControl::new(
+        &labels,
+        chosen.and_then(|c| Renderer::ALL.iter().position(|r| *r == c)),
+    )
+    .label("Renderer")
+    .fit()
+    .on_pick(|st: &mut AppState, idx, _tx: &mut Tx| {
+        if let Some(renderer) = Renderer::ALL.get(idx) {
+            st.settings.draft.ui.renderer = renderer.key().to_string();
+            st.revalidate_settings();
+        }
+    })
+    .build(kit)
+    .key("settings-renderer-choice");
+    let row = setting_row(
+        "settings-renderer",
+        "Renderer",
+        RENDERER_DESCRIPTION,
+        seg,
+        theme,
+        kit,
+    );
+    let notes = renderer_notes(s);
+    if notes.is_empty() {
+        return row;
+    }
+    let mut column = col().w_full().child(row);
+    for (index, (note, problem)) in notes.into_iter().enumerate() {
+        column = column.child(
+            text(note)
+                .key(format!("settings-renderer-note-{index}"))
+                .wrap()
+                .w_full()
+                .px(14.0)
+                .pb(10.0)
+                .font(theme.small(kit))
+                .color(if problem {
+                    theme.warn
+                } else {
+                    theme.ink_secondary
+                }),
+        );
+    }
+    column
 }
 
 fn animations_groups(

@@ -229,12 +229,13 @@ impl SettingsOverlayState {
         draft.diff.soft_wrap = model.soft_wrap;
 
         // The draft carries session state (a `--theme` flag, view toggles), so rows where it
-        // differs from the saved config start out as session overrides. `[ui.animations]` is the
-        // desktop app's and has no rows here, so the tracker ignores and preserves it.
+        // differs from the saved config start out as session overrides. `[ui.animations]` and
+        // `[ui] renderer` are the desktop app's and have no rows here, so the tracker ignores
+        // and preserves them.
         let tracker = Arc::new(ChangeTracker::with_scope(
             &model.config,
             &draft,
-            Scope::WithoutAnimations,
+            Scope::Terminal,
         ));
         let mut st = Self {
             tracker,

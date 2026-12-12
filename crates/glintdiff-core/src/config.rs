@@ -291,9 +291,11 @@ fn is_review_queue_field(field: &str) -> bool {
 /// reported at start and never blocks saving the other settings: a view that `config.toml`
 /// holds and that does not parse is left as it is until it is corrected, in Settings or in the
 /// file, and the views form never writes a view with a problem
-/// ([`crate::review_queue::view_settings`]).
+/// ([`crate::review_queue::view_settings`]). An unknown `[ui] renderer` does not block either:
+/// the terminal app has no row to correct it in, and the desktop app reports it at start and
+/// draws as with `auto` ([`renderer_startup_warning`]).
 pub fn blocks_settings_save(issue: &ValidationIssue) -> bool {
-    !is_review_queue_field(&issue.field)
+    !is_review_queue_field(&issue.field) && issue.field != "ui.renderer"
 }
 
 /// The problems in `[review_queue]` as a start reports them, one sentence each.
@@ -376,6 +378,71 @@ impl AnimationMode {
             Self::Off => Self::On,
         }
     }
+}
+
+/// How the desktop app draws its window (`[ui] renderer`). The terminal app has nothing to
+/// choose and never reads it.
+///
+/// The choice is made when the window opens; a change takes effect at the next start. The
+/// value is kept in [`UiConfig::renderer`] as it is written, so that a value this version does
+/// not know is reported (`renderer_startup_warning`) instead of stopping the settings from
+/// being read, and drawn as [`Renderer::Auto`] meanwhile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Renderer {
+    /// The GPU where there is a usable one, the CPU where there is not.
+    #[default]
+    Auto,
+    /// The GPU, also a software one, as soon as it is ready; the CPU only while there is none.
+    Gpu,
+    /// The CPU.
+    Cpu,
+}
+
+impl Renderer {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Gpu, Self::Cpu];
+
+    /// The word `config.toml` and `--renderer` use.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    /// What Settings calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Gpu => "GPU",
+            Self::Cpu => "CPU",
+        }
+    }
+
+    /// Reads a value of `[ui] renderer` or `--renderer`: one of [`Self::key`], in any case and
+    /// with spaces around it.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|renderer| renderer.key().eq_ignore_ascii_case(value))
+    }
+}
+
+fn is_auto_renderer(value: &str) -> bool {
+    Renderer::parse(value) == Some(Renderer::Auto)
+}
+
+fn default_renderer() -> String {
+    Renderer::Auto.key().to_string()
+}
+
+/// What a start says about a `[ui] renderer` it does not know, in one sentence, and `None`
+/// when it knows it.
+pub fn renderer_startup_warning(config: &AppConfig) -> Option<String> {
+    config.ui.renderer_issue().map(|message| {
+        format!("{message}: the window draws as with \"auto\". Edit [ui] renderer in config.toml or pick one in Settings.")
+    })
 }
 
 /// Animation & motion preferences (`[ui.animations]`) of the desktop app; the terminal app
@@ -748,6 +815,28 @@ pub struct UiConfig {
     pub animations: AnimationConfig,
     /// Desktop font preferences (`[ui.fonts]`).
     pub fonts: FontConfig,
+    /// How the desktop app draws (`"auto"`, `"gpu"` or `"cpu"`), as written: see
+    /// [`Renderer`] and [`UiConfig::renderer`].
+    #[serde(default = "default_renderer", skip_serializing_if = "is_auto_renderer")]
+    pub renderer: String,
+}
+
+impl UiConfig {
+    /// The renderer `[ui] renderer` chooses; a value this version does not know is
+    /// [`Renderer::Auto`].
+    pub fn renderer(&self) -> Renderer {
+        Renderer::parse(&self.renderer).unwrap_or_default()
+    }
+
+    /// Why `[ui] renderer` cannot be used, when it cannot.
+    fn renderer_issue(&self) -> Option<String> {
+        Renderer::parse(&self.renderer).is_none().then(|| {
+            format!(
+                "unknown renderer '{}' (use 'auto', 'gpu' or 'cpu')",
+                self.renderer.trim()
+            )
+        })
+    }
 }
 
 impl Default for UiConfig {
@@ -760,6 +849,7 @@ impl Default for UiConfig {
             theme_overrides: None,
             animations: AnimationConfig::default(),
             fonts: FontConfig::default(),
+            renderer: default_renderer(),
         }
     }
 }
@@ -1434,6 +1524,11 @@ impl AppConfig {
                     "must be between {MIN_ANIMATION_SPEED_SCALE:.1} and {MAX_ANIMATION_SPEED_SCALE:.1}"
                 ),
             ));
+        }
+
+        // Renderer
+        if let Some(message) = self.ui.renderer_issue() {
+            issues.push(ValidationIssue::new("ui.renderer", message));
         }
 
         // Fonts
@@ -2180,6 +2275,57 @@ fn read_macos_keychain(_spec: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_renderer_is_automatic_unless_config_toml_names_another() {
+        let absent: AppConfig = toml::from_str("[ui]\ntheme = \"light\"\n").unwrap();
+        assert_eq!(absent.ui.renderer(), Renderer::Auto);
+        assert_eq!(AppConfig::default().ui.renderer(), Renderer::Auto);
+        for (written, renderer) in [
+            ("auto", Renderer::Auto),
+            ("gpu", Renderer::Gpu),
+            ("cpu", Renderer::Cpu),
+            (" CPU ", Renderer::Cpu),
+        ] {
+            let cfg: AppConfig =
+                toml::from_str(&format!("[ui]\nrenderer = \"{written}\"\n")).unwrap();
+            assert_eq!(cfg.ui.renderer(), renderer, "{written:?}");
+            assert!(renderer_startup_warning(&cfg).is_none(), "{written:?}");
+            assert!(cfg.validate(None).is_empty(), "{written:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_renderer_is_reported_and_drawn_as_auto_without_failing_the_file() {
+        let cfg: AppConfig =
+            toml::from_str("[ui]\ntheme = \"light\"\nrenderer = \"vulkan\"\n").unwrap();
+        // The rest of the file is read as written.
+        assert_eq!(cfg.ui.theme, "light");
+        assert_eq!(cfg.ui.renderer(), Renderer::Auto);
+        let warning = renderer_startup_warning(&cfg).expect("a warning");
+        assert!(warning.contains("'vulkan'"), "{warning}");
+        assert!(warning.contains("[ui] renderer"), "{warning}");
+        let issues = cfg.validate(None);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].field, "ui.renderer");
+        // Neither Settings dialog is kept from saving the other settings by it.
+        assert!(!blocks_settings_save(&issues[0]));
+        // A save keeps what was written until someone picks a renderer.
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert!(saved.contains("renderer = \"vulkan\""), "{saved}");
+    }
+
+    #[test]
+    fn automatic_is_not_written_and_a_choice_is() {
+        let saved = toml::to_string_pretty(&AppConfig::default()).unwrap();
+        assert!(!saved.contains("renderer"), "{saved}");
+        let mut cfg = AppConfig::default();
+        cfg.ui.renderer = Renderer::Cpu.key().to_string();
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert!(saved.contains("renderer = \"cpu\""), "{saved}");
+        let back: AppConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(back.ui.renderer(), Renderer::Cpu);
+    }
 
     #[test]
     fn parses_toml_config_with_mcp_servers() {

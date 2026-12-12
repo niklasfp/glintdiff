@@ -1,7 +1,7 @@
 //! The `glintdiff-gui` command line.
 //!
 //! Three kinds of argument arrive on it: the switches shared with `glintdiff` (defined once in
-//! `glintdiff_core::cli_args`), the GUI's own `--mcp`, and Rune's flags (`--snap`, `--scene`,
+//! `glintdiff_core::cli_args`), the GUI's own `--mcp` and `--renderer`, and Rune's flags (`--snap`, `--scene`,
 //! `--size`, ...), which this app does not define and hands to Rune untouched.
 
 use std::ffi::OsString;
@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 
 use clap::{Command, CommandFactory, Parser};
 use glintdiff_core::cli_args::{self, ReviewArgs, ReviewSelection};
+use glintdiff_core::config::Renderer;
 
 static VERSION: LazyLock<String> = LazyLock::new(glintdiff_core::app_version_with_sha);
 
@@ -36,6 +37,19 @@ pub struct GuiCli {
     /// Serve the review tools over stdio (MCP) instead of opening a window.
     #[arg(long)]
     pub mcp: bool,
+
+    /// How the window draws for this run, before the `[ui] renderer` setting: auto (the
+    /// default), gpu or cpu. RUNE_CPU_FIRST, when set, comes before both.
+    #[arg(long, value_name = "RENDERER", value_parser = parse_renderer)]
+    pub renderer: Option<Renderer>,
+}
+
+/// Reads `--renderer`'s value, with the choices in the message when it is none of them.
+fn parse_renderer(value: &str) -> Result<Renderer, String> {
+    Renderer::parse(value).ok_or_else(|| {
+        let choices: Vec<&str> = Renderer::ALL.iter().map(|r| r.key()).collect();
+        format!("expected one of: {}", choices.join(", "))
+    })
 }
 
 /// A parsed `glintdiff-gui` command line.
@@ -45,6 +59,8 @@ pub struct Invocation {
     pub selection: ReviewSelection,
     /// `--mcp`: serve the review tools over stdio and never open a window.
     pub mcp: bool,
+    /// `--renderer`: how the window draws for this run.
+    pub renderer: Option<Renderer>,
     /// Everything this app does not define, in order, for Rune.
     pub rune_args: Vec<String>,
 }
@@ -66,9 +82,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, cla
             "'--view <VIEW>' cannot be used with '--mcp': the MCP server is not an app view",
         ));
     }
+    if cli.mcp && cli.renderer.is_some() {
+        return Err(GuiCli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "'--renderer <RENDERER>' cannot be used with '--mcp': the MCP server opens no window",
+        ));
+    }
     Ok(Invocation {
         selection,
         mcp: cli.mcp,
+        renderer: cli.renderer,
         rune_args,
     })
 }
@@ -222,6 +245,34 @@ mod tests {
         );
         assert_eq!(invocation.selection.repo, Some(PathBuf::from("/work/repo")));
         assert!(!invocation.mcp);
+    }
+
+    #[test]
+    fn renderer_is_a_gui_switch_and_not_passed_to_rune() {
+        assert_eq!(parse_strs(&[]).unwrap().renderer, None);
+        for (args, expected) in [
+            (&["--renderer", "cpu"][..], Renderer::Cpu),
+            (&["--renderer=gpu"][..], Renderer::Gpu),
+            (
+                &["--snap", "/tmp/out.png", "--renderer", "AUTO"][..],
+                Renderer::Auto,
+            ),
+        ] {
+            let invocation = parse_strs(args).unwrap();
+            assert_eq!(invocation.renderer, Some(expected), "{args:?}");
+            assert!(
+                invocation
+                    .rune_args
+                    .iter()
+                    .all(|arg| !arg.contains("renderer")),
+                "{args:?}"
+            );
+        }
+        let err = parse_strs(&["--renderer", "vulkan"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("auto, gpu, cpu"), "{err}");
+        let err = parse_strs(&["--mcp", "--renderer", "cpu"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub mod panel_toggle;
 pub mod preview;
 pub mod pull_request_ui;
 pub mod queue_page_ui;
+pub mod renderer;
 pub mod repository_ui;
 pub mod review_queue_ui;
 pub mod rows;
@@ -58,7 +59,8 @@ use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::comment_location;
 use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::{
-    AnimationConfig, AppConfig, blocks_settings_save, review_queue_startup_warnings,
+    AnimationConfig, AppConfig, blocks_settings_save, renderer_startup_warning,
+    review_queue_startup_warnings,
 };
 use glintdiff_core::config_paths::{self, ConfigPaths};
 use glintdiff_core::description::Description;
@@ -727,6 +729,9 @@ pub struct AppState {
     /// startup, after the login shell's environment was taken on; nothing is known in a state
     /// built without one (`ConfigPaths::default()`).
     pub config_paths: ConfigPaths,
+    /// How this run's window draws and why, which Settings compares with `[ui] renderer`.
+    /// `None` in a headless render and in tests, which make no choice.
+    pub renderer: Option<renderer::RendererChoice>,
     pub theme_spec: String,
     pub theme_picker_open: bool,
     pub theme_picker_saved_spec: Option<String>,
@@ -942,7 +947,8 @@ impl AppState {
                 review_queue_startup_warnings(&app_config)
                     .into_iter()
                     .next()
-            });
+            })
+            .or_else(|| renderer_startup_warning(&app_config));
         let opening_view = config.view;
         let views = WorkspaceViews::opening_in(opening_view);
 
@@ -1061,6 +1067,7 @@ impl AppState {
             peek_highlights: Vec::new(),
             theme_registry,
             config_paths: ConfigPaths::default(),
+            renderer: None,
             theme_spec: initial_res.requested,
             theme_picker_open: false,
             theme_picker_saved_spec: None,
@@ -1178,6 +1185,13 @@ impl AppState {
         if notice.is_some() {
             self.status_message = notice;
         }
+        self
+    }
+
+    /// For a window: how it was opened to draw, so Settings can say when the setting is not
+    /// what this run draws with.
+    pub fn with_renderer(mut self, choice: renderer::RendererChoice) -> Self {
+        self.renderer = Some(choice);
         self
     }
 
@@ -6076,6 +6090,19 @@ pub const SCENES: &[SceneDef] = &[
     ("settings", |s| {
         s.open_settings();
         s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
+    }),
+    ("settings-renderer", |s| {
+        // Settings → Appearance at the Renderer row: CPU picked and not yet saved, in a run
+        // started with `--renderer gpu`, which comes before the setting.
+        s.open_settings();
+        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
+        s.renderer = Some(renderer::RendererChoice::resolve(
+            None,
+            Some(glintdiff_core::config::Renderer::Gpu),
+            glintdiff_core::config::Renderer::Auto,
+        ));
+        s.settings.draft.ui.renderer = glintdiff_core::config::Renderer::Cpu.key().to_string();
+        s.pending_scroll_key = Some("settings-renderer".to_string());
     }),
     ("assistant", |s| {
         // A canned exchange so the tab can be inspected without calling a model.

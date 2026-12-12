@@ -95,6 +95,7 @@ theme = "dark"
 inspector_open = false              # whether the side panel (`i`) is open at start
 remember_recent_repositories = true # remember opened repositories: start page, Open Recent, the Review Queue's clones
 terminal_mouse = true               # terminal UI: clicks and the wheel; false leaves the mouse to the terminal
+renderer = "auto"                   # desktop app only: how the window draws, "auto", "gpu" or "cpu"; read at start
 
 # Optional inline overrides applied on top of the active theme:
 # [ui.theme_overrides.chrome]
@@ -306,6 +307,31 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 
 `[ui] terminal_mouse` (on by default) lets `glintdiff` take the mouse: a click focuses a pane, shows a side panel tab, selects a file, a line or a row, and the wheel scrolls the pane under the pointer ([Keybindings](keybindings.md#the-mouse-in-the-terminal-ui) has the details). Turn it off under **Settings → Appearance & UI → Mouse** in either app, or with `terminal_mouse = false`, to leave the mouse to the terminal, so a plain drag selects text. A change saved in Settings applies at once. The terminal gets the mouse back when `glintdiff` quits, when it crashes, and while `e` has an editor open. The desktop app does not read the setting.
 
+## How the desktop app draws
+
+`[ui] renderer` chooses how `glintdiff-gui` draws its window. It is a desktop app setting: the terminal app has nothing to choose, ignores the key, and shows no row for it, and its **Reset Section** and **Reset to Defaults** leave it as it is.
+
+| Value | What the window does |
+| --- | --- |
+| `"auto"` (default) | As before this setting existed: the GPU where there is a usable one. On Windows and Linux the window shows its first frame drawn by the CPU and hands over to the GPU once it is ready; where the only GPU is a software one (Windows WARP, Mesa llvmpipe or lavapipe) it stays on the CPU until a frame needs the GPU. A Mac with a Metal device draws on the GPU from the start, and one without (a virtual machine without GPU passthrough) on the CPU |
+| `"gpu"` | The GPU, including a software one, as soon as it is ready. Where there is no GPU at all the window still opens, drawn by the CPU. A Mac with a Metal device draws as with `"auto"` |
+| `"cpu"` | The CPU: no GPU is started for the app's views. Useful when a graphics driver misbehaves, in virtual machines and remote sessions without a usable GPU, and to keep memory use down |
+
+Pick it under **Settings → Appearance & UI → Drawing → Renderer**. The choice is made when the window opens, so a change takes effect the next time GlintDiff starts.
+
+Two things come before the setting, in this order, and Settings says so under the row when one of them does:
+
+1. The environment variable `RUNE_CPU_FIRST`, read by Rune, the toolkit the desktop app is built with: `only` draws on the CPU, `gpu` (or `prefer-gpu`) and `auto` as above, and `off` (or `0`) opens directly on the GPU and does not fall back to the CPU when there is none. Any other value is ignored.
+2. `glintdiff-gui --renderer <auto|gpu|cpu>` ([Command line](cli.md#switches)), for one run: the way in when the window does not draw at all.
+
+What CPU drawing leaves out:
+
+- Purely decorative effects (a blur, a turned layer) are drawn without the effect. The desktop app's own views use none of them.
+- On Windows and Linux a frame that needs content only a GPU can draw (a custom shader, for example) still starts the GPU, so `"cpu"` is a strong preference there rather than a guarantee. On macOS it stays on the CPU, and such a frame is not drawn. None of the desktop app's views needs it.
+- A headless render (`--snap`) is drawn as it always was, whatever the setting says.
+
+A value the app does not know, such as `renderer = "vulkan"`, does not stop it from starting: the window draws as with `"auto"`, the status bar says so at start, and the Settings row names the value until another one is picked. It does not keep other settings from being saved.
+
 ## Crash reports
 
 When the terminal UI or the desktop app panics, it writes a crash report into `crashes/` next to `recent.json` in the same state folder (`$XDG_STATE_HOME/glintdiff/crashes/` or `~/.local/state/glintdiff/crashes/` on macOS and Linux, `%LOCALAPPDATA%\glintdiff\crashes\` on Windows). `GLINTDIFF_CONFIG` does not move it. The folder and each report are readable by their owner only on Unix, a report is at most 64 KiB, and only the 10 newest are kept. A report that was seen is renamed to end in `.read.txt` and is not offered again. When no state folder can be found (no home folder), no report is written. There is no setting: nothing is ever sent, and deleting the folder is always safe. What a report holds is in [Features](features.md#crash-reports).
@@ -383,6 +409,7 @@ settings name the environment variable or Keychain entry that holds each one.
 | `XDG_CONFIG_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for configuration, when it is an absolute path (default `~/.config`) |
 | `XDG_STATE_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for state (`recent.json`, `review_queue.json`, `review_queue_snoozed.json`, `crashes/`), when it is an absolute path (default `~/.local/state`) |
 | `GLINTDIFF_IMAGE_PROTOCOL` | Choose the terminal graphics protocol for image previews, or `none`: see [Images in the terminal](features.md#images-in-the-terminal) |
+| `RUNE_CPU_FIRST` | Desktop app: how the window draws, before `--renderer` and `[ui] renderer`: see [How the desktop app draws](#how-the-desktop-app-draws) |
 | `GLINTDIFF_LOGIN_ENV` | `0` stops the desktop app from asking the login shell for its environment: see [Shell environment](install.md#shell-environment) |
 | `VISUAL`, `EDITOR` | The editor `e` opens the focused file in when `[editor] command` is not set: `$VISUAL`, then `$EDITOR`, then `vi` |
 | `TMPDIR` (`TMP` on Windows) | Where the assistant's agents and the providers' stdio MCP servers get their private directories: see [Where a stdio server runs](#where-a-stdio-server-runs) |
