@@ -2808,7 +2808,8 @@ async fn session_turn(
             .await?
             .map_err(|detail| {
                 Failure::Session(format!(
-                    "Code Mode runs {} in {what}, in which it asks before every change, and {detail}",
+                    "Code Mode runs {} in {what}, in which it asks before every change, and \
+                     {detail}, so the question was not sent",
                     agent.name()
                 ))
             })?;
@@ -11832,6 +11833,10 @@ done
                     agent.name(),
                     CodeModeSession::of(agent).unwrap().label
                 )),
+                "{program}: {message}"
+            );
+            assert!(
+                message.contains("so the question was not sent"),
                 "{program}: {message}"
             );
             assert!(
