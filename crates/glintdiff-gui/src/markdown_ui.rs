@@ -82,27 +82,31 @@ pub fn render(
     look: &Look<'_>,
     theme: &GuiTheme,
     kit: &Kit,
-    component: impl Fn(&str) -> Markdown,
+    component: impl Fn(usize, &str) -> Markdown,
 ) -> El {
-    let draw = |markdown: &str| component(markdown).style(look.style.clone()).build(kit);
+    let draw = |segment: usize, markdown: &str| {
+        component(segment, markdown)
+            .style(look.style.clone())
+            .build(kit)
+    };
     if document.segments.is_empty() {
-        return draw(source);
+        return draw(0, source);
     }
     if let [MdSegment::Markdown(only)] = document.segments.as_slice() {
-        return draw(only);
+        return draw(0, only);
     }
     let mut page = col().w_full().min_w(0.0);
     for (index, segment) in document.segments.iter().enumerate() {
         // Each piece is a component of its own, which numbers its blocks from the start:
         // the key keeps the blocks of one piece apart from those of the next.
         let piece = match segment {
-            MdSegment::Markdown(markdown) => draw(markdown)
+            MdSegment::Markdown(markdown) => draw(index, markdown)
                 .selection_group(false)
                 .key(format!("md-piece-{index}")),
             MdSegment::Alert { kind, body } => callout(
                 index,
                 *kind,
-                draw(body).selection_group(false),
+                draw(index, body).selection_group(false),
                 look,
                 theme,
                 kit,

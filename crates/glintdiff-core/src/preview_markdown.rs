@@ -31,7 +31,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
 use crate::description::{escape_markdown, image_placeholder};
 use crate::markdown::{file_options, has_scheme};
@@ -54,6 +54,47 @@ pub struct PreparedPreview {
 pub fn is_remote_source(src: &str) -> bool {
     let src = src.trim();
     src.starts_with("//") || has_scheme(src)
+}
+
+/// Normalises a Mermaid fence body the way the desktop app's Markdown component keys it:
+/// without trailing line endings.
+pub fn normalize_mermaid_source(src: &str) -> &str {
+    src.trim_end_matches(['\n', '\r'])
+}
+
+/// Extracts every fenced ```` ```mermaid ```` block from `body` in document order, including blocks
+/// inside quotes, alerts and lists, normalised with [`normalize_mermaid_source`].
+///
+/// The language check matches the desktop app's Markdown component: the first word of the fence
+/// info string (up to whitespace or `,`), ASCII case-insensitive `"mermaid"`.
+pub fn mermaid_blocks(body: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current: Option<String> = None;
+    for event in Parser::new_ext(body, file_options()) {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let lang = info
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .next()
+                    .unwrap_or("");
+                if lang.eq_ignore_ascii_case("mermaid") {
+                    current = Some(String::new());
+                }
+            }
+            Event::Text(text) if current.is_some() => {
+                if let Some(buf) = current.as_mut() {
+                    buf.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(buf) = current.take() {
+                    blocks.push(normalize_mermaid_source(&buf).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
 }
 
 /// Prepares `body`, the Markdown of a previewed file after its front matter. `is_repo_image`
@@ -807,5 +848,20 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(out.inline_images.len(), 1, "one picture for one source");
         assert!(out.markdown.contains(":glintdiffimg0:"), "{}", out.markdown);
+    }
+
+    #[test]
+    fn extracts_mermaid_blocks_and_preserves_them_during_prepare() {
+        let body = "# Arch\n\n```mermaid\nflowchart LR\n  A[Start<br>here] --> B[Done]\n```\n\n> ```MERMAID,title=seq\n> sequenceDiagram\n>   Alice->>Bob: https://example.com\n> ```\n\n```rust\nfn main() {}\n```\n\n    flowchart LR\n      Indented --> Ignored\n";
+        let out = prepared(body);
+        assert_eq!(out.markdown, body);
+        let blocks = mermaid_blocks(&out.markdown);
+        assert_eq!(
+            blocks,
+            vec![
+                "flowchart LR\n  A[Start<br>here] --> B[Done]".to_string(),
+                "sequenceDiagram\n  Alice->>Bob: https://example.com".to_string(),
+            ]
+        );
     }
 }

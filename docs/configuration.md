@@ -83,7 +83,7 @@ side_by_side_min_cols = 120
 [diff.preview]
 image = "preview"
 svg = "source"       # rendered in glintdiff-gui only
-markdown = "source"  # a changed Markdown file always opens as its text diff
+markdown = "source"  # a changed Markdown file always opens as its text diff; also applies to .mmd / .mermaid files (rendered in glintdiff-gui only)
 
 [ui]
 # Built-in presets: "auto", "dark", "black" (Glint Dark on pure black), "light",

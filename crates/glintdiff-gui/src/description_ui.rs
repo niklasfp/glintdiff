@@ -141,24 +141,29 @@ fn render_prepared(
                 style: &style,
                 body: font,
             };
-            let document = markdown_ui::render(markdown, document, &look, theme, kit, |markdown| {
-                Markdown::new(markdown)
-                    .tasks_read_only()
-                    .selectable(true)
-                    // Every link is written out by the time the text gets here: the
-                    // component is not left to find more.
-                    .autolink(false)
-                    // The card is narrow: a long address or path breaks rather than
-                    // widening it.
-                    .wrap_anywhere(true)
-                    // The text of a link is the author's; where it goes is shown on
-                    // hover.
-                    .link_help(|url| Some(url.to_string()))
-                    .on_link_tx(|st: &mut AppState, url, tx: &mut Tx| st.open_link(url, tx))
-                    .on_link_hover(|st: &mut AppState, url, rect, tx: &mut Tx| {
-                        st.hover_link(url, rect, tx)
-                    })
-            });
+            let document =
+                markdown_ui::render(markdown, document, &look, theme, kit, |_, markdown| {
+                    Markdown::new(markdown)
+                        .tasks_read_only()
+                        .selectable(true)
+                        // Mermaid diagrams are prepared on load for file previews only; keep
+                        // fences in untrusted descriptions and comments as code blocks so nothing
+                        // parses a diagram in a frame here.
+                        .diagram_renderer(|_, _| None)
+                        // Every link is written out by the time the text gets here: the
+                        // component is not left to find more.
+                        .autolink(false)
+                        // The card is narrow: a long address or path breaks rather than
+                        // widening it.
+                        .wrap_anywhere(true)
+                        // The text of a link is the author's; where it goes is shown on
+                        // hover.
+                        .link_help(|url| Some(url.to_string()))
+                        .on_link_tx(|st: &mut AppState, url, tx: &mut Tx| st.open_link(url, tx))
+                        .on_link_hover(|st: &mut AppState, url, rect, tx: &mut Tx| {
+                            st.hover_link(url, rect, tx)
+                        })
+                });
             Some(
                 col()
                     .key(key.to_string())

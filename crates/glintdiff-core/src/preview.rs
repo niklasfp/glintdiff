@@ -27,6 +27,17 @@ pub const MAX_IMAGE_PIXELS: u64 = 24_000_000;
 /// Largest Markdown file rendered as a preview (1 MiB).
 pub const MAX_MARKDOWN_PREVIEW_BYTES: usize = 1024 * 1024;
 
+/// Largest Mermaid diagram source rendered as a diagram, whether a standalone `.mmd` / `.mermaid`
+/// file or a fenced ```` ```mermaid ```` block in Markdown (64 KiB).
+pub const MAX_MERMAID_SOURCE_BYTES: usize = 64 * 1024;
+
+/// Most parsed items (nodes, edges, participants, subgraphs) a rendered Mermaid diagram may hold.
+pub const MAX_MERMAID_ITEMS: usize = 400;
+
+/// Most Mermaid diagrams rendered in one Markdown document. Fences beyond this show their source
+/// with a note.
+pub const MAX_MERMAID_DIAGRAMS_PER_DOC: usize = 32;
+
 /// Memory the image decoder may allocate for one image, intermediate buffers included.
 const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -105,6 +116,9 @@ pub enum PreviewKind {
     /// An SVG drawing: text, so it has a useful source form, and a picture once rasterised.
     Svg,
     Markdown,
+    /// A Mermaid diagram file (`.mmd` / `.mermaid`): text in the terminal, rendered as a diagram
+    /// in the desktop app.
+    Mermaid,
 }
 
 impl PreviewKind {
@@ -113,7 +127,7 @@ impl PreviewKind {
         match self {
             Self::Image(_) => PreviewClass::Image,
             Self::Svg => PreviewClass::Svg,
-            Self::Markdown => PreviewClass::Markdown,
+            Self::Markdown | Self::Mermaid => PreviewClass::Markdown,
         }
     }
 
@@ -122,6 +136,7 @@ impl PreviewKind {
             Self::Image(format) => format.label(),
             Self::Svg => "SVG",
             Self::Markdown => "Markdown",
+            Self::Mermaid => "Mermaid",
         }
     }
 
@@ -133,7 +148,7 @@ impl PreviewKind {
     /// Whether the file is text with a useful source form. Such a file is reviewed as a text
     /// diff, so in a diff its preview needs the whole file; a raster image is always whole.
     pub fn has_source_form(self) -> bool {
-        matches!(self, Self::Svg | Self::Markdown)
+        matches!(self, Self::Svg | Self::Markdown | Self::Mermaid)
     }
 }
 
@@ -262,6 +277,7 @@ impl BlobPreview {
             PreviewKind::Image(format) => format!("{} image", format.label()),
             PreviewKind::Svg => "SVG image".to_string(),
             PreviewKind::Markdown => "Markdown".to_string(),
+            PreviewKind::Mermaid => "Mermaid".to_string(),
         };
         match self.image {
             Some(info) => format!(
@@ -370,6 +386,7 @@ pub fn classify(path: &str, bytes: Option<&[u8]>) -> Option<PreviewKind> {
     match ext {
         "svg" => Some(PreviewKind::Svg),
         "md" | "markdown" | "mdown" | "mkd" | "mkdn" => Some(PreviewKind::Markdown),
+        "mmd" | "mermaid" => Some(PreviewKind::Mermaid),
         _ => None,
     }
 }
@@ -406,6 +423,7 @@ pub fn inspect_blob(
             PreviewKind::Image(_) => ("image", MAX_IMAGE_PREVIEW_BYTES),
             PreviewKind::Svg => ("SVG", MAX_IMAGE_PREVIEW_BYTES),
             PreviewKind::Markdown => ("Markdown", MAX_MARKDOWN_PREVIEW_BYTES),
+            PreviewKind::Mermaid => ("Mermaid diagram", MAX_MERMAID_SOURCE_BYTES),
         };
         preview.unavailable = Some(if size > limit as u64 {
             format!(
@@ -442,6 +460,17 @@ pub fn inspect_blob(
                     "Markdown is {}; previews are limited to {}",
                     format_byte_size(bytes.len() as u64),
                     format_byte_size(MAX_MARKDOWN_PREVIEW_BYTES as u64)
+                ));
+            }
+        }
+        PreviewKind::Mermaid => {
+            if std::str::from_utf8(bytes).is_err() {
+                preview.unavailable = Some("Mermaid file is not valid UTF-8 text".to_string());
+            } else if bytes.len() > MAX_MERMAID_SOURCE_BYTES {
+                preview.unavailable = Some(format!(
+                    "Mermaid diagram is {}; previews are limited to {}",
+                    format_byte_size(bytes.len() as u64),
+                    format_byte_size(MAX_MERMAID_SOURCE_BYTES as u64)
                 ));
             }
         }
@@ -986,5 +1015,58 @@ mod tests {
         changed.set_mode(PreviewClass::Markdown, PreviewMode::Preview);
         assert_eq!(changed.mode(PreviewClass::Markdown), PreviewMode::Preview);
         assert_eq!(PreviewMode::Preview.toggle(), PreviewMode::Source);
+    }
+
+    #[test]
+    fn classifies_and_caps_mermaid_files() {
+        assert_eq!(
+            classify("docs/flow.mmd", Some(b"flowchart LR\n  A --> B\n")),
+            Some(PreviewKind::Mermaid)
+        );
+        assert_eq!(
+            classify("docs/ARCH.MERMAID", Some(b"sequenceDiagram\n  A->>B: hi\n")),
+            Some(PreviewKind::Mermaid)
+        );
+        assert_eq!(classify("docs/flow.mmd", None), Some(PreviewKind::Mermaid));
+        assert_eq!(classify("docs/flow.mmd", Some(b"\0\0\0\0")), None);
+
+        assert!(!PreviewKind::Mermaid.is_picture());
+        assert!(PreviewKind::Mermaid.has_source_form());
+        assert_eq!(PreviewKind::Mermaid.class(), PreviewClass::Markdown);
+        assert_eq!(PreviewKind::Mermaid.label(), "Mermaid");
+
+        let ok = inspect_blob("flow.mmd", Some(b"flowchart LR\n  A --> B\n"), 22, false).unwrap();
+        assert_eq!(ok.kind, PreviewKind::Mermaid);
+        assert!(ok.is_available());
+        assert_eq!(ok.describe(), "Mermaid · 22 B");
+
+        let invalid_utf8 = inspect_blob("bad.mmd", Some(&[0xFF, 0xFE, b'A']), 3, false).unwrap();
+        assert!(!invalid_utf8.is_available());
+        assert!(
+            invalid_utf8
+                .unavailable
+                .unwrap()
+                .contains("not valid UTF-8")
+        );
+
+        let big = vec![b'a'; MAX_MERMAID_SOURCE_BYTES + 1];
+        let capped = inspect_blob("huge.mermaid", Some(&big), big.len() as u64, false).unwrap();
+        assert_eq!(capped.kind, PreviewKind::Mermaid);
+        assert!(capped.unavailable.unwrap().contains("limited to 64.0 KiB"));
+
+        let truncated = inspect_blob(
+            "huge.mmd",
+            None,
+            (MAX_MERMAID_SOURCE_BYTES + 1024) as u64,
+            true,
+        )
+        .unwrap();
+        assert_eq!(truncated.kind, PreviewKind::Mermaid);
+        assert!(
+            truncated
+                .unavailable
+                .unwrap()
+                .contains("limited to 64.0 KiB")
+        );
     }
 }

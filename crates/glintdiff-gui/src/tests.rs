@@ -30026,3 +30026,668 @@ fn the_about_dialog_fits_a_narrow_window() {
         assert!(text.contains(word), "{word}: {text}");
     }
 }
+
+#[test]
+fn mermaid_markdown_preview_draws_flowchart_sequence_class_and_state_diagrams() {
+    let fx = create_preview_fixture();
+    let doc = "# Diagrams\n\n\
+```mermaid\n\
+flowchart LR\n\
+  A[Ingest] --> B[Render]\n\
+```\n\n\
+```mermaid\n\
+sequenceDiagram\n\
+  participant U as User\n\
+  participant S as Service\n\
+  U->>S: Request\n\
+  S-->>U: Response\n\
+```\n\n\
+```mermaid\n\
+classDiagram\n\
+  class Review {\n\
+    +String branch\n\
+    +open()\n\
+  }\n\
+  class Diff\n\
+  Review --> Diff\n\
+```\n\n\
+```mermaid\n\
+stateDiagram-v2\n\
+  [*] --> Draft\n\
+  Draft --> Merged : approve\n\
+  Merged --> [*]\n\
+```\n";
+    std::fs::write(fx.config.repo_path.join("DIAGRAMS.md"), doc).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("DIAGRAMS.md", true);
+    state.toggle_preview();
+    assert!(state.preview.active);
+    assert_eq!(state.preview.markdown_mermaid_count(), 4);
+
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+
+    let elements = rt.elements();
+    let figures: Vec<Option<&str>> = elements
+        .iter()
+        .filter(|e| !e.exiting && e.role == "figure")
+        .map(|e| e.label.as_deref())
+        .collect();
+    assert_eq!(
+        figures,
+        vec![
+            Some("Flowchart"),
+            Some("Sequence diagram"),
+            Some("Class diagram"),
+            Some("State diagram"),
+        ],
+        "expected all four diagram types to draw: {figures:?}"
+    );
+
+    let shown = drawn_text(&rt);
+    for expected in [
+        "Ingest", "Render", "User", "Service", "Request", "Review", "Draft", "Merged",
+    ] {
+        assert!(shown.contains(expected), "missing {expected} in {shown}");
+    }
+
+    // Clicking the first fence's Source button switches only that fence to source, and clicking
+    // it again returns to the rendered diagram.
+    let toggle_rect = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("mermaid-toggle-0-0"))
+        .map(|e| e.rect)
+        .expect("Source toggle button for first diagram");
+    let (tx, ty) = (
+        toggle_rect[0] + toggle_rect[2] / 2.0,
+        toggle_rect[1] + toggle_rect[3] / 2.0,
+    );
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(3.0 / 60.0);
+    assert!(rt.state.preview.mermaid_source_is_shown((0, 0)));
+    assert!(rt.find("mermaid-source-0-0").is_some());
+    assert!(drawn_text(&rt).contains("flowchart LR"));
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.role == "figure")
+            .count(),
+        3
+    );
+
+    // Clicking again restores the diagram.
+    let toggle_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("mermaid-toggle-0-0"))
+        .map(|e| e.rect)
+        .expect("Diagram toggle button");
+    let (tx, ty) = (
+        toggle_rect[0] + toggle_rect[2] / 2.0,
+        toggle_rect[1] + toggle_rect[3] / 2.0,
+    );
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(4.0 / 60.0);
+    assert!(!rt.state.preview.mermaid_source_is_shown((0, 0)));
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.role == "figure")
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn mermaid_parse_error_shows_source_and_parser_sentence() {
+    let fx = create_preview_fixture();
+    let doc = "# Broken\n\n\
+```mermaid\n\
+kanban\n\
+  Todo\n\
+    Ship patch\n\
+```\n\n\
+```mermaid\n\
+flowchart LR\n\
+  not valid syntax\n\
+```\n";
+    std::fs::write(fx.config.repo_path.join("BROKEN.md"), doc).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("BROKEN.md", true);
+    state.toggle_preview();
+
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+
+    assert!(rt.find("mermaid-error-0-0").is_some());
+    assert!(rt.find("mermaid-source-0-0").is_some());
+    assert!(rt.find("mermaid-error-0-1").is_some());
+    assert!(rt.find("mermaid-source-0-1").is_some());
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.role == "figure")
+            .count(),
+        0
+    );
+
+    let shown = drawn_text(&rt);
+    assert!(
+        shown.contains("Unsupported diagram type `kanban`."),
+        "{shown}"
+    );
+    assert!(shown.contains("Ship patch"), "{shown}");
+    assert!(shown.contains("has no valid items"), "{shown}");
+    assert!(shown.contains("not valid syntax"), "{shown}");
+}
+
+#[test]
+fn mermaid_standalone_mmd_and_mermaid_files_draw_in_preview_mode() {
+    let fx = create_preview_fixture();
+    let valid = "flowchart TD\n  Start --> Finish\n";
+    let invalid = "unknownType\n  Body\n";
+    std::fs::write(fx.config.repo_path.join("flow.mmd"), valid).unwrap();
+    std::fs::write(fx.config.repo_path.join("broken.mermaid"), invalid).unwrap();
+
+    // `.mmd` opens as source by default, then draws as a diagram in Preview mode.
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("flow.mmd", true);
+    assert!(!state.preview.active);
+    state.toggle_preview();
+    assert!(state.preview.active);
+    assert!(
+        state
+            .preview
+            .standalone_mermaid()
+            .is_some_and(crate::mermaid_ui::PreparedDiagram::is_ready)
+    );
+
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("preview-mermaid").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.role == "figure" && e.label.as_deref() == Some("Flowchart"))
+    );
+    let shown = drawn_text(&rt);
+    assert!(
+        shown.contains("Start") && shown.contains("Finish"),
+        "{shown}"
+    );
+
+    // Invalid `.mermaid` file shows parser error sentence and its source in Preview mode.
+    rt.update(|s, _| {
+        s.open_repo_file("broken.mermaid", true);
+        if !s.preview.active {
+            s.toggle_preview();
+        }
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("mermaid-error-standalone").is_some());
+    assert!(rt.find("mermaid-source-standalone").is_some());
+    let shown = drawn_text(&rt);
+    assert!(
+        shown.contains("Unsupported diagram type `unknownType`."),
+        "{shown}"
+    );
+    assert!(shown.contains("Body"), "{shown}");
+}
+
+#[test]
+fn mermaid_caps_enforce_source_size_item_count_and_per_doc_limit() {
+    use glintdiff_core::preview::{
+        MAX_MERMAID_DIAGRAMS_PER_DOC, MAX_MERMAID_ITEMS, MAX_MERMAID_SOURCE_BYTES,
+    };
+
+    let theme = crate::theme::GuiTheme::dark();
+    let kit = theme.kit();
+    let style = crate::mermaid_ui::diagram_style(&theme, &kit, crate::mermaid_ui::FENCE_MAX_WIDTH);
+
+    // Source size cap: a fence over 64 KiB fails with the cap sentence and never renders.
+    let mut oversized = String::from("flowchart TD\n");
+    while oversized.len() <= MAX_MERMAID_SOURCE_BYTES {
+        oversized.push_str("  A[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa] --> B[bbbbbbbb]\n");
+    }
+    let res =
+        crate::mermaid_ui::prepare_one(&oversized, &style, crate::mermaid_ui::FENCE_MAX_WIDTH);
+    assert!(!res.is_ready());
+    let msg = res.error_message().unwrap();
+    assert!(msg.contains("64.0 KiB"), "{msg}");
+
+    // Node/item count cap: more than MAX_MERMAID_ITEMS items fails with the parser's cap sentence.
+    let mut too_many_items = String::from("flowchart TD\n");
+    for i in 0..=(MAX_MERMAID_ITEMS / 2 + 10) {
+        too_many_items.push_str(&format!("  N{i} --> N{}\n", i + 1));
+    }
+    assert!(too_many_items.len() <= MAX_MERMAID_SOURCE_BYTES);
+    let res =
+        crate::mermaid_ui::prepare_one(&too_many_items, &style, crate::mermaid_ui::FENCE_MAX_WIDTH);
+    assert!(!res.is_ready());
+    let msg = res.error_message().unwrap();
+    assert!(
+        msg.contains(&format!("maximum of {MAX_MERMAID_ITEMS}")),
+        "{msg}"
+    );
+
+    // Per-document cap: diagrams beyond MAX_MERMAID_DIAGRAMS_PER_DOC show the cap note.
+    let mut many_docs = String::new();
+    for i in 0..(MAX_MERMAID_DIAGRAMS_PER_DOC + 3) {
+        many_docs.push_str(&format!(
+            "```mermaid\nflowchart LR\n  A{i} --> B{i}\n```\n\n"
+        ));
+    }
+    let map =
+        crate::mermaid_ui::prepare_document(&many_docs, &style, crate::mermaid_ui::FENCE_MAX_WIDTH);
+    assert_eq!(map.len(), MAX_MERMAID_DIAGRAMS_PER_DOC + 3);
+    let ready = map.values().filter(|d| d.is_ready()).count();
+    let capped = map
+        .values()
+        .filter(|d| {
+            d.error_message()
+                .is_some_and(|m| m.contains(&format!("more than {MAX_MERMAID_DIAGRAMS_PER_DOC}")))
+        })
+        .count();
+    assert_eq!(ready, MAX_MERMAID_DIAGRAMS_PER_DOC);
+    assert_eq!(capped, 3);
+
+    // Standalone `.mmd` file over 64 KiB is refused as unavailable by preview_subject.
+    let fx = create_preview_fixture();
+    std::fs::write(fx.config.repo_path.join("huge.mmd"), &oversized).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("huge.mmd", true);
+    let subj = state.preview_subject().expect("mermaid subject");
+    assert_eq!(subj.kind, glintdiff_core::preview::PreviewKind::Mermaid);
+    assert!(
+        subj.unavailable
+            .as_deref()
+            .is_some_and(|u| u.contains("64.0 KiB")),
+        "{:?}",
+        subj.unavailable
+    );
+}
+
+#[test]
+fn mermaid_parses_on_load_and_never_in_a_frame() {
+    let fx = create_preview_fixture();
+    let doc = "# Cached\n\n```mermaid\nflowchart LR\n  A[One] --> B[Two]\n```\n";
+    std::fs::write(fx.config.repo_path.join("CACHED.md"), doc).unwrap();
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("CACHED.md", true);
+    let before_load = crate::mermaid_ui::parse_count();
+    state.toggle_preview();
+    let after_load = crate::mermaid_ui::parse_count();
+    assert_eq!(
+        after_load - before_load,
+        1,
+        "diagram must parse once when the preview loads"
+    );
+
+    let mut rt = runtime(state, true);
+    rt.poll = Some(crate::poll_state);
+    for i in 1..=5 {
+        rt.frame(i as f64 / 60.0);
+    }
+    assert_eq!(
+        crate::mermaid_ui::parse_count(),
+        after_load,
+        "rendering frames must never re-parse Mermaid diagrams"
+    );
+
+    // Toggling Source <-> Diagram must not re-parse either.
+    rt.update(|s, _| s.preview.toggle_mermaid_source((0, 0)));
+    rt.frame(6.0 / 60.0);
+    rt.update(|s, _| s.preview.toggle_mermaid_source((0, 0)));
+    rt.frame(7.0 / 60.0);
+    assert_eq!(
+        crate::mermaid_ui::parse_count(),
+        after_load,
+        "toggling source/diagram must not re-parse"
+    );
+}
+
+#[test]
+fn mermaid_diagrams_follow_dark_and_light_themes() {
+    let dark_theme = crate::theme::GuiTheme::dark();
+    let light_theme = crate::theme::GuiTheme::light();
+    let dark_kit = dark_theme.kit();
+    let light_kit = light_theme.kit();
+
+    let dark_style = crate::mermaid_ui::diagram_style(
+        &dark_theme,
+        &dark_kit,
+        crate::mermaid_ui::FENCE_MAX_WIDTH,
+    );
+    let light_style = crate::mermaid_ui::diagram_style(
+        &light_theme,
+        &light_kit,
+        crate::mermaid_ui::FENCE_MAX_WIDTH,
+    );
+    assert_ne!(
+        dark_style.diagram_paint().surface,
+        light_style.diagram_paint().surface
+    );
+    assert_ne!(
+        dark_style.diagram_paint().node_fill,
+        light_style.diagram_paint().node_fill
+    );
+    assert_ne!(
+        dark_style.diagram_paint().text,
+        light_style.diagram_paint().text
+    );
+    assert_eq!(dark_style.diagram_paint().surface, dark_theme.panel);
+    assert_eq!(light_style.diagram_paint().surface, light_theme.panel);
+
+    // Live theme switch re-prepares the open preview once with the new theme.
+    let fx = create_preview_fixture();
+    let doc = "# Theme\n\n```mermaid\nflowchart LR\n  A[Dark] --> B[Light]\n```\n";
+    std::fs::write(fx.config.repo_path.join("THEME.md"), doc).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.set_theme("dark", true);
+    state.open_repo_file("THEME.md", true);
+    state.toggle_preview();
+    let parses_after_dark = crate::mermaid_ui::parse_count();
+
+    state.set_theme("light", false);
+    let parses_after_light = crate::mermaid_ui::parse_count();
+    assert_eq!(
+        parses_after_light - parses_after_dark,
+        1,
+        "switching theme must re-prepare once"
+    );
+
+    let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(false, 2.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(crate::mermaid_ui::parse_count(), parses_after_light);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.role == "figure" && e.label.as_deref() == Some("Flowchart"))
+    );
+}
+
+#[test]
+fn mermaid_fetches_nothing_and_follows_no_links() {
+    let fx = create_preview_fixture();
+    let doc = "# Safe\n\n\
+```mermaid\n\
+flowchart LR\n\
+  A@{ shape: icon, label: \"Node A\", icon: \"https://evil.example/icon.svg\", img: \"https://evil.example/pic.png\" } --> B[Node B]\n\
+  click A \"https://evil.example/click\" \"Open\"\n\
+```\n\n\
+```mermaid\n\
+sequenceDiagram\n\
+  participant Alice\n\
+  participant Bob\n\
+  link Alice: Dashboard @ https://evil.example/dash\n\
+  Alice->>Bob: Ping\n\
+```\n\n\
+```mermaid\n\
+mindmap\n\
+  root((Root))\n\
+    Child\n\
+      ::icon(fa fa-book)\n\
+```\n";
+    std::fs::write(fx.config.repo_path.join("SAFE.md"), doc).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("SAFE.md", true);
+    state.toggle_preview();
+
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+
+    let elements = rt.elements();
+    let figures: Vec<_> = elements
+        .iter()
+        .filter(|e| !e.exiting && e.role == "figure")
+        .collect();
+    assert_eq!(figures.len(), 3, "all three diagrams draw safely");
+    assert_eq!(rt.state.preview.markdown_image_count(), 0);
+    let preview_rect = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("preview-markdown"))
+        .map(|e| e.rect)
+        .expect("preview-markdown container");
+    let inside_preview = |r: [f32; 4]| {
+        r[0] >= preview_rect[0] - 1.0
+            && r[1] >= preview_rect[1] - 1.0
+            && r[0] + r[2] <= preview_rect[0] + preview_rect[2] + 1.0
+            && r[1] + r[3] <= preview_rect[1] + preview_rect[3] + 1.0
+    };
+    assert!(
+        !elements
+            .iter()
+            .any(|e| !e.exiting && e.role == "link" && inside_preview(e.rect)),
+        "diagrams must never create clickable links"
+    );
+    // Vector shapes drawn with `canvas(...)` report `role == "image"` with no label; no loaded
+    // bitmap image or labelled icon may exist in the preview.
+    let labelled_images: Vec<_> = elements
+        .iter()
+        .filter(|e| !e.exiting && e.role == "image" && e.label.is_some() && inside_preview(e.rect))
+        .map(|e| (e.key.clone(), e.label.clone()))
+        .collect();
+    assert!(
+        labelled_images.is_empty(),
+        "diagrams must never load remote images or icons: {labelled_images:?}"
+    );
+
+    // Clicking on the rendered figure must never open a URL.
+    let rect = figures[0].rect;
+    let _ = rt.take_url_requests();
+    rt.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    rt.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    rt.frame(3.0 / 60.0);
+    assert!(rt.take_url_requests().is_empty());
+
+    // Static SVG output from rune_mermaid carries no remote URLs, external images, or scripts.
+    let theme = crate::theme::GuiTheme::dark();
+    let kit = theme.kit();
+    let style = crate::mermaid_ui::diagram_style(&theme, &kit, crate::mermaid_ui::FENCE_MAX_WIDTH);
+    let svg = rune_kit::mermaid::try_svg(
+        "flowchart LR\n  A@{ shape: icon, label: \"Node A\", icon: \"https://evil.example/icon.svg\" } --> B[Node B]\n  click A \"https://evil.example/click\"\n",
+        &style,
+    )
+    .expect("svg renders");
+    let body = svg.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+    for forbidden in [
+        "http://",
+        "https://",
+        "<image",
+        "<script",
+        "url(",
+        "evil.example",
+    ] {
+        assert!(!body.contains(forbidden), "unexpected {forbidden} in {svg}");
+    }
+}
+
+#[test]
+fn mermaid_fence_in_pr_description_stays_code_without_parsing() {
+    let fx = create_issue_fixture();
+    let before = crate::mermaid_ui::parse_count();
+    let mut rt = pr_tab_with_description(&fx, "```mermaid\nflowchart LR\n  A --> B\n```\n");
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(crate::mermaid_ui::parse_count(), before);
+    // `parse_count` only tracks `mermaid_ui::prepare_one`; asserting zero `figure` elements
+    // guarantees Rune's built-in `crate::mermaid::diagram` path did not run in a frame either.
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.role == "figure")
+            .count(),
+        0,
+        "PR description fences must stay code blocks"
+    );
+    assert!(drawn_text(&rt).contains("flowchart LR"));
+}
+
+#[test]
+fn mermaid_diagrams_scroll_without_clipping_in_a_narrow_pane() {
+    let fx = create_preview_fixture();
+    let doc = "# Narrow\n\n\
+```mermaid\n\
+flowchart LR\n\
+  A[Working Tree] --> B{Classify} --> C[Preview] --> D[Mermaid Diagram]\n\
+```\n";
+    std::fs::write(fx.config.repo_path.join("NARROW.md"), doc).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("NARROW.md", true);
+    state.toggle_preview();
+
+    // 640×800 with the file navigator open leaves the preview pane narrower than the diagram.
+    let mut rt = Runtime::new(state, crate::view, (640.0, 800.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+
+    let elements = rt.elements();
+    let scroll = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("mermaid-scroll-0-0"))
+        .expect("mermaid horizontal scroll viewport");
+    let figure = elements
+        .iter()
+        .find(|e| !e.exiting && e.role == "figure")
+        .expect("rendered flowchart figure");
+
+    assert!(
+        figure.rect[2] > scroll.rect[2],
+        "test fixture should overflow the narrow card: figure={:?}, scroll={:?}",
+        figure.rect,
+        scroll.rect
+    );
+    assert!(
+        figure.rect[0] >= scroll.rect[0],
+        "leading edge of overflowing diagram must not clip off the left of its scroll viewport: figure={:?}, scroll={:?}",
+        figure.rect,
+        scroll.rect
+    );
+}
+
+#[test]
+fn mermaid_handles_crlf_alerts_and_duplicate_fences_independently() {
+    let fx = create_preview_fixture();
+    // CRLF endings, two identical fences outside an alert, and one fence inside a GitHub alert
+    // (segment index > 0).
+    let doc = concat!(
+        "# Mixed\r\n\r\n",
+        "```mermaid\r\nflowchart LR\r\n  Alpha --> Beta\r\n```\r\n\r\n",
+        "```mermaid\r\nflowchart LR\r\n  Alpha --> Beta\r\n```\r\n\r\n",
+        "> [!NOTE]\r\n",
+        "> ```mermaid\r\n",
+        "> stateDiagram-v2\r\n",
+        ">   [*] --> InsideAlert\r\n",
+        "> ```\r\n",
+    );
+    std::fs::write(fx.config.repo_path.join("MIXED.md"), doc).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("MIXED.md", true);
+    let before = crate::mermaid_ui::parse_count();
+    state.toggle_preview();
+    // Two identical fences deduplicate to one parse, plus one for the fence in the alert = 2.
+    assert_eq!(crate::mermaid_ui::parse_count() - before, 2);
+    assert_eq!(state.preview.markdown_mermaid_count(), 2);
+
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+
+    let elements = rt.elements();
+    let figures: Vec<Option<&str>> = elements
+        .iter()
+        .filter(|e| !e.exiting && e.role == "figure")
+        .map(|e| e.label.as_deref())
+        .collect();
+    assert_eq!(
+        figures,
+        vec![Some("Flowchart"), Some("Flowchart"), Some("State diagram"),],
+        "all three fences should render: {figures:?}"
+    );
+
+    // Toggling the first duplicate fence leaves its twin and the alert's diagram rendered.
+    let first_toggle = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("mermaid-toggle-0-0"))
+        .map(|e| e.rect)
+        .expect("first toggle");
+    rt.pointer_down(
+        first_toggle[0] + first_toggle[2] / 2.0,
+        first_toggle[1] + first_toggle[3] / 2.0,
+    );
+    rt.pointer_up(
+        first_toggle[0] + first_toggle[2] / 2.0,
+        first_toggle[1] + first_toggle[3] / 2.0,
+    );
+    rt.frame(3.0 / 60.0);
+
+    assert!(rt.state.preview.mermaid_source_is_shown((0, 0)));
+    assert!(!rt.state.preview.mermaid_source_is_shown((0, 1)));
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.role == "figure")
+            .count(),
+        2
+    );
+    assert!(rt.find("mermaid-source-0-0").is_some());
+    assert!(rt.find("mermaid-scroll-0-1").is_some());
+    assert!(rt.find("mermaid-toggle-1-0").is_some());
+}
+
+#[test]
+fn mermaid_renders_in_diff_mode_with_full_file_context_and_skips_reparse_on_repo_files() {
+    let fx = create_preview_fixture();
+    let mmd = "flowchart LR\n  Old --> New\n";
+    std::fs::write(fx.config.repo_path.join("diagram.mmd"), mmd).unwrap();
+    let md = "# Diff Mermaid\n\n```mermaid\nflowchart LR\n  DiffA --> DiffB\n```\n";
+    std::fs::write(fx.config.repo_path.join("NOTES.md"), md).unwrap();
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("diagram.mmd");
+    assert_eq!(state.main_view_mode, MainViewMode::Diff);
+    // Without Full File context, a `.mmd` diff refuses preview cleanly.
+    state.toggle_preview();
+    assert!(!state.preview.active);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Full File")),
+        "{:?}",
+        state.status_message
+    );
+
+    // Turning on Full File context lets the `.mmd` diff render in Preview mode.
+    state.toggle_full_context();
+    state.toggle_preview();
+    assert!(state.preview.active);
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.role == "figure" && e.label.as_deref() == Some("Flowchart"))
+    );
+
+    // In Markdown preview without image links, `repo_files_arrived` must not re-parse Mermaid.
+    rt.update(|s, _| {
+        s.open_repo_file("NOTES.md", true);
+        if !s.preview.active {
+            s.toggle_preview();
+        }
+    });
+    let after_load = crate::mermaid_ui::parse_count();
+    rt.update(|s, _| s.repo_files_arrived());
+    assert_eq!(
+        crate::mermaid_ui::parse_count(),
+        after_load,
+        "repo_files_arrived must not re-parse Mermaid diagrams"
+    );
+}

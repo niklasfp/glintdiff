@@ -446,6 +446,9 @@ pub fn subject(model: &AppModel) -> Option<PreviewSubject> {
             PreviewKind::Svg => {
                 Some("the terminal shows SVG as source; glintdiff-gui renders it".to_string())
             }
+            PreviewKind::Mermaid => {
+                Some("the terminal shows Mermaid as source; glintdiff-gui renders it".to_string())
+            }
             PreviewKind::Image(_) if model.preview.graphics.is_none() => {
                 Some("this terminal has no graphics protocol (Kitty, iTerm2 or Sixel)".to_string())
             }
