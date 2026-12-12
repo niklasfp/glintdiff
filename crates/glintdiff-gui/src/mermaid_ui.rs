@@ -32,6 +32,10 @@ pub const STANDALONE_MAX_WIDTH: f32 = 860.0;
 /// Padding around the drawn diagram inside its card.
 const CARD_PAD: f32 = 16.0;
 
+/// Largest accessible description stored on a rendered diagram figure, computed once on load so
+/// frames do not copy up to 64 KiB of raw source.
+const MAX_A11Y_DESCRIPTION_BYTES: usize = 2048;
+
 /// Warning triangle outline icon for diagram error banners.
 static WARN_ICON: Icon = outline_icon!(
     "glintdiff-mermaid-warn",
@@ -99,6 +103,7 @@ impl LookKey {
 pub enum PreparedDiagram {
     Ready {
         kind: &'static str,
+        description: String,
         model: Box<DrawingModel>,
     },
     Error {
@@ -168,6 +173,7 @@ pub fn prepare_one(src: &str, style: &MarkdownStyle, max_width: f32) -> Prepared
     match try_prepare(trimmed, style, max_width) {
         Ok(model) => PreparedDiagram::Ready {
             kind: diagram_kind_label(trimmed),
+            description: bounded_description(trimmed),
             model: Box::new(model),
         },
         Err(err) => PreparedDiagram::Error {
@@ -207,19 +213,21 @@ pub fn prepare_document(
 
 /// Renders one fenced ```` ```mermaid ```` block inside a Markdown preview from its pre-parsed
 /// [`PreparedDiagram`], never parsing during a frame.
-#[allow(clippy::too_many_arguments)]
 pub fn render_fence(
     fence_id: (usize, usize),
     src: &str,
     prepared: &PreparedDiagram,
     show_source: bool,
-    max_width: f32,
     theme: &GuiTheme,
     kit: &Kit,
 ) -> El {
     let suffix = format!("{}-{}", fence_id.0, fence_id.1);
     match prepared {
-        PreparedDiagram::Ready { kind, model } => {
+        PreparedDiagram::Ready {
+            kind,
+            description,
+            model,
+        } => {
             let title = if show_source {
                 format!("{kind} · Source")
             } else {
@@ -234,6 +242,8 @@ pub fn render_fence(
                 } else {
                     "Show Mermaid source"
                 })
+                .focusable(true)
+                .focus_ring(1.0, 0.0, theme.border_focus)
                 .px(8.0)
                 .py(2.0)
                 .radius(4.0)
@@ -247,7 +257,7 @@ pub fn render_fence(
             let body = if show_source {
                 source_body(src, format!("mermaid-source-{suffix}"), theme, kit)
             } else {
-                diagram_body(kind, src, model, max_width)
+                diagram_body(format!("mermaid-scroll-{suffix}"), kind, description, model)
             };
             card_frame(format!("mermaid-card-{suffix}"), theme.border_subtle, theme)
                 .child(header)
@@ -267,20 +277,23 @@ pub fn render_fence(
 
 /// Renders a standalone `.mmd` / `.mermaid` file in Preview mode from its pre-parsed
 /// [`PreparedDiagram`], never parsing during a frame.
-pub fn render_standalone(
-    src: &str,
-    prepared: &PreparedDiagram,
-    max_width: f32,
-    theme: &GuiTheme,
-    kit: &Kit,
-) -> El {
+pub fn render_standalone(src: &str, prepared: &PreparedDiagram, theme: &GuiTheme, kit: &Kit) -> El {
     match prepared {
-        PreparedDiagram::Ready { kind, model } => {
+        PreparedDiagram::Ready {
+            kind,
+            description,
+            model,
+        } => {
             let hint = text("M for source")
                 .font(theme.small(kit))
                 .color(theme.muted);
             let header = card_header((*kind).to_string(), Some(hint), theme, kit);
-            let body = diagram_body(kind, src, model, max_width);
+            let body = diagram_body(
+                "mermaid-scroll-standalone".to_string(),
+                kind,
+                description,
+                model,
+            );
             card_frame(
                 "preview-mermaid-card".to_string(),
                 theme.border_subtle,
@@ -334,27 +347,44 @@ fn card_header(title: String, trailing: Option<El>, theme: &GuiTheme, kit: &Kit)
     bar
 }
 
-fn diagram_body(kind: &'static str, src: &str, model: &DrawingModel, max_width: f32) -> El {
+fn diagram_body(
+    scroll_key: String,
+    kind: &'static str,
+    description: &str,
+    model: &DrawingModel,
+) -> El {
     let drawing = model.draw(|_| Vec::new());
     let figure = drawing
         .el
         .role("figure")
         .label(kind)
-        .description(src.trim());
-    if drawing.size[0] <= max_width {
-        col()
+        .description(description.to_string());
+    // Always place the diagram inside a horizontal scroll viewport with flexible spacers on
+    // both sides: when the diagram fits the pane it centres cleanly, and when the pane is
+    // narrower than the diagram both spacers collapse to zero so the leading edge stays at 0
+    // and the user can scroll sideways without clipping either side.
+    col().key(scroll_key).w_full().scroll_x().child(
+        row()
             .w_full()
-            .items_center()
-            .padding(CARD_PAD)
-            .child(figure)
-    } else {
-        // Wide diagrams start at the leading edge inside a horizontal scroll viewport so the
-        // left edge is never clipped off-screen.
-        col()
-            .w_full()
-            .scroll_x()
+            .child(el().grow(1.0).shrink())
             .child(col().padding(CARD_PAD).child(figure))
+            .child(el().grow(1.0).shrink()),
+    )
+}
+
+fn bounded_description(src: &str) -> String {
+    let trimmed = src.trim();
+    if trimmed.len() <= MAX_A11Y_DESCRIPTION_BYTES {
+        return trimmed.to_string();
     }
+    let mut cut = MAX_A11Y_DESCRIPTION_BYTES;
+    while cut > 0 && !trimmed.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = String::with_capacity(cut + '…'.len_utf8());
+    out.push_str(&trimmed[..cut]);
+    out.push('…');
+    out
 }
 
 fn source_body(src: &str, key: String, theme: &GuiTheme, kit: &Kit) -> El {

@@ -128,11 +128,24 @@ struct MarkdownPreview {
     /// The picture each `:name:` in the document stands for, by name: an image in a heading,
     /// a table cell, emphasis or a link, which the component draws on the line instead.
     inline_images: Rc<HashMap<String, String>>,
+    /// Whether the document contained any image links at all; used to skip reloading when the
+    /// repository file list arrives for image-free documents.
+    has_image_links: bool,
     /// Fenced ```` ```mermaid ```` blocks prepared at document load time, keyed by normalised
     /// source. Drawn in frames without re-parsing.
     mermaid_diagrams: Rc<HashMap<String, PreparedDiagram>>,
     /// Theme and font metrics `mermaid_diagrams` were prepared for.
     mermaid_look: LookKey,
+}
+
+/// Inputs that determine a Mermaid diagram's resolved `LookKey`, cached so steady-state polls
+/// skip rebuilding `GuiTheme` and `Kit` when neither theme nor fonts changed.
+#[derive(Clone, PartialEq)]
+struct MermaidThemeInputs {
+    theme_spec: String,
+    system_dark: bool,
+    fonts: glintdiff_core::config::FontConfig,
+    overrides: Option<glintdiff_core::theme::ThemeOverride>,
 }
 
 /// What a standalone `.mmd` / `.mermaid` file preview prepared when it loaded.
@@ -171,6 +184,9 @@ pub struct PreviewUi {
     /// Fenced Mermaid diagrams in the active Markdown preview currently showing their source
     /// instead of the rendered diagram, keyed by `(segment_index, block_index)`.
     mermaid_source_shown: HashSet<(usize, usize)>,
+    /// Last theme/font inputs checked by `refresh_mermaid_theme`, so idle polls skip rebuilding
+    /// `GuiTheme` and `Kit`.
+    mermaid_theme_inputs: Option<MermaidThemeInputs>,
     /// Decoded images counted at the last poll, to notice when one finishes.
     ready_seen: usize,
 
@@ -199,6 +215,7 @@ impl PreviewUi {
             markdown: None,
             mermaid: None,
             mermaid_source_shown: HashSet::new(),
+            mermaid_theme_inputs: None,
             ready_seen: 0,
             text_scroll: Rc::default(),
             preview_scroll: Rc::default(),
@@ -362,6 +379,7 @@ impl PreviewUi {
         self.markdown = None;
         self.mermaid = None;
         self.mermaid_source_shown.clear();
+        self.mermaid_theme_inputs = None;
         self.ready_seen = 0;
         self.pending_scroll = None;
     }
@@ -726,6 +744,7 @@ impl AppState {
         let body = source[body_start..].to_string();
         let mut links = Vec::new();
         collect_image_links(&doc.blocks, &mut links);
+        let has_image_links = !links.is_empty();
 
         let mut images = HashMap::new();
         let mut budget = MAX_MARKDOWN_IMAGE_BYTES;
@@ -775,9 +794,23 @@ impl AppState {
             markdown_ui::Document::new(&prepared.markdown, alert_segments(&prepared.markdown));
         let (theme, kit) = self.preview_theme_and_kit(self.system_dark.get());
         let mermaid_look = LookKey::from_theme(&theme, &kit, mermaid_ui::FENCE_MAX_WIDTH);
-        let style = mermaid_ui::diagram_style(&theme, &kit, mermaid_ui::FENCE_MAX_WIDTH);
-        let mermaid_diagrams =
-            mermaid_ui::prepare_document(&prepared.markdown, &style, mermaid_ui::FENCE_MAX_WIDTH);
+        // Reuse already-prepared Mermaid diagrams when reloading the same body under the same
+        // theme (e.g. when the repository file list arrives to resolve image links).
+        let mermaid_diagrams = self
+            .preview
+            .markdown
+            .as_ref()
+            .filter(|m| m.body == prepared.markdown && m.mermaid_look == mermaid_look)
+            .map(|m| m.mermaid_diagrams.clone())
+            .unwrap_or_else(|| {
+                let style = mermaid_ui::diagram_style(&theme, &kit, mermaid_ui::FENCE_MAX_WIDTH);
+                Rc::new(mermaid_ui::prepare_document(
+                    &prepared.markdown,
+                    &style,
+                    mermaid_ui::FENCE_MAX_WIDTH,
+                ))
+            });
+        self.preview.mermaid_theme_inputs = Some(self.mermaid_theme_inputs(self.system_dark.get()));
         self.preview.markdown = Some(MarkdownPreview {
             source_len,
             front_matter: doc.front_matter.map(FrontMatterCard::new),
@@ -787,7 +820,8 @@ impl AppState {
             images: Rc::new(images),
             image_links: Rc::new(prepared.image_links),
             inline_images: Rc::new(prepared.inline_images),
-            mermaid_diagrams: Rc::new(mermaid_diagrams),
+            has_image_links,
+            mermaid_diagrams,
             mermaid_look,
         });
     }
@@ -804,11 +838,21 @@ impl AppState {
         let style = mermaid_ui::diagram_style(&theme, &kit, mermaid_ui::STANDALONE_MAX_WIDTH);
         let diagram =
             mermaid_ui::prepare_one(&source_owned, &style, mermaid_ui::STANDALONE_MAX_WIDTH);
+        self.preview.mermaid_theme_inputs = Some(self.mermaid_theme_inputs(self.system_dark.get()));
         self.preview.mermaid = Some(MermaidPreview {
             source_len,
             diagram,
             look,
         });
+    }
+
+    fn mermaid_theme_inputs(&self, system_dark: bool) -> MermaidThemeInputs {
+        MermaidThemeInputs {
+            theme_spec: self.theme_spec.clone(),
+            system_dark,
+            fonts: self.effective_fonts().clone(),
+            overrides: self.app_config.ui.theme_overrides.clone(),
+        }
     }
 
     /// Resolves the active `GuiTheme` and `Kit` for preparing theme-dependent preview diagrams
@@ -834,6 +878,11 @@ impl AppState {
         if !has_markdown_mermaid && !has_standalone_mermaid {
             return false;
         }
+        let inputs = self.mermaid_theme_inputs(system_dark);
+        if self.preview.mermaid_theme_inputs.as_ref() == Some(&inputs) {
+            return false;
+        }
+        self.preview.mermaid_theme_inputs = Some(inputs);
         let (theme, kit) = self.preview_theme_and_kit(system_dark);
         let mut rebuilt = false;
         if let Some(md) = self.preview.markdown.as_mut()
@@ -880,7 +929,12 @@ impl AppState {
         let markdown = self
             .preview_subject()
             .is_some_and(|s| s.kind == PreviewKind::Markdown && s.unavailable.is_none());
-        if self.preview.active && markdown && self.preview.markdown_image_count() == 0 {
+        let needs_images = self
+            .preview
+            .markdown
+            .as_ref()
+            .is_none_or(|m| m.has_image_links && m.images.is_empty());
+        if self.preview.active && markdown && needs_images {
             self.load_markdown_preview();
         }
     }
@@ -1069,13 +1123,7 @@ fn render_mermaid_file(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let (_, source) = s.preview_markdown_source().unwrap_or(("", ""));
     let loaded = s.preview.mermaid_of(source);
     let content = match loaded {
-        Some(mmd) => mermaid_ui::render_standalone(
-            source,
-            &mmd.diagram,
-            mermaid_ui::STANDALONE_MAX_WIDTH,
-            theme,
-            kit,
-        ),
+        Some(mmd) => mermaid_ui::render_standalone(source, &mmd.diagram, theme, kit),
         None => col().padding(16.0).child(
             text(source.to_string())
                 .font(theme.mono(kit))
@@ -1118,9 +1166,14 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
     let mermaid_diagrams = loaded
         .map(|m| m.mermaid_diagrams.clone())
         .unwrap_or_default();
-    let mermaid_source_shown = Rc::new(s.preview.mermaid_source_shown.clone());
-    let theme_for_mermaid = Rc::new(theme.clone());
-    let kit_for_mermaid = Rc::new(kit.clone());
+    let mermaid_ctx = (!mermaid_diagrams.is_empty()).then(|| {
+        (
+            mermaid_diagrams,
+            Rc::new(s.preview.mermaid_source_shown.clone()),
+            Rc::new(theme.clone()),
+            Rc::new(kit.clone()),
+        )
+    });
     let style = markdown_style(theme, kit, syn);
     // A text that has not been read yet is drawn whole, its alerts as the quotes they are
     // written as.
@@ -1140,34 +1193,37 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
             let image_links = image_links.clone();
             let inline_images = inline_images.clone();
             let emoji_images = images.clone();
-            let mermaid_diagrams = mermaid_diagrams.clone();
-            let mermaid_source_shown = mermaid_source_shown.clone();
-            let theme_for_mermaid = theme_for_mermaid.clone();
-            let kit_for_mermaid = kit_for_mermaid.clone();
             let mut md = Markdown::new(markdown)
                 .tasks_read_only()
                 .selectable(true)
-                .diagram_renderer(move |src, ctx| {
-                    let key = normalize_mermaid_source(src);
-                    let prepared = mermaid_diagrams.get(key)?;
-                    let fence_id = (seg_idx, ctx.index);
-                    let show_source = mermaid_source_shown.contains(&fence_id);
-                    Some(mermaid_ui::render_fence(
-                        fence_id,
-                        src,
-                        prepared,
-                        show_source,
-                        mermaid_ui::FENCE_MAX_WIDTH,
-                        &theme_for_mermaid,
-                        &kit_for_mermaid,
-                    ))
-                })
                 .images(move |src| images.get(src).cloned())
                 .image_frame(move |image, frame| match image_links.get(frame.src) {
                     Some(url) => linked_image(image, url.clone()),
                     None => image,
                 })
                 .on_link_tx(|st: &mut AppState, url, tx| st.open_preview_link(url, tx));
+            if let Some((diagrams, source_shown, theme_for_mermaid, kit_for_mermaid)) =
+                mermaid_ctx.clone()
+            {
+                md = md.diagram_renderer(move |src, ctx| {
+                    let key = normalize_mermaid_source(src);
+                    let prepared = diagrams.get(key)?;
+                    let fence_id = (seg_idx, ctx.index);
+                    let show_source = source_shown.contains(&fence_id);
+                    Some(mermaid_ui::render_fence(
+                        fence_id,
+                        src,
+                        prepared,
+                        show_source,
+                        &theme_for_mermaid,
+                        &kit_for_mermaid,
+                    ))
+                });
+            } else {
+                // Documents without prepared Mermaid fences still bypass Rune's built-in
+                // diagram renderer so nothing ever parses Mermaid during a frame.
+                md = md.diagram_renderer(|_, _| None);
+            }
             // An image in a heading, a table cell, emphasis or a link is a `:name:` in the
             // prepared text; draw it on the line, as tall as the line. A text with none is
             // drawn exactly as before.

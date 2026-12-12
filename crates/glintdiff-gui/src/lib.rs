@@ -753,9 +753,11 @@ pub struct AppState {
     /// When the motion began on the window's clock; `None` until the first poll after the
     /// dialog opened, and in a state whose motion a scene settled.
     pub(crate) about_motion_started: Option<f64>,
+    /// Whether the OS appearance is dark, as the last frame's view read it: used when preparing
+    /// theme-dependent preview diagrams outside a frame under `"auto"`.
+    pub(crate) system_dark: std::cell::Cell<bool>,
     /// Whether the system asked for reduced motion, as the last frame's view read it: the poll
     /// has no other way to know, and it must not wake for a motion the view does not draw.
-    pub(crate) system_dark: std::cell::Cell<bool>,
     pub(crate) system_reduced_motion: std::cell::Cell<bool>,
     /// When Copy diagnostics copied the tab, for how long its confirmation stays.
     pub(crate) about_copied_at: Option<f64>,
