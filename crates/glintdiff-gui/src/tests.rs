@@ -29232,15 +29232,21 @@ fn every_dialog_keeps_tab_inside_and_hides_the_window_behind_it() {
         }
 
         // `Tab` and `Shift-Tab` move the keyboard only within the dialog (or are the
-        // dialog's own key, and leave it where it is).
+        // dialog's own key, and leave it where it is). They never put it on the card itself,
+        // which shows no ring and takes no text, once it was on a control of the dialog.
         for mods in [plain(), shift()] {
             for _ in 0..8 {
+                let before = focused_element_path(&rt);
                 window_key(&mut rt, Key::Tab, mods);
                 assert!((case.is_open)(&rt.state), "{name}: Tab closed the dialog");
                 let focused = focused_element_path(&rt);
                 assert!(
                     focused.as_deref().is_some_and(|f| inside(f, &card)),
                     "{name}: the keyboard left the dialog for {focused:?}"
+                );
+                assert!(
+                    focused.as_deref() != Some(card.as_str()) || before == focused,
+                    "{name}: Tab put the keyboard on the card, from {before:?}"
                 );
             }
         }
@@ -29342,13 +29348,14 @@ fn the_window_behind_a_dialog_does_not_scroll_or_copy() {
     assert!(offset > 0.0, "the diff did not scroll");
     assert!(copy_text(&mut rt).is_some());
 
-    rt.update(|s, _| s.about_open = true);
+    // The theme picker, which the copy key did not stay out from behind before.
+    rt.update(|s, _| s.open_theme_picker(true));
     frames(&mut rt);
     for _ in 0..4 {
         rt.wheel(x, y, -90.0);
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.state.about_open);
+    assert!(rt.state.theme_picker_open);
     assert_eq!(
         main_offset(&rt),
         offset,
@@ -29384,4 +29391,97 @@ fn escape_in_a_settings_field_leaves_the_field_before_it_closes_settings() {
     // The second closes Settings.
     window_key(&mut rt, Key::Escape, plain());
     assert!(!rt.state.settings.open);
+}
+
+#[test]
+fn tab_in_a_dialogs_only_field_keeps_the_keyboard_in_the_field() {
+    let fx = create_fixture();
+    let repos = tempfile::tempdir().unwrap();
+    let elsewhere = scratch_repository(
+        repos.path(),
+        "platform",
+        "feature/retry",
+        PLATFORM_FILE,
+        None,
+    );
+    for name in ["thread-reply", "open-pr"] {
+        let case = dialog_cases(&elsewhere)
+            .into_iter()
+            .find(|case| case.name == name)
+            .unwrap();
+        let (mut rt, _) = window_with_dialog(&fx, &case);
+        let text = |s: &AppState| match name {
+            "thread-reply" => s.thread_reply.text.clone(),
+            _ => s.open_pr.input.text.clone(),
+        };
+        let before = text(&rt.state);
+        window_key(&mut rt, Key::Tab, plain());
+        window_key(&mut rt, Key::Text("x".into()), plain());
+        assert!((case.is_open)(&rt.state), "{name}");
+        assert_eq!(
+            text(&rt.state),
+            format!("{before}x"),
+            "{name}: typing after Tab"
+        );
+    }
+}
+
+#[test]
+fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
+    let fx = create_fixture();
+    let repos = tempfile::tempdir().unwrap();
+    let elsewhere = scratch_repository(
+        repos.path(),
+        "platform",
+        "feature/retry",
+        PLATFORM_FILE,
+        None,
+    );
+    let command_o = Mods {
+        cmd: true,
+        logo: true,
+        ..Mods::default()
+    };
+    for case in dialog_cases(&elsewhere) {
+        let name = case.name;
+        // Every item of the File menu and of the app menu waits for the dialog to close.
+        let (mut rt, _) = window_with_dialog(&fx, &case);
+        let items = crate::repository_ui::menu_items(&rt.state.file_menu());
+        let enabled = items.iter().filter(|item| item.is_enabled()).count();
+        // The separator is the one item that is never disabled.
+        assert_eq!(enabled, 1, "{name}: a menu item acts behind the dialog");
+
+        // `⌘O` opens no folder picker, `⌘K` no palette over the dialog, `⌘,` no Settings,
+        // and the zoom keys leave the code font alone; each leaves the dialog open, but for
+        // the dialog that is its own.
+        let size = rt.state.app_config.ui.fonts.code.size;
+        window_key(&mut rt, Key::Command('o'), command_o);
+        assert!(rt.file_dialog().is_none(), "{name}: ⌘O");
+        for chord in ['=', '-', '0'] {
+            window_key(&mut rt, Key::Command(chord), command());
+        }
+        assert_eq!(rt.state.app_config.ui.fonts.code.size, size, "{name}: zoom");
+        assert!((case.is_open)(&rt.state), "{name}: a chord closed it");
+
+        let palette_was_open = rt.state.palette_open || rt.state.search_open;
+        window_key(&mut rt, Key::Command('k'), command());
+        if palette_was_open {
+            assert!(
+                !(case.is_open)(&rt.state),
+                "{name}: ⌘K closes its own dialog"
+            );
+            continue;
+        }
+        assert!(!rt.state.palette_open, "{name}: ⌘K opened the palette");
+        assert!((case.is_open)(&rt.state), "{name}: ⌘K");
+
+        let settings_was_open = rt.state.settings.open;
+        window_key(&mut rt, Key::Command(','), command());
+        if settings_was_open {
+            assert!(!rt.state.settings.open, "{name}: ⌘, closes Settings");
+            continue;
+        }
+        assert!(!rt.state.settings.open, "{name}: ⌘, opened Settings");
+        assert!((case.is_open)(&rt.state), "{name}: ⌘,");
+    }
 }

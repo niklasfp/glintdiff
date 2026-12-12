@@ -10,9 +10,12 @@
 //! The keys of a dialog stay [`crate::handle_key`]'s, as they were while a pane kept the
 //! keyboard under it: the card hands every key its focused control passes on to `handle_key`
 //! before Rune presses a button or moves the focus with it, and `Esc` goes to `handle_key` as
-//! well instead of to Rune's own dismissal. A focused text field keeps its own `Esc`, which
-//! only takes the keyboard out of the field: here it goes to the card, so the next `Esc` is the
-//! dialog's.
+//! well instead of to Rune's own dismissal. A key `handle_key` declines goes on to the window,
+//! whose own `on_key` is `handle_key` too: it is asked again and declines again, so a branch of
+//! a dialog that declines a key must change nothing. Where a dialog does not take `Esc` from
+//! its focused text field, the field keeps its own `Esc`, which only takes the keyboard out of
+//! the field: here it goes to the card, so the next `Esc` is the dialog's. The card is no Tab
+//! stop, so `Tab` never leaves the keyboard on it.
 
 use rune::{El, Key, KeyEvent, Mods, Tx, el};
 
@@ -44,7 +47,11 @@ pub(crate) fn modal_trap(card: El, key: &'static str) -> El {
 /// lets go of it, and the keys of [`crate::handle_key`].
 fn keys(card: El, key: &'static str) -> El {
     card.key(key)
+        // Focusable by the app (the keyboard rests on the card when a field lets go of it), but
+        // no Tab stop: `Tab` goes between the controls of the dialog and never onto the card,
+        // which shows no ring and takes no text.
         .focusable(true)
+        .tab_index(-1)
         .no_focus_ring()
         .on_key(crate::handle_key)
         .on_escape(move |st: &mut AppState, tx: &mut Tx| {

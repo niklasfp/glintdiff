@@ -147,12 +147,15 @@ pub struct FileMenu {
     pub can_close: bool,
     /// The repositories of Open Recent, the most recent first: path and label.
     pub recent: Vec<(PathBuf, String)>,
+    /// A dialog is open over the window: no item acts until it closes, as no key of the
+    /// window does.
+    pub dialog_open: bool,
 }
 
 impl FileMenu {
     /// Open Recent and Clear Recent can act.
     pub fn has_recent(&self) -> bool {
-        !self.recent.is_empty()
+        !self.dialog_open && !self.recent.is_empty()
     }
 }
 
@@ -998,6 +1001,7 @@ impl AppState {
                 .iter()
                 .map(|r| (r.path.clone(), self.config_paths.display(&r.path)))
                 .collect(),
+            dialog_open: self.dialog_open(),
         }
     }
 
@@ -1054,13 +1058,14 @@ pub const SETTINGS_KEY_LABEL: &str = if cfg!(target_os = "macos") {
 
 /// The custom items of the menu bar for `menu`: About GlintDiff, and the File menu with Open
 /// Repository, Open Pull Request, Open Recent (with Clear Recent) and Close Repository. An
-/// item that cannot act is disabled.
+/// item that cannot act is disabled, and every item while a dialog is open.
 pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
     let mut open = MenuItem::new("Open Repository…", |s: &mut AppState, _| {
         s.choose_repository();
     })
     .id("file-open-repository")
-    .menu("File");
+    .menu("File")
+    .enabled(!menu.dialog_open);
     if let Ok(shortcut) = OPEN_REPOSITORY_SHORTCUT.parse() {
         // The window sees the key first, so a dialog that is open keeps its keys.
         open = open.key_equivalent(shortcut).keys_first();
@@ -1090,13 +1095,15 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
     vec![
         MenuItem::about("About GlintDiff", |s: &mut AppState, _| {
             s.open_about_modal();
-        }),
+        })
+        .enabled(!menu.dialog_open),
         open,
         MenuItem::new("Open Pull Request…", |s: &mut AppState, _| {
             s.open_pull_request_prompt();
         })
         .id("file-open-pull-request")
-        .menu("File"),
+        .menu("File")
+        .enabled(!menu.dialog_open),
         MenuItem::submenu("Open Recent", recent)
             .id("file-open-recent")
             .menu("File")
@@ -1107,7 +1114,7 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
         })
         .id("file-close-repository")
         .menu("File")
-        .enabled(menu.can_close),
+        .enabled(menu.can_close && !menu.dialog_open),
     ]
 }
 

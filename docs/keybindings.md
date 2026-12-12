@@ -156,7 +156,8 @@ the keyboard:
 
 - `Tab` / `Shift-Tab` give the keyboard to the next / previous pane that shows, and a click in
   a pane gives it to that pane. The pane that has the keyboard is drawn with a ring. Moving
-  the focus scrolls nothing. Inside a dialog `Tab` moves between its controls as before.
+  the focus scrolls nothing. Inside a dialog `Tab` moves between its controls and stays in the
+  dialog, and the keys above do nothing behind it until it closes.
 - `j` / `k` and `↓` / `↑`, `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp`, `gg` / `G` and `Home` /
   `End` move in the pane that has the keyboard:
   - **Files:** the cursor goes over every row. A file is selected as the cursor reaches it;
