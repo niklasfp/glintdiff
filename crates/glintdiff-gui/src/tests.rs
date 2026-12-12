@@ -28043,6 +28043,166 @@ fn focused_element(rt: &Runtime<AppState>) -> Option<String> {
 }
 
 #[test]
+fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons() {
+    use crate::code_mode_ui::{
+        CODE_TRUST_CANCEL_KEY, CODE_TRUST_CONFIRM_KEY, CODE_TRUST_KEY, CODE_TRUST_TEXT_KEY,
+    };
+    use glintdiff_core::assistant::code_mode::code_mode_agent;
+    use glintdiff_core::code_mode_trust::trust_question;
+
+    // A scroll glides: a second of frames lets it land.
+    let settle = |rt: &mut Runtime<AppState>| {
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    for command in ["opencode acp", "copilot --acp --stdio", "claude-agent-acp"] {
+        let mut state = code_mode_state(&fx, home.path());
+        state.app_config.assistant.acp.command = command.to_string();
+        state.switch_workspace_view(WorkspaceView::Repo, None);
+        state.inspector_tab = InspectorTab::Assistant;
+        // A window too short for the whole question.
+        let (width, height) = (1320.0, 480.0);
+        let mut rt = Runtime::new(state, view, (width, height), Env::new(true, 2.0));
+        rt.on_key = Some(handle_key);
+        rt.poll = Some(crate::poll_state);
+        frames(&mut rt);
+        window_key(&mut rt, Key::Text("g".into()), plain());
+        window_key(&mut rt, Key::Text("a".into()), plain());
+        assert!(rt.find(CODE_TRUST_KEY).is_some(), "{command}");
+        assert_eq!(
+            focused_element(&rt).as_deref(),
+            Some(CODE_TRUST_TEXT_KEY),
+            "{command}"
+        );
+        let agent = code_mode_agent(&rt.state.app_config.assistant).unwrap();
+        let workdir = rt.state.code_trust.clone().unwrap();
+        let sentences = trust_question(&workdir, agent);
+
+        // The card stays inside the window with both buttons, and its text is cut by its own
+        // scroll view: the question and the sentences every agent shares first.
+        let inside = |rect: [f32; 4]| rect[1] >= 0.0 && rect[1] + rect[3] <= height;
+        let card = rect_of_key(&rt, CODE_TRUST_KEY);
+        assert!(inside(card), "{command}: {card:?}");
+        let buttons = [CODE_TRUST_CONFIRM_KEY, CODE_TRUST_CANCEL_KEY];
+        for key in buttons {
+            assert!(inside(rect_of_key(&rt, key)), "{command}: {key}");
+        }
+        let text_view = rect_of_key(&rt, CODE_TRUST_TEXT_KEY);
+        let shown = |rt: &Runtime<AppState>, sentence: &str| {
+            let rect = rect_of_text(rt, sentence);
+            rect[1] >= text_view[1] - 0.5 && rect[1] + rect[3] <= text_view[1] + text_view[3] + 0.5
+        };
+        for sentence in &sentences[..4] {
+            assert!(shown(&rt, sentence), "{command}: {sentence}");
+        }
+        let last = sentences.last().unwrap();
+        assert!(
+            !shown(&rt, last),
+            "{command}: the question does not fit, so its end is hidden until the text scrolls"
+        );
+
+        // `End` and Page Down scroll the text to its end, `Home` and Page Up back, and the
+        // buttons stay where they were.
+        let confirm = rect_of_key(&rt, CODE_TRUST_CONFIRM_KEY);
+        window_key(&mut rt, Key::End, plain());
+        settle(&mut rt);
+        assert!(shown(&rt, last), "{command}: End");
+        assert_eq!(
+            rect_of_key(&rt, CODE_TRUST_CONFIRM_KEY),
+            confirm,
+            "{command}"
+        );
+        window_key(&mut rt, Key::Home, plain());
+        settle(&mut rt);
+        assert!(shown(&rt, &sentences[0]), "{command}: Home");
+        for _ in 0..8 {
+            window_key(&mut rt, Key::PageDown, plain());
+        }
+        settle(&mut rt);
+        assert!(shown(&rt, last), "{command}: Page Down");
+        for _ in 0..8 {
+            window_key(&mut rt, Key::PageUp, plain());
+        }
+        settle(&mut rt);
+        assert!(shown(&rt, &sentences[0]), "{command}: Page Up");
+        let offset = |rt: &Runtime<AppState>| rt.scroll_offset_f64(CODE_TRUST_TEXT_KEY).unwrap().1;
+        assert_eq!(offset(&rt), 0.0, "{command}");
+        window_key(&mut rt, Key::Down, plain());
+        settle(&mut rt);
+        assert!(offset(&rt) > 0.0, "{command}: Down");
+        window_key(&mut rt, Key::Up, plain());
+        settle(&mut rt);
+        assert_eq!(offset(&rt), 0.0, "{command}: Up");
+        // The wheel over the text scrolls it inside the modal, and the window behind stays.
+        let behind = main_offset(&rt);
+        let (x, y) = (
+            text_view[0] + text_view[2] / 2.0,
+            text_view[1] + text_view[3] / 2.0,
+        );
+        rt.wheel(x, y, -90.0);
+        settle(&mut rt);
+        assert!(offset(&rt) > 0.0, "{command}: wheel down");
+        rt.wheel(x, y, 400.0);
+        settle(&mut rt);
+        assert_eq!(offset(&rt), 0.0, "{command}: wheel up");
+        assert_eq!(
+            main_offset(&rt),
+            behind,
+            "{command}: the pane behind scrolled"
+        );
+        // The keys that answer still answer from the text: `Esc`, and `q` as in the terminal.
+        assert!(rt.state.code_trust.is_some());
+        let cancel = if command == "opencode acp" {
+            Key::Text("q".into())
+        } else {
+            Key::Escape
+        };
+        window_key(&mut rt, cancel, plain());
+        assert!(rt.find(CODE_TRUST_KEY).is_none(), "{command}");
+    }
+}
+
+#[test]
+fn the_scrolled_trust_scene_shows_the_end_of_the_question_above_the_buttons() {
+    use crate::code_mode_ui::{
+        CODE_TRUST_CANCEL_KEY, CODE_TRUST_CONFIRM_KEY, CODE_TRUST_KEY, CODE_TRUST_TEXT_KEY,
+    };
+    use glintdiff_core::assistant::code_mode::CodeAgent;
+    use glintdiff_core::code_mode_trust::trust_question;
+
+    let fx = create_fixture();
+    let scene = SCENES
+        .iter()
+        .find(|(n, _)| *n == "repo-code-mode-trust-scrolled")
+        .unwrap()
+        .1;
+    let height = 480.0;
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    scene(&mut state);
+    let mut rt = Runtime::new(state, view, (1320.0, height), Env::new(true, 2.0));
+    frames(&mut rt);
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
+    let sentences = trust_question(std::path::Path::new("/work/demo"), CodeAgent::Opencode);
+    let text_view = rect_of_key(&rt, CODE_TRUST_TEXT_KEY);
+    let shown = |sentence: &str| {
+        let rect = rect_of_text(&rt, sentence);
+        rect[1] >= text_view[1] - 0.5 && rect[1] + rect[3] <= text_view[1] + text_view[3] + 0.5
+    };
+    assert!(shown(sentences.last().unwrap()), "the end is in view");
+    assert!(!shown(&sentences[1]), "the start is scrolled away");
+    for key in [CODE_TRUST_CONFIRM_KEY, CODE_TRUST_CANCEL_KEY] {
+        let rect = rect_of_key(&rt, key);
+        assert!(
+            rect[1] >= text_view[1] + text_view[3] && rect[1] + rect[3] <= height,
+            "{key}: {rect:?}"
+        );
+    }
+}
+
+#[test]
 fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trusted() {
     use crate::code_mode_ui::{
         CODE_MODE_BADGE_KEY, CODE_MODE_CODE_KEY, CODE_TRUST_KEY, READ_ONLY_BADGE_KEY,
@@ -28065,7 +28225,7 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     assert!(!rt.state.code_mode());
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(CodeModeRefusal::NotAllowed.sentence())
+        Some(&*CodeModeRefusal::NotAllowed.sentence())
     );
 
     // Review View: the `Read-only` badge, and the toggle refuses.
@@ -28088,8 +28248,18 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(rt.find(CODE_TRUST_KEY).is_some());
-    assert!(drawn_text(&rt).contains("AGENTS.md"), "{}", drawn_text(&rt));
-    assert_eq!(focused_element(&rt).as_deref(), Some(CODE_TRUST_KEY));
+    let drawn = drawn_text(&rt);
+    assert!(drawn.contains("AGENTS.md"), "{drawn}");
+    assert!(drawn.contains("every Code Mode agent"), "{drawn}");
+    assert!(
+        drawn.contains("caught only after it has happened"),
+        "{drawn}"
+    );
+    assert!(drawn.contains("again if its folder moves"), "{drawn}");
+    assert_eq!(
+        focused_element(&rt).as_deref(),
+        Some(crate::code_mode_ui::CODE_TRUST_TEXT_KEY)
+    );
     window_key(&mut rt, Key::Escape, plain());
     assert!(rt.find(CODE_TRUST_KEY).is_none());
     assert!(!rt.state.code_mode());
@@ -28126,6 +28296,169 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     rt.update(|s, tx| s.switch_workspace_view(WorkspaceView::Review, Some(tx)));
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.code_mode());
+}
+
+#[test]
+fn each_view_and_mode_offers_its_own_quick_actions() {
+    use glintdiff_core::assistant::QuickAction;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.app_config.assistant.acp.command = "claude-agent-acp".to_string();
+    let mut rt = polled_window(state);
+
+    let drawn = |rt: &Runtime<AppState>, actions: &[QuickAction]| {
+        for action in QuickAction::ALL
+            .iter()
+            .chain(&QuickAction::REPO_ASK)
+            .chain(&QuickAction::CODE)
+        {
+            let key = format!("assistant-quick-{}", action.key());
+            assert_eq!(
+                rt.find(&key).is_some(),
+                actions.contains(action),
+                "{key} in {:?} / {:?}",
+                rt.state.view(),
+                rt.state.assistant_mode
+            );
+        }
+    };
+
+    // Review View: the questions about a review.
+    assert_eq!(rt.state.quick_actions(), &QuickAction::ALL);
+    drawn(&rt, &QuickAction::ALL);
+
+    // Repo View's Ask: questions about the code.
+    rt.update(|s, tx| {
+        s.switch_workspace_view(WorkspaceView::Repo, Some(tx));
+        s.inspector_tab = InspectorTab::Assistant;
+    });
+    frames(&mut rt);
+    assert_eq!(rt.state.quick_actions(), &QuickAction::REPO_ASK);
+    drawn(&rt, &QuickAction::REPO_ASK);
+
+    // One of another view is refused, with a sentence, and nothing is asked.
+    rt.update(|s, _| s.run_assistant_quick_action(QuickAction::AddressComments));
+    assert!(rt.state.assistant.entries.is_empty());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("\"Address open review comments\" is not available here.")
+    );
+
+    // Code Mode: the changes it can make.
+    rt.update(|s, _| s.enter_code_mode());
+    frames(&mut rt);
+    assert!(rt.state.code_mode());
+    assert_eq!(rt.state.quick_actions(), &QuickAction::CODE);
+    drawn(&rt, &QuickAction::CODE);
+}
+
+#[test]
+fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_settings() {
+    use crate::code_mode_ui::{CODE_AGENT_NOTE_KEY, CODE_AGENT_SETTINGS_KEY, CODE_MODE_CODE_KEY};
+    use crate::settings::SettingsSection;
+    use glintdiff_core::assistant::code_mode::CodeModeRefusal;
+    use glintdiff_core::config::AssistantBackend;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.app_config.assistant.backend = AssistantBackend::ClaudeCode;
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.inspector_tab = InspectorTab::AstSymbols;
+    let mut rt = polled_window(state);
+    assert!(
+        rt.find(CODE_AGENT_NOTE_KEY).is_none(),
+        "no note before it is asked for"
+    );
+
+    // `ga` asks for Code Mode: it stays off, and the `AI` tab says why, with the way out.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    settle(&mut rt);
+    frames(&mut rt);
+    assert!(!rt.state.code_mode());
+    assert_eq!(rt.state.inspector_tab, InspectorTab::Assistant);
+    assert_eq!(rt.state.code_agent_note(), Some(CodeModeRefusal::Backend));
+    assert!(rt.find(CODE_AGENT_NOTE_KEY).is_some());
+    let text = drawn_text(&rt);
+    assert!(text.contains("Code Mode needs an ACP agent"), "{text}");
+    assert!(text.contains("claude-agent-acp"), "{text}");
+    assert!(rt.find(CODE_MODE_CODE_KEY).is_some(), "the toggle stays");
+
+    // The button opens Settings at the Assistant section.
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    rt.update(|s, _| s.settings.config_path_override = Some(cfg_path.clone()));
+    click(&mut rt, CODE_AGENT_SETTINGS_KEY);
+    frames(&mut rt);
+    assert!(rt.state.settings.open);
+    assert_eq!(rt.state.settings.section, SettingsSection::Assistant);
+    rt.update(|s, _| s.settings.open = false);
+
+    // With an agent Code Mode is offered for, the note is gone.
+    rt.update(|s, _| {
+        s.app_config.assistant.backend = AssistantBackend::Acp;
+        s.app_config.assistant.acp.command = "codex-acp".to_string();
+    });
+    frames(&mut rt);
+    assert_eq!(rt.state.code_agent_note(), None);
+    assert!(rt.find(CODE_AGENT_NOTE_KEY).is_none());
+
+    // An ACP agent Code Mode is not offered for says so too.
+    rt.update(|s, _| s.app_config.assistant.acp.command = "gemini --acp".to_string());
+    frames(&mut rt);
+    assert_eq!(rt.state.code_agent_note(), Some(CodeModeRefusal::Agent));
+
+    // Leaving Repo View takes the note away.
+    rt.update(|s, tx| s.switch_workspace_view(WorkspaceView::Review, Some(tx)));
+    frames(&mut rt);
+    assert!(rt.find(CODE_AGENT_NOTE_KEY).is_none());
+}
+
+#[test]
+fn copilot_with_a_switch_that_lets_it_do_more_is_refused_before_the_trust_question() {
+    use crate::code_mode_ui::{CODE_AGENT_NOTE_KEY, CODE_TRUST_KEY};
+    use glintdiff_core::assistant::code_mode::{CodeModeRefusal, CopilotSwitch};
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.app_config.assistant.acp.command = "copilot --acp --stdio --allow-all".to_string();
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.inspector_tab = InspectorTab::Assistant;
+    let mut rt = polled_window(state);
+
+    // The worktree is not trusted, and still no trust question: the switch is said first, in
+    // the status bar and the `AI` tab's note that leads to Settings → Assistant.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    frames(&mut rt);
+    let refusal = CodeModeRefusal::CopilotSwitch(CopilotSwitch::Named {
+        switch: "--allow-all",
+        why: "it lets Copilot act without asking you",
+    });
+    assert!(!rt.state.code_mode());
+    assert!(rt.find(CODE_TRUST_KEY).is_none());
+    assert!(rt.state.code_trust.is_none());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(&*refusal.sentence())
+    );
+    assert_eq!(rt.state.code_agent_note(), Some(refusal));
+    assert!(rt.find(CODE_AGENT_NOTE_KEY).is_some());
+    let text = drawn_text(&rt);
+    assert!(text.contains("`--allow-all`"), "{text}");
+
+    // Without the switch, the trust question comes.
+    rt.update(|s, _| s.app_config.assistant.acp.command = "copilot --acp --stdio".to_string());
+    frames(&mut rt);
+    assert_eq!(rt.state.code_agent_note(), None);
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    frames(&mut rt);
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
 }
 
 #[test]
@@ -28761,7 +29094,7 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
         assert!(rt.find(CODE_TRUST_KEY).is_none());
         assert_eq!(
             rt.state.status_message.as_deref(),
-            Some(CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
         );
         // A question is refused where it is sent, too.
         rt.update(|s, _| {
@@ -28780,7 +29113,7 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
         ga(&mut rt);
         assert_eq!(
             rt.state.status_message.as_deref(),
-            Some(CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
         );
 
         // Back on the working tree it stays off until it is asked for again.

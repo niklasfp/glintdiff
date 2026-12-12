@@ -4,11 +4,12 @@
 //! `glintdiff_core::assistant` / `glintdiff_core::assistant_setup`, shared with the TUI; this
 //! module only lays them out with Rune.
 
-use glintdiff_core::assistant::{ChatEntry, QuickAction, ToolStatus};
+use glintdiff_core::assistant::{ChatEntry, ToolStatus};
 use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
 use glintdiff_core::comment_labels::display_name;
 use glintdiff_core::config::SecretStatus;
 use glintdiff_core::store::DiffSide;
+use glintdiff_core::workspace_view::WorkspaceView;
 use rune::{Cursor, El, Tx, col, el, row, text};
 use rune_kit::{Kit, SegmentedControl, Switch, TextInput};
 
@@ -77,17 +78,30 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         stack = stack.child(mode_row);
     }
 
-    // Quick actions for what is currently focused, two per row so they fit a narrow drawer.
-    // They are questions about a review, so Code Mode has none.
+    // Why Code Mode cannot run with this agent, once the reviewer asked for it.
+    if let Some(note) = crate::code_mode_ui::render_agent_note(s, theme, kit) {
+        stack = stack.child(note);
+    }
+
+    // Quick actions of this view and mode for what is currently focused, two per row so they
+    // fit a narrow drawer. Repo View's labels are longer: a line takes as many as fit.
+    let repo = s.view() == WorkspaceView::Repo;
     let mut actions = col().key("assistant-quick-actions").w_full().gap(6.0);
-    for pair in QuickAction::ALL.chunks(2) {
+    for pair in s.quick_actions().chunks(2) {
         let mut line = row().w_full().gap(6.0);
+        if repo {
+            line = line.flex_wrap();
+        }
         for &action in pair {
             let available = enabled && !chat.busy && action.prompt(&ctx).is_some();
             line = line.child(pill_button(
                 format!("assistant-quick-{}", action.key()),
                 action.label(),
-                if available { theme.accent } else { theme.muted },
+                match (available, code) {
+                    (false, _) => theme.muted,
+                    (true, true) => theme.warn,
+                    (true, false) => theme.accent,
+                },
                 theme,
                 kit,
                 move |st: &mut AppState| st.run_assistant_quick_action(action),
@@ -95,9 +109,7 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         }
         actions = actions.child(line);
     }
-    if !code {
-        stack = stack.child(actions);
-    }
+    stack = stack.child(actions);
 
     // Transcript.
     if chat.entries.is_empty() {

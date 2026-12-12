@@ -1441,10 +1441,24 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
 
     // Text-entry overlays capture printable keys directly.
     match overlay {
-        Overlay::ThreadActionConfirm { .. } | Overlay::CodeModeTrust { .. } => {
+        Overlay::ThreadActionConfirm { .. } => {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Some(Msg::OverlayCancel),
                 KeyCode::Enter | KeyCode::Char('y') => Some(Msg::OverlayConfirm),
+                _ => None,
+            };
+        }
+        // The question's text scrolls under its keys at a small terminal.
+        Overlay::CodeModeTrust { .. } => {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Some(Msg::OverlayCancel),
+                KeyCode::Enter | KeyCode::Char('y') => Some(Msg::OverlayConfirm),
+                KeyCode::Down | KeyCode::Char('j') => Some(Msg::MoveDown),
+                KeyCode::Up | KeyCode::Char('k') => Some(Msg::MoveUp),
+                KeyCode::PageDown => Some(Msg::HalfPageDown(half_page * 2)),
+                KeyCode::PageUp => Some(Msg::HalfPageUp(half_page * 2)),
+                KeyCode::Home | KeyCode::Char('g') => Some(Msg::JumpTop),
+                KeyCode::End | KeyCode::Char('G') => Some(Msg::JumpBottom),
                 _ => None,
             };
         }

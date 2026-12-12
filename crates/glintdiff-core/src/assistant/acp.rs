@@ -52,8 +52,9 @@ use crate::config::AcpAssistantConfig;
 
 use super::agent_process::AgentProcess;
 use super::code_mode::{
-    Approval, CODE_SYSTEM_PROMPT, CodeTurn, PermissionBroker, PermissionDecision, PermissionKind,
-    PermissionPrompt, SessionAllowlist, is_ordinary_read, reads_need_asking, session_covers,
+    Approval, CODE_SYSTEM_PROMPT, CodeAgent, CodeModeRefusal, CodeTurn, PermissionBroker,
+    PermissionDecision, PermissionKind, PermissionPrompt, SessionAllowlist, code_agent_of,
+    copilot_widening, is_ordinary_read, reads_need_asking, session_covers,
 };
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::opencode::{self, OwnedAgent};
@@ -208,12 +209,12 @@ enum Place<'a> {
 ///
 /// Only for a turn [`super::code_mode::code_mode_refusal`] found nothing to refuse:
 /// [`super::runner::AssistantRunners`] asks it before calling this. The agent is started by
-/// [`RepoHost`] in the working tree, gets opencode's Code Mode switches
-/// ([`code_agent_command`]), and every permission request that is not for a review tool
-/// waits for the reviewer's answer through `code.broker`, except an edit inside the working tree
-/// while the reviewer allows those for the session (`code.allowlist`). An edit, deletion, move,
-/// command or fetch that completes without an approval GlintDiff gave stops the turn, and the
-/// agent with everything it started.
+/// [`RepoHost`] in the working tree with the switches of its own Code Mode
+/// ([`code_agent_command`], [`CodeModeSession`]), and every permission request that is not for
+/// a review tool waits for the reviewer's answer through `code.broker`, except an edit inside
+/// the working tree while the reviewer allows those for the session (`code.allowlist`). An
+/// edit, deletion, move, command or fetch that completes without an approval GlintDiff gave
+/// stops the turn, and the agent with everything it started.
 #[allow(clippy::too_many_arguments)]
 pub fn run_code_turn(
     cfg: &AcpAssistantConfig,
@@ -300,12 +301,35 @@ fn run_turn_with(
     {
         return Err(AssistantError::Config(refusal));
     }
-    let prefix = match place {
-        Place::Private { .. } => OPENCODE_AGENT_PREFIX,
-        Place::Repo(_) => CODE_AGENT_PREFIX,
+    // Code Mode starts only the agents it is offered for, by their program's own name, as
+    // `code_mode_refusal` found.
+    let code_agent = match place {
+        Place::Private { .. } => None,
+        Place::Repo(_) => Some(
+            code_agent_of(&argv)
+                .ok_or_else(|| AssistantError::Config(CodeModeRefusal::Agent.sentence().into()))?,
+        ),
     };
-    let owned_agent = runs_program(&argv, OPENCODE_PROGRAMS).then(|| OwnedAgent::new(prefix));
-    let server = ReviewServer::for_launch(&argv, owned_agent.as_ref());
+    let (prefix, owned_agent) = match place {
+        Place::Private { .. } => (
+            OPENCODE_AGENT_PREFIX,
+            runs_program(&argv, OPENCODE_PROGRAMS),
+        ),
+        Place::Repo(_) => (CODE_AGENT_PREFIX, code_agent == Some(CodeAgent::Opencode)),
+    };
+    let owned_agent = owned_agent.then(|| OwnedAgent::new(prefix));
+    // In Code Mode the server always has a name of its own for the launch: Copilot is started
+    // with a list of tools that names it ([`copilot_code_argv`]).
+    let server = match code_agent {
+        Some(_) if owned_agent.is_none() => ReviewServer::fresh(),
+        _ => ReviewServer::for_launch(&argv, owned_agent.as_ref()),
+    };
+    let argv = match code_agent {
+        Some(CodeAgent::Copilot) => {
+            copilot_code_argv(&argv, &server).map_err(AssistantError::Config)?
+        }
+        _ => argv,
+    };
     let mcp_server =
         McpServer::Stdio(McpServerStdio::new(server.name(), mcp_exe).args(mcp_args.to_vec()));
     let (resume, code_resume) = match place {
@@ -333,8 +357,14 @@ fn run_turn_with(
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(ToString::to_string),
-        codex_mcp_calls: runs_program(&argv, CODEX_PROGRAMS),
+        // In Code Mode the agent the turn starts says it, as it does for the permission
+        // requests ([`AnnouncedTools::for_code_mode`]); in Ask, the command.
+        codex_mcp_calls: match code_agent {
+            Some(agent) => agent == CodeAgent::Codex,
+            None => runs_program(&argv, CODEX_PROGRAMS),
+        },
         owned_agent,
+        code_agent,
         code: match place {
             Place::Private { .. } => None,
             Place::Repo(code) => Some(CodeGate::new(code)),
@@ -456,7 +486,12 @@ impl ReviewServer {
         if runs_program(argv, COPILOT_PROGRAMS) && picks_fixed_server(argv) {
             return Self(MCP_SERVER_NAME.to_string());
         }
-        // Letters and digits only: what agents keep as it is in the name of a tool.
+        Self::fresh()
+    }
+
+    /// A name made new for this launch. Letters and digits only: what agents keep as it is in
+    /// the name of a tool.
+    fn fresh() -> Self {
         Self(format!("{MCP_SERVER_NAME}{}", &random_name()[..16]))
     }
 
@@ -767,6 +802,8 @@ struct AnnouncedTools {
     /// Code Mode: the agent of GlintDiff's own, whose requests are the reviewer's to answer
     /// and whose calls name a review tool only as [`owned_review_call`] says.
     owned: Option<OwnedAgent>,
+    /// Code Mode: the agent the turn started.
+    code_agent: Option<CodeAgent>,
 }
 
 #[derive(Clone, Default)]
@@ -805,10 +842,13 @@ impl AnnouncedTools {
         self
     }
 
-    /// What a Code Mode connection to opencode in `owned` records.
-    fn for_code_mode(owned: Option<OwnedAgent>) -> Self {
+    /// What a Code Mode connection to `agent` records: for opencode, in GlintDiff's own agent
+    /// `owned`; for Codex's adapter, its calls of MCP tools as `execute` calls.
+    fn for_code_mode(agent: Option<CodeAgent>, owned: Option<OwnedAgent>) -> Self {
         Self {
             owned,
+            code_agent: agent,
+            codex_mcp_calls: agent == Some(CodeAgent::Codex),
             ..Self::default()
         }
     }
@@ -1253,8 +1293,19 @@ async fn code_permission(
     let kind = kinds.riskiest();
     let pkind = permission_kind(kind);
     // A review tool only reads; a call named like one that says it does anything else (a
-    // fetch, `other`) is asked like any other call.
-    if is_review_request(request, announced) && kinds.only_reads() {
+    // fetch, `other`) is asked like any other call. Two agents report a review tool otherwise,
+    // and only a review tool of this launch's server is taken for one: Codex's adapter reports
+    // it as a command whose title and input both name it ([`codex_review_call`]), and GitHub
+    // Copilot CLI and Claude Code's adapter report every MCP tool as `other`.
+    let codex_call = announced
+        .codex_tool(&id)
+        .is_some_and(|tool| codex_request_is_call(&announced.server, fields, tool));
+    let mcp_other = matches!(
+        announced.code_agent,
+        Some(CodeAgent::Copilot | CodeAgent::ClaudeAgent)
+    ) && !kinds.is_write()
+        && !kinds.any(ToolRisk::Fetch);
+    if is_review_request(request, announced) && (kinds.only_reads() || codex_call || mcp_other) {
         return match allow_once {
             Some(outcome) => outcome,
             None => {
@@ -1274,7 +1325,9 @@ async fn code_permission(
         });
         reject_outcome(request)
     };
-    if let Some(tool) = unlisted_code_tool(request, announced, &kinds) {
+    if announced.owned.is_some()
+        && let Some(tool) = unlisted_code_tool(request, announced, &kinds)
+    {
         return refuse(format!(
             "Refused \"{tool}\": in Code Mode the agent may use only opencode's tools for files, \
              commands and web pages, and GlintDiff's review tools."
@@ -1410,6 +1463,8 @@ struct AgentRequest {
     /// allows the review tools and nothing else ([`opencode`]), or in Code Mode what
     /// [`opencode_code_permission`] says.
     owned_agent: Option<OwnedAgent>,
+    /// The agent a Code Mode turn starts ([`code_agent_of`]); `None` outside Code Mode.
+    code_agent: Option<CodeAgent>,
     /// The id of a Code Mode session to continue, kept for this working tree ([`CodeSession`]).
     code_resume: Option<String>,
     /// Set for a Code Mode turn: what answers the agent's permission requests.
@@ -1673,6 +1728,7 @@ fn run_agent(
         return Err(refusal);
     }
     let code_mode = request.code.is_some();
+    let request_owned = request.owned_agent.is_some();
     // Declared before the agent so a private directory is removed after the agent has ended,
     // on every path.
     let (started, mut command) = match place {
@@ -1704,14 +1760,26 @@ fn run_agent(
                     code.workdir.display()
                 ))
             })?;
-            let command = code_agent_command(argv, &host, request.owned_agent.as_ref(), env)
-                .map_err(|e| {
-                    AssistantError::Config(format!(
-                        "Could not start `{}` in Code Mode: {e}. Install opencode, or change \
-                         the agent command under Settings → Assistant.",
-                        argv[0]
-                    ))
-                })?;
+            if let Some(refusal) = request
+                .code_agent
+                .and_then(|agent| project_files_refusal(agent, host.path()))
+            {
+                return Err(AssistantError::Config(refusal));
+            }
+            let command = code_agent_command(
+                argv,
+                &host,
+                request.owned_agent.as_ref(),
+                request.code_agent,
+                env,
+            )
+            .map_err(|e| {
+                AssistantError::Config(format!(
+                    "Could not start `{}` in Code Mode: {e}. Install the agent, or change the \
+                     agent command under Settings → Assistant.",
+                    argv[0]
+                ))
+            })?;
             (
                 Started::Repo {
                     workdir: host.path().to_path_buf(),
@@ -1868,11 +1936,18 @@ fn run_agent(
                  the agent and everything it started. Ask again to go on."
             )));
         }
-        Failure::LeftOwnedAgent(mode) if code_mode => {
+        Failure::LeftOwnedAgent(mode) if code_mode && request_owned => {
             return Err(AssistantError::Agent(format!(
                 "`{command_line}` switched its session from GlintDiff's own agent to \"{mode}\", \
                  so GlintDiff stopped it and everything it started. Code Mode runs only in \
                  GlintDiff's own agent, whose permissions GlintDiff set."
+            )));
+        }
+        Failure::LeftOwnedAgent(mode) if code_mode => {
+            return Err(AssistantError::Agent(format!(
+                "`{command_line}` switched its session to \"{mode}\", away from the mode in \
+                 which it asks before every change, so GlintDiff stopped it and everything it \
+                 started."
             )));
         }
         failure => failure,
@@ -1975,20 +2050,29 @@ fn agent_command_for(
 
 /// The process that runs a Code Mode agent in the working tree: [`RepoHost`] finds the program
 /// (never one the working tree supplies) and decides the working directory and what is taken out
-/// of the environment. opencode gets the same switches as in Ask ([`opencode::environment`],
-/// [`opencode::remove_overrides`]), with Code Mode's rules for the session's agent
-/// ([`opencode_code_permission`]). Only opencode is offered Code Mode
-/// ([`super::code_mode::code_mode_agent`]), so there is nothing to add for another program.
+/// of the environment. Each agent then gets the switches that make it ask before it changes
+/// anything:
 ///
-/// What the switches mean in the working tree: `OPENCODE_DISABLE_PROJECT_CONFIG` keeps its own
-/// opencode configuration, plugins, MCP servers and instruction files from being loaded, and
-/// `OPENCODE_DISABLE_CLAUDE_CODE` Claude Code's configuration, skills and agents. The plugins of
-/// the reviewer's own opencode configuration load, and one can answer a permission request
-/// itself.
+/// - opencode the same as in Ask ([`opencode::environment`], [`opencode::remove_overrides`]),
+///   with Code Mode's rules for the session's agent ([`opencode_code_permission`]).
+///   `OPENCODE_DISABLE_PROJECT_CONFIG` keeps the working tree's own opencode configuration,
+///   plugins, MCP servers and instruction files from being loaded, and
+///   `OPENCODE_DISABLE_CLAUDE_CODE` Claude Code's configuration, skills and agents. The plugins
+///   of the reviewer's own opencode configuration load, and one can answer a permission request
+///   itself.
+/// - Codex's adapter the same as in Ask ([`codex_environment`]): no shell and no web search, so
+///   the only thing it can change is a file, through a patch it asks for; the session is held in
+///   its `read-only` mode ([`CodeModeSession`]).
+/// - GitHub Copilot CLI without `COPILOT_ALLOW_ALL`, which would allow every call and trust the
+///   folder, and `COPILOT_ASSISTED_APPROVAL`, which has a model answer its permission requests,
+///   and with a list of tools that leaves out its shell ([`copilot_code_argv`]).
+/// - Claude Code's adapter nothing here: what keeps the project's settings out is an option of
+///   its session ([`claude_code_options`]).
 fn code_agent_command(
     argv: &[String],
     host: &RepoHost,
     owned_agent: Option<&OwnedAgent>,
+    code_agent: Option<CodeAgent>,
     env: EnvLookup,
 ) -> std::io::Result<Command> {
     let mut command = host.command(argv)?;
@@ -2001,6 +2085,17 @@ fn code_agent_command(
         ));
         opencode::remove_overrides(&mut command);
     }
+    match code_agent {
+        Some(CodeAgent::Codex) => {
+            command.envs(codex_environment(env));
+        }
+        Some(CodeAgent::Copilot) => {
+            command
+                .env_remove("COPILOT_ALLOW_ALL")
+                .env_remove("COPILOT_ASSISTED_APPROVAL");
+        }
+        _ => {}
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2008,6 +2103,103 @@ fn code_agent_command(
     // Last, so nothing added above brings back what the host takes out.
     host.host(&mut command);
     Ok(command)
+}
+
+/// GitHub Copilot CLI's own tools a Code Mode session is given, by the names
+/// `--available-tools` takes (Copilot 1.0.119): reading (`view`), searching and editing files.
+/// Its shell is left out, because Copilot runs the commands it takes for read-only without
+/// asking, and so are fetching and searching the web, sub-agents (`task`), its memory, its
+/// database, skills and every MCP server but GlintDiff's.
+const COPILOT_CODE_TOOLS: &[&str] = &[
+    "view",
+    "create",
+    "edit",
+    "str_replace_editor",
+    "apply_patch",
+    "grep",
+    "glob",
+    "rg",
+];
+
+/// The command a Code Mode turn starts GitHub Copilot CLI with: the reviewer's command without
+/// any `--available-tools` of its own (the preset's names GlintDiff's server under its fixed
+/// name, which is the whole list in Ask), and at its end `--available-tools=` with GlintDiff's
+/// server under the name it has for this launch and [`COPILOT_CODE_TOOLS`], comma-separated as
+/// GitHub documents the option. The command's first word is Copilot itself ([`code_agent_of`]),
+/// so what is added reaches Copilot.
+///
+/// A command with a switch that lets Copilot do more ([`copilot_widening`]) is refused, with
+/// the sentence [`code_mode_agent`](super::code_mode::code_mode_agent) refuses it with before.
+fn copilot_code_argv(argv: &[String], server: &ReviewServer) -> Result<Vec<String>, String> {
+    if let Some(switch) = copilot_widening(argv) {
+        return Err(CodeModeRefusal::CopilotSwitch(switch)
+            .sentence()
+            .into_owned());
+    }
+    const OPTION: &str = "--available-tools";
+    let mut kept = Vec::with_capacity(argv.len() + 1);
+    let mut words = argv.iter();
+    if let Some(program) = words.next() {
+        kept.push(program.clone());
+    }
+    let mut in_option = false;
+    for word in words {
+        if word == OPTION {
+            in_option = true;
+            continue;
+        }
+        if in_option && !word.starts_with('-') {
+            continue;
+        }
+        in_option = false;
+        if word.starts_with(&format!("{OPTION}=")) {
+            continue;
+        }
+        kept.push(word.clone());
+    }
+    let tools: Vec<&str> = std::iter::once(server.name())
+        .chain(COPILOT_CODE_TOOLS.iter().copied())
+        .collect();
+    kept.push(format!("{OPTION}={}", tools.join(",")));
+    Ok(kept)
+}
+
+/// Files of the working tree that an agent would load from the folder it works in, and run or
+/// start without asking, which its Code Mode launch cannot switch off: Codex's project
+/// configuration (`.codex`: its MCP servers, hooks and rules; the adapter marks the folder of
+/// the session trusted), and GitHub Copilot CLI's workspace MCP servers, repository hooks and
+/// repository settings (with hooks and plugins), which it reads once the folder is trusted in
+/// its own configuration. opencode is started with the project's configuration switched off,
+/// and Claude Code's adapter with the user's settings only ([`claude_code_options`]).
+fn agent_project_files(agent: CodeAgent) -> &'static [&'static str] {
+    match agent {
+        CodeAgent::Codex => &[".codex"],
+        CodeAgent::Copilot => &[
+            ".mcp.json",
+            ".github/mcp.json",
+            ".github/hooks",
+            ".github/copilot",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+        ],
+        CodeAgent::Opencode | CodeAgent::ClaudeAgent => &[],
+    }
+}
+
+/// Why `agent` is not started in the working tree `workdir`: it has one of the agent's
+/// [`agent_project_files`]. Asked on the turn's own thread, before anything is started; a file
+/// the agent creates during a turn is seen before the next.
+fn project_files_refusal(agent: CodeAgent, workdir: &Path) -> Option<String> {
+    let found = agent_project_files(agent)
+        .iter()
+        .find(|path| std::fs::symlink_metadata(workdir.join(path)).is_ok())?;
+    Some(format!(
+        "Code Mode does not start {name} in this worktree, because it has `{found}`: {name} loads \
+         it from the folder it works in and can run or start what it names without asking. Move \
+         it out of the worktree, or pick opencode or Claude Code's ACP adapter, which are started \
+         without the project's own settings.",
+        name = agent.name(),
+    ))
 }
 
 /// [`agent_command_for`], with an agent of GlintDiff's own for opencode made on the spot.
@@ -2315,6 +2507,82 @@ fn describe_failure(
     }
 }
 
+/// What GlintDiff tells an agent it can do in the handshake: nothing (no file system, no
+/// terminal), and for GitHub Copilot CLI in Code Mode that a person answers its permission
+/// requests. Copilot takes a client that does not say so for automation (Copilot 1.0.119,
+/// `copilot help acp`), which can deny what would ask; the Code Mode turn is the one place a
+/// person does answer them.
+fn client_capabilities(code_agent: Option<CodeAgent>) -> ClientCapabilities {
+    let capabilities = ClientCapabilities::default();
+    if code_agent != Some(CodeAgent::Copilot) {
+        return capabilities;
+    }
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "github.com/copilot".to_string(),
+        json!({ "interactive": true }),
+    );
+    capabilities.meta(meta)
+}
+
+/// Claude Code's built-in tools a Code Mode session of its ACP adapter has: reading, searching
+/// and editing files. Everything else is taken away ([`CLAUDE_CODE_WITHOUT`]).
+const CLAUDE_CODE_TOOLS: &[&str] = &[
+    "Read",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "Glob",
+    "Grep",
+];
+
+/// Claude Code's tools a Code Mode session of its ACP adapter does not have: its shell, whose
+/// read-only commands run without asking even in the Manual mode, the web, sub-agents and
+/// task lists (reported as `think`), skills, and the plan mode switches.
+const CLAUDE_CODE_WITHOUT: &[&str] = &[
+    "Bash",
+    "BashOutput",
+    "KillShell",
+    "PowerShell",
+    "WebFetch",
+    "WebSearch",
+    "Task",
+    "Agent",
+    "TodoWrite",
+    "Skill",
+    "SlashCommand",
+    "EnterPlanMode",
+    "ExitPlanMode",
+];
+
+/// The options of a Code Mode session of Claude Code's ACP adapter, which it hands to Claude
+/// Code as they are (`_meta.claudeCode.options`, claude-agent-acp 0.115.1): the user's own
+/// settings only (`settingSources: ["user"]`, so the working tree's `.claude` settings, hooks,
+/// `CLAUDE.md` and project MCP servers are not loaded), [`CLAUDE_CODE_TOOLS`] and none of
+/// [`CLAUDE_CODE_WITHOUT`]. The adapter fixes the working directory and the permission handling
+/// itself.
+fn claude_code_options() -> serde_json::Map<String, Value> {
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "claudeCode".to_string(),
+        json!({
+            "options": {
+                "settingSources": ["user"],
+                "tools": CLAUDE_CODE_TOOLS,
+                "disallowedTools": CLAUDE_CODE_WITHOUT,
+            }
+        }),
+    );
+    meta
+}
+
+/// What a new, resumed or loaded session is given besides its directory and the review tools'
+/// server: Code Mode's options for Claude Code's adapter, nothing for any other agent.
+fn session_meta(code_agent: Option<CodeAgent>) -> Option<serde_json::Map<String, Value>> {
+    (code_agent == Some(CodeAgent::ClaudeAgent)).then(claude_code_options)
+}
+
 /// The whole ACP exchange for one question: handshake, session, prompt, streamed updates.
 async fn converse<T>(
     transport: T,
@@ -2331,7 +2599,7 @@ where
     let updates_tx = inbound_tx.clone();
     let permissions_tx = inbound_tx;
     let announced = match &request.code {
-        Some(_) => AnnouncedTools::for_code_mode(request.owned_agent.clone()),
+        Some(_) => AnnouncedTools::for_code_mode(request.code_agent, request.owned_agent.clone()),
         None => AnnouncedTools::for_agent(request.codex_mcp_calls, request.owned_agent.is_some()),
     }
     .with_server(&request.server);
@@ -2398,7 +2666,7 @@ async fn session_turn(
     limits: Timeouts,
 ) -> Result<TurnOutcome, Failure> {
     let init = InitializeRequest::new(ProtocolVersion::V1)
-        .client_capabilities(ClientCapabilities::default())
+        .client_capabilities(client_capabilities(request.code_agent))
         .client_info(Implementation::new("glintdiff", crate::APP_VERSION));
     let init = wait_on(
         cx.send_request(init).block_task(),
@@ -2468,6 +2736,9 @@ async fn session_turn(
             if let Some(prompt) = &system_prompt {
                 new = new.system_prompt(prompt.clone());
             }
+            if let Some(meta) = session_meta(request.code_agent) {
+                new = new.meta(meta);
+            }
             let response = wait_on(
                 cx.send_request(new).block_task(),
                 cancel,
@@ -2487,6 +2758,7 @@ async fn session_turn(
         }
     };
 
+    let mut code_mode_id = None;
     match &request.owned_agent {
         // opencode's read-only mode (`plan`) is one of its own agents, whose rules the
         // reviewer's configuration can change; the session runs in GlintDiff's agent instead,
@@ -2503,14 +2775,40 @@ async fn session_turn(
             )
             .await?;
         }
-        // Never reached with an agent that is offered Code Mode: the session of any other
-        // must not run with that agent's own permissions.
+        // Code Mode with another agent runs in the mode in which that agent asks before every
+        // change; a session that cannot be put there gets no question.
         None if request.code.is_some() => {
-            return Err(Failure::Session(
-                "Code Mode runs only in GlintDiff's own opencode agent, and the agent was not \
-                 started with one"
-                    .to_string(),
-            ));
+            let Some((agent, wanted)) = request
+                .code_agent
+                .and_then(|agent| Some((agent, CodeModeSession::of(agent)?)))
+            else {
+                return Err(Failure::Session(
+                    "Code Mode runs only an agent it is offered for, and the agent was not \
+                     started as one"
+                        .to_string(),
+                ));
+            };
+            let what = format!("its \"{}\" mode", wanted.label);
+            let selected = select_required_mode(
+                cx,
+                &session_id,
+                config_options.as_deref(),
+                modes,
+                &|id| wanted.is(id),
+                &what,
+                "the selection of the mode that asks",
+                cancel,
+                limits,
+            )
+            .await?
+            .map_err(|detail| {
+                Failure::Session(format!(
+                    "Code Mode runs {} in {what}, in which it asks before every change, and \
+                     {detail}, so the question was not sent",
+                    agent.name()
+                ))
+            })?;
+            code_mode_id = Some(selected);
         }
         None => {
             select_read_only_mode(
@@ -2569,6 +2867,7 @@ async fn session_turn(
         codex_mcp_calls: request.codex_mcp_calls,
         owned_agent: request.owned_agent.clone(),
         code: request.code.clone(),
+        code_mode_id,
         ..StreamState::default()
     };
     if let Some(gate) = &request.code {
@@ -2723,6 +3022,9 @@ async fn restore_session(
         if let Some(prompt) = system_prompt {
             resume = resume.system_prompt(prompt.clone());
         }
+        if let Some(meta) = session_meta(request.code_agent) {
+            resume = resume.meta(meta);
+        }
         let response = wait_on(
             cx.send_request(resume).block_task(),
             cancel,
@@ -2743,6 +3045,9 @@ async fn restore_session(
             LoadSessionRequest::new(previous.clone(), session_dir).mcp_servers(mcp_servers);
         if let Some(prompt) = system_prompt {
             load = load.system_prompt(prompt.clone());
+        }
+        if let Some(meta) = session_meta(request.code_agent) {
+            load = load.meta(meta);
         }
         let response = wait_on(
             cx.send_request(load).block_task(),
@@ -2885,61 +3190,126 @@ async fn select_owned_agent(
     cancel: &AtomicBool,
     limits: Timeouts,
 ) -> Result<(), Failure> {
-    let is_agent = |id: &str, _: &str| id == agent;
+    select_required_mode(
+        cx,
+        session_id,
+        options,
+        modes,
+        &|id| id == agent,
+        "the agent",
+        "the selection of GlintDiff's agent",
+        cancel,
+        limits,
+    )
+    .await?
+    .map(|_| ())
+    .map_err(Failure::NotOwnedAgent)
+}
+
+/// The session mode a Code Mode turn of an agent other than opencode runs in, the one in which
+/// the agent asks the client before every edit and command it does not take for read-only:
+/// Codex's `read-only` (a read-only sandbox, asking before each patch), GitHub Copilot CLI's
+/// `agent` (its default, asking; `plan` and `autopilot` are not it), and Claude Code's adapter's
+/// `default` (Manual, "Always ask before making changes"; it starts in `auto` otherwise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeModeSession {
+    /// What the reviewer is told the mode is called.
+    label: &'static str,
+    /// The id (or for Copilot, the fragment of the URL that is its id) of the mode.
+    id: &'static str,
+}
+
+impl CodeModeSession {
+    fn of(agent: CodeAgent) -> Option<Self> {
+        let (label, id) = match agent {
+            CodeAgent::Opencode => return None,
+            CodeAgent::Codex => ("Read Only", "read-only"),
+            CodeAgent::Copilot => ("Agent", "agent"),
+            CodeAgent::ClaudeAgent => ("Manual", "default"),
+        };
+        Some(Self { label, id })
+    }
+
+    /// Whether a mode's id is this one. Copilot's ids are URLs whose fragment names the mode.
+    fn is(&self, id: &str) -> bool {
+        id == self.id
+            || id
+                .strip_prefix("https://agentclientprotocol.com/protocol/session-modes#")
+                .is_some_and(|fragment| fragment == self.id)
+    }
+}
+
+/// Puts the session in the mode `wanted` accepts, through the session mode config option or
+/// `session/set_mode`, and gives back its id, or why it could not: the agent did not offer such
+/// a mode, refused it, or did not show it selected.
+#[allow(clippy::too_many_arguments)]
+async fn select_required_mode(
+    cx: &ConnectionTo<Agent>,
+    session_id: &str,
+    options: Option<&[SessionConfigOption]>,
+    modes: Option<SessionModeState>,
+    wanted: &dyn Fn(&str) -> bool,
+    what: &str,
+    stage: &'static str,
+    cancel: &AtomicBool,
+    limits: Timeouts,
+) -> Result<Result<String, String>, Failure> {
+    let is_wanted = |id: &str, _: &str| wanted(id);
     if let Some((config_id, value, _, selected)) =
-        find_select_value(options, SessionConfigOptionCategory::Mode, is_agent)
+        find_select_value(options, SessionConfigOptionCategory::Mode, is_wanted)
     {
         if selected {
-            return Ok(());
+            return Ok(Ok(value));
         }
         let set =
             SetSessionConfigOptionRequest::new(session_id.to_string(), config_id, value.as_str());
-        let response = wait_on(
+        let response = match wait_on(
             cx.send_request(set).block_task(),
             cancel,
             limits.session,
-            "the selection of GlintDiff's agent",
+            stage,
         )
         .await?
-        .map_err(|e| Failure::NotOwnedAgent(format!("it refused the agent: {e}")))?;
+        {
+            Ok(response) => response,
+            Err(e) => return Ok(Err(format!("it refused {what}: {e}"))),
+        };
         let taken = find_select_value(
             Some(&response.config_options),
             SessionConfigOptionCategory::Mode,
-            is_agent,
+            is_wanted,
         )
         .is_some_and(|(_, _, _, selected)| selected);
-        return if taken {
-            Ok(())
+        return Ok(if taken {
+            Ok(value)
         } else {
-            Err(Failure::NotOwnedAgent(
-                "the session did not show the agent selected".to_string(),
-            ))
-        };
+            Err(format!("the session did not show {what} selected"))
+        });
     }
     let offered = modes.and_then(|modes| {
         let found = modes
             .available_modes
             .iter()
-            .find(|m| m.id.0.as_ref() == agent)?;
+            .find(|m| wanted(m.id.0.as_ref()))?;
         Some((found.id.clone(), modes.current_mode_id == found.id))
     });
     let Some((mode, current)) = offered else {
-        return Err(Failure::NotOwnedAgent(
-            "it did not offer the agent".to_string(),
-        ));
+        return Ok(Err(format!("it did not offer {what}")));
     };
     if !current {
-        let set = SetSessionModeRequest::new(session_id.to_string(), mode);
-        wait_on(
+        let set = SetSessionModeRequest::new(session_id.to_string(), mode.clone());
+        if let Err(e) = wait_on(
             cx.send_request(set).block_task(),
             cancel,
             limits.session,
-            "the selection of GlintDiff's agent",
+            stage,
         )
         .await?
-        .map_err(|e| Failure::NotOwnedAgent(format!("it refused the agent: {e}")))?;
+        {
+            return Ok(Err(format!("it refused {what}: {e}")));
+        }
     }
-    Ok(())
+    Ok(Ok(mode.0.to_string()))
 }
 
 /// Picks `model` from the session's model option. Returns the chosen model's name, or a notice
@@ -3057,6 +3427,10 @@ struct StreamState {
     /// approval is spent once its call ends, so anything more the agent reports for one of
     /// these calls (other than its output) ran unasked.
     spent: HashSet<String>,
+    /// Code Mode, for an agent other than opencode: the session mode GlintDiff selected, in
+    /// which the agent asks before every change ([`CodeModeSession`]). A switch away from it
+    /// stops the turn, as leaving GlintDiff's own agent does for opencode.
+    code_mode_id: Option<String>,
 }
 
 /// `prompt`, worded so that no agent takes it for a command of its own.
@@ -3338,8 +3712,13 @@ impl StreamState {
 
     /// Notes a switch of the session's agent or mode while it runs in GlintDiff's agent.
     fn mode_changed(&mut self, mode: &str) {
-        if let Some(agent) = &self.owned_agent
-            && mode != agent.name()
+        let held = match (&self.owned_agent, &self.code_mode_id) {
+            (Some(agent), _) => Some(agent.name()),
+            (None, Some(id)) => Some(id.as_str()),
+            (None, None) => None,
+        };
+        if let Some(held) = held
+            && mode != held
             && self.left_agent.is_none()
         {
             self.left_agent = Some(mode.to_string());
@@ -3636,7 +4015,11 @@ impl StreamState {
         if let Some(is_error) = is_error
             && self.finished.insert(id.to_string())
         {
-            if self.code.is_some() && self.tools.get(id).is_some_and(needs_code_approval) {
+            if self.code.is_some()
+                && self.tools.get(id).is_some_and(|tool| {
+                    needs_code_approval(tool) && !self.is_codex_review_call(tool)
+                })
+            {
                 self.spent.insert(id.to_string());
             }
             if let Some(tool) = self.tools.get(id).filter(|_| !is_error) {
@@ -3720,12 +4103,16 @@ impl StreamState {
         let (Some(gate), Some(tool)) = (&self.code, self.tools.get(id)) else {
             return;
         };
+        // Codex's adapter reports a call of a review tool as a command ([`codex_review_call`]).
+        let needs_approval = needs_code_approval(tool) && !self.is_codex_review_call(tool);
         if tool.completed {
-            let unlisted = tool
-                .names
-                .iter()
-                .any(|name| !is_code_tool(self.owned_agent.as_ref(), name));
-            if unlisted || needs_code_approval(tool) && gate.approval(id).is_none() {
+            // opencode's tools are known by name; another agent's go by their kind alone.
+            let unlisted = self.owned_agent.is_some()
+                && tool
+                    .names
+                    .iter()
+                    .any(|name| !is_code_tool(self.owned_agent.as_ref(), name));
+            if unlisted || needs_approval && gate.approval(id).is_none() {
                 self.unasked.get_or_insert_with(|| tool.title.clone());
             } else if gate.was_refused(id) {
                 self.ran_refused.get_or_insert_with(|| tool.title.clone());
@@ -3734,7 +4121,7 @@ impl StreamState {
             }
             return;
         }
-        if !needs_code_approval(tool) {
+        if !needs_approval {
             return;
         }
         let edit = matches!(
@@ -11062,9 +11449,10 @@ done
     }
 
     #[test]
-    fn a_code_mode_turn_of_an_agent_without_glintdiffs_own_agent_is_refused() {
-        // Only opencode is started with GlintDiff's own agent; any other program is refused
-        // before the question instead of being switched to a `build` mode of its own.
+    fn a_code_mode_turn_of_an_agent_code_mode_is_not_offered_for_is_refused() {
+        // Only the agents Code Mode knows are started, each with its own switches; any other
+        // program is refused before it is started, instead of being switched to a `build` mode
+        // of its own.
         let s = scratch();
         let script = fake_opencode(&s, "{}", "", END);
         let other = s.root.join("bin/my-agent");
@@ -11080,22 +11468,12 @@ done
             &cancel,
             |_, _, _| None,
         );
-        let Err(AssistantError::Agent(message)) = run.result else {
+        let Err(AssistantError::Config(message)) = run.result else {
             panic!("{:?}", run.result);
         };
-        assert!(
-            message.contains("GlintDiff's own opencode agent"),
-            "{message}"
-        );
-        let log = received(&s);
-        assert!(
-            log.iter().all(|m| m["method"] != "session/set_mode"),
-            "{log:?}"
-        );
-        assert!(
-            log.iter().all(|m| m["method"] != "session/prompt"),
-            "{log:?}"
-        );
+        assert_eq!(message, CodeModeRefusal::Agent.sentence());
+        assert!(received(&s).is_empty());
+        assert!(!s.root.join("agent-cwd.txt").exists());
     }
 
     #[test]
@@ -11177,6 +11555,7 @@ done
             &[script.display().to_string(), "acp".to_string()],
             &host,
             Some(&agent),
+            Some(CodeAgent::Opencode),
             |_| None,
         )
         .unwrap();
@@ -11196,5 +11575,789 @@ done
             "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
             Some("1".to_string())
         )));
+    }
+
+    /// The session modes each agent offers, as its adapter lists them: Codex's adapter
+    /// (2.13.0) opens in `agent`, Copilot (1.0.119) by URL and here in `plan`, Claude Code's
+    /// adapter (0.115.1) in `auto`.
+    fn modes_of(agent: CodeAgent) -> &'static str {
+        match agent {
+            CodeAgent::Codex => {
+                r#"{"currentModeId":"agent","availableModes":[{"id":"read-only","name":"Read Only"},{"id":"agent","name":"Agent"},{"id":"agent-full-access","name":"Agent (full access)"}]}"#
+            }
+            CodeAgent::Copilot => {
+                r#"{"currentModeId":"https://agentclientprotocol.com/protocol/session-modes#plan","availableModes":[{"id":"https://agentclientprotocol.com/protocol/session-modes#agent","name":"Agent"},{"id":"https://agentclientprotocol.com/protocol/session-modes#plan","name":"Plan"},{"id":"https://agentclientprotocol.com/protocol/session-modes#autopilot","name":"Autopilot"}]}"#
+            }
+            CodeAgent::ClaudeAgent => {
+                r#"{"currentModeId":"auto","availableModes":[{"id":"default","name":"Manual"},{"id":"acceptEdits","name":"Accept Edits"},{"id":"plan","name":"Plan"},{"id":"auto","name":"Auto"},{"id":"bypassPermissions","name":"Bypass Permissions"}]}"#
+            }
+            CodeAgent::Opencode => unreachable!("opencode has its own stand-in"),
+        }
+    }
+
+    /// The id of the mode each agent is held in.
+    fn asking_mode(agent: CodeAgent) -> &'static str {
+        match agent {
+            CodeAgent::Codex => "read-only",
+            CodeAgent::Copilot => "https://agentclientprotocol.com/protocol/session-modes#agent",
+            CodeAgent::ClaudeAgent => "default",
+            CodeAgent::Opencode => unreachable!(),
+        }
+    }
+
+    /// The agents Code Mode is offered for besides opencode, with the program name each is
+    /// installed under.
+    const OTHER_AGENTS: [(CodeAgent, &str); 3] = [
+        (CodeAgent::Codex, "codex-acp"),
+        (CodeAgent::Copilot, "copilot"),
+        (CodeAgent::ClaudeAgent, "claude-agent-acp"),
+    ];
+
+    /// A stand-in ACP agent installed as `program` (`codex-acp`, `copilot`,
+    /// `claude-agent-acp`), answering `session/new` with `modes` (the file `modes` in the
+    /// scratch directory replaces them) and the config options of the file `config-options`
+    /// when there is one, whose `currentValue` a `session/set_config_option` sets. It records its arguments (`agent-argv.txt`, one per
+    /// line), the variables Code Mode sets or removes for it, and the review tools' server
+    /// (`agent-server.txt`). `on_prompt` runs for `session/prompt` with `$id` and `$SERVER` set.
+    fn fake_code_agent(s: &Scratch, program: &str, modes: &str, on_prompt: &str) -> PathBuf {
+        let root = s.root.display();
+        let body = format!(
+            r#"#!/bin/sh
+LOG="{root}/received.jsonl"
+pwd -P > "{root}/agent-cwd.txt"
+for arg in "$@"; do printf '%s\n' "$arg"; done > "{root}/agent-argv.txt"
+printf '%s' "${{INITIAL_AGENT_MODE-unset}}" > "{root}/agent-initial-mode.txt"
+printf '%s' "${{CODEX_CONFIG-unset}}" > "{root}/agent-codex-config.txt"
+MODES='{modes}'
+[ -e "{root}/modes" ] && MODES=$(cat "{root}/modes")
+CONFIG=''
+[ -e "{root}/config-options" ] && CONFIG=$(cat "{root}/config-options")
+SERVER=''
+{PRELUDE}
+while read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s\n' "$line" | sed -nE 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      reply "$id" '{{"protocolVersion":1,"agentCapabilities":{{}},"agentInfo":{{"name":"{program}","version":"1.0.0"}}}}' ;;
+    *'"method":"session/new"'*)
+      SERVER=$(printf '%s\n' "$line" | sed -nE 's/.*"name":"(glintdiff[0-9a-f]{{16}})".*/\1/p')
+      printf '%s' "$SERVER" > "{root}/agent-server.txt"
+      reply "$id" "{{\"sessionId\":\"sess-1\",\"modes\":$MODES${{CONFIG:+,\"configOptions\":$CONFIG}}}}" ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_title"'*)
+      reply "$id" '{{}}' ;;
+    *'"method":"session/set_config_option"'*)
+      value=$(printf '%s\n' "$line" | sed -nE 's/.*"value":"([^"]*)".*/\1/p')
+      CONFIG=$(printf '%s' "$CONFIG" | sed -E "s/\"currentValue\":\"[^\"]*\"/\"currentValue\":\"$value\"/")
+      reply "$id" "{{\"configOptions\":$CONFIG}}" ;;
+    *'"method":"session/prompt"'*)
+{on_prompt}
+      ;;
+  esac
+done
+"#
+        );
+        crate::test_support::write_executable(&s.root.join("bin"), program, &body)
+    }
+
+    /// A command call of `command`, announced and asked for under `call`, which runs only when
+    /// allowed and fails otherwise.
+    fn command(perm: &str, call: &str, command: &str) -> String {
+        format!(
+            r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"{call}","title":"{command}","kind":"execute","status":"pending","rawInput":{{"command":"{command}"}}}}'
+      ask {perm} '{{"toolCallId":"{call}","title":"{command}","kind":"execute","rawInput":{{"command":"{command}"}}}}'
+      case "$answer" in
+        *allow-once*) notify '{{"sessionUpdate":"tool_call_update","toolCallId":"{call}","status":"completed"}}' ;;
+        *) notify '{{"sessionUpdate":"tool_call_update","toolCallId":"{call}","status":"failed"}}' ;;
+      esac"#
+        )
+    }
+
+    fn methods(s: &Scratch) -> Vec<String> {
+        received(s)
+            .iter()
+            .filter_map(|m| m["method"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn every_agent_asks_the_reviewer_before_an_edit_and_a_command() {
+        for (agent, program) in OTHER_AGENTS {
+            let s = scratch();
+            let file = s.workdir.join("src/lib.rs");
+            let on_prompt = format!(
+                "{}{}{END}",
+                edit("perm-1", "call-1", &file.display().to_string()),
+                command("perm-2", "call-2", "cargo test"),
+            );
+            let script = fake_code_agent(&s, program, modes_of(agent), &on_prompt);
+            let run = run_code(
+                &s,
+                &script,
+                &turn_in(&s),
+                &mut None,
+                Timeouts::default(),
+                &AtomicBool::new(false),
+                |prompt, _, _| {
+                    Some(match prompt.kind {
+                        PermissionKind::Edit => PermissionDecision::AllowOnce,
+                        _ => PermissionDecision::Reject,
+                    })
+                },
+            );
+            assert!(
+                run.result.is_ok(),
+                "{program}: {:?}",
+                run.result.map(|_| ())
+            );
+            // Both reached the reviewer as what they are, and the answers were the agent's
+            // "once" and "reject" options, never "always".
+            let kinds: Vec<PermissionKind> = run.prompts.iter().map(|p| p.kind).collect();
+            assert_eq!(
+                kinds,
+                [PermissionKind::Edit, PermissionKind::Execute],
+                "{program}"
+            );
+            assert_eq!(run.prompts[1].targets, ["cargo test"], "{program}");
+            assert_eq!(answer_to(&s, "perm-1"), "allow-once", "{program}");
+            assert_eq!(answer_to(&s, "perm-2"), "reject-once", "{program}");
+            // In the working tree, and held in the mode in which the agent asks.
+            assert_eq!(
+                recorded(&s, "agent-cwd.txt"),
+                s.workdir.display().to_string(),
+                "{program}"
+            );
+            let log = received(&s);
+            let set_mode = log
+                .iter()
+                .find(|m| m["method"] == "session/set_mode")
+                .unwrap_or_else(|| panic!("{program}: no mode selected: {log:?}"));
+            assert_eq!(
+                set_mode["params"]["modeId"],
+                asking_mode(agent),
+                "{program}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_edit_or_command_that_completes_unasked_stops_every_agent() {
+        for (agent, program) in OTHER_AGENTS {
+            for (kind, title) in [("edit", "Edit src/lib.rs"), ("execute", "rm -rf target")] {
+                let s = scratch();
+                let on_prompt = format!(
+                    r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"{title}","kind":"{kind}","status":"pending"}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}'
+      while read -r line; do printf '%s\n' "$line" >> "$LOG"; done"#
+                );
+                let script = fake_code_agent(&s, program, modes_of(agent), &on_prompt);
+                let run = run_code(
+                    &s,
+                    &script,
+                    &turn_in(&s),
+                    &mut None,
+                    Timeouts::default(),
+                    &AtomicBool::new(false),
+                    |_, _, _| Some(PermissionDecision::AllowOnce),
+                );
+                let Err(AssistantError::Agent(message)) = &run.result else {
+                    panic!("{program} {kind}: {:?}", run.result.map(|_| ()));
+                };
+                assert!(
+                    message.contains(&format!("ran \"{title}\" without your approval")),
+                    "{program} {kind}: {message}"
+                );
+                assert!(run.prompts.is_empty(), "{program} {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_the_mode_that_asks_stops_every_agent() {
+        for (agent, program) in OTHER_AGENTS {
+            let s = scratch();
+            let on_prompt = r#"
+      notify '{"sessionUpdate":"current_mode_update","currentModeId":"yolo"}'
+      while read -r line; do printf '%s\n' "$line" >> "$LOG"; done"#;
+            let script = fake_code_agent(&s, program, modes_of(agent), on_prompt);
+            let run = run_code(
+                &s,
+                &script,
+                &turn_in(&s),
+                &mut None,
+                Timeouts::default(),
+                &AtomicBool::new(false),
+                |_, _, _| Some(PermissionDecision::AllowOnce),
+            );
+            let Err(AssistantError::Agent(message)) = &run.result else {
+                panic!("{program}: {:?}", run.result.map(|_| ()));
+            };
+            assert!(
+                message.contains("switched its session to \"yolo\", away from the mode in which"),
+                "{program}: {message}"
+            );
+        }
+    }
+
+    /// Codex's adapter (2.13.0) offers its modes as a config option of the category `mode` as
+    /// well, opening in `agent`.
+    const CODEX_MODE_OPTION: &str = r#"[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"agent","options":[{"value":"read-only","name":"Read Only"},{"value":"agent","name":"Agent"},{"value":"agent-full-access","name":"Agent (full access)"}]}]"#;
+
+    #[test]
+    fn codex_is_held_in_read_only_through_its_mode_option() {
+        let s = scratch();
+        std::fs::write(s.root.join("config-options"), CODEX_MODE_OPTION).unwrap();
+        let script = fake_code_agent(&s, "codex-acp", modes_of(CodeAgent::Codex), END);
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| None,
+        );
+        assert!(run.result.is_ok(), "{:?}", run.result.map(|_| ()));
+        let log = received(&s);
+        let set: Vec<&Value> = log
+            .iter()
+            .filter(|m| m["method"] == "session/set_config_option")
+            .collect();
+        assert_eq!(set.len(), 1, "{log:?}");
+        assert_eq!(set[0]["params"]["configId"], "mode");
+        assert_eq!(set[0]["params"]["value"], "read-only");
+        // The option is the one way the mode is set, and it is set before the question.
+        let methods = methods(&s);
+        assert!(
+            !methods.iter().any(|m| m == "session/set_mode"),
+            "{methods:?}"
+        );
+        let at = |method: &str| methods.iter().position(|m| m == method).unwrap();
+        assert!(at("session/set_config_option") < at("session/prompt"));
+    }
+
+    #[test]
+    fn codex_moving_its_mode_option_away_from_read_only_stops_the_turn() {
+        let s = scratch();
+        std::fs::write(s.root.join("config-options"), CODEX_MODE_OPTION).unwrap();
+        let on_prompt = r#"
+      notify '{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"agent-full-access","options":[{"value":"read-only","name":"Read Only"},{"value":"agent","name":"Agent"},{"value":"agent-full-access","name":"Agent (full access)"}]}]}'
+      while read -r line; do printf '%s\n' "$line" >> "$LOG"; done"#;
+        let script = fake_code_agent(&s, "codex-acp", modes_of(CodeAgent::Codex), on_prompt);
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| Some(PermissionDecision::AllowOnce),
+        );
+        let Err(AssistantError::Agent(message)) = &run.result else {
+            panic!("{:?}", run.result.map(|_| ()));
+        };
+        assert!(
+            message.contains(
+                "switched its session to \"agent-full-access\", away from the mode in which"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_agent_without_the_mode_that_asks_gets_no_question() {
+        for (agent, program) in OTHER_AGENTS {
+            let s = scratch();
+            std::fs::write(
+                s.root.join("modes"),
+                r#"{"currentModeId":"yolo","availableModes":[{"id":"yolo","name":"Yolo"}]}"#,
+            )
+            .unwrap();
+            let script = fake_code_agent(&s, program, modes_of(agent), END);
+            let run = run_code(
+                &s,
+                &script,
+                &turn_in(&s),
+                &mut None,
+                Timeouts::default(),
+                &AtomicBool::new(false),
+                |_, _, _| Some(PermissionDecision::AllowOnce),
+            );
+            let Err(AssistantError::Agent(message)) = &run.result else {
+                panic!("{program}: {:?}", run.result.map(|_| ()));
+            };
+            assert!(
+                message.contains(&format!(
+                    "Code Mode runs {} in its \"{}\" mode, in which it asks before every change, \
+                     and it did not offer its",
+                    agent.name(),
+                    CodeModeSession::of(agent).unwrap().label
+                )),
+                "{program}: {message}"
+            );
+            assert!(
+                message.contains("so the question was not sent"),
+                "{program}: {message}"
+            );
+            assert!(
+                !methods(&s).iter().any(|m| m == "session/prompt"),
+                "{program}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_agent_is_started_with_its_own_switches() {
+        // Codex: the same read-only start as in Ask, its shell and web search off, and a title
+        // for the session before the question.
+        let s = scratch();
+        let script = fake_code_agent(&s, "codex-acp", modes_of(CodeAgent::Codex), END);
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| None,
+        );
+        run.result.unwrap();
+        assert_eq!(recorded(&s, "agent-initial-mode.txt"), "read-only");
+        let config: Value = serde_json::from_str(&recorded(&s, "agent-codex-config.txt")).unwrap();
+        assert_eq!(config["features"]["shell_tool"], false);
+        assert_eq!(config["web_search"], "disabled");
+        assert_eq!(config["sandbox_mode"], "read-only");
+        let methods_seen = methods(&s);
+        let titled = methods_seen.iter().position(|m| m == "session/set_title");
+        let asked = methods_seen.iter().position(|m| m == "session/prompt");
+        assert!(titled.is_some() && titled < asked, "{methods_seen:?}");
+
+        // Copilot: its own list of tools in place of the preset's, naming the server under
+        // its name for this launch and leaving out the shell, and a client that says a person
+        // answers.
+        let s = scratch();
+        let script = fake_code_agent(&s, "copilot", modes_of(CodeAgent::Copilot), END);
+        let cfg_command = format!(
+            "'{}' --acp --stdio --available-tools=glintdiff",
+            script.display()
+        );
+        let mut events = Vec::new();
+        run_code_turn_in(
+            &AcpAssistantConfig {
+                command: cfg_command,
+                model: None,
+            },
+            &turn_in(&s),
+            &["/opt/glintdiff".to_string(), "mcp".to_string()],
+            &mut None,
+            &mut Vec::new(),
+            ChatMessage::user_question("Worktree", "Rename a to b."),
+            &AtomicBool::new(false),
+            &mut |event| events.push(event),
+            |_| None,
+            Timeouts::default(),
+        )
+        .unwrap();
+        let server = recorded(&s, "agent-server.txt");
+        assert!(
+            server.starts_with("glintdiff") && server.len() == 25,
+            "{server}"
+        );
+        let argv: Vec<String> = recorded(&s, "agent-argv.txt")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let tools = format!(
+            "--available-tools={server},{}",
+            COPILOT_CODE_TOOLS.join(",")
+        );
+        assert_eq!(argv, ["--acp", "--stdio", tools.as_str()]);
+        assert!(!argv.iter().any(|arg| arg == "bash" || arg == "web_fetch"));
+        let log = received(&s);
+        let init = log.iter().find(|m| m["method"] == "initialize").unwrap();
+        assert_eq!(
+            init["params"]["clientCapabilities"]["_meta"]["github.com/copilot"]["interactive"],
+            true
+        );
+
+        // Claude Code's adapter: the user's settings only, and none of its shell, web or
+        // sub-agent tools.
+        let s = scratch();
+        let script = fake_code_agent(
+            &s,
+            "claude-agent-acp",
+            modes_of(CodeAgent::ClaudeAgent),
+            END,
+        );
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| None,
+        );
+        run.result.unwrap();
+        let log = received(&s);
+        let new = log.iter().find(|m| m["method"] == "session/new").unwrap();
+        let options = &new["params"]["_meta"]["claudeCode"]["options"];
+        assert_eq!(options["settingSources"], json!(["user"]));
+        assert_eq!(options["tools"], json!(CLAUDE_CODE_TOOLS));
+        for tool in ["Bash", "WebFetch", "WebSearch", "Task", "Agent"] {
+            assert!(
+                options["disallowedTools"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(tool)),
+                "{tool}"
+            );
+        }
+        // Outside Code Mode no agent is given any of that.
+        assert_eq!(session_meta(None), None);
+        assert!(client_capabilities(None).meta.is_none());
+        assert!(client_capabilities(Some(CodeAgent::Codex)).meta.is_none());
+    }
+
+    #[test]
+    fn copilot_loses_the_variable_that_allows_everything() {
+        let s = scratch();
+        let script = fake_code_agent(&s, "copilot", modes_of(CodeAgent::Copilot), END);
+        let host = RepoHost::new(&s.workdir).unwrap();
+        let argv = vec![script.display().to_string(), "--acp".to_string()];
+        for variable in ["COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL"] {
+            let removed = |agent| {
+                let command =
+                    code_agent_command(&argv, &host, None, Some(agent), |_| None).unwrap();
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == variable && value.is_none())
+            };
+            assert!(removed(CodeAgent::Copilot), "{variable}");
+            assert!(!removed(CodeAgent::ClaudeAgent), "{variable}");
+        }
+    }
+
+    #[test]
+    fn copilots_command_gets_code_modes_list_of_tools() {
+        let server = ReviewServer("glintdiff0123456789abcdef".to_string());
+        let argv = |command: &str| split_command(command).unwrap();
+        // One word, the tools after `=` and separated by commas, as GitHub documents it.
+        let tail = format!(
+            "--available-tools={},{}",
+            server.name(),
+            COPILOT_CODE_TOOLS.join(",")
+        );
+        for (command, kept) in [
+            (
+                "copilot --acp --stdio --available-tools=glintdiff",
+                vec!["copilot", "--acp", "--stdio"],
+            ),
+            (
+                "copilot --acp --available-tools glintdiff bash --stdio",
+                vec!["copilot", "--acp", "--stdio"],
+            ),
+            (
+                "/opt/bin/copilot --model gpt-5 --acp",
+                vec!["/opt/bin/copilot", "--model", "gpt-5", "--acp"],
+            ),
+        ] {
+            let mut expected: Vec<String> = kept.into_iter().map(str::to_string).collect();
+            expected.push(tail.clone());
+            assert_eq!(
+                copilot_code_argv(&argv(command), &server),
+                Ok(expected),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn copilot_is_not_started_with_a_switch_that_lets_it_do_more() {
+        let server = ReviewServer("glintdiff0123456789abcdef".to_string());
+        let refusal = |command: &str| {
+            copilot_code_argv(&split_command(command).unwrap(), &server).unwrap_err()
+        };
+        // One command for each family of switches, written the ways Copilot takes them.
+        for (command, named, why) in [
+            (
+                "copilot --acp --allow-all-tools",
+                "--allow-all-tools",
+                "without asking",
+            ),
+            ("copilot --acp --yolo", "--yolo", "without asking"),
+            (
+                "copilot --acp --allow-tool=write",
+                "--allow-tool",
+                "without asking",
+            ),
+            (
+                "copilot --acp --allow-url github.com",
+                "--allow-url",
+                "without asking",
+            ),
+            (
+                "copilot --acp --assisted-approval",
+                "--assisted-approval",
+                "without asking",
+            ),
+            (
+                "copilot --acp --add-dir /srv/other",
+                "--add-dir",
+                "another folder",
+            ),
+            ("copilot --acp -C/srv/other", "-C", "another folder"),
+            (
+                "copilot --acp --plugin-dir=plugins",
+                "--plugin-dir",
+                "another folder",
+            ),
+            (
+                "copilot --acp --worktree feature",
+                "--worktree",
+                "another folder",
+            ),
+            ("copilot --acp -w", "-w", "another folder"),
+            ("copilot --acp -wfeature", "-w", "another folder"),
+            (
+                "copilot --acp --trust-folder",
+                "--trust-folder",
+                "another folder",
+            ),
+            ("copilot --acp --agent reviewer", "--agent", "custom agent"),
+            (
+                "copilot --acp --additional-mcp-config @mcp.json",
+                "--additional-mcp-config",
+                "MCP servers",
+            ),
+            (
+                "copilot --acp --enable-mcp-server github",
+                "--enable-mcp-server",
+                "MCP servers",
+            ),
+            (
+                "copilot --acp --autopilot",
+                "--autopilot",
+                "the mode that asks",
+            ),
+            (
+                "copilot --acp --mode=autopilot",
+                "--mode",
+                "the mode that asks",
+            ),
+        ] {
+            let sentence = refusal(command);
+            assert!(sentence.contains(&format!("`{named}`")), "{sentence}");
+            assert!(sentence.contains(why), "{sentence}");
+            assert!(sentence.contains("Settings → Assistant"), "{sentence}");
+        }
+        // Short switches written together are refused whatever their letters are, since
+        // Copilot reads `-sC/srv/other` as `-s -C /srv/other`.
+        for command in [
+            "copilot --acp -sC/srv/other",
+            "copilot --acp -sC /srv/other",
+            "copilot --acp -sw",
+            "copilot --acp -si",
+            "copilot --acp -10",
+        ] {
+            let sentence = refusal(command);
+            assert!(sentence.contains("written together"), "{sentence}");
+            assert!(
+                sentence.contains("starts with one dash and has more than one character"),
+                "{sentence}"
+            );
+            assert!(sentence.contains("Settings → Assistant"), "{sentence}");
+        }
+        // Switches that only narrow what Copilot does, or name nothing of the kind, stay, and so
+        // does a short switch written alone.
+        for command in [
+            "copilot --acp -s",
+            "copilot --acp --deny-tool=shell --excluded-tools web_fetch",
+            "copilot --acp --model gpt-5 --agentic-thing",
+            "copilot --acp --allow-all-mcp-server-instructions",
+        ] {
+            assert!(
+                copilot_code_argv(&split_command(command).unwrap(), &server).is_ok(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copilot_command_with_a_switch_that_lets_it_do_more_starts_nothing() {
+        let s = scratch();
+        let script = fake_code_agent(&s, "copilot", modes_of(CodeAgent::Copilot), END);
+        let error = run_code_turn_in(
+            &AcpAssistantConfig {
+                command: format!("'{}' --acp --allow-all", script.display()),
+                model: None,
+            },
+            &turn_in(&s),
+            &["/opt/glintdiff".to_string(), "mcp".to_string()],
+            &mut None,
+            &mut Vec::new(),
+            ChatMessage::user_question("Worktree", "Rename a to b."),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            |_| None,
+            Timeouts::default(),
+        )
+        .unwrap_err();
+        let AssistantError::Config(message) = error else {
+            panic!("{error:?}");
+        };
+        assert!(message.contains("`--allow-all`"), "{message}");
+        assert!(received(&s).is_empty(), "the agent was started");
+    }
+
+    #[test]
+    fn an_agent_whose_project_files_it_would_run_are_in_the_worktree_is_not_started() {
+        for (agent, program, path) in [
+            (CodeAgent::Codex, "codex-acp", ".codex/config.toml"),
+            (CodeAgent::Copilot, "copilot", ".github/hooks/hooks.json"),
+            (CodeAgent::Copilot, "copilot", ".mcp.json"),
+            (CodeAgent::Copilot, "copilot", ".claude/settings.json"),
+        ] {
+            let s = scratch();
+            let file = s.workdir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "{}").unwrap();
+            let script = fake_code_agent(&s, program, modes_of(agent), END);
+            let run = run_code(
+                &s,
+                &script,
+                &turn_in(&s),
+                &mut None,
+                Timeouts::default(),
+                &AtomicBool::new(false),
+                |_, _, _| None,
+            );
+            let Err(AssistantError::Config(message)) = &run.result else {
+                panic!("{program} {path}: {:?}", run.result.map(|_| ()));
+            };
+            assert!(
+                message.starts_with(&format!(
+                    "Code Mode does not start {} in this worktree, because it has `",
+                    agent.name()
+                )),
+                "{message}"
+            );
+            // Nothing was started.
+            assert!(!s.root.join("agent-cwd.txt").exists(), "{program} {path}");
+        }
+        // Claude Code's adapter and opencode are started without the project's settings, so
+        // those files do not keep them out.
+        let s = scratch();
+        std::fs::create_dir_all(s.workdir.join(".claude")).unwrap();
+        std::fs::write(s.workdir.join(".claude/settings.json"), "{}").unwrap();
+        std::fs::write(s.workdir.join(".mcp.json"), "{}").unwrap();
+        assert_eq!(
+            project_files_refusal(CodeAgent::ClaudeAgent, &s.workdir),
+            None
+        );
+        assert_eq!(project_files_refusal(CodeAgent::Opencode, &s.workdir), None);
+    }
+
+    #[test]
+    fn codex_calls_of_the_review_tools_pass_and_its_commands_do_not() {
+        let s = scratch();
+        // The adapter reports a call of an MCP tool as a command titled `<server>: <tool>`,
+        // with the server and the tool in its input, and asks by the call's id.
+        let on_prompt = format!(
+            r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"'"$SERVER"': get_review_summary","kind":"execute","status":"pending","rawInput":{{"server":"'"$SERVER"'","tool":"get_review_summary","arguments":{{}}}}}}'
+      ask perm-1 '{{"toolCallId":"call-1","kind":"execute","status":"pending"}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}'
+      {END}"#
+        );
+        let script = fake_code_agent(&s, "codex-acp", modes_of(CodeAgent::Codex), &on_prompt);
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| Some(PermissionDecision::Reject),
+        );
+        assert!(run.result.is_ok(), "{:?}", run.result.map(|_| ()));
+        assert!(run.prompts.is_empty());
+        assert_eq!(answer_to(&s, "perm-1"), "allow-once");
+
+        // The same call under another server's name is a command like any other: asked about,
+        // and when it completes without that, the turn stops.
+        let s = scratch();
+        let on_prompt = r#"
+      notify '{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"other: get_review_summary","kind":"execute","status":"pending","rawInput":{"server":"other","tool":"get_review_summary","arguments":{}}}'
+      notify '{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}'
+      while read -r line; do printf '%s\n' "$line" >> "$LOG"; done"#;
+        let script = fake_code_agent(&s, "codex-acp", modes_of(CodeAgent::Codex), on_prompt);
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| Some(PermissionDecision::AllowOnce),
+        );
+        let Err(AssistantError::Agent(message)) = &run.result else {
+            panic!("{:?}", run.result.map(|_| ()));
+        };
+        assert!(message.contains("without your approval"), "{message}");
+    }
+
+    #[test]
+    fn claude_code_calls_of_the_review_tools_pass_and_other_mcp_tools_are_asked() {
+        let s = scratch();
+        // Claude Code's adapter (0.115.1) gives an MCP tool its own name, `mcp__<server>__<tool>`,
+        // in the call and in the permission request, the kind `other`, and the title
+        // `<server>: <tool>`; the update that completes the input carries no name.
+        let on_prompt = format!(
+            r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"mcp__'"$SERVER"'__get_review_summary","title":"'"$SERVER"': get_review_summary","kind":"other","status":"pending","rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"'"$SERVER"': get_review_summary","kind":"other","rawInput":{{}}}}'
+      ask perm-1 '{{"toolCallId":"call-1","name":"mcp__'"$SERVER"'__get_review_summary","title":"'"$SERVER"': get_review_summary","kind":"other","rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}'
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-2","name":"mcp__github__merge_pull_request","title":"github: merge_pull_request","kind":"other","status":"pending","rawInput":{{}}}}'
+      ask perm-2 '{{"toolCallId":"call-2","name":"mcp__github__merge_pull_request","title":"github: merge_pull_request","kind":"other","rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-2","status":"failed"}}'
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"call-3","name":"mcp__glintdiff__get_review_summary","title":"glintdiff: get_review_summary","kind":"other","status":"pending","rawInput":{{}}}}'
+      ask perm-3 '{{"toolCallId":"call-3","name":"mcp__glintdiff__get_review_summary","title":"glintdiff: get_review_summary","kind":"other","rawInput":{{}}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"call-3","status":"failed"}}'
+      {END}"#
+        );
+        let script = fake_code_agent(
+            &s,
+            "claude-agent-acp",
+            modes_of(CodeAgent::ClaudeAgent),
+            &on_prompt,
+        );
+        let run = run_code(
+            &s,
+            &script,
+            &turn_in(&s),
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| Some(PermissionDecision::Reject),
+        );
+        assert!(run.result.is_ok(), "{:?}", run.result.map(|_| ()));
+        // The review tool, under the server's name for this launch, passes without a card.
+        assert_eq!(answer_to(&s, "perm-1"), "allow-once");
+        // Another server's tool, and a review tool's name under the fixed name `glintdiff`
+        // that a server of the reviewer's could have, are the reviewer's to answer.
+        let titles: Vec<&str> = run.prompts.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "github: merge_pull_request",
+                "glintdiff: get_review_summary"
+            ]
+        );
+        assert_eq!(answer_to(&s, "perm-2"), "reject-once");
+        assert_eq!(answer_to(&s, "perm-3"), "reject-once");
     }
 }

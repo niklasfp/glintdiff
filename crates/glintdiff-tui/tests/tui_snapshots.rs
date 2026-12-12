@@ -20751,7 +20751,7 @@ fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
     assert!(update(&mut off, Msg::ToggleAssistantMode).is_empty());
     assert_eq!(
         off.status_message.as_deref(),
-        Some(CodeModeRefusal::NotAllowed.sentence())
+        Some(&*CodeModeRefusal::NotAllowed.sentence())
     );
 
     // Review View shows the static `Read-only` badge, and the toggle refuses there.
@@ -20782,7 +20782,7 @@ fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
     assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
     assert_eq!(
         model.status_message.as_deref(),
-        Some(CodeModeRefusal::Agent.sentence())
+        Some(&*CodeModeRefusal::Agent.sentence())
     );
     let _ = update(&mut model, Msg::CodeModeChecked(None));
     assert_eq!(model.assistant_mode, AssistantMode::Code);
@@ -20805,6 +20805,152 @@ fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
 }
 
 #[test]
+fn each_view_and_mode_offers_its_own_quick_actions() {
+    use glintdiff_core::assistant::chat::QuickAction;
+    use glintdiff_core::assistant::code_mode::AssistantMode;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let selected = |model: &AppModel| match &model.overlay {
+        Overlay::AssistantPrompt { input, quick } => (input.clone(), *quick),
+        other => panic!("no question box: {other:?}"),
+    };
+
+    // Review View keeps the review's questions.
+    let mut model = code_mode_model(&ws);
+    let mut effects = Vec::new();
+    model.switch_workspace_view(WorkspaceView::Review, &mut effects);
+    assert_eq!(model.quick_actions(), QuickAction::ALL);
+
+    // Repo View's Ask: questions about the code, listed in the empty tab and stepped through
+    // with `Tab` in the question box.
+    let mut model = code_mode_model(&ws);
+    assert_eq!(model.quick_actions(), QuickAction::REPO_ASK);
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(
+        screen.contains("Quick actions: Explain focused file"),
+        "{screen}"
+    );
+    assert!(screen.contains("Explain symbol at cursor"), "{screen}");
+    let _ = update(&mut model, Msg::OpenAssistantPrompt);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let ctx = model.assistant_context();
+    let offered: Vec<String> = QuickAction::REPO_ASK
+        .iter()
+        .filter_map(|action| action.prompt(&ctx))
+        .collect();
+    let (input, quick) = selected(&model);
+    assert!(quick.is_some());
+    assert_eq!(input, offered[0]);
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(
+        screen.contains("Summarize open review comments"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Review this file"), "{screen}");
+    model.overlay = Overlay::None;
+
+    // Code Mode: changes to make, in the tab and in its question box.
+    let _ = update(&mut model, Msg::ToggleAssistantMode);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    assert_eq!(model.assistant_mode, AssistantMode::Code);
+    assert_eq!(model.quick_actions(), QuickAction::CODE);
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(
+        screen.contains("Quick actions: Address open review"),
+        "{screen}"
+    );
+    assert!(screen.contains("Refactor focused symbol"), "{screen}");
+    let _ = update(&mut model, Msg::OpenAssistantPrompt);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let (input, _) = selected(&model);
+    assert_eq!(
+        Some(input.clone()),
+        QuickAction::AddressComments.prompt(&model.assistant_context())
+    );
+    for tool in [
+        "list_open_comments",
+        "reply_to_comment",
+        "mark_comment_addressed",
+    ] {
+        assert!(input.contains(tool), "{input}");
+    }
+    assert!(!input.contains("resolve_comment"), "{input}");
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(screen.contains("Tab: quick action"), "{screen}");
+}
+
+#[test]
+fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_settings() {
+    use glintdiff_core::assistant::code_mode::{AssistantMode, CodeModeRefusal};
+    use glintdiff_core::config::AssistantBackend;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    for backend in [
+        AssistantBackend::ClaudeCode,
+        AssistantBackend::Anthropic,
+        AssistantBackend::OpenAi,
+    ] {
+        let mut model = code_mode_model(&ws);
+        model.config.assistant.backend = backend;
+        model.inspector_tab = InspectorTab::AstSymbols;
+        let _ = update(&mut model, Msg::ToggleAssistantMode);
+        let _ = update(
+            &mut model,
+            Msg::CodeModeChecked(Some(CodeModeRefusal::Backend)),
+        );
+        // Not silent: the status line and the `AI` tab, opened, both say why.
+        assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+        assert_eq!(model.inspector_tab, InspectorTab::Assistant);
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(&*CodeModeRefusal::Backend.sentence())
+        );
+        let screen = render_to_string(&mut model, 200, 40);
+        assert!(
+            screen.contains("Code Mode needs an ACP agent"),
+            "{backend:?}: {screen}"
+        );
+        assert!(screen.contains("stay read-only"), "{backend:?}: {screen}");
+        assert!(
+            screen.contains("Open Settings → Assistant (,)"),
+            "{backend:?}: {screen}"
+        );
+
+        // The way there: `,` opens Settings at the Assistant section, and so does a press on
+        // the note's action.
+        let _ = update(&mut model, Msg::OpenSettings);
+        let Overlay::Settings(settings) = &model.overlay else {
+            panic!("{:?}", model.overlay);
+        };
+        assert_eq!(settings.section, glintdiff_tui::SettingsSection::Assistant);
+        model.overlay = Overlay::None;
+        let _ = update(&mut model, Msg::OpenAssistantSettings);
+        let Overlay::Settings(settings) = &model.overlay else {
+            panic!("{:?}", model.overlay);
+        };
+        assert_eq!(settings.section, glintdiff_tui::SettingsSection::Assistant);
+        model.overlay = Overlay::None;
+
+        // Once the agent is one Code Mode is offered for, the note is gone.
+        model.config.assistant.backend = AssistantBackend::Acp;
+        model.config.assistant.acp.command = "claude-agent-acp".to_string();
+        model.status_message = None;
+        let screen = render_to_string(&mut model, 200, 40);
+        assert!(!screen.contains("Code Mode needs an ACP agent"), "{screen}");
+    }
+
+    // Without the note, `,` opens Settings where it always does.
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::OpenSettings);
+    let Overlay::Settings(settings) = &model.overlay else {
+        panic!("{:?}", model.overlay);
+    };
+    assert_ne!(settings.section, glintdiff_tui::SettingsSection::Assistant);
+}
+
+#[test]
 fn an_untrusted_worktree_asks_before_code_mode_starts() {
     use glintdiff_core::assistant::code_mode::{AssistantMode, CodeModeRefusal};
     use glintdiff_tui::runtime::map_key_event;
@@ -20821,7 +20967,8 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
     assert_eq!(
         model.overlay,
         Overlay::CodeModeTrust {
-            workdir: workdir.clone()
+            workdir: workdir.clone(),
+            scroll: 0,
         }
     );
     let screen = render_to_string(&mut model, 160, 40);
@@ -20831,6 +20978,25 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
     );
     assert!(screen.contains("Trust and start Code Mode"), "{screen}");
     assert!(screen.contains("AGENTS.md"), "{screen}");
+    assert!(screen.contains("every Code Mode agent"), "{screen}");
+    assert!(
+        screen.contains("caught only after it has happened"),
+        "{screen}"
+    );
+    assert!(screen.contains("again if its folder moves"), "{screen}");
+    // With an agent whose question is longer, the words wrap onto more rows and the keys stay
+    // on screen below them.
+    let opencode = model.config.assistant.acp.command.clone();
+    model.config.assistant.acp.command = "copilot --acp --stdio".to_string();
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("not only GitHub Copilot CLI"), "{screen}");
+    assert!(screen.contains("again if its folder moves"), "{screen}");
+    assert!(
+        screen.contains("Enter: Trust and start Code Mode"),
+        "{screen}"
+    );
+    assert!(screen.contains("Esc: Cancel"), "{screen}");
+    model.config.assistant.acp.command = opencode;
 
     // `Esc` keeps Code Mode off; `Enter` records the trust and checks once more.
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -20858,6 +21024,269 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
     let _ = update(&mut model, Msg::OverlayCancel);
     assert_eq!(model.overlay, Overlay::None);
     assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+}
+
+#[test]
+fn copilot_with_a_switch_that_lets_it_do_more_is_refused_before_the_trust_question() {
+    use glintdiff_core::assistant::code_mode::{CodeModeRefusal, CopilotSwitch};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    model.config.assistant.acp.command = "copilot --acp --stdio -sC/srv/other".to_string();
+    // Before the disk is read, and before anything says whether the worktree is trusted, the
+    // command is refused: no trust question.
+    let refusal = CodeModeRefusal::CopilotSwitch(CopilotSwitch::Combined);
+    let checked = glintdiff_tui::code_mode_view::check_now(&mut model);
+    assert!(
+        matches!(checked, Some(Msg::CodeModeChecked(Some(r))) if r == refusal),
+        "{checked:?}"
+    );
+    let _ = update(&mut model, Msg::ToggleAssistantMode);
+    let _ = update(&mut model, checked.unwrap());
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.status_message.as_deref(), Some(&*refusal.sentence()));
+    assert_eq!(
+        glintdiff_tui::code_mode_view::agent_note(&model),
+        Some(refusal)
+    );
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(screen.contains("(such as -sC or -10)"), "{screen}");
+    assert!(screen.contains("Open Settings → Assistant (,)"), "{screen}");
+}
+
+/// The text inside the trust question's border on a rendered screen, its rows joined by a
+/// space, so a sentence the dialog wrapped reads whole.
+fn trust_dialog_text(screen: &str) -> String {
+    let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+    let top = rows
+        .iter()
+        .position(|row| {
+            row.iter()
+                .collect::<String>()
+                .contains("Trust this worktree for Code Mode?")
+        })
+        .expect("the trust question is on screen");
+    let left = rows[top].iter().position(|c| *c == '┌').unwrap();
+    let right = rows[top].iter().rposition(|c| *c == '┐').unwrap();
+    let mut text = Vec::new();
+    for row in &rows[top + 1..] {
+        if row.get(left) == Some(&'└') {
+            break;
+        }
+        let inside: String = row[left + 1..right].iter().collect();
+        let inside = inside.trim();
+        if !inside.is_empty() {
+            text.push(inside.to_string());
+        }
+    }
+    text.join(" ")
+}
+
+#[test]
+fn the_trust_question_shows_what_holds_for_every_agent_first_and_scrolls_at_a_small_terminal() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::assistant::code_mode::code_mode_agent;
+    use glintdiff_core::code_mode_trust::trust_question;
+    use glintdiff_tui::runtime::map_key_event;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for command in [
+        "opencode acp",
+        "codex-acp",
+        "copilot --acp --stdio",
+        "claude-agent-acp",
+    ] {
+        for (cols, rows) in [(80, 24), (100, 30)] {
+            let mut model = code_mode_model(&ws);
+            model.config.assistant.acp.command = command.to_string();
+            let workdir = std::path::PathBuf::from("/work/demo");
+            model.overlay = Overlay::CodeModeTrust {
+                workdir: workdir.clone(),
+                scroll: 0,
+            };
+            let sentences =
+                trust_question(&workdir, code_mode_agent(&model.config.assistant).unwrap());
+            let at = format!("{command} at {cols}x{rows}");
+
+            // Without scrolling: the question, the three sentences every agent shares, the keys,
+            // and the marker that there is more below.
+            let screen = render_to_string(&mut model, cols, rows);
+            let text = trust_dialog_text(&screen);
+            for sentence in &sentences[..4] {
+                assert!(
+                    text.contains(sentence.as_str()),
+                    "{at}: {sentence}\n{screen}"
+                );
+            }
+            assert!(
+                text.contains("Enter: Trust and start Code Mode    Esc: Cancel"),
+                "{at}\n{screen}"
+            );
+            assert!(screen.contains("more below"), "{at}\n{screen}");
+            assert!(!screen.contains("more above"), "{at}\n{screen}");
+
+            // Scrolling a row at a time reaches every sentence, and the keys stay in view.
+            let mut seen = vec![false; sentences.len()];
+            let mut last = None;
+            for _ in 0..200 {
+                let text = trust_dialog_text(&render_to_string(&mut model, cols, rows));
+                assert!(
+                    text.ends_with("Enter: Trust and start Code Mode    Esc: Cancel"),
+                    "{at}: {text}"
+                );
+                for (i, sentence) in sentences.iter().enumerate() {
+                    seen[i] |= text.contains(sentence.as_str());
+                }
+                let Overlay::CodeModeTrust { scroll, .. } = model.overlay else {
+                    panic!("{:?}", model.overlay);
+                };
+                if last == Some(scroll) {
+                    break;
+                }
+                last = Some(scroll);
+                let msg = map_key_event(press(KeyCode::Char('j')), &model.overlay, 10).unwrap();
+                let _ = update(&mut model, msg);
+            }
+            assert!(seen.iter().all(|seen| *seen), "{at}: {seen:?}");
+            let screen = render_to_string(&mut model, cols, rows);
+            assert!(screen.contains("more above"), "{at}\n{screen}");
+            assert!(!screen.contains("more below"), "{at}\n{screen}");
+
+            // `End`, PgUp, `k`, PgDn and `Home` move it too, and never past either end.
+            let scroll_after = |model: &mut AppModel, key| {
+                let msg = map_key_event(press(key), &model.overlay, 10).unwrap();
+                let _ = update(model, msg);
+                let screen = render_to_string(model, cols, rows);
+                assert!(
+                    screen.contains("Esc: Cancel"),
+                    "{at} after {key:?}\n{screen}"
+                );
+                match model.overlay {
+                    Overlay::CodeModeTrust { scroll, .. } => scroll,
+                    _ => panic!("{:?}", model.overlay),
+                }
+            };
+            let max = scroll_after(&mut model, KeyCode::End);
+            assert!(max > 0, "{at}");
+            assert!(scroll_after(&mut model, KeyCode::PageUp) < max, "{at}");
+            assert_eq!(scroll_after(&mut model, KeyCode::PageDown), max, "{at}");
+            assert_eq!(scroll_after(&mut model, KeyCode::Down), max, "{at}");
+            assert_eq!(
+                scroll_after(&mut model, KeyCode::Char('k')),
+                max - 1,
+                "{at}"
+            );
+            assert_eq!(
+                scroll_after(&mut model, KeyCode::Up),
+                max.saturating_sub(2),
+                "{at}"
+            );
+            assert_eq!(scroll_after(&mut model, KeyCode::Home), 0, "{at}");
+            assert_eq!(scroll_after(&mut model, KeyCode::PageUp), 0, "{at}");
+            let _ = scroll_after(&mut model, KeyCode::Char('G'));
+            // The keys that answer still answer.
+            assert!(matches!(
+                map_key_event(press(KeyCode::Enter), &model.overlay, 10),
+                Some(Msg::OverlayConfirm)
+            ));
+            assert!(matches!(
+                map_key_event(press(KeyCode::Esc), &model.overlay, 10),
+                Some(Msg::OverlayCancel)
+            ));
+            assert!(matches!(
+                map_key_event(press(KeyCode::Char('q')), &model.overlay, 10),
+                Some(Msg::OverlayCancel)
+            ));
+        }
+    }
+}
+
+#[test]
+fn the_trust_question_names_esc_at_a_narrow_terminal() {
+    use glintdiff_tui::mouse::{Action, Hit};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    for (cols, rows) in [(40, 8), (40, 6), (40, 5), (30, 8), (52, 8), (60, 8)] {
+        let mut model = code_mode_model(&ws);
+        model.overlay = Overlay::CodeModeTrust {
+            workdir: std::path::PathBuf::from("/work/demo"),
+            scroll: 0,
+        };
+        let screen = render_to_string(&mut model, cols, rows);
+        let at = format!("{cols}x{rows}");
+        // The way out is always on screen, and a press on it cancels.
+        let (column, row) = cell_of(&screen, "Esc: Cancel", None);
+        assert!(
+            model
+                .hits
+                .at(column, row)
+                .contains(&Hit::Action(Action::Cancel)),
+            "{at}\n{screen}"
+        );
+        // Where there are rows for both, the confirm key has a row of its own above it.
+        if rows >= 8 {
+            let (column, row) = cell_of(&screen, "Enter: Trust", None);
+            assert!(
+                model
+                    .hits
+                    .at(column, row)
+                    .contains(&Hit::Action(Action::Confirm)),
+                "{at}\n{screen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_wheel_over_the_trust_question_scrolls_its_text_and_not_the_panes() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    model.overlay = Overlay::CodeModeTrust {
+        workdir: std::path::PathBuf::from("/work/demo"),
+        scroll: 0,
+    };
+    let trust_scroll = |model: &AppModel| match model.overlay {
+        Overlay::CodeModeTrust { scroll, .. } => scroll,
+        _ => panic!("{:?}", model.overlay),
+    };
+    let screen = render_to_string(&mut model, 80, 24);
+    assert!(model.trust_scroll_max > 0, "{screen}");
+    let panes = (
+        model.nav_scroll,
+        model.diff_scroll,
+        model.nav_cursor,
+        model.focus,
+    );
+    let over_text = cell_of(&screen, "Trust this worktree", None);
+    let over_text = (over_text.0, over_text.1 + 2);
+
+    let _ = wheel(&mut model, over_text, true);
+    let down = trust_scroll(&model);
+    assert!(down > 0, "a wheel down scrolls the question's text");
+    let _ = render_to_string(&mut model, 80, 24);
+    let _ = wheel(&mut model, over_text, false);
+    assert!(trust_scroll(&model) < down, "a wheel up scrolls it back");
+    // Beside the dialog too: an open dialog has the mouse, so the wheel over a pane scrolls
+    // the question and not the pane.
+    let before = trust_scroll(&model);
+    let _ = render_to_string(&mut model, 80, 24);
+    let _ = wheel(&mut model, (0, 12), true);
+    assert!(trust_scroll(&model) > before);
+    assert_eq!(
+        (
+            model.nav_scroll,
+            model.diff_scroll,
+            model.nav_cursor,
+            model.focus
+        ),
+        panes,
+        "the panes under the question did not move"
+    );
 }
 
 #[test]
@@ -21504,7 +21933,7 @@ mod code_mode_and_browsing {
         assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
         assert_eq!(
             model.status_message.as_deref(),
-            Some(CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
         );
         // Nor does a check that was passed before the ref was browsed start it.
         model.status_message = None;
@@ -21512,7 +21941,7 @@ mod code_mode_and_browsing {
         assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
         assert_eq!(
             model.status_message.as_deref(),
-            Some(CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
         );
     }
 

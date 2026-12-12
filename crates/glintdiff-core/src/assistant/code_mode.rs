@@ -20,6 +20,7 @@
 //! The agent process itself is started by [`super::private_dir::RepoHost`], and the protocol
 //! side of the permission channel lives in [`super::acp`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -94,8 +95,13 @@ pub enum CodeModeRefusal {
     NoWorkingTree,
     /// The worktree's directory is gone, or Git would prune it.
     WorktreeMissing,
-    /// The backend or agent is not one Code Mode is offered for.
+    /// The backend is not an ACP agent: headless Claude Code (`claude -p`) or an API.
+    Backend,
+    /// The ACP agent is not one Code Mode is offered for.
     Agent,
+    /// The agent command starts GitHub Copilot CLI with a switch that lets it do more than Code
+    /// Mode's rules allow ([`copilot_widening`]).
+    CopilotSwitch(CopilotSwitch),
     /// The reviewer has not trusted this worktree for Code Mode yet.
     Untrusted,
     /// The worktree's directory and the trust could not be looked at.
@@ -103,8 +109,14 @@ pub enum CodeModeRefusal {
 }
 
 impl CodeModeRefusal {
-    pub fn sentence(self) -> &'static str {
-        match self {
+    /// Whether the reviewer changes this under Settings → Assistant: the backend, the agent or
+    /// the agent's command. Both apps then keep a note in the `AI` tab that leads there.
+    pub fn is_assistant_setting(self) -> bool {
+        matches!(self, Self::Backend | Self::Agent | Self::CopilotSwitch(_))
+    }
+
+    pub fn sentence(self) -> Cow<'static, str> {
+        let sentence = match self {
             Self::NotAllowed => {
                 "Code Mode is off. Set allow_code_mode = true in the [assistant] section of \
                  config.toml to offer it in Repo View."
@@ -125,17 +137,120 @@ impl CodeModeRefusal {
                 "This worktree's directory is missing or Git would prune it, so Code Mode cannot \
                  run in it."
             }
+            Self::Backend => {
+                "Code Mode needs an ACP agent: opencode, Codex (codex-acp), GitHub Copilot CLI or \
+                 Claude Code's ACP adapter (claude-agent-acp). Headless Claude Code and the \
+                 Anthropic and OpenAI-compatible APIs stay read-only. To use Claude Code, pick \
+                 Claude Code (ACP adapter) under Settings → Assistant."
+            }
             Self::Agent => {
-                "Code Mode is offered for opencode only. Pick opencode as the ACP agent under \
-                 Settings → Assistant."
+                "Code Mode is offered for opencode, Codex (codex-acp), GitHub Copilot CLI and \
+                 Claude Code's ACP adapter (claude-agent-acp), started by their own program name. \
+                 Pick one of them as the ACP agent under Settings → Assistant."
+            }
+            Self::CopilotSwitch(CopilotSwitch::Named { switch, why }) => {
+                return Cow::Owned(format!(
+                    "Code Mode does not start GitHub Copilot CLI with `{switch}` in its command: \
+                     {why}. Take it out of the agent command under Settings → Assistant to use \
+                     Code Mode."
+                ));
+            }
+            Self::CopilotSwitch(CopilotSwitch::Combined) => {
+                "Code Mode does not start GitHub Copilot CLI with a word in its command that \
+                 starts with one dash and has more than one character after it (such as -sC or \
+                 -10): Copilot reads such a word as short switches written together, and some of \
+                 them let it do more than Code Mode allows. Write each switch on its own under \
+                 Settings → Assistant to use Code Mode."
             }
             Self::Untrusted => "This worktree has not been trusted for Code Mode yet.",
             Self::Unchecked => {
                 "Could not look at this worktree, so Code Mode stays off. Open Repo View again \
                  to try once more."
             }
-        }
+        };
+        Cow::Borrowed(sentence)
     }
+}
+
+/// A switch in the command of GitHub Copilot CLI that lets it do more than Code Mode's rules
+/// allow, which Code Mode refuses instead of taking out, so the reviewer knows it is still in
+/// the agent command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CopilotSwitch {
+    /// One of [`COPILOT_WIDENING`]'s switches, as the table names it, and why it widens.
+    Named {
+        switch: &'static str,
+        why: &'static str,
+    },
+    /// A word that starts with one dash and has more than one character after it, which Copilot
+    /// reads as short switches written together (`-sC/srv/other` as `-s -C /srv/other`).
+    Combined,
+}
+
+/// Switches of GitHub Copilot CLI (1.0.119, `copilot --help` and the hidden ones it takes) that
+/// let it do more than Code Mode's rules allow, each with why.
+const COPILOT_WIDENING: &[(&[&str], &str)] = &[
+    (
+        &[
+            "--allow-all",
+            "--yolo",
+            "--allow-all-tools",
+            "--allow-all-paths",
+            "--allow-all-urls",
+            "--allow-tool",
+            "--allow-url",
+            "--assisted-approval",
+        ],
+        "it lets Copilot act without asking you",
+    ),
+    (
+        &[
+            "--add-dir",
+            "--worktree",
+            "-w",
+            "--plugin-dir",
+            "--trust-folder",
+            "-C",
+        ],
+        "it gives Copilot another folder, or loads configuration that runs code without asking",
+    ),
+    (
+        &["--agent"],
+        "a custom agent brings tools and MCP servers of its own",
+    ),
+    (
+        &["--additional-mcp-config", "--enable-mcp-server"],
+        "it starts MCP servers Code Mode does not know",
+    ),
+    (
+        &["--autopilot", "--mode"],
+        "Code Mode holds the session in the mode that asks before every change",
+    ),
+];
+
+/// The first word of a Copilot command, after the program, that lets it do more than Code Mode
+/// allows: one of [`COPILOT_WIDENING`]'s switches, alone, with `=` and a value, or for a short
+/// one with its value written on (`-C/srv/other`); or any other word of one dash and more than
+/// one letter, since Copilot's parser reads `-sC/srv/other` as `-s -C /srv/other` and a short
+/// switch can hide behind another. Copilot rejects an abbreviated long switch, so none is looked
+/// for.
+pub(crate) fn copilot_widening(argv: &[String]) -> Option<CopilotSwitch> {
+    argv.iter().skip(1).find_map(|word| {
+        let named = COPILOT_WIDENING.iter().find_map(|(switches, why)| {
+            switches
+                .iter()
+                .find(|switch| {
+                    let short = !switch.starts_with("--");
+                    word == *switch
+                        || word
+                            .strip_prefix(**switch)
+                            .is_some_and(|rest| short || rest.starts_with('='))
+                })
+                .map(|switch| CopilotSwitch::Named { switch, why })
+        });
+        let combined = word.starts_with('-') && !word.starts_with("--") && word.chars().count() > 2;
+        named.or(combined.then_some(CopilotSwitch::Combined))
+    })
 }
 
 /// Whether a worktree's directory is there to work in.
@@ -236,8 +351,8 @@ pub fn code_mode_refusal(facts: &CodeModeFacts<'_>) -> Option<CodeModeRefusal> {
     if facts.worktree != WorktreePresence::Present {
         return Some(CodeModeRefusal::WorktreeMissing);
     }
-    if code_mode_agent(facts.config).is_err() {
-        return Some(CodeModeRefusal::Agent);
+    if let Err(refusal) = code_mode_agent(facts.config) {
+        return Some(refusal);
     }
     if !facts.trusted {
         return Some(CodeModeRefusal::Untrusted);
@@ -468,21 +583,85 @@ impl CodeModeDisk {
     }
 }
 
-/// File names of the agents Code Mode is offered for: opencode only, for now.
-const CODE_MODE_PROGRAMS: &[&str] = &["opencode", "opencode-ai"];
+/// An ACP agent Code Mode is offered for. Each asks the client before every edit and command
+/// it does not take for read-only, and is started with switches of its own so that it does
+/// (`super::acp`): the safety model is the same for all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CodeAgent {
+    /// opencode, in an agent of GlintDiff's own whose rules ask.
+    Opencode,
+    /// Codex through its ACP adapter, `codex-acp`.
+    Codex,
+    /// GitHub Copilot CLI (`copilot --acp`).
+    Copilot,
+    /// Claude Code through its ACP adapter, `claude-agent-acp`.
+    ClaudeAgent,
+}
 
-/// The agent command Code Mode would start, split into words, when the configuration names an
-/// agent Code Mode is offered for: the ACP backend with a command whose program is opencode
-/// itself. A wrapper (`npx`, `sh -c`, a script) is not recognised, so it is refused.
-pub fn code_mode_agent(config: &AssistantConfig) -> Result<Vec<String>, CodeModeRefusal> {
-    if config.backend != AssistantBackend::Acp {
-        return Err(CodeModeRefusal::Agent);
+impl CodeAgent {
+    /// Every agent Code Mode is offered for, in the order the reviewer is told of them.
+    pub const ALL: [Self; 4] = [
+        Self::Opencode,
+        Self::Codex,
+        Self::Copilot,
+        Self::ClaudeAgent,
+    ];
+
+    /// Whether the agent opens the working tree's files without asking GlintDiff first, so
+    /// that a read of a file [`read_needs_asking`] names is seen only after it happened, when
+    /// it stops the turn. opencode asks before such a read, and Codex reads only through the
+    /// review tools.
+    pub fn reads_without_asking(self) -> bool {
+        matches!(self, Self::Copilot | Self::ClaudeAgent)
+    }
+
+    /// The file names each agent's program is installed under.
+    const PROGRAMS: [(&'static [&'static str], Self); 4] = [
+        (&["opencode", "opencode-ai"], Self::Opencode),
+        (&["codex-acp"], Self::Codex),
+        (&["copilot"], Self::Copilot),
+        (&["claude-agent-acp"], Self::ClaudeAgent),
+    ];
+
+    /// What the reviewer is shown for the agent.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Opencode => "opencode",
+            Self::Codex => "Codex",
+            Self::Copilot => "GitHub Copilot CLI",
+            Self::ClaudeAgent => "Claude Code (ACP adapter)",
+        }
+    }
+}
+
+/// The agent Code Mode would start: the ACP backend with a command whose program is one of
+/// [`CodeAgent`]'s itself. A wrapper (`npx`, `sh -c`, a script) is not recognised, so it is
+/// refused. Headless Claude Code and the API backends are refused as [`CodeModeRefusal::Backend`]:
+/// they have no permission channel and stay read-only.
+pub fn code_mode_agent(config: &AssistantConfig) -> Result<CodeAgent, CodeModeRefusal> {
+    match config.backend {
+        AssistantBackend::Acp => {}
+        AssistantBackend::ClaudeCode | AssistantBackend::Anthropic | AssistantBackend::OpenAi => {
+            return Err(CodeModeRefusal::Backend);
+        }
+        AssistantBackend::Off => return Err(CodeModeRefusal::Agent),
     }
     let argv =
         super::acp::split_command(&config.acp.command).map_err(|_| CodeModeRefusal::Agent)?;
-    let Some(program) = argv.first() else {
-        return Err(CodeModeRefusal::Agent);
-    };
+    let agent = code_agent_of(&argv).ok_or(CodeModeRefusal::Agent)?;
+    if agent == CodeAgent::Copilot
+        && let Some(switch) = copilot_widening(&argv)
+    {
+        return Err(CodeModeRefusal::CopilotSwitch(switch));
+    }
+    Ok(agent)
+}
+
+/// The agent a command starts, going by its first word alone (its file name, without the
+/// directory, an `.exe` or `.cmd`, and case): what [`code_mode_agent`] decides by, and the launch
+/// again on the command it starts.
+pub(crate) fn code_agent_of(argv: &[String]) -> Option<CodeAgent> {
+    let program = argv.first()?;
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let base = [".exe", ".cmd"]
         .iter()
@@ -492,14 +671,10 @@ pub fn code_mode_agent(config: &AssistantConfig) -> Result<Vec<String>, CodeMode
                 .then(|| &base[..cut])
         })
         .unwrap_or(base);
-    if CODE_MODE_PROGRAMS
+    CodeAgent::PROGRAMS
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(base))
-    {
-        Ok(argv)
-    } else {
-        Err(CodeModeRefusal::Agent)
-    }
+        .find(|(names, _)| names.iter().any(|name| name.eq_ignore_ascii_case(base)))
+        .map(|(_, agent)| *agent)
 }
 
 /// What a call the agent asks permission for does, as its kind says.
@@ -1380,14 +1555,20 @@ impl WorkingTreeSnapshot {
     }
 }
 
-/// What the agent is told in Code Mode, in place of the review instructions.
+/// What the agent is told in Code Mode, in place of the review instructions. It names the
+/// review tools that work on review comments and never `resolve_comment`: no agent resolves a
+/// comment (Core Invariant #6), and the registry has no such tool.
 pub const CODE_SYSTEM_PROMPT: &str = "You are a coding agent working in the user's repository \
 through GlintDiff's Code Mode. You run in the checked-out working tree. You may read its files. \
 Every file edit, shell command and web fetch, and opening an environment file (`.env`) or a file \
 Git ignores, is shown to the user, who allows or rejects it; a rejected call must not be retried \
-in another form, and no command or search is a way around one. GlintDiff's review tools (the `glintdiff` MCP \
-server) describe the branch under review and its review comments. Make the change the user asks \
-for, keep it focused, and say briefly what you changed and why.";
+in another form, and no command or search is a way around one. Do not start sub-agents or \
+background tasks, and do not search the web: GlintDiff stops the answer when a call it was not \
+asked about changes something. GlintDiff's review tools (the MCP server whose name starts with \
+`glintdiff`) describe the branch and its review comments: `list_open_comments` lists the open \
+comments, `reply_to_comment` answers one, and `mark_comment_addressed` marks one addressed once \
+the change it asks for is made. Never resolve a comment: only the user does that. Make the \
+change the user asks for, keep it focused, and say briefly what you changed and why.";
 
 /// Where a Code Mode turn runs and how its permission requests are answered. The runner makes
 /// one per turn; the reviewer's answers come in through `broker`.
@@ -1538,29 +1719,39 @@ mod tests {
     }
 
     #[test]
-    fn only_opencode_is_offered_code_mode() {
+    fn only_the_agents_that_ask_are_offered_code_mode() {
         let target = DiffTarget::BranchAndWorkingTree;
         let workdir = Path::new("/work/repo");
-        for command in [
-            "opencode acp",
-            "/usr/local/bin/opencode acp",
-            "'/opt/my tools/opencode' acp",
-            "opencode-ai acp",
-            "OpenCode.exe acp",
+        for (command, agent) in [
+            ("opencode acp", CodeAgent::Opencode),
+            ("/usr/local/bin/opencode acp", CodeAgent::Opencode),
+            ("'/opt/my tools/opencode' acp", CodeAgent::Opencode),
+            ("opencode-ai acp", CodeAgent::Opencode),
+            ("OpenCode.exe acp", CodeAgent::Opencode),
+            ("codex-acp", CodeAgent::Codex),
+            ("/opt/bin/codex-acp", CodeAgent::Codex),
+            (
+                "copilot --acp --stdio --available-tools=glintdiff",
+                CodeAgent::Copilot,
+            ),
+            ("copilot --acp --stdio", CodeAgent::Copilot),
+            ("claude-agent-acp", CodeAgent::ClaudeAgent),
+            ("/usr/local/bin/claude-agent-acp", CodeAgent::ClaudeAgent),
         ] {
             let mut config = opencode();
             config.acp.command = command.to_string();
-            assert!(code_mode_agent(&config).is_ok(), "{command}");
+            assert_eq!(code_mode_agent(&config), Ok(agent), "{command}");
             assert_eq!(code_mode_refusal(&facts(&config, &target, workdir)), None);
         }
         for command in [
             "",
             "agy acp",
             "gemini --acp",
-            "claude-agent-acp",
-            "codex-acp",
-            "copilot --acp --stdio",
+            "grok --permission-mode default agent stdio",
+            "claude-code-acp",
             "npx opencode-ai acp",
+            "npx @agentclientprotocol/claude-agent-acp",
+            "env codex-acp",
             "sh -c 'opencode acp'",
             "opencoder acp",
             "'unclosed",
@@ -1574,18 +1765,103 @@ mod tests {
                 "{command}"
             );
         }
-        // Claude Code and the API backends have no Code Mode, whatever the ACP command says.
+        // Claude Code and the API backends have no Code Mode, whatever the ACP command says:
+        // they are told what to pick instead.
         for backend in [
             AssistantBackend::ClaudeCode,
             AssistantBackend::Anthropic,
             AssistantBackend::OpenAi,
-            AssistantBackend::Off,
         ] {
             let config = AssistantConfig {
                 backend,
                 ..opencode()
             };
-            assert_eq!(code_mode_agent(&config), Err(CodeModeRefusal::Agent));
+            assert_eq!(code_mode_agent(&config), Err(CodeModeRefusal::Backend));
+            assert_eq!(
+                code_mode_refusal(&facts(&config, &target, workdir)),
+                Some(CodeModeRefusal::Backend)
+            );
+        }
+        let sentence = CodeModeRefusal::Backend.sentence();
+        assert!(
+            sentence.contains("Code Mode needs an ACP agent"),
+            "{sentence}"
+        );
+        assert!(sentence.contains("claude-agent-acp"), "{sentence}");
+        assert!(sentence.contains("stay read-only"), "{sentence}");
+        let off = AssistantConfig {
+            backend: AssistantBackend::Off,
+            ..opencode()
+        };
+        assert_eq!(code_mode_agent(&off), Err(CodeModeRefusal::Agent));
+    }
+
+    #[test]
+    fn copilot_with_a_switch_that_lets_it_do_more_is_refused_before_anything_is_asked() {
+        let target = DiffTarget::BranchAndWorkingTree;
+        let workdir = Path::new("/work/repo");
+        for (command, refusal) in [
+            (
+                "copilot --acp --stdio --allow-all",
+                CodeModeRefusal::CopilotSwitch(CopilotSwitch::Named {
+                    switch: "--allow-all",
+                    why: "it lets Copilot act without asking you",
+                }),
+            ),
+            (
+                "copilot --acp --allow-tool=write",
+                CodeModeRefusal::CopilotSwitch(CopilotSwitch::Named {
+                    switch: "--allow-tool",
+                    why: "it lets Copilot act without asking you",
+                }),
+            ),
+            (
+                "copilot --acp --worktree feature",
+                CodeModeRefusal::CopilotSwitch(CopilotSwitch::Named {
+                    switch: "--worktree",
+                    why: "it gives Copilot another folder, or loads configuration that runs \
+                          code without asking",
+                }),
+            ),
+            (
+                "copilot --acp -sC/srv/other",
+                CodeModeRefusal::CopilotSwitch(CopilotSwitch::Combined),
+            ),
+        ] {
+            let mut config = opencode();
+            config.acp.command = command.to_string();
+            assert_eq!(code_mode_agent(&config), Err(refusal), "{command}");
+            // Refused before the trust question: an untrusted worktree hears this, not that it
+            // is untrusted.
+            assert_eq!(
+                code_mode_refusal(&CodeModeFacts {
+                    trusted: false,
+                    ..facts(&config, &target, workdir)
+                }),
+                Some(refusal),
+                "{command}"
+            );
+            let sentence = refusal.sentence();
+            assert!(sentence.contains("GitHub Copilot CLI"), "{sentence}");
+            assert!(sentence.contains("Settings → Assistant"), "{sentence}");
+            assert!(!sentence.contains("docs/"), "{sentence}");
+        }
+        assert!(
+            CodeModeRefusal::CopilotSwitch(CopilotSwitch::Named {
+                switch: "--allow-all",
+                why: "it lets Copilot act without asking you",
+            })
+            .sentence()
+            .contains("`--allow-all`")
+        );
+        // The same switches mean nothing to another agent, and Copilot without one is offered.
+        for (command, agent) in [
+            ("opencode acp --allow-all", CodeAgent::Opencode),
+            ("copilot --acp --stdio -s", CodeAgent::Copilot),
+        ] {
+            let mut config = opencode();
+            config.acp.command = command.to_string();
+            assert_eq!(code_mode_agent(&config), Ok(agent), "{command}");
         }
     }
 
@@ -2375,6 +2651,24 @@ mod tests {
                 assert!(!name.contains(word), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn code_mode_is_told_of_the_comment_tools_and_never_to_resolve() {
+        let names: Vec<&str> = super::super::tools::review_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        for tool in [
+            "list_open_comments",
+            "reply_to_comment",
+            "mark_comment_addressed",
+        ] {
+            assert!(names.contains(&tool), "{tool} is a review tool");
+            assert!(CODE_SYSTEM_PROMPT.contains(&format!("`{tool}`")), "{tool}");
+        }
+        assert!(!CODE_SYSTEM_PROMPT.contains("resolve_comment"));
+        assert!(CODE_SYSTEM_PROMPT.contains("Never resolve a comment"));
     }
 
     #[test]

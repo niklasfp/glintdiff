@@ -12,9 +12,9 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
-    CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, HELD_KEY_GAP, PermissionDecision,
-    PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
-    WorktreePresence, code_mode_state, files_modified_chip,
+    CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, HELD_KEY_GAP,
+    PermissionDecision, PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL,
+    TOO_SOON_MESSAGE, WorktreePresence, code_mode_agent, code_mode_state, files_modified_chip,
 };
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
 use glintdiff_core::git::DiffTarget;
@@ -143,6 +143,7 @@ pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
             model.status_message = Some(CodeModeRefusal::BrowsingRevision.sentence().to_string());
         }
         None => {
+            model.code_mode_note = false;
             model.assistant_mode = AssistantMode::Code;
             model.inspector_open = true;
             model.inspector_tab = InspectorTab::Assistant;
@@ -157,10 +158,93 @@ pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
         Some(CodeModeRefusal::Untrusted) => {
             model.overlay = Overlay::CodeModeTrust {
                 workdir: model.context.workdir.clone(),
+                scroll: 0,
             };
         }
-        Some(refusal) => model.status_message = Some(refusal.sentence().to_string()),
+        Some(refusal) => {
+            // The agent is the reviewer's to change: the `AI` tab says how, and stays open.
+            if refusal.is_assistant_setting() {
+                model.code_mode_note = true;
+                model.inspector_open = true;
+                model.inspector_tab = InspectorTab::Assistant;
+            }
+            model.status_message = Some(refusal.sentence().to_string());
+        }
     }
+}
+
+/// Why Code Mode cannot run with the assistant as it is set up, when the reviewer asked for it
+/// and that is still so: the backend is not an ACP agent, the agent is not one Code Mode is
+/// offered for, or its command has a switch Code Mode refuses. The `AI` tab says so in a note with the way to Settings → Assistant
+/// ([`note_rows`]), until the reviewer changes the agent or leaves Repo View.
+pub fn agent_note(model: &AppModel) -> Option<CodeModeRefusal> {
+    if !model.code_mode_note
+        || model.code_mode()
+        || model.view() != WorkspaceView::Repo
+        || !model.config.assistant.allow_code_mode
+    {
+        return None;
+    }
+    code_mode_agent(&model.config.assistant).err()
+}
+
+/// The words that take the reviewer from the note to Settings → Assistant.
+pub const OPEN_ASSISTANT_SETTINGS: &str = "Open Settings → Assistant (,)";
+
+/// The rows of the `AI` tab's note about Code Mode's agent ([`agent_note`]), wrapped to `width`:
+/// the sentence, then the action that opens Settings at the Assistant section.
+pub fn note_rows(model: &AppModel, width: usize) -> Vec<(Line<'static>, Vec<Segment>)> {
+    let Some(refusal) = agent_note(model) else {
+        return Vec::new();
+    };
+    let t = &model.tui_theme;
+    let mut rows: Vec<(Line<'static>, Vec<Segment>)> =
+        wrap_words(&refusal.sentence(), width.saturating_sub(2))
+            .into_iter()
+            .map(|row| {
+                let text = format!(" {row}");
+                (
+                    Line::styled(text.clone(), Style::default().fg(t.warn)),
+                    vec![(text, None)],
+                )
+            })
+            .collect();
+    let action = format!(" {OPEN_ASSISTANT_SETTINGS} ");
+    rows.push((
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                action.clone(),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        vec![
+            (" ".to_string(), None),
+            (action, Some(Action::OpenAssistantSettings)),
+        ],
+    ));
+    rows
+}
+
+/// `text` in rows of at most `width` columns, broken between words.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let width = width.max(8);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for word in text.split_whitespace() {
+        if !row.is_empty() && row.width() + 1 + word.width() > width {
+            rows.push(std::mem::take(&mut row));
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(word);
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
 }
 
 /// Code Mode is left: back to Ask, and the runtime stops what Code Mode started.
@@ -532,44 +616,68 @@ pub fn permission_entry(
     )]
 }
 
-/// The question before Code Mode first starts in a worktree.
+/// How the trust question was drawn: the offset of its text on screen, how far it can scroll,
+/// and how many of its rows show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustDialogDrawn {
+    pub scroll: usize,
+    pub max_scroll: usize,
+    pub page: usize,
+}
+
+/// The question before Code Mode first starts in a worktree. Its keys stay on the last rows
+/// whatever the size; the text above them scrolls from `scroll` when it does not fit, and the
+/// bottom border says which way there is more.
 pub fn render_trust_dialog(
     model: &AppModel,
     frame: &mut Frame<'_>,
     area: Rect,
     workdir: &std::path::Path,
-) {
+    scroll: usize,
+) -> TrustDialogDrawn {
     let t = &model.tui_theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (i, sentence) in trust_question(workdir).into_iter().enumerate() {
+    let agent = code_mode_agent(&model.config.assistant).unwrap_or(CodeAgent::Opencode);
+    let sentences = trust_question(workdir, agent);
+    let count = sentences.len();
+    for (i, sentence) in sentences.into_iter().enumerate() {
         let style = if i == 0 {
             Style::default().fg(t.ink).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(t.ink)
         };
         lines.push(Line::styled(sentence, style));
-        lines.push(Line::raw(""));
+        if i + 1 < count {
+            lines.push(Line::raw(""));
+        }
     }
     let confirm = format!("Enter: {TRUST_CONFIRM_LABEL}");
     let cancel = format!("Esc: {TRUST_CANCEL_LABEL}");
-    lines.push(Line::from(vec![
-        Span::styled(
-            confirm.clone(),
-            Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("    "),
-        Span::styled(cancel.clone(), Style::default().fg(t.ink_secondary)),
-    ]));
-    let width = area.width.saturating_mul(70) / 100;
-    let width = width.max(40).min(area.width);
-    let inner_width = usize::from(width.saturating_sub(4)).max(1);
-    let wrapped: usize = lines
-        .iter()
-        .map(|line| line.width().max(1).div_ceil(inner_width))
-        .sum();
-    let height = u16::try_from(wrapped)
+    const GAP: &str = "    ";
+    let confirm_style = Style::default().fg(t.warn).add_modifier(Modifier::BOLD);
+    let cancel_style = Style::default().fg(t.ink_secondary);
+    let text = Paragraph::new(lines)
+        .style(t.surface_style())
+        .wrap(Wrap { trim: false });
+    // Wide enough at a small terminal that the sentences every agent shares fit above the
+    // keys at 80 by 24.
+    let width = (area.width.saturating_mul(70) / 100)
+        .max(area.width.min(76))
+        .min(area.width);
+    // Both keys on one row where they fit; else each on a row of its own, `Esc` last, so a
+    // narrow terminal never loses the way out.
+    let one_row = {
+        use unicode_width::UnicodeWidthStr;
+        confirm.width() + GAP.len() + cancel.width() <= usize::from(width.saturating_sub(4))
+    };
+    let key_rows: u16 = if one_row { 1 } else { 2 };
+    // The rows the text takes as it is wrapped, word by word, then a blank row and the keys'
+    // own rows, and the border: the keys are drawn apart, so they stay on screen however the
+    // text wraps or scrolls.
+    let text_rows = text.line_count(width.saturating_sub(4).max(1));
+    let height = u16::try_from(text_rows)
         .unwrap_or(u16::MAX)
-        .saturating_add(2)
+        .saturating_add(3 + key_rows)
         .min(area.height);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -585,25 +693,97 @@ pub fn render_trust_dialog(
         .style(t.surface_style())
         .border_style(Style::default().fg(t.warn));
     let inner = block.inner(popup);
+    // Where the screen is too short for two rows of keys, `Esc` keeps its row and the confirm
+    // key goes.
+    let key_rows = key_rows.min(inner.height);
+    // The text's rows: all of the inside but the keys' rows and the blank row above them,
+    // which goes first when the screen is very short.
+    let text_height = inner
+        .height
+        .saturating_sub(if inner.height >= key_rows + 3 {
+            key_rows + 1
+        } else {
+            key_rows
+        });
+    let page = usize::from(text_height);
+    let max_scroll = text_rows.saturating_sub(page);
+    let scroll = scroll.min(max_scroll);
+    // The hint sits in the bottom border, so the text loses no row to it.
+    let block = if max_scroll == 0 {
+        block
+    } else {
+        let hint = if scroll == 0 {
+            " ↓ more below: j/k or PgDn to scroll "
+        } else if scroll < max_scroll {
+            " ↑↓ more above and below: j/k to scroll "
+        } else {
+            " ↑ more above: k or PgUp to scroll "
+        };
+        block.title_bottom(Line::styled(hint, Style::default().fg(t.muted)).centered())
+    };
     frame.render_widget(block, popup);
     frame.render_widget(
-        Paragraph::new(lines)
-            .style(t.surface_style())
-            .wrap(Wrap { trim: false }),
-        inner,
+        text.scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+        Rect {
+            height: text_height,
+            ..inner
+        },
     );
     model.hits.add(popup, crate::mouse::Hit::Dialog);
-    let y = inner.bottom().saturating_sub(1);
-    model.hits.add_segments(
-        inner.x,
+    let last = inner.bottom().saturating_sub(1);
+    let row = |y: u16| Rect {
         y,
-        inner.right(),
-        &[
-            (confirm.as_str(), Some(Action::Confirm)),
-            ("    ", None),
-            (cancel.as_str(), Some(Action::Cancel)),
-        ],
-    );
+        height: inner.height.min(1),
+        ..inner
+    };
+    if one_row {
+        let buttons = Line::from(vec![
+            Span::styled(confirm.clone(), confirm_style),
+            Span::raw(GAP),
+            Span::styled(cancel.clone(), cancel_style),
+        ]);
+        frame.render_widget(Paragraph::new(buttons).style(t.surface_style()), row(last));
+        model.hits.add_segments(
+            inner.x,
+            last,
+            inner.right(),
+            &[
+                (confirm.as_str(), Some(Action::Confirm)),
+                (GAP, None),
+                (cancel.as_str(), Some(Action::Cancel)),
+            ],
+        );
+    } else {
+        if key_rows == 2 {
+            let y = last.saturating_sub(1);
+            frame.render_widget(
+                Paragraph::new(Line::styled(confirm.clone(), confirm_style))
+                    .style(t.surface_style()),
+                row(y),
+            );
+            model.hits.add_segments(
+                inner.x,
+                y,
+                inner.right(),
+                &[(confirm.as_str(), Some(Action::Confirm))],
+            );
+        }
+        frame.render_widget(
+            Paragraph::new(Line::styled(cancel.clone(), cancel_style)).style(t.surface_style()),
+            row(last),
+        );
+        model.hits.add_segments(
+            inner.x,
+            last,
+            inner.right(),
+            &[(cancel.as_str(), Some(Action::Cancel))],
+        );
+    }
+    TrustDialogDrawn {
+        scroll,
+        max_scroll,
+        page,
+    }
 }
 
 /// Cuts `text` to `max` columns with an ellipsis.

@@ -8,16 +8,16 @@ use std::path::{Path, PathBuf};
 
 use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
-    CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision, PermissionKind,
-    PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE, WorktreePresence,
-    code_mode_state, files_modified_chip,
+    CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision,
+    PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
+    WorktreePresence, code_mode_agent, code_mode_state, files_modified_chip,
 };
 use glintdiff_core::assistant::runner::CodeLaunch;
 use glintdiff_core::assistant::{AssistantChat, AssistantError, RunnerUpdate};
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::workspace_view::{InspectorTab, WorkspaceView};
-use rune::{Cursor, El, Key, KeyEvent, Tx, col, el, row, text};
+use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::AppState;
@@ -36,6 +36,9 @@ pub const CODE_MODE_BADGE_KEY: &str = "code-mode-badge";
 pub const READ_ONLY_BADGE_KEY: &str = "assistant-read-only";
 /// Rune key of the question before a worktree's first use.
 pub const CODE_TRUST_KEY: &str = "code-trust-dialog";
+/// Rune key of its text: a scroll view of its own, which has the keyboard while the question is
+/// open, so its sentences scroll in a short window and the buttons below stay in view.
+pub const CODE_TRUST_TEXT_KEY: &str = "code-trust-text";
 pub const CODE_TRUST_CONFIRM_KEY: &str = "code-trust-confirm";
 pub const CODE_TRUST_CANCEL_KEY: &str = "code-trust-cancel";
 /// Rune key of the card of the request that waits for the reviewer.
@@ -43,6 +46,12 @@ pub const PERMISSION_CARD_KEY: &str = "code-permission-card";
 pub const PERMISSION_ALLOW_ONCE_KEY: &str = "code-permission-allow-once";
 pub const PERMISSION_ALLOW_EDITS_KEY: &str = "code-permission-allow-edits";
 pub const PERMISSION_REJECT_KEY: &str = "code-permission-reject";
+/// Rune key of the note that says why Code Mode cannot run with the assistant's agent.
+pub const CODE_AGENT_NOTE_KEY: &str = "code-mode-agent-note";
+/// Rune key of the note's button that opens Settings at the Assistant section.
+pub const CODE_AGENT_SETTINGS_KEY: &str = "code-mode-agent-settings";
+/// The words of that button.
+pub const OPEN_ASSISTANT_SETTINGS: &str = "Open Settings → Assistant";
 /// Rune key of the `N files modified · Review changes →` chip.
 pub const FILES_CHIP_KEY: &str = "code-files-modified";
 
@@ -152,10 +161,16 @@ impl AppState {
             CodeModeState::Refused(CodeModeRefusal::Untrusted) => {
                 if let Some(ws) = &self.workspace {
                     self.code_trust = Some(ws.context.workdir.clone());
-                    self.pending_focus = Some(CODE_TRUST_KEY);
+                    self.pending_focus = Some(CODE_TRUST_TEXT_KEY);
                 }
             }
             CodeModeState::Refused(refusal) => {
+                // The agent is the reviewer's to change: the `AI` tab says how, and stays open.
+                if refusal.is_assistant_setting() {
+                    self.code_mode_note = true;
+                    self.inspector_open = true;
+                    self.inspector_tab = InspectorTab::Assistant;
+                }
                 self.status_message = Some(refusal.sentence().to_string());
             }
             CodeModeState::Checking => {
@@ -198,6 +213,7 @@ impl AppState {
     }
 
     pub(crate) fn enter_code_mode(&mut self) {
+        self.code_mode_note = false;
         self.assistant_mode = AssistantMode::Code;
         self.inspector_open = true;
         self.inspector_tab = InspectorTab::Assistant;
@@ -206,6 +222,27 @@ impl AppState {
              and web fetch."
                 .to_string(),
         );
+    }
+
+    /// Why Code Mode cannot run with the assistant as it is set up, when the reviewer asked for
+    /// it and that is still so: the backend is not an ACP agent, the agent is not one Code Mode
+    /// is offered for, or its command has a switch Code Mode refuses. The `AI` tab says so with a button to Settings → Assistant
+    /// ([`render_agent_note`]), until the reviewer changes the agent or leaves Repo View.
+    pub fn code_agent_note(&self) -> Option<CodeModeRefusal> {
+        if !self.code_mode_note
+            || self.code_mode()
+            || self.view() != WorkspaceView::Repo
+            || !self.app_config.assistant.allow_code_mode
+        {
+            return None;
+        }
+        code_mode_agent(&self.app_config.assistant).err()
+    }
+
+    /// Settings, opened at the Assistant section: the note's button.
+    pub fn open_assistant_settings(&mut self) {
+        self.open_settings();
+        self.settings.section = crate::settings::SettingsSection::Assistant;
     }
 
     /// "Trust and start Code Mode": the worktree is recorded as trusted on a thread of its own,
@@ -486,9 +523,21 @@ pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
     true
 }
 
-/// The keys of the trust question: `Enter` or `y` trusts, `Esc` or `n` cancels; every other key
-/// is eaten while it is open.
+/// Whether a key scrolls the trust question's text: Rune scrolls the focused text with it.
+fn scrolls_trust_text(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End
+    )
+}
+
+/// The keys of the trust question while its text has the keyboard: `Enter` or `y` trusts, `Esc`
+/// or `n` cancels, the arrows, Page Up and Page Down, Home and End are left to the text's scroll
+/// view, and every other key is eaten while it is open.
 pub fn trust_key(s: &mut AppState, e: &KeyEvent) -> bool {
+    if scrolls_trust_text(&e.key) {
+        return false;
+    }
     match &e.key {
         Key::Escape => s.cancel_code_trust(),
         Key::Enter => s.trust_worktree_for_code_mode(),
@@ -499,6 +548,28 @@ pub fn trust_key(s: &mut AppState, e: &KeyEvent) -> bool {
         },
         _ => {}
     }
+    true
+}
+
+/// The keys of the trust question as the window gets them: what its text leaves, or every key
+/// when nothing has the keyboard (a press elsewhere took it away). A page key, Home or End gives
+/// the text the keyboard (back) and scrolls it here; an arrow is left to Rune, which scrolls the
+/// focused text by a line.
+pub fn trust_window_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if !scrolls_trust_text(&e.key) {
+        return trust_key(s, e);
+    }
+    // The arrows are declined unchanged: Rune scrolls the focused text with them, and a key
+    // that is declined goes on to the window's `handle_key` too, so it must change nothing.
+    let scroll: fn(&mut Tx) = match &e.key {
+        Key::PageDown => |tx| tx.scroll_page(CODE_TRUST_TEXT_KEY, 1),
+        Key::PageUp => |tx| tx.scroll_page(CODE_TRUST_TEXT_KEY, -1),
+        Key::Home => |tx| tx.scroll_to_y(CODE_TRUST_TEXT_KEY, 0.0),
+        Key::End => |tx| tx.scroll_to_bottom(CODE_TRUST_TEXT_KEY),
+        _ => return false,
+    };
+    tx.focus(CODE_TRUST_TEXT_KEY, false);
+    scroll(tx);
     true
 }
 
@@ -590,6 +661,49 @@ pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> 
     Some(
         line.child(el().grow(1.0))
             .child(text("ga").font(theme.mono_small(kit)).color(theme.muted)),
+    )
+}
+
+/// The note under the toggle that says why Code Mode cannot run with this agent, with the
+/// button that opens Settings at the Assistant section. Nothing while there is no such note
+/// ([`AppState::code_agent_note`]).
+pub fn render_agent_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let refusal = s.code_agent_note()?;
+    Some(
+        col()
+            .key(CODE_AGENT_NOTE_KEY)
+            .w_full()
+            .gap(6.0)
+            .padding(8.0)
+            .radius(6.0)
+            .border(1.0, theme.warn)
+            .child(
+                text(refusal.sentence())
+                    .wrap()
+                    .w_full()
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            )
+            .child(
+                row().child(
+                    row()
+                        .key(CODE_AGENT_SETTINGS_KEY)
+                        .role("button")
+                        .label(OPEN_ASSISTANT_SETTINGS)
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(theme.bg)
+                        .border(1.0, theme.border_subtle)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|st: &mut AppState| st.open_assistant_settings())
+                        .child(
+                            text(OPEN_ASSISTANT_SETTINGS)
+                                .font(theme.small(kit))
+                                .color(theme.accent),
+                        ),
+                ),
+            ),
     )
 }
 
@@ -780,26 +894,43 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
     };
     let small = theme.small(kit);
     let scrim = crate::dialog_ui::scrim("code-trust-scrim", theme);
+    // The card is as tall as its text and never taller than the window: the text shrinks into
+    // a scroll view of its own, and the heading and buttons stay in view.
     let mut card = col()
         .key(CODE_TRUST_KEY)
         .role("dialog")
         .label("Trust this worktree for Code Mode?")
-        .focusable(true)
-        .no_focus_ring()
         .w(600.0)
+        .shrink()
+        .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
         .radius(9.0)
         .fill(theme.bg)
         .border(1.0, theme.warn)
+        // A press on the card gives its text the keyboard back.
+        .on_press(|_: &mut AppState, tx: &mut Tx| tx.focus(CODE_TRUST_TEXT_KEY, false))
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| trust_key(st, e))
         .child(
             text("Trust this worktree for Code Mode?")
                 .font(theme.ui_semibold(kit))
                 .color(theme.warn),
         );
-    for (i, sentence) in trust_question(workdir).into_iter().enumerate() {
-        card = card.child(
+    let mut sentences = col()
+        .key(CODE_TRUST_TEXT_KEY)
+        .label("What trusting this worktree permits")
+        .focusable(true)
+        .no_focus_ring()
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec {
+            stick_bottom: s.code_trust_opens_at_end,
+        });
+    let agent = code_mode_agent(&s.app_config.assistant).unwrap_or(CodeAgent::Opencode);
+    for (i, sentence) in trust_question(workdir, agent).into_iter().enumerate() {
+        sentences = sentences.child(
             text(sentence)
                 .wrap()
                 .font(if i == 0 {
@@ -814,7 +945,7 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
                 }),
         );
     }
-    card = card.child(
+    card = card.child(sentences).child(
         row()
             .w_full()
             .gap(8.0)
@@ -860,6 +991,7 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         .w_full()
         .h_full()
         .pt(88.0)
+        .pb(24.0)
         .items_center()
         .child(crate::dialog_ui::modal(
             card,

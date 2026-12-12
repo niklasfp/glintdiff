@@ -791,12 +791,19 @@ pub struct AppState {
     pub code_assistant: AssistantChat,
     /// The worktree whose trust for Code Mode is being asked about, while the question is open.
     pub code_trust: Option<PathBuf>,
+    /// Whether the trust question's text opens scrolled to its end: set only by the scene that
+    /// shows a short window's question at its end, since a scene cannot scroll.
+    pub code_trust_opens_at_end: bool,
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
     /// thread of its own while Repo View shows ([`AppState::poll_code_disk`]).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
     pub code_wanted: bool,
+    /// The reviewer asked for Code Mode and the assistant's backend or agent has none: the
+    /// `AI` tab says why and offers Settings → Assistant while that is still so
+    /// ([`code_mode_ui::render_agent_note`]).
+    pub code_mode_note: bool,
     /// When the card of the request that waits became visible: its keys count only a moment
     /// later. Kept by the frames that build it ([`code_mode_ui::card_built`]).
     pub permission_arming: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
@@ -1130,8 +1137,10 @@ impl AppState {
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
             code_trust: None,
+            code_trust_opens_at_end: false,
             code_disk: Default::default(),
             code_wanted: false,
+            code_mode_note: false,
             permission_arming: Default::default(),
             permission_card_built: Default::default(),
             window_visible: true,
@@ -1241,6 +1250,11 @@ impl AppState {
                 Err(CoreError::Git(_))
             );
         self
+    }
+
+    /// The quick actions of the `AI` tab: those of this view and of the assistant's mode.
+    pub fn quick_actions(&self) -> &'static [QuickAction] {
+        QuickAction::offered(self.view(), self.assistant_mode)
     }
 
     /// What the reviewer is looking at, sent along with an assistant question.
@@ -2044,6 +2058,12 @@ impl AppState {
 
     /// Asks one of the quick-action questions about what is currently focused.
     pub fn run_assistant_quick_action(&mut self, action: QuickAction) {
+        if !self.quick_actions().contains(&action) {
+            self.inspector_open = true;
+            self.inspector_tab = InspectorTab::Assistant;
+            self.status_message = Some(format!("\"{}\" is not available here.", action.label()));
+            return;
+        }
         match action.prompt(&self.assistant_context()) {
             Some(prompt) => {
                 self.ask_assistant(&prompt);
@@ -4759,7 +4779,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     if s.code_trust.is_some() {
         s.pending_g = false;
-        return code_mode_ui::trust_key(s, e);
+        return code_mode_ui::trust_window_key(s, e, tx);
     }
 
     // Without a repository the keys are the start page's.
@@ -6708,9 +6728,40 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("repo-permission-read", |s| code_mode_scene(s, true, true)),
     ("repo-code-mode-trust", |s| {
+        code_trust_scene(s, "opencode acp")
+    }),
+    // The question scrolled to its end, as it is in a window too short for all of it
+    // (`--size 1320x480`): the buttons stay below the text.
+    ("repo-code-mode-trust-scrolled", |s| {
+        code_trust_scene(s, "opencode acp");
+        s.code_trust_opens_at_end = true;
+    }),
+    // The same question for each other agent: it names the agent and what holds for it.
+    ("repo-code-mode-trust-codex", |s| {
+        code_trust_scene(s, "codex-acp")
+    }),
+    ("repo-code-mode-trust-copilot", |s| {
+        code_trust_scene(s, "copilot --acp --stdio")
+    }),
+    ("repo-code-mode-trust-claude", |s| {
+        code_trust_scene(s, "claude-agent-acp")
+    }),
+    // Code Mode asked for with headless Claude Code, which has none: the `AI` tab says why
+    // and offers Settings → Assistant.
+    ("repo-code-mode-agent-note", |s| {
         repo_view_scene(s, false);
         allow_code_mode(s);
-        s.code_trust = Some(PathBuf::from("/work/demo"));
+        s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        s.code_mode_note = true;
+        s.status_message = None;
+    }),
+    // Code Mode with Claude Code's ACP adapter, before a question: its quick actions.
+    ("repo-code-quick-actions", |s| {
+        repo_view_scene(s, false);
+        allow_code_mode(s);
+        s.app_config.assistant.acp.command = "claude-agent-acp".to_string();
+        s.enter_code_mode();
+        s.code_assistant = AssistantChat::default();
         s.status_message = None;
     }),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
@@ -7177,6 +7228,15 @@ fn allow_code_mode(s: &mut AppState) {
     s.app_config.assistant.allow_code_mode = true;
     s.focus = FocusPane::Inspector;
     s.inspector_tab = InspectorTab::Assistant;
+}
+
+/// The question before Code Mode first starts in a worktree, with the agent `command` starts.
+fn code_trust_scene(s: &mut AppState, command: &str) {
+    repo_view_scene(s, false);
+    allow_code_mode(s);
+    s.app_config.assistant.acp.command = command.to_string();
+    s.code_trust = Some(PathBuf::from("/work/demo"));
+    s.status_message = None;
 }
 
 /// Code Mode in Repo View's `AI` tab with a canned turn: nothing is started, no trust is read

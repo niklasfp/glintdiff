@@ -2844,8 +2844,17 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         return;
     }
 
-    if let Overlay::CodeModeTrust { workdir } = &model.overlay {
-        crate::code_mode_view::render_trust_dialog(model, frame, area, workdir);
+    if let Overlay::CodeModeTrust { workdir, scroll } = &model.overlay {
+        let workdir = workdir.clone();
+        let drawn =
+            crate::code_mode_view::render_trust_dialog(model, frame, area, &workdir, *scroll);
+        // The frame is where the size is known: keep the offset that is on screen, and how far
+        // the keys can move it.
+        model.trust_scroll_max = drawn.max_scroll;
+        model.trust_page = drawn.page;
+        if let Overlay::CodeModeTrust { scroll, .. } = &mut model.overlay {
+            *scroll = drawn.scroll;
+        }
         return;
     }
 
@@ -3045,6 +3054,9 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 ),
                 Line::raw(
                     " Code Mode:    ga Ask / Code   y Allow once   Y Allow edits in repo (session)   n Reject   (Repo View, AI tab)",
+                ),
+                Line::raw(
+                    "               Trust question: j/k PgUp/PgDn g/G Scroll its text   Enter / y Trust   Esc / n / q Cancel",
                 ),
                 Line::raw(
                     " In Settings:  d Reset setting to default   u Revert to saved   D Reset section   R Reset all   s Save",

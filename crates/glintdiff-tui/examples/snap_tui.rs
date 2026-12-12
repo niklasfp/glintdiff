@@ -137,6 +137,12 @@ const SCENES: &[&str] = &[
     "repo-permission-prompt",
     "repo-permission-read",
     "repo-code-mode-trust",
+    "repo-code-mode-trust-scrolled",
+    "repo-code-mode-trust-codex",
+    "repo-code-mode-trust-copilot",
+    "repo-code-mode-trust-claude",
+    "repo-code-mode-agent-note",
+    "repo-code-quick-actions",
     "worktrees",
     "worktrees-confirm",
     "repo-commits",
@@ -629,9 +635,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             model.status_message = None;
         }
-        "repo-code-mode-trust" => {
+        "repo-code-mode-trust"
+        | "repo-code-mode-trust-scrolled"
+        | "repo-code-mode-trust-codex"
+        | "repo-code-mode-trust-copilot"
+        | "repo-code-mode-trust-claude" => {
             model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
-            model.config.assistant.acp.command = "opencode acp".to_string();
+            // The question names the agent the command starts and what holds for it.
+            model.config.assistant.acp.command = match scene.as_str() {
+                "repo-code-mode-trust-codex" => "codex-acp",
+                "repo-code-mode-trust-copilot" => "copilot --acp --stdio",
+                "repo-code-mode-trust-claude" => "claude-agent-acp",
+                _ => "opencode acp",
+            }
+            .to_string();
             model.config.assistant.allow_code_mode = true;
             model.enter_workspace_view(WorkspaceView::Repo);
             model.nav_scope = NavScope::AllFiles;
@@ -641,7 +658,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.inspector_tab = glintdiff_core::workspace_view::InspectorTab::Assistant;
             model.overlay = glintdiff_tui::state::Overlay::CodeModeTrust {
                 workdir: "/work/demo".into(),
+                // Scrolled to the end: at a small terminal, the rest of the text and the
+                // marker that there is more above.
+                scroll: if scene == "repo-code-mode-trust-scrolled" {
+                    usize::MAX
+                } else {
+                    0
+                },
             };
+        }
+        "repo-code-mode-agent-note" => {
+            // Code Mode asked for with headless Claude Code as the assistant: the AI tab says
+            // what to pick instead and how to get to Settings.
+            use glintdiff_core::assistant::code_mode::CodeModeRefusal;
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+            model.config.assistant.allow_code_mode = true;
+            model.enter_workspace_view(WorkspaceView::Repo);
+            model.nav_scope = NavScope::AllFiles;
+            model.repo_files = ws.list_repo_files()?;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            let _ = update(
+                &mut model,
+                Msg::CodeModeChecked(Some(CodeModeRefusal::Backend)),
+            );
+            model.status_message = None;
+        }
+        "repo-code-quick-actions" => {
+            // Code Mode's question box with its quick actions, the first one selected.
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+            model.config.assistant.acp.command = "claude-agent-acp".to_string();
+            model.config.assistant.allow_code_mode = true;
+            model.enter_workspace_view(WorkspaceView::Repo);
+            model.nav_scope = NavScope::AllFiles;
+            model.repo_files = ws.list_repo_files()?;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            let path = model
+                .entries
+                .iter()
+                .map(|entry| entry.stat.path.clone())
+                .find(|path| path.ends_with(".rs"))
+                .or_else(|| model.repo_files.first().cloned())
+                .unwrap_or_default();
+            if !path.is_empty() {
+                model.load_source_sync(&ws, &path, false)?;
+                model.rebuild_nav_rows();
+            }
+            let _ = update(&mut model, Msg::CodeModeChecked(None));
+            let _ = update(&mut model, Msg::OpenAssistantPrompt);
+            let _ = update(&mut model, Msg::OverlayTab);
+            model.status_message = None;
         }
         "repo-code-mode" | "repo-permission-prompt" | "repo-permission-read" => {
             // Code Mode in Repo View's AI tab with a canned turn: nothing is started, no
