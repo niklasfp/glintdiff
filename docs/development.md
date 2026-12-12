@@ -194,6 +194,20 @@ the job's environment in `ci.yml` so that the workspace fits on the runner's dis
 are not affected. The [core invariants](../AGENTS.md#core-invariants-do-not-break) are the
 properties no change may break.
 
+To try an optimised build after a small edit, use the `local-release` profile.
+`--release` does not compile incrementally, so a one-file change rebuilds the whole crate.
+The desktop command is:
+
+```bash
+cargo build --profile local-release --locked --manifest-path crates/glintdiff-gui/Cargo.toml
+```
+
+The binary is `crates/glintdiff-gui/target/local-release/glintdiff-gui`. The same profile in the
+root workspace (`cargo build --profile local-release --locked --bin glintdiff`) writes
+`target/local-release/glintdiff`. Shipped releases and CI still build with `--release`. The
+profile's settings are next to the other commands in
+[AGENTS.md](../AGENTS.md#commands--verification).
+
 ### What CI runs when
 
 `ci.yml` has one job per workspace. A Windows minute is billed twice and a macOS minute ten

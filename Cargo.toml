@@ -115,3 +115,15 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.image-webp]
 opt-level = 2
+
+# Optimised builds for trying the app locally. Incremental compilation and many
+# codegen units keep a one-file change from rebuilding the whole crate. Line
+# tables keep panic locations without a full debug link. CI and the release
+# workflow build `--release` and do not use this profile.
+[profile.local-release]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = false
+debug = "line-tables-only"
+strip = "none"

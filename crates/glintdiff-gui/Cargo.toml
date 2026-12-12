@@ -69,3 +69,16 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d457
 winit = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c" }
+
+# Optimised builds for trying the app locally. Incremental compilation and many
+# codegen units keep a one-file change from rebuilding the whole crate. Line
+# tables keep panic locations without a full debug link. CI and the release
+# workflow build `--release` and do not use this profile. Same profile as the
+# root workspace: this package is its own workspace, so it does not inherit that one.
+[profile.local-release]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = false
+debug = "line-tables-only"
+strip = "none"
