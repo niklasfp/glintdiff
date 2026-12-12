@@ -25,6 +25,7 @@ pub mod link_card_ui;
 pub mod links_ui;
 pub mod login_env;
 pub mod markdown_ui;
+pub mod mermaid_ui;
 pub mod panel_toggle;
 pub mod preview;
 pub mod pull_request_ui;
@@ -754,6 +755,7 @@ pub struct AppState {
     pub(crate) about_motion_started: Option<f64>,
     /// Whether the system asked for reduced motion, as the last frame's view read it: the poll
     /// has no other way to know, and it must not wake for a motion the view does not draw.
+    pub(crate) system_dark: std::cell::Cell<bool>,
     pub(crate) system_reduced_motion: std::cell::Cell<bool>,
     /// When Copy diagnostics copied the tab, for how long its confirmation stays.
     pub(crate) about_copied_at: Option<f64>,
@@ -1126,6 +1128,7 @@ impl AppState {
             about_tab: glintdiff_core::about::AboutTab::About,
             about_motion_seconds: glintdiff_core::about::MOTION_SECONDS,
             about_motion_started: None,
+            system_dark: std::cell::Cell::new(true),
             system_reduced_motion: std::cell::Cell::new(false),
             about_copied_at: None,
             pending_focus: None,
@@ -2582,6 +2585,7 @@ impl AppState {
             self.app_config.ui.theme_overrides.as_ref(),
         );
         self.theme_spec = res.requested;
+        self.refresh_mermaid_theme(system_dark);
     }
 
     /// Moves the theme picker selection and live-previews the newly highlighted theme.
@@ -2608,6 +2612,7 @@ impl AppState {
     pub fn cancel_theme_picker(&mut self) {
         if let Some(saved) = self.theme_picker_saved_spec.take() {
             self.theme_spec = saved;
+            self.refresh_mermaid_theme(self.system_dark.get());
         }
         self.theme_picker_open = false;
     }
@@ -3875,6 +3880,7 @@ impl AppState {
             self.app_config.ui.theme_overrides.as_ref(),
         );
         self.theme_spec = res.requested;
+        self.refresh_mermaid_theme(system_dark);
         self.status_message = Some(
             res.fallback_warning
                 .unwrap_or_else(|| format!("Theme: {}", res.theme.label)),
@@ -4110,6 +4116,7 @@ impl AppState {
             self.preview_theme_spec(&spec, system_dark);
         }
         self.inspector_open = self.settings.draft.ui.inspector_open;
+        self.refresh_mermaid_theme(system_dark);
 
         let diff_changed = self.diff_opts.context_lines != self.settings.draft.diff.context_lines
             || self.diff_opts.ignore_whitespace != self.settings.draft.diff.ignore_whitespace;
@@ -4131,6 +4138,7 @@ impl AppState {
         }
         self.settings.open = false;
         self.theme_spec = self.settings.original_theme_spec.clone();
+        self.refresh_mermaid_theme(self.system_dark.get());
         self.inspector_open = self.settings.original_inspector_open;
         let diff_changed = self.diff_opts != self.settings.original_diff_opts;
         self.diff_opts = self.settings.original_diff_opts.clone();
@@ -4332,6 +4340,7 @@ fn is_builtin_theme_id(id: &str) -> bool {
 /// Top-level Rune view function.
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let system_dark = cx.system_dark();
+    s.system_dark.set(system_dark);
     let system_reduced_motion = cx.system_reduced_motion();
     s.system_reduced_motion.set(system_reduced_motion);
     let anim = s.effective_animations();
@@ -6638,6 +6647,140 @@ pub const SCENES: &[SceneDef] = &[
             s.preview.wait_for_images();
         }
     }),
+    ("preview-mermaid", |s| {
+        // A Markdown file with Mermaid diagrams (flowchart, sequence, and an invalid diagram
+        // showing source + parser error), rendered. Uses a file named `*mermaid*` in the
+        // repository if present, else a built-in sample document.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        let is_markdown =
+            |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Markdown);
+        let target = s
+            .repo_files
+            .iter()
+            .filter(is_markdown)
+            .find(|p| p.to_ascii_lowercase().contains("mermaid"))
+            .cloned();
+        if let Some(p) = target {
+            s.open_repo_file(&p, true);
+            if !s.preview.active {
+                s.toggle_preview();
+            }
+            s.preview.wait_for_images();
+        } else {
+            const SAMPLE_MERMAID_DOC: &str = "# Review Pipeline\n\n\
+A Markdown document with fenced Mermaid diagrams, rendered natively with the active theme.\n\n\
+```mermaid\n\
+flowchart LR\n\
+    A[Working Tree] --> B{Classify}\n\
+    B -->|Markdown| C[Preview]\n\
+    B -->|Code| D[Diff View]\n\
+    C --> E[Mermaid Diagram]\n\
+```\n\n\
+```mermaid\n\
+sequenceDiagram\n\
+    participant R as Reviewer\n\
+    participant A as App\n\
+    participant W as Worker\n\
+    R->>A: Open file\n\
+    A->>W: Read blob\n\
+    W-->>A: Source + preview\n\
+    A-->>R: Render diagram\n\
+```\n\n\
+```mermaid\n\
+kanban\n\
+    Todo\n\
+        Draft review notes\n\
+```\n";
+            let bytes = SAMPLE_MERMAID_DOC.as_bytes().to_vec();
+            let preview = glintdiff_core::preview::inspect_blob(
+                "docs/pipeline.md",
+                Some(&bytes),
+                bytes.len() as u64,
+                false,
+            );
+            s.main_view_mode = MainViewMode::Source;
+            s.selected_path = Some("docs/pipeline.md".to_string());
+            s.source_view = Some(glintdiff_core::SourceFileView {
+                path: "docs/pipeline.md".to_string(),
+                blob: glintdiff_core::git::SourceFileBlob {
+                    path: "docs/pipeline.md".to_string(),
+                    bytes: Some(bytes),
+                    text: SAMPLE_MERMAID_DOC.to_string(),
+                    is_binary: false,
+                    truncated: false,
+                    size: SAMPLE_MERMAID_DOC.len() as u64,
+                },
+                symbols: Vec::new(),
+                comments: Vec::new(),
+                preview,
+            });
+            s.main_file_changed();
+            s.sync_preview_after_load(false);
+            if !s.preview.active {
+                s.toggle_preview();
+            }
+        }
+    }),
+    ("preview-mermaid-file", |s| {
+        // A standalone `.mmd` diagram file in Preview mode.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        let is_mermaid =
+            |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Mermaid);
+        let target = s.repo_files.iter().find(is_mermaid).cloned();
+        if let Some(p) = target {
+            s.open_repo_file(&p, true);
+            if !s.preview.active {
+                s.toggle_preview();
+            }
+        } else {
+            const SAMPLE_MMD: &str = "stateDiagram-v2\n\
+    [*] --> Unreviewed\n\
+    Unreviewed --> Reviewed : mark\n\
+    Reviewed --> Stale : diff changes\n\
+    Stale --> Reviewed : re-check\n\
+    Reviewed --> [*]\n";
+            let bytes = SAMPLE_MMD.as_bytes().to_vec();
+            let preview = glintdiff_core::preview::inspect_blob(
+                "docs/review-state.mmd",
+                Some(&bytes),
+                bytes.len() as u64,
+                false,
+            );
+            s.main_view_mode = MainViewMode::Source;
+            s.selected_path = Some("docs/review-state.mmd".to_string());
+            s.source_view = Some(glintdiff_core::SourceFileView {
+                path: "docs/review-state.mmd".to_string(),
+                blob: glintdiff_core::git::SourceFileBlob {
+                    path: "docs/review-state.mmd".to_string(),
+                    bytes: Some(bytes),
+                    text: SAMPLE_MMD.to_string(),
+                    is_binary: false,
+                    truncated: false,
+                    size: SAMPLE_MMD.len() as u64,
+                },
+                symbols: Vec::new(),
+                comments: Vec::new(),
+                preview,
+            });
+            s.main_file_changed();
+            s.sync_preview_after_load(false);
+            if !s.preview.active {
+                s.toggle_preview();
+            }
+        }
+    }),
     ("preview-image", |s| {
         // A changed image shows old and new side by side; otherwise the first image file
         // of the repository in the Source view.
@@ -7483,6 +7626,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     s.sync_menu();
     // Images decode on Rune's decoder threads; a finished one is drawn by the next view.
     changed |= s.preview.poll();
+    changed |= s.refresh_mermaid_theme(s.system_dark.get());
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
     changed |= s.apply_queue_page_scroll(tx);

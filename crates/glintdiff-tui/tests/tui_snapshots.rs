@@ -7506,6 +7506,34 @@ fn svg_stays_source_in_the_terminal() {
 }
 
 #[test]
+fn mermaid_stays_source_in_the_terminal() {
+    let dir = setup_repo();
+    std::fs::write(dir.path().join("flow.mmd"), "flowchart LR\n  A --> B\n").unwrap();
+    std::fs::write(
+        dir.path().join("DOC.md"),
+        "# Flow\n\n```mermaid\nflowchart LR\n  A --> B\n```\n",
+    )
+    .unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.load_source_sync(&ws, "flow.mmd", false).unwrap();
+
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(!model.preview.active);
+    let message = model.status_message.clone().unwrap();
+    assert!(message.contains("Mermaid as source"), "{message}");
+    assert!(render_to_string(&mut model, 120, 20).contains("flowchart LR"));
+
+    // Inside a Markdown preview, a mermaid fence stays as its code block.
+    model.load_source_sync(&ws, "DOC.md", false).unwrap();
+    let _ = update(&mut model, Msg::TogglePreview);
+    assert!(model.preview.active);
+    let rendered = render_to_string(&mut model, 120, 20);
+    assert!(rendered.contains("flowchart LR"), "{rendered}");
+    assert!(rendered.contains("A --> B"), "{rendered}");
+}
+
+#[test]
 fn preview_key_and_settings_rows() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use glintdiff_core::preview::PreviewMode;
