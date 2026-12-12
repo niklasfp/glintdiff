@@ -192,8 +192,8 @@ pub fn trust_question(workdir: &Path) -> Vec<String> {
          in a subfolder when the agent opens a file there."
             .to_string(),
         "Your own opencode configuration still applies: the MCP servers it names start with \
-         the agent, without asking, and so do its plugins with an opencode that cannot leave \
-         them out. A managed or organisation opencode configuration can override these rules."
+         the agent, without asking, and its plugins load and run as your own code. A managed \
+         or organisation opencode configuration can override these rules."
             .to_string(),
         "Trust belongs to this folder's path: you are asked once per worktree, and again if \
          its folder moves."

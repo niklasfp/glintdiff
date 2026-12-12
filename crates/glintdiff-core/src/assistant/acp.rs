@@ -1630,9 +1630,6 @@ enum Failure {
     /// The agent was started as opencode, but is older than GlintDiff supports or did not say
     /// which version it is: the sentence of [`opencode::check_version`].
     UnsupportedOpencode(String),
-    /// Code Mode's agent reported a version of opencode older than 2, or none it could be read
-    /// from: what it reported, if anything.
-    OpencodeTooOld(Option<String>),
     /// The agent wants its user to sign in first (ACP `auth_required`). GlintDiff never signs
     /// in on the agent's behalf: that is the agent's own sign-in, done with its own command.
     SignIn(String),
@@ -1984,10 +1981,10 @@ fn agent_command_for(
 /// ([`super::code_mode::code_mode_agent`]), so there is nothing to add for another program.
 ///
 /// What the switches mean in the working tree: `OPENCODE_DISABLE_PROJECT_CONFIG` keeps its own
-/// opencode configuration, plugins, MCP servers and instruction files from being loaded,
-/// `OPENCODE_PURE` the plugins the reviewer's configuration names, which could answer a
-/// permission request themselves (opencode 2.4.3 has no such switch and loads them), and
-/// `OPENCODE_DISABLE_CLAUDE_CODE` Claude Code's configuration, skills and agents.
+/// opencode configuration, plugins, MCP servers and instruction files from being loaded, and
+/// `OPENCODE_DISABLE_CLAUDE_CODE` Claude Code's configuration, skills and agents. The plugins of
+/// the reviewer's own opencode configuration load, and one can answer a permission request
+/// itself.
 fn code_agent_command(
     argv: &[String],
     host: &RepoHost,
@@ -2291,17 +2288,6 @@ fn describe_failure(
              to it. Start it with a command that names `opencode` (such as `opencode acp`), or \
              pick another agent under Settings → Assistant."
         )),
-        Failure::OpencodeTooOld(version) => AssistantError::Agent(format!(
-            "Code Mode needs opencode {} or later, and `{command}` reports {}, so no session \
-             was started and the question was not sent.",
-            CODE_MODE_OPENCODE_FLOOR
-                .map(|part| part.to_string())
-                .join("."),
-            match version {
-                Some(version) => format!("version \"{version}\""),
-                None => "no version".to_string(),
-            }
-        )),
         Failure::UnsupportedOpencode(reason) => {
             AssistantError::Agent(format!("`{command}` started opencode. {reason}"))
         }
@@ -2433,12 +2419,6 @@ async fn session_turn(
         })
     {
         return Err(Failure::UnrecognisedOpencode);
-    }
-    // Code Mode runs a recent enough opencode only, before any session is made.
-    if request.code.is_some()
-        && let Some(refusal) = code_mode_version_refusal(init.agent_info.as_ref())
-    {
-        return Err(refusal);
     }
     if request.owned_agent.is_some() {
         opencode::check_version(init.agent_info.as_ref()).map_err(Failure::UnsupportedOpencode)?;
@@ -3114,46 +3094,6 @@ fn not_available(raw_output: Option<&Value>) -> bool {
         .is_some_and(|name| !name.is_empty() && !name.contains('"'))
 }
 
-/// The oldest opencode Code Mode runs: before it, opencode has no `OPENCODE_DISABLE_CLAUDE_CODE`
-/// and reads Claude Code's skills and instructions with no way to turn that off.
-const CODE_MODE_OPENCODE_FLOOR: [u64; 3] = [2, 0, 30];
-
-/// Code Mode's check of what its agent says of itself in its answer to ACP `initialize`
-/// (`agentInfo`): `None` to go on, or the refusal, unless the version it reports is
-/// [`CODE_MODE_OPENCODE_FLOOR`] or later: `MAJOR.MINOR.PATCH`, each a number, compared part by
-/// part, with nothing after it but a pre-release part (`-…`), which makes it older than the same
-/// version without one, and a build part (`+…`), which changes nothing. A version that is
-/// missing or reads otherwise is refused too.
-fn code_mode_version_refusal(agent_info: Option<&Implementation>) -> Option<Failure> {
-    let version = agent_info
-        .map(|info| info.version.trim())
-        .filter(|version| !version.is_empty());
-    let recent_enough = version.is_some_and(|version| {
-        let without_build = version.split('+').next().unwrap_or_default();
-        let (release, pre_release) = match without_build.split_once('-') {
-            Some((release, pre_release)) => (release, Some(pre_release)),
-            None => (without_build, None),
-        };
-        let parts: Option<Vec<u64>> = release
-            .split('.')
-            .map(|part| {
-                (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-                    .then(|| part.parse().ok())
-                    .flatten()
-            })
-            .collect();
-        let Some(parts) = parts.filter(|parts| parts.len() == 3) else {
-            return false;
-        };
-        match parts.as_slice().cmp(CODE_MODE_OPENCODE_FLOOR.as_slice()) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => pre_release.is_none(),
-            std::cmp::Ordering::Less => false,
-        }
-    });
-    (!recent_enough).then(|| Failure::OpencodeTooOld(version.map(str::to_string)))
-}
-
 /// What an update says, in Code Mode, about a failed call having run nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RanNothing {
@@ -3175,7 +3115,7 @@ enum RanNothing {
 /// what it says, not for proof. The one sentence a server comes up with by chance
 /// (`Permission denied: publickey`) counts for such a call only as
 /// [`ToolState::ran_nothing`] says.
-fn ran_nothing(agent: &OwnedAgent, raw_output: Option<&Value>) -> Option<RanNothing> {
+fn ran_nothing(raw_output: Option<&Value>) -> Option<RanNothing> {
     if not_available(raw_output) {
         return Some(RanNothing::Said);
     }
@@ -3586,12 +3526,12 @@ impl StreamState {
                         fields.raw_input.as_ref(),
                     );
                 }
-                if let Some(agent) = &self.owned_agent
+                if self.owned_agent.is_some()
                     && let Some(tool) = self.tools.get_mut(&id)
                 {
                     tool.unavailable |= not_available(fields.raw_output.as_ref());
                     if tool.said_ran_nothing.is_none() {
-                        tool.said_ran_nothing = ran_nothing(agent, fields.raw_output.as_ref());
+                        tool.said_ran_nothing = ran_nothing(fields.raw_output.as_ref());
                     }
                 }
                 self.finish_tool(&id, update.fields.status, on_event);
@@ -7710,23 +7650,17 @@ done
     }
 
     #[test]
-    fn code_mode_runs_only_an_opencode_that_reports_version_2_0_30_or_later() {
+    fn code_mode_runs_only_the_opencode_versions_glintdiff_starts() {
+        // Which versions those are is `opencode::check_version`'s; this is Code Mode's path
+        // through it: refused after `initialize`, before a session is made, with its sentence.
         for (version, says) in [
-            ("2.0.0", "version \"2.0.0\""),
-            ("2.0.29", "version \"2.0.29\""),
-            ("2.0.30-beta.1", "version \"2.0.30-beta.1\""),
-            ("2.0.30-rc.1+b", "version \"2.0.30-rc.1+b\""),
-            ("2.0.30-", "version \"2.0.30-\""),
-            ("1.18.31", "version \"1.18.31\""),
-            ("1.99.0", "version \"1.99.0\""),
-            ("0.9.0", "version \"0.9.0\""),
-            ("-", "no version"),
-            ("", "no version"),
-            ("garbage", "version \"garbage\""),
-            ("2", "version \"2\""),
-            ("2.4", "version \"2.4\""),
-            ("v2.4.3", "version \"v2.4.3\""),
-            ("2.4.x", "version \"2.4.x\""),
+            ("2.0.29", "This is opencode 2.0.29, so"),
+            ("1.18.31", "This is opencode 1.18.31, so"),
+            ("-", "opencode did not say which version it is, so"),
+            (
+                "garbage",
+                "opencode gave its version as \"garbage\", which GlintDiff cannot read, so",
+            ),
         ] {
             let s = scratch();
             std::fs::write(s.root.join("agent-version"), version).unwrap();
@@ -7744,33 +7678,19 @@ done
                 panic!("{version}: {:?}", run.result.map(|_| ()));
             };
             assert!(
-                message.starts_with("Code Mode needs opencode 2.0.30 or later, and `"),
-                "{version}: {message}"
-            );
-            assert!(
-                message.ends_with(&format!(
-                    "` reports {says}, so no session was started and the question was not sent."
+                message.contains(&format!(
+                    "` started opencode. {says} no session was started and the question was not \
+                     sent. GlintDiff needs opencode 2.0.30 or later."
                 )),
                 "{version}: {message}"
             );
-            // Refused after `initialize`, before a session was made.
             let methods: Vec<String> = received(&s)
                 .iter()
                 .filter_map(|m| m["method"].as_str().map(str::to_string))
                 .collect();
             assert_eq!(methods, ["initialize"], "{version}");
         }
-        for version in [
-            "2.0.30",
-            "2.1.0",
-            "2.4.3",
-            "10.0.0",
-            "2.0.31+build.7",
-            "2.0.30+build.7",
-            "2.0.31-beta.1",
-            "2.0.30+build-1",
-            "2.1.0-beta",
-        ] {
+        for version in ["2.0.30", "2.4.3", "v2.4.3"] {
             let s = scratch();
             std::fs::write(s.root.join("agent-version"), version).unwrap();
             let script = fake_opencode(&s, "{}", "", END);
@@ -8680,7 +8600,6 @@ done
     #[test]
     fn a_failure_passes_for_one_that_ran_nothing_only_in_opencodes_own_words() {
         let agent = OwnedAgent::new("glintdiff-code");
-        let ran_nothing = |raw_output: Option<&Value>| ran_nothing(&agent, raw_output);
         let server = agent.server().to_string();
         for error in RAN_NOTHING {
             assert!(
@@ -10188,7 +10107,6 @@ done
             vars[1..],
             [
                 ("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into()),
-                ("OPENCODE_PURE".into(), "1".into()),
                 ("OPENCODE_DISABLE_CLAUDE_CODE".into(), "1".into()),
             ]
         );
@@ -10298,8 +10216,8 @@ done
         block
     }
 
-    /// The opencode on the search path, if there is one and it is a version Code Mode runs
-    /// ([`code_mode_version_refusal`]). It is asked its version with a home directory of its own
+    /// The opencode on the search path, if there is one and it is a version GlintDiff starts
+    /// ([`opencode::check_version`]). It is asked its version with a home directory of its own
     /// and nothing else of the environment. Says why when there is none.
     fn installed_opencode() -> Option<PathBuf> {
         let Some(program) = std::env::var_os("PATH").and_then(|path| {
@@ -10334,22 +10252,17 @@ done
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        // It prints `opencode v2.4.3`; ACP `initialize` gives the version alone.
+        // It prints `opencode v2.4.3`, the version as its last word.
         let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let version = printed
             .rsplit(char::is_whitespace)
             .next()
-            .map(|word| word.strip_prefix('v').unwrap_or(word))
-            .unwrap_or_default()
-            .to_string();
-        let info = Implementation::new("opencode", version.clone());
-        if code_mode_version_refusal(Some(&info)).is_some() {
+            .unwrap_or_default();
+        let info = Implementation::new("opencode", version.to_string());
+        if let Err(refusal) = opencode::check_version(Some(&info)) {
             eprintln!(
-                "skipped: {} reports {printed:?}, and Code Mode runs opencode {} or later",
-                program.display(),
-                CODE_MODE_OPENCODE_FLOOR
-                    .map(|part| part.to_string())
-                    .join(".")
+                "skipped: {} reports {printed:?}. {refusal}",
+                program.display()
             );
             return None;
         }
@@ -10806,7 +10719,6 @@ done
         let kept: String = [
             "OPENCODE_CONFIG_CONTENT",
             "OPENCODE_DISABLE_PROJECT_CONFIG",
-            "OPENCODE_PURE",
             "OPENCODE_DISABLE_CLAUDE_CODE",
             "PWD",
         ]
@@ -11276,7 +11188,6 @@ done
         for name in opencode::OVERRIDING_VARIABLES {
             assert!(envs.contains(&(name.to_string(), None)), "{name}: {envs:?}");
         }
-        assert!(envs.contains(&("OPENCODE_PURE".to_string(), Some("1".to_string()))));
         assert!(envs.contains(&(
             "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
             Some("1".to_string())

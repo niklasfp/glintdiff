@@ -769,7 +769,7 @@ pub fn render_files_chip(count: usize, theme: &GuiTheme, kit: &Kit) -> El {
         .cursor(Cursor::Pointer)
         .fill(theme.warn.alpha(0.12))
         .border(1.0, theme.warn)
-        .on_press_tx(|st: &mut AppState, tx: &mut Tx| st.review_code_changes(Some(tx)))
+        .on_press(|st: &mut AppState, tx: &mut Tx| st.review_code_changes(Some(tx)))
         .child(text(label).font(theme.small(kit)).color(theme.warn))
 }
 

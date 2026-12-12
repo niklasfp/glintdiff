@@ -21304,9 +21304,10 @@ fn a_code_mode_turn_refused_for_an_old_opencode_says_why() {
     let mut model = code_mode_model(&ws);
     let _ = update(&mut model, Msg::CodeModeChecked(None));
     model.code_assistant.begin_turn("Add a test.");
-    // As the launch refuses an opencode that reports a version before 2.0.30.
-    let sentence = "Code Mode needs opencode 2.0.30 or later, and `opencode acp` reports version \
-                    \"1.18.31\", so no session was started and the question was not sent.";
+    // As the launch refuses an opencode that reports a version before 2.0.30, in Ask's words.
+    let sentence = "`opencode acp` started opencode. This is opencode 1.18.31, so no session was \
+                    started and the question was not sent. GlintDiff needs opencode 2.0.30 or \
+                    later. Update opencode, then try again.";
     let _ = update(
         &mut model,
         Msg::CodeFinished(Err(AssistantError::Agent(sentence.to_string()))),
@@ -21321,7 +21322,10 @@ fn a_code_mode_turn_refused_for_an_old_opencode_says_why() {
         Some(format!("Code Mode: {sentence}").as_str())
     );
     let screen = render_to_string(&mut model, 160, 36);
-    assert!(screen.contains("Code Mode needs"), "{screen}");
+    assert!(
+        screen.contains("`opencode acp` started opencode"),
+        "{screen}"
+    );
 }
 
 #[test]
