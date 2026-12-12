@@ -922,7 +922,9 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         .shrink()
         .min_h(0.0)
         .gap(10.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec {
+            stick_bottom: s.code_trust_opens_at_end,
+        });
     let agent = code_mode_agent(&s.app_config.assistant).unwrap_or(CodeAgent::Opencode);
     for (i, sentence) in trust_question(workdir, agent).into_iter().enumerate() {
         sentences = sentences.child(

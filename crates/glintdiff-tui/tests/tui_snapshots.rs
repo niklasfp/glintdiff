@@ -21051,7 +21051,7 @@ fn copilot_with_a_switch_that_lets_it_do_more_is_refused_before_the_trust_questi
         Some(refusal)
     );
     let screen = render_to_string(&mut model, 200, 40);
-    assert!(screen.contains("written together"), "{screen}");
+    assert!(screen.contains("(such as -sC or -10)"), "{screen}");
     assert!(screen.contains("Open Settings → Assistant (,)"), "{screen}");
 }
 
@@ -21196,8 +21196,97 @@ fn the_trust_question_shows_what_holds_for_every_agent_first_and_scrolls_at_a_sm
                 map_key_event(press(KeyCode::Esc), &model.overlay, 10),
                 Some(Msg::OverlayCancel)
             ));
+            assert!(matches!(
+                map_key_event(press(KeyCode::Char('q')), &model.overlay, 10),
+                Some(Msg::OverlayCancel)
+            ));
         }
     }
+}
+
+#[test]
+fn the_trust_question_names_esc_at_a_narrow_terminal() {
+    use glintdiff_tui::mouse::{Action, Hit};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    for (cols, rows) in [(40, 8), (40, 6), (40, 5), (30, 8), (52, 8), (60, 8)] {
+        let mut model = code_mode_model(&ws);
+        model.overlay = Overlay::CodeModeTrust {
+            workdir: std::path::PathBuf::from("/work/demo"),
+            scroll: 0,
+        };
+        let screen = render_to_string(&mut model, cols, rows);
+        let at = format!("{cols}x{rows}");
+        // The way out is always on screen, and a press on it cancels.
+        let (column, row) = cell_of(&screen, "Esc: Cancel", None);
+        assert!(
+            model
+                .hits
+                .at(column, row)
+                .contains(&Hit::Action(Action::Cancel)),
+            "{at}\n{screen}"
+        );
+        // Where there are rows for both, the confirm key has a row of its own above it.
+        if rows >= 8 {
+            let (column, row) = cell_of(&screen, "Enter: Trust", None);
+            assert!(
+                model
+                    .hits
+                    .at(column, row)
+                    .contains(&Hit::Action(Action::Confirm)),
+                "{at}\n{screen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_wheel_over_the_trust_question_scrolls_its_text_and_not_the_panes() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    model.overlay = Overlay::CodeModeTrust {
+        workdir: std::path::PathBuf::from("/work/demo"),
+        scroll: 0,
+    };
+    let trust_scroll = |model: &AppModel| match model.overlay {
+        Overlay::CodeModeTrust { scroll, .. } => scroll,
+        _ => panic!("{:?}", model.overlay),
+    };
+    let screen = render_to_string(&mut model, 80, 24);
+    assert!(model.trust_scroll_max > 0, "{screen}");
+    let panes = (
+        model.nav_scroll,
+        model.diff_scroll,
+        model.nav_cursor,
+        model.focus,
+    );
+    let over_text = cell_of(&screen, "Trust this worktree", None);
+    let over_text = (over_text.0, over_text.1 + 2);
+
+    let _ = wheel(&mut model, over_text, true);
+    let down = trust_scroll(&model);
+    assert!(down > 0, "a wheel down scrolls the question's text");
+    let _ = render_to_string(&mut model, 80, 24);
+    let _ = wheel(&mut model, over_text, false);
+    assert!(trust_scroll(&model) < down, "a wheel up scrolls it back");
+    // Beside the dialog too: an open dialog has the mouse, so the wheel over a pane scrolls
+    // the question and not the pane.
+    let before = trust_scroll(&model);
+    let _ = render_to_string(&mut model, 80, 24);
+    let _ = wheel(&mut model, (0, 12), true);
+    assert!(trust_scroll(&model) > before);
+    assert_eq!(
+        (
+            model.nav_scroll,
+            model.diff_scroll,
+            model.nav_cursor,
+            model.focus
+        ),
+        panes,
+        "the panes under the question did not move"
+    );
 }
 
 #[test]

@@ -3056,7 +3056,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Code Mode:    ga Ask / Code   y Allow once   Y Allow edits in repo (session)   n Reject   (Repo View, AI tab)",
                 ),
                 Line::raw(
-                    "               Trust question: j/k PgUp/PgDn g/G Scroll its text   Enter / y Trust   Esc / n Cancel",
+                    "               Trust question: j/k PgUp/PgDn g/G Scroll its text   Enter / y Trust   Esc / n / q Cancel",
                 ),
                 Line::raw(
                     " In Settings:  d Reset setting to default   u Revert to saved   D Reset section   R Reset all   s Save",

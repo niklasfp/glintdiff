@@ -156,10 +156,11 @@ impl CodeModeRefusal {
                 ));
             }
             Self::CopilotSwitch(CopilotSwitch::Combined) => {
-                "Code Mode does not start GitHub Copilot CLI with short switches written together \
-                 in one word (such as -sC) in its command: Copilot reads each letter as a switch \
-                 of its own, and some of them let it do more than Code Mode allows. Write each \
-                 switch on its own under Settings → Assistant to use Code Mode."
+                "Code Mode does not start GitHub Copilot CLI with a word in its command that \
+                 starts with one dash and has more than one character after it (such as -sC or \
+                 -10): Copilot reads such a word as short switches written together, and some of \
+                 them let it do more than Code Mode allows. Write each switch on its own under \
+                 Settings → Assistant to use Code Mode."
             }
             Self::Untrusted => "This worktree has not been trusted for Code Mode yet.",
             Self::Unchecked => {
@@ -181,8 +182,8 @@ pub enum CopilotSwitch {
         switch: &'static str,
         why: &'static str,
     },
-    /// Short switches written together in one word (`-sC/srv/other`), which Copilot reads as
-    /// several (`-s -C /srv/other`).
+    /// A word that starts with one dash and has more than one character after it, which Copilot
+    /// reads as short switches written together (`-sC/srv/other` as `-s -C /srv/other`).
     Combined,
 }
 

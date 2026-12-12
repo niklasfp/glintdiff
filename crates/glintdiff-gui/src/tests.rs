@@ -28095,13 +28095,13 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
             let rect = rect_of_text(rt, sentence);
             rect[1] >= text_view[1] - 0.5 && rect[1] + rect[3] <= text_view[1] + text_view[3] + 0.5
         };
-        for sentence in &sentences[..2] {
+        for sentence in &sentences[..4] {
             assert!(shown(&rt, sentence), "{command}: {sentence}");
         }
         let last = sentences.last().unwrap();
         assert!(
             !shown(&rt, last),
-            "{command}: the question fits, so nothing scrolls"
+            "{command}: the question does not fit, so its end is hidden until the text scrolls"
         );
 
         // `End` and Page Down scroll the text to its end, `Home` and Page Up back, and the
@@ -28136,10 +28136,52 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
         window_key(&mut rt, Key::Up, plain());
         settle(&mut rt);
         assert_eq!(offset(&rt), 0.0, "{command}: Up");
-        // The keys that answer still answer from the text.
+        // The keys that answer still answer from the text: `Esc`, and `q` as in the terminal.
         assert!(rt.state.code_trust.is_some());
-        window_key(&mut rt, Key::Escape, plain());
+        let cancel = if command == "opencode acp" {
+            Key::Text("q".into())
+        } else {
+            Key::Escape
+        };
+        window_key(&mut rt, cancel, plain());
         assert!(rt.find(CODE_TRUST_KEY).is_none(), "{command}");
+    }
+}
+
+#[test]
+fn the_scrolled_trust_scene_shows_the_end_of_the_question_above_the_buttons() {
+    use crate::code_mode_ui::{
+        CODE_TRUST_CANCEL_KEY, CODE_TRUST_CONFIRM_KEY, CODE_TRUST_KEY, CODE_TRUST_TEXT_KEY,
+    };
+    use glintdiff_core::assistant::code_mode::CodeAgent;
+    use glintdiff_core::code_mode_trust::trust_question;
+
+    let fx = create_fixture();
+    let scene = SCENES
+        .iter()
+        .find(|(n, _)| *n == "repo-code-mode-trust-scrolled")
+        .unwrap()
+        .1;
+    let height = 480.0;
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    scene(&mut state);
+    let mut rt = Runtime::new(state, view, (1320.0, height), Env::new(true, 2.0));
+    frames(&mut rt);
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
+    let sentences = trust_question(std::path::Path::new("/work/demo"), CodeAgent::Opencode);
+    let text_view = rect_of_key(&rt, CODE_TRUST_TEXT_KEY);
+    let shown = |sentence: &str| {
+        let rect = rect_of_text(&rt, sentence);
+        rect[1] >= text_view[1] - 0.5 && rect[1] + rect[3] <= text_view[1] + text_view[3] + 0.5
+    };
+    assert!(shown(sentences.last().unwrap()), "the end is in view");
+    assert!(!shown(&sentences[1]), "the start is scrolled away");
+    for key in [CODE_TRUST_CONFIRM_KEY, CODE_TRUST_CANCEL_KEY] {
+        let rect = rect_of_key(&rt, key);
+        assert!(
+            rect[1] >= text_view[1] + text_view[3] && rect[1] + rect[3] <= height,
+            "{key}: {rect:?}"
+        );
     }
 }
 

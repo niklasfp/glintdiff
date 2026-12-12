@@ -791,6 +791,9 @@ pub struct AppState {
     pub code_assistant: AssistantChat,
     /// The worktree whose trust for Code Mode is being asked about, while the question is open.
     pub code_trust: Option<PathBuf>,
+    /// Whether the trust question's text opens scrolled to its end: set only by the scene that
+    /// shows a short window's question at its end, since a scene cannot scroll.
+    pub code_trust_opens_at_end: bool,
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
     /// thread of its own while Repo View shows ([`AppState::poll_code_disk`]).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
@@ -1134,6 +1137,7 @@ impl AppState {
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
             code_trust: None,
+            code_trust_opens_at_end: false,
             code_disk: Default::default(),
             code_wanted: false,
             code_mode_note: false,
@@ -6725,6 +6729,12 @@ pub const SCENES: &[SceneDef] = &[
     ("repo-permission-read", |s| code_mode_scene(s, true, true)),
     ("repo-code-mode-trust", |s| {
         code_trust_scene(s, "opencode acp")
+    }),
+    // The question scrolled to its end, as it is in a window too short for all of it
+    // (`--size 1320x480`): the buttons stay below the text.
+    ("repo-code-mode-trust-scrolled", |s| {
+        code_trust_scene(s, "opencode acp");
+        s.code_trust_opens_at_end = true;
     }),
     // The same question for each other agent: it names the agent and what holds for it.
     ("repo-code-mode-trust-codex", |s| {

@@ -625,7 +625,7 @@ pub struct TrustDialogDrawn {
     pub page: usize,
 }
 
-/// The question before Code Mode first starts in a worktree. Its keys stay on the last row
+/// The question before Code Mode first starts in a worktree. Its keys stay on the last rows
 /// whatever the size; the text above them scrolls from `scroll` when it does not fit, and the
 /// bottom border says which way there is more.
 pub fn render_trust_dialog(
@@ -653,14 +653,9 @@ pub fn render_trust_dialog(
     }
     let confirm = format!("Enter: {TRUST_CONFIRM_LABEL}");
     let cancel = format!("Esc: {TRUST_CANCEL_LABEL}");
-    let buttons = Line::from(vec![
-        Span::styled(
-            confirm.clone(),
-            Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("    "),
-        Span::styled(cancel.clone(), Style::default().fg(t.ink_secondary)),
-    ]);
+    const GAP: &str = "    ";
+    let confirm_style = Style::default().fg(t.warn).add_modifier(Modifier::BOLD);
+    let cancel_style = Style::default().fg(t.ink_secondary);
     let text = Paragraph::new(lines)
         .style(t.surface_style())
         .wrap(Wrap { trim: false });
@@ -669,13 +664,20 @@ pub fn render_trust_dialog(
     let width = (area.width.saturating_mul(70) / 100)
         .max(area.width.min(76))
         .min(area.width);
+    // Both keys on one row where they fit; else each on a row of its own, `Esc` last, so a
+    // narrow terminal never loses the way out.
+    let one_row = {
+        use unicode_width::UnicodeWidthStr;
+        confirm.width() + GAP.len() + cancel.width() <= usize::from(width.saturating_sub(4))
+    };
+    let key_rows: u16 = if one_row { 1 } else { 2 };
     // The rows the text takes as it is wrapped, word by word, then a blank row and the keys'
-    // own row, and the border: the keys are drawn apart, so they stay on screen however the
+    // own rows, and the border: the keys are drawn apart, so they stay on screen however the
     // text wraps or scrolls.
     let text_rows = text.line_count(width.saturating_sub(4).max(1));
     let height = u16::try_from(text_rows)
         .unwrap_or(u16::MAX)
-        .saturating_add(4)
+        .saturating_add(3 + key_rows)
         .min(area.height);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -691,11 +693,18 @@ pub fn render_trust_dialog(
         .style(t.surface_style())
         .border_style(Style::default().fg(t.warn));
     let inner = block.inner(popup);
-    // The text's rows: all of the inside but the keys' row and the blank row above it, which
-    // goes first when the screen is very short.
+    // Where the screen is too short for two rows of keys, `Esc` keeps its row and the confirm
+    // key goes.
+    let key_rows = key_rows.min(inner.height);
+    // The text's rows: all of the inside but the keys' rows and the blank row above them,
+    // which goes first when the screen is very short.
     let text_height = inner
         .height
-        .saturating_sub(if inner.height >= 4 { 2 } else { 1 });
+        .saturating_sub(if inner.height >= key_rows + 3 {
+            key_rows + 1
+        } else {
+            key_rows
+        });
     let page = usize::from(text_height);
     let max_scroll = text_rows.saturating_sub(page);
     let scroll = scroll.min(max_scroll);
@@ -713,11 +722,6 @@ pub fn render_trust_dialog(
         block.title_bottom(Line::styled(hint, Style::default().fg(t.muted)).centered())
     };
     frame.render_widget(block, popup);
-    let button_row = Rect {
-        y: inner.bottom().saturating_sub(1),
-        height: inner.height.min(1),
-        ..inner
-    };
     frame.render_widget(
         text.scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
         Rect {
@@ -725,19 +729,56 @@ pub fn render_trust_dialog(
             ..inner
         },
     );
-    frame.render_widget(Paragraph::new(buttons).style(t.surface_style()), button_row);
     model.hits.add(popup, crate::mouse::Hit::Dialog);
-    let y = inner.bottom().saturating_sub(1);
-    model.hits.add_segments(
-        inner.x,
+    let last = inner.bottom().saturating_sub(1);
+    let row = |y: u16| Rect {
         y,
-        inner.right(),
-        &[
-            (confirm.as_str(), Some(Action::Confirm)),
-            ("    ", None),
-            (cancel.as_str(), Some(Action::Cancel)),
-        ],
-    );
+        height: inner.height.min(1),
+        ..inner
+    };
+    if one_row {
+        let buttons = Line::from(vec![
+            Span::styled(confirm.clone(), confirm_style),
+            Span::raw(GAP),
+            Span::styled(cancel.clone(), cancel_style),
+        ]);
+        frame.render_widget(Paragraph::new(buttons).style(t.surface_style()), row(last));
+        model.hits.add_segments(
+            inner.x,
+            last,
+            inner.right(),
+            &[
+                (confirm.as_str(), Some(Action::Confirm)),
+                (GAP, None),
+                (cancel.as_str(), Some(Action::Cancel)),
+            ],
+        );
+    } else {
+        if key_rows == 2 {
+            let y = last.saturating_sub(1);
+            frame.render_widget(
+                Paragraph::new(Line::styled(confirm.clone(), confirm_style))
+                    .style(t.surface_style()),
+                row(y),
+            );
+            model.hits.add_segments(
+                inner.x,
+                y,
+                inner.right(),
+                &[(confirm.as_str(), Some(Action::Confirm))],
+            );
+        }
+        frame.render_widget(
+            Paragraph::new(Line::styled(cancel.clone(), cancel_style)).style(t.surface_style()),
+            row(last),
+        );
+        model.hits.add_segments(
+            inner.x,
+            last,
+            inner.right(),
+            &[(cancel.as_str(), Some(Action::Cancel))],
+        );
+    }
     TrustDialogDrawn {
         scroll,
         max_scroll,

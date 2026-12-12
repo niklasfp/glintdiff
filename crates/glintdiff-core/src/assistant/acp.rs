@@ -12160,9 +12160,14 @@ done
             "copilot --acp -sC /srv/other",
             "copilot --acp -sw",
             "copilot --acp -si",
+            "copilot --acp -10",
         ] {
             let sentence = refusal(command);
             assert!(sentence.contains("written together"), "{sentence}");
+            assert!(
+                sentence.contains("starts with one dash and has more than one character"),
+                "{sentence}"
+            );
             assert!(sentence.contains("Settings → Assistant"), "{sentence}");
         }
         // Switches that only narrow what Copilot does, or name nothing of the kind, stay, and so
