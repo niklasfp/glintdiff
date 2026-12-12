@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use crossterm::event::KeyCode;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -133,6 +134,7 @@ fn render_to_string(model: &mut AppModel, width: u16, height: u16) -> String {
 fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut ReviewWorkspace) {
     for eff in effects {
         match eff {
+            Effect::CopyAboutDiagnostics(_) => {}
             Effect::RequestReload => {
                 ws.target = model.target.clone();
                 ws.reload(model.cli_base.as_deref()).unwrap();
@@ -22156,4 +22158,226 @@ mod code_mode_and_browsing {
             ));
         }
     }
+}
+
+fn about_key(code: crossterm::event::KeyCode, model: &AppModel) -> Option<Msg> {
+    glintdiff_tui::runtime::map_key(
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+        model,
+        10,
+    )
+}
+
+#[test]
+fn about_dialog_draws_each_tab_at_eighty_by_twenty_four() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenAbout);
+    model.about.settle();
+    assert!(matches!(model.overlay, Overlay::About));
+
+    let about = render_to_string(&mut model, 80, 24);
+    assert!(about.contains("About GlintDiff"), "{about}");
+    assert!(about.contains("GlintDiff"), "{about}");
+    assert!(about.contains("Fast, low-memory review"), "{about}");
+    assert!(about.contains("1 About"), "{about}");
+    assert!(about.contains("2 Credits"), "{about}");
+    assert!(about.contains("3 Diagnostics"), "{about}");
+    assert!(about.contains("Mark files and hunks reviewed"), "{about}");
+    assert!(about.contains("MIT License"), "{about}");
+    assert!(about.contains("github.com/niklasfp/glintdiff"), "{about}");
+    assert!(about.contains("y copy diagnostics"), "{about}");
+    // The box fits inside a 24-row terminal, with a blank row above and below the tabs.
+    assert!(about.lines().count() == 24);
+    let lines: Vec<&str> = about.lines().collect();
+    let tabs = lines
+        .iter()
+        .position(|line| line.contains("1 About"))
+        .expect("the tabs are drawn");
+    // The box is 60 wide at the centre of 80 columns: what lies inside its borders.
+    let inside = |line: &str| -> String { line.chars().skip(11).take(58).collect() };
+    assert!(inside(lines[tabs - 1]).trim().is_empty(), "{about}");
+    assert!(inside(lines[tabs + 1]).trim().is_empty(), "{about}");
+
+    let _ = update(
+        &mut model,
+        Msg::AboutTab(glintdiff_core::about::AboutTab::Credits),
+    );
+    let credits = render_to_string(&mut model, 80, 24);
+    assert!(credits.contains("open-source projects"), "{credits}");
+    // Every credit and its licence fit the smallest box, so a credit added later that pushes
+    // one out fails here rather than going missing on screen.
+    for credit in glintdiff_core::about::CREDITS {
+        assert!(credits.contains(credit.name), "{}: {credits}", credit.name);
+        assert!(
+            credits.contains(credit.license),
+            "{}: {credits}",
+            credit.license
+        );
+    }
+
+    let _ = update(
+        &mut model,
+        Msg::AboutTab(glintdiff_core::about::AboutTab::Diagnostics),
+    );
+    let diagnostics = render_to_string(&mut model, 80, 24);
+    for label in [
+        "Version", "Commit", "System", "Terminal", "Graphics", "Theme", "Config",
+    ] {
+        assert!(diagnostics.contains(label), "{label}: {diagnostics}");
+    }
+    assert!(
+        diagnostics.contains("Paths under your home folder"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("not sent anywhere") || diagnostics.contains("Nothing here is sent"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn about_dialog_keys_switch_tabs_copy_and_close() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.pending_g = true;
+    assert!(matches!(
+        about_key(KeyCode::Char('?'), &model),
+        Some(Msg::OpenAbout)
+    ));
+    model.pending_g = false;
+    let _ = update(&mut model, Msg::OpenAbout);
+    model.about.settle();
+
+    assert!(matches!(
+        about_key(KeyCode::Char('2'), &model),
+        Some(Msg::AboutTab(glintdiff_core::about::AboutTab::Credits))
+    ));
+    assert!(matches!(
+        about_key(KeyCode::Tab, &model),
+        Some(Msg::AboutTab(glintdiff_core::about::AboutTab::Credits))
+    ));
+    assert!(matches!(
+        about_key(KeyCode::BackTab, &model),
+        Some(Msg::AboutTab(glintdiff_core::about::AboutTab::Diagnostics))
+    ));
+    assert!(matches!(
+        about_key(KeyCode::Char('y'), &model),
+        Some(Msg::CopyAboutDiagnostics)
+    ));
+    assert!(matches!(
+        about_key(KeyCode::Char('o'), &model),
+        Some(Msg::OpenAboutRepository)
+    ));
+    assert!(matches!(
+        about_key(KeyCode::Esc, &model),
+        Some(Msg::OverlayCancel)
+    ));
+
+    // `o` opens the repository page, and so does a press on the underlined line.
+    let effects = update(&mut model, Msg::OpenAboutRepository);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenUrl(url)] if url == glintdiff_core::APP_REPO_URL
+    ));
+    let screen = render_to_string(&mut model, 80, 24);
+    let (column, row) = cell_of(&screen, "github.com/niklasfp/glintdiff", None);
+    let effects = update(
+        &mut model,
+        Msg::Click {
+            column: column + 2,
+            row,
+        },
+    );
+    assert!(
+        effects.iter().any(
+            |effect| matches!(effect, Effect::OpenUrl(url) if url == glintdiff_core::APP_REPO_URL)
+        ),
+        "a press on the link opened nothing: {effects:?}"
+    );
+
+    let _ = update(
+        &mut model,
+        Msg::AboutTab(glintdiff_core::about::AboutTab::Diagnostics),
+    );
+    let effects = update(&mut model, Msg::CopyAboutDiagnostics);
+    assert!(model.about.copied);
+    let copied = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::CopyAboutDiagnostics(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the diagnostics go to the clipboard");
+    assert!(copied.starts_with("## GlintDiff diagnostics"));
+    assert!(copied.contains("**Version:**"));
+    assert!(copied.contains("**Terminal:**"));
+    assert!(
+        !copied.contains("/Users/"),
+        "a home path reached the copy: {copied}"
+    );
+    let screen = render_to_string(&mut model, 80, 24);
+    assert!(screen.contains("✓ Copied as Markdown"), "{screen}");
+}
+
+#[test]
+fn about_dialog_shows_plain_lines_in_a_small_terminal() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenAbout);
+    model.about.settle();
+    let small = render_to_string(&mut model, 50, 10);
+    assert!(small.contains("GlintDiff"), "{small}");
+    assert!(small.contains("Commit"), "{small}");
+    assert!(small.contains("Fast, low-memory review"), "{small}");
+    assert!(small.contains("Esc closes"), "{small}");
+    assert!(!small.contains("Credits"), "{small}");
+}
+
+#[test]
+fn about_dialog_shows_the_last_frame_when_animations_are_off() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut config = AppConfig::default();
+    config.ui.animations.mode = glintdiff_core::config::AnimationMode::Off;
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    let _ = update(&mut model, Msg::OpenAbout);
+    model.about.tick(&model.config.ui.animations);
+    assert_eq!(
+        model.about.motion_millis,
+        glintdiff_tui::about_view::MOTION_MILLIS
+    );
+    assert!(!model.about.is_moving());
+    let frame = model.about.frame();
+    assert!(frame.done);
+    assert_eq!(frame.left, [1.0; 4]);
+    assert_eq!(frame.glint, 1.0);
+    // The picture does not move while the dialog stays open.
+    let first = render_to_string(&mut model, 80, 24);
+    let second = render_to_string(&mut model, 80, 24);
+    assert_eq!(first, second);
+
+    // Reduced motion is the finished motion's frame, at 80×24 and on a larger terminal.
+    let mut settled = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut settled, Msg::OpenAbout);
+    settled.about.settle();
+    for (width, height) in [(80, 24), (120, 40)] {
+        assert_eq!(
+            render_to_string(&mut model, width, height),
+            render_to_string(&mut settled, width, height),
+            "the still frame differs at {width}×{height}"
+        );
+    }
+}
+
+#[test]
+fn the_about_motion_is_midway_before_it_lands() {
+    let frame = glintdiff_core::about::motion(0.4);
+    assert!(!frame.done);
+    assert!(frame.left[0] > 0.9, "the first bar has grown");
+    assert!(frame.left[3] < frame.left[0], "the bars are staggered");
+    assert_eq!(frame.shine, None);
 }

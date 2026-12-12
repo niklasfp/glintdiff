@@ -101,6 +101,8 @@ pub enum Action {
     ToggleAssistantMode,
     /// Settings at the Assistant section, from the `AI` tab's note about Code Mode's agent.
     OpenAssistantSettings,
+    /// `o` in the About dialog: the repository's page.
+    OpenAboutRepository,
     /// A button of the Code Mode permission card (`y`, `Y`, `n`).
     Permission(glintdiff_core::assistant::code_mode::PermissionDecision),
 }
@@ -125,6 +127,7 @@ impl Action {
             Self::QueueRefresh => Msg::Queue(crate::queue_view::QueueMsg::Refresh),
             Self::ToggleAssistantMode => Msg::ToggleAssistantMode,
             Self::OpenAssistantSettings => Msg::OpenAssistantSettings,
+            Self::OpenAboutRepository => Msg::OpenAboutRepository,
             Self::Permission(decision) => Msg::AnswerPermission(decision),
         }
     }

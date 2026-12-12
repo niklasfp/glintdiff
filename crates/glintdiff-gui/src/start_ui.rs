@@ -143,11 +143,25 @@ impl StartUi {
     }
 }
 
-/// The app icon, drawn from its source in `assets/`.
-fn logo() -> &'static Icon {
-    static LOGO: OnceLock<Icon> = OnceLock::new();
-    LOGO.get_or_init(|| {
-        let svg = include_str!("../../../assets/glintdiff-icon.svg");
+/// The app icon, drawn from its source in `assets/`: the dark icon on a dark theme, and the
+/// one drawn for light backgrounds on a light theme, as the README hero does.
+pub(crate) fn logo(dark: bool) -> &'static Icon {
+    static DARK: OnceLock<Icon> = OnceLock::new();
+    static LIGHT: OnceLock<Icon> = OnceLock::new();
+    let (cell, name, svg) = if dark {
+        (
+            &DARK,
+            "glintdiff-app-icon",
+            include_str!("../../../assets/glintdiff-icon.svg"),
+        )
+    } else {
+        (
+            &LIGHT,
+            "glintdiff-app-icon-light",
+            include_str!("../../../assets/glintdiff-icon-light.svg"),
+        )
+    };
+    cell.get_or_init(|| {
         // An icon is the elements inside the `<svg>` element.
         let inner = svg
             .find("<svg")
@@ -155,7 +169,7 @@ fn logo() -> &'static Icon {
             .and_then(|from| svg.rfind("</svg>").map(|to| &svg[from..to]))
             .unwrap_or_default();
         Icon {
-            name: "glintdiff-app-icon",
+            name,
             view: 1024.0,
             body: inner,
         }
@@ -937,7 +951,7 @@ fn render_summary(s: &AppState, cursor: StartRow, theme: &GuiTheme, kit: &Kit) -
         .w_full()
         .gap(14.0)
         .center_y()
-        .child(icon(logo(), theme.fonts.ui.line_height * 2.6).a11y_hidden())
+        .child(icon(logo(theme.dark), theme.fonts.ui.line_height * 2.6).a11y_hidden())
         .child(
             col()
                 .grow(1.0)

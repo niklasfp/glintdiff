@@ -395,6 +395,8 @@ fn submodule_rows(stat: &FileChangeStat) -> Vec<DiffVisualRow> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Overlay {
     None,
+    /// About GlintDiff: its tabs and motion live in [`AppModel::about`].
+    About,
     Help {
         /// The first key row shown.
         scroll: usize,
@@ -676,6 +678,9 @@ pub enum Effect {
     /// Puts the crash report on the clipboard (OSC 52). Unlike `CopyText`, the status line
     /// does not repeat the text.
     CopyCrashReport(String),
+    /// Puts the About dialog's Diagnostics tab on the clipboard (OSC 52). The dialog shows
+    /// its own confirmation, so the status line stays quiet.
+    CopyAboutDiagnostics(String),
     /// Opens a new GitHub issue with the crash report in the browser.
     OpenCrashIssue(String),
     /// Marks these crash reports read, so the next start does not offer them.
@@ -961,6 +966,12 @@ pub struct AppModel {
     pub terminal_focused: bool,
 
     pub overlay: Overlay,
+    /// The About dialog's tab, motion and copy confirmation. It outlives the overlay so its
+    /// keys and state are found in one place.
+    pub about: crate::about_view::AboutState,
+    /// The terminal's `$TERM`, read when the app starts. `None` in a test or a headless
+    /// render, whose diagnostics then say so.
+    pub terminal_term: Option<String>,
     pub dirty_banner: bool,
     /// The notice about a crash of an earlier run, while it stands (`crash_view`).
     pub crash: Option<glintdiff_core::crash::CrashNotice>,
@@ -1672,6 +1683,8 @@ impl AppModel {
             permission_key_at: None,
             terminal_focused: true,
             overlay: Overlay::None,
+            about: crate::about_view::AboutState::default(),
+            terminal_term: None,
             dirty_banner: false,
             crash: None,
             status_message: initial_status,
@@ -4053,6 +4066,14 @@ pub enum Msg {
     /// agent offers.
     OpenAssistantSettings,
     ToggleHelp,
+    /// `g?`: shows About GlintDiff.
+    OpenAbout,
+    /// `1` / `2` / `3` or `Tab` in the About dialog: show one of its tabs.
+    AboutTab(glintdiff_core::about::AboutTab),
+    /// `y` in the About dialog: copies its Diagnostics tab.
+    CopyAboutDiagnostics,
+    /// `o` in the About dialog: opens the repository in the browser.
+    OpenAboutRepository,
     /// `!`: shows the report of a crash of an earlier run.
     OpenCrashReport,
     /// `y` in the crash report.
@@ -5245,7 +5266,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 model.pending_g = true;
                 model.status_message = Some(
-                    "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: file filters, a: ask/code)"
+                    "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: file filters, a: ask/code, ?: About)"
                         .to_string(),
                 );
                 return effects;
@@ -5339,6 +5360,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return effects;
         }
         Msg::Quit => effects.push(Effect::Quit),
+        Msg::OpenAbout => {
+            model.about.open();
+            model.overlay = Overlay::About;
+        }
         Msg::ToggleHelp => model.overlay = Overlay::Help { scroll: 0 },
         Msg::OpenCrashReport => effects.extend(crate::crash_view::open(model)),
         Msg::ToggleNavPane => {
@@ -7067,6 +7092,26 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         | Overlay::References
         | Overlay::FindInFile
         | Overlay::TreeFilters => {}
+        Overlay::About => match msg {
+            Msg::OverlayCancel | Msg::Quit | Msg::OverlayConfirm => {
+                model.about.close();
+                model.overlay = Overlay::None;
+            }
+            Msg::AboutTab(tab) => {
+                model.about.tab = tab;
+                model.about.copied = false;
+            }
+            Msg::CopyAboutDiagnostics => {
+                model.about.copied = true;
+                effects.push(Effect::CopyAboutDiagnostics(
+                    model.about_diagnostics_markdown(),
+                ));
+            }
+            Msg::OpenAboutRepository => {
+                effects.push(Effect::OpenUrl(glintdiff_core::APP_REPO_URL.to_string()));
+            }
+            _ => {}
+        },
         // Its keys arrive as `Msg::Queue`; these are the generic ones of a dialog: the wheel,
         // and the text of the footer a click presses.
         Overlay::ReviewQueue => {

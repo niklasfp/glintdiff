@@ -330,6 +330,15 @@ When the terminal UI (`glintdiff`) or the desktop app (`glintdiff-gui`) panics, 
 - **Terminal:** when the terminal UI's own thread panics, the terminal is given back (raw mode off, alternate screen left, cursor shown) before the message is printed, so the shell is usable. A panic on another thread is recorded and the session goes on.
 - **What is not recorded:** the subcommands (`summary`, `export`, `mcp` and the others) and `glintdiff-gui --mcp` keep no reports; their panics are said on stderr. A run writes at most two reports, and one that ends normally deletes its own, because a panic it survived was caught (a guarded highlighter, a task of an async runtime). Crashes that are not Rust panics (a segmentation fault, an abort, a Windows exception, a GPU driver fault) end the app without a report.
 
+## About and diagnostics
+
+Both apps have an About dialog with the same three tabs. The terminal opens it with `g?`; in the desktop app it is the `GlintDiff` badge in the title bar, **About GlintDiff** in the app menu, or **About GlintDiff** in the command palette. The icon and name draw themselves once when it opens (the last frame only under reduced motion or `[ui.animations] mode = "off"`). In the terminal the box is 60×22 at 80×24 and grows with the window up to 88×30; a smaller terminal shows the name, version, commit and sentence as plain lines.
+
+- **About** says what the app does, its `MIT License · © 2026 GlintDiff Contributors` line and a link to the repository (a press on the underlined line in the terminal opens it, as `o` does).
+- **Credits** lists the open-source projects the app stands on and what each does here, with the licence each crate declares.
+- **Diagnostics** lists the build's version and commit, the operating system and architecture, the theme and where `config.toml` lives, with the home folder shown as `~`. The desktop app adds how its window draws (GPU when available, GPU or CPU, and whether `[ui] renderer`, `--renderer` or `RUNE_CPU_FIRST` chose it); the terminal adds `$TERM` with its colour depth and the image protocol it detected.
+- **Copy diagnostics** (the button in the desktop app, `y` in the terminal) puts the Diagnostics tab on the clipboard as plain Markdown, ready to paste into an issue, and says so. Nothing is fetched, and nothing is sent anywhere. The version and commit chips in the desktop app copy those two values on a press.
+
 ## Worktrees
 
 GlintDiff lists the main and linked Git worktrees of the repository it has open, in both apps, and switches between them without leaving the app.

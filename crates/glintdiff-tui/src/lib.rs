@@ -14,6 +14,7 @@
 //! - `runtime`: `crossterm` event loop, watcher integration, and `$EDITOR` handoff
 #![forbid(unsafe_code)]
 
+pub mod about_view;
 pub mod activity_view;
 pub mod assistant_view;
 pub mod blame_view;

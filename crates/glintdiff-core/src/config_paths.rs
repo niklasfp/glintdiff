@@ -335,6 +335,12 @@ impl ConfigPaths {
         ))
     }
 
+    /// The user's home directory this start resolved, when it has one. The diagnostics need it
+    /// to show a path under it with `~`.
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
     /// `path` as shown to the user: with `~` for the home directory on macOS and Unix, where
     /// that is how such a path is written; as it is everywhere else.
     pub fn display(&self, path: &Path) -> String {

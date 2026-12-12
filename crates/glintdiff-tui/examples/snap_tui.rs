@@ -90,6 +90,9 @@ const SCENES: &[&str] = &[
     "settings-home-suggestions",
     "fonts",
     "help",
+    "about",
+    "about-credits",
+    "about-diagnostics",
     "crash-notice",
     "crash-report",
     "preview-markdown",
@@ -1360,6 +1363,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "help" => {
             let _ = update(&mut model, Msg::ToggleHelp);
+        }
+        "about" | "about-credits" | "about-diagnostics" => {
+            // A terminal a reviewer would see this in, so the diagnostics name real
+            // capabilities; the picture itself never reads the environment.
+            model.terminal_term = Some("xterm-ghostty".to_string());
+            model.preview.graphics = Some(glintdiff_tui::graphics::GraphicsProtocol::Kitty);
+            let _ = update(&mut model, Msg::OpenAbout);
+            model.about.settle();
+            model.about.tab = match scene.as_str() {
+                "about-credits" => glintdiff_core::about::AboutTab::Credits,
+                "about-diagnostics" => glintdiff_core::about::AboutTab::Diagnostics,
+                _ => glintdiff_core::about::AboutTab::About,
+            };
         }
         "crash-notice" | "crash-report" => {
             model.crash = Some(glintdiff_core::crash::scene_notice(
