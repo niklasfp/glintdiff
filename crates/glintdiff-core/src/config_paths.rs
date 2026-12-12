@@ -42,8 +42,9 @@
 //! `review_queue.json`, the Review Queue's last listings ([`ConfigPaths::review_queue_file`],
 //! read and written by [`crate::review_queue::ReviewQueue`]), and `review_queue_snoozed.json`,
 //! the pull requests snoozed in it ([`ConfigPaths::review_queue_snooze_file`], read and
-//! written by [`crate::review_queue::Snoozes`]). `GLINTDIFF_CONFIG` does not move
-//! it.
+//! written by [`crate::review_queue::Snoozes`]). And `code_mode_trust.json`, the worktrees trusted for the
+//! assistant's Code Mode ([`ConfigPaths::code_mode_trust_file`], read and written by
+//! [`crate::code_mode_trust`]). `GLINTDIFF_CONFIG` does not move it.
 //!
 //! [`ConfigPaths::resolve`] reads the process environment and does not touch the file system;
 //! what depends on which files exist is asked when it is needed, because a save, or another
@@ -76,6 +77,9 @@ const REVIEW_QUEUE_FILE: &str = "review_queue.json";
 
 /// The file in the state directory that keeps the pull requests the Review Queue snoozed.
 const REVIEW_QUEUE_SNOOZE_FILE: &str = "review_queue_snoozed.json";
+
+/// The file the worktrees trusted for Code Mode are kept in, in the state directory.
+const CODE_MODE_TRUST_FILE: &str = "code_mode_trust.json";
 
 /// The environment variable of the XDG Base Directory specification that names the per-user
 /// configuration directory. Only an absolute path counts; anything else is ignored.
@@ -166,6 +170,7 @@ pub struct ConfigPaths {
     crash_dir: Option<PathBuf>,
     review_queue_file: Option<PathBuf>,
     review_queue_snooze_file: Option<PathBuf>,
+    code_mode_trust_file: Option<PathBuf>,
 }
 
 impl ConfigPaths {
@@ -218,6 +223,8 @@ impl ConfigPaths {
                 .map(|base| base.join(APP_DIR).join(REVIEW_QUEUE_FILE)),
             review_queue_snooze_file: state_base_dir(env)
                 .map(|base| base.join(APP_DIR).join(REVIEW_QUEUE_SNOOZE_FILE)),
+            code_mode_trust_file: state_base_dir(env)
+                .map(|base| base.join(APP_DIR).join(CODE_MODE_TRUST_FILE)),
         }
     }
 
@@ -270,6 +277,14 @@ impl ConfigPaths {
     /// nothing is kept snoozed between runs.
     pub fn review_queue_snooze_file(&self) -> Option<&Path> {
         self.review_queue_snooze_file.as_deref()
+    }
+
+    /// The file the worktrees the reviewer trusted for the assistant's Code Mode are kept in, in
+    /// the state directory next to [`Self::recent_file`] ([`crate::code_mode_trust::CodeModeTrust`]).
+    /// Never inside a repository: a branch cannot trust itself. `None` exactly when
+    /// [`Self::recent_file`] is: then no worktree is trusted and Code Mode is not offered.
+    pub fn code_mode_trust_file(&self) -> Option<&Path> {
+        self.code_mode_trust_file.as_deref()
     }
 
     /// The old macOS `config.toml`, when it is the file being read: the configuration directory
@@ -1094,6 +1109,12 @@ mod tests {
                     "/home/ada/.local/state/glintdiff/review_queue_snoozed.json"
                 ))
             );
+            assert_eq!(
+                paths.code_mode_trust_file(),
+                Some(Path::new(
+                    "/home/ada/.local/state/glintdiff/code_mode_trust.json"
+                ))
+            );
             // `XDG_STATE_HOME` moves it when it is an absolute path, and only then.
             let paths = ConfigPaths::from_env(&PathEnv {
                 xdg_state_home: Some("/var/state/ada".into()),
@@ -1160,6 +1181,12 @@ mod tests {
         assert_eq!(homeless.crash_dir(), None);
         assert_eq!(homeless.review_queue_file(), None);
         assert_eq!(homeless.review_queue_snooze_file(), None);
+        assert_eq!(homeless.code_mode_trust_file(), None);
+        assert_eq!(ConfigPaths::default().code_mode_trust_file(), None);
+        assert_eq!(
+            ConfigPaths::for_file("custom.toml").code_mode_trust_file(),
+            None
+        );
         assert_eq!(ConfigPaths::default().crash_dir(), None);
         assert_eq!(ConfigPaths::default().review_queue_file(), None);
         assert_eq!(ConfigPaths::default().review_queue_snooze_file(), None);

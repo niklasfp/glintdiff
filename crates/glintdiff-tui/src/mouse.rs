@@ -97,6 +97,10 @@ pub enum Action {
     DiscardSwitch,
     /// `r` in the Review Queue.
     QueueRefresh,
+    /// `ga`, from the `AI` tab's `[Ask | Code]` toggle.
+    ToggleAssistantMode,
+    /// A button of the Code Mode permission card (`y`, `Y`, `n`).
+    Permission(glintdiff_core::assistant::code_mode::PermissionDecision),
 }
 
 impl Action {
@@ -117,6 +121,8 @@ impl Action {
             Self::OpenWorktrees => Msg::OpenWorktreeSwitcher,
             Self::DiscardSwitch => Msg::DiscardReviewSwitch,
             Self::QueueRefresh => Msg::Queue(crate::queue_view::QueueMsg::Refresh),
+            Self::ToggleAssistantMode => Msg::ToggleAssistantMode,
+            Self::Permission(decision) => Msg::AnswerPermission(decision),
         }
     }
 }
@@ -267,6 +273,22 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
     let had_keyboard = pane == Some(model.focus);
     if let Some(pane) = pane {
         model.focus = pane;
+        // So do the navigator's filters, when another pane takes the keyboard: what is typed
+        // next is that pane's.
+        if pane != FocusPane::Files {
+            if model.history.filter_focused {
+                effects.extend(crate::state::update(
+                    model,
+                    Msg::History(crate::history_view::HistoryMsg::FilterDone),
+                ));
+            }
+            if model.branches.filter_focused {
+                effects.extend(crate::state::update(
+                    model,
+                    Msg::Branch(crate::branches_view::BranchMsg::FilterDone),
+                ));
+            }
+        }
     }
     let Some(target) = target else {
         return effects;

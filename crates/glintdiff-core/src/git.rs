@@ -912,6 +912,44 @@ impl GitRepository {
         })
     }
 
+    /// `HEAD` as it is now, and every path that differs between it and the working tree
+    /// (staged, unstaged, and untracked files that are not ignored), listed the way
+    /// [`DiffTarget::UncommittedOnly`] lists them: from the index, `status` and an `lstat` per
+    /// path, without diffing a file. Read-only. For Code Mode's comparison of the working tree
+    /// before and after a turn ([`crate::assistant::code_mode::WorkingTreeSnapshot`]).
+    pub fn working_tree_status(&self) -> Result<(Option<String>, Vec<String>)> {
+        let repo = self.repo.to_thread_local();
+        let head_id = repo.head_id().ok().map(|id| id.detach());
+        let rows = list_tree_to_workdir_changes(&self.repo, &repo, &self.workdir, head_id, false)?;
+        let mut paths = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(old) = row.old_path.clone() {
+                paths.push(old);
+            }
+            paths.push(row.path);
+        }
+        Ok((head_id.map(|id| id.to_string()), paths))
+    }
+
+    /// The paths whose entries differ between the trees of two commits, read from the object
+    /// database only. A missing commit is the empty tree.
+    pub fn paths_between_commits(
+        &self,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let repo = self.repo.to_thread_local();
+        let rows = list_tree_to_tree_changes(&repo, parse_opt_oid(old), parse_opt_oid(new))?;
+        let mut paths = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(old) = row.old_path.clone() {
+                paths.push(old);
+            }
+            paths.push(row.path);
+        }
+        Ok(paths)
+    }
+
     /// Lists the changed files of `target` as rows whose stats may still be pending
     /// ([`FileChangeStat::stats_pending`]). Which rows there are, their kind and their rename
     /// pairing are final; no file is diffed to produce them.

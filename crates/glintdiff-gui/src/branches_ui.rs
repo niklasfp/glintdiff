@@ -508,6 +508,11 @@ impl AppState {
     /// Browses `browse` in Repo View, or returns to the working tree with `None`. The file the
     /// reader was in is kept when it exists there; another file opens when it does not.
     pub fn set_browse_ref(&mut self, browse: Option<BrowseRef>) {
+        // Code Mode works on the working tree only: its agent is stopped before the ref is
+        // shown, and going back does not start it again.
+        if browse.is_some() {
+            self.leave_code_mode();
+        }
         let keep = self.selected_path.clone();
         let browsing = browse.is_some();
         self.views.memory_mut().browse_ref = browse;

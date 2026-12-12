@@ -60,14 +60,61 @@ impl KindHistory {
         }
     }
 
+    /// Adds every kind of `other`.
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for kind in &other.kinds {
+            self.note(Some(*kind));
+        }
+    }
+
     /// The riskiest kind the call has been given, or `None` while it has been given none.
     pub(crate) fn risk(&self) -> Option<ToolRisk> {
         self.kinds.iter().map(|kind| ToolRisk::of(*kind)).max()
     }
 
+    /// The riskiest kind itself. Of kinds that are as risky, a command before a deletion, a
+    /// deletion before a move and a move before an edit, so a call ever called a command is
+    /// one; of any others the one that came first.
+    pub(crate) fn riskiest(&self) -> Option<ToolKind> {
+        let rank = |kind: ToolKind| {
+            let within = match kind {
+                ToolKind::Execute => 3,
+                ToolKind::Delete => 2,
+                ToolKind::Move => 1,
+                _ => 0,
+            };
+            (ToolRisk::of(kind), within)
+        };
+        self.kinds.iter().copied().reduce(|worst, kind| {
+            if rank(kind) > rank(worst) {
+                kind
+            } else {
+                worst
+            }
+        })
+    }
+
+    /// Whether every kind the call has been given is a read, a search or a thought; true for
+    /// a call given none.
+    pub(crate) fn only_reads(&self) -> bool {
+        self.kinds
+            .iter()
+            .all(|kind| matches!(kind, ToolKind::Read | ToolKind::Search | ToolKind::Think))
+    }
+
     /// Whether the call has ever been called an edit, deletion, move or command.
     pub(crate) fn is_write(&self) -> bool {
         self.risk() == Some(ToolRisk::Write)
+    }
+
+    /// Whether the call has ever been given the kind `kind`.
+    pub(crate) fn has(&self, kind: ToolKind) -> bool {
+        self.kinds.contains(&kind)
+    }
+
+    /// Whether the call has ever been given a kind of the risk `risk`.
+    pub(crate) fn any(&self, risk: ToolRisk) -> bool {
+        self.kinds.iter().any(|kind| ToolRisk::of(*kind) == risk)
     }
 
     /// Whether every kind the call has been given is `kind`; true for a call given none.
@@ -125,6 +172,60 @@ mod tests {
 
         assert_eq!(KindHistory::of(None).risk(), None);
         assert!(!KindHistory::default().is_write());
+    }
+
+    #[test]
+    fn the_riskiest_kind_does_not_depend_on_the_order_the_kinds_came_in() {
+        let order = [
+            ToolKind::Read,
+            ToolKind::Other,
+            ToolKind::Fetch,
+            ToolKind::Edit,
+            ToolKind::Move,
+            ToolKind::Delete,
+            ToolKind::Execute,
+        ];
+        for (n, a) in order.iter().enumerate() {
+            for b in &order[n..] {
+                for (first, then) in [(a, b), (b, a)] {
+                    let mut history = KindHistory::of(Some(*first));
+                    history.note(Some(*then));
+                    assert_eq!(history.riskiest(), Some(*b), "{first:?}, {then:?}");
+                }
+            }
+        }
+        assert_eq!(KindHistory::default().riskiest(), None);
+    }
+
+    #[test]
+    fn only_reads_holds_for_reads_searches_and_thoughts() {
+        assert!(KindHistory::default().only_reads());
+        let mut history = KindHistory::of(Some(ToolKind::Read));
+        history.note(Some(ToolKind::Search));
+        history.note(Some(ToolKind::Think));
+        assert!(history.only_reads());
+        for kind in [
+            ToolKind::SwitchMode,
+            ToolKind::Other,
+            ToolKind::Fetch,
+            ToolKind::Edit,
+            ToolKind::Execute,
+        ] {
+            let mut history = KindHistory::of(Some(ToolKind::Read));
+            history.note(Some(kind));
+            assert!(!history.only_reads(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn every_kind_a_call_was_given_is_kept() {
+        let mut history = KindHistory::of(Some(ToolKind::Other));
+        history.note(Some(ToolKind::Execute));
+        assert!(history.has(ToolKind::Other) && history.has(ToolKind::Execute));
+        assert!(!history.has(ToolKind::Edit));
+        assert!(history.any(ToolRisk::Other) && history.any(ToolRisk::Write));
+        assert!(!history.any(ToolRisk::Fetch));
+        assert!(!KindHistory::default().any(ToolRisk::Other));
     }
 
     #[test]

@@ -1,0 +1,879 @@
+//! Code Mode in Repo View's `AI` tab, as the desktop app draws it: the `[Ask | Code]` toggle
+//! and the `Read-only` badge, the question before a worktree's first use, the permission card
+//! the agent's requests wait on, and the files-modified chip. The same parts and keys as the
+//! TUI's `code_mode_view.rs`; what is allowed and why comes from
+//! `glintdiff_core::assistant::code_mode`.
+
+use std::path::{Path, PathBuf};
+
+use glintdiff_core::assistant::code_mode::{
+    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
+    CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision, PermissionKind,
+    PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE, WorktreePresence,
+    code_mode_state, files_modified_chip,
+};
+use glintdiff_core::assistant::runner::CodeLaunch;
+use glintdiff_core::assistant::{AssistantChat, AssistantError, RunnerUpdate};
+use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
+use glintdiff_core::git::DiffTarget;
+use glintdiff_core::workspace_view::{InspectorTab, WorkspaceView};
+use rune::{Cursor, El, Key, KeyEvent, Tx, col, el, row, text};
+use rune_kit::Kit;
+
+use crate::AppState;
+use crate::theme::GuiTheme;
+use glintdiff_core::focus::FocusPane;
+
+/// Rune key of the `Ask` half of the toggle.
+pub const CODE_MODE_ASK_KEY: &str = "code-mode-ask";
+/// Rune key of the `Code` half of the toggle.
+pub const CODE_MODE_CODE_KEY: &str = "code-mode-code";
+/// Rune key of the note the toggle shows while the worktree is being looked at.
+pub const CODE_MODE_CHECKING_KEY: &str = "code-mode-checking";
+/// Rune key of the amber `CODE MODE` badge.
+pub const CODE_MODE_BADGE_KEY: &str = "code-mode-badge";
+/// Rune key of the `Read-only` badge of Review View.
+pub const READ_ONLY_BADGE_KEY: &str = "assistant-read-only";
+/// Rune key of the question before a worktree's first use.
+pub const CODE_TRUST_KEY: &str = "code-trust-dialog";
+pub const CODE_TRUST_CONFIRM_KEY: &str = "code-trust-confirm";
+pub const CODE_TRUST_CANCEL_KEY: &str = "code-trust-cancel";
+/// Rune key of the card of the request that waits for the reviewer.
+pub const PERMISSION_CARD_KEY: &str = "code-permission-card";
+pub const PERMISSION_ALLOW_ONCE_KEY: &str = "code-permission-allow-once";
+pub const PERMISSION_ALLOW_EDITS_KEY: &str = "code-permission-allow-edits";
+pub const PERMISSION_REJECT_KEY: &str = "code-permission-reject";
+/// Rune key of the `N files modified · Review changes →` chip.
+pub const FILES_CHIP_KEY: &str = "code-files-modified";
+
+/// The keys of a permission card, in the order its buttons are drawn; the TUI's are the same.
+pub const ALLOW_ONCE_KEY: char = 'y';
+pub const ALLOW_EDITS_KEY: char = 'Y';
+pub const REJECT_KEY: char = 'n';
+
+impl AppState {
+    /// Whether the `AI` tab is in Code Mode.
+    pub fn code_mode(&self) -> bool {
+        self.assistant_mode == AssistantMode::Code
+    }
+
+    /// The conversation the `AI` tab shows: Ask's or Code Mode's.
+    pub fn shown_assistant(&self) -> &AssistantChat {
+        if self.code_mode() {
+            &self.code_assistant
+        } else {
+            &self.assistant
+        }
+    }
+
+    /// Whether Code Mode may start here: the one check of the core, from what was read of
+    /// the disk off the UI thread ([`Self::poll_code_disk`]); nothing is read here.
+    pub(crate) fn code_mode_check(&self) -> CodeModeState {
+        let Some(ws) = self.workspace.as_ref() else {
+            return CodeModeState::Refused(CodeModeRefusal::NoWorkingTree);
+        };
+        let workdir = ws.context.workdir.as_path();
+        code_mode_state(
+            &CodeModeFacts {
+                allow_code_mode: self.app_config.assistant.allow_code_mode,
+                view: self.view(),
+                target: &self.config.target,
+                browse: self.browse_ref(),
+                workdir: Some(workdir),
+                worktree: WorktreePresence::Present,
+                config: &self.app_config.assistant,
+                trusted: false,
+            },
+            self.code_disk.facts(workdir),
+        )
+    }
+
+    /// Keeps what Code Mode needs from the disk read while Repo View shows and Code Mode is
+    /// allowed, on a thread of its own, and forgets it otherwise, so it is read again when
+    /// Repo View opens or another worktree shows; applies the answer when it is there. Called
+    /// from the poll of every frame. Headless renders, scenes and tests wait for the answer.
+    pub(crate) fn poll_code_disk(&mut self) -> bool {
+        let shows = self.view() == WorkspaceView::Repo && self.app_config.assistant.allow_code_mode;
+        let workdir = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.context.workdir.clone())
+            .filter(|_| shows);
+        if workdir.is_none() {
+            self.code_wanted = false;
+        }
+        let was_checking = self.code_disk.is_checking();
+        let trust_file = self
+            .config_paths
+            .code_mode_trust_file()
+            .map(Path::to_path_buf);
+        let waker = self.repository.waker();
+        self.code_disk
+            .keep(workdir.as_deref(), trust_file.as_deref(), move || {
+                if let Some(wake) = waker {
+                    wake();
+                }
+            });
+        let answer = if self.background.waits() {
+            self.code_disk.wait()
+        } else {
+            self.code_disk.poll()
+        };
+        let changed = answer.is_some() || was_checking != self.code_disk.is_checking();
+        if let Some(answer) = answer {
+            self.code_disk_answered(answer);
+        }
+        changed
+    }
+
+    /// The disk was read (after the reviewer trusted the worktree, too): Code Mode starts, is
+    /// refused or asks for trust now if the reviewer asked for it meanwhile.
+    fn code_disk_answered(&mut self, answer: DiskAnswer) {
+        if let Some(error) = answer.trust_error {
+            self.code_wanted = false;
+            self.status_message = Some(format!(
+                "Could not record the trust, so Code Mode stays off: {error}"
+            ));
+            return;
+        }
+        if !std::mem::take(&mut self.code_wanted) || self.code_mode() {
+            return;
+        }
+        if self.status_message.as_deref() == Some(CHECKING_WORKTREE) {
+            self.status_message = None;
+        }
+        self.decide_code_mode();
+    }
+
+    /// Enters Code Mode, asks for trust, says why not, or waits for the disk to be read.
+    fn decide_code_mode(&mut self) {
+        match self.code_mode_check() {
+            CodeModeState::Ready => self.enter_code_mode(),
+            CodeModeState::Refused(CodeModeRefusal::Untrusted) => {
+                if let Some(ws) = &self.workspace {
+                    self.code_trust = Some(ws.context.workdir.clone());
+                    self.pending_focus = Some(CODE_TRUST_KEY);
+                }
+            }
+            CodeModeState::Refused(refusal) => {
+                self.status_message = Some(refusal.sentence().to_string());
+            }
+            CodeModeState::Checking => {
+                self.code_wanted = true;
+                self.status_message = Some(CHECKING_WORKTREE.to_string());
+                // A start that waits for every answer has this one now.
+                if self.background.waits() {
+                    self.poll_code_disk();
+                }
+            }
+        }
+    }
+
+    /// `ga`, the toggle or the palette: Ask → Code once nothing refuses it, Code → Ask at once.
+    pub fn toggle_assistant_mode(&mut self) {
+        if self.code_mode() {
+            self.leave_code_mode();
+            self.status_message = Some("Ask: the read-only assistant.".to_string());
+            return;
+        }
+        if !self.app_config.assistant.allow_code_mode {
+            self.status_message = Some(CodeModeRefusal::NotAllowed.sentence().to_string());
+            return;
+        }
+        if self.view() != WorkspaceView::Repo {
+            self.status_message = Some(CodeModeRefusal::ReviewView.sentence().to_string());
+            return;
+        }
+        if self
+            .assistant_runners
+            .is_busy(AssistantMode::ReviewReadOnly)
+        {
+            self.status_message = Some(
+                "The assistant is still answering in Ask mode. Wait for it, or stop it, first."
+                    .to_string(),
+            );
+            return;
+        }
+        self.decide_code_mode();
+    }
+
+    pub(crate) fn enter_code_mode(&mut self) {
+        self.assistant_mode = AssistantMode::Code;
+        self.inspector_open = true;
+        self.inspector_tab = InspectorTab::Assistant;
+        self.status_message = Some(
+            "Code Mode: the agent works in this worktree and asks before every edit, command \
+             and web fetch."
+                .to_string(),
+        );
+    }
+
+    /// "Trust and start Code Mode": the worktree is recorded as trusted on a thread of its own,
+    /// which reads the disk again, and the answer starts Code Mode once nothing refuses it.
+    pub fn trust_worktree_for_code_mode(&mut self) {
+        let Some(workdir) = self.code_trust.take() else {
+            return;
+        };
+        let Some(file) = self
+            .config_paths
+            .code_mode_trust_file()
+            .map(Path::to_path_buf)
+        else {
+            self.status_message = Some(
+                "There is no state directory to keep the trust in, so Code Mode stays off."
+                    .to_string(),
+            );
+            return;
+        };
+        let waker = self.repository.waker();
+        self.code_disk
+            .trust(&workdir, &file, chrono::Utc::now(), move || {
+                if let Some(wake) = waker {
+                    wake();
+                }
+            });
+        self.code_wanted = true;
+        if self.background.waits() {
+            self.poll_code_disk();
+        }
+    }
+
+    /// "Cancel" on the trust question.
+    pub fn cancel_code_trust(&mut self) {
+        if self.code_trust.take().is_some() {
+            self.status_message =
+                Some("Code Mode stays off. Nothing was recorded for this worktree.".to_string());
+        }
+    }
+
+    /// Code Mode is left: back to Ask. Every waiting request is answered `Cancelled`, a running
+    /// turn is stopped with the agent and what it started, and the session's allowance for
+    /// edits is forgotten.
+    pub fn leave_code_mode(&mut self) {
+        self.code_trust = None;
+        if !self.code_mode() {
+            return;
+        }
+        self.assistant_mode = AssistantMode::ReviewReadOnly;
+        self.assistant_runners.leave_code_mode();
+    }
+
+    /// Leaves Code Mode once what it needs no longer holds: another view, a ref that is
+    /// browsed, a review that is not of the checked-out working tree, or the setting turned
+    /// off. Called every frame.
+    pub(crate) fn keep_code_mode_valid(&mut self) -> bool {
+        if self.code_trust.is_some() && self.view() != WorkspaceView::Repo {
+            self.code_trust = None;
+        }
+        let holds = self.view() == WorkspaceView::Repo
+            && !self.is_read_only_browse()
+            && self.app_config.assistant.allow_code_mode
+            && !matches!(self.config.target, DiffTarget::Range { .. })
+            && self.config.target.is_checked_out();
+        if self.code_mode() && !holds {
+            self.leave_code_mode();
+            return true;
+        }
+        false
+    }
+
+    /// Starts a Code Mode turn. The runners check once more what refuses it, and the turn's
+    /// thread checks the trust file and the worktree's directory.
+    pub(crate) fn ask_code(&mut self, question: &str) -> bool {
+        if self.assistant_runners.busy_mode().is_some() {
+            self.status_message =
+                Some("The agent is still answering the previous question.".to_string());
+            return false;
+        }
+        let Some(ws) = &self.workspace else {
+            return false;
+        };
+        let launch = self.turn_launch(ws, self.assistant_context().question(question));
+        let code = CodeLaunch {
+            view: self.view(),
+            browse: self.browse_ref().cloned(),
+            trust_file: self
+                .config_paths
+                .code_mode_trust_file()
+                .map(Path::to_path_buf),
+        };
+        self.code_assistant.begin_turn(question);
+        if let Err(e) = self
+            .assistant_runners
+            .start(AssistantMode::Code, launch, Some(code))
+        {
+            self.code_assistant.finish(Some(&e));
+            return false;
+        }
+        true
+    }
+
+    /// Applies one update of the Code Mode runner.
+    pub(crate) fn apply_code_update(&mut self, update: RunnerUpdate) {
+        match update {
+            RunnerUpdate::Event(event) => {
+                if let glintdiff_core::assistant::AssistantEvent::PermissionRequested(prompt) =
+                    &event
+                {
+                    // The keyboard stays where it is: a key meant for the question box is
+                    // typed into it, and the card's keys count only a moment after it is seen
+                    // ([`card_built`]).
+                    self.status_message = Some(waiting_status(self, prompt));
+                }
+                self.code_assistant.apply(&event);
+            }
+            RunnerUpdate::Finished(result) => {
+                self.code_assistant.finish(result.as_ref().err());
+                self.refresh_entries();
+                self.status_message = Some(match &result {
+                    Ok(summary) => match summary.files_modified.filter(|n| *n > 0) {
+                        Some(count) => {
+                            format!("Code Mode answered. {}", files_modified_chip(count))
+                        }
+                        None => "Code Mode answered.".to_string(),
+                    },
+                    Err(AssistantError::Cancelled) => "Code Mode stopped.".to_string(),
+                    Err(e) => format!("Code Mode: {e}"),
+                });
+            }
+        }
+    }
+
+    /// `y`, `Y`, `n` or a button of the card: the answer to the request that waits.
+    pub fn answer_permission(&mut self, decision: PermissionDecision) {
+        let Some(prompt) = self.code_assistant.waiting_permission().cloned() else {
+            self.status_message = Some("No request of the agent waits for an answer.".to_string());
+            return;
+        };
+        if decision == PermissionDecision::AllowEditsInRepo && !prompt.session_eligible {
+            self.status_message = Some(
+                "Allowing edits for the session covers only edits of files inside this \
+                 worktree. Allow this one once, or reject it."
+                    .to_string(),
+            );
+            return;
+        }
+        self.code_assistant.resolve_permission(prompt.id, decision);
+        if !self
+            .assistant_runners
+            .respond_permission(prompt.id, decision)
+        {
+            self.status_message =
+                Some("That request is no longer waiting for an answer.".to_string());
+            return;
+        }
+        self.status_message = Some(format!("{}: {}", decision.outcome_label(), prompt.title));
+    }
+
+    /// The files-modified chip of the last turn, when it changed files.
+    pub fn code_files_chip(&self) -> Option<usize> {
+        self.code_mode()
+            .then(|| self.code_assistant.files_modified())
+            .flatten()
+    }
+
+    /// "Review changes →": Review View, with the mode that shows what the agent changed,
+    /// through the guarded switch of the review.
+    pub fn review_code_changes(&mut self, tx: Option<&mut Tx>) {
+        let target = match self.config.target {
+            DiffTarget::CommittedOnly
+            | DiffTarget::SingleCommit { .. }
+            | DiffTarget::Range { .. } => DiffTarget::BranchAndWorkingTree,
+            _ => DiffTarget::UncommittedOnly,
+        };
+        self.switch_workspace_view(WorkspaceView::Review, tx);
+        if self.config.target == target {
+            self.request_reload(crate::worker::AfterReload::Reloaded);
+        } else {
+            self.request_target_switch(target);
+        }
+    }
+
+    /// Whether `y`, `Y` and `n` answer the request that waits: Code Mode, a request waiting,
+    /// and the side panel's `AI` tab has the keyboard.
+    pub(crate) fn takes_permission_keys(&self) -> bool {
+        self.code_mode()
+            && self.inspector_open
+            && self.inspector_tab == InspectorTab::Assistant
+            && self.focused_pane() == FocusPane::Inspector
+            && self.code_assistant.waiting_permission().is_some()
+    }
+}
+
+/// What the status bar says when a request starts to wait.
+fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> String {
+    let what = prompt.kind.label();
+    if !(s.inspector_open && s.inspector_tab == InspectorTab::Assistant) {
+        return format!("The agent asks: {what}. Answer it in the side panel's AI tab.");
+    }
+    let session = if prompt.session_eligible {
+        format!(" · {ALLOW_EDITS_KEY}: {ALLOW_EDITS_LABEL}")
+    } else {
+        String::new()
+    };
+    format!(
+        "The agent asks: {what}. {ALLOW_ONCE_KEY}: {ALLOW_ONCE_LABEL}{session} · {REJECT_KEY}: \
+         {REJECT_LABEL}"
+    )
+}
+
+/// After the view is built: the card it showed counts from the first frame that showed it, and
+/// one it did not show, or that a dialog or the start page covers or that is in a window off
+/// screen or without the keyboard (`uncovered` false), counts again from when it is seen.
+pub fn card_built(s: &AppState, uncovered: bool, now: std::time::Instant) {
+    let mut arming = s.permission_arming.get();
+    match s.permission_card_built.get().filter(|_| uncovered) {
+        Some(id) => arming.show(id, now),
+        None => arming.hide(),
+    }
+    s.permission_arming.set(arming);
+}
+
+/// The window went off screen (minimised, hidden, covered whole) or came back
+/// (`rune::App::on_visibility`). A card off screen is not seen, though the window may still
+/// build frames: it counts again from the first frame once the window is back.
+/// Every report starts the count again, one that the window shows included.
+pub fn window_visibility(s: &mut AppState, visible: bool, _: &mut Tx) {
+    s.window_visible = visible;
+    hide_card(s);
+}
+
+/// The window got or lost the keyboard (`rune::App::on_focus`). While the reviewer is in
+/// another application the card is not taken for seen either, and every report starts the
+/// count again, one that the window has the keyboard included.
+pub fn window_focus(s: &mut AppState, focused: bool, _: &mut Tx) {
+    s.window_focused = focused;
+    hide_card(s);
+}
+
+fn hide_card(s: &AppState) {
+    let mut arming = s.permission_arming.get();
+    arming.hide();
+    s.permission_arming.set(arming);
+}
+
+/// The keys of a waiting request: `y` allows it once, `Y` allows edits in the worktree for the
+/// session, `n` rejects it, once the card has shown for a moment. Asked from the card, while it
+/// has the keyboard, and from `handle_key`, while nothing in the side panel does; a key typed
+/// into the question box stays text. A held key's auto-repeat (`repeat`) answers nothing.
+pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
+    if e.mods.cmd || e.mods.ctrl || e.mods.alt || !s.takes_permission_keys() {
+        return false;
+    }
+    let Key::Text(t) = &e.key else {
+        return false;
+    };
+    let decision = match t.as_str() {
+        "y" if !e.mods.shift => PermissionDecision::AllowOnce,
+        "Y" | "y" => PermissionDecision::AllowEditsInRepo,
+        "n" | "N" => PermissionDecision::Reject,
+        _ => return false,
+    };
+    // Taken, so a held answer key types nothing elsewhere either.
+    if repeat {
+        return true;
+    }
+    let armed = s.code_assistant.waiting_permission().is_some_and(|prompt| {
+        s.permission_arming
+            .get()
+            .armed(prompt.id, std::time::Instant::now())
+    });
+    if !armed {
+        s.status_message = Some(TOO_SOON_MESSAGE.to_string());
+        return true;
+    }
+    s.answer_permission(decision);
+    true
+}
+
+/// The keys of the trust question: `Enter` or `y` trusts, `Esc` or `n` cancels; every other key
+/// is eaten while it is open.
+pub fn trust_key(s: &mut AppState, e: &KeyEvent) -> bool {
+    match &e.key {
+        Key::Escape => s.cancel_code_trust(),
+        Key::Enter => s.trust_worktree_for_code_mode(),
+        Key::Text(t) if !e.mods.cmd && !e.mods.ctrl => match t.as_str() {
+            "y" => s.trust_worktree_for_code_mode(),
+            "n" | "q" => s.cancel_code_trust(),
+            _ => {}
+        },
+        _ => {}
+    }
+    true
+}
+
+/// The first row of the `AI` tab: the `[Ask | Code]` toggle in Repo View and the amber badge
+/// in Code Mode, the `Read-only` badge in Review View. Nothing while Code Mode is not allowed.
+pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    if !s.app_config.assistant.allow_code_mode {
+        return None;
+    }
+    let small = theme.small(kit);
+    if s.view() != WorkspaceView::Repo {
+        return Some(
+            row().key("assistant-mode-row").w_full().child(
+                row()
+                    .key(READ_ONLY_BADGE_KEY)
+                    .label("The assistant is read-only in Review View")
+                    .px(8.0)
+                    .py(2.0)
+                    .radius(10.0)
+                    .border(1.0, theme.border_subtle)
+                    .child(text(READ_ONLY_BADGE).font(small).color(theme.muted)),
+            ),
+        );
+    }
+    let code = s.code_mode();
+    let segment = |key: &'static str, label: &'static str, on: bool, fill: rune::Color| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .checked(on)
+            .px(10.0)
+            .py(3.0)
+            .cursor(Cursor::Pointer)
+            .fill(if on { fill } else { theme.bg })
+            .on_press(move |st: &mut AppState| {
+                if st.code_mode() != (key == CODE_MODE_CODE_KEY) {
+                    st.toggle_assistant_mode();
+                }
+            })
+            .child(
+                text(label)
+                    .font(small)
+                    .color(if on { theme.on_accent } else { theme.muted }),
+            )
+    };
+    let toggle = row()
+        .key("assistant-mode-toggle")
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .border(
+            1.0,
+            if code {
+                theme.warn
+            } else {
+                theme.border_subtle
+            },
+        )
+        .child(segment(CODE_MODE_ASK_KEY, "Ask", !code, theme.accent))
+        .child(segment(CODE_MODE_CODE_KEY, "Code", code, theme.warn));
+    let mut line = row()
+        .key("assistant-mode-row")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(toggle);
+    if code {
+        line = line.child(
+            row()
+                .key(CODE_MODE_BADGE_KEY)
+                .px(8.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(theme.warn)
+                .child(
+                    text(CODE_MODE_BADGE)
+                        .font(theme.section_heading(kit))
+                        .color(theme.bg),
+                ),
+        );
+    }
+    if !code && s.code_disk.is_checking() {
+        line = line.child(
+            row()
+                .key(CODE_MODE_CHECKING_KEY)
+                .child(text(CHECKING_WORKTREE).font(small).color(theme.muted)),
+        );
+    }
+    Some(
+        line.child(el().grow(1.0))
+            .child(text("ga").font(theme.mono_small(kit)).color(theme.muted)),
+    )
+}
+
+fn button(
+    key: &'static str,
+    label: String,
+    fill: rune::Color,
+    ink: rune::Color,
+    theme: &GuiTheme,
+    kit: &Kit,
+    decision: PermissionDecision,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .px(10.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(fill)
+        .border(1.0, theme.border_subtle)
+        .cursor(Cursor::Pointer)
+        .on_press(move |st: &mut AppState| st.answer_permission(decision))
+        .child(text(label).font(theme.small(kit)).color(ink))
+}
+
+/// The card of the request that waits: what the agent asks to do, and its answers. It shows
+/// above the question box and takes the keyboard only when the reviewer gives it: a click on
+/// it, or the side panel's keyboard with nothing in it focused.
+pub fn render_permission_card(
+    s: &AppState,
+    prompt: &PermissionPrompt,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    s.permission_card_built.set(Some(prompt.id));
+    let small = theme.small(kit);
+    let mut details: Vec<String> = prompt.targets.clone();
+    if details.is_empty() || !details.iter().any(|target| prompt.title.contains(target)) {
+        details.insert(0, prompt.title.clone());
+    }
+    let mut card = col()
+        .key(PERMISSION_CARD_KEY)
+        .role("dialog")
+        .label(format!("The agent asks: {}", prompt.kind.label()))
+        .focusable(true)
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(6.0)
+        .fill(theme.warn.alpha(0.10))
+        .border(1.0, theme.warn)
+        .on_key_preview(|st: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
+            permission_key(st, e, tx.key_repeat())
+        })
+        .child(
+            row()
+                .gap(6.0)
+                .child(text("⚠").font(theme.ui_semibold(kit)).color(theme.warn))
+                .child(
+                    text(format!("The agent asks: {}", prompt.kind.label()))
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.warn),
+                ),
+        );
+    let paths = matches!(
+        prompt.kind,
+        PermissionKind::Edit
+            | PermissionKind::Delete
+            | PermissionKind::Move
+            | PermissionKind::Read
+            | PermissionKind::Search
+    );
+    for (i, detail) in details.iter().take(3).enumerate() {
+        let body = text(detail.clone())
+            .font(theme.mono_small(kit))
+            .color(theme.ink);
+        card = card.child(
+            col()
+                .key(format!("code-permission-target-{i}"))
+                .w_full()
+                .min_w(0.0)
+                .clip_rounded(0.0)
+                .child(if paths { body.truncate() } else { body.wrap() }),
+        );
+    }
+    let mut buttons = row().w_full().gap(6.0).flex_wrap().child(button(
+        PERMISSION_ALLOW_ONCE_KEY,
+        format!("{ALLOW_ONCE_LABEL} ({ALLOW_ONCE_KEY})"),
+        theme.accent,
+        theme.on_accent,
+        theme,
+        kit,
+        PermissionDecision::AllowOnce,
+    ));
+    if prompt.session_eligible {
+        buttons = buttons.child(button(
+            PERMISSION_ALLOW_EDITS_KEY,
+            format!("{ALLOW_EDITS_LABEL} ({ALLOW_EDITS_KEY})"),
+            theme.bg,
+            theme.ink,
+            theme,
+            kit,
+            PermissionDecision::AllowEditsInRepo,
+        ));
+    }
+    buttons = buttons.child(button(
+        PERMISSION_REJECT_KEY,
+        format!("{REJECT_LABEL} ({REJECT_KEY})"),
+        theme.bg,
+        theme.crit,
+        theme,
+        kit,
+        PermissionDecision::Reject,
+    ));
+    card = card.child(buttons);
+    if !s.takes_permission_keys() {
+        card = card.child(
+            text("Press Tab until the side panel has the keyboard to answer with the keys.")
+                .wrap()
+                .font(small)
+                .color(theme.muted),
+        );
+    }
+    card
+}
+
+/// A request in the transcript: what was asked and how it was answered.
+pub fn render_permission_entry(
+    idx: usize,
+    prompt: &PermissionPrompt,
+    decision: Option<PermissionDecision>,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let (badge, color, outcome) = match decision {
+        None => ("⚠", theme.warn, "waiting for your answer".to_string()),
+        Some(decision) if decision.allows() => {
+            ("✓", theme.good, decision.outcome_label().to_string())
+        }
+        Some(decision) => ("✗", theme.crit, decision.outcome_label().to_string()),
+    };
+    row()
+        .key(format!("code-permission-entry-{idx}"))
+        .w_full()
+        .px(8.0)
+        .py(3.0)
+        .gap(6.0)
+        .radius(10.0)
+        .fill(theme.bg)
+        .border(1.0, theme.border_subtle)
+        .child(text(badge).font(theme.mono_small(kit)).color(color))
+        .child(
+            col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
+                text(format!(
+                    "{}: {} · {outcome}",
+                    prompt.kind.label(),
+                    prompt.title
+                ))
+                .truncate()
+                .font(theme.mono_small(kit))
+                .color(color),
+            ),
+        )
+}
+
+/// `N files modified · Review changes →`, which opens Review View with what the agent changed.
+pub fn render_files_chip(count: usize, theme: &GuiTheme, kit: &Kit) -> El {
+    let label = files_modified_chip(count);
+    row()
+        .key(FILES_CHIP_KEY)
+        .role("button")
+        .label(label.clone())
+        .px(10.0)
+        .py(4.0)
+        .radius(5.0)
+        .cursor(Cursor::Pointer)
+        .fill(theme.warn.alpha(0.12))
+        .border(1.0, theme.warn)
+        .on_press(|st: &mut AppState, tx: &mut Tx| st.review_code_changes(Some(tx)))
+        .child(text(label).font(theme.small(kit)).color(theme.warn))
+}
+
+/// Mounts the question before a worktree's first use of Code Mode, while it is open.
+pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
+    let Some(workdir) = &s.code_trust else {
+        return;
+    };
+    let small = theme.small(kit);
+    let scrim = el()
+        .key("code-trust-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(theme.scrim)
+        .on_press(|st: &mut AppState| st.cancel_code_trust());
+    let mut card = col()
+        .key(CODE_TRUST_KEY)
+        .role("dialog")
+        .label("Trust this worktree for Code Mode?")
+        .focusable(true)
+        .no_focus_ring()
+        .w(600.0)
+        .padding(16.0)
+        .gap(10.0)
+        .radius(9.0)
+        .fill(theme.bg)
+        .border(1.0, theme.warn)
+        .on_press(|_: &mut AppState| {})
+        .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| trust_key(st, e))
+        .child(
+            text("Trust this worktree for Code Mode?")
+                .font(theme.ui_semibold(kit))
+                .color(theme.warn),
+        );
+    for (i, sentence) in trust_question(workdir).into_iter().enumerate() {
+        card = card.child(
+            text(sentence)
+                .wrap()
+                .font(if i == 0 {
+                    theme.ui_semibold(kit)
+                } else {
+                    theme.ui(kit)
+                })
+                .color(if i == 0 {
+                    theme.ink
+                } else {
+                    theme.ink_secondary
+                }),
+        );
+    }
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .key(CODE_TRUST_CANCEL_KEY)
+                    .role("button")
+                    .label(TRUST_CANCEL_LABEL)
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|st: &mut AppState| st.cancel_code_trust())
+                    .child(
+                        text(format!("{TRUST_CANCEL_LABEL} (Esc)"))
+                            .font(small)
+                            .color(theme.muted),
+                    ),
+            )
+            .child(
+                row()
+                    .key(CODE_TRUST_CONFIRM_KEY)
+                    .role("button")
+                    .label(TRUST_CONFIRM_LABEL)
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(theme.warn)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|st: &mut AppState| st.trust_worktree_for_code_mode())
+                    .child(
+                        text(format!("{TRUST_CONFIRM_LABEL} (Enter)"))
+                            .font(small)
+                            .color(theme.bg),
+                    ),
+            ),
+    );
+    let layer = col()
+        .key("code-trust-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pt(88.0)
+        .items_center()
+        .child(card);
+    overlays.push(scrim);
+    overlays.push(layer);
+}
+
+/// The worktree a trust question names, for tests and scenes.
+pub fn trust_question_for(s: &AppState) -> Option<&PathBuf> {
+    s.code_trust.as_ref()
+}

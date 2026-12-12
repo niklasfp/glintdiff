@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -23,8 +23,10 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::assistant::runner::{AssistantRunners, CodeLaunch};
 use glintdiff_core::assistant::{
-    AssistantChat, AssistantRunner, RunnerUpdate, TurnLaunch, mcp_server_command,
+    AssistantChat, ChatMessage, RunnerUpdate, TurnLaunch, mcp_server_command,
 };
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::{self, ConfigPaths};
@@ -91,7 +93,7 @@ struct ReviewUi {
     images: ImageWorker,
     worker_ready: Arc<AtomicBool>,
     watcher: Option<DirtyWatcher>,
-    assistant: AssistantRunner,
+    assistant: AssistantRunners,
     /// The Review Queue's runs and clone search, which wake the loop through `worker_ready`.
     queue_runs: QueueRuns,
 }
@@ -169,10 +171,12 @@ impl ReviewUi {
         );
 
         // Restore the persisted assistant conversation (shared with the GUI through SQLite).
-        let assistant = AssistantRunner::load(&workspace, &model.config.assistant);
+        let assistant = AssistantRunners::load(&workspace, &model.config.assistant);
         let proposals = std::mem::take(&mut model.assistant.proposals);
-        model.assistant = AssistantChat::from_history(assistant.history());
+        model.assistant = AssistantChat::from_history(assistant.ask.history());
         model.assistant.proposals = proposals;
+        // The Code Mode conversation is its own, in a table of its own.
+        model.code_assistant = AssistantChat::from_history(assistant.code.history());
 
         let watcher = DirtyWatcher::start(
             workspace.git.workdir(),
@@ -276,6 +280,7 @@ pub fn restore_terminal_after_panic() {
         return;
     }
     release_mouse(&mut io::stdout());
+    let _ = execute!(io::stdout(), DisableFocusChange);
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
@@ -485,6 +490,7 @@ pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
 fn release_picker(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
     if TERMINAL_HELD.swap(false, Ordering::SeqCst) {
         release_mouse(terminal.backend_mut());
+        let _ = execute!(terminal.backend_mut(), DisableFocusChange);
         let _ = disable_raw_mode();
         let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
         let _ = terminal.show_cursor();
@@ -620,15 +626,28 @@ fn picker_loop(
 }
 
 /// Takes the terminal over: raw mode, the alternate screen, the event loop's thread noted for
-/// [`restore_terminal_after_panic`].
+/// [`restore_terminal_after_panic`]. When a step fails, what the steps before it changed is
+/// given back, as [`restore_terminal`] does, before the error is returned.
 fn take_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
     let _ = TUI_THREAD.set(std::thread::current().id());
     enable_raw_mode()?;
     TERMINAL_HELD.store(true, Ordering::SeqCst);
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    Ok(Terminal::new(backend)?)
+    let taken = (|| -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        // Where the terminal reports it, a permission card counts as seen only while the
+        // terminal has the keyboard ([`crate::code_mode_view::terminal_focus`]).
+        let _ = execute!(stdout, EnableFocusChange);
+        let backend = CrosstermBackend::new(stdout);
+        Ok(Terminal::new(backend)?)
+    })();
+    if taken.is_err() && TERMINAL_HELD.swap(false, Ordering::SeqCst) {
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, DisableFocusChange);
+        let _ = disable_raw_mode();
+        let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+    }
+    taken
 }
 
 /// Gives the terminal back, also after an error.
@@ -638,6 +657,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, model
             let _ = io::Write::write_all(terminal.backend_mut(), protocol.clear_sequence());
         }
         release_mouse(terminal.backend_mut());
+        let _ = execute!(terminal.backend_mut(), DisableFocusChange);
         let _ = disable_raw_mode();
         let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
         let _ = terminal.show_cursor();
@@ -667,9 +687,12 @@ fn event_loop(
         worker_ready.store(false, Ordering::Release);
 
         // 0. Drain streamed assistant progress (never blocks typing, scrolling, or navigation).
-        for update_msg in assistant.poll() {
+        for (mode, update_msg) in assistant.poll() {
+            let code = mode == AssistantMode::Code;
             let (msg, finished) = match update_msg {
+                RunnerUpdate::Event(event) if code => (Msg::CodeEvent(event), false),
                 RunnerUpdate::Event(event) => (Msg::AssistantEvent(event), false),
+                RunnerUpdate::Finished(result) if code => (Msg::CodeFinished(result), true),
                 RunnerUpdate::Finished(result) => (Msg::AssistantFinished(result), true),
             };
             if finished {
@@ -907,6 +930,19 @@ fn event_loop(
             }
         }
 
+        // 1c'. What Code Mode needs from the disk, read on a thread of its own while Repo View
+        // shows.
+        crate::code_mode_view::keep_disk(model);
+        if let Some(answer) = model.code_disk.poll() {
+            let effects = update(model, Msg::CodeModeDiskAnswered(answer));
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
         // 1d. A link's preview card: its details fetched on threads of their own, and the
         // link the pointer rested on long enough to fetch.
         for (url, outcome) in model.link_card.fetches.poll() {
@@ -1066,6 +1102,8 @@ fn next_input(
                 }
                 return Ok(Some(msg));
             }
+            Event::FocusGained => return Ok(Some(Msg::TerminalFocus(true))),
+            Event::FocusLost => return Ok(Some(Msg::TerminalFocus(false))),
             Event::Resize(..) => {
                 *last_resize_at = Some(Instant::now());
                 return Ok(None);
@@ -1314,6 +1352,16 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
     {
         return Some(Msg::PeekLinkCard);
     }
+    // While a Code Mode request waits and the side panel has the keyboard, `y`, `Y` and `n`
+    // answer it; a held key's repeat, where the terminal marks one, never does.
+    if crate::code_mode_view::takes_permission_keys(model)
+        && key.kind == KeyEventKind::Press
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        && let KeyCode::Char(ch) = key.code
+        && let Some(decision) = crate::code_mode_view::permission_key(ch)
+    {
+        return Some(Msg::PermissionKey(decision));
+    }
     if key.code == KeyCode::Esc && model.symbol_list_focused() && model.symbols.is_filtered() {
         return Some(Msg::SymbolFilter(SymbolFilterMsg::Clear));
     }
@@ -1393,7 +1441,7 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
 
     // Text-entry overlays capture printable keys directly.
     match overlay {
-        Overlay::ThreadActionConfirm { .. } => {
+        Overlay::ThreadActionConfirm { .. } | Overlay::CodeModeTrust { .. } => {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Some(Msg::OverlayCancel),
                 KeyCode::Enter | KeyCode::Char('y') => Some(Msg::OverlayConfirm),
@@ -1619,6 +1667,26 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
     }
 }
 
+/// What a turn of the assistant is started with, in either mode.
+fn turn_launch(model: &AppModel, workspace: &ReviewWorkspace, message: ChatMessage) -> TurnLaunch {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "glintdiff".into());
+    TurnLaunch {
+        repo_path: workspace.context.workdir.clone(),
+        cli_base: model.cli_base.clone(),
+        target: model.target.clone(),
+        config: model.config.assistant.clone(),
+        labels: model.config.comments.labels(),
+        mcp_command: mcp_server_command(
+            &exe,
+            &workspace.context.workdir,
+            model.cli_base.as_deref(),
+            &model.target,
+            "mcp",
+        ),
+        user_message: message,
+    }
+}
+
 /// Re-reads pending draft comments (agents may add them through the assistant or MCP).
 fn refresh_proposals(model: &mut AppModel, workspace: &ReviewWorkspace) {
     if let Ok(proposals) = workspace
@@ -1658,7 +1726,7 @@ fn execute_effects(
     workspace: &mut ReviewWorkspace,
     worker: &WorkerHandle,
     watcher: Option<&DirtyWatcher>,
-    assistant: &mut AssistantRunner,
+    assistant: &mut AssistantRunners,
     queue_runs: &mut QueueRuns,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> Result<Flow> {
@@ -1990,10 +2058,12 @@ fn execute_effects(
                 TERMINAL_HELD.store(false, Ordering::SeqCst);
                 // The editor gets the mouse too; the event loop takes it back if it should.
                 release_mouse(terminal.backend_mut());
+                let _ = execute!(terminal.backend_mut(), DisableFocusChange);
                 let _ = disable_raw_mode();
                 let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
                 let status = Command::new(&cmd).args(&args).status();
                 let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+                let _ = execute!(terminal.backend_mut(), EnableFocusChange);
                 let _ = enable_raw_mode();
                 TERMINAL_HELD.store(true, Ordering::SeqCst);
                 let _ = terminal.clear();
@@ -2065,29 +2135,71 @@ fn execute_effects(
                 }
             }
             Effect::AssistantSend { message } => {
-                let exe = std::env::current_exe().unwrap_or_else(|_| "glintdiff".into());
-                let launch = TurnLaunch {
-                    repo_path: workspace.context.workdir.clone(),
-                    cli_base: model.cli_base.clone(),
-                    target: model.target.clone(),
-                    config: model.config.assistant.clone(),
-                    labels: model.config.comments.labels(),
-                    mcp_command: mcp_server_command(
-                        &exe,
-                        &workspace.context.workdir,
-                        model.cli_base.as_deref(),
-                        &model.target,
-                        "mcp",
-                    ),
-                    user_message: *message,
-                };
-                if let Err(e) = assistant.start(launch) {
+                let launch = turn_launch(model, workspace, *message);
+                if let Err(e) = assistant.start(AssistantMode::ReviewReadOnly, launch, None) {
                     let _ = update(model, Msg::AssistantFinished(Err(e)));
+                }
+            }
+            Effect::CodeSend { message } => {
+                let launch = turn_launch(model, workspace, *message);
+                let code = CodeLaunch {
+                    view: model.view(),
+                    browse: model.browse_ref().cloned(),
+                    trust_file: model
+                        .config_paths
+                        .code_mode_trust_file()
+                        .map(Path::to_path_buf),
+                };
+                if let Err(e) = assistant.start(AssistantMode::Code, launch, Some(code)) {
+                    let _ = update(model, Msg::CodeFinished(Err(e)));
                 }
             }
             Effect::AssistantCancel => assistant.cancel(),
             Effect::AssistantClear => {
-                assistant.clear(&workspace.store, model.session_id);
+                assistant.ask.clear(&workspace.store, model.session_id);
+            }
+            Effect::CodeClear => {
+                assistant.code.clear(&workspace.store, model.session_id);
+            }
+            Effect::CheckCodeMode => {
+                // Decided from what was read of the disk off this thread; while it is still
+                // being read, the answer decides when it comes.
+                crate::code_mode_view::keep_disk(model);
+                if let Some(msg) = crate::code_mode_view::check_now(model) {
+                    let more = update(model, msg);
+                    let flow = execute_effects(
+                        more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+                    )?;
+                    if !matches!(flow, Flow::Continue) {
+                        return Ok(flow);
+                    }
+                }
+            }
+            Effect::TrustWorktree { workdir } => {
+                let Some(file) = model
+                    .config_paths
+                    .code_mode_trust_file()
+                    .map(Path::to_path_buf)
+                else {
+                    model.status_message = Some(
+                        "There is no state directory to keep the trust in, so Code Mode stays off."
+                            .to_string(),
+                    );
+                    continue;
+                };
+                // Recorded on a thread of its own, which reads the facts again; the answer
+                // starts Code Mode ([`Msg::CodeModeDiskAnswered`]).
+                model
+                    .code_disk
+                    .trust(&workdir, &file, chrono::Utc::now(), || {});
+                model.code_wanted = true;
+            }
+            Effect::LeaveCodeMode => assistant.leave_code_mode(),
+            Effect::RespondPermission { id, decision } => {
+                if !assistant.respond_permission(id, decision) {
+                    model.status_message =
+                        Some("That request is no longer waiting for an answer.".to_string());
+                }
             }
             Effect::AcceptProposal { id } => {
                 match workspace.store.accept_comment_proposal(id) {

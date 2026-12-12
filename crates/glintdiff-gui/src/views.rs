@@ -70,6 +70,8 @@ pub fn render_app(
     s.main_view_begins();
     // What is built from here on is of the repository that is open now.
     s.repository_drawn();
+    // The permission card of Code Mode counts from the first frame that shows it.
+    s.permission_card_built.set(None);
 
     let mut root = col()
         .key("glintdiff-root")
@@ -173,6 +175,7 @@ pub fn render_app(
     crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
     mount_open_pull_request(s, theme, kit, &mut overlays);
     crate::review_queue_ui::mount_snooze_question(s, theme, kit, &mut overlays);
+    crate::code_mode_ui::mount_trust_dialog(s, theme, kit, &mut overlays);
     mount_def_picker(s, theme, kit, &mut overlays);
     mount_peek_modal(s, theme, kit, &mut overlays);
     mount_theme_picker(s, theme, kit, system_dark, &mut overlays);
@@ -189,6 +192,17 @@ pub fn render_app(
     crate::worktree_ui::mount(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
+    // A dialog over the permission card hides it; the start page and the Review Queue page do
+    // too, and so does a window that is off screen or does not have the keyboard.
+    crate::code_mode_ui::card_built(
+        s,
+        overlays.is_empty()
+            && !s.start_page_open
+            && !s.queue.page.open
+            && s.window_visible
+            && s.window_focused,
+        std::time::Instant::now(),
+    );
     // A link's preview card floats over whatever the link is in.
     crate::link_card_ui::mount_link_card(s, theme, kit, &mut overlays);
 
@@ -3662,12 +3676,21 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         tab_row = tab_row.child(tab_btn(inspector_tab_key(*tab), tab.label(), *tab));
     }
 
+    // Code Mode sets its tab apart with an amber edge.
+    let code = s.code_mode() && s.inspector_tab == InspectorTab::Assistant;
     let pane = col()
         .key(SIDE_PANEL_KEY)
         .w(s.inspector_width)
         .h_full()
         .fill(theme.panel)
-        .border_sides([0.0, 0.0, 0.0, 1.0], theme.border)
+        .border_sides(
+            if code {
+                [2.0, 2.0, 2.0, 2.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            },
+            if code { theme.warn } else { theme.border },
+        )
         .child(tab_row)
         .child(if s.inspector_tab == InspectorTab::AstSymbols {
             render_symbols_tab(s, theme, kit)

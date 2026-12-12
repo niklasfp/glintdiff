@@ -5740,7 +5740,7 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
         assert!(!s.ask_assistant("hi"));
     });
     assert!(rt.state.assistant.entries.is_empty());
-    assert!(!rt.state.assistant_runner.is_busy());
+    assert!(rt.state.assistant_runners.busy_mode().is_none());
     assert!(
         rt.state
             .status_message
@@ -28000,4 +28000,961 @@ fn gui_escape_closes_the_commit_inspector_before_leaving_the_browsed_ref() {
         !rt.state.is_read_only_browse(),
         "the second Esc leaves the ref"
     );
+}
+
+/// A window on the fixture in Repo View with Code Mode allowed and opencode as the agent, and
+/// the trust kept under a scratch home.
+fn code_mode_state(fx: &Fixture, home: &std::path::Path) -> AppState {
+    use glintdiff_core::config::AssistantBackend;
+    use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
+    let paths = ConfigPaths::from_env(&PathEnv {
+        platform: Platform::Unix,
+        home: Some(home.to_path_buf()),
+        ..PathEnv::default()
+    });
+    let mut state = AppState::from_config_at(fx.config.clone(), &paths, false);
+    state.app_config.assistant.backend = AssistantBackend::Acp;
+    state.app_config.assistant.acp.command = "opencode acp".to_string();
+    state.app_config.assistant.allow_code_mode = true;
+    state.inspector_open = true;
+    state.inspector_tab = InspectorTab::Assistant;
+    state
+}
+
+fn edit_request(id: u64, session_eligible: bool) -> glintdiff_core::assistant::AssistantEvent {
+    use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
+    glintdiff_core::assistant::AssistantEvent::PermissionRequested(PermissionPrompt {
+        id,
+        tool_call_id: format!("call-{id}"),
+        kind: PermissionKind::Edit,
+        title: "Edit src/pricing.rs".to_string(),
+        targets: vec!["src/pricing.rs".to_string()],
+        session_eligible,
+    })
+}
+
+fn focused_element(rt: &Runtime<AppState>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.focused && !e.exiting)
+        .and_then(|e| e.key)
+}
+
+#[test]
+fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trusted() {
+    use crate::code_mode_ui::{
+        CODE_MODE_BADGE_KEY, CODE_MODE_CODE_KEY, CODE_TRUST_KEY, READ_ONLY_BADGE_KEY,
+    };
+    use glintdiff_core::assistant::code_mode::CodeModeRefusal;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+
+    // Off by default: no toggle, no badge, and `ga` says why.
+    let mut off = code_mode_state(&fx, home.path());
+    off.app_config.assistant.allow_code_mode = false;
+    off.switch_workspace_view(WorkspaceView::Repo, None);
+    off.inspector_tab = InspectorTab::Assistant;
+    let mut rt = polled_window(off);
+    assert!(rt.find(CODE_MODE_CODE_KEY).is_none());
+    assert!(rt.find(READ_ONLY_BADGE_KEY).is_none());
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    assert!(!rt.state.code_mode());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(CodeModeRefusal::NotAllowed.sentence())
+    );
+
+    // Review View: the `Read-only` badge, and the toggle refuses.
+    let mut rt = polled_window(code_mode_state(&fx, home.path()));
+    assert!(rt.find(READ_ONLY_BADGE_KEY).is_some());
+    assert!(rt.find(CODE_MODE_CODE_KEY).is_none());
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    assert!(!rt.state.code_mode());
+    assert!(rt.state.code_trust.is_none());
+
+    // Repo View: the first use asks whether to trust the worktree. `Esc` keeps Code Mode off
+    // and records nothing.
+    rt.update(|s, tx| {
+        s.switch_workspace_view(WorkspaceView::Repo, Some(tx));
+        s.inspector_tab = InspectorTab::Assistant;
+    });
+    frames(&mut rt);
+    assert!(rt.find(CODE_MODE_CODE_KEY).is_some());
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
+    assert!(drawn_text(&rt).contains("AGENTS.md"), "{}", drawn_text(&rt));
+    assert_eq!(focused_element(&rt).as_deref(), Some(CODE_TRUST_KEY));
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(rt.find(CODE_TRUST_KEY).is_none());
+    assert!(!rt.state.code_mode());
+    let trust_file = rt
+        .state
+        .config_paths
+        .code_mode_trust_file()
+        .unwrap()
+        .to_path_buf();
+    assert!(!trust_file.exists());
+
+    // `Enter` trusts it, in the scratch state directory, and Code Mode starts.
+    click(&mut rt, CODE_MODE_CODE_KEY);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
+    window_key(&mut rt, Key::Enter, plain());
+    assert!(rt.state.code_mode());
+    assert!(trust_file.starts_with(home.path()));
+    assert!(trust_file.exists());
+    assert!(rt.find(CODE_MODE_BADGE_KEY).is_some());
+
+    // Back to Ask, and in again without a question: the worktree is trusted now.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    frames(&mut rt);
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    assert!(!rt.state.code_mode());
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    assert!(rt.state.code_mode());
+    assert!(rt.find(CODE_TRUST_KEY).is_none());
+
+    // Leaving Repo View leaves Code Mode.
+    rt.update(|s, tx| s.switch_workspace_view(WorkspaceView::Review, Some(tx)));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.code_mode());
+}
+
+#[test]
+fn a_permission_card_is_not_seen_while_the_window_is_off_screen_or_without_the_keyboard() {
+    use crate::code_mode_ui::PERMISSION_CARD_KEY;
+    use glintdiff_core::assistant::RunnerUpdate;
+    use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
+    use std::time::Instant;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Rename the function.");
+    state.inspector_tab = InspectorTab::Assistant;
+    // The window's hooks, as `main` gives them.
+    let mut rt = rune::App::new(crate::app_spec(|| unreachable!("the state is given")))
+        .init(move || state)
+        .on_visibility(crate::code_mode_ui::window_visibility)
+        .on_focus(crate::code_mode_ui::window_focus)
+        .headless_runtime((1320.0, 820.0), Env::new(true, 2.0));
+    frames(&mut rt);
+    rt.window_focus(true);
+    rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(1, true))));
+    frames(&mut rt);
+    assert!(rt.find(PERMISSION_CARD_KEY).is_some());
+    assert!(
+        rt.state
+            .permission_arming
+            .get()
+            .armed(1, Instant::now() + PERMISSION_ARMING)
+    );
+
+    type Away = fn(&mut Runtime<AppState>, bool);
+    let ways: [(&str, Away); 2] = [
+        ("off screen", |rt, back| rt.set_live_visible(back)),
+        ("without the keyboard", |rt, back| rt.window_focus(back)),
+    ];
+    for (how, away) in ways {
+        // Gone: it does not count, also over the frames the window may still build.
+        away(&mut rt, false);
+        assert_eq!(
+            rt.state.permission_arming.get(),
+            PermissionArming::default(),
+            "{how}"
+        );
+        frames(&mut rt);
+        assert_eq!(
+            rt.state.permission_arming.get(),
+            PermissionArming::default(),
+            "{how}"
+        );
+        // Back: it counts from then.
+        let before = Instant::now();
+        away(&mut rt, true);
+        frames(&mut rt);
+        let arming = rt.state.permission_arming.get();
+        assert!(!arming.armed(1, before), "{how}");
+        assert!(arming.armed(1, Instant::now() + PERMISSION_ARMING), "{how}");
+    }
+}
+
+#[test]
+fn a_permission_card_key_right_after_the_window_comes_back_answers_nothing() {
+    use crate::code_mode_ui::PERMISSION_CARD_KEY;
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, PermissionDecision,
+    };
+    use glintdiff_core::assistant::{ChatEntry, RunnerUpdate};
+    use std::time::Instant;
+
+    let decision_of = |s: &AppState| {
+        s.code_assistant
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ChatEntry::Permission { prompt, decision } if prompt.id == 1 => Some(*decision),
+                _ => None,
+            })
+    };
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Rename the function.");
+    state.inspector_tab = InspectorTab::Assistant;
+    // The window's hooks and keys, as `main` gives them.
+    let mut rt = rune::App::new(crate::app_spec(|| unreachable!("the state is given")))
+        .init(move || state)
+        .on_visibility(crate::code_mode_ui::window_visibility)
+        .on_focus(crate::code_mode_ui::window_focus)
+        .headless_runtime((1320.0, 820.0), Env::new(true, 2.0));
+    rt.on_key = Some(handle_key);
+    frames(&mut rt);
+    rt.window_focus(true);
+    rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(1, true))));
+    rt.update(|s, tx| {
+        s.focus_pane(FocusPane::Inspector, tx);
+        s.pending_focus = Some(PERMISSION_CARD_KEY);
+    });
+    frames(&mut rt);
+    assert_eq!(focused_element(&rt).as_deref(), Some(PERMISSION_CARD_KEY));
+    let armed = |rt: &mut Runtime<AppState>| {
+        rt.update(|s, _| {
+            s.permission_arming.set(PermissionArming::shown_since(
+                1,
+                Instant::now() - PERMISSION_ARMING,
+            ))
+        })
+    };
+
+    // Away and back: the card counts again from the first frame after, so a key on those
+    // frames is held back.
+    type Report = fn(&mut Runtime<AppState>, bool);
+    let reports: [(&str, Report); 2] = [
+        ("the keyboard", |rt, on| rt.window_focus(on)),
+        ("on screen", |rt, on| rt.set_live_visible(on)),
+    ];
+    for (how, report) in reports {
+        armed(&mut rt);
+        report(&mut rt, false);
+        report(&mut rt, true);
+        window_key(&mut rt, Key::Text("y".into()), plain());
+        assert_eq!(decision_of(&rt.state), Some(None), "{how}");
+    }
+    // Once it has shown for the moment, the key answers.
+    armed(&mut rt);
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert_eq!(
+        decision_of(&rt.state),
+        Some(Some(PermissionDecision::AllowOnce))
+    );
+}
+
+#[test]
+fn a_permission_card_counts_from_when_it_is_seen_and_a_held_key_answers_nothing() {
+    use crate::code_mode_ui::PERMISSION_CARD_KEY;
+    use glintdiff_core::assistant::ChatEntry;
+    use glintdiff_core::assistant::RunnerUpdate;
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, PermissionDecision,
+    };
+    use std::time::Instant;
+
+    let decision_of = |s: &AppState| {
+        s.code_assistant
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ChatEntry::Permission { prompt, decision } if prompt.id == 1 => Some(*decision),
+                _ => None,
+            })
+    };
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Rename the function.");
+    state.inspector_tab = InspectorTab::AstSymbols;
+    let mut rt = polled_window(state);
+
+    // The request arrives while another tab shows: its card is not seen and does not count.
+    rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(1, true))));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none());
+    assert_eq!(
+        rt.state.permission_arming.get(),
+        PermissionArming::default()
+    );
+    // It counts from the frame that shows it.
+    let before = Instant::now();
+    rt.update(|s, _| s.inspector_tab = InspectorTab::Assistant);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find(PERMISSION_CARD_KEY).is_some());
+    let arming = rt.state.permission_arming.get();
+    assert!(!arming.armed(1, before));
+    assert!(arming.armed(1, Instant::now() + PERMISSION_ARMING));
+    // Covered by a dialog, it counts again from when it is seen.
+    rt.update(|s, _| s.about_open = true);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.state.permission_arming.get(),
+        PermissionArming::default()
+    );
+    rt.update(|s, _| s.about_open = false);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // A held key's repeat answers nothing; a press does.
+    rt.update(|s, tx| {
+        s.permission_arming.set(PermissionArming::shown_since(
+            1,
+            Instant::now() - PERMISSION_ARMING,
+        ));
+        s.focus_pane(FocusPane::Inspector, tx);
+        s.pending_focus = Some(PERMISSION_CARD_KEY);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(focused_element(&rt).as_deref(), Some(PERMISSION_CARD_KEY));
+    rt.repeat_key(KeyEvent {
+        key: Key::Text("y".into()),
+        mods: plain(),
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(decision_of(&rt.state), Some(None));
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert_eq!(
+        decision_of(&rt.state),
+        Some(Some(PermissionDecision::AllowOnce))
+    );
+}
+
+#[test]
+fn opening_a_file_the_agent_asks_about_is_allowed_once_or_rejected() {
+    use crate::code_mode_ui::{
+        PERMISSION_ALLOW_EDITS_KEY, PERMISSION_ALLOW_ONCE_KEY, PERMISSION_CARD_KEY,
+        PERMISSION_REJECT_KEY,
+    };
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, PermissionKind, PermissionPrompt,
+    };
+    use glintdiff_core::assistant::{AssistantEvent, RunnerUpdate};
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Look around.");
+    let mut rt = polled_window(state);
+    let request = AssistantEvent::PermissionRequested(PermissionPrompt {
+        id: 1,
+        tool_call_id: "call-1".to_string(),
+        kind: PermissionKind::Read,
+        title: "read".to_string(),
+        targets: vec![".env.local".to_string()],
+        session_eligible: false,
+    });
+    rt.update(|s, tx| {
+        s.apply_code_update(RunnerUpdate::Event(request));
+        s.focus_pane(FocusPane::Inspector, tx);
+        s.pending_focus = Some(PERMISSION_CARD_KEY);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    // The card names the file, and offers nothing for the session.
+    let text = drawn_text(&rt);
+    assert!(text.contains("The agent asks: Read"), "{text}");
+    assert!(text.contains(".env.local"), "{text}");
+    assert!(rt.find(PERMISSION_ALLOW_ONCE_KEY).is_some());
+    assert!(rt.find(PERMISSION_REJECT_KEY).is_some());
+    assert!(rt.find(PERMISSION_ALLOW_EDITS_KEY).is_none());
+
+    // `Y` does not answer it; `y` does.
+    rt.update(|s, _| {
+        s.permission_arming.set(PermissionArming::shown_since(
+            1,
+            std::time::Instant::now() - PERMISSION_ARMING,
+        ));
+    });
+    window_key(&mut rt, Key::Text("Y".into()), plain());
+    assert!(rt.state.code_assistant.waiting_permission().is_some());
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert!(rt.state.code_assistant.waiting_permission().is_none());
+}
+
+#[test]
+fn a_permission_request_leaves_the_keyboard_where_it_is_and_is_answered_by_key_and_button() {
+    use crate::code_mode_ui::{
+        PERMISSION_ALLOW_EDITS_KEY, PERMISSION_CARD_KEY, PERMISSION_REJECT_KEY,
+    };
+    use glintdiff_core::assistant::ChatEntry;
+    use glintdiff_core::assistant::RunnerUpdate;
+    use glintdiff_core::assistant::code_mode::{
+        PERMISSION_ARMING, PermissionArming, PermissionDecision, TOO_SOON_MESSAGE,
+    };
+
+    let decision_of = |s: &AppState, id: u64| {
+        s.code_assistant
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ChatEntry::Permission { prompt, decision } if prompt.id == id => Some(*decision),
+                _ => None,
+            })
+    };
+    // The card has shown long enough for its keys to count.
+    let armed = |s: &mut AppState, id: u64| {
+        s.permission_arming.set(PermissionArming::shown_since(
+            id,
+            std::time::Instant::now() - PERMISSION_ARMING,
+        ));
+    };
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state
+        .code_assistant
+        .begin_turn("Return an error instead of saturating.");
+    let mut rt = polled_window(state);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    // The reviewer is typing in the question box when the request arrives.
+    rt.update(|s, _| s.pending_focus = Some(crate::ASSISTANT_INPUT_KEY));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(focused_element(&rt).as_deref(), Some("input"));
+    rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(1, true))));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    // The card shows above the box, which keeps the keyboard: what is typed stays text, the
+    // session allowance's `Y` included, and nothing is answered.
+    assert!(rt.find(PERMISSION_CARD_KEY).is_some());
+    assert!(rt.find(crate::ASSISTANT_INPUT_KEY).is_some());
+    assert_eq!(focused_element(&rt).as_deref(), Some("input"));
+    rt.update(|s, _| armed(s, 1));
+    window_key(&mut rt, Key::Text("Y".into()), shift());
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    window_key(&mut rt, Key::Text("n".into()), plain());
+    assert_eq!(decision_of(&rt.state, 1), Some(None));
+    assert_eq!(rt.state.assistant_input.text, "Yyn");
+    assert_eq!(focused_element(&rt).as_deref(), Some("input"));
+
+    // Given the keyboard, the card answers with its keys, but not just as it appears.
+    rt.update(|s, _| {
+        s.permission_arming
+            .set(PermissionArming::shown_since(1, std::time::Instant::now()));
+        s.pending_focus = Some(PERMISSION_CARD_KEY);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(focused_element(&rt).as_deref(), Some(PERMISSION_CARD_KEY));
+    window_key(&mut rt, Key::Text("Y".into()), shift());
+    assert_eq!(decision_of(&rt.state, 1), Some(None));
+    assert_eq!(rt.state.status_message.as_deref(), Some(TOO_SOON_MESSAGE));
+    rt.update(|s, _| armed(s, 1));
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert_eq!(
+        decision_of(&rt.state, 1),
+        Some(Some(PermissionDecision::AllowOnce))
+    );
+    assert_eq!(rt.state.assistant_input.text, "Yyn");
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none());
+
+    // The next is rejected with its button, at once: a press is never held back.
+    rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(2, true))));
+    // Once the card has settled above the box.
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, PERMISSION_REJECT_KEY);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        decision_of(&rt.state, 2),
+        Some(Some(PermissionDecision::Reject))
+    );
+
+    // A call that may not be allowed for the session has no such button, and `Y` keeps it
+    // waiting.
+    rt.update(|s, _| s.apply_code_update(RunnerUpdate::Event(edit_request(3, false))));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| armed(s, 3));
+    assert!(rt.find(PERMISSION_ALLOW_EDITS_KEY).is_none());
+    rt.update(|s, _| s.pending_focus = Some(PERMISSION_CARD_KEY));
+    rt.frame(1.0 / 60.0);
+    window_key(&mut rt, Key::Text("Y".into()), shift());
+    assert_eq!(decision_of(&rt.state, 3), Some(None));
+
+    // With the keyboard in another pane, `y` keeps its meaning there and answers nothing.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    rt.frame(1.0 / 60.0);
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert_eq!(decision_of(&rt.state, 3), Some(None));
+    // `n` in the side panel, with nothing in it focused, rejects it.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    rt.frame(1.0 / 60.0);
+    window_key(&mut rt, Key::Text("n".into()), plain());
+    assert_eq!(
+        decision_of(&rt.state, 3),
+        Some(Some(PermissionDecision::Reject))
+    );
+}
+
+#[test]
+fn code_mode_reads_the_worktree_off_the_ui_thread_and_the_toggle_says_so() {
+    use crate::code_mode_ui::{CODE_MODE_CHECKING_KEY, CODE_MODE_CODE_KEY, CODE_TRUST_KEY};
+    use glintdiff_core::assistant::code_mode::CHECKING_WORKTREE;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.inspector_tab = InspectorTab::Assistant;
+    // The window: nothing waits for an answer.
+    let mut state = state.load_in_background();
+    let workdir = state.workspace.as_ref().unwrap().context.workdir.clone();
+    // Repo View starts the look on a thread of its own; until its answer is taken (no poll
+    // runs yet), the toggle says it checks.
+    let trust_file = state
+        .config_paths
+        .code_mode_trust_file()
+        .map(std::path::Path::to_path_buf);
+    state
+        .code_disk
+        .keep(Some(&workdir), trust_file.as_deref(), || {});
+    let mut rt = window_runtime(state);
+    frames(&mut rt);
+    assert!(
+        drawn_text(&rt).contains(CHECKING_WORKTREE),
+        "{}",
+        drawn_text(&rt)
+    );
+    assert!(rt.find(CODE_MODE_CHECKING_KEY).is_some());
+    // Asked for meanwhile, Code Mode waits for the answer and says why.
+    click(&mut rt, CODE_MODE_CODE_KEY);
+    frames(&mut rt);
+    assert!(rt.state.code_wanted);
+    assert_eq!(rt.state.status_message.as_deref(), Some(CHECKING_WORKTREE));
+    assert!(rt.find(CODE_TRUST_KEY).is_none());
+    // The poll takes the answer when it is there.
+    rt.poll = Some(crate::poll_state);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rt.find(CODE_TRUST_KEY).is_none() && std::time::Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The answer arrived off the UI thread: the scratch state trusts nothing, so the trust
+    // question opens, and the toggle no longer says it checks.
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
+    assert!(rt.find(CODE_MODE_CHECKING_KEY).is_none());
+    assert_ne!(rt.state.status_message.as_deref(), Some(CHECKING_WORKTREE));
+    // Leaving Repo View forgets what was read.
+    window_key(&mut rt, Key::Escape, plain());
+    rt.update(|s, tx| s.switch_workspace_view(WorkspaceView::Review, Some(tx)));
+    frames(&mut rt);
+    assert_eq!(rt.state.code_disk.facts(&workdir), None);
+}
+
+#[test]
+fn the_files_modified_chip_opens_what_the_agent_changed_in_review_view() {
+    use crate::code_mode_ui::FILES_CHIP_KEY;
+    use glintdiff_core::assistant::{AssistantEvent, RunnerUpdate, TurnSummary};
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Add a test.");
+    state.apply_code_update(RunnerUpdate::Event(AssistantEvent::FilesModified(2)));
+    state.apply_code_update(RunnerUpdate::Finished(Ok(TurnSummary {
+        files_modified: Some(2),
+        ..TurnSummary::default()
+    })));
+    let mut rt = polled_window(state);
+    assert!(drawn_text(&rt).contains("2 files modified · Review changes →"));
+    click(&mut rt, FILES_CHIP_KEY);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert!(!rt.state.code_mode());
+    assert_eq!(
+        rt.state.config.target,
+        glintdiff_core::git::DiffTarget::UncommittedOnly
+    );
+}
+
+#[test]
+fn a_code_mode_turn_refused_for_an_old_opencode_says_why() {
+    use glintdiff_core::assistant::{AssistantError, RunnerUpdate};
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.inspector_tab = InspectorTab::Assistant;
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Add a test.");
+    // As the launch refuses an opencode that reports a version before 2.0.30, in Ask's words.
+    let sentence = "`opencode acp` started opencode. This is opencode 1.18.31, so no session was \
+                    started and the question was not sent. GlintDiff needs opencode 2.0.30 or \
+                    later. Update opencode, then try again.";
+    state.apply_code_update(RunnerUpdate::Finished(Err(AssistantError::Agent(
+        sentence.to_string(),
+    ))));
+    assert!(!state.code_assistant.busy);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(format!("Code Mode: {sentence}").as_str())
+    );
+    let rt = polled_window(state);
+    assert!(drawn_text(&rt).contains(sentence), "{}", drawn_text(&rt));
+}
+
+#[test]
+fn ga_switches_the_assistants_mode_also_from_the_commits_list() {
+    use crate::code_mode_ui::CODE_TRUST_KEY;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.inspector_tab = InspectorTab::Assistant;
+    state.toggle_history_subview();
+    assert!(state.history_is_commits());
+    let mut rt = polled_window(state);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    frames(&mut rt);
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    // The first use in a worktree asks whether to trust it; the list's scope is as it was.
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
+    assert!(rt.state.history_is_commits());
+    assert!(!rt.state.pending_g);
+}
+
+#[test]
+fn switching_to_or_comparing_another_worktree_leaves_code_mode() {
+    let fx = create_worktree_fixture();
+    let linked = std::fs::canonicalize(fx._dir.path().join("linked")).unwrap();
+    for compare in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let mut state = code_mode_state(&fx, home.path());
+        state.switch_workspace_view(WorkspaceView::Repo, None);
+        state.enter_code_mode();
+        assert!(state.code_mode());
+        let mut rt = window_runtime(state);
+        settle(&mut rt);
+        rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        frames(&mut rt);
+        window_key(&mut rt, Key::Text("g".into()), plain());
+        window_key(&mut rt, Key::Text("w".into()), plain());
+        window_key(&mut rt, Key::Text("j".into()), plain());
+        if compare {
+            window_key(&mut rt, Key::Text("c".into()), plain());
+        } else {
+            window_key(&mut rt, Key::Enter, plain());
+        }
+        settle(&mut rt);
+        assert!(!rt.state.code_mode(), "compare: {compare}");
+        if !compare {
+            let workdir = rt
+                .state
+                .workspace
+                .as_ref()
+                .map(|ws| ws.git.workdir().to_path_buf())
+                .expect("a repository is open");
+            assert_eq!(std::fs::canonicalize(&workdir).unwrap(), linked);
+        } else {
+            assert!(matches!(
+                rt.state.config.target,
+                glintdiff_core::git::DiffTarget::Range { .. }
+            ));
+        }
+    }
+}
+
+/// Code Mode on in Repo View with the `Branches` list, the sample refs, and the agent's
+/// request 1 waiting in the `AI` tab.
+fn code_mode_over_branches(fx: &Fixture, home: &std::path::Path) -> AppState {
+    use glintdiff_core::assistant::RunnerUpdate;
+
+    let mut state = code_mode_state(fx, home);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.worktrees = glintdiff_core::refs::sample_worktrees();
+    state.branches = crate::branches_ui::sample_ui();
+    state.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
+    state.branch_rows_changed();
+    state.focus = FocusPane::Files;
+    state.enter_code_mode();
+    state.code_assistant.begin_turn("Return an error instead.");
+    state.apply_code_update(RunnerUpdate::Event(edit_request(1, true)));
+    assert!(state.code_mode());
+    state
+}
+
+/// Whether request 1 of [`code_mode_over_branches`] still waits for the reviewer.
+fn request_waits(s: &AppState) -> bool {
+    s.code_assistant.waiting_permission().map(|p| p.id) == Some(1)
+}
+
+#[test]
+fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back() {
+    use crate::code_mode_ui::{CODE_TRUST_KEY, PERMISSION_CARD_KEY};
+    use glintdiff_core::assistant::code_mode::CodeModeRefusal;
+
+    let ga = |rt: &mut Runtime<AppState>| {
+        window_key(rt, Key::Text("g".into()), plain());
+        window_key(rt, Key::Text("a".into()), plain());
+    };
+    for name in ["feat/repo-view", "origin/feat/repo-view", "v1.0.0"] {
+        let fx = create_fixture();
+        let home = tempfile::tempdir().unwrap();
+        let mut state = code_mode_over_branches(&fx, home.path());
+        select_branch(&mut state, name);
+        let mut rt = polled_window(state);
+        rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+        frames(&mut rt);
+        assert!(rt.find(PERMISSION_CARD_KEY).is_some(), "{name}");
+        // Called by itself, with no frame after it: the mode is left before anything shows.
+        rt.update(|s, _| {
+            s.branch_activate();
+            assert!(!s.code_mode());
+        });
+        frames(&mut rt);
+        assert!(rt.state.is_read_only_browse(), "{name}");
+        assert!(rt.find(PERMISSION_CARD_KEY).is_none(), "{name}");
+        ga(&mut rt);
+        assert!(!rt.state.code_mode());
+        assert!(rt.find(CODE_TRUST_KEY).is_none());
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some(CodeModeRefusal::BrowsingRevision.sentence())
+        );
+        // A question is refused where it is sent, too.
+        rt.update(|s, _| {
+            s.assistant_mode = glintdiff_core::assistant::code_mode::AssistantMode::Code;
+            assert!(!s.ask_code("Rename it."));
+            s.assistant_mode = glintdiff_core::assistant::code_mode::AssistantMode::ReviewReadOnly;
+        });
+
+        // Review View and back: the ref is remembered, and refuses it again.
+        for _ in 0..2 {
+            window_key(&mut rt, Key::Text("\\".into()), plain());
+            frames(&mut rt);
+        }
+        assert!(rt.state.is_read_only_browse(), "{name}");
+        rt.update(|s, _| s.status_message = None);
+        ga(&mut rt);
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some(CodeModeRefusal::BrowsingRevision.sentence())
+        );
+
+        // Back on the working tree it stays off until it is asked for again.
+        rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+        window_key(&mut rt, Key::Escape, plain());
+        frames(&mut rt);
+        assert!(!rt.state.is_read_only_browse(), "{name}");
+        assert!(!rt.state.code_mode(), "{name}");
+        ga(&mut rt);
+        frames(&mut rt);
+        assert!(rt.find(CODE_TRUST_KEY).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn code_mode_does_not_stay_on_over_a_ref_whatever_browses_it() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = polled_window(code_mode_over_branches(&fx, home.path()));
+    frames(&mut rt);
+    assert!(rt.state.code_mode());
+    rt.state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(
+        "0".repeat(40),
+        "v1.0.0",
+    ));
+    frames(&mut rt);
+    assert!(!rt.state.code_mode());
+}
+
+#[test]
+fn comparing_a_ref_leaves_code_mode() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_over_branches(&fx, home.path());
+    select_branch(&mut state, "feat/repo-view");
+    let mut rt = polled_window(state);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    frames(&mut rt);
+    rt.update(|s, _| {
+        s.branch_compare();
+        assert!(!s.code_mode());
+    });
+    frames(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert!(!rt.state.code_mode());
+}
+
+#[test]
+fn going_home_and_opening_a_pull_request_leave_code_mode() {
+    use crate::code_mode_ui::PERMISSION_CARD_KEY;
+    use glintdiff_core::pull_request::{OpenedPullRequest, PullRequestKey};
+
+    let fx = create_fixture();
+    // Home covers Repo View.
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = polled_window(code_mode_over_branches(&fx, home.path()));
+    frames(&mut rt);
+    rt.update(|s, _| {
+        s.toggle_start_page();
+        assert!(!s.code_mode());
+        s.toggle_start_page();
+    });
+    frames(&mut rt);
+    assert!(!rt.state.code_mode(), "coming back does not turn it on");
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none());
+
+    // The Review Queue page only covers it: the card's keys count from when it is seen again.
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_over_branches(&fx, home.path());
+    state.app_config.review_queue.enabled = true;
+    let mut rt = polled_window(state);
+    frames(&mut rt);
+    let armed = |s: &AppState| {
+        s.permission_arming.get().armed(
+            1,
+            std::time::Instant::now() + glintdiff_core::assistant::code_mode::PERMISSION_ARMING * 2,
+        )
+    };
+    assert!(armed(&rt.state));
+    rt.update(|s, _| s.queue.page.open = true);
+    frames(&mut rt);
+    assert!(rt.state.code_mode());
+    assert!(!armed(&rt.state), "a card that is covered is not seen");
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert!(request_waits(&rt.state));
+
+    // A pull request opened from the page leaves it, before its review shows.
+    let key = PullRequestKey::new("origin", 7).unwrap();
+    rt.update(|s, _| {
+        s.finish_open_pull_request(Ok(OpenedPullRequest {
+            key: key.clone(),
+            target: key.target(),
+            pull_request: Default::default(),
+            head_oid: "0".repeat(40),
+            head_in_fork: false,
+            notices: Vec::new(),
+        }));
+        assert!(!s.code_mode());
+    });
+}
+
+#[test]
+fn code_modes_keys_work_next_to_the_branches_list_and_the_commit_inspector() {
+    use crate::code_mode_ui::PERMISSION_CARD_KEY;
+    use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_over_branches(&fx, home.path());
+    select_branch(&mut state, "feat/repo-view");
+    let detail = state
+        .workspace
+        .as_ref()
+        .and_then(|ws| {
+            let oid = ws.context.head_oid.as_deref()?;
+            ws.commit_detail(oid, &state.external.links).ok()
+        })
+        .expect("a commit");
+    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
+    let mut rt = polled_window(state);
+    frames(&mut rt);
+    rt.update(|s, _| {
+        s.permission_arming.set(PermissionArming::shown_since(
+            1,
+            std::time::Instant::now() - PERMISSION_ARMING,
+        ));
+    });
+
+    // In the list and in the main pane the card's keys answer nothing, nor does a filter's text.
+    for pane in [FocusPane::Files, FocusPane::Diff] {
+        rt.update(|s, tx| s.focus_pane(pane, tx));
+        rt.frame(1.0 / 60.0);
+        for key in ["y", "n"] {
+            window_key(&mut rt, Key::Text(key.into()), plain());
+        }
+        window_key(&mut rt, Key::Text("Y".into()), shift());
+        assert!(request_waits(&rt.state), "{pane:?}");
+    }
+    rt.update(|s, tx| {
+        s.focus_pane(FocusPane::Files, tx);
+        s.focus_branch_filter(tx);
+    });
+    frames(&mut rt);
+    for key in ["g", "a", "n"] {
+        window_key(&mut rt, Key::Text(key.into()), plain());
+    }
+    assert!(rt.state.code_mode() && request_waits(&rt.state));
+    window_key(&mut rt, Key::Escape, plain());
+    assert_eq!(rt.state.branches.filter_applied, "gan");
+    assert!(rt.state.history.inspector.is_some());
+
+    // From the side panel `Esc` is neither the inspector's nor the list's, and `y` answers.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    frames(&mut rt);
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(rt.state.history.inspector.is_some());
+    assert!(rt.state.code_mode());
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    rt.update(|s, _| {
+        s.permission_arming.set(PermissionArming::shown_since(
+            1,
+            std::time::Instant::now() - PERMISSION_ARMING,
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+    window_key(&mut rt, Key::Text("n".into()), plain());
+    frames(&mut rt);
+    assert!(!request_waits(&rt.state));
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none());
+
+    // From the main pane `Esc` closes the commit, and `ga` in the list leaves Code Mode.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(rt.state.history.inspector.is_none());
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    assert!(!rt.state.code_mode());
 }

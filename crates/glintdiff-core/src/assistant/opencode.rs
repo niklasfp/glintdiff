@@ -11,8 +11,10 @@
 //!
 //! Hence the session runs in an agent of GlintDiff's own ([`OwnedAgent`]): defined only in
 //! GlintDiff's inline configuration, under a name made new for every launch, so no other
-//! configuration can have rules for it. Its block starts with `"*": "deny"` and holds no rule
-//! that asks, so no permission request arises that anything (a client, a plugin) could answer.
+//! configuration can have rules for it. Its block starts with `"*": "deny"`. In Ask it holds no
+//! rule that asks, so no permission request arises that anything (a client, a plugin) could
+//! answer; in Code Mode the rules for edits, commands and fetches ask, and the reviewer answers
+//! in GlintDiff.
 //! GlintDiff's MCP server is handed over under a name made new for every launch as well
 //! ([`OwnedAgent::server`]), so no server of the reviewer's gives a tool the name of one the
 //! block allows. The caller selects the agent for the session and refuses the question when

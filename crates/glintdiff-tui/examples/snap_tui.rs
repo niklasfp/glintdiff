@@ -133,6 +133,10 @@ const SCENES: &[&str] = &[
     "link-card-offline",
     "repo-view",
     "repo-view-preview",
+    "repo-code-mode",
+    "repo-permission-prompt",
+    "repo-permission-read",
+    "repo-code-mode-trust",
     "worktrees",
     "worktrees-confirm",
     "repo-commits",
@@ -624,6 +628,105 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model.overlay = glintdiff_tui::state::Overlay::TreeFilters;
             }
             model.status_message = None;
+        }
+        "repo-code-mode-trust" => {
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+            model.config.assistant.acp.command = "opencode acp".to_string();
+            model.config.assistant.allow_code_mode = true;
+            model.enter_workspace_view(WorkspaceView::Repo);
+            model.nav_scope = NavScope::AllFiles;
+            model.repo_files = ws.list_repo_files()?;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            model.inspector_tab = glintdiff_core::workspace_view::InspectorTab::Assistant;
+            model.overlay = glintdiff_tui::state::Overlay::CodeModeTrust {
+                workdir: "/work/demo".into(),
+            };
+        }
+        "repo-code-mode" | "repo-permission-prompt" | "repo-permission-read" => {
+            // Code Mode in Repo View's AI tab with a canned turn: nothing is started, no
+            // trust is recorded, and no agent is asked.
+            use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
+            use glintdiff_core::assistant::{AssistantEvent, TurnSummary};
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+            model.config.assistant.acp.command = "opencode acp".to_string();
+            model.config.assistant.allow_code_mode = true;
+            model.enter_workspace_view(WorkspaceView::Repo);
+            model.nav_scope = NavScope::AllFiles;
+            model.repo_files = ws.list_repo_files()?;
+            model.repo_files_loaded = true;
+            model.rebuild_nav_rows();
+            let path = model
+                .entries
+                .iter()
+                .map(|entry| entry.stat.path.clone())
+                .find(|path| path.ends_with(".rs"))
+                .or_else(|| model.repo_files.first().cloned())
+                .unwrap_or_default();
+            if !path.is_empty() {
+                model.load_source_sync(&ws, &path, false)?;
+                model.rebuild_nav_rows();
+            }
+            let _ = update(&mut model, Msg::CodeModeChecked(None));
+            model.focus = glintdiff_tui::FocusPane::Inspector;
+            model
+                .code_assistant
+                .begin_turn("Return an error instead of saturating.");
+            let edit = |id: u64, title: String, targets: Vec<String>| PermissionPrompt {
+                id,
+                tool_call_id: format!("call-{id}"),
+                kind: PermissionKind::Edit,
+                title,
+                targets,
+                session_eligible: true,
+            };
+            // The file an agent asks before opening.
+            let open = PermissionPrompt {
+                kind: PermissionKind::Read,
+                session_eligible: false,
+                ..edit(1, "read".to_string(), vec![".env.local".to_string()])
+            };
+            let mut events = vec![
+                AssistantEvent::ToolCallStarted {
+                    id: "r1".into(),
+                    name: "read".into(),
+                    summary: format!("read {path}"),
+                },
+                AssistantEvent::ToolCallFinished {
+                    id: "r1".into(),
+                    is_error: false,
+                },
+                AssistantEvent::TextDelta(format!(
+                    "I will change `add` in {path} to return a `Result`."
+                )),
+                AssistantEvent::PermissionRequested(if scene == "repo-permission-read" {
+                    open
+                } else {
+                    edit(1, format!("Edit {path}"), vec![path.clone()])
+                }),
+            ];
+            if scene == "repo-code-mode" {
+                events.push(AssistantEvent::PermissionResolved {
+                    id: 1,
+                    decision: glintdiff_core::assistant::code_mode::PermissionDecision::AllowOnce,
+                });
+                events.push(AssistantEvent::TextDelta(
+                    " Done: `add` now returns an error on overflow.".to_string(),
+                ));
+                events.push(AssistantEvent::FilesModified(1));
+            }
+            for event in events {
+                let _ = update(&mut model, Msg::CodeEvent(event));
+            }
+            if scene == "repo-code-mode" {
+                let _ = update(
+                    &mut model,
+                    Msg::CodeFinished(Ok(TurnSummary {
+                        files_modified: Some(1),
+                        ..TurnSummary::default()
+                    })),
+                );
+            }
         }
         "symbols" | "symbols-filter" | "symbols-empty" => {
             // The outline of a whole file in Source view: the first file with enough symbols

@@ -28,7 +28,7 @@ use crate::issues::{IssueId, IssueKind, IssueState, StateCategory, TrackerKind};
 use crate::providers::{IssueInfo, PullRequestInfo};
 use crate::references::IssuePin;
 
-const SCHEMA_VERSION: &str = "5";
+const SCHEMA_VERSION: &str = "6";
 
 /// How long a statement waits for another process that holds the database's write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -687,6 +687,24 @@ impl CommentProposal {
     }
 }
 
+/// Which of the assistant's conversations a message belongs to. Each is a table of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Conversation {
+    /// The read-only assistant (`Ask`): `assistant_messages`.
+    Ask,
+    /// Code Mode: `assistant_code_messages`.
+    Code,
+}
+
+impl Conversation {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Ask => "assistant_messages",
+            Self::Code => "assistant_code_messages",
+        }
+    }
+}
+
 /// One persisted assistant conversation message (`content_json` holds message text and tool
 /// activity, never credentials).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -930,6 +948,7 @@ impl ReviewStore {
         add_discussion_column(&conn)?;
         add_issue_pin_columns(&conn)?;
         copy_issue_cache(&conn)?;
+        add_assistant_code_messages(&conn)?;
 
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -1814,12 +1833,7 @@ impl ReviewStore {
         role: &str,
         content_json: &str,
     ) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO assistant_messages (session_id, role, content_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![session_id, role, content_json, Utc::now().to_rfc3339()],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        self.append_conversation_message(Conversation::Ask, session_id, role, content_json)
     }
 
     /// Loads the most recent `limit` assistant conversation messages for a session, oldest first.
@@ -1828,10 +1842,67 @@ impl ReviewStore {
         session_id: i64,
         limit: usize,
     ) -> Result<Vec<StoredAssistantMessage>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, role, content_json, created_at FROM assistant_messages
-             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        self.list_conversation_messages(Conversation::Ask, session_id, limit)
+    }
+
+    /// Deletes the assistant conversation for a session.
+    pub fn clear_assistant_messages(&self, session_id: i64) -> Result<()> {
+        self.clear_conversation(Conversation::Ask, session_id)
+    }
+
+    /// Appends one message of the assistant's Code Mode conversation for a session.
+    pub fn append_assistant_code_message(
+        &self,
+        session_id: i64,
+        role: &str,
+        content_json: &str,
+    ) -> Result<i64> {
+        self.append_conversation_message(Conversation::Code, session_id, role, content_json)
+    }
+
+    /// Loads the most recent `limit` messages of the Code Mode conversation, oldest first.
+    pub fn list_assistant_code_messages(
+        &self,
+        session_id: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredAssistantMessage>> {
+        self.list_conversation_messages(Conversation::Code, session_id, limit)
+    }
+
+    /// Deletes the Code Mode conversation for a session.
+    pub fn clear_assistant_code_messages(&self, session_id: i64) -> Result<()> {
+        self.clear_conversation(Conversation::Code, session_id)
+    }
+
+    fn append_conversation_message(
+        &self,
+        conversation: Conversation,
+        session_id: i64,
+        role: &str,
+        content_json: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            &format!(
+                "INSERT INTO {} (session_id, role, content_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                conversation.table()
+            ),
+            params![session_id, role, content_json, Utc::now().to_rfc3339()],
         )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn list_conversation_messages(
+        &self,
+        conversation: Conversation,
+        session_id: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredAssistantMessage>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, role, content_json, created_at FROM {}
+             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+            conversation.table()
+        ))?;
         let rows = stmt.query_map(params![session_id, limit as i64], |row| {
             Ok(StoredAssistantMessage {
                 id: row.get(0)?,
@@ -1848,10 +1919,9 @@ impl ReviewStore {
         Ok(out)
     }
 
-    /// Deletes the assistant conversation for a session.
-    pub fn clear_assistant_messages(&self, session_id: i64) -> Result<()> {
+    fn clear_conversation(&self, conversation: Conversation, session_id: i64) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM assistant_messages WHERE session_id = ?1",
+            &format!("DELETE FROM {} WHERE session_id = ?1", conversation.table()),
             params![session_id],
         )?;
         Ok(())
@@ -2717,6 +2787,24 @@ fn add_issue_pin_columns(conn: &Connection) -> Result<()> {
         ))?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// The assistant's Code Mode conversations: a table of their own, never a mode column, so a
+/// build that knows only `assistant_messages` never shows a Code Mode message. One step that
+/// only adds, and can run again.
+fn add_assistant_code_messages(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS assistant_code_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            content_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_assistant_code_messages_session
+            ON assistant_code_messages(session_id, id);",
+    )?;
     Ok(())
 }
 
@@ -3931,6 +4019,66 @@ mod tests {
     }
 
     #[test]
+    fn code_mode_messages_live_in_a_table_of_their_own() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("feat/one", None, None).unwrap();
+        store
+            .append_assistant_message(session.id, "user", "{\"ask\":1}")
+            .unwrap();
+        store
+            .append_assistant_code_message(session.id, "user", "{\"code\":1}")
+            .unwrap();
+
+        let ask = store.list_assistant_messages(session.id, 10).unwrap();
+        let code = store.list_assistant_code_messages(session.id, 10).unwrap();
+        assert_eq!(ask.len(), 1);
+        assert_eq!(ask[0].content_json, "{\"ask\":1}");
+        assert_eq!(code.len(), 1);
+        assert_eq!(code[0].content_json, "{\"code\":1}");
+
+        // Neither table has a column that says which conversation a message is of.
+        for table in ["assistant_messages", "assistant_code_messages"] {
+            let columns: Vec<String> = store
+                .conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .map(|column| column.unwrap())
+                .collect();
+            assert_eq!(
+                columns,
+                ["id", "session_id", "role", "content_json", "created_at"],
+                "{table}"
+            );
+        }
+
+        // Clearing one conversation leaves the other.
+        store.clear_assistant_code_messages(session.id).unwrap();
+        assert!(
+            store
+                .list_assistant_code_messages(session.id, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.list_assistant_messages(session.id, 10).unwrap().len(),
+            1
+        );
+        store
+            .append_assistant_code_message(session.id, "user", "{}")
+            .unwrap();
+        store.clear_assistant_messages(session.id).unwrap();
+        assert_eq!(
+            store
+                .list_assistant_code_messages(session.id, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn autolinks_upsert_list_remove_and_ignore_prefix_case() {
         use crate::autolinks::link;
         let store = ReviewStore::open_in_memory().unwrap();
@@ -4716,7 +4864,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, "5");
+        assert_eq!(version, "6");
         assert_eq!(issue_rows(&store), 6, "no row is lost");
         let legacy: i64 = store
             .conn

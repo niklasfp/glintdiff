@@ -13,6 +13,7 @@ pub mod blame;
 pub mod classify;
 #[cfg(feature = "cli")]
 pub mod cli_args;
+pub mod code_mode_trust;
 pub mod comment_fold;
 pub mod comment_label_settings;
 pub mod comment_labels;

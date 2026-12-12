@@ -29,7 +29,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use glintdiff_core::ReviewWorkspace;
-use glintdiff_core::assistant::runner::AssistantRunner;
+use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::git::{DiffTarget, GitRepository};
 use glintdiff_core::pull_request::PullRequestRef;
 use glintdiff_core::recent::{RecentRepositories, repository_name};
@@ -61,7 +62,7 @@ pub(crate) struct OpenedRepository {
     pub(crate) config: GuiConfig,
     pub(crate) workspace: ReviewWorkspace,
     pub(crate) watcher: Option<DirtyWatcher>,
-    pub(crate) assistant_runner: AssistantRunner,
+    pub(crate) assistant_runners: AssistantRunners,
     pub(crate) recent: Option<Result<RecentRepositories, String>>,
 }
 
@@ -293,7 +294,7 @@ fn open_repository_off_thread(
     } else {
         None
     };
-    let assistant_runner = AssistantRunner::load(&workspace, assistant_config);
+    let assistant_runners = AssistantRunners::load(&workspace, assistant_config);
     let recent = recent_file.and_then(|file| {
         let path = std::path::absolute(workspace.git.workdir()).ok()?;
         Some(RecentRepositories::record(file, &path, Utc::now()).map_err(|e| e.to_string()))
@@ -302,7 +303,7 @@ fn open_repository_off_thread(
         config,
         workspace,
         watcher,
-        assistant_runner,
+        assistant_runners,
         recent,
     })
 }
@@ -563,8 +564,14 @@ impl AppState {
         if typed(&self.assistant_input) {
             drafts.push("The question to the assistant you have not sent");
         }
-        if self.assistant_runner.is_busy() {
+        if self
+            .assistant_runners
+            .is_busy(AssistantMode::ReviewReadOnly)
+        {
             drafts.push("The answer the assistant is still writing");
+        }
+        if self.assistant_runners.is_busy(AssistantMode::Code) {
+            drafts.push("The change the Code Mode agent is still making");
         }
         if self.settings.open && self.settings.is_dirty() {
             drafts.push("The settings you changed and have not saved");
@@ -684,11 +691,13 @@ impl AppState {
                 self.apply_opened(*opened);
             }
             Switch::Target(target) => {
+                // The agent of Code Mode is stopped before another view or review shows.
+                self.leave_code_mode();
                 if let Some(view) = self.repository.switch_to_view.take() {
                     self.switch_workspace_view(view, None);
                 }
                 // The drafts the question was about go with the review they were written in.
-                self.assistant_runner.cancel();
+                self.assistant_runners.cancel();
                 self.assistant_input = rune::TextEdit::default();
                 self.composer_open = false;
                 self.composer_body = rune::TextEdit::default();
@@ -840,6 +849,8 @@ impl AppState {
         next.diff_layout = self.diff_layout;
         next.diff_opts.ignore_whitespace = self.diff_opts.ignore_whitespace;
         next.nav_modifier_held = self.nav_modifier_held;
+        next.window_visible = self.window_visible;
+        next.window_focused = self.window_focused;
         next.background.set_wait(self.background.waits());
         // Stamps and keys of rows go on counting, so none of the repository left behind
         // names a row of the new one.
