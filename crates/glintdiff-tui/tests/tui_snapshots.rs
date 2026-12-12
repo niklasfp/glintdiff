@@ -20805,6 +20805,152 @@ fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
 }
 
 #[test]
+fn each_view_and_mode_offers_its_own_quick_actions() {
+    use glintdiff_core::assistant::chat::QuickAction;
+    use glintdiff_core::assistant::code_mode::AssistantMode;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let selected = |model: &AppModel| match &model.overlay {
+        Overlay::AssistantPrompt { input, quick } => (input.clone(), *quick),
+        other => panic!("no question box: {other:?}"),
+    };
+
+    // Review View keeps the review's questions.
+    let mut model = code_mode_model(&ws);
+    let mut effects = Vec::new();
+    model.switch_workspace_view(WorkspaceView::Review, &mut effects);
+    assert_eq!(model.quick_actions(), QuickAction::ALL);
+
+    // Repo View's Ask: questions about the code, listed in the empty tab and stepped through
+    // with `Tab` in the question box.
+    let mut model = code_mode_model(&ws);
+    assert_eq!(model.quick_actions(), QuickAction::REPO_ASK);
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(
+        screen.contains("Quick actions: Explain focused file"),
+        "{screen}"
+    );
+    assert!(screen.contains("Explain symbol at cursor"), "{screen}");
+    let _ = update(&mut model, Msg::OpenAssistantPrompt);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let ctx = model.assistant_context();
+    let offered: Vec<String> = QuickAction::REPO_ASK
+        .iter()
+        .filter_map(|action| action.prompt(&ctx))
+        .collect();
+    let (input, quick) = selected(&model);
+    assert!(quick.is_some());
+    assert_eq!(input, offered[0]);
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(
+        screen.contains("Summarize open review comments"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Review this file"), "{screen}");
+    model.overlay = Overlay::None;
+
+    // Code Mode: changes to make, in the tab and in its question box.
+    let _ = update(&mut model, Msg::ToggleAssistantMode);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    assert_eq!(model.assistant_mode, AssistantMode::Code);
+    assert_eq!(model.quick_actions(), QuickAction::CODE);
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(
+        screen.contains("Quick actions: Address open review"),
+        "{screen}"
+    );
+    assert!(screen.contains("Refactor focused symbol"), "{screen}");
+    let _ = update(&mut model, Msg::OpenAssistantPrompt);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let (input, _) = selected(&model);
+    assert_eq!(
+        Some(input.clone()),
+        QuickAction::AddressComments.prompt(&model.assistant_context())
+    );
+    for tool in [
+        "list_open_comments",
+        "reply_to_comment",
+        "mark_comment_addressed",
+    ] {
+        assert!(input.contains(tool), "{input}");
+    }
+    assert!(!input.contains("resolve_comment"), "{input}");
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(screen.contains("Tab: quick action"), "{screen}");
+}
+
+#[test]
+fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_settings() {
+    use glintdiff_core::assistant::code_mode::{AssistantMode, CodeModeRefusal};
+    use glintdiff_core::config::AssistantBackend;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    for backend in [
+        AssistantBackend::ClaudeCode,
+        AssistantBackend::Anthropic,
+        AssistantBackend::OpenAi,
+    ] {
+        let mut model = code_mode_model(&ws);
+        model.config.assistant.backend = backend;
+        model.inspector_tab = InspectorTab::AstSymbols;
+        let _ = update(&mut model, Msg::ToggleAssistantMode);
+        let _ = update(
+            &mut model,
+            Msg::CodeModeChecked(Some(CodeModeRefusal::Backend)),
+        );
+        // Not silent: the status line and the `AI` tab, opened, both say why.
+        assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+        assert_eq!(model.inspector_tab, InspectorTab::Assistant);
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(CodeModeRefusal::Backend.sentence())
+        );
+        let screen = render_to_string(&mut model, 200, 40);
+        assert!(
+            screen.contains("Code Mode needs an ACP agent"),
+            "{backend:?}: {screen}"
+        );
+        assert!(screen.contains("stay read-only"), "{backend:?}: {screen}");
+        assert!(
+            screen.contains("Open Settings → Assistant (,)"),
+            "{backend:?}: {screen}"
+        );
+
+        // The way there: `,` opens Settings at the Assistant section, and so does a press on
+        // the note's action.
+        let _ = update(&mut model, Msg::OpenSettings);
+        let Overlay::Settings(settings) = &model.overlay else {
+            panic!("{:?}", model.overlay);
+        };
+        assert_eq!(settings.section, glintdiff_tui::SettingsSection::Assistant);
+        model.overlay = Overlay::None;
+        let _ = update(&mut model, Msg::OpenAssistantSettings);
+        let Overlay::Settings(settings) = &model.overlay else {
+            panic!("{:?}", model.overlay);
+        };
+        assert_eq!(settings.section, glintdiff_tui::SettingsSection::Assistant);
+        model.overlay = Overlay::None;
+
+        // Once the agent is one Code Mode is offered for, the note is gone.
+        model.config.assistant.backend = AssistantBackend::Acp;
+        model.config.assistant.acp.command = "claude-agent-acp".to_string();
+        model.status_message = None;
+        let screen = render_to_string(&mut model, 200, 40);
+        assert!(!screen.contains("Code Mode needs an ACP agent"), "{screen}");
+    }
+
+    // Without the note, `,` opens Settings where it always does.
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::OpenSettings);
+    let Overlay::Settings(settings) = &model.overlay else {
+        panic!("{:?}", model.overlay);
+    };
+    assert_ne!(settings.section, glintdiff_tui::SettingsSection::Assistant);
+}
+
+#[test]
 fn an_untrusted_worktree_asks_before_code_mode_starts() {
     use glintdiff_core::assistant::code_mode::{AssistantMode, CodeModeRefusal};
     use glintdiff_tui::runtime::map_key_event;

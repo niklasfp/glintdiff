@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use glintdiff_core::assistant::{ChatEntry, QuickAction, ToolStatus};
+use glintdiff_core::assistant::{ChatEntry, ToolStatus};
 use glintdiff_core::comment_labels::display_name;
 
 use crate::links::link_span;
@@ -52,6 +52,31 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
         if height == 0 {
             return;
         }
+    }
+
+    // Why Code Mode cannot run with this agent, once the reviewer asked for it, and the way to
+    // Settings → Assistant, pinned under the toggle.
+    for (line, segments) in crate::code_mode_view::note_rows(model, width) {
+        if height <= 1 {
+            break;
+        }
+        frame.render_widget(
+            Paragraph::new(vec![line]).style(t.panel_style()),
+            Rect { height: 1, ..area },
+        );
+        let segments: Vec<(&str, Option<crate::mouse::Action>)> = segments
+            .iter()
+            .map(|(text, action)| (text.as_str(), *action))
+            .collect();
+        model
+            .hits
+            .add_segments(area.x, area.y, area.right(), &segments);
+        area = Rect {
+            y: area.y.saturating_add(1),
+            height: area.height.saturating_sub(1),
+            ..area
+        };
+        height = area.height as usize;
     }
 
     // Selectable rows: the files-modified chip of Code Mode, pending drafts, then citations
@@ -247,9 +272,10 @@ fn empty_state(model: &AppModel, width: usize) -> Vec<Line<'static>> {
             Style::default().fg(t.warn),
         );
         push(
-            "It reads files without asking, but asks you before opening .env and Git-ignored files, and before every edit, command and web fetch. Press A to ask, ga to go back to Ask.",
+            "It reads files without asking, but asks you before opening .env and Git-ignored files, and before every edit, command and web fetch. Press A to ask (Tab: quick actions), ga to go back to Ask.",
             Style::default().fg(t.muted),
         );
+        push(&quick_actions_line(model), Style::default().fg(t.muted));
         push(
             &format!("Agent: {}", model.config.assistant.summary()),
             Style::default().fg(t.muted),
@@ -263,6 +289,7 @@ fn empty_state(model: &AppModel, width: usize) -> Vec<Line<'static>> {
             "Press A to ask; Tab in the question box cycles quick actions.",
             Style::default().fg(t.muted),
         );
+        push(&quick_actions_line(model), Style::default().fg(t.muted));
         push(
             &format!("Backend: {}", model.config.assistant.summary()),
             Style::default().fg(t.muted),
@@ -275,6 +302,12 @@ fn empty_state(model: &AppModel, width: usize) -> Vec<Line<'static>> {
         );
     }
     lines
+}
+
+/// The quick actions of this view and mode, named on one line of the empty tab.
+fn quick_actions_line(model: &AppModel) -> String {
+    let labels: Vec<&str> = model.quick_actions().iter().map(|a| a.label()).collect();
+    format!("Quick actions: {}", labels.join(" · "))
 }
 
 /// Wraps transcript entries from the end until `want` lines are available.
@@ -407,7 +440,7 @@ pub fn render_assistant_prompt(
     let t = &model.tui_theme;
     let ctx = model.assistant_context();
     if model.code_mode() {
-        render_code_prompt(model, frame, popup, input);
+        render_code_prompt(model, frame, popup, input, &ctx, quick);
         return;
     }
     let block = Block::default()
@@ -450,8 +483,33 @@ pub fn render_assistant_prompt(
         Line::raw(""),
         Line::styled(" Quick actions:", Style::default().fg(t.ink_secondary)),
     ];
-    for (i, action) in QuickAction::ALL.iter().enumerate() {
-        let available = action.prompt(&ctx).is_some();
+    lines.extend(quick_action_lines(model, &ctx, quick));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " The assistant can read this review through GlintDiff's tools. It cannot edit files, and comments it suggests stay drafts until you accept them.",
+        Style::default().fg(t.muted),
+    ));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(t.surface_style())
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+/// The quick actions of this view and mode, as the question box lists them: the selected one
+/// marked, and the ones that do not apply to what is focused dimmed.
+fn quick_action_lines(
+    model: &AppModel,
+    ctx: &glintdiff_core::assistant::PromptContext,
+    quick: Option<usize>,
+) -> Vec<Line<'static>> {
+    let t = &model.tui_theme;
+    let mut lines = Vec::new();
+    for (i, action) in model.quick_actions().iter().enumerate() {
+        let available = action.prompt(ctx).is_some();
         let selected = quick == Some(i);
         let prefix = if selected { " ▸ " } else { "   " };
         let mut line = Line::from(vec![
@@ -474,28 +532,24 @@ pub fn render_assistant_prompt(
         }
         lines.push(line);
     }
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        " The assistant can read this review through GlintDiff's tools. It cannot edit files, and comments it suggests stay drafts until you accept them.",
-        Style::default().fg(t.muted),
-    ));
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(t.surface_style())
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        popup,
-    );
+    lines
 }
 
-/// The question box in Code Mode: amber, with the Code Mode placeholder and no quick actions.
-fn render_code_prompt(model: &AppModel, frame: &mut Frame<'_>, popup: Rect, input: &str) {
+/// The question box in Code Mode: amber, with the Code Mode placeholder and Code Mode's quick
+/// actions.
+fn render_code_prompt(
+    model: &AppModel,
+    frame: &mut Frame<'_>,
+    popup: Rect,
+    input: &str,
+    ctx: &glintdiff_core::assistant::PromptContext,
+    quick: Option<usize>,
+) {
     use glintdiff_core::assistant::code_mode::{CODE_MODE_BADGE, CODE_MODE_PLACEHOLDER};
     let t = &model.tui_theme;
     let block = Block::default()
         .title(format!(
-            " {CODE_MODE_BADGE} · ask the agent to change code (Enter: send · Esc: cancel) "
+            " {CODE_MODE_BADGE} · ask the agent to change code (Enter: send · Tab: quick action · Esc: cancel) "
         ))
         .borders(Borders::ALL)
         .style(t.surface_style())
@@ -511,7 +565,7 @@ fn render_code_prompt(model: &AppModel, frame: &mut Frame<'_>, popup: Rect, inpu
             Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
         )
     };
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled(" Worktree: ", Style::default().fg(t.muted)),
             Span::styled(
@@ -532,11 +586,16 @@ fn render_code_prompt(model: &AppModel, frame: &mut Frame<'_>, popup: Rect, inpu
             input_span,
         ]),
         Line::raw(""),
+        Line::styled(" Quick actions:", Style::default().fg(t.ink_secondary)),
+    ];
+    lines.extend(quick_action_lines(model, ctx, quick));
+    lines.extend([
+        Line::raw(""),
         Line::styled(
             " The agent runs in this worktree and reads its files without asking. Opening a .env or Git-ignored file, and every edit, command and web fetch, waits for your answer in the AI tab.",
             Style::default().fg(t.warn),
         ),
-    ];
+    ]);
     frame.render_widget(
         Paragraph::new(lines)
             .style(t.surface_style())

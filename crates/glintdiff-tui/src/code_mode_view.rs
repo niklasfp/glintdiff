@@ -12,9 +12,9 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
-    CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, HELD_KEY_GAP, PermissionDecision,
-    PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
-    WorktreePresence, code_mode_state, files_modified_chip,
+    CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, HELD_KEY_GAP,
+    PermissionDecision, PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL,
+    TOO_SOON_MESSAGE, WorktreePresence, code_mode_agent, code_mode_state, files_modified_chip,
 };
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
 use glintdiff_core::git::DiffTarget;
@@ -143,6 +143,7 @@ pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
             model.status_message = Some(CodeModeRefusal::BrowsingRevision.sentence().to_string());
         }
         None => {
+            model.code_mode_note = false;
             model.assistant_mode = AssistantMode::Code;
             model.inspector_open = true;
             model.inspector_tab = InspectorTab::Assistant;
@@ -159,8 +160,90 @@ pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
                 workdir: model.context.workdir.clone(),
             };
         }
-        Some(refusal) => model.status_message = Some(refusal.sentence().to_string()),
+        Some(refusal) => {
+            // The agent is the reviewer's to change: the `AI` tab says how, and stays open.
+            if matches!(refusal, CodeModeRefusal::Backend | CodeModeRefusal::Agent) {
+                model.code_mode_note = true;
+                model.inspector_open = true;
+                model.inspector_tab = InspectorTab::Assistant;
+            }
+            model.status_message = Some(refusal.sentence().to_string());
+        }
     }
+}
+
+/// Why Code Mode cannot run with the assistant as it is set up, when the reviewer asked for it
+/// and that is still so: the backend is not an ACP agent, or the agent is not one Code Mode is
+/// offered for. The `AI` tab says so in a note with the way to Settings → Assistant
+/// ([`note_rows`]), until the reviewer changes the agent or leaves Repo View.
+pub fn agent_note(model: &AppModel) -> Option<CodeModeRefusal> {
+    if !model.code_mode_note
+        || model.code_mode()
+        || model.view() != WorkspaceView::Repo
+        || !model.config.assistant.allow_code_mode
+    {
+        return None;
+    }
+    code_mode_agent(&model.config.assistant).err()
+}
+
+/// The words that take the reviewer from the note to Settings → Assistant.
+pub const OPEN_ASSISTANT_SETTINGS: &str = "Open Settings → Assistant (,)";
+
+/// The rows of the `AI` tab's note about Code Mode's agent ([`agent_note`]), wrapped to `width`:
+/// the sentence, then the action that opens Settings at the Assistant section.
+pub fn note_rows(model: &AppModel, width: usize) -> Vec<(Line<'static>, Vec<Segment>)> {
+    let Some(refusal) = agent_note(model) else {
+        return Vec::new();
+    };
+    let t = &model.tui_theme;
+    let mut rows: Vec<(Line<'static>, Vec<Segment>)> =
+        wrap_words(refusal.sentence(), width.saturating_sub(2))
+            .into_iter()
+            .map(|row| {
+                let text = format!(" {row}");
+                (
+                    Line::styled(text.clone(), Style::default().fg(t.warn)),
+                    vec![(text, None)],
+                )
+            })
+            .collect();
+    let action = format!(" {OPEN_ASSISTANT_SETTINGS} ");
+    rows.push((
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                action.clone(),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        vec![
+            (" ".to_string(), None),
+            (action, Some(Action::OpenAssistantSettings)),
+        ],
+    ));
+    rows
+}
+
+/// `text` in rows of at most `width` columns, broken between words.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let width = width.max(8);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for word in text.split_whitespace() {
+        if !row.is_empty() && row.width() + 1 + word.width() > width {
+            rows.push(std::mem::take(&mut row));
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(word);
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
 }
 
 /// Code Mode is left: back to Ask, and the runtime stops what Code Mode started.
@@ -541,7 +624,8 @@ pub fn render_trust_dialog(
 ) {
     let t = &model.tui_theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (i, sentence) in trust_question(workdir).into_iter().enumerate() {
+    let agent = code_mode_agent(&model.config.assistant).unwrap_or(CodeAgent::Opencode);
+    for (i, sentence) in trust_question(workdir, agent).into_iter().enumerate() {
         let style = if i == 0 {
             Style::default().fg(t.ink).add_modifier(Modifier::BOLD)
         } else {

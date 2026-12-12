@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
-    CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision, PermissionKind,
-    PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE, WorktreePresence,
-    code_mode_state, files_modified_chip,
+    CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision,
+    PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
+    WorktreePresence, code_mode_agent, code_mode_state, files_modified_chip,
 };
 use glintdiff_core::assistant::runner::CodeLaunch;
 use glintdiff_core::assistant::{AssistantChat, AssistantError, RunnerUpdate};
@@ -43,6 +43,12 @@ pub const PERMISSION_CARD_KEY: &str = "code-permission-card";
 pub const PERMISSION_ALLOW_ONCE_KEY: &str = "code-permission-allow-once";
 pub const PERMISSION_ALLOW_EDITS_KEY: &str = "code-permission-allow-edits";
 pub const PERMISSION_REJECT_KEY: &str = "code-permission-reject";
+/// Rune key of the note that says why Code Mode cannot run with the assistant's agent.
+pub const CODE_AGENT_NOTE_KEY: &str = "code-mode-agent-note";
+/// Rune key of the note's button that opens Settings at the Assistant section.
+pub const CODE_AGENT_SETTINGS_KEY: &str = "code-mode-agent-settings";
+/// The words of that button.
+pub const OPEN_ASSISTANT_SETTINGS: &str = "Open Settings → Assistant";
 /// Rune key of the `N files modified · Review changes →` chip.
 pub const FILES_CHIP_KEY: &str = "code-files-modified";
 
@@ -156,6 +162,12 @@ impl AppState {
                 }
             }
             CodeModeState::Refused(refusal) => {
+                // The agent is the reviewer's to change: the `AI` tab says how, and stays open.
+                if matches!(refusal, CodeModeRefusal::Backend | CodeModeRefusal::Agent) {
+                    self.code_mode_note = true;
+                    self.inspector_open = true;
+                    self.inspector_tab = InspectorTab::Assistant;
+                }
                 self.status_message = Some(refusal.sentence().to_string());
             }
             CodeModeState::Checking => {
@@ -198,6 +210,7 @@ impl AppState {
     }
 
     pub(crate) fn enter_code_mode(&mut self) {
+        self.code_mode_note = false;
         self.assistant_mode = AssistantMode::Code;
         self.inspector_open = true;
         self.inspector_tab = InspectorTab::Assistant;
@@ -206,6 +219,27 @@ impl AppState {
              and web fetch."
                 .to_string(),
         );
+    }
+
+    /// Why Code Mode cannot run with the assistant as it is set up, when the reviewer asked for
+    /// it and that is still so: the backend is not an ACP agent, or the agent is not one Code
+    /// Mode is offered for. The `AI` tab says so with a button to Settings → Assistant
+    /// ([`render_agent_note`]), until the reviewer changes the agent or leaves Repo View.
+    pub fn code_agent_note(&self) -> Option<CodeModeRefusal> {
+        if !self.code_mode_note
+            || self.code_mode()
+            || self.view() != WorkspaceView::Repo
+            || !self.app_config.assistant.allow_code_mode
+        {
+            return None;
+        }
+        code_mode_agent(&self.app_config.assistant).err()
+    }
+
+    /// Settings, opened at the Assistant section: the note's button.
+    pub fn open_assistant_settings(&mut self) {
+        self.open_settings();
+        self.settings.section = crate::settings::SettingsSection::Assistant;
     }
 
     /// "Trust and start Code Mode": the worktree is recorded as trusted on a thread of its own,
@@ -593,6 +627,49 @@ pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> 
     )
 }
 
+/// The note under the toggle that says why Code Mode cannot run with this agent, with the
+/// button that opens Settings at the Assistant section. Nothing while there is no such note
+/// ([`AppState::code_agent_note`]).
+pub fn render_agent_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let refusal = s.code_agent_note()?;
+    Some(
+        col()
+            .key(CODE_AGENT_NOTE_KEY)
+            .w_full()
+            .gap(6.0)
+            .padding(8.0)
+            .radius(6.0)
+            .border(1.0, theme.warn)
+            .child(
+                text(refusal.sentence())
+                    .wrap()
+                    .w_full()
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            )
+            .child(
+                row().child(
+                    row()
+                        .key(CODE_AGENT_SETTINGS_KEY)
+                        .role("button")
+                        .label(OPEN_ASSISTANT_SETTINGS)
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(theme.bg)
+                        .border(1.0, theme.border_subtle)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|st: &mut AppState| st.open_assistant_settings())
+                        .child(
+                            text(OPEN_ASSISTANT_SETTINGS)
+                                .font(theme.small(kit))
+                                .color(theme.accent),
+                        ),
+                ),
+            ),
+    )
+}
+
 fn button(
     key: &'static str,
     label: String,
@@ -798,7 +875,8 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
                 .font(theme.ui_semibold(kit))
                 .color(theme.warn),
         );
-    for (i, sentence) in trust_question(workdir).into_iter().enumerate() {
+    let agent = code_mode_agent(&s.app_config.assistant).unwrap_or(CodeAgent::Opencode);
+    for (i, sentence) in trust_question(workdir, agent).into_iter().enumerate() {
         card = card.child(
             text(sentence)
                 .wrap()

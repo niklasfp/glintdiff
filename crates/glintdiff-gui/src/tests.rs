@@ -28129,6 +28129,125 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
 }
 
 #[test]
+fn each_view_and_mode_offers_its_own_quick_actions() {
+    use glintdiff_core::assistant::QuickAction;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.app_config.assistant.acp.command = "claude-agent-acp".to_string();
+    let mut rt = polled_window(state);
+
+    let drawn = |rt: &Runtime<AppState>, actions: &[QuickAction]| {
+        for action in QuickAction::ALL
+            .iter()
+            .chain(&QuickAction::REPO_ASK)
+            .chain(&QuickAction::CODE)
+        {
+            let key = format!("assistant-quick-{}", action.key());
+            assert_eq!(
+                rt.find(&key).is_some(),
+                actions.contains(action),
+                "{key} in {:?} / {:?}",
+                rt.state.view(),
+                rt.state.assistant_mode
+            );
+        }
+    };
+
+    // Review View: the questions about a review.
+    assert_eq!(rt.state.quick_actions(), &QuickAction::ALL);
+    drawn(&rt, &QuickAction::ALL);
+
+    // Repo View's Ask: questions about the code.
+    rt.update(|s, tx| {
+        s.switch_workspace_view(WorkspaceView::Repo, Some(tx));
+        s.inspector_tab = InspectorTab::Assistant;
+    });
+    frames(&mut rt);
+    assert_eq!(rt.state.quick_actions(), &QuickAction::REPO_ASK);
+    drawn(&rt, &QuickAction::REPO_ASK);
+
+    // One of another view is refused, with a sentence, and nothing is asked.
+    rt.update(|s, _| s.run_assistant_quick_action(QuickAction::AddressComments));
+    assert!(rt.state.assistant.entries.is_empty());
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("\"Address open review comments\" is not available here.")
+    );
+
+    // Code Mode: the changes it can make.
+    rt.update(|s, _| s.enter_code_mode());
+    frames(&mut rt);
+    assert!(rt.state.code_mode());
+    assert_eq!(rt.state.quick_actions(), &QuickAction::CODE);
+    drawn(&rt, &QuickAction::CODE);
+}
+
+#[test]
+fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_settings() {
+    use crate::code_mode_ui::{CODE_AGENT_NOTE_KEY, CODE_AGENT_SETTINGS_KEY, CODE_MODE_CODE_KEY};
+    use crate::settings::SettingsSection;
+    use glintdiff_core::assistant::code_mode::CodeModeRefusal;
+    use glintdiff_core::config::AssistantBackend;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.app_config.assistant.backend = AssistantBackend::ClaudeCode;
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.inspector_tab = InspectorTab::AstSymbols;
+    let mut rt = polled_window(state);
+    assert!(
+        rt.find(CODE_AGENT_NOTE_KEY).is_none(),
+        "no note before it is asked for"
+    );
+
+    // `ga` asks for Code Mode: it stays off, and the `AI` tab says why, with the way out.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("a".into()), plain());
+    settle(&mut rt);
+    frames(&mut rt);
+    assert!(!rt.state.code_mode());
+    assert_eq!(rt.state.inspector_tab, InspectorTab::Assistant);
+    assert_eq!(rt.state.code_agent_note(), Some(CodeModeRefusal::Backend));
+    assert!(rt.find(CODE_AGENT_NOTE_KEY).is_some());
+    let text = drawn_text(&rt);
+    assert!(text.contains("Code Mode needs an ACP agent"), "{text}");
+    assert!(text.contains("claude-agent-acp"), "{text}");
+    assert!(rt.find(CODE_MODE_CODE_KEY).is_some(), "the toggle stays");
+
+    // The button opens Settings at the Assistant section.
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    rt.update(|s, _| s.settings.config_path_override = Some(cfg_path.clone()));
+    click(&mut rt, CODE_AGENT_SETTINGS_KEY);
+    frames(&mut rt);
+    assert!(rt.state.settings.open);
+    assert_eq!(rt.state.settings.section, SettingsSection::Assistant);
+    rt.update(|s, _| s.settings.open = false);
+
+    // With an agent Code Mode is offered for, the note is gone.
+    rt.update(|s, _| {
+        s.app_config.assistant.backend = AssistantBackend::Acp;
+        s.app_config.assistant.acp.command = "codex-acp".to_string();
+    });
+    frames(&mut rt);
+    assert_eq!(rt.state.code_agent_note(), None);
+    assert!(rt.find(CODE_AGENT_NOTE_KEY).is_none());
+
+    // An ACP agent Code Mode is not offered for says so too.
+    rt.update(|s, _| s.app_config.assistant.acp.command = "gemini --acp".to_string());
+    frames(&mut rt);
+    assert_eq!(rt.state.code_agent_note(), Some(CodeModeRefusal::Agent));
+
+    // Leaving Repo View takes the note away.
+    rt.update(|s, tx| s.switch_workspace_view(WorkspaceView::Review, Some(tx)));
+    frames(&mut rt);
+    assert!(rt.find(CODE_AGENT_NOTE_KEY).is_none());
+}
+
+#[test]
 fn a_permission_card_is_not_seen_while_the_window_is_off_screen_or_without_the_keyboard() {
     use crate::code_mode_ui::PERMISSION_CARD_KEY;
     use glintdiff_core::assistant::RunnerUpdate;

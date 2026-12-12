@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::assistant::code_mode::CodeAgent;
 use crate::error::{CoreError, Result};
 use crate::recent::write_owner_only;
 
@@ -174,31 +175,72 @@ impl CodeModeTrust {
     }
 }
 
-/// What the trust question says before a worktree's first Code Mode turn: exactly what
-/// starting opencode there does, and nothing the code does not hold to.
-pub fn trust_question(workdir: &Path) -> Vec<String> {
-    vec![
-        format!("Start opencode in Code Mode in {}?", workdir.display()),
-        "The agent runs in this worktree and can read its files without asking, but it asks \
-         before opening .env files and files Git ignores. A search, or a command you allow, can \
-         still show what is in them."
-            .to_string(),
-        "It asks you before every file edit, command and web fetch. GlintDiff knows what a call \
-         does only from what the agent reports."
-            .to_string(),
-        "The repository's own opencode configuration, plugins, MCP servers and instruction \
-         files are not loaded when it starts, and opencode's language servers and formatters \
-         are off. The agent may still read a file such as AGENTS.md, and opencode loads the one \
-         in a subfolder when the agent opens a file there."
-            .to_string(),
-        "Your own opencode configuration still applies: the MCP servers it names start with \
-         the agent, without asking, and its plugins load and run as your own code. A managed \
-         or organisation opencode configuration can override these rules."
-            .to_string(),
+/// What the trust question says before a worktree's first Code Mode turn with `agent`: exactly
+/// what starting that agent there does, and nothing the code does not hold to.
+pub fn trust_question(workdir: &Path, agent: CodeAgent) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Start {} in Code Mode in {}?",
+        agent.name(),
+        workdir.display()
+    )];
+    let sentences: &[&str] = match agent {
+        CodeAgent::Opencode => &[
+            "The agent runs in this worktree and can read its files without asking, but it asks \
+             before opening .env files and files Git ignores. A search, or a command you allow, \
+             can still show what is in them.",
+            "It asks you before every file edit, command and web fetch. GlintDiff knows what a \
+             call does only from what the agent reports.",
+            "The repository's own opencode configuration, plugins, MCP servers and instruction \
+             files are not loaded when it starts, and opencode's language servers and formatters \
+             are off. The agent may still read a file such as AGENTS.md, and opencode loads the \
+             one in a subfolder when the agent opens a file there.",
+            "Your own opencode configuration still applies: the MCP servers it names start with \
+             the agent, without asking, and its plugins load and run as your own code. A managed \
+             or organisation opencode configuration can override these rules.",
+        ],
+        CodeAgent::Codex => &[
+            "The agent runs in this worktree in Codex's read-only mode. Its shell, web search \
+             and other tools are off: it reads the worktree only through GlintDiff's review \
+             tools, and runs no command.",
+            "It asks you before every file edit. Rejecting one ends its answer. GlintDiff knows \
+             what a call does only from what the agent reports.",
+            "Codex loads the worktree's AGENTS.md and skills. It would also load the worktree's \
+             .codex folder, so it is not started in a worktree that has one.",
+            "Your own Codex configuration still applies: the MCP servers it names start with the \
+             agent, and your hooks run as your own code.",
+        ],
+        CodeAgent::Copilot => &[
+            "The agent runs in this worktree with only its file tools and GlintDiff's review \
+             tools: its shell and web access are off. It reads files without asking; opening a \
+             .env file or a file Git ignores stops its answer and the agent, after the fact.",
+            "It asks you before every file edit. GlintDiff knows what a call does only from what \
+             the agent reports.",
+            "Copilot loads the worktree's instruction files. It would also run its hooks and \
+             start its MCP servers, so it is not started in a worktree that has .github/hooks, \
+             .github/copilot, .mcp.json, .github/mcp.json or .claude settings files.",
+            "Your own Copilot configuration still applies: your hooks run as your own code, and \
+             approvals you saved make a change complete without asking, which stops the answer.",
+        ],
+        CodeAgent::ClaudeAgent => &[
+            "The agent runs in this worktree in Claude Code's default mode, with only its file \
+             tools and GlintDiff's review tools: its shell, web tools and sub-agents are off. It \
+             reads files without asking; opening a .env file or a file Git ignores stops its \
+             answer and the agent, after the fact.",
+            "It asks you before every file edit. GlintDiff knows what a call does only from what \
+             the agent reports.",
+            "The worktree's Claude Code settings, hooks and CLAUDE.md are not loaded when it \
+             starts. The agent may still read a file such as CLAUDE.md.",
+            "Your own Claude Code settings still apply: your hooks run as your own code, and an \
+             allow rule of yours makes a change complete without asking, which stops the answer.",
+        ],
+    };
+    lines.extend(sentences.iter().map(|s| s.to_string()));
+    lines.push(
         "Trust belongs to this folder's path: you are asked once per worktree, and again if \
          its folder moves."
             .to_string(),
-    ]
+    );
+    lines
 }
 
 /// The trust question's buttons.
@@ -292,7 +334,7 @@ mod tests {
 
     #[test]
     fn the_question_says_what_starting_the_agent_permits() {
-        let lines = trust_question(Path::new("/work/repo")).join(" ");
+        let lines = trust_question(Path::new("/work/repo"), CodeAgent::Opencode).join(" ");
         assert!(lines.contains("/work/repo"));
         assert!(lines.contains("read its files without asking, but it asks before opening .env"));
         assert!(lines.contains("files Git ignores"));
@@ -310,5 +352,31 @@ mod tests {
         // Nothing it cannot hold to.
         assert!(!lines.contains("only what you allow runs"));
         assert!(!lines.contains("docs/"));
+    }
+
+    #[test]
+    fn each_agent_is_named_and_its_own_limits_are_said() {
+        for agent in [CodeAgent::Codex, CodeAgent::Copilot, CodeAgent::ClaudeAgent] {
+            let lines = trust_question(Path::new("/work/repo"), agent);
+            assert_eq!(
+                lines[0],
+                format!("Start {} in Code Mode in /work/repo?", agent.name())
+            );
+            let text = lines.join(" ");
+            assert!(text.contains("asks you before every file edit"), "{text}");
+            assert!(text.contains("only from what the agent reports"), "{text}");
+            assert!(text.contains("again if its folder moves"), "{text}");
+            assert!(!text.contains("opencode"), "{text}");
+            assert!(!text.contains("docs/"), "{text}");
+        }
+        let codex = trust_question(Path::new("/w"), CodeAgent::Codex).join(" ");
+        assert!(codex.contains("runs no command"));
+        assert!(codex.contains(".codex folder"));
+        let copilot = trust_question(Path::new("/w"), CodeAgent::Copilot).join(" ");
+        assert!(copilot.contains(".github/hooks"));
+        assert!(copilot.contains("after the fact"));
+        let claude = trust_question(Path::new("/w"), CodeAgent::ClaudeAgent).join(" ");
+        assert!(claude.contains("CLAUDE.md are not loaded"));
+        assert!(claude.contains("after the fact"));
     }
 }

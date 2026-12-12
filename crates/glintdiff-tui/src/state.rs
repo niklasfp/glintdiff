@@ -936,6 +936,10 @@ pub struct AppModel {
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
     pub code_wanted: bool,
+    /// The reviewer asked for Code Mode and the assistant's backend or agent has none: the
+    /// `AI` tab says why and offers Settings → Assistant while that is still so
+    /// ([`crate::code_mode_view::agent_note`]).
+    pub code_mode_note: bool,
     /// When the card of the request that waits became visible: its keys count only a moment
     /// later. Kept by the frames that draw it ([`crate::code_mode_view::card_drawn`]).
     pub permission_arming: glintdiff_core::assistant::code_mode::PermissionArming,
@@ -1656,6 +1660,7 @@ impl AppModel {
             code_assistant: AssistantChat::default(),
             code_disk: Default::default(),
             code_wanted: false,
+            code_mode_note: false,
             permission_arming: Default::default(),
             permission_card_drawn: Default::default(),
             permission_key_at: None,
@@ -3870,6 +3875,11 @@ impl AppModel {
         items
     }
 
+    /// The quick actions of the question box: those of this view and of the assistant's mode.
+    pub fn quick_actions(&self) -> &'static [QuickAction] {
+        QuickAction::offered(self.view(), self.assistant_mode)
+    }
+
     /// Convenience accessor for focused file's changed AST symbols.
     /// What the reviewer is looking at, sent along with an assistant question.
     pub fn assistant_context(&self) -> PromptContext {
@@ -4031,6 +4041,9 @@ pub enum Msg {
     ReturnToWorkingTree,
     OpenThemePicker,
     OpenSettings,
+    /// Settings, opened at the Assistant section: what the `AI` tab's note about Code Mode's
+    /// agent offers.
+    OpenAssistantSettings,
     ToggleHelp,
     /// `!`: shows the report of a crash of an earlier run.
     OpenCrashReport,
@@ -6476,7 +6489,17 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             };
         }
         Msg::OpenSettings => {
-            let st = SettingsOverlayState::from_model(model);
+            let mut st = SettingsOverlayState::from_model(model);
+            // The `AI` tab says Code Mode needs another agent: Settings opens where that is set.
+            if crate::code_mode_view::agent_note(model).is_some() {
+                st.section = SettingsSection::Assistant;
+            }
+            model.overlay = Overlay::Settings(Box::new(st));
+            effects.push(Effect::LoadPatterns);
+        }
+        Msg::OpenAssistantSettings => {
+            let mut st = SettingsOverlayState::from_model(model);
+            st.section = SettingsSection::Assistant;
             model.overlay = Overlay::Settings(Box::new(st));
             effects.push(Effect::LoadPatterns);
         }
@@ -8001,16 +8024,14 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             Msg::OverlayBackspace => {
                 input.pop();
             }
-            // The quick actions are about the review: Code Mode has none.
-            Msg::OverlayTab | Msg::MoveDown | Msg::OverlayBackTab | Msg::MoveUp
-                if model.assistant_mode == AssistantMode::Code => {}
             Msg::OverlayTab | Msg::MoveDown | Msg::OverlayBackTab | Msg::MoveUp => {
-                // Step through the quick actions that apply to what is focused, filling the
-                // question box with the selected one.
+                // Step through the quick actions of this view and mode that apply to what is
+                // focused, filling the question box with the selected one.
                 let backwards = matches!(msg, Msg::OverlayBackTab | Msg::MoveUp);
                 let current = *quick;
                 let ctx = model.assistant_context();
-                let available: Vec<(usize, String)> = QuickAction::ALL
+                let available: Vec<(usize, String)> = model
+                    .quick_actions()
                     .iter()
                     .enumerate()
                     .filter_map(|(i, action)| action.prompt(&ctx).map(|p| (i, p)))

@@ -94,7 +94,9 @@ pub enum CodeModeRefusal {
     NoWorkingTree,
     /// The worktree's directory is gone, or Git would prune it.
     WorktreeMissing,
-    /// The backend or agent is not one Code Mode is offered for.
+    /// The backend is not an ACP agent: headless Claude Code (`claude -p`) or an API.
+    Backend,
+    /// The ACP agent is not one Code Mode is offered for.
     Agent,
     /// The reviewer has not trusted this worktree for Code Mode yet.
     Untrusted,
@@ -125,9 +127,16 @@ impl CodeModeRefusal {
                 "This worktree's directory is missing or Git would prune it, so Code Mode cannot \
                  run in it."
             }
+            Self::Backend => {
+                "Code Mode needs an ACP agent: opencode, Codex (codex-acp), GitHub Copilot CLI or \
+                 Claude Code's ACP adapter (claude-agent-acp). Headless Claude Code and the \
+                 Anthropic and OpenAI-compatible APIs stay read-only. To use Claude Code, pick \
+                 Claude Code (ACP adapter) under Settings → Assistant."
+            }
             Self::Agent => {
-                "Code Mode is offered for opencode only. Pick opencode as the ACP agent under \
-                 Settings → Assistant."
+                "Code Mode is offered for opencode, Codex (codex-acp), GitHub Copilot CLI and \
+                 Claude Code's ACP adapter (claude-agent-acp), started by their own program name. \
+                 Pick one of them as the ACP agent under Settings → Assistant."
             }
             Self::Untrusted => "This worktree has not been trusted for Code Mode yet.",
             Self::Unchecked => {
@@ -236,8 +245,8 @@ pub fn code_mode_refusal(facts: &CodeModeFacts<'_>) -> Option<CodeModeRefusal> {
     if facts.worktree != WorktreePresence::Present {
         return Some(CodeModeRefusal::WorktreeMissing);
     }
-    if code_mode_agent(facts.config).is_err() {
-        return Some(CodeModeRefusal::Agent);
+    if let Err(refusal) = code_mode_agent(facts.config) {
+        return Some(refusal);
     }
     if !facts.trusted {
         return Some(CodeModeRefusal::Untrusted);
@@ -468,21 +477,63 @@ impl CodeModeDisk {
     }
 }
 
-/// File names of the agents Code Mode is offered for: opencode only, for now.
-const CODE_MODE_PROGRAMS: &[&str] = &["opencode", "opencode-ai"];
+/// An ACP agent Code Mode is offered for. Each asks the client before every edit and command
+/// it does not take for read-only, and is started with switches of its own so that it does
+/// (`super::acp`): the safety model is the same for all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CodeAgent {
+    /// opencode, in an agent of GlintDiff's own whose rules ask.
+    Opencode,
+    /// Codex through its ACP adapter, `codex-acp`.
+    Codex,
+    /// GitHub Copilot CLI (`copilot --acp`).
+    Copilot,
+    /// Claude Code through its ACP adapter, `claude-agent-acp`.
+    ClaudeAgent,
+}
 
-/// The agent command Code Mode would start, split into words, when the configuration names an
-/// agent Code Mode is offered for: the ACP backend with a command whose program is opencode
-/// itself. A wrapper (`npx`, `sh -c`, a script) is not recognised, so it is refused.
-pub fn code_mode_agent(config: &AssistantConfig) -> Result<Vec<String>, CodeModeRefusal> {
-    if config.backend != AssistantBackend::Acp {
-        return Err(CodeModeRefusal::Agent);
+impl CodeAgent {
+    /// The file names each agent's program is installed under.
+    const PROGRAMS: [(&'static [&'static str], Self); 4] = [
+        (&["opencode", "opencode-ai"], Self::Opencode),
+        (&["codex-acp"], Self::Codex),
+        (&["copilot"], Self::Copilot),
+        (&["claude-agent-acp"], Self::ClaudeAgent),
+    ];
+
+    /// What the reviewer is shown for the agent.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Opencode => "opencode",
+            Self::Codex => "Codex",
+            Self::Copilot => "GitHub Copilot CLI",
+            Self::ClaudeAgent => "Claude Code (ACP adapter)",
+        }
+    }
+}
+
+/// The agent Code Mode would start: the ACP backend with a command whose program is one of
+/// [`CodeAgent`]'s itself. A wrapper (`npx`, `sh -c`, a script) is not recognised, so it is
+/// refused. Headless Claude Code and the API backends are refused as [`CodeModeRefusal::Backend`]:
+/// they have no permission channel and stay read-only.
+pub fn code_mode_agent(config: &AssistantConfig) -> Result<CodeAgent, CodeModeRefusal> {
+    match config.backend {
+        AssistantBackend::Acp => {}
+        AssistantBackend::ClaudeCode | AssistantBackend::Anthropic | AssistantBackend::OpenAi => {
+            return Err(CodeModeRefusal::Backend);
+        }
+        AssistantBackend::Off => return Err(CodeModeRefusal::Agent),
     }
     let argv =
         super::acp::split_command(&config.acp.command).map_err(|_| CodeModeRefusal::Agent)?;
-    let Some(program) = argv.first() else {
-        return Err(CodeModeRefusal::Agent);
-    };
+    code_agent_of(&argv).ok_or(CodeModeRefusal::Agent)
+}
+
+/// The agent a command starts, going by its first word alone (its file name, without the
+/// directory, an `.exe` or `.cmd`, and case): what [`code_mode_agent`] decides by, and the launch
+/// again on the command it starts.
+pub(crate) fn code_agent_of(argv: &[String]) -> Option<CodeAgent> {
+    let program = argv.first()?;
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let base = [".exe", ".cmd"]
         .iter()
@@ -492,14 +543,10 @@ pub fn code_mode_agent(config: &AssistantConfig) -> Result<Vec<String>, CodeMode
                 .then(|| &base[..cut])
         })
         .unwrap_or(base);
-    if CODE_MODE_PROGRAMS
+    CodeAgent::PROGRAMS
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(base))
-    {
-        Ok(argv)
-    } else {
-        Err(CodeModeRefusal::Agent)
-    }
+        .find(|(names, _)| names.iter().any(|name| name.eq_ignore_ascii_case(base)))
+        .map(|(_, agent)| *agent)
 }
 
 /// What a call the agent asks permission for does, as its kind says.
@@ -1380,14 +1427,20 @@ impl WorkingTreeSnapshot {
     }
 }
 
-/// What the agent is told in Code Mode, in place of the review instructions.
+/// What the agent is told in Code Mode, in place of the review instructions. It names the
+/// review tools that work on review comments and never `resolve_comment`: no agent resolves a
+/// comment (Core Invariant #6), and the registry has no such tool.
 pub const CODE_SYSTEM_PROMPT: &str = "You are a coding agent working in the user's repository \
 through GlintDiff's Code Mode. You run in the checked-out working tree. You may read its files. \
 Every file edit, shell command and web fetch, and opening an environment file (`.env`) or a file \
 Git ignores, is shown to the user, who allows or rejects it; a rejected call must not be retried \
-in another form, and no command or search is a way around one. GlintDiff's review tools (the `glintdiff` MCP \
-server) describe the branch under review and its review comments. Make the change the user asks \
-for, keep it focused, and say briefly what you changed and why.";
+in another form, and no command or search is a way around one. Do not start sub-agents or \
+background tasks, and do not search the web: GlintDiff stops the answer when a call it was not \
+asked about changes something. GlintDiff's review tools (the MCP server whose name starts with \
+`glintdiff`) describe the branch and its review comments: `list_open_comments` lists the open \
+comments, `reply_to_comment` answers one, and `mark_comment_addressed` marks one addressed once \
+the change it asks for is made. Never resolve a comment: only the user does that. Make the \
+change the user asks for, keep it focused, and say briefly what you changed and why.";
 
 /// Where a Code Mode turn runs and how its permission requests are answered. The runner makes
 /// one per turn; the reviewer's answers come in through `broker`.
@@ -1538,29 +1591,39 @@ mod tests {
     }
 
     #[test]
-    fn only_opencode_is_offered_code_mode() {
+    fn only_the_agents_that_ask_are_offered_code_mode() {
         let target = DiffTarget::BranchAndWorkingTree;
         let workdir = Path::new("/work/repo");
-        for command in [
-            "opencode acp",
-            "/usr/local/bin/opencode acp",
-            "'/opt/my tools/opencode' acp",
-            "opencode-ai acp",
-            "OpenCode.exe acp",
+        for (command, agent) in [
+            ("opencode acp", CodeAgent::Opencode),
+            ("/usr/local/bin/opencode acp", CodeAgent::Opencode),
+            ("'/opt/my tools/opencode' acp", CodeAgent::Opencode),
+            ("opencode-ai acp", CodeAgent::Opencode),
+            ("OpenCode.exe acp", CodeAgent::Opencode),
+            ("codex-acp", CodeAgent::Codex),
+            ("/opt/bin/codex-acp", CodeAgent::Codex),
+            (
+                "copilot --acp --stdio --available-tools=glintdiff",
+                CodeAgent::Copilot,
+            ),
+            ("copilot --acp --stdio", CodeAgent::Copilot),
+            ("claude-agent-acp", CodeAgent::ClaudeAgent),
+            ("/usr/local/bin/claude-agent-acp", CodeAgent::ClaudeAgent),
         ] {
             let mut config = opencode();
             config.acp.command = command.to_string();
-            assert!(code_mode_agent(&config).is_ok(), "{command}");
+            assert_eq!(code_mode_agent(&config), Ok(agent), "{command}");
             assert_eq!(code_mode_refusal(&facts(&config, &target, workdir)), None);
         }
         for command in [
             "",
             "agy acp",
             "gemini --acp",
-            "claude-agent-acp",
-            "codex-acp",
-            "copilot --acp --stdio",
+            "grok --permission-mode default agent stdio",
+            "claude-code-acp",
             "npx opencode-ai acp",
+            "npx @agentclientprotocol/claude-agent-acp",
+            "env codex-acp",
             "sh -c 'opencode acp'",
             "opencoder acp",
             "'unclosed",
@@ -1574,19 +1637,35 @@ mod tests {
                 "{command}"
             );
         }
-        // Claude Code and the API backends have no Code Mode, whatever the ACP command says.
+        // Claude Code and the API backends have no Code Mode, whatever the ACP command says:
+        // they are told what to pick instead.
         for backend in [
             AssistantBackend::ClaudeCode,
             AssistantBackend::Anthropic,
             AssistantBackend::OpenAi,
-            AssistantBackend::Off,
         ] {
             let config = AssistantConfig {
                 backend,
                 ..opencode()
             };
-            assert_eq!(code_mode_agent(&config), Err(CodeModeRefusal::Agent));
+            assert_eq!(code_mode_agent(&config), Err(CodeModeRefusal::Backend));
+            assert_eq!(
+                code_mode_refusal(&facts(&config, &target, workdir)),
+                Some(CodeModeRefusal::Backend)
+            );
         }
+        let sentence = CodeModeRefusal::Backend.sentence();
+        assert!(
+            sentence.contains("Code Mode needs an ACP agent"),
+            "{sentence}"
+        );
+        assert!(sentence.contains("claude-agent-acp"), "{sentence}");
+        assert!(sentence.contains("stay read-only"), "{sentence}");
+        let off = AssistantConfig {
+            backend: AssistantBackend::Off,
+            ..opencode()
+        };
+        assert_eq!(code_mode_agent(&off), Err(CodeModeRefusal::Agent));
     }
 
     #[test]
@@ -2375,6 +2454,24 @@ mod tests {
                 assert!(!name.contains(word), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn code_mode_is_told_of_the_comment_tools_and_never_to_resolve() {
+        let names: Vec<&str> = super::super::tools::review_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        for tool in [
+            "list_open_comments",
+            "reply_to_comment",
+            "mark_comment_addressed",
+        ] {
+            assert!(names.contains(&tool), "{tool} is a review tool");
+            assert!(CODE_SYSTEM_PROMPT.contains(&format!("`{tool}`")), "{tool}");
+        }
+        assert!(!CODE_SYSTEM_PROMPT.contains("resolve_comment"));
+        assert!(CODE_SYSTEM_PROMPT.contains("Never resolve a comment"));
     }
 
     #[test]

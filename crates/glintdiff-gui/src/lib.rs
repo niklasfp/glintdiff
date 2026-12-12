@@ -797,6 +797,10 @@ pub struct AppState {
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
     pub code_wanted: bool,
+    /// The reviewer asked for Code Mode and the assistant's backend or agent has none: the
+    /// `AI` tab says why and offers Settings → Assistant while that is still so
+    /// ([`code_mode_ui::render_agent_note`]).
+    pub code_mode_note: bool,
     /// When the card of the request that waits became visible: its keys count only a moment
     /// later. Kept by the frames that build it ([`code_mode_ui::card_built`]).
     pub permission_arming: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
@@ -1132,6 +1136,7 @@ impl AppState {
             code_trust: None,
             code_disk: Default::default(),
             code_wanted: false,
+            code_mode_note: false,
             permission_arming: Default::default(),
             permission_card_built: Default::default(),
             window_visible: true,
@@ -1241,6 +1246,11 @@ impl AppState {
                 Err(CoreError::Git(_))
             );
         self
+    }
+
+    /// The quick actions of the `AI` tab: those of this view and of the assistant's mode.
+    pub fn quick_actions(&self) -> &'static [QuickAction] {
+        QuickAction::offered(self.view(), self.assistant_mode)
     }
 
     /// What the reviewer is looking at, sent along with an assistant question.
@@ -2044,6 +2054,12 @@ impl AppState {
 
     /// Asks one of the quick-action questions about what is currently focused.
     pub fn run_assistant_quick_action(&mut self, action: QuickAction) {
+        if !self.quick_actions().contains(&action) {
+            self.inspector_open = true;
+            self.inspector_tab = InspectorTab::Assistant;
+            self.status_message = Some(format!("\"{}\" is not available here.", action.label()));
+            return;
+        }
         match action.prompt(&self.assistant_context()) {
             Some(prompt) => {
                 self.ask_assistant(&prompt);
@@ -6711,6 +6727,24 @@ pub const SCENES: &[SceneDef] = &[
         repo_view_scene(s, false);
         allow_code_mode(s);
         s.code_trust = Some(PathBuf::from("/work/demo"));
+        s.status_message = None;
+    }),
+    // Code Mode asked for with headless Claude Code, which has none: the `AI` tab says why
+    // and offers Settings → Assistant.
+    ("repo-code-mode-agent-note", |s| {
+        repo_view_scene(s, false);
+        allow_code_mode(s);
+        s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        s.code_mode_note = true;
+        s.status_message = None;
+    }),
+    // Code Mode with Claude Code's ACP adapter, before a question: its quick actions.
+    ("repo-code-quick-actions", |s| {
+        repo_view_scene(s, false);
+        allow_code_mode(s);
+        s.app_config.assistant.acp.command = "claude-agent-acp".to_string();
+        s.enter_code_mode();
+        s.code_assistant = AssistantChat::default();
         s.status_message = None;
     }),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps

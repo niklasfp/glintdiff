@@ -2,8 +2,9 @@
 //! show the same transcript, quick actions, and citations.
 
 use crate::store::{CommentProposal, DiffSide};
+use crate::workspace_view::WorkspaceView;
 
-use super::code_mode::{PermissionDecision, PermissionPrompt};
+use super::code_mode::{AssistantMode, PermissionDecision, PermissionPrompt};
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::session::AssistantEvent;
 use super::tools::describe_tool_call;
@@ -472,16 +473,31 @@ impl PromptContext {
     }
 }
 
-/// One-step prompts offered next to the question box.
+/// One-step prompts offered next to the question box. Which ones are offered depends on the
+/// view and the assistant's mode ([`QuickAction::offered`]): the review questions in Review
+/// View, questions about the code in Repo View's Ask, and changes to make in its Code Mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickAction {
     AskAboutHunk,
     ReviewFile,
     CheckAgainstSpec,
     SummarizeBranch,
+    /// Repo View, Ask: what the focused file does.
+    ExplainFile,
+    /// Repo View, Ask: what the symbol at the cursor does.
+    ExplainSymbol,
+    /// Repo View, Ask: the open review comments, summarised.
+    SummarizeComments,
+    /// Code Mode: the changes the open review comments ask for.
+    AddressComments,
+    /// Code Mode: a refactoring of the symbol at the cursor.
+    RefactorSymbol,
+    /// Code Mode: tests for the focused file.
+    WriteTests,
 }
 
 impl QuickAction {
+    /// The quick actions of Review View.
     pub const ALL: [Self; 4] = [
         Self::AskAboutHunk,
         Self::ReviewFile,
@@ -489,12 +505,42 @@ impl QuickAction {
         Self::SummarizeBranch,
     ];
 
+    /// The quick actions of Repo View's Ask.
+    pub const REPO_ASK: [Self; 3] = [
+        Self::ExplainFile,
+        Self::ExplainSymbol,
+        Self::SummarizeComments,
+    ];
+
+    /// The quick actions of Code Mode.
+    pub const CODE: [Self; 3] = [
+        Self::AddressComments,
+        Self::RefactorSymbol,
+        Self::WriteTests,
+    ];
+
+    /// The quick actions offered in `view` with the assistant in `mode`, in the order they are
+    /// shown. Code Mode exists only in Repo View; it is offered its own whatever `view` says.
+    pub fn offered(view: WorkspaceView, mode: AssistantMode) -> &'static [Self] {
+        match (mode, view) {
+            (AssistantMode::Code, _) => &Self::CODE,
+            (AssistantMode::ReviewReadOnly, WorkspaceView::Repo) => &Self::REPO_ASK,
+            (AssistantMode::ReviewReadOnly, WorkspaceView::Review) => &Self::ALL,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::AskAboutHunk => "Ask about focused hunk",
             Self::ReviewFile => "Review focused file",
             Self::CheckAgainstSpec => "Check against Jira spec",
             Self::SummarizeBranch => "Summarize branch",
+            Self::ExplainFile => "Explain focused file",
+            Self::ExplainSymbol => "Explain symbol at cursor",
+            Self::SummarizeComments => "Summarize open review comments",
+            Self::AddressComments => "Address open review comments",
+            Self::RefactorSymbol => "Refactor focused symbol",
+            Self::WriteTests => "Write tests for focused file",
         }
     }
 
@@ -505,11 +551,25 @@ impl QuickAction {
             Self::ReviewFile => "file",
             Self::CheckAgainstSpec => "spec",
             Self::SummarizeBranch => "branch",
+            Self::ExplainFile => "explain-file",
+            Self::ExplainSymbol => "explain-symbol",
+            Self::SummarizeComments => "summarize-comments",
+            Self::AddressComments => "address-comments",
+            Self::RefactorSymbol => "refactor-symbol",
+            Self::WriteTests => "write-tests",
         }
     }
 
     /// The question this action asks, or `None` when it does not apply to `ctx`.
     pub fn prompt(self, ctx: &PromptContext) -> Option<String> {
+        // The symbol at the cursor, as the question names it: the line it is on, in the file.
+        let at_cursor = || {
+            let path = ctx.focused_path.as_deref()?;
+            let (_, line) = ctx.cursor?;
+            Some(format!(
+                "the symbol at line {line} of {path} (the function, type or item the cursor is in)"
+            ))
+        };
         match self {
             Self::AskAboutHunk => {
                 let path = ctx.focused_path.as_deref()?;
@@ -541,6 +601,44 @@ impl QuickAction {
                  that deserve the closest review."
                     .to_string(),
             ),
+            Self::ExplainFile => {
+                let path = ctx.focused_path.as_deref()?;
+                Some(format!(
+                    "Explain {path}: what it is for, its main parts and how they fit together, \
+                     and where the rest of the code uses it."
+                ))
+            }
+            Self::ExplainSymbol => Some(format!(
+                "Explain {}: what it does, how it is used, and anything about it that is easy \
+                 to get wrong.",
+                at_cursor()?
+            )),
+            Self::SummarizeComments => Some(
+                "Summarize the open review comments (list_open_comments): group them by file, \
+                 say what each one asks for, and point out the ones that block."
+                    .to_string(),
+            ),
+            Self::AddressComments => Some(
+                "Address the open review comments. List them with list_open_comments, make the \
+                 change each one asks for, then reply to it with reply_to_comment saying what you \
+                 changed and mark it addressed with mark_comment_addressed. Leave a comment you \
+                 do not agree with or cannot address unchanged and reply saying why. Never \
+                 resolve a comment: the reviewer does that."
+                    .to_string(),
+            ),
+            Self::RefactorSymbol => Some(format!(
+                "Refactor {} to make it clearer and simpler without changing what it does. Keep \
+                 the change focused, update its callers if its signature changes, and say what \
+                 you changed.",
+                at_cursor()?
+            )),
+            Self::WriteTests => {
+                let path = ctx.focused_path.as_deref()?;
+                Some(format!(
+                    "Write tests for {path}, next to the existing tests and in their style, that \
+                     cover its main behaviour and edge cases. Say how to run them."
+                ))
+            }
         }
     }
 }
@@ -796,5 +894,89 @@ mod tests {
         assert!(message.text().contains("Focused file: src/lib.rs"));
         assert_eq!(QuickAction::ALL.len(), 4);
         assert_eq!(QuickAction::ReviewFile.key(), "file");
+    }
+
+    #[test]
+    fn each_view_and_mode_offers_its_own_quick_actions() {
+        use QuickAction as Q;
+        assert_eq!(
+            Q::offered(WorkspaceView::Review, AssistantMode::ReviewReadOnly),
+            &Q::ALL
+        );
+        assert_eq!(
+            Q::offered(WorkspaceView::Repo, AssistantMode::ReviewReadOnly),
+            &[Q::ExplainFile, Q::ExplainSymbol, Q::SummarizeComments]
+        );
+        assert_eq!(
+            Q::offered(WorkspaceView::Repo, AssistantMode::Code),
+            &[Q::AddressComments, Q::RefactorSymbol, Q::WriteTests]
+        );
+        let labels: Vec<&str> = Q::REPO_ASK
+            .iter()
+            .chain(&Q::CODE)
+            .map(|q| q.label())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Explain focused file",
+                "Explain symbol at cursor",
+                "Summarize open review comments",
+                "Address open review comments",
+                "Refactor focused symbol",
+                "Write tests for focused file",
+            ]
+        );
+        let mut keys: Vec<&str> = Q::ALL
+            .iter()
+            .chain(&Q::REPO_ASK)
+            .chain(&Q::CODE)
+            .map(|q| q.key())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 10, "every key is its own");
+
+        // Without a file or a cursor only the comment actions apply.
+        let mut ctx = PromptContext::default();
+        let applies = |ctx: &PromptContext| -> Vec<Q> {
+            Q::REPO_ASK
+                .iter()
+                .chain(&Q::CODE)
+                .copied()
+                .filter(|q| q.prompt(ctx).is_some())
+                .collect()
+        };
+        assert_eq!(applies(&ctx), [Q::SummarizeComments, Q::AddressComments]);
+        ctx.focused_path = Some("src/lib.rs".into());
+        assert_eq!(
+            applies(&ctx),
+            [
+                Q::ExplainFile,
+                Q::SummarizeComments,
+                Q::AddressComments,
+                Q::WriteTests
+            ]
+        );
+        ctx.cursor = Some((DiffSide::New, 12));
+        assert_eq!(applies(&ctx).len(), 6);
+        assert!(
+            Q::RefactorSymbol
+                .prompt(&ctx)
+                .unwrap()
+                .contains("the symbol at line 12 of src/lib.rs")
+        );
+
+        // Addressing comments goes through the review tools, and never resolves one.
+        let address = Q::AddressComments.prompt(&ctx).unwrap();
+        for tool in [
+            "list_open_comments",
+            "reply_to_comment",
+            "mark_comment_addressed",
+        ] {
+            assert!(address.contains(tool), "{tool}: {address}");
+        }
+        assert!(!address.contains("resolve_comment"), "{address}");
+        assert!(address.contains("Never resolve a comment"), "{address}");
     }
 }

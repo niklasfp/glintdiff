@@ -99,6 +99,8 @@ pub enum Action {
     QueueRefresh,
     /// `ga`, from the `AI` tab's `[Ask | Code]` toggle.
     ToggleAssistantMode,
+    /// Settings at the Assistant section, from the `AI` tab's note about Code Mode's agent.
+    OpenAssistantSettings,
     /// A button of the Code Mode permission card (`y`, `Y`, `n`).
     Permission(glintdiff_core::assistant::code_mode::PermissionDecision),
 }
@@ -122,6 +124,7 @@ impl Action {
             Self::DiscardSwitch => Msg::DiscardReviewSwitch,
             Self::QueueRefresh => Msg::Queue(crate::queue_view::QueueMsg::Refresh),
             Self::ToggleAssistantMode => Msg::ToggleAssistantMode,
+            Self::OpenAssistantSettings => Msg::OpenAssistantSettings,
             Self::Permission(decision) => Msg::AnswerPermission(decision),
         }
     }
