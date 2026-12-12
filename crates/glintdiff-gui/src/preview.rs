@@ -33,7 +33,7 @@ use rune_kit::{Kit, Markdown, MarkdownStyle, Stage, StageZoom};
 use crate::compare_ui::{self, CompareUi};
 use crate::front_matter_ui::{self, FrontMatterCard};
 use crate::markdown_ui;
-use crate::mermaid_ui::{self, LookKey, PreparedDiagram};
+use crate::mermaid_ui::{self, DiagramId, DiagramViews, DiagramZoom, LookKey, PreparedDiagram};
 use crate::theme::GuiTheme;
 use crate::{AppState, MainViewMode};
 
@@ -184,6 +184,8 @@ pub struct PreviewUi {
     /// Fenced Mermaid diagrams in the active Markdown preview currently showing their source
     /// instead of the rendered diagram, keyed by `(segment_index, block_index)`.
     mermaid_source_shown: HashSet<(usize, usize)>,
+    /// Scale and pan of each diagram on screen. Cleared with the file; layout is not redone.
+    pub(crate) diagram_views: DiagramViews,
     /// Last theme/font inputs checked by `refresh_mermaid_theme`, so idle polls skip rebuilding
     /// `GuiTheme` and `Kit`.
     mermaid_theme_inputs: Option<MermaidThemeInputs>,
@@ -215,6 +217,7 @@ impl PreviewUi {
             markdown: None,
             mermaid: None,
             mermaid_source_shown: HashSet::new(),
+            diagram_views: DiagramViews::default(),
             mermaid_theme_inputs: None,
             ready_seen: 0,
             text_scroll: Rc::default(),
@@ -371,6 +374,23 @@ impl PreviewUi {
             .filter(|m| m.source_len == source.len())
     }
 
+    /// Zooms the diagram under the pointer, or the focused one when the pointer is elsewhere.
+    pub(crate) fn zoom_mermaid_at_pointer(&mut self, step: DiagramZoom, tx: &Tx) -> bool {
+        let standalone = self.mermaid.is_some();
+        let Some(id) = self
+            .diagram_views
+            .target(tx, &self.mermaid_source_shown, standalone)
+        else {
+            return false;
+        };
+        self.diagram_views.zoom(id, step)
+    }
+
+    /// Sets a diagram's scale and pan before the first frame, for a headless scene.
+    pub(crate) fn seed_mermaid_zoom(&self, id: DiagramId, scale: f32, offset: [f32; 2]) {
+        self.diagram_views.seed(id, scale, offset);
+    }
+
     fn clear_file(&mut self) {
         self.old = None;
         self.new = None;
@@ -379,6 +399,7 @@ impl PreviewUi {
         self.markdown = None;
         self.mermaid = None;
         self.mermaid_source_shown.clear();
+        self.diagram_views.clear();
         self.mermaid_theme_inputs = None;
         self.ready_seen = 0;
         self.pending_scroll = None;
@@ -1123,7 +1144,13 @@ fn render_mermaid_file(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let (_, source) = s.preview_markdown_source().unwrap_or(("", ""));
     let loaded = s.preview.mermaid_of(source);
     let content = match loaded {
-        Some(mmd) => mermaid_ui::render_standalone(source, &mmd.diagram, theme, kit),
+        Some(mmd) => mermaid_ui::render_standalone(
+            source,
+            &mmd.diagram,
+            theme,
+            kit,
+            &s.preview.diagram_views,
+        ),
         None => col().padding(16.0).child(
             text(source.to_string())
                 .font(theme.mono(kit))
@@ -1166,12 +1193,14 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
     let mermaid_diagrams = loaded
         .map(|m| m.mermaid_diagrams.clone())
         .unwrap_or_default();
+    let mermaid_views = s.preview.diagram_views.clone();
     let mermaid_ctx = (!mermaid_diagrams.is_empty()).then(|| {
         (
             mermaid_diagrams,
             Rc::new(s.preview.mermaid_source_shown.clone()),
             Rc::new(theme.clone()),
             Rc::new(kit.clone()),
+            mermaid_views,
         )
     });
     let style = markdown_style(theme, kit, syn);
@@ -1202,8 +1231,13 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
                     None => image,
                 })
                 .on_link_tx(|st: &mut AppState, url, tx| st.open_preview_link(url, tx));
-            if let Some((diagrams, source_shown, theme_for_mermaid, kit_for_mermaid)) =
-                mermaid_ctx.clone()
+            if let Some((
+                diagrams,
+                source_shown,
+                theme_for_mermaid,
+                kit_for_mermaid,
+                diagram_views,
+            )) = mermaid_ctx.clone()
             {
                 md = md.diagram_renderer(move |src, ctx| {
                     let key = normalize_mermaid_source(src);
@@ -1217,6 +1251,7 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
                         show_source,
                         &theme_for_mermaid,
                         &kit_for_mermaid,
+                        &diagram_views,
                     ))
                 });
             } else {

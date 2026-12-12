@@ -30691,3 +30691,342 @@ fn mermaid_renders_in_diff_mode_with_full_file_context_and_skips_reparse_on_repo
         "repo_files_arrived must not re-parse Mermaid diagrams"
     );
 }
+
+/// A Markdown preview with two flowcharts, tall enough that the document can scroll.
+fn mermaid_zoom_doc() -> String {
+    let mut doc = "# Zoom\n\n\
+```mermaid\n\
+flowchart LR\n\
+  A[Alpha] --> B[Middle] --> C[Omega]\n\
+```\n\n\
+```mermaid\n\
+flowchart LR\n\
+  D[Other] --> E[Diagram]\n\
+```\n\n"
+        .to_string();
+    for n in 0..24 {
+        doc.push_str(&format!(
+            "A paragraph of notes under the diagrams, line {n}.\n\n"
+        ));
+    }
+    doc
+}
+
+fn element_rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .map(|e| e.rect)
+        .unwrap_or_else(|| panic!("no element {key}"))
+}
+
+fn rect_center(rect: [f32; 4]) -> [f32; 2] {
+    [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5]
+}
+
+fn point_inside(rect: [f32; 4], point: [f32; 2]) -> bool {
+    point[0] >= rect[0]
+        && point[0] <= rect[0] + rect[2]
+        && point[1] >= rect[1]
+        && point[1] <= rect[1] + rect[3]
+}
+
+fn hover_node<'a>(elements: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {
+    elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no {key}"))
+}
+
+#[test]
+fn mermaid_diagram_zooms_pans_and_leaves_document_scroll_alone() {
+    use crate::mermaid_ui::{DiagramId, DiagramZoom};
+
+    let fx = create_preview_fixture();
+    let doc = mermaid_zoom_doc();
+    std::fs::write(fx.config.repo_path.join("ZOOM.md"), &doc).unwrap();
+
+    for dark in [true, false] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        state.set_theme(if dark { "dark" } else { "light" }, dark);
+        state.open_repo_file("ZOOM.md", true);
+        let parses_before = crate::mermaid_ui::parse_count();
+        state.toggle_preview();
+        let parses_after_load = crate::mermaid_ui::parse_count();
+        assert_eq!(parses_after_load - parses_before, 2, "dark={dark}");
+
+        let mut rt = window_runtime(state);
+        settle_frames(&mut rt);
+
+        let view = element_rect(&rt, "mermaid-view-0-0");
+        let named = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("mermaid-view-0-0"))
+            .expect("diagram viewport");
+        assert_eq!(
+            named.label.as_deref(),
+            Some("Flowchart diagram"),
+            "dark={dark}"
+        );
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 0)),
+            Some(1.0),
+            "dark={dark}"
+        );
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 1)),
+            Some(1.0),
+            "the other diagram stays fitted, dark={dark}"
+        );
+
+        // Pointer on the card: + / - / 0 zoom that diagram and leave the other fitted.
+        let center = rect_center(view);
+        rt.pointer_move(center[0], center[1]);
+        settle_frames(&mut rt);
+        window_key(&mut rt, Key::Text("+".into()), plain());
+        let zoomed = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 0))
+            .unwrap();
+        assert!((zoomed - 1.25).abs() < 1e-3, "dark={dark} scale={zoomed}");
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 1)),
+            Some(1.0)
+        );
+        window_key(&mut rt, Key::Text("-".into()), plain());
+        let back = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 0))
+            .unwrap();
+        assert!((back - 1.0).abs() < 1e-3, "dark={dark} scale={back}");
+        window_key(&mut rt, Key::Text("-".into()), plain());
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 0)),
+            Some(1.0),
+            "fitted is the floor"
+        );
+
+        for _ in 0..12 {
+            window_key(&mut rt, Key::Text("=".into()), plain());
+        }
+        let capped = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 0))
+            .unwrap();
+        assert!((capped - 8.0).abs() < 1e-3, "dark={dark} scale={capped}");
+
+        // A node that the zoom pushed outside the card comes back with a drag.
+        let outside = rt.elements().into_iter().find(|e| {
+            !e.exiting
+                && e.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("hover:n:"))
+                && !point_inside(element_rect(&rt, "mermaid-view-0-0"), rect_center(e.rect))
+        });
+        let outside = outside.expect("a zoomed node sits outside the card");
+        let node_key = outside.key.clone().unwrap();
+        let node_at = rect_center(outside.rect);
+        let view_now = element_rect(&rt, "mermaid-view-0-0");
+        let view_at = rect_center(view_now);
+        let dx = (view_at[0] - node_at[0]).clamp(-2000.0, 2000.0);
+        let dy = (view_at[1] - node_at[1]).clamp(-2000.0, 2000.0);
+        rt.pointer_down(view_at[0], view_at[1]);
+        rt.pointer_move(view_at[0] + dx, view_at[1] + dy);
+        rt.pointer_up(view_at[0] + dx, view_at[1] + dy);
+        settle_frames(&mut rt);
+        let brought = rect_center(element_rect(&rt, &node_key));
+        assert!(
+            point_inside(element_rect(&rt, "mermaid-view-0-0"), brought),
+            "dark={dark} {node_key} at {brought:?} still outside {:?}",
+            element_rect(&rt, "mermaid-view-0-0")
+        );
+        assert!(
+            rt.state
+                .preview
+                .diagram_views
+                .offset_of(DiagramId::Fence(0, 0))
+                .unwrap()
+                != [0.0, 0.0]
+        );
+
+        window_key(&mut rt, Key::Text("0".into()), plain());
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 0)),
+            Some(1.0)
+        );
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .offset_of(DiagramId::Fence(0, 0)),
+            Some([0.0, 0.0])
+        );
+
+        // A drag at the fitted size does not pan.
+        let fitted = element_rect(&rt, "mermaid-view-0-0");
+        let at = rect_center(fitted);
+        rt.pointer_down(at[0], at[1]);
+        rt.pointer_move(at[0] + 80.0, at[1] + 40.0);
+        rt.pointer_up(at[0] + 80.0, at[1] + 40.0);
+        settle_frames(&mut rt);
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .offset_of(DiagramId::Fence(0, 0)),
+            Some([0.0, 0.0]),
+            "dark={dark}"
+        );
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 0)),
+            Some(1.0)
+        );
+
+        // Modifier + wheel and a pinch zoom about the diagram while it is on screen.
+        let scroll_at = rt.state.preview.preview_scroll_pos().offset[1];
+        rt.pointer_move(at[0], at[1]);
+        settle_frames(&mut rt);
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, 80.0)
+                .at(at[0], at[1])
+                .mods(Mods {
+                    cmd: true,
+                    ..Mods::default()
+                })
+                .phase(rune::GesturePhase::Began),
+        );
+        settle_frames(&mut rt);
+        let pinched = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 0))
+            .unwrap();
+        assert!(pinched > 1.05, "dark={dark} cmd+wheel scale={pinched}");
+        assert!(
+            (rt.state.preview.preview_scroll_pos().offset[1] - scroll_at).abs() < 1.0,
+            "modifier wheel must not scroll the document"
+        );
+        rt.wheel_ended();
+        rt.magnify_event(rune::MagnifyEvent::new(0.3).at(at[0], at[1]));
+        settle_frames(&mut rt);
+        let pinched_more = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 0))
+            .unwrap();
+        assert!(
+            pinched_more > pinched + 0.05,
+            "dark={dark} pinch {pinched} -> {pinched_more}"
+        );
+
+        window_key(&mut rt, Key::Text("0".into()), plain());
+
+        // A plain wheel over the fitted diagram scrolls the document.
+        let over = rect_center(element_rect(&rt, "mermaid-view-0-0"));
+        rt.pointer_move(over[0], over[1]);
+        settle_frames(&mut rt);
+        let before_scroll = rt.state.preview.preview_scroll_pos().offset[1];
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, -160.0)
+                .at(over[0], over[1])
+                .phase(rune::GesturePhase::Began),
+        );
+        settle_frames(&mut rt);
+        rt.wheel_ended();
+        assert!(
+            rt.state.preview.preview_scroll_pos().offset[1] > before_scroll + 1.0,
+            "dark={dark} scroll {} -> {}",
+            before_scroll,
+            rt.state.preview.preview_scroll_pos().offset[1]
+        );
+        assert_eq!(
+            rt.state
+                .preview
+                .diagram_views
+                .scale_of(DiagramId::Fence(0, 0)),
+            Some(1.0),
+            "a plain wheel does not zoom"
+        );
+        // Node hover still lights the node under the pointer, fitted and zoomed.
+        rt.update(|_, tx| tx.scroll_to_instant("preview-scroll", 0.0, 0.0));
+        settle_frames(&mut rt);
+        let fitted_nodes = rt.elements();
+        let alpha_at = rect_center(hover_node(&fitted_nodes, "hover:n:A").rect);
+        rt.pointer_move(alpha_at[0], alpha_at[1]);
+        settle_frames(&mut rt);
+        assert_eq!(
+            hover_node(&rt.elements(), "hover:n:A").hover,
+            1.0,
+            "dark={dark} fitted hover"
+        );
+        rt.update(|s, _| {
+            s.preview
+                .diagram_views
+                .zoom(DiagramId::Fence(0, 0), DiagramZoom::In);
+        });
+        settle_frames(&mut rt);
+        let alpha_zoomed = rect_center(element_rect(&rt, "hover:n:A"));
+        rt.pointer_move(alpha_zoomed[0], alpha_zoomed[1]);
+        settle_frames(&mut rt);
+        assert_eq!(
+            hover_node(&rt.elements(), "hover:n:A").hover,
+            1.0,
+            "dark={dark} zoomed hover"
+        );
+
+        // Focus reaches the diagram without the pointer sitting on it.
+        rt.pointer_move(2.0, 2.0);
+        rt.update(|_, tx| tx.focus("mermaid-view-0-0", true));
+        settle_frames(&mut rt);
+        let focused_before = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 0))
+            .unwrap();
+        window_key(&mut rt, Key::Text("+".into()), plain());
+        let focused_after = rt
+            .state
+            .preview
+            .diagram_views
+            .scale_of(DiagramId::Fence(0, 0))
+            .unwrap();
+        assert!(
+            (focused_after - focused_before * 1.25).abs() < 1e-3,
+            "dark={dark} focused zoom {focused_before} -> {focused_after}"
+        );
+
+        assert_eq!(
+            crate::mermaid_ui::parse_count(),
+            parses_after_load,
+            "zoom and pan must not parse, dark={dark}"
+        );
+    }
+}
