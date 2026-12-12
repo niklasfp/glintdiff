@@ -54,7 +54,7 @@ use super::agent_process::AgentProcess;
 use super::code_mode::{
     Approval, CODE_SYSTEM_PROMPT, CodeAgent, CodeModeRefusal, CodeTurn, PermissionBroker,
     PermissionDecision, PermissionKind, PermissionPrompt, SessionAllowlist, code_agent_of,
-    is_ordinary_read, reads_need_asking, session_covers,
+    copilot_widening, is_ordinary_read, reads_need_asking, session_covers,
 };
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::opencode::{self, OwnedAgent};
@@ -2121,57 +2121,6 @@ const COPILOT_CODE_TOOLS: &[&str] = &[
     "rg",
 ];
 
-/// Switches of GitHub Copilot CLI (1.0.119, `copilot --help`) that let it do more than Code
-/// Mode's rules allow, each with why. Code Mode refuses a command that has one instead of
-/// taking it out, so the reviewer knows it is still in the agent command.
-const COPILOT_WIDENING: &[(&[&str], &str)] = &[
-    (
-        &[
-            "--allow-all",
-            "--yolo",
-            "--allow-all-tools",
-            "--allow-all-paths",
-            "--allow-all-urls",
-            "--allow-tool",
-            "--allow-url",
-            "--assisted-approval",
-        ],
-        "it lets Copilot act without asking you",
-    ),
-    (
-        &["--add-dir", "--plugin-dir", "--trust-folder", "-C"],
-        "it gives Copilot another folder, or loads configuration that runs code without asking",
-    ),
-    (
-        &["--agent"],
-        "a custom agent brings tools and MCP servers of its own",
-    ),
-    (
-        &["--additional-mcp-config", "--enable-mcp-server"],
-        "it starts MCP servers Code Mode does not know",
-    ),
-    (
-        &["--autopilot", "--mode"],
-        "Code Mode holds the session in the mode that asks before every change",
-    ),
-];
-
-/// The first word of a Copilot command that is one of [`COPILOT_WIDENING`]'s switches, as
-/// written (`--allow-tool=write`, `-C/tmp`), and why it widens.
-fn copilot_widening(argv: &[String]) -> Option<(&str, &'static str)> {
-    argv.iter().skip(1).find_map(|word| {
-        COPILOT_WIDENING.iter().find_map(|(switches, why)| {
-            let matches = switches.iter().any(|switch| {
-                word == switch
-                    || word
-                        .strip_prefix(switch)
-                        .is_some_and(|rest| rest.starts_with('=') || *switch == "-C")
-            });
-            matches.then_some((word.as_str(), *why))
-        })
-    })
-}
-
 /// The command a Code Mode turn starts GitHub Copilot CLI with: the reviewer's command without
 /// any `--available-tools` of its own (the preset's names GlintDiff's server under its fixed
 /// name, which is the whole list in Ask), and at its end `--available-tools=` with GlintDiff's
@@ -2179,14 +2128,13 @@ fn copilot_widening(argv: &[String]) -> Option<(&str, &'static str)> {
 /// GitHub documents the option. The command's first word is Copilot itself ([`code_agent_of`]),
 /// so what is added reaches Copilot.
 ///
-/// A command with a switch that lets Copilot do more ([`COPILOT_WIDENING`]) is refused, with
-/// the sentence that names it.
+/// A command with a switch that lets Copilot do more ([`copilot_widening`]) is refused, with
+/// the sentence [`code_mode_agent`](super::code_mode::code_mode_agent) refuses it with before.
 fn copilot_code_argv(argv: &[String], server: &ReviewServer) -> Result<Vec<String>, String> {
-    if let Some((word, why)) = copilot_widening(argv) {
-        return Err(format!(
-            "Code Mode does not start GitHub Copilot CLI with `{word}` in its command: {why}. \
-             Take it out of the agent command under Settings → Assistant to use Code Mode."
-        ));
+    if let Some(switch) = copilot_widening(argv) {
+        return Err(CodeModeRefusal::CopilotSwitch(switch)
+            .sentence()
+            .into_owned());
     }
     const OPTION: &str = "--available-tools";
     let mut kept = Vec::with_capacity(argv.len() + 1);
@@ -12142,7 +12090,7 @@ done
             ("copilot --acp --yolo", "--yolo", "without asking"),
             (
                 "copilot --acp --allow-tool=write",
-                "--allow-tool=write",
+                "--allow-tool",
                 "without asking",
             ),
             (
@@ -12160,16 +12108,19 @@ done
                 "--add-dir",
                 "another folder",
             ),
-            (
-                "copilot --acp -C/srv/other",
-                "-C/srv/other",
-                "another folder",
-            ),
+            ("copilot --acp -C/srv/other", "-C", "another folder"),
             (
                 "copilot --acp --plugin-dir=plugins",
-                "--plugin-dir=plugins",
+                "--plugin-dir",
                 "another folder",
             ),
+            (
+                "copilot --acp --worktree feature",
+                "--worktree",
+                "another folder",
+            ),
+            ("copilot --acp -w", "-w", "another folder"),
+            ("copilot --acp -wfeature", "-w", "another folder"),
             (
                 "copilot --acp --trust-folder",
                 "--trust-folder",
@@ -12193,7 +12144,7 @@ done
             ),
             (
                 "copilot --acp --mode=autopilot",
-                "--mode=autopilot",
+                "--mode",
                 "the mode that asks",
             ),
         ] {
@@ -12202,8 +12153,22 @@ done
             assert!(sentence.contains(why), "{sentence}");
             assert!(sentence.contains("Settings → Assistant"), "{sentence}");
         }
-        // Switches that only narrow what Copilot does, or name nothing of the kind, stay.
+        // Short switches written together are refused whatever their letters are, since
+        // Copilot reads `-sC/srv/other` as `-s -C /srv/other`.
         for command in [
+            "copilot --acp -sC/srv/other",
+            "copilot --acp -sC /srv/other",
+            "copilot --acp -sw",
+            "copilot --acp -si",
+        ] {
+            let sentence = refusal(command);
+            assert!(sentence.contains("written together"), "{sentence}");
+            assert!(sentence.contains("Settings → Assistant"), "{sentence}");
+        }
+        // Switches that only narrow what Copilot does, or name nothing of the kind, stay, and so
+        // does a short switch written alone.
+        for command in [
+            "copilot --acp -s",
             "copilot --acp --deny-tool=shell --excluded-tools web_fetch",
             "copilot --acp --model gpt-5 --agentic-thing",
             "copilot --acp --allow-all-mcp-server-instructions",

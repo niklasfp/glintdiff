@@ -4775,7 +4775,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     if s.code_trust.is_some() {
         s.pending_g = false;
-        return code_mode_ui::trust_key(s, e);
+        return code_mode_ui::trust_window_key(s, e, tx);
     }
 
     // Without a repository the keys are the start page's.

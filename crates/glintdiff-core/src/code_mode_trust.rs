@@ -176,7 +176,9 @@ impl CodeModeTrust {
 }
 
 /// What the trust question says before a worktree's first Code Mode turn with `agent`: exactly
-/// what starting that agent there does, and nothing the code does not hold to.
+/// what starting that agent there does, and nothing the code does not hold to. The question
+/// comes first, then what holds whichever agent it names (the trust covers every agent, which
+/// of them read without asking, the trust is the folder's), then what is the agent's own.
 pub fn trust_question(workdir: &Path, agent: CodeAgent) -> Vec<String> {
     let mut lines = vec![format!(
         "Start {} in Code Mode in {}?",
@@ -230,13 +232,14 @@ pub fn trust_question(workdir: &Path, agent: CodeAgent) -> Vec<String> {
             "The worktree's Claude Code settings, hooks and CLAUDE.md are not loaded when it \
              starts. The agent may still read a file such as CLAUDE.md.",
             "Your own Claude Code configuration still applies: the MCP servers it names start \
-             with the agent, and it asks you before it calls one of their tools; your hooks run \
-             as your own code, and an allow rule of yours makes a change complete without \
-             asking, which stops the answer.",
+             with the agent, and your hooks run as your own code. An allow rule of yours, for a \
+             change or for one of those servers' tools, lets the call run without asking; that \
+             stops the answer, but only once the call has run.",
         ],
     };
-    lines.extend(sentences.iter().map(|s| s.to_string()));
+    // What holds for every agent comes first, so a short dialog shows it before it scrolls.
     lines.extend(shared_sentences(agent));
+    lines.extend(sentences.iter().map(|s| s.to_string()));
     lines
 }
 
@@ -413,6 +416,21 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains("again if its folder moves"), "{text}");
+            // The question first, then what holds for every agent, before the agent's own
+            // sentences, so a short dialog shows it without scrolling.
+            let lines = trust_question(Path::new("/w"), agent);
+            assert!(
+                lines[1].starts_with("Trusting this worktree trusts it"),
+                "{lines:?}"
+            );
+            assert!(
+                lines[2].contains("caught only after it has happened"),
+                "{lines:?}"
+            );
+            assert!(
+                lines[3].starts_with("Trust belongs to this folder's path"),
+                "{lines:?}"
+            );
         }
         let readers: Vec<CodeAgent> = CodeAgent::ALL
             .into_iter()
@@ -446,6 +464,16 @@ mod tests {
         );
         let claude = trust_question(Path::new("/w"), CodeAgent::ClaudeAgent).join(" ");
         assert!(claude.contains("CLAUDE.md are not loaded"));
-        assert!(claude.contains("asks you before it calls one of their tools"));
+        // An allow rule lets a call of the reviewer's MCP servers run unasked: nothing says the
+        // agent asks first.
+        assert!(!claude.contains("asks you before it calls"), "{claude}");
+        assert!(
+            claude.contains(
+                "An allow rule of yours, for a change or for one of those servers' tools, lets \
+                 the call run without asking; that stops the answer, but only once the call has \
+                 run."
+            ),
+            "{claude}"
+        );
     }
 }

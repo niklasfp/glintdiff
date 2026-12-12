@@ -609,6 +609,7 @@ fn scrolls_with_keys(overlay: &Overlay) -> bool {
             | Overlay::Settings(_)
             | Overlay::ReviewQueue
             | Overlay::Help { .. }
+            | Overlay::CodeModeTrust { .. }
     )
 }
 

@@ -158,11 +158,12 @@ pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
         Some(CodeModeRefusal::Untrusted) => {
             model.overlay = Overlay::CodeModeTrust {
                 workdir: model.context.workdir.clone(),
+                scroll: 0,
             };
         }
         Some(refusal) => {
             // The agent is the reviewer's to change: the `AI` tab says how, and stays open.
-            if matches!(refusal, CodeModeRefusal::Backend | CodeModeRefusal::Agent) {
+            if refusal.is_assistant_setting() {
                 model.code_mode_note = true;
                 model.inspector_open = true;
                 model.inspector_tab = InspectorTab::Assistant;
@@ -173,8 +174,8 @@ pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
 }
 
 /// Why Code Mode cannot run with the assistant as it is set up, when the reviewer asked for it
-/// and that is still so: the backend is not an ACP agent, or the agent is not one Code Mode is
-/// offered for. The `AI` tab says so in a note with the way to Settings → Assistant
+/// and that is still so: the backend is not an ACP agent, the agent is not one Code Mode is
+/// offered for, or its command has a switch Code Mode refuses. The `AI` tab says so in a note with the way to Settings → Assistant
 /// ([`note_rows`]), until the reviewer changes the agent or leaves Repo View.
 pub fn agent_note(model: &AppModel) -> Option<CodeModeRefusal> {
     if !model.code_mode_note
@@ -198,7 +199,7 @@ pub fn note_rows(model: &AppModel, width: usize) -> Vec<(Line<'static>, Vec<Segm
     };
     let t = &model.tui_theme;
     let mut rows: Vec<(Line<'static>, Vec<Segment>)> =
-        wrap_words(refusal.sentence(), width.saturating_sub(2))
+        wrap_words(&refusal.sentence(), width.saturating_sub(2))
             .into_iter()
             .map(|row| {
                 let text = format!(" {row}");
@@ -615,24 +616,40 @@ pub fn permission_entry(
     )]
 }
 
-/// The question before Code Mode first starts in a worktree.
+/// How the trust question was drawn: the offset of its text on screen, how far it can scroll,
+/// and how many of its rows show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustDialogDrawn {
+    pub scroll: usize,
+    pub max_scroll: usize,
+    pub page: usize,
+}
+
+/// The question before Code Mode first starts in a worktree. Its keys stay on the last row
+/// whatever the size; the text above them scrolls from `scroll` when it does not fit, and the
+/// bottom border says which way there is more.
 pub fn render_trust_dialog(
     model: &AppModel,
     frame: &mut Frame<'_>,
     area: Rect,
     workdir: &std::path::Path,
-) {
+    scroll: usize,
+) -> TrustDialogDrawn {
     let t = &model.tui_theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let agent = code_mode_agent(&model.config.assistant).unwrap_or(CodeAgent::Opencode);
-    for (i, sentence) in trust_question(workdir, agent).into_iter().enumerate() {
+    let sentences = trust_question(workdir, agent);
+    let count = sentences.len();
+    for (i, sentence) in sentences.into_iter().enumerate() {
         let style = if i == 0 {
             Style::default().fg(t.ink).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(t.ink)
         };
         lines.push(Line::styled(sentence, style));
-        lines.push(Line::raw(""));
+        if i + 1 < count {
+            lines.push(Line::raw(""));
+        }
     }
     let confirm = format!("Enter: {TRUST_CONFIRM_LABEL}");
     let cancel = format!("Esc: {TRUST_CANCEL_LABEL}");
@@ -647,14 +664,18 @@ pub fn render_trust_dialog(
     let text = Paragraph::new(lines)
         .style(t.surface_style())
         .wrap(Wrap { trim: false });
-    let width = area.width.saturating_mul(70) / 100;
-    let width = width.max(40).min(area.width);
-    // The rows the text takes as it is wrapped, word by word, then the buttons' own row and
-    // the border: the buttons are drawn apart, so they stay on screen however the text wraps.
+    // Wide enough at a small terminal that the sentences every agent shares fit above the
+    // keys at 80 by 24.
+    let width = (area.width.saturating_mul(70) / 100)
+        .max(area.width.min(76))
+        .min(area.width);
+    // The rows the text takes as it is wrapped, word by word, then a blank row and the keys'
+    // own row, and the border: the keys are drawn apart, so they stay on screen however the
+    // text wraps or scrolls.
     let text_rows = text.line_count(width.saturating_sub(4).max(1));
     let height = u16::try_from(text_rows)
         .unwrap_or(u16::MAX)
-        .saturating_add(3)
+        .saturating_add(4)
         .min(area.height);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -670,6 +691,27 @@ pub fn render_trust_dialog(
         .style(t.surface_style())
         .border_style(Style::default().fg(t.warn));
     let inner = block.inner(popup);
+    // The text's rows: all of the inside but the keys' row and the blank row above it, which
+    // goes first when the screen is very short.
+    let text_height = inner
+        .height
+        .saturating_sub(if inner.height >= 4 { 2 } else { 1 });
+    let page = usize::from(text_height);
+    let max_scroll = text_rows.saturating_sub(page);
+    let scroll = scroll.min(max_scroll);
+    // The hint sits in the bottom border, so the text loses no row to it.
+    let block = if max_scroll == 0 {
+        block
+    } else {
+        let hint = if scroll == 0 {
+            " ↓ more below: j/k or PgDn to scroll "
+        } else if scroll < max_scroll {
+            " ↑↓ more above and below: j/k to scroll "
+        } else {
+            " ↑ more above: k or PgUp to scroll "
+        };
+        block.title_bottom(Line::styled(hint, Style::default().fg(t.muted)).centered())
+    };
     frame.render_widget(block, popup);
     let button_row = Rect {
         y: inner.bottom().saturating_sub(1),
@@ -677,9 +719,9 @@ pub fn render_trust_dialog(
         ..inner
     };
     frame.render_widget(
-        text,
+        text.scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
         Rect {
-            height: inner.height.saturating_sub(1),
+            height: text_height,
             ..inner
         },
     );
@@ -696,6 +738,11 @@ pub fn render_trust_dialog(
             (cancel.as_str(), Some(Action::Cancel)),
         ],
     );
+    TrustDialogDrawn {
+        scroll,
+        max_scroll,
+        page,
+    }
 }
 
 /// Cuts `text` to `max` columns with an ellipsis.

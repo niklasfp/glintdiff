@@ -20751,7 +20751,7 @@ fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
     assert!(update(&mut off, Msg::ToggleAssistantMode).is_empty());
     assert_eq!(
         off.status_message.as_deref(),
-        Some(CodeModeRefusal::NotAllowed.sentence())
+        Some(&*CodeModeRefusal::NotAllowed.sentence())
     );
 
     // Review View shows the static `Read-only` badge, and the toggle refuses there.
@@ -20782,7 +20782,7 @@ fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
     assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
     assert_eq!(
         model.status_message.as_deref(),
-        Some(CodeModeRefusal::Agent.sentence())
+        Some(&*CodeModeRefusal::Agent.sentence())
     );
     let _ = update(&mut model, Msg::CodeModeChecked(None));
     assert_eq!(model.assistant_mode, AssistantMode::Code);
@@ -20905,7 +20905,7 @@ fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_setting
         assert_eq!(model.inspector_tab, InspectorTab::Assistant);
         assert_eq!(
             model.status_message.as_deref(),
-            Some(CodeModeRefusal::Backend.sentence())
+            Some(&*CodeModeRefusal::Backend.sentence())
         );
         let screen = render_to_string(&mut model, 200, 40);
         assert!(
@@ -20967,7 +20967,8 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
     assert_eq!(
         model.overlay,
         Overlay::CodeModeTrust {
-            workdir: workdir.clone()
+            workdir: workdir.clone(),
+            scroll: 0,
         }
     );
     let screen = render_to_string(&mut model, 160, 40);
@@ -21023,6 +21024,180 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
     let _ = update(&mut model, Msg::OverlayCancel);
     assert_eq!(model.overlay, Overlay::None);
     assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+}
+
+#[test]
+fn copilot_with_a_switch_that_lets_it_do_more_is_refused_before_the_trust_question() {
+    use glintdiff_core::assistant::code_mode::{CodeModeRefusal, CopilotSwitch};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    model.config.assistant.acp.command = "copilot --acp --stdio -sC/srv/other".to_string();
+    // Before the disk is read, and before anything says whether the worktree is trusted, the
+    // command is refused: no trust question.
+    let refusal = CodeModeRefusal::CopilotSwitch(CopilotSwitch::Combined);
+    let checked = glintdiff_tui::code_mode_view::check_now(&mut model);
+    assert!(
+        matches!(checked, Some(Msg::CodeModeChecked(Some(r))) if r == refusal),
+        "{checked:?}"
+    );
+    let _ = update(&mut model, Msg::ToggleAssistantMode);
+    let _ = update(&mut model, checked.unwrap());
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(model.status_message.as_deref(), Some(&*refusal.sentence()));
+    assert_eq!(
+        glintdiff_tui::code_mode_view::agent_note(&model),
+        Some(refusal)
+    );
+    let screen = render_to_string(&mut model, 200, 40);
+    assert!(screen.contains("written together"), "{screen}");
+    assert!(screen.contains("Open Settings → Assistant (,)"), "{screen}");
+}
+
+/// The text inside the trust question's border on a rendered screen, its rows joined by a
+/// space, so a sentence the dialog wrapped reads whole.
+fn trust_dialog_text(screen: &str) -> String {
+    let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+    let top = rows
+        .iter()
+        .position(|row| {
+            row.iter()
+                .collect::<String>()
+                .contains("Trust this worktree for Code Mode?")
+        })
+        .expect("the trust question is on screen");
+    let left = rows[top].iter().position(|c| *c == '┌').unwrap();
+    let right = rows[top].iter().rposition(|c| *c == '┐').unwrap();
+    let mut text = Vec::new();
+    for row in &rows[top + 1..] {
+        if row.get(left) == Some(&'└') {
+            break;
+        }
+        let inside: String = row[left + 1..right].iter().collect();
+        let inside = inside.trim();
+        if !inside.is_empty() {
+            text.push(inside.to_string());
+        }
+    }
+    text.join(" ")
+}
+
+#[test]
+fn the_trust_question_shows_what_holds_for_every_agent_first_and_scrolls_at_a_small_terminal() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use glintdiff_core::assistant::code_mode::code_mode_agent;
+    use glintdiff_core::code_mode_trust::trust_question;
+    use glintdiff_tui::runtime::map_key_event;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for command in [
+        "opencode acp",
+        "codex-acp",
+        "copilot --acp --stdio",
+        "claude-agent-acp",
+    ] {
+        for (cols, rows) in [(80, 24), (100, 30)] {
+            let mut model = code_mode_model(&ws);
+            model.config.assistant.acp.command = command.to_string();
+            let workdir = std::path::PathBuf::from("/work/demo");
+            model.overlay = Overlay::CodeModeTrust {
+                workdir: workdir.clone(),
+                scroll: 0,
+            };
+            let sentences =
+                trust_question(&workdir, code_mode_agent(&model.config.assistant).unwrap());
+            let at = format!("{command} at {cols}x{rows}");
+
+            // Without scrolling: the question, the three sentences every agent shares, the keys,
+            // and the marker that there is more below.
+            let screen = render_to_string(&mut model, cols, rows);
+            let text = trust_dialog_text(&screen);
+            for sentence in &sentences[..4] {
+                assert!(
+                    text.contains(sentence.as_str()),
+                    "{at}: {sentence}\n{screen}"
+                );
+            }
+            assert!(
+                text.contains("Enter: Trust and start Code Mode    Esc: Cancel"),
+                "{at}\n{screen}"
+            );
+            assert!(screen.contains("more below"), "{at}\n{screen}");
+            assert!(!screen.contains("more above"), "{at}\n{screen}");
+
+            // Scrolling a row at a time reaches every sentence, and the keys stay in view.
+            let mut seen = vec![false; sentences.len()];
+            let mut last = None;
+            for _ in 0..200 {
+                let text = trust_dialog_text(&render_to_string(&mut model, cols, rows));
+                assert!(
+                    text.ends_with("Enter: Trust and start Code Mode    Esc: Cancel"),
+                    "{at}: {text}"
+                );
+                for (i, sentence) in sentences.iter().enumerate() {
+                    seen[i] |= text.contains(sentence.as_str());
+                }
+                let Overlay::CodeModeTrust { scroll, .. } = model.overlay else {
+                    panic!("{:?}", model.overlay);
+                };
+                if last == Some(scroll) {
+                    break;
+                }
+                last = Some(scroll);
+                let msg = map_key_event(press(KeyCode::Char('j')), &model.overlay, 10).unwrap();
+                let _ = update(&mut model, msg);
+            }
+            assert!(seen.iter().all(|seen| *seen), "{at}: {seen:?}");
+            let screen = render_to_string(&mut model, cols, rows);
+            assert!(screen.contains("more above"), "{at}\n{screen}");
+            assert!(!screen.contains("more below"), "{at}\n{screen}");
+
+            // `End`, PgUp, `k`, PgDn and `Home` move it too, and never past either end.
+            let scroll_after = |model: &mut AppModel, key| {
+                let msg = map_key_event(press(key), &model.overlay, 10).unwrap();
+                let _ = update(model, msg);
+                let screen = render_to_string(model, cols, rows);
+                assert!(
+                    screen.contains("Esc: Cancel"),
+                    "{at} after {key:?}\n{screen}"
+                );
+                match model.overlay {
+                    Overlay::CodeModeTrust { scroll, .. } => scroll,
+                    _ => panic!("{:?}", model.overlay),
+                }
+            };
+            let max = scroll_after(&mut model, KeyCode::End);
+            assert!(max > 0, "{at}");
+            assert!(scroll_after(&mut model, KeyCode::PageUp) < max, "{at}");
+            assert_eq!(scroll_after(&mut model, KeyCode::PageDown), max, "{at}");
+            assert_eq!(scroll_after(&mut model, KeyCode::Down), max, "{at}");
+            assert_eq!(
+                scroll_after(&mut model, KeyCode::Char('k')),
+                max - 1,
+                "{at}"
+            );
+            assert_eq!(
+                scroll_after(&mut model, KeyCode::Up),
+                max.saturating_sub(2),
+                "{at}"
+            );
+            assert_eq!(scroll_after(&mut model, KeyCode::Home), 0, "{at}");
+            assert_eq!(scroll_after(&mut model, KeyCode::PageUp), 0, "{at}");
+            let _ = scroll_after(&mut model, KeyCode::Char('G'));
+            // The keys that answer still answer.
+            assert!(matches!(
+                map_key_event(press(KeyCode::Enter), &model.overlay, 10),
+                Some(Msg::OverlayConfirm)
+            ));
+            assert!(matches!(
+                map_key_event(press(KeyCode::Esc), &model.overlay, 10),
+                Some(Msg::OverlayCancel)
+            ));
+        }
+    }
 }
 
 #[test]
@@ -21669,7 +21844,7 @@ mod code_mode_and_browsing {
         assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
         assert_eq!(
             model.status_message.as_deref(),
-            Some(CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
         );
         // Nor does a check that was passed before the ref was browsed start it.
         model.status_message = None;
@@ -21677,7 +21852,7 @@ mod code_mode_and_browsing {
         assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
         assert_eq!(
             model.status_message.as_deref(),
-            Some(CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
         );
     }
 

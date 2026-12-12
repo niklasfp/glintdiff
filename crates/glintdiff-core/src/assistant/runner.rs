@@ -813,7 +813,7 @@ mod tests {
         };
         assert!(
             refused(&mut runners, range, config.clone(), repo.clone())
-                .contains(super::super::code_mode::CodeModeRefusal::Snapshot.sentence())
+                .contains(&*super::super::code_mode::CodeModeRefusal::Snapshot.sentence())
         );
         let mut off = config.clone();
         off.allow_code_mode = false;
@@ -824,7 +824,7 @@ mod tests {
                 off,
                 repo.clone()
             )
-            .contains(super::super::code_mode::CodeModeRefusal::NotAllowed.sentence())
+            .contains(&*super::super::code_mode::CodeModeRefusal::NotAllowed.sentence())
         );
         let mut browsing = code_launch(WorkspaceView::Repo, None);
         browsing.browse = Some(BrowseRef::new("1f2e3d4c", "v1.0"));
@@ -835,7 +835,7 @@ mod tests {
                 config.clone(),
                 Some(browsing)
             )
-            .contains(super::super::code_mode::CodeModeRefusal::BrowsingRevision.sentence())
+            .contains(&*super::super::code_mode::CodeModeRefusal::BrowsingRevision.sentence())
         );
         let claude = opencode_config("claude --acp");
         assert!(
@@ -845,7 +845,7 @@ mod tests {
                 claude,
                 repo.clone()
             )
-            .contains(super::super::code_mode::CodeModeRefusal::Agent.sentence())
+            .contains(&*super::super::code_mode::CodeModeRefusal::Agent.sentence())
         );
         // The read-only runner never takes a Code Mode turn, whatever it is asked.
         let mut code_runner = AssistantRunner::new_code(Vec::new());
@@ -967,7 +967,7 @@ done
             assert!(
                 error
                     .to_string()
-                    .contains(super::super::code_mode::CodeModeRefusal::Untrusted.sentence()),
+                    .contains(&*super::super::code_mode::CodeModeRefusal::Untrusted.sentence()),
                 "{error}"
             );
         }

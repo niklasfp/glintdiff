@@ -55,6 +55,7 @@ has them. `?` shows the key map inside the terminal UI.
 | `A` | Ask the review assistant (`Tab` cycles the quick actions of the view and mode on screen; `Esc` stops an answer, `C` clears the conversation) |
 | `Enter` / `x` in the `AI` tab | Accept a proposed draft comment or jump to a cited line / dismiss the draft |
 | `ga` (both apps) | Switch the `AI` tab between Ask (read-only) and [Code Mode](assistant.md#code-mode), in Repo View while `[assistant] allow_code_mode` is on. The first time in a worktree it asks whether to trust it (`Enter` or `y` trusts, `Esc` or `n` cancels). With a backend or agent that has no Code Mode it stays off and the tab says why, with a button that opens **Settings → Assistant** (`,` in `glintdiff`). In `glintdiff-gui` the `[Ask \| Code]` toggle at the top of the tab and **Assistant: Code Mode** in the command palette do the same |
+| `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` in the Code Mode trust question (`j` / `k`, `g` / `G` too in `glintdiff`) | Scroll the question's text when the window or terminal is too small for all of it. The buttons (`Enter: Trust and start Code Mode`, `Esc: Cancel`) stay in view below it; in `glintdiff` the bottom border says when there is more above or below, and the mouse wheel scrolls it in both apps |
 | `y` / `Y` / `n` in the `AI` tab, Code Mode | Answer the agent's request while the side panel has the keyboard: allow it once / allow edits of files inside the worktree for the rest of the session (offered only for such an edit) / reject it. The card's buttons do the same. The card leaves the keyboard where it is, so a key typed into the question box (an overlay in `glintdiff`, the box under the card in `glintdiff-gui`) stays text and never answers it; in `glintdiff-gui` click the card or press `Esc` in the box to answer with the keys. A key counts only half a second after the card is first seen, and a key held down never answers it in `glintdiff-gui`; in `glintdiff` a card key that comes within a quarter of a second of the last one is taken for a held key's repeat |
 | `Enter` on `N files modified · Review changes →` (`AI` tab, Code Mode) | Show what the agent changed in Review View: the uncommitted changes, or the branch with its working tree when the review was of commits only |
 | `T` | Open live theme picker (`glintdiff`) / cycle theme (`glintdiff-gui`) |
@@ -201,7 +202,9 @@ the keyboard:
 - `v`, `s`, `w`, `o`, `M`, `t`, `a`, `b`, `i`, `]`, `1` / `2` / `3` / `4`, `gt` / `gT`, `A`, `T`,
   `S`, `P`, `#`, `r`, `N`, `Q`, `gw`, `/`, `g/`, `gf`, `gr`, `gF` and `ga` do what the table
   says, and `y` / `Y` / `n` answer a request of the Code Mode agent while the side panel has the
-  keyboard.
+  keyboard. While the Code Mode trust question is open its text has the keyboard: `↑` / `↓`,
+  `PgUp` / `PgDn`, `Home` / `End` scroll it, `Enter` / `y` trust and `Esc` / `n` cancel, and a
+  press on the card gives the text the keyboard back.
 - `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
   `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘F` / `Ctrl+F` (find in the file the Source view shows; with the bar open and its field blurred it asks for the field back), `⇧⌘F` / `Ctrl+Shift+F` (search the repository), `⌘+` / `⌘-` / `⌘0`
   (code font size), and `+` (or `=`) / `-` / `0` / `1` while an image preview shows.

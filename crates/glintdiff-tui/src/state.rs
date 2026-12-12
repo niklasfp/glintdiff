@@ -470,9 +470,11 @@ pub enum Overlay {
         quick: Option<usize>,
     },
     /// The question before Code Mode first starts in a worktree: what the agent may do there.
-    /// `Enter` / `y` trusts the worktree, `Esc` / `n` leaves it untrusted.
+    /// `Enter` / `y` trusts the worktree, `Esc` / `n` leaves it untrusted. `scroll` is the
+    /// first row of its text on screen: the text scrolls under the keys, which stay in view.
     CodeModeTrust {
         workdir: PathBuf,
+        scroll: usize,
     },
     /// Prompt for a pull request to review without checking it out (`#`).
     OpenPullRequest {
@@ -865,6 +867,10 @@ pub struct AppModel {
     pub nav_viewport: usize,
     /// How far the help overlay can scroll at the size it was last drawn at.
     pub help_scroll_max: usize,
+    /// How far the text of the Code Mode trust question can scroll, and how many of its rows
+    /// show, at the size it was last drawn at.
+    pub trust_scroll_max: usize,
+    pub trust_page: usize,
 
     pub focused_path: Option<String>,
     pub focused: Option<FocusedFileView>,
@@ -1704,6 +1710,8 @@ impl AppModel {
             nav_wheel_anchor: None,
             nav_viewport: 0,
             help_scroll_max: 0,
+            trust_scroll_max: 0,
+            trust_page: 0,
             diff_viewport: 0,
         };
 
@@ -8005,7 +8013,26 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 _ => {}
             }
         }
-        Overlay::CodeModeTrust { workdir } => match msg {
+        Overlay::CodeModeTrust { workdir, scroll } => match msg {
+            // The text scrolls under the keys; a key acts on the offset that is on screen.
+            Msg::MoveDown
+            | Msg::MoveUp
+            | Msg::HalfPageDown(_)
+            | Msg::HalfPageUp(_)
+            | Msg::JumpTop
+            | Msg::JumpBottom => {
+                let max = model.trust_scroll_max;
+                let page = model.trust_page.saturating_sub(1).max(1);
+                let at = (*scroll).min(max);
+                *scroll = match msg {
+                    Msg::MoveDown => (at + 1).min(max),
+                    Msg::MoveUp => at.saturating_sub(1),
+                    Msg::HalfPageDown(_) => (at + page).min(max),
+                    Msg::HalfPageUp(_) => at.saturating_sub(page),
+                    Msg::JumpTop => 0,
+                    _ => max,
+                };
+            }
             Msg::OverlayCancel | Msg::Quit => {
                 model.overlay = Overlay::None;
                 model.status_message =

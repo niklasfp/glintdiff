@@ -137,6 +137,7 @@ const SCENES: &[&str] = &[
     "repo-permission-prompt",
     "repo-permission-read",
     "repo-code-mode-trust",
+    "repo-code-mode-trust-scrolled",
     "repo-code-mode-trust-codex",
     "repo-code-mode-trust-copilot",
     "repo-code-mode-trust-claude",
@@ -635,6 +636,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.status_message = None;
         }
         "repo-code-mode-trust"
+        | "repo-code-mode-trust-scrolled"
         | "repo-code-mode-trust-codex"
         | "repo-code-mode-trust-copilot"
         | "repo-code-mode-trust-claude" => {
@@ -656,6 +658,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.inspector_tab = glintdiff_core::workspace_view::InspectorTab::Assistant;
             model.overlay = glintdiff_tui::state::Overlay::CodeModeTrust {
                 workdir: "/work/demo".into(),
+                // Scrolled to the end: at a small terminal, the rest of the text and the
+                // marker that there is more above.
+                scroll: if scene == "repo-code-mode-trust-scrolled" {
+                    usize::MAX
+                } else {
+                    0
+                },
             };
         }
         "repo-code-mode-agent-note" => {
