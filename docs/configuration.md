@@ -315,7 +315,7 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 | --- | --- |
 | `"auto"` (default) | As before this setting existed: the GPU where there is a usable one. On Windows and Linux the window shows its first frame drawn by the CPU and hands over to the GPU once it is ready; where the only GPU is a software one (Windows WARP, Mesa llvmpipe or lavapipe) it stays on the CPU until a frame needs the GPU. A Mac with a Metal device draws on the GPU from the start, and one without (a virtual machine without GPU passthrough) on the CPU |
 | `"gpu"` | The GPU, including a software one, as soon as it is ready. Where there is no GPU at all the window still opens, drawn by the CPU. A Mac with a Metal device draws as with `"auto"` |
-| `"cpu"` | The CPU: no GPU is started for the app's views. Useful when a graphics driver misbehaves, in virtual machines and remote sessions without a usable GPU, and to keep memory use down |
+| `"cpu"` | The CPU: no GPU is started for the app's views. Useful when a graphics driver misbehaves, and in virtual machines and remote sessions without a usable GPU |
 
 Pick it under **Settings → Appearance & UI → Drawing → Renderer**. The choice is made when the window opens, so a change takes effect the next time GlintDiff starts.
 
@@ -327,10 +327,10 @@ Two things come before the setting, in this order, and Settings says so under th
 What CPU drawing leaves out:
 
 - Purely decorative effects (a blur, a turned layer) are drawn without the effect. The desktop app's own views use none of them.
-- On Windows and Linux a frame that needs content only a GPU can draw (a custom shader, for example) still starts the GPU, so `"cpu"` is a strong preference there rather than a guarantee. On macOS it stays on the CPU, and such a frame is not drawn. None of the desktop app's views needs it.
+- Some content only a GPU can draw: a custom shader, for example, or a window larger than the buffer the CPU draws into. On Windows and Linux such a frame still starts the GPU, so `"cpu"` is a strong preference there rather than a guarantee. On macOS there is no handover to the GPU and such a frame is not drawn. None of the desktop app's views needs a GPU.
 - A headless render (`--snap`) is drawn as it always was, whatever the setting says.
 
-A value the app does not know, such as `renderer = "vulkan"`, does not stop it from starting: the window draws as with `"auto"`, the status bar says so at start, and the Settings row names the value until another one is picked. It does not keep other settings from being saved.
+A value the app does not know, such as `renderer = "vulkan"`, does not stop it from starting: the window draws as with `"auto"`, the status bar says so at start unless another startup warning comes first, and the Settings row names the value until another one is picked. A value that is not text, such as `renderer = 1`, is read the same way. It does not keep other settings from being saved.
 
 ## Crash reports
 

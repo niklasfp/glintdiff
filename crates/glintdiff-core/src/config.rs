@@ -437,6 +437,19 @@ fn default_renderer() -> String {
     Renderer::Auto.key().to_string()
 }
 
+/// `[ui] renderer` as written, whatever its type: a value that is not text (`renderer = 1`)
+/// is kept as its TOML text and reported like any unknown value, so it never stops the file
+/// from loading.
+fn renderer_as_written<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match toml::Value::deserialize(deserializer)? {
+        toml::Value::String(text) => text,
+        other => other.to_string(),
+    })
+}
+
 /// What a start says about a `[ui] renderer` it does not know, in one sentence, and `None`
 /// when it knows it.
 pub fn renderer_startup_warning(config: &AppConfig) -> Option<String> {
@@ -817,7 +830,11 @@ pub struct UiConfig {
     pub fonts: FontConfig,
     /// How the desktop app draws (`"auto"`, `"gpu"` or `"cpu"`), as written: see
     /// [`Renderer`] and [`UiConfig::renderer`].
-    #[serde(default = "default_renderer", skip_serializing_if = "is_auto_renderer")]
+    #[serde(
+        default = "default_renderer",
+        deserialize_with = "renderer_as_written",
+        skip_serializing_if = "is_auto_renderer"
+    )]
     pub renderer: String,
 }
 
@@ -2313,6 +2330,23 @@ mod tests {
         // A save keeps what was written until someone picks a renderer.
         let saved = toml::to_string_pretty(&cfg).unwrap();
         assert!(saved.contains("renderer = \"vulkan\""), "{saved}");
+    }
+
+    #[test]
+    fn a_renderer_that_is_not_text_is_reported_without_failing_the_file() {
+        for (written, shown) in [
+            ("1", "'1'"),
+            ("true", "'true'"),
+            ("[\"cpu\"]", "'[\"cpu\"]'"),
+        ] {
+            let cfg: AppConfig =
+                toml::from_str(&format!("[ui]\ntheme = \"light\"\nrenderer = {written}\n"))
+                    .unwrap();
+            assert_eq!(cfg.ui.theme, "light");
+            assert_eq!(cfg.ui.renderer(), Renderer::Auto);
+            let warning = renderer_startup_warning(&cfg).expect("a warning");
+            assert!(warning.contains(shown), "{warning}");
+        }
     }
 
     #[test]

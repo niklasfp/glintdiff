@@ -5258,7 +5258,7 @@ fn scrollbars_appear_only_on_overflowing_panes_and_track_the_scroll_position() {
 }
 
 #[test]
-fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
+fn settings_have_no_motion_section_and_leave_the_desktop_only_settings_alone() {
     use glintdiff_core::config::AnimationMode;
     use glintdiff_core::settings_changes::{Counts, Section};
 
@@ -5267,11 +5267,13 @@ fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
     let mut cfg = AppConfig::default();
     cfg.ui.animations.mode = AnimationMode::Off;
     cfg.ui.animations.smooth_scroll = false;
+    cfg.ui.renderer = "cpu".to_string();
     let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
 
     // 8 top-level sections, no Motion or Fonts section of its own, and the desktop app's
-    // `[ui.animations]` values are never counted as changes on Appearance or total.
+    // `[ui.animations]` and `[ui] renderer` values are never counted as changes on Appearance
+    // or total, and the terminal shows no row for how the desktop app draws.
     assert_eq!(glintdiff_tui::SettingsSection::ALL.len(), 8);
     for section in glintdiff_tui::SettingsSection::ALL {
         assert!(!section.label().contains("Motion"), "{section:?}");
@@ -5292,6 +5294,7 @@ fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
         screen.contains("0 modified · 0 unsaved") && screen.contains("Nothing to save"),
         "{screen}"
     );
+    assert!(!screen.contains("Renderer"), "{screen}");
 
     // Reset Section (`D`) on Appearance resets visible Appearance settings (theme/fonts) and
     // keeps `[ui.animations]` untouched without creating phantom unsaved counts.
@@ -5299,16 +5302,19 @@ fn settings_have_no_motion_section_and_leave_the_desktop_animations_alone() {
     let _ = update(&mut model, Msg::SettingsResetSection);
     let st = settings_state(&model);
     assert_eq!(st.draft.ui.animations, cfg.ui.animations);
+    assert_eq!(st.draft.ui.renderer, "cpu");
     assert_eq!(st.draft.ui.theme, "dark");
     assert!(!st.dirty);
     assert_eq!(st.changes().counts(Section::Appearance), Counts::default());
 
-    // Reset to Defaults (`R`) also keeps `[ui.animations]` untouched.
+    // Reset to Defaults (`R`) also keeps `[ui.animations]` and `[ui] renderer` untouched.
     let _ = update(&mut model, Msg::SettingsResetDefaults);
     let draft = &settings_state(&model).draft;
     assert_eq!(draft.ui.animations, cfg.ui.animations);
+    assert_eq!(draft.ui.renderer, "cpu");
     let mut expected = AppConfig::default();
     expected.ui.animations = cfg.ui.animations.clone();
+    expected.ui.renderer = cfg.ui.renderer.clone();
     assert_eq!(*draft, expected);
     assert!(!settings_state(&model).dirty);
 }
