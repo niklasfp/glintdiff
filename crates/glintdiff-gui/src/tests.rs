@@ -4988,14 +4988,16 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert!(rt.find("settings-subsection-fonts").is_none());
     assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "6");
 
-    // Searching "window" finds the Theme & Window workspace toggles under Appearance & UI.
+    // Searching "window" finds the Theme & Window workspace toggles and the renderer under
+    // Appearance & UI.
     rt.update(|s, _| s.settings.search_query.text = "window".to_string());
     rt.frame(3.6 / 60.0);
     assert!(rt.find("settings-toggle-inspector").is_some());
     assert!(rt.find("settings-toggle-recent").is_some());
+    assert!(rt.find("settings-renderer").is_some());
     assert!(rt.find("settings-subsection-theme-window").is_some());
     assert!(rt.find("settings-subsection-fonts").is_none());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "2");
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "3");
 
     // Queries that only match extra preview/reset keywords must not render an orphan Fonts
     // subsection header, preview-only cards, or a lone Reset button.
@@ -5672,7 +5674,7 @@ fn loaded_config_is_modified_in_every_section_and_session_overrides_are_labelled
     );
     rt.update(|s, _| s.settings.section = SettingsSection::Appearance);
     rt.frame(10.5 / 60.0);
-    click(&mut rt, "settings-theme-revert");
+    click_shown(&mut rt, "settings-theme-revert");
     rt.frame(10.8 / 60.0);
     assert_eq!(rt.state.theme_spec, "dark");
     assert_eq!(rt.state.settings.draft, cfg);
@@ -6296,6 +6298,131 @@ fn a_start_without_the_shell_environment_says_so_in_the_status_bar() {
     let before = warned.status_message.clone();
     assert_eq!(warned.with_startup_notice(None).status_message, before);
     assert!(!status_bar(open(None).with_startup_notice(None)));
+}
+
+#[test]
+fn settings_choose_the_renderer_for_the_next_start() {
+    use glintdiff_core::config::{AppConfig, Renderer};
+
+    use crate::settings::{self, SettingsSection};
+
+    let fx = create_fixture();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
+    let state = AppState::from_config_with_app_config(
+        fx.config.clone(),
+        AppConfig::default(),
+        glintdiff_core::theme::ThemeRegistry::builtin(),
+        false,
+    );
+    // A test makes no choice of its own: nothing to say about what comes before the setting.
+    assert_eq!(state.renderer, None);
+    let mut rt = runtime(state, true);
+    rt.update(|s, _| {
+        s.settings.config_path_override = Some(cfg_path.clone());
+        s.open_settings();
+        s.settings.section = SettingsSection::Appearance;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-renderer").is_some());
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| !e.exiting && e.text.as_deref() == Some(settings::RENDERER_DESCRIPTION))
+    );
+    assert!(rt.find("settings-renderer-note-0").is_none());
+    assert!(!change_marks(&rt).contains(&"settings-renderer-marked".to_string()));
+
+    // The search finds it by what people call the problem.
+    rt.update(|s, _| s.settings.search_query.text = "graphics driver".to_string());
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("settings-renderer").is_some());
+    assert!(rt.find("settings-toggle-inspector").is_none());
+    rt.update(|s, _| s.settings.search_query.text.clear());
+    rt.frame(3.0 / 60.0);
+
+    click(&mut rt, "settings-renderer-choice/segment2");
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.settings.draft.ui.renderer(), Renderer::Cpu);
+    assert!(change_marks(&rt).contains(&"settings-renderer-marked".to_string()));
+    rt.update(|s, _| assert!(s.save_settings(true)));
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("renderer = \"cpu\""), "{saved}");
+    assert_eq!(rt.state.app_config.ui.renderer(), Renderer::Cpu);
+
+    // Back to Automatic, the default, which is not written.
+    rt.update(|s, _| s.open_settings());
+    rt.frame(5.0 / 60.0);
+    click(&mut rt, "settings-renderer-choice/segment0");
+    rt.frame(6.0 / 60.0);
+    rt.update(|s, _| assert!(s.save_settings(true)));
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!saved.contains("renderer"), "{saved}");
+}
+
+#[test]
+fn settings_say_what_comes_before_the_renderer_setting_and_name_an_unknown_one() {
+    use glintdiff_core::config::{AppConfig, Renderer};
+
+    use crate::renderer::RendererChoice;
+    use crate::settings::SettingsSection;
+
+    let fx = create_fixture();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
+    let mut app_config = AppConfig::default();
+    app_config.ui.renderer = "vulkan".to_string();
+    let state = AppState::from_config_with_app_config(
+        fx.config.clone(),
+        app_config,
+        glintdiff_core::theme::ThemeRegistry::builtin(),
+        false,
+    );
+    // The start goes on, drawing as with auto, and says why.
+    assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
+    let status = state.status_message.clone().unwrap_or_default();
+    assert!(status.contains("'vulkan'"), "{status}");
+    assert!(status.contains("[ui] renderer"), "{status}");
+
+    // This run was opened with `--renderer gpu` under `RUNE_CPU_FIRST=only`.
+    let choice = RendererChoice::resolve(Some("only"), Some(Renderer::Gpu), Renderer::Auto);
+    let state = state.with_renderer(choice.clone());
+    let mut rt = runtime(state, true);
+    rt.update(|s, _| {
+        s.settings.config_path_override = Some(cfg_path.clone());
+        s.open_settings();
+        s.settings.section = SettingsSection::Appearance;
+    });
+    rt.frame(1.0 / 60.0);
+    let unknown = text_of_key(&rt, "settings-renderer-note-0");
+    assert!(unknown.contains("\"vulkan\""), "{unknown}");
+    let before = text_of_key(&rt, "settings-renderer-note-1");
+    assert!(before.contains("RUNE_CPU_FIRST=only"), "{before}");
+
+    // The unknown value does not keep the other settings from being saved, and is kept.
+    rt.update(|s, _| {
+        s.settings.draft.diff.context_lines = 5;
+        assert!(s.save_settings(true), "{:?}", s.status_message);
+    });
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("renderer = \"vulkan\""), "{saved}");
+    assert!(saved.contains("context_lines = 5"), "{saved}");
+
+    // Picking one replaces it; what comes before the setting is still said.
+    rt.update(|s, _| s.open_settings());
+    rt.frame(2.0 / 60.0);
+    click(&mut rt, "settings-renderer-choice/segment1");
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.settings.draft.ui.renderer, "gpu");
+    assert!(
+        text_of_key(&rt, "settings-renderer-note-0").contains("RUNE_CPU_FIRST=only"),
+        "the unknown value's note is gone"
+    );
+    assert!(rt.find("settings-renderer-note-1").is_none());
+
+    // Opening another repository keeps what this run's window was opened with.
+    let next = rt.state.successor(fx.config.clone());
+    assert_eq!(next.renderer, Some(choice));
 }
 
 #[cfg(unix)]

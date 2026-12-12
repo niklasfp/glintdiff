@@ -7,6 +7,7 @@ needs beyond that.
 - [First run on macOS](#first-run-on-macos)
 - [Shell environment](#shell-environment)
 - [Linux desktop entry and icon](#linux-desktop-entry-and-icon)
+- [When the desktop app's window does not draw](#when-the-desktop-apps-window-does-not-draw)
 
 ## Release archives
 
@@ -96,3 +97,7 @@ install -Dm644 assets/glintdiff-icon-256.png ~/.local/share/icons/hicolor/256x25
 ```
 
 Use `/usr/local/share` in place of `~/.local/share` to install for every user. Log out and back in if the icon does not appear at once, or if the application menu cannot start GlintDiff: the entry runs `glintdiff-gui` from the desktop session's `PATH`, which may not yet include a `~/.local/bin` that was just created, and does not include `~/.cargo/bin` on every distribution. To avoid depending on `PATH`, put the full path in the entry's `Exec=` line. Started from the application menu, GlintDiff opens on its start page where you can open a repository or a pull request (or pass `--repo` from a terminal).
+
+## When the desktop app's window does not draw
+
+A graphics driver that misbehaves, a virtual machine or a remote session without a usable GPU can leave the window blank or garbled. Start it drawn by the CPU, once, with `glintdiff-gui --renderer cpu`, then choose **CPU** under **Settings → Appearance & UI → Drawing → Renderer** to keep it that way. [How the desktop app draws](configuration.md#how-the-desktop-app-draws) has what each choice does.
