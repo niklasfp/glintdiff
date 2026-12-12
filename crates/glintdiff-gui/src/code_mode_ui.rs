@@ -552,21 +552,24 @@ pub fn trust_key(s: &mut AppState, e: &KeyEvent) -> bool {
 }
 
 /// The keys of the trust question as the window gets them: what its text leaves, or every key
-/// when nothing has the keyboard (a press elsewhere took it away). A key that scrolls gives
-/// the text the keyboard (back); a page key, Home or End scrolls it here, and an arrow is left
-/// to Rune, which scrolls the focused text by a line.
+/// when nothing has the keyboard (a press elsewhere took it away). A page key, Home or End gives
+/// the text the keyboard (back) and scrolls it here; an arrow is left to Rune, which scrolls the
+/// focused text by a line.
 pub fn trust_window_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if !scrolls_trust_text(&e.key) {
         return trust_key(s, e);
     }
-    tx.focus(CODE_TRUST_TEXT_KEY, false);
-    match &e.key {
-        Key::PageDown => tx.scroll_page(CODE_TRUST_TEXT_KEY, 1),
-        Key::PageUp => tx.scroll_page(CODE_TRUST_TEXT_KEY, -1),
-        Key::Home => tx.scroll_to_y(CODE_TRUST_TEXT_KEY, 0.0),
-        Key::End => tx.scroll_to_bottom(CODE_TRUST_TEXT_KEY),
+    // The arrows are declined unchanged: Rune scrolls the focused text with them, and a key
+    // that is declined goes on to the window's `handle_key` too, so it must change nothing.
+    let scroll: fn(&mut Tx) = match &e.key {
+        Key::PageDown => |tx| tx.scroll_page(CODE_TRUST_TEXT_KEY, 1),
+        Key::PageUp => |tx| tx.scroll_page(CODE_TRUST_TEXT_KEY, -1),
+        Key::Home => |tx| tx.scroll_to_y(CODE_TRUST_TEXT_KEY, 0.0),
+        Key::End => |tx| tx.scroll_to_bottom(CODE_TRUST_TEXT_KEY),
         _ => return false,
-    }
+    };
+    tx.focus(CODE_TRUST_TEXT_KEY, false);
+    scroll(tx);
     true
 }
 
