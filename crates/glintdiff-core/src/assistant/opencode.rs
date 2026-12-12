@@ -328,11 +328,11 @@ pub(crate) fn remove_overrides(command: &mut Command) {
 }
 
 /// What the reviewer is told when opencode does not offer the agent GlintDiff defined for the
-/// session, or does not take it: nothing was sent to it.
+/// session, or does not take it: the session was started, but the question was not sent.
 pub(crate) fn not_offered(detail: &str) -> String {
     format!(
-        "opencode did not take GlintDiff's own agent for this session ({detail}), so nothing \
-         was sent to it. Without that agent, opencode's own agents run with your opencode \
+        "opencode did not take GlintDiff's own agent for this session ({detail}), so the \
+         question was not sent. Without that agent, opencode's own agents run with your opencode \
          permission rules, which may allow commands and edits. Update opencode, or pick \
          another agent under Settings → Assistant."
     )

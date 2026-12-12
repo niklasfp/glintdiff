@@ -822,6 +822,7 @@ impl AppState {
         // A warning of the start (a theme that could not be loaded) was said then.
         next.status_message = None;
         next.config_paths = self.config_paths.clone();
+        next.renderer = self.renderer.clone();
         next.theme_spec = self.theme_spec.clone();
         next.fonts_ui = std::mem::take(&mut self.fonts_ui);
         next.settings.config_path_override = self.settings.config_path_override.clone();

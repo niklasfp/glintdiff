@@ -1,7 +1,7 @@
 //! `glintdiff-gui` — native GPU-rendered desktop branch review app using Anomaly Rune.
 //!
 //! Usage:
-//!   glintdiff-gui [--repo <PATH>] [--base <REF>] [--mode <MODE>] [--commit <REV>] [--pr <PR>] [--theme <THEME>] [--mcp] [RUNE_FLAGS...]
+//!   glintdiff-gui [--repo <PATH>] [--base <REF>] [--mode <MODE>] [--commit <REV>] [--pr <PR>] [--theme <THEME>] [--renderer <auto|gpu|cpu>] [--mcp] [RUNE_FLAGS...]
 //!
 //! `--repo`, `--base`, `--mode`, `--commit`, `--pr` and `--theme` are shared with `glintdiff`.
 //!
@@ -13,23 +13,37 @@
 use std::sync::atomic::AtomicBool;
 
 use glintdiff_core::cli_args::ReviewSelection;
-use glintdiff_core::config::AppConfig;
+use glintdiff_core::config::{AppConfig, Renderer};
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::crash;
 use glintdiff_core::pull_request::open_pull_request;
 use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_gui::cli::{self, Invocation};
+use glintdiff_gui::renderer::RendererChoice;
 use glintdiff_gui::repository_ui::{FileMenu, menu_items};
 use glintdiff_gui::{AppState, GuiConfig, app_spec, code_mode_ui, login_env, nav_modifiers};
 use rune::{App, Titlebar};
 
+/// What the command line asks for.
+struct Args {
+    cfg: GuiConfig,
+    /// Whether `--repo` named the repository.
+    repo_given: bool,
+    rune_args: Vec<String>,
+    /// Serve MCP instead of opening a window.
+    mcp: bool,
+    /// `--renderer`.
+    renderer: Option<Renderer>,
+}
+
 /// Reads the command line into the startup config, whether `--repo` named the repository, the
-/// flags for Rune, and whether to serve MCP.
+/// flags for Rune, whether to serve MCP and the renderer asked for.
 /// Prints the message and exits on `--help`, `--version` and invalid input.
-fn parse_args() -> (GuiConfig, bool, Vec<String>, bool) {
+fn parse_args() -> Args {
     let Invocation {
         selection,
         mcp,
+        renderer,
         mut rune_args,
     } = cli::parse(std::env::args_os().skip(1)).unwrap_or_else(|err| err.exit());
 
@@ -99,7 +113,13 @@ fn parse_args() -> (GuiConfig, bool, Vec<String>, bool) {
             cfg.open_pr = Some(reference);
         }
     }
-    (cfg, repo_given, rune_args, mcp)
+    Args {
+        cfg,
+        repo_given,
+        rune_args,
+        mcp,
+        renderer,
+    }
 }
 
 fn empty_init() -> AppState {
@@ -125,7 +145,13 @@ fn is_headless_invocation(args: &[String]) -> bool {
 }
 
 fn main() {
-    let (cfg, repo_given, rune_args, mcp_server) = parse_args();
+    let Args {
+        cfg,
+        repo_given,
+        rune_args,
+        mcp: mcp_server,
+        renderer,
+    } = parse_args();
     let headless = is_headless_invocation(&rune_args);
     // A panic from here on leaves a report the next start offers. A headless render is a
     // developer's tool and the MCP server speaks to an agent on stderr; neither keeps one. The
@@ -181,7 +207,21 @@ fn main() {
     } else {
         login_env::adopt_for_window()
     };
+    // How the window draws is chosen before it opens, from `RUNE_CPU_FIRST`, `--renderer` and
+    // `[ui] renderer` in that order. The settings are read for it here, after the environment
+    // above has been taken on, because that can change where they live. A headless render
+    // draws as it always has: Rune ignores the choice there, so none is made.
+    let renderer = (!headless).then(|| {
+        let setting = ConfigPaths::resolve()
+            .load()
+            .map(|config| config.ui.renderer())
+            .unwrap_or_default();
+        RendererChoice::for_process(renderer, setting)
+    });
     let mut app = App::new(app_spec(empty_init)).titlebar(Titlebar::new(40.0));
+    if let Some(choice) = &renderer {
+        app = app.cpu_first(choice.cpu_first);
+    }
     for item in menu_items(&FileMenu::default()) {
         app = app.menu_item(item);
     }
@@ -207,6 +247,9 @@ fn main() {
             AppState::from_config_in_background(cfg, true).with_moved_settings_notice()
         }
         .with_startup_notice(environment_notice);
+        if let Some(choice) = renderer {
+            state = state.with_renderer(choice);
+        }
         // Started from Finder or an application menu there is no repository to be in.
         if !repo_given {
             state = state.without_repo_argument();

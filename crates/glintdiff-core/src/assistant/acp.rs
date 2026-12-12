@@ -6883,6 +6883,10 @@ done
             message.contains("the session did not show the agent selected"),
             "{message}"
         );
+        assert!(
+            message.contains("so the question was not sent"),
+            "{message}"
+        );
         let log = received(dir.path());
         let set = request(&log, "session/set_config_option").unwrap();
         assert_eq!(set["params"]["configId"], "mode");

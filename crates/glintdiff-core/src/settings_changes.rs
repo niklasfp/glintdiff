@@ -10,7 +10,7 @@
 use std::fmt;
 
 use crate::assistant_setup::{self, AssistantField};
-use crate::config::{AnimationConfig, AppConfig, AssistantConfig, FontConfig};
+use crate::config::{AnimationConfig, AppConfig, AssistantConfig, FontConfig, Renderer};
 use crate::font_settings::{self, FontField, FontRole};
 use crate::preview::PreviewClass;
 use crate::provider_setup::{ProviderKind, ProviderSetup, ProviderSetups, SetupField};
@@ -77,6 +77,8 @@ pub enum SettingId {
     /// Minutes before the Review Queue is refreshed again (`[review_queue]
     /// refresh_after_minutes`).
     ReviewQueueRefresh,
+    /// How the desktop app draws (`[ui] renderer`), which only the desktop app shows.
+    Renderer,
     Font(FontRole, FontField),
     AnimationMode,
     AnimationSpeed,
@@ -111,13 +113,14 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 25] = [
+const PLAIN_SETTINGS: [SettingId; 26] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
     SettingId::TerminalMouse,
     SettingId::ReviewQueueEnabled,
     SettingId::ReviewQueueRefresh,
+    SettingId::Renderer,
     SettingId::AnimationMode,
     SettingId::AnimationSpeed,
     SettingId::PanelTransitions,
@@ -148,6 +151,7 @@ impl SettingId {
             | Self::TerminalMouse
             | Self::ReviewQueueEnabled
             | Self::ReviewQueueRefresh
+            | Self::Renderer
             | Self::Font(..)
             | Self::AnimationMode
             | Self::AnimationSpeed
@@ -183,21 +187,27 @@ impl SettingId {
                 | Self::LandingHighlight
         )
     }
+
+    /// Whether only the desktop app shows this setting: `[ui.animations]` and `[ui] renderer`.
+    pub fn is_desktop_only(self) -> bool {
+        self.is_animation() || self == Self::Renderer
+    }
 }
 
 /// Which settings a Settings dialog shows and can change.
 ///
 /// The desktop app shows every setting ([`Scope::All`]). The terminal UI has no animations and
-/// shows no `[ui.animations]` rows ([`Scope::WithoutAnimations`]), so unseen animation settings
-/// are neither counted as changes nor wiped by section or full resets. Both show the Review
-/// Queue's switch, refresh interval and views.
+/// no renderer to choose, and shows no `[ui.animations]` rows and no `[ui] renderer` row
+/// ([`Scope::Terminal`]), so those unseen settings are neither counted as changes nor wiped by
+/// section or full resets. Both show the Review Queue's switch, refresh interval and views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Scope {
     /// Every setting in `config.toml` (desktop app).
     #[default]
     All,
-    /// Every setting except `[ui.animations]` (terminal UI).
-    WithoutAnimations,
+    /// Every setting except the desktop-only ones, `[ui.animations]` and `[ui] renderer`
+    /// (terminal UI).
+    Terminal,
 }
 
 impl Scope {
@@ -205,7 +215,7 @@ impl Scope {
     pub fn includes(self, id: SettingId) -> bool {
         match self {
             Self::All => true,
-            Self::WithoutAnimations => !id.is_animation(),
+            Self::Terminal => !id.is_desktop_only(),
         }
     }
 }
@@ -219,6 +229,7 @@ impl fmt::Display for SettingId {
             Self::TerminalMouse => "ui.terminal_mouse",
             Self::ReviewQueueEnabled => "review_queue.enabled",
             Self::ReviewQueueRefresh => "review_queue.refresh_after_minutes",
+            Self::Renderer => "ui.renderer",
             Self::Font(role, field) => {
                 return write!(
                     f,
@@ -762,8 +773,8 @@ impl ChangeTracker {
 
     /// Resets every setting and table entry of one section to its default. A section that
     /// does not [track changes](Section::tracks_changes) is left as it is, and settings outside
-    /// this tracker's [`Scope`] (such as `[ui.animations]` under [`Scope::WithoutAnimations`])
-    /// are left untouched.
+    /// this tracker's [`Scope`] (such as `[ui.animations]` under [`Scope::Terminal`]) are left
+    /// untouched.
     pub fn reset_section(
         &self,
         draft: &mut AppConfig,
@@ -778,6 +789,7 @@ impl ChangeTracker {
                 self.reset_to_default(draft, providers, SettingId::TerminalMouse);
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueEnabled);
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueRefresh);
+                self.reset_to_default(draft, providers, SettingId::Renderer);
                 draft.ui.theme_overrides = None;
                 draft.themes.clear();
                 draft.ui.fonts = FontConfig::default();
@@ -807,15 +819,20 @@ impl ChangeTracker {
     }
 
     /// Resets every setting in this tracker's [`Scope`] to its built-in default. Settings
-    /// outside the scope (`[ui.animations]` under [`Scope::WithoutAnimations`]) keep what
-    /// `draft` holds. The Review Queue's views are shown by both Settings dialogs and go back
-    /// to the built-in views.
+    /// outside the scope (`[ui.animations]` and `[ui] renderer` under [`Scope::Terminal`])
+    /// keep what `draft` holds. The Review Queue's views are shown by both Settings dialogs and
+    /// go back to the built-in views.
     pub fn reset_all(&self, draft: &mut AppConfig, providers: &mut ProviderSetups) {
         let animations = (!self.scope.includes(SettingId::AnimationMode))
             .then(|| std::mem::take(&mut draft.ui.animations));
+        let renderer = (!self.scope.includes(SettingId::Renderer))
+            .then(|| std::mem::take(&mut draft.ui.renderer));
         *draft = self.default.clone();
         if let Some(animations) = animations {
             draft.ui.animations = animations;
+        }
+        if let Some(renderer) = renderer {
+            draft.ui.renderer = renderer;
         }
         *providers = ProviderSetups::from_config(draft);
     }
@@ -875,6 +892,11 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         SettingId::ReviewQueueEnabled => a.review_queue.enabled == b.review_queue.enabled,
         SettingId::ReviewQueueRefresh => {
             a.review_queue.refresh_after_minutes == b.review_queue.refresh_after_minutes
+        }
+        SettingId::Renderer => {
+            a.ui.renderer
+                .trim()
+                .eq_ignore_ascii_case(b.ui.renderer.trim())
         }
         SettingId::Font(role, field) => same_font_field(&a.ui.fonts, &b.ui.fonts, role, field),
         SettingId::AnimationMode => anim_a.mode == anim_b.mode,
@@ -1011,6 +1033,7 @@ fn copy_setting(
         SettingId::ReviewQueueRefresh => {
             draft.review_queue.refresh_after_minutes = from.review_queue.refresh_after_minutes;
         }
+        SettingId::Renderer => draft.ui.renderer = from.ui.renderer.clone(),
         SettingId::Font(role, field) => {
             copy_font_field(&from.ui.fonts, &mut draft.ui.fonts, role, field);
         }
@@ -1117,6 +1140,10 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
         SettingId::ReviewQueueRefresh => {
             format!("{} min", config.review_queue.refresh_after_minutes)
         }
+        SettingId::Renderer => match Renderer::parse(&config.ui.renderer) {
+            Some(renderer) => renderer.label().to_string(),
+            None => config.ui.renderer.trim().to_string(),
+        },
         SettingId::Font(role, field) => {
             font_settings::field_value_label(&config.ui.fonts, role, field)
         }
@@ -1882,7 +1909,7 @@ mod tests {
             name: "Mine".to_string(),
             query: "author:@me".to_string(),
         }];
-        for scope in [Scope::All, Scope::WithoutAnimations] {
+        for scope in [Scope::All, Scope::Terminal] {
             assert!(scope.includes(SettingId::ReviewQueueEnabled), "{scope:?}");
             assert!(scope.includes(SettingId::ReviewQueueRefresh), "{scope:?}");
             assert!(scope.includes(SettingId::ReviewQueueViews), "{scope:?}");
@@ -1930,6 +1957,51 @@ mod tests {
     }
 
     #[test]
+    fn the_renderer_is_tracked_by_the_desktop_app_and_left_alone_by_the_terminal() {
+        let mut saved = AppConfig::default();
+        saved.ui.renderer = "cpu".to_string();
+        assert_eq!(SettingId::Renderer.section(), Section::Appearance);
+        assert_eq!(SettingId::Renderer.to_string(), "ui.renderer");
+
+        // The desktop app: the saved choice is a change, an edit is unsaved, and the resets
+        // put it back to automatic.
+        let tracker = ChangeTracker::new(&saved, &saved);
+        let mut draft = saved.clone();
+        let mut providers = ProviderSetups::from_config(&draft);
+        assert_eq!(
+            tracker.state(&draft, &providers, SettingId::Renderer),
+            SettingState::Modified
+        );
+        draft.ui.renderer = "gpu".to_string();
+        assert_eq!(
+            tracker.state(&draft, &providers, SettingId::Renderer),
+            SettingState::Unsaved(Unsaved::Edit)
+        );
+        assert_eq!(
+            tracker.hint(SettingId::Renderer, SettingState::Unsaved(Unsaved::Edit)),
+            "Unsaved · was CPU"
+        );
+        tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
+        assert_eq!(draft.ui.renderer(), Renderer::Auto);
+        let mut draft = saved.clone();
+        tracker.reset_all(&mut draft, &mut providers);
+        assert_eq!(draft.ui.renderer(), Renderer::Auto);
+
+        // The terminal app shows no renderer: it neither counts nor resets it.
+        assert!(!Scope::Terminal.includes(SettingId::Renderer));
+        let tracker = ChangeTracker::with_scope(&saved, &saved, Scope::Terminal);
+        let mut draft = saved.clone();
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.state(SettingId::Renderer), SettingState::Default);
+        assert_eq!(changes.total(), Counts::default());
+        tracker.reset_to_default(&mut draft, &mut providers, SettingId::Renderer);
+        tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
+        assert_eq!(draft.ui.renderer, "cpu");
+        tracker.reset_all(&mut draft, &mut providers);
+        assert_eq!(draft.ui.renderer, "cpu");
+    }
+
+    #[test]
     fn without_animations_scope_ignores_and_preserves_animations() {
         let mut saved = AppConfig::default();
         saved.ui.theme = "nord".to_string();
@@ -1939,7 +2011,7 @@ mod tests {
         saved.ui.animations.smooth_scroll = false;
         saved.diff.context_lines = 9;
 
-        let tracker = ChangeTracker::with_scope(&saved, &saved, Scope::WithoutAnimations);
+        let tracker = ChangeTracker::with_scope(&saved, &saved, Scope::Terminal);
         let mut draft = saved.clone();
         let mut providers = ProviderSetups::from_config(&draft);
 
