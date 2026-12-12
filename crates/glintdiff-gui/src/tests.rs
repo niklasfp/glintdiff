@@ -28136,6 +28136,19 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
         window_key(&mut rt, Key::Up, plain());
         settle(&mut rt);
         assert_eq!(offset(&rt), 0.0, "{command}: Up");
+        // The wheel over the text scrolls it inside the modal, and the window behind stays.
+        let behind = rt.state.selected_path.clone();
+        let (x, y) = (
+            text_view[0] + text_view[2] / 2.0,
+            text_view[1] + text_view[3] / 2.0,
+        );
+        rt.wheel(x, y, -90.0);
+        settle(&mut rt);
+        assert!(offset(&rt) > 0.0, "{command}: wheel down");
+        rt.wheel(x, y, 400.0);
+        settle(&mut rt);
+        assert_eq!(offset(&rt), 0.0, "{command}: wheel up");
+        assert_eq!(rt.state.selected_path, behind, "{command}");
         // The keys that answer still answer from the text: `Esc`, and `q` as in the terminal.
         assert!(rt.state.code_trust.is_some());
         let cancel = if command == "opencode acp" {
