@@ -222,6 +222,16 @@ cargo run --manifest-path crates/glintdiff-gui/Cargo.toml --locked -- \
 
 Scene names are not listed here because the list changes with every visual feature; `--list-scenes` is the source of truth. The `verify` and `snap-ui` skills wrap these commands.
 
+An optimised build for trying a change locally uses the `local-release` profile (inherits `release`, with incremental compilation, 256 codegen units, no LTO, and line-tables-only debug info). `--release` has no incremental compilation, so a one-file change rebuilds the whole crate. Shipped releases and CI still build with `--release`.
+
+```bash
+# Desktop app. Binary: crates/glintdiff-gui/target/local-release/glintdiff-gui
+cargo build --profile local-release --locked --manifest-path crates/glintdiff-gui/Cargo.toml
+
+# Terminal app. Binary: target/local-release/glintdiff
+cargo build --profile local-release --locked --bin glintdiff
+```
+
 When adding TUI features, add deterministic `TestBackend` tests in `crates/glintdiff-tui/tests/tui_snapshots.rs`. When adding GUI views or interactions, add headless `rune::Runtime` tests in `crates/glintdiff-gui/src/tests.rs` and verify visually via `--snap` / `--scene`.
 
 A desktop app started for someone to try is started detached, in a session of its own, because a child of an agent's shell is killed when its turn ends; the `snap-ui` skill has the commands.
