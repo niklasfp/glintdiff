@@ -7900,8 +7900,9 @@ fn recent_repositories_persist_show_their_review_and_can_be_removed() {
 #[test]
 fn a_long_recent_folder_and_branch_stay_inside_the_card() {
     use crate::start_ui::{
-        LONG_RECENT_BRANCH, LONG_RECENT_FOLDER, START_RECENT_LIST_KEY, recent_branch_key,
-        recent_name_key, recent_remove_key, recent_row_key,
+        BRANCH_BADGE_FLOOR, LONG_RECENT_BRANCH, LONG_RECENT_FOLDER, LONG_RECENT_ON_MAIN,
+        START_RECENT_LIST_KEY, recent_branch_key, recent_name_key, recent_remove_key,
+        recent_row_key,
     };
 
     let fx = create_fixture();
@@ -7953,14 +7954,17 @@ fn a_long_recent_folder_and_branch_stay_inside_the_card() {
         }
     };
 
+    // 0 long folder and long branch, 1 long folder on main, 2 platform on main,
+    // 3 billing-service, 4 the missing folder.
     for rt in [&columns, &stacked] {
-        for index in 0..4 {
-            assert_contained(rt, index, index < 3);
+        for index in 0..5 {
+            assert_contained(rt, index, index < 4);
         }
         let texts = frame_texts(rt);
         for shown in [
             LONG_RECENT_FOLDER,
             LONG_RECENT_BRANCH,
+            LONG_RECENT_ON_MAIN,
             "platform",
             "main",
             "Remove",
@@ -7981,35 +7985,58 @@ fn a_long_recent_folder_and_branch_stay_inside_the_card() {
         badge(&stacked, 0)
     );
     assert!(
-        badge(&columns, 0) > badge(&columns, 1),
-        "the long branch stays a visible badge: long={} short={}",
+        badge(&columns, 0) > badge(&columns, 2),
+        "the long branch stays a visible badge: long={} main={}",
         badge(&columns, 0),
-        badge(&columns, 1)
+        badge(&columns, 2)
     );
     assert!(
         (badge(&columns, 1) - badge(&stacked, 1)).abs() < 1.0,
-        "a short branch keeps its width: columns={} stacked={}",
+        "a short branch beside a long folder keeps its width: columns={} stacked={}",
         badge(&columns, 1),
         badge(&stacked, 1)
+    );
+    assert!(
+        (badge(&columns, 1) - badge(&columns, 2)).abs() < 1.0,
+        "that short branch is the same chip as main on a short folder: long-folder={} platform={}",
+        badge(&columns, 1),
+        badge(&columns, 2)
+    );
+    assert!(
+        (badge(&columns, 2) - badge(&stacked, 2)).abs() < 1.0,
+        "a short folder and branch keep the badge's width: columns={} stacked={}",
+        badge(&columns, 2),
+        badge(&stacked, 2)
     );
     let remove_w =
         |rt: &Runtime<AppState>, index: usize| rect_of_key(rt, &recent_remove_key(index))[2];
     assert!(
-        (remove_w(&columns, 0) - remove_w(&columns, 1)).abs() < 1.0,
+        (remove_w(&columns, 0) - remove_w(&columns, 2)).abs() < 1.0,
         "Remove does not shrink to make room: long={} short={}",
         remove_w(&columns, 0),
-        remove_w(&columns, 1)
+        remove_w(&columns, 2)
     );
     let name_w = |rt: &Runtime<AppState>, index: usize| rect_of_key(rt, &recent_name_key(index))[2];
     assert!(
-        (name_w(&columns, 1) - name_w(&stacked, 1)).abs() < 1.0,
+        (name_w(&columns, 2) - name_w(&stacked, 2)).abs() < 1.0,
         "a short folder keeps its width: columns={} stacked={}",
+        name_w(&columns, 2),
+        name_w(&stacked, 2)
+    );
+    assert!(
+        name_w(&columns, 1) + 8.0 < name_w(&stacked, 1),
+        "a long folder on a short branch shortens, and the branch does not: columns={} stacked={}",
         name_w(&columns, 1),
         name_w(&stacked, 1)
     );
     assert!(
+        (badge(&columns, 0) - BRANCH_BADGE_FLOOR).abs() < 2.0,
+        "the long branch stops at its floor in the narrow column: {} floor={BRANCH_BADGE_FLOOR}",
+        badge(&columns, 0)
+    );
+    assert!(
         name_w(&columns, 0) + 8.0 < name_w(&stacked, 0),
-        "the long folder shortens once the branch has given way: columns={} stacked={}",
+        "the long folder shortens once the branch has reached its floor: columns={} stacked={}",
         name_w(&columns, 0),
         name_w(&stacked, 0)
     );
