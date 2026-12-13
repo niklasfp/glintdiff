@@ -317,7 +317,15 @@ impl PreviewUi {
     pub fn wait_for_images(&mut self) {
         self.compare.wait(self.waker.clone());
         for image in self.images() {
-            let _ = image.wait();
+            if image.wait().is_ok() {
+                // Without a live GPU uploader, `Image::wait` can return as soon as the decode
+                // slot is set and just before the worker flips `is_ready()`. Yield until that
+                // flag lands so headless frames and tests never observe a half-published image.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !image.is_ready() && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            }
         }
         self.ready_seen = self.images().filter(|i| i.is_ready()).count();
     }
