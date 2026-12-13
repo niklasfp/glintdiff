@@ -5234,17 +5234,36 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.toggle_preview();
                 true
             }
-            // Zoom keys belong to the image preview while it shows.
+            // Zoom keys belong to the image preview while it shows, and to a Mermaid
+            // diagram while the pointer is on its card or the diagram has focus.
             "+" | "=" if s.picture_preview_showing() => {
                 s.zoom_preview(ZoomStep::In, tx);
+                true
+            }
+            "+" | "="
+                if s.preview
+                    .zoom_mermaid_at_pointer(mermaid_ui::DiagramZoom::In, tx) =>
+            {
                 true
             }
             "-" if s.picture_preview_showing() => {
                 s.zoom_preview(ZoomStep::Out, tx);
                 true
             }
+            "-" if s
+                .preview
+                .zoom_mermaid_at_pointer(mermaid_ui::DiagramZoom::Out, tx) =>
+            {
+                true
+            }
             "0" if s.picture_preview_showing() => {
                 s.zoom_preview(ZoomStep::Fit, tx);
+                true
+            }
+            "0" if s
+                .preview
+                .zoom_mermaid_at_pointer(mermaid_ui::DiagramZoom::Fit, tx) =>
+            {
                 true
             }
             "1" if s.picture_preview_showing() => {
@@ -5831,6 +5850,63 @@ fn about_scene(s: &mut AppState, tab: glintdiff_core::about::AboutTab) {
         None,
         glintdiff_core::config::Renderer::Auto,
     ));
+}
+
+/// The built-in Markdown sample the Mermaid scenes draw when the repository has no file of
+/// its own. The first fence is segment 0, block 0.
+fn open_sample_mermaid_preview(s: &mut AppState) {
+    const SAMPLE_MERMAID_DOC: &str = "# Review Pipeline\n\n\
+A Markdown document with fenced Mermaid diagrams, rendered natively with the active theme.\n\n\
+```mermaid\n\
+flowchart LR\n\
+    A[Working Tree] --> B{Classify}\n\
+    B -->|Markdown| C[Preview]\n\
+    B -->|Code| D[Diff View]\n\
+    C --> E[Mermaid Diagram]\n\
+```\n\n\
+```mermaid\n\
+sequenceDiagram\n\
+    participant R as Reviewer\n\
+    participant A as App\n\
+    participant W as Worker\n\
+    R->>A: Open file\n\
+    A->>W: Read blob\n\
+    W-->>A: Source + preview\n\
+    A-->>R: Render diagram\n\
+```\n\n\
+```mermaid\n\
+kanban\n\
+    Todo\n\
+        Draft review notes\n\
+```\n";
+    let bytes = SAMPLE_MERMAID_DOC.as_bytes().to_vec();
+    let preview = glintdiff_core::preview::inspect_blob(
+        "docs/pipeline.md",
+        Some(&bytes),
+        bytes.len() as u64,
+        false,
+    );
+    s.main_view_mode = MainViewMode::Source;
+    s.selected_path = Some("docs/pipeline.md".to_string());
+    s.source_view = Some(glintdiff_core::SourceFileView {
+        path: "docs/pipeline.md".to_string(),
+        blob: glintdiff_core::git::SourceFileBlob {
+            path: "docs/pipeline.md".to_string(),
+            bytes: Some(bytes),
+            text: SAMPLE_MERMAID_DOC.to_string(),
+            is_binary: false,
+            truncated: false,
+            size: SAMPLE_MERMAID_DOC.len() as u64,
+        },
+        symbols: Vec::new(),
+        comments: Vec::new(),
+        preview,
+    });
+    s.main_file_changed();
+    s.sync_preview_after_load(false);
+    if !s.preview.active {
+        s.toggle_preview();
+    }
 }
 
 /// Named headless `--scene` presets for `--snap` visual regression verification.
@@ -6675,59 +6751,34 @@ pub const SCENES: &[SceneDef] = &[
             }
             s.preview.wait_for_images();
         } else {
-            const SAMPLE_MERMAID_DOC: &str = "# Review Pipeline\n\n\
-A Markdown document with fenced Mermaid diagrams, rendered natively with the active theme.\n\n\
-```mermaid\n\
-flowchart LR\n\
-    A[Working Tree] --> B{Classify}\n\
-    B -->|Markdown| C[Preview]\n\
-    B -->|Code| D[Diff View]\n\
-    C --> E[Mermaid Diagram]\n\
-```\n\n\
-```mermaid\n\
-sequenceDiagram\n\
-    participant R as Reviewer\n\
-    participant A as App\n\
-    participant W as Worker\n\
-    R->>A: Open file\n\
-    A->>W: Read blob\n\
-    W-->>A: Source + preview\n\
-    A-->>R: Render diagram\n\
-```\n\n\
-```mermaid\n\
-kanban\n\
-    Todo\n\
-        Draft review notes\n\
-```\n";
-            let bytes = SAMPLE_MERMAID_DOC.as_bytes().to_vec();
-            let preview = glintdiff_core::preview::inspect_blob(
-                "docs/pipeline.md",
-                Some(&bytes),
-                bytes.len() as u64,
-                false,
-            );
-            s.main_view_mode = MainViewMode::Source;
-            s.selected_path = Some("docs/pipeline.md".to_string());
-            s.source_view = Some(glintdiff_core::SourceFileView {
-                path: "docs/pipeline.md".to_string(),
-                blob: glintdiff_core::git::SourceFileBlob {
-                    path: "docs/pipeline.md".to_string(),
-                    bytes: Some(bytes),
-                    text: SAMPLE_MERMAID_DOC.to_string(),
-                    is_binary: false,
-                    truncated: false,
-                    size: SAMPLE_MERMAID_DOC.len() as u64,
-                },
-                symbols: Vec::new(),
-                comments: Vec::new(),
-                preview,
-            });
-            s.main_file_changed();
-            s.sync_preview_after_load(false);
-            if !s.preview.active {
-                s.toggle_preview();
-            }
+            open_sample_mermaid_preview(s);
         }
+    }),
+    ("preview-mermaid-zoomed", |s| {
+        // The sample flowchart zoomed in from its fitted size, still centred.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        open_sample_mermaid_preview(s);
+        s.preview
+            .seed_mermaid_zoom(mermaid_ui::DiagramId::Fence(0, 0), 2.5, [0.0, 0.0]);
+    }),
+    ("preview-mermaid-panned", |s| {
+        // The same zoom, panned so a node that sat at the edge of the card is in view.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        open_sample_mermaid_preview(s);
+        s.preview
+            .seed_mermaid_zoom(mermaid_ui::DiagramId::Fence(0, 0), 2.5, [160.0, -30.0]);
     }),
     ("preview-mermaid-file", |s| {
         // A standalone `.mmd` diagram file in Preview mode.
