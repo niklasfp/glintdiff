@@ -466,7 +466,8 @@ fn render_workspace(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     let diff_area = panes[idx];
     model.hits.add(diff_area, Hit::Pane(FocusPane::Diff));
     idx += 1;
-    let inner_diff_width = diff_area.width.saturating_sub(2);
+    let rail_col = u16::from(show_overview_rail(model, diff_area));
+    let inner_diff_width = diff_area.width.saturating_sub(2 + rail_col);
     model.sync_diff_width(inner_diff_width);
     render_diff_pane(model, frame, diff_area);
 
@@ -747,11 +748,30 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     );
 }
 
+fn show_overview_rail(model: &AppModel, area: Rect) -> bool {
+    model.config.diff.overview_rail
+        && !(model.view() == WorkspaceView::Repo && model.history.inspector.is_some())
+        && !model.loading_file
+        && !model.preview.active
+        && !model.diff_rows.is_empty()
+        && !model.overview_marks.is_empty()
+        && area.width >= 6
+}
+
 fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     let t = model.tui_theme.clone();
     let active = model.focus == FocusPane::Diff;
+    let rail_visible = show_overview_rail(model, area);
+    let block_area = if rail_visible {
+        Rect {
+            width: area.width.saturating_sub(1),
+            ..area
+        }
+    } else {
+        area
+    };
     let side_by_side = model.diff_layout.effective_side_by_side_with_min(
-        area.width.saturating_sub(2),
+        block_area.width.saturating_sub(2),
         model.config.diff.side_by_side_min_cols,
     );
     let layout_tag = if side_by_side { "Split" } else { "Unified" };
@@ -824,8 +844,22 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
         .style(t.surface_style())
         .border_style(t.border_style(active));
 
-    let full_inner = block.inner(area);
-    frame.render_widget(block, area);
+    let full_inner = block.inner(block_area);
+    frame.render_widget(block, block_area);
+    if rail_visible {
+        let rail_strip = Rect {
+            x: area.right().saturating_sub(1),
+            y: area.y,
+            width: 1,
+            height: area.height,
+        };
+        let buf = frame.buffer_mut();
+        for y in rail_strip.y..rail_strip.bottom() {
+            buf[(rail_strip.x, y)]
+                .set_symbol(" ")
+                .set_style(t.surface_style());
+        }
+    }
 
     // Find is a bar at the bottom of the pane, as in vim: the lines above it do not move and
     // the match the reader walks to stays in the rows the bar leaves.
@@ -1031,12 +1065,21 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
     render_scrollbar(
         frame,
         &t,
-        border_track(area, inner),
+        border_track(block_area, inner),
         t.border_style(active),
         model.diff_rows.len(),
         height,
         model.diff_scroll,
     );
+    if rail_visible {
+        let rail_area = Rect {
+            x: area.right().saturating_sub(1),
+            y: inner.y,
+            width: 1,
+            height: inner.height,
+        };
+        render_overview_rail(model, frame, &t, rail_area);
+    }
     if let Some(line) = strip {
         frame.render_widget(Paragraph::new(line).style(t.surface_style()), strip_area);
     }
@@ -1047,6 +1090,97 @@ fn render_diff_pane(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
             ..full_inner
         };
         render_find_bar(model, frame, &t, bar);
+    }
+}
+
+/// Draws the 1-column overview rail on the right edge of the diff/source pane, beside the
+/// scroll thumb.
+fn render_overview_rail(model: &AppModel, frame: &mut Frame<'_>, t: &TuiTheme, area: Rect) {
+    use glintdiff_core::overview_rail::{BucketWinner, HunkMarkKind};
+
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    model.hits.add(
+        area,
+        Hit::OverviewRail {
+            top: area.y,
+            height: area.height,
+        },
+    );
+    let buckets = model.overview_buckets(usize::from(area.height));
+    let buf = frame.buffer_mut();
+    for row_idx in 0..usize::from(area.height) {
+        let y = area.y.saturating_add(row_idx as u16);
+        let cell = &mut buf[(area.x, y)];
+        let Some(winner) = buckets.get(row_idx).and_then(|b| b.winner()) else {
+            cell.set_symbol(" ").set_style(t.surface_style());
+            continue;
+        };
+        if t.no_color {
+            let (sym, modifier) = match winner {
+                BucketWinner::Comment => ("C", Modifier::BOLD),
+                BucketWinner::GitHubThread => ("T", Modifier::BOLD),
+                BucketWinner::FindMatch => ("/", Modifier::BOLD),
+                BucketWinner::Hunk(h) => {
+                    let s = match h.kind {
+                        HunkMarkKind::Added => "+",
+                        HunkMarkKind::Deleted => "-",
+                        HunkMarkKind::Changed => "~",
+                    };
+                    let m = if h.reviewed {
+                        Modifier::DIM
+                    } else {
+                        Modifier::empty()
+                    };
+                    (s, m)
+                }
+            };
+            cell.set_symbol(sym)
+                .set_style(Style::default().add_modifier(modifier));
+            continue;
+        }
+        match winner {
+            BucketWinner::Comment => {
+                cell.set_symbol("▐")
+                    .set_style(Style::default().fg(t.overview_comment).bg(t.bg));
+            }
+            BucketWinner::GitHubThread => {
+                cell.set_symbol("▐")
+                    .set_style(Style::default().fg(t.overview_thread).bg(t.bg));
+            }
+            BucketWinner::FindMatch => {
+                cell.set_symbol("▐")
+                    .set_style(Style::default().fg(t.overview_find).bg(t.bg));
+            }
+            BucketWinner::Hunk(h) => {
+                let add = if h.reviewed {
+                    t.overview_add_reviewed
+                } else {
+                    t.overview_add
+                };
+                let del = if h.reviewed {
+                    t.overview_del_reviewed
+                } else {
+                    t.overview_del
+                };
+                match h.kind {
+                    HunkMarkKind::Added => {
+                        cell.set_symbol("▐")
+                            .set_style(Style::default().fg(add).bg(t.bg));
+                    }
+                    HunkMarkKind::Deleted => {
+                        cell.set_symbol("▐")
+                            .set_style(Style::default().fg(del).bg(t.bg));
+                    }
+                    HunkMarkKind::Changed => {
+                        // Left half delete colour, right half add colour in one column.
+                        cell.set_symbol("▌")
+                            .set_style(Style::default().fg(del).bg(add));
+                    }
+                }
+            }
+        }
     }
 }
 

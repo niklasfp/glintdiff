@@ -90,6 +90,8 @@ pub enum SettingId {
     IgnoreWhitespace,
     SoftWrap,
     SideBySideMinCols,
+    /// Whether the overview rail is shown beside the diff and source panes (`[diff] overview_rail`).
+    OverviewRail,
     /// The mode one class of previewable file opens in.
     Preview(PreviewClass),
     EditorCommand,
@@ -113,7 +115,7 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 26] = [
+const PLAIN_SETTINGS: [SettingId; 27] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
@@ -131,6 +133,7 @@ const PLAIN_SETTINGS: [SettingId; 26] = [
     SettingId::IgnoreWhitespace,
     SettingId::SoftWrap,
     SettingId::SideBySideMinCols,
+    SettingId::OverviewRail,
     SettingId::Preview(PreviewClass::Image),
     SettingId::Preview(PreviewClass::Svg),
     SettingId::Preview(PreviewClass::Markdown),
@@ -163,6 +166,7 @@ impl SettingId {
             | Self::IgnoreWhitespace
             | Self::SoftWrap
             | Self::SideBySideMinCols
+            | Self::OverviewRail
             | Self::Preview(_) => Section::Diff,
             Self::CommentLabels => Section::Comments,
             Self::EditorCommand => Section::Editor,
@@ -248,6 +252,7 @@ impl fmt::Display for SettingId {
             Self::IgnoreWhitespace => "diff.ignore_whitespace",
             Self::SoftWrap => "diff.soft_wrap",
             Self::SideBySideMinCols => "diff.side_by_side_min_cols",
+            Self::OverviewRail => "diff.overview_rail",
             Self::Preview(class) => return write!(f, "diff.preview.{}", class.key()),
             Self::EditorCommand => "editor.command",
             Self::CommentLabels => "comments.labels",
@@ -913,6 +918,7 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         SettingId::SideBySideMinCols => {
             a.diff.side_by_side_min_cols == b.diff.side_by_side_min_cols
         }
+        SettingId::OverviewRail => a.diff.overview_rail == b.diff.overview_rail,
         SettingId::Preview(class) => a.diff.preview.mode(class) == b.diff.preview.mode(class),
         SettingId::EditorCommand => {
             same_text(a.editor.command.as_deref(), b.editor.command.as_deref())
@@ -1049,6 +1055,7 @@ fn copy_setting(
         SettingId::SideBySideMinCols => {
             draft.diff.side_by_side_min_cols = from.diff.side_by_side_min_cols;
         }
+        SettingId::OverviewRail => draft.diff.overview_rail = from.diff.overview_rail,
         SettingId::Preview(class) => {
             draft
                 .diff
@@ -1157,6 +1164,7 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
         SettingId::IgnoreWhitespace => on_off(config.diff.ignore_whitespace),
         SettingId::SoftWrap => on_off(config.diff.soft_wrap),
         SettingId::SideBySideMinCols => format!("{} cols", config.diff.side_by_side_min_cols),
+        SettingId::OverviewRail => on_off(config.diff.overview_rail),
         SettingId::Preview(class) => config.diff.preview.mode(class).label().to_string(),
         SettingId::EditorCommand => config
             .editor

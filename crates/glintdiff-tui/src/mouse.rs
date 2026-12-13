@@ -39,6 +39,8 @@ pub enum Hit {
     Blame { row: usize, line: u32 },
     /// A row of the main pane: its index in `diff_rows`.
     DiffRow(usize),
+    /// The 1-column overview rail on the right edge of the diff/source pane.
+    OverviewRail { top: u16, height: u16 },
     /// A selectable row of the side panel's tab: the cursor position it stands for (a symbol
     /// row, a comment, an item of the PR tab, a draft or citation of the assistant).
     SideRow(usize),
@@ -259,6 +261,18 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
         return crate::state::update(model, action.msg());
     }
     if model.overlay != Overlay::None {
+        if model.overlay == Overlay::FindInFile
+            && let Some(Hit::OverviewRail { top, height }) = hits
+                .iter()
+                .rev()
+                .find(|hit| matches!(hit, Hit::OverviewRail { .. }))
+                .copied()
+        {
+            model.focus = FocusPane::Diff;
+            let bucket = usize::from(row.saturating_sub(top));
+            model.overview_rail_jump(bucket, usize::from(height));
+            return Vec::new();
+        }
         return click_dialog(model, &hits);
     }
     let mut effects = Vec::new();
@@ -361,6 +375,10 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
             if gap {
                 effects.extend(crate::state::update(model, Msg::SelectOrActivate));
             }
+        }
+        Hit::OverviewRail { top, height } => {
+            let bucket = usize::from(row.saturating_sub(top));
+            model.overview_rail_jump(bucket, usize::from(height));
         }
         Hit::Gutter { row, .. } => {
             model.diff_cursor = row;
@@ -647,4 +665,35 @@ fn step(scroll: usize, down: bool) -> usize {
     } else {
         scroll.saturating_sub(WHEEL_ROWS)
     }
+}
+
+/// Resolves the overview rail cell `(bucket, height)` under `(column, row)`, if any.
+fn overview_rail_cell_at(model: &AppModel, column: u16, row: u16) -> Option<(usize, usize)> {
+    if !matches!(model.overlay, Overlay::None | Overlay::FindInFile) {
+        return None;
+    }
+    model
+        .hits
+        .at(column, row)
+        .into_iter()
+        .rev()
+        .find_map(|hit| match hit {
+            Hit::OverviewRail { top, height } if height > 0 => {
+                Some((usize::from(row.saturating_sub(top)), usize::from(height)))
+            }
+            _ => None,
+        })
+}
+
+/// Whether moving the pointer to `(column, row)` enters, leaves, or changes cells on the
+/// overview rail.
+pub(crate) fn overview_rail_hover_changes(model: &AppModel, column: u16, row: u16) -> bool {
+    let next = overview_rail_cell_at(model, column, row).map(|(bucket, _)| bucket);
+    next != model.overview_hover_cell
+}
+
+/// Updates overview rail hover status for `(column, row)`.
+pub(crate) fn hover_overview_rail(model: &mut AppModel, column: u16, row: u16) {
+    let cell = overview_rail_cell_at(model, column, row);
+    model.overview_rail_hover(cell);
 }

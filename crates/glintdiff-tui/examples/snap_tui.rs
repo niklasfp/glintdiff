@@ -156,6 +156,7 @@ const SCENES: &[&str] = &[
     "repo-references",
     "find-in-file",
     "tree-filters",
+    "overview-rail",
 ];
 
 /// The clock the blame scene's ages are read against, so a render does not change with the
@@ -1019,6 +1020,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or(1);
                 }
             }
+        }
+        "overview-rail" => {
+            // Multi-hunk diff showing every overview rail mark kind beside the blue scroll thumb:
+            // added, deleted (reviewed), changed (reviewed + unreviewed), comment, GitHub thread,
+            // and find matches.
+            let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+            let old_syn = glintdiff_core::ast::tokenize_lines(
+                &sample.focused.stat.path,
+                &sample.focused.blobs.old_text,
+            );
+            let new_syn = glintdiff_core::ast::tokenize_lines(
+                &sample.focused.stat.path,
+                &sample.focused.blobs.new_text,
+            );
+            model.diff_layout = DiffLayoutPref::SideBySide;
+            model.inspector_open = false;
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            model.all_comments = sample.focused.comments.clone();
+            model.apply_loaded_file(sample.focused, old_syn, new_syn, false);
+            model.set_external(sample.external);
+            // Include amber find ticks in the scene without covering the bottom status hints.
+            model.find = Some(sample.find);
+            model.overlay = glintdiff_tui::state::Overlay::FindInFile;
+            model.rebuild_overview_rail();
+            model.overlay = glintdiff_tui::state::Overlay::None;
+            // Scroll to the middle hunk where our comment and GitHub thread sit.
+            if let Some(at) = model.diff_rows.iter().position(|r| {
+                matches!(
+                    r,
+                    glintdiff_tui::state::DiffVisualRow::HunkHeader { hunk_index, .. }
+                        if *hunk_index == sample.focus_hunk
+                )
+            }) {
+                model.diff_cursor = at;
+                model.diff_scroll = at.saturating_sub(4);
+            }
+            model.status_message = None;
         }
         "comments-markdown" => {
             // Canned comments whose bodies are Markdown, on the file in the pane: as a card

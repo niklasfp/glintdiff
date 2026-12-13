@@ -595,7 +595,7 @@ impl DiffRows {
 
 /// Lines a text of `len` characters takes when a line holds `columns` of them. A line that
 /// is not drawn to its end takes what its drawn part takes.
-fn lines_at(len: usize, columns: usize) -> usize {
+pub(crate) fn lines_at(len: usize, columns: usize) -> usize {
     len.min(glintdiff_core::MAX_LINE_DISPLAY_CHARS)
         .div_ceil(columns.max(1))
         .max(1)
@@ -1278,6 +1278,7 @@ impl AppState {
         self.rows.main_rev += 1;
         // The comments of the file are drawn from their prepared bodies.
         self.refresh_comment_bodies();
+        self.overview_rail.invalidate();
     }
 
     /// The Branches navigator's rows changed: another listing, another filter or another
@@ -1306,6 +1307,7 @@ impl AppState {
     pub fn main_file_changed(&mut self) {
         self.rows.main_rev += 1;
         self.refresh_comment_bodies();
+        self.overview_rail.on_file_changed();
         self.rows.file_epoch += 1;
         self.rows.main_in_view = 0..0;
         self.pending_scroll_top = true;

@@ -713,7 +713,8 @@ fn comment_cards_with_emoji_draw_their_outline_whole_open_and_folded() {
             .collect();
         assert_eq!(edges.len(), 2, "{cols}: {screen}");
         for line in edges {
-            let line = line.trim_end();
+            // Strip the 1-column overview rail outside the diff pane's right border.
+            let line = line.trim_end_matches([' ', '▌', '▐', '█']);
             assert!(
                 line.ends_with("││") || line.ends_with("┐│"),
                 "{cols}: {line}"
@@ -5157,9 +5158,10 @@ fn cursor_row_is_painted_across_every_span_in_all_color_tiers() {
         model.diff_cursor = added;
         let buf = draw(&mut model, 120, 30);
         let y = 2 + (model.diff_cursor - model.diff_scroll) as u16;
-        let row_text: String = (1..119u16).map(|x| buf[(x, y)].symbol()).collect();
+        // Column 118 is the pane's right border (scrollbar track); column 119 is the overview rail.
+        let row_text: String = (1..118u16).map(|x| buf[(x, y)].symbol()).collect();
         assert!(row_text.contains("+ "), "{row_text}");
-        for x in 1..119u16 {
+        for x in 1..118u16 {
             let cell = &buf[(x, y)];
             if t.cursor_reversed {
                 assert!(
@@ -5230,14 +5232,15 @@ fn scrollbars_appear_only_on_overflowing_panes_and_track_the_scroll_position() {
     apply_effects_sync(effects, &mut model, &mut ws);
     assert!(model.diff_rows.len() > 100);
     let buf = draw(&mut model, w, h);
-    let diff_thumb = thumb_rows(&buf, w - 1);
+    // With the overview rail on by default, the diff scrollbar sits 1 column left of the rail.
+    let diff_thumb = thumb_rows(&buf, w - 2);
     assert!(!diff_thumb.is_empty(), "diff scrollbar missing");
     assert_eq!(diff_thumb[0], track_top);
 
     model.focus = FocusPane::Diff;
     let _ = update(&mut model, Msg::JumpBottom);
     let buf = draw(&mut model, w, h);
-    assert_eq!(*thumb_rows(&buf, w - 1).last().unwrap(), track_bottom);
+    assert_eq!(*thumb_rows(&buf, w - 2).last().unwrap(), track_bottom);
 
     // Fuzzy jump lists every match; the selection scrolls into view with a scrollbar.
     let _ = update(&mut model, Msg::OpenFuzzyJump);
@@ -7561,7 +7564,7 @@ fn preview_key_and_settings_rows() {
     assert!(diff_section.contains("Markdown opens as"), "{diff_section}");
 
     // Stepping the Markdown row edits the draft; the session keeps its choice until Save.
-    for _ in 0..6 {
+    for _ in 0..7 {
         let _ = update(&mut model, Msg::MoveDown);
     }
     let _ = update(&mut model, Msg::MoveRight);
@@ -13601,9 +13604,8 @@ fn a_scrollbar_keeps_the_focus_ring_of_its_pane_whole() {
     let dir = setup_overflowing_repo();
     let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
     let (width, height) = (120u16, 30u16);
-    // The main pane's right border: its top corner is on the first row under the header, its
-    // bottom corner on the row above the status line.
-    let x = width - 1;
+    // The main pane's right border: 1 column left of the 1-column overview rail when enabled.
+    let x = width - 2;
     let rows = 2..height - 2;
     for (theme, support) in [
         ("dark", ColorSupport::TrueColor),
@@ -22408,4 +22410,208 @@ fn the_about_motion_is_midway_before_it_lands() {
     assert!(frame.left[0] > 0.9, "the first bar has grown");
     assert!(frame.left[3] < frame.left[0], "the bars are staggered");
     assert_eq!(frame.shine, None);
+}
+
+#[test]
+fn overview_rail_shows_marks_beside_scroll_thumb_and_setting_off_removes_it() {
+    use chrono::Utc;
+    use glintdiff_core::providers::{
+        ExternalReviewContext, PrReviewThread, PrThreadComment, PullRequestInfo,
+    };
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let dir = setup_overflowing_repo();
+    let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+    select_changed_row(&mut model, &mut ws, "src/aaa_long.rs");
+    assert!(model.diff_rows.len() > 80);
+
+    // Add a reviewer comment and mark the first hunk reviewed.
+    let first_hunk_hash = model.focused.as_ref().unwrap().diff.hunks[0]
+        .hunk_hash
+        .clone();
+    ws.store
+        .add_comment(&NewComment {
+            session_id: ws.session.id,
+            path: Some("src/aaa_long.rs".to_string()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(10),
+            end_line: Some(10),
+            hunk_hash: Some(first_hunk_hash),
+            label: "change".to_string(),
+            blocking: false,
+            body: "Check this loop".to_string(),
+            snippet: None,
+        })
+        .unwrap();
+    // Attach a GitHub thread on a different line.
+    let ext = ExternalReviewContext {
+        pull_request: Some(PullRequestInfo {
+            provider: "github".to_string(),
+            number: 128,
+            title: "Totals update".to_string(),
+            body: String::new(),
+            url: "https://github.com/acme/platform/pull/128".to_string(),
+            state: "open".to_string(),
+            base_ref: "main".to_string(),
+            head_ref: "feat/totals".to_string(),
+            fetched_at: Utc::now(),
+            threads: vec![PrReviewThread {
+                id: "thread-1".to_string(),
+                path: "src/aaa_long.rs".to_string(),
+                line: Some(40),
+                original_line: Some(40),
+                side: DiffSide::New,
+                is_resolved: false,
+                comments: vec![PrThreadComment {
+                    id: "c-1".to_string(),
+                    author: "casey".to_string(),
+                    body: "Edge case here?".to_string(),
+                    created_at: Utc::now(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    model.set_external(ext);
+    if let Some(focused) = &model.focused.clone() {
+        ws.mark_hunk_status(
+            &focused.stat,
+            &focused.diff,
+            0,
+            focused.blobs.new_bytes.as_deref(),
+            glintdiff_core::store::ReviewStatus::Reviewed,
+        )
+        .unwrap();
+    }
+    model.reload_seq += 1;
+    apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+
+    let (w, h) = (156u16, 36u16);
+    let buf = draw(&mut model, w, h);
+    let thumb_col = w - 2;
+    let rail_col = w - 1;
+    assert!(
+        !thumb_rows(&buf, thumb_col).is_empty(),
+        "blue scroll thumb stays to the left of the rail"
+    );
+
+    // Inspect rail column for hunk + comment + thread marks.
+    let mut saw_comment = false;
+    let mut saw_hunk = false;
+    let t = &model.tui_theme;
+    for y in 2..(h - 2) {
+        let cell = &buf[(rail_col, y)];
+        if cell.fg == t.overview_comment && cell.symbol() == "▐" {
+            saw_comment = true;
+        }
+        if matches!(cell.symbol(), "▐" | "▌")
+            && (cell.fg == t.overview_add
+                || cell.fg == t.overview_del
+                || cell.fg == t.overview_add_reviewed
+                || cell.fg == t.overview_del_reviewed)
+        {
+            saw_hunk = true;
+        }
+    }
+    assert!(saw_comment, "expected purple comment mark on overview rail");
+    assert!(saw_hunk, "expected hunk mark on overview rail");
+
+    // Clicking top, middle, and bottom of the rail jumps the diff view.
+    let rail_top = 2u16;
+    let rail_bottom = h - 3;
+    let rail_mid = (rail_top + rail_bottom) / 2;
+
+    let _ = update(
+        &mut model,
+        Msg::Click {
+            column: rail_col,
+            row: rail_bottom,
+        },
+    );
+    let bottom_cursor = model.diff_cursor;
+    assert!(
+        bottom_cursor > model.diff_rows.len() / 2,
+        "bottom click should jump near end (got {bottom_cursor} / {})",
+        model.diff_rows.len()
+    );
+
+    let _ = update(
+        &mut model,
+        Msg::Click {
+            column: rail_col,
+            row: rail_mid,
+        },
+    );
+    let mid_cursor = model.diff_cursor;
+    assert!(
+        mid_cursor > 0 && mid_cursor < bottom_cursor,
+        "middle click should jump between top and bottom (got {mid_cursor}, bottom={bottom_cursor})"
+    );
+
+    let _ = update(
+        &mut model,
+        Msg::Click {
+            column: rail_col,
+            row: rail_top,
+        },
+    );
+    assert!(
+        model.diff_cursor < mid_cursor,
+        "top click should jump near start (got {}, mid={mid_cursor})",
+        model.diff_cursor
+    );
+
+    // Turning the setting off removes the 1-column rail and returns the scroll thumb to w - 1.
+    model.config.diff.overview_rail = false;
+    let buf_off = draw(&mut model, w, h);
+    assert!(
+        !thumb_rows(&buf_off, w - 1).is_empty(),
+        "with overview_rail = false, the plain scroll thumb returns to the far right edge"
+    );
+}
+
+#[test]
+fn overview_rail_in_source_view_shows_find_matches_only_while_find_is_open() {
+    let dir = setup_overflowing_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.inspector_open = false;
+    model
+        .load_source_sync(&ws, "src/aaa_long.rs", false)
+        .unwrap();
+
+    let (w, h) = (156u16, 36u16);
+    let rail_col = w - 1;
+    let t = model.tui_theme.clone();
+
+    let has_find_mark = |buf: &ratatui::buffer::Buffer| -> bool {
+        (2..(h - 3))
+            .any(|y| buf[(rail_col, y)].fg == t.overview_find && buf[(rail_col, y)].symbol() == "▐")
+    };
+
+    // Before opening find, no amber find marks appear.
+    let buf = draw(&mut model, w, h);
+    assert!(!has_find_mark(&buf));
+
+    // Open in-file find and search for "C5".
+    let _ = update(&mut model, Msg::OpenFindInFile);
+    for ch in "C5".chars() {
+        let _ = update(&mut model, Msg::OverlayChar(ch));
+    }
+    let buf_find = draw(&mut model, w, h);
+    assert!(
+        has_find_mark(&buf_find),
+        "expected amber find marks on overview rail while find bar is open"
+    );
+
+    // Closing the find bar removes the find marks.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    let buf_closed = draw(&mut model, w, h);
+    assert!(!has_find_mark(&buf_closed));
 }

@@ -325,6 +325,8 @@ pub struct DiffConfig {
     pub ignore_whitespace: bool,
     pub soft_wrap: bool,
     pub side_by_side_min_cols: u16,
+    /// Show the overview rail beside the diff and source panes.
+    pub overview_rail: bool,
     /// Whether a previewable file opens as its source or rendered (`[diff.preview]`).
     pub preview: PreviewDefaults,
 }
@@ -336,6 +338,7 @@ impl Default for DiffConfig {
             ignore_whitespace: false,
             soft_wrap: false,
             side_by_side_min_cols: DEFAULT_SIDE_BY_SIDE_MIN_COLS,
+            overview_rail: true,
             preview: PreviewDefaults::default(),
         }
     }

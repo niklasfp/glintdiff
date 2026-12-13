@@ -1,5 +1,6 @@
 //! MVU application model, messages, effects, and pure state transitions for `glintdiff-tui`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -25,11 +26,15 @@ use glintdiff_core::config::{
 };
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::description::Description;
-use glintdiff_core::diff::{DiffLine, DiffOptions, SideBySideRow};
+use glintdiff_core::diff::{DiffLine, DiffLineKind, DiffOptions, SideBySideRow};
 use glintdiff_core::git::{
     DiffTarget, FileChangeStat, FlatTreeRow, RepoContext, SubmoduleBodyLine, flatten_directory_tree,
 };
 use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
+use glintdiff_core::overview_rail::{
+    HunkMarkKind, OverviewBuckets, OverviewMarks, OverviewMarksBuilder, TickKind,
+    source_line_changes,
+};
 use glintdiff_core::providers::{
     ExternalReviewContext, PrReviewThread, PublishDefaults, PublishReviewRequest, ReviewVerdict,
     SyncReport, build_publish_request_from_comments,
@@ -917,6 +922,14 @@ pub struct AppModel {
     pub soft_wrap: bool,
     pub last_diff_width: u16,
     pub diff_rows: Vec<DiffVisualRow>,
+    /// Precomputed overview rail marks for the rows in the main pane, rebuilt when the file,
+    /// layout, review status, comments, threads, or find matches change — never in a frame.
+    pub overview_marks: OverviewMarks,
+    pub overview_marks_rev: u64,
+    overview_buckets_cache: RefCell<(u64, usize, OverviewBuckets)>,
+    /// Cell of the overview rail currently hovered by the pointer, if any.
+    pub overview_hover_cell: Option<usize>,
+    overview_hover_status: Option<String>,
     pub diff_cursor: usize,
     pub diff_scroll: usize,
     /// Rows of the main pane's list that fit in the last frame (fewer under soft wrap).
@@ -1153,6 +1166,9 @@ impl AppModel {
             self.rebuild_diff_rows_keeping_place();
         } else {
             self.refresh_comment_bodies();
+            if threads_changed && self.main_view_mode == MainViewMode::Source {
+                self.rebuild_overview_rail();
+            }
         }
     }
 
@@ -1664,6 +1680,11 @@ impl AppModel {
             diff_layout: DiffLayoutPref::Auto,
             last_diff_width: 120,
             diff_rows: Vec::new(),
+            overview_marks: OverviewMarks::default(),
+            overview_marks_rev: 0,
+            overview_buckets_cache: RefCell::new((u64::MAX, 0, OverviewBuckets::default())),
+            overview_hover_cell: None,
+            overview_hover_status: None,
             diff_cursor: 0,
             diff_scroll: 0,
             loading_file: false,
@@ -2053,6 +2074,7 @@ impl AppModel {
         find.query = query;
         find.refind(&source.blob.text);
         self.find = Some(find);
+        self.rebuild_overview_rail();
         if reveal {
             self.reveal_find_match();
         }
@@ -2770,6 +2792,7 @@ impl AppModel {
         };
         self.apply_loaded_source(sv, syntax);
         self.source_gutter = gutter;
+        self.rebuild_overview_rail();
         crate::blame_view::load_sync(self, ws);
         Ok(())
     }
@@ -2841,6 +2864,7 @@ impl AppModel {
             self.diff_rows.extend(crate::preview::notice_rows(self));
         }
         self.clamp_diff_cursor();
+        self.rebuild_overview_rail();
         self.sync_symbol_list();
         crate::preview::on_file_loaded(self, preview_kept);
     }
@@ -2929,6 +2953,7 @@ impl AppModel {
         self.refresh_comment_bodies();
         let Some(focused) = &self.focused else {
             self.diff_rows.clear();
+            self.rebuild_overview_rail();
             return;
         };
 
@@ -2984,6 +3009,7 @@ impl AppModel {
             }
             self.diff_rows = rows;
             self.clamp_diff_cursor();
+            self.rebuild_overview_rail();
             return;
         }
 
@@ -3012,6 +3038,7 @@ impl AppModel {
             });
             self.diff_rows = rows;
             self.clamp_diff_cursor();
+            self.rebuild_overview_rail();
             return;
         }
 
@@ -3117,6 +3144,251 @@ impl AppModel {
 
         self.diff_rows = rows;
         self.clamp_diff_cursor();
+        self.rebuild_overview_rail();
+    }
+
+    /// Recomputes [`Self::overview_marks`] from the current main-pane rows, review statuses,
+    /// comments, GitHub threads, and (while the find bar is open) in-file find matches.
+    pub fn rebuild_overview_rail(&mut self) {
+        let find_open = self.overlay == Overlay::FindInFile;
+        let find_lines: HashSet<u32> = if find_open {
+            self.find
+                .as_ref()
+                .map(|f| f.matches.iter().map(|m| m.line).collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+
+        let mut builder = OverviewMarksBuilder::with_capacity(self.diff_rows.len(), false);
+        match self.main_view_mode {
+            MainViewMode::Diff => {
+                let hunk_statuses = self
+                    .focused
+                    .as_ref()
+                    .map(|f| f.hunk_statuses.as_slice())
+                    .unwrap_or(&[]);
+                let threads = self.pr_threads();
+                for row in &self.diff_rows {
+                    match row {
+                        DiffVisualRow::UnifiedLine { hunk_index, line } => {
+                            let reviewed = hunk_statuses
+                                .get(*hunk_index)
+                                .is_some_and(|s| *s == DerivedStatus::Reviewed);
+                            let change = match line.kind {
+                                DiffLineKind::Added => Some((HunkMarkKind::Added, reviewed)),
+                                DiffLineKind::Deleted => Some((HunkMarkKind::Deleted, reviewed)),
+                                DiffLineKind::Context => None,
+                            };
+                            let line_no = line.new_line.or(line.old_line);
+                            let idx = builder.push_row(1, change, line_no);
+                            if let Some(n) = line_no
+                                && find_lines.contains(&n)
+                            {
+                                builder.push_tick(idx, TickKind::FindMatch, Some(n));
+                            }
+                        }
+                        DiffVisualRow::SplitRow { hunk_index, row } => {
+                            let reviewed = hunk_statuses
+                                .get(*hunk_index)
+                                .is_some_and(|s| *s == DerivedStatus::Reviewed);
+                            let left_del = row
+                                .left
+                                .as_ref()
+                                .is_some_and(|l| l.kind == DiffLineKind::Deleted);
+                            let right_add = row
+                                .right
+                                .as_ref()
+                                .is_some_and(|l| l.kind == DiffLineKind::Added);
+                            let change = match (left_del, right_add) {
+                                (true, true) => Some((HunkMarkKind::Changed, reviewed)),
+                                (true, false) => Some((HunkMarkKind::Deleted, reviewed)),
+                                (false, true) => Some((HunkMarkKind::Added, reviewed)),
+                                (false, false) => None,
+                            };
+                            let line_no = row
+                                .right
+                                .as_ref()
+                                .and_then(|l| l.new_line)
+                                .or_else(|| row.left.as_ref().and_then(|l| l.old_line));
+                            let idx = builder.push_row(1, change, line_no);
+                            if let Some(n) = line_no
+                                && find_lines.contains(&n)
+                            {
+                                builder.push_tick(idx, TickKind::FindMatch, Some(n));
+                            }
+                        }
+                        DiffVisualRow::InlineComment { comment } => {
+                            let idx = builder.push_row(1, None, comment.start_line);
+                            builder.push_tick(idx, TickKind::Comment, comment.start_line);
+                        }
+                        DiffVisualRow::ThreadHeading { thread, .. } => {
+                            let line_no = threads
+                                .get(*thread)
+                                .and_then(|t| t.line.or(t.original_line));
+                            let idx = builder.push_row(1, None, line_no);
+                            builder.push_tick(idx, TickKind::GitHubThread, line_no);
+                        }
+                        _ => {
+                            builder.push_row(1, None, None);
+                        }
+                    }
+                }
+            }
+            MainViewMode::Source => {
+                let source_path = self.source_view.as_ref().map(|sv| sv.path.as_str());
+                let line_count = self
+                    .diff_rows
+                    .iter()
+                    .filter_map(|r| match r {
+                        DiffVisualRow::SourceLine { line_no, .. } => Some(*line_no as usize),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let focused_match = self
+                    .focused
+                    .as_ref()
+                    .filter(|f| source_path.is_some_and(|path| path == f.stat.path));
+                let changes = source_line_changes(
+                    focused_match.map(|f| (&f.diff, f.hunk_statuses.as_slice())),
+                    self.source_gutter.as_ref(),
+                    line_count,
+                );
+                let mut comment_lines: HashSet<u32> = HashSet::new();
+                if let Some(sv) = &self.source_view {
+                    for c in &sv.comments {
+                        if c.side == DiffSide::New
+                            && let Some(n) = c.start_line
+                        {
+                            comment_lines.insert(n);
+                        }
+                    }
+                }
+                if let Some(gutter) = &self.source_gutter {
+                    for (i, line) in gutter.lines.iter().enumerate() {
+                        if line.comments > 0 {
+                            comment_lines.insert((i + 1) as u32);
+                        }
+                    }
+                }
+                let mut thread_lines: HashSet<u32> = HashSet::new();
+                if let Some(focused) = focused_match {
+                    let placed = review_threads::placed_in_file(
+                        self.pr_threads(),
+                        &focused.comments,
+                        &self.comment_labels,
+                        &focused.stat.path,
+                        &focused.diff,
+                    );
+                    for p in placed {
+                        if let ThreadPlace::Line {
+                            side: DiffSide::New,
+                            line,
+                        } = p.place
+                        {
+                            thread_lines.insert(line);
+                        }
+                    }
+                }
+                for row in &self.diff_rows {
+                    match row {
+                        DiffVisualRow::SourceLine { line_no, .. } => {
+                            let change = changes
+                                .get(line_no.saturating_sub(1) as usize)
+                                .copied()
+                                .flatten();
+                            let idx = builder.push_row(1, change, Some(*line_no));
+                            if comment_lines.contains(line_no) {
+                                builder.push_tick(idx, TickKind::Comment, Some(*line_no));
+                            }
+                            if thread_lines.contains(line_no) {
+                                builder.push_tick(idx, TickKind::GitHubThread, Some(*line_no));
+                            }
+                            if find_lines.contains(line_no) {
+                                builder.push_tick(idx, TickKind::FindMatch, Some(*line_no));
+                            }
+                        }
+                        _ => {
+                            builder.push_row(1, None, None);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.overview_marks = builder.finish();
+        self.overview_marks_rev = self.overview_marks_rev.wrapping_add(1);
+    }
+
+    /// Returns projected overview rail buckets for `height` terminal rows, cached across frames.
+    pub fn overview_buckets(&self, height: usize) -> std::cell::Ref<'_, OverviewBuckets> {
+        {
+            let mut cache = self.overview_buckets_cache.borrow_mut();
+            if cache.0 != self.overview_marks_rev || cache.1 != height {
+                cache.2 = self.overview_marks.project(height);
+                cache.0 = self.overview_marks_rev;
+                cache.1 = height;
+            }
+        }
+        std::cell::Ref::map(self.overview_buckets_cache.borrow(), |cache| &cache.2)
+    }
+
+    /// Jumps the main pane to the clicked overview rail cell and reports its marks on the status
+    /// line.
+    pub fn overview_rail_jump(&mut self, bucket_idx: usize, height: usize) {
+        if self.diff_rows.is_empty() || height == 0 {
+            return;
+        }
+        let (target_row, status) = {
+            let buckets = self.overview_buckets(height);
+            let row = buckets.jump_row(bucket_idx, &self.overview_marks);
+            let status = buckets.get(bucket_idx).and_then(|b| b.terminal_status());
+            (row, status)
+        };
+        let last = self.diff_rows.len().saturating_sub(1);
+        self.diff_cursor = target_row.min(last);
+        let viewport = self.diff_viewport.max(1);
+        let max_scroll = self.diff_rows.len().saturating_sub(viewport);
+        self.diff_scroll = self
+            .diff_cursor
+            .saturating_sub(viewport / 2)
+            .min(max_scroll);
+        self.overview_hover_status = None;
+        if let Some(msg) = status {
+            self.status_message = Some(msg);
+        }
+    }
+
+    /// Updates status-line feedback while the pointer moves over or leaves the overview rail.
+    pub fn overview_rail_hover(&mut self, cell: Option<(usize, usize)>) {
+        match cell {
+            Some((bucket_idx, height)) => {
+                self.overview_hover_cell = Some(bucket_idx);
+                let status = self
+                    .overview_buckets(height)
+                    .get(bucket_idx)
+                    .and_then(|b| b.terminal_status());
+                if let Some(msg) = status {
+                    self.overview_hover_status = Some(msg.clone());
+                    self.status_message = Some(msg);
+                } else if self.overview_hover_status.is_some()
+                    && self.status_message == self.overview_hover_status
+                {
+                    self.status_message = None;
+                    self.overview_hover_status = None;
+                }
+            }
+            None => {
+                self.overview_hover_cell = None;
+                if self.overview_hover_status.is_some()
+                    && self.status_message == self.overview_hover_status
+                {
+                    self.status_message = None;
+                }
+                self.overview_hover_status = None;
+            }
+        }
     }
 
     /// Updates `last_diff_width` and rebuilds diff rows if responsive Side-by-Side/Unified mode flipped.
@@ -3207,6 +3479,7 @@ impl AppModel {
         let min_cols_changed =
             self.config.diff.side_by_side_min_cols != draft.diff.side_by_side_min_cols;
         self.config.diff.side_by_side_min_cols = draft.diff.side_by_side_min_cols;
+        self.config.diff.overview_rail = draft.diff.overview_rail;
 
         let diff_opts_changed = self.diff_opts.context_lines != draft.diff.context_lines
             || self.diff_opts.ignore_whitespace != draft.diff.ignore_whitespace;
@@ -4515,6 +4788,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::PointerMoved { column, row } => {
             crate::link_card::hover(model, column, row, std::time::Instant::now());
+            crate::mouse::hover_overview_rail(model, column, row);
             return effects;
         }
         Msg::PeekLinkCard => {
@@ -5157,6 +5431,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
                 model.apply_loaded_source(*source, syntax);
                 model.source_gutter = gutter.map(|gutter| *gutter);
+                model.rebuild_overview_rail();
                 // A comment on a hunk and a thread are shown in the diff only: their jumps
                 // end here.
                 model.pending_comment = None;
@@ -6982,6 +7257,7 @@ fn handle_search_overlay(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             Msg::OverlayCancel | Msg::Quit => {
                 model.find = None;
                 model.overlay = Overlay::None;
+                model.rebuild_overview_rail();
             }
             Msg::OverlayConfirm | Msg::OverlayTab | Msg::MoveDown => {
                 if let Some(find) = &mut model.find {

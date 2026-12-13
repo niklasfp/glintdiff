@@ -250,6 +250,11 @@ impl PreviewUi {
         self.text_scroll.get()
     }
 
+    /// Shared handle to the main pane's last reported [`ScrollPos`], for live-drawn chrome.
+    pub(crate) fn text_scroll_handle(&self) -> Rc<Cell<ScrollPos>> {
+        self.text_scroll.clone()
+    }
+
     /// Offset, range and height of the rendered document, as its viewport last reported.
     pub(crate) fn preview_scroll_pos(&self) -> ScrollPos {
         self.preview_scroll.get()
@@ -1102,8 +1107,10 @@ pub fn placeholder_notes(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
 /// the other view at the same place.
 pub fn track_text_scroll(viewport: El, s: &AppState) -> El {
     let by_hand = s.preview.text_moved_by_hand.clone();
-    track_scroll(viewport, s, s.preview.text_scroll.clone(), move |source| {
-        match source {
+    let notify_rail = s.overview_rail.scroll_notifier();
+    track_scroll(viewport, s, s.preview.text_scroll.clone(), move |pos| {
+        notify_rail(pos);
+        match pos.source {
             // A report of a layout, not of a move.
             ScrollSource::None => {}
             ScrollSource::Programmatic => by_hand.set(false),
@@ -1112,12 +1119,12 @@ pub fn track_text_scroll(viewport: El, s: &AppState) -> El {
     })
 }
 
-/// `moved` hears what moved the viewport in each report.
+/// `moved` hears each scroll report of the viewport.
 fn track_scroll(
     viewport: El,
     s: &AppState,
     into: Rc<Cell<ScrollPos>>,
-    moved: impl Fn(ScrollSource) + 'static,
+    moved: impl Fn(ScrollPos) + 'static,
 ) -> El {
     // A viewport waiting to be scrolled asks for one more frame once it knows its height.
     let wake = s
@@ -1127,7 +1134,7 @@ fn track_scroll(
     viewport.on_scroll_offset(move |pos| {
         let first_report = into.get().viewport[1] <= 0.0;
         into.set(pos);
-        moved(pos.source);
+        moved(pos);
         if first_report && let Some(wake) = &wake {
             wake();
         }

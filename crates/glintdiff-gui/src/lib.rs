@@ -26,6 +26,7 @@ pub mod links_ui;
 pub mod login_env;
 pub mod markdown_ui;
 pub mod mermaid_ui;
+pub mod overview_rail_ui;
 pub mod panel_toggle;
 pub mod preview;
 pub mod pull_request_ui;
@@ -639,6 +640,8 @@ pub struct AppState {
     pub(crate) pending_repo_handoff: Option<(String, u32)>,
     /// Rendered preview of the focused file (Markdown, images).
     pub preview: PreviewUi,
+    /// Overview rail beside the Diff and Source views.
+    pub overview_rail: overview_rail_ui::OverviewRailUi,
 
     pub nav_open: bool,
     pub nav_width: f32,
@@ -1015,6 +1018,7 @@ impl AppState {
                 expanded_gaps: BTreeMap::new(),
             },
             preview: PreviewUi::new(app_config.diff.preview),
+            overview_rail: overview_rail_ui::OverviewRailUi::new(),
             config,
             app_config,
             comment_labels,
@@ -1834,6 +1838,7 @@ impl AppState {
         }
         self.find = Some(InFileFind::default());
         self.find_input = TextEdit::default();
+        self.overview_rail.invalidate();
         self.palette_open = false;
         // The bar is in the main pane: its field takes the keyboard there.
         self.focus = FocusPane::Diff;
@@ -1844,6 +1849,7 @@ impl AppState {
     pub fn close_find(&mut self) {
         self.find = None;
         self.find_input = TextEdit::default();
+        self.overview_rail.invalidate();
     }
 
     /// Finds the query of the bar in the Source view again, after a key typed into it.
@@ -1861,6 +1867,7 @@ impl AppState {
         find.query = query;
         find.refind(&source.blob.text);
         self.find = Some(find);
+        self.overview_rail.invalidate();
         self.reveal_find_match();
     }
 
@@ -7005,6 +7012,55 @@ pub const SCENES: &[SceneDef] = &[
             find.query.text = "resolve".to_string();
         }
         s.recompute_find();
+    }),
+    ("overview-rail", |s| {
+        let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+        let path = sample.focused.stat.path.clone();
+        s.diff_layout = DiffLayoutMode::Unified;
+        s.main_view_mode = MainViewMode::Diff;
+        s.inspector_open = false;
+        s.nav_open = false;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.focus = FocusPane::Diff;
+        s.selected_path = Some(path.clone());
+        s.all_comments = sample.focused.comments.clone();
+        s.focused = Some(sample.focused);
+        s.set_external(sample.external);
+        s.find = Some(sample.find);
+        s.main_file_changed();
+        s.pending_scroll_top = false;
+        // Scroll slightly past the comment & GitHub thread cards so both cards sit cleanly in view
+        // while the viewport band frames their ticks on the rail.
+        s.pending_scroll_key = Some(s.diff_line_key(DiffSide::New, sample.comment_line + 20));
+        // Compute exact rail Y for the hovered comment tick at the 820px scene height.
+        let approx_rail_h = 720.0_f32;
+        s.overview_rail.set_height(approx_rail_h);
+        let theme = crate::theme::GuiTheme::dark();
+        s.ensure_overview_rail(0, &theme);
+        let marks = s.overview_rail.marks_snapshot();
+        let hover_y = marks
+            .ticks
+            .iter()
+            .find(|t| t.kind == glintdiff_core::overview_rail::TickKind::Comment)
+            .map(|t| {
+                let frac = t.pos as f32 / marks.total_units.max(1) as f32;
+                (frac * approx_rail_h).clamp(16.0, approx_rail_h - 32.0)
+            })
+            .unwrap_or(approx_rail_h * 0.5);
+        s.overview_rail.set_hover_for_scene(
+            hover_y,
+            format!(
+                "Comment, line {}",
+                glintdiff_core::overview_rail::format_line(sample.comment_line)
+            ),
+        );
+        s.status_message = None;
     }),
     ("repo-tree-filters", |s| {
         repo_view_scene(s, false);

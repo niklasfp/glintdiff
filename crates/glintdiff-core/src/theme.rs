@@ -122,6 +122,12 @@ impl Rgb {
         let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
         (hi + 0.05) / (lo + 0.05)
     }
+
+    /// Returns `self` blended `amount` of the way towards `other` (`0.0` = `self`, `1.0` = `other`).
+    #[must_use]
+    pub fn mix(self, other: Self, amount: f32) -> Self {
+        mix(self, other, amount)
+    }
 }
 
 impl fmt::Display for Rgb {

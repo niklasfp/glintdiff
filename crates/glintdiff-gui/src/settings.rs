@@ -362,7 +362,7 @@ const ANIMATION_ROWS: [(SettingId, &str); 6] = [
 ];
 
 /// Diff rows in display order, with their search text.
-const DIFF_ROWS: [(SettingId, &str); 7] = [
+const DIFF_ROWS: [(SettingId, &str); 8] = [
     (
         SettingId::ContextLines,
         "diff navigation default context lines hunk",
@@ -375,6 +375,10 @@ const DIFF_ROWS: [(SettingId, &str); 7] = [
     (
         SettingId::SideBySideMinCols,
         "diff navigation side by side split min columns threshold unified",
+    ),
+    (
+        SettingId::OverviewRail,
+        "diff navigation overview rail minimap scrollbar hunks comments threads find",
     ),
     (
         SettingId::Preview(PreviewClass::Image),
@@ -394,21 +398,21 @@ const DIFF_ROWS: [(SettingId, &str); 7] = [
 /// description.
 const PREVIEW_ROWS: [(usize, PreviewClass, &str, &str, &str); 3] = [
     (
-        4,
+        5,
         PreviewClass::Image,
         "settings-preview-image",
         "Open images as a preview",
         "Show PNG, JPEG, GIF, WebP, BMP and ICO files as pictures instead of a binary placeholder",
     ),
     (
-        5,
+        6,
         PreviewClass::Svg,
         "settings-preview-svg",
         "Open SVG as a preview",
         "Show SVG files drawn instead of as source",
     ),
     (
-        6,
+        7,
         PreviewClass::Markdown,
         "settings-preview-markdown",
         "Open Markdown as a preview",
@@ -1910,6 +1914,27 @@ fn append_diff_groups(
                 ),
             ),
         );
+    }
+
+    if shows(4) {
+        rows.push(marks.wrap(
+            SettingId::OverviewRail,
+            "settings-diff-overview-rail",
+            theme,
+            kit,
+            switch_row(
+                "settings-diff-overview-rail",
+                "Overview rail",
+                "Show hunks, comments, GitHub threads, and find matches on a rail beside the diff",
+                diff.overview_rail,
+                theme,
+                kit,
+                move |st| {
+                    st.settings.draft.diff.overview_rail = !st.settings.draft.diff.overview_rail;
+                    st.apply_settings_live_preview(system_dark);
+                },
+            ),
+        ));
     }
 
     for (index, class, key, title, description) in PREVIEW_ROWS {
