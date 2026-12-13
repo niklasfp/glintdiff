@@ -36,6 +36,7 @@ use crate::focus_ui::{
 use crate::links_ui::{link_label, linked_text};
 use crate::panel_toggle::{SidePanel, toggle_button};
 use crate::pull_request_ui::mount_open_pull_request;
+use crate::quit_ui::mount_quit_confirm;
 use crate::repository_ui::mount_switch_confirm;
 use crate::rows::{
     DiffRow, DiffRows, NavRow, NavRows, PaletteRow, PaletteRows, SourceLines, comment_of_row,
@@ -192,6 +193,7 @@ pub fn render_app(
     crate::worktree_ui::mount(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
+    mount_quit_confirm(s, theme, kit, &mut overlays);
     // A dialog over the permission card hides it; the start page and the Review Queue page do
     // too, and so does a window that is off screen or does not have the keyboard.
     crate::code_mode_ui::card_built(

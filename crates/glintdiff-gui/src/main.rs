@@ -21,7 +21,9 @@ use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_gui::cli::{self, Invocation};
 use glintdiff_gui::renderer::RendererChoice;
 use glintdiff_gui::repository_ui::{FileMenu, menu_items};
-use glintdiff_gui::{AppState, GuiConfig, app_spec, code_mode_ui, login_env, nav_modifiers};
+use glintdiff_gui::{
+    AppState, GuiConfig, app_spec, code_mode_ui, login_env, nav_modifiers, quit_ui,
+};
 use rune::{App, Titlebar};
 
 /// What the command line asks for.
@@ -267,8 +269,15 @@ fn main() {
         }
         state
     })
-    // Quitting normally: a panic this run had was caught, and is no crash.
-    .on_quit(|_: &mut AppState, _| crash::discard_reports_of_this_run())
+    // Ask before quitting or closing the last window when unsaved drafts or active assistant
+    // work would be lost; never block OS logout/shutdown (`QuitReason::SessionEnd`).
+    .on_quit_request_with_reason(quit_ui::on_quit_request)
+    // Quitting normally: cancel any active assistant task and clear caught panic reports from
+    // this run.
+    .on_quit(|s: &mut AppState, _| {
+        s.assistant_runners.cancel();
+        crash::discard_reports_of_this_run();
+    })
     .on_modifiers(nav_modifiers)
     // A permission card counts as seen only while the window shows and has the keyboard.
     .on_visibility(code_mode_ui::window_visibility)

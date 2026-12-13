@@ -378,7 +378,7 @@ impl AppState {
         if paths.is_empty() {
             return;
         }
-        if self.repository.confirm.is_some() {
+        if self.repository.confirm.is_some() || self.quit_awaits_answer() {
             return;
         }
         if self.is_publishing() {
@@ -425,7 +425,7 @@ impl AppState {
         pull_request: Option<PullRequestRef>,
         exact_workdir: bool,
     ) {
-        if self.repository.confirm.is_some() {
+        if self.repository.confirm.is_some() || self.quit_awaits_answer() {
             // One question at a time: the one on screen is answered first.
             return;
         }
@@ -464,7 +464,7 @@ impl AppState {
     }
 
     fn finish_probe(&mut self, outcome: ProbeOutcome) {
-        if self.repository.confirm.is_some() {
+        if self.repository.confirm.is_some() || self.quit_awaits_answer() {
             return;
         }
         if self.is_publishing() {
@@ -514,7 +514,7 @@ impl AppState {
     }
 
     fn request_close(&mut self) {
-        if self.repository.confirm.is_some() {
+        if self.repository.confirm.is_some() || self.quit_awaits_answer() {
             return;
         }
         if self.is_publishing() {
@@ -640,6 +640,9 @@ impl AppState {
     }
 
     fn request_target_switch_with(&mut self, target: DiffTarget, view: Option<WorkspaceView>) {
+        if self.repository.confirm.is_some() || self.quit_awaits_answer() {
+            return;
+        }
         self.worktree_ui.open = false;
         self.repository.switch_to_view = view;
         let switch = Switch::Target(target);
@@ -922,6 +925,9 @@ impl AppState {
     /// Polls any background repository probe/open and shows the folder picker when asked for.
     /// Returns whether anything changed.
     pub(crate) fn poll_repository(&mut self, tx: &mut Tx) -> bool {
+        if self.quit_awaits_answer() {
+            return false;
+        }
         let mut changed = false;
         if let Some(job) = self.repository.job.take() {
             match job {
@@ -1156,16 +1162,35 @@ pub fn switch_confirm_key(s: &mut AppState, e: &KeyEvent) -> bool {
     true
 }
 
-/// Mounts the question about unsaved text when a switch waits for its answer.
-pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
-    let Some(pending) = &s.repository.confirm else {
-        return;
-    };
+/// Element keys for an unsaved-drafts confirmation modal dialog.
+pub(crate) struct UnsavedConfirmKeys {
+    pub(crate) scrim: &'static str,
+    pub(crate) layer: &'static str,
+    pub(crate) dialog: &'static str,
+    pub(crate) drafts: &'static str,
+    pub(crate) discard: &'static str,
+    pub(crate) keep: &'static str,
+}
 
-    let scrim = crate::dialog_ui::scrim("switch-repository-scrim", theme);
+/// Mounts a modal confirmation dialog listing unsaved drafts, with a danger discard button on
+/// the left and a default-selected "Keep editing" button on the right.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mount_unsaved_confirm_dialog(
+    keys: UnsavedConfirmKeys,
+    title: &'static str,
+    drafts: &[&'static str],
+    discard_label: &'static str,
+    discard_selected: bool,
+    on_discard: impl Fn(&mut AppState, &mut Tx) + 'static,
+    on_keep: impl Fn(&mut AppState, &mut Tx) + 'static,
+    theme: &GuiTheme,
+    kit: &Kit,
+    overlays: &mut Vec<El>,
+) {
+    let scrim = crate::dialog_ui::scrim(keys.scrim, theme);
 
-    let mut lost = col().key("switch-repository-drafts").w_full().gap(3.0);
-    for draft in pending.drafts() {
+    let mut lost = col().key(keys.drafts).w_full().gap(3.0);
+    for draft in drafts {
         lost = lost.child(
             text(format!("• {draft}"))
                 .wrap()
@@ -1197,20 +1222,16 @@ pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays:
     };
 
     let dialog = col()
-        .key(SWITCH_DIALOG_KEY)
+        .key(keys.dialog)
         .role("dialog")
-        .label(pending.title())
+        .label(title)
         .w(520.0)
         .radius(9.0)
         .padding(16.0)
         .gap(10.0)
         .fill(theme.bg)
         .border(1.0, theme.warn)
-        .child(
-            text(pending.title())
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
-        )
+        .child(text(title).font(theme.ui_semibold(kit)).color(theme.ink))
         .child(
             text("This is not saved and will be lost:")
                 .font(theme.ui(kit))
@@ -1224,34 +1245,50 @@ pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays:
                 .pt(4.0)
                 .child(el().grow(1.0))
                 .child(
-                    button(
-                        SWITCH_DISCARD_KEY,
-                        pending.discard_label(),
-                        pending.discard_selected,
-                        true,
-                    )
-                    .on_press(|st: &mut AppState| st.confirm_switch()),
+                    button(keys.discard, discard_label, discard_selected, true)
+                        .on_press(on_discard),
                 )
                 .child(
-                    button(
-                        SWITCH_KEEP_KEY,
-                        "Keep editing",
-                        !pending.discard_selected,
-                        false,
-                    )
-                    .on_press(|st: &mut AppState| st.cancel_switch()),
+                    button(keys.keep, "Keep editing", !discard_selected, false).on_press(on_keep),
                 ),
         );
 
     let layer = col()
-        .key("switch-repository-layer")
+        .key(keys.layer)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .pt(120.0)
         .items_center()
-        .child(crate::dialog_ui::modal_trap(dialog, SWITCH_DIALOG_KEY));
+        .child(crate::dialog_ui::modal_trap(dialog, keys.dialog));
 
     overlays.push(scrim);
     overlays.push(layer);
+}
+
+/// Mounts the question about unsaved text when a switch waits for its answer.
+pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
+    let Some(pending) = &s.repository.confirm else {
+        return;
+    };
+
+    mount_unsaved_confirm_dialog(
+        UnsavedConfirmKeys {
+            scrim: "switch-repository-scrim",
+            layer: "switch-repository-layer",
+            dialog: SWITCH_DIALOG_KEY,
+            drafts: "switch-repository-drafts",
+            discard: SWITCH_DISCARD_KEY,
+            keep: SWITCH_KEEP_KEY,
+        },
+        pending.title(),
+        pending.drafts(),
+        pending.discard_label(),
+        pending.discard_selected,
+        |st: &mut AppState, _: &mut Tx| st.confirm_switch(),
+        |st: &mut AppState, _: &mut Tx| st.cancel_switch(),
+        theme,
+        kit,
+        overlays,
+    );
 }
