@@ -201,12 +201,12 @@ fn yaml_and_html_are_highlighted_in_the_diff_and_the_source_view() {
     for path in ["config.yaml", "PAGE.HTML"] {
         state.select_file(path);
         assert!(
-            state.new_highlights.iter().any(|line| !line.is_empty()),
+            state.new_highlights.has_any_tokens(),
             "expected syntax highlights in the diff of {path}"
         );
         state.open_repo_file(path, true);
         assert!(
-            state.source_highlights.iter().any(|line| !line.is_empty()),
+            state.source_highlights.has_any_tokens(),
             "expected syntax highlights in the Source view of {path}"
         );
     }
@@ -222,7 +222,7 @@ fn renders_all_named_scenes_in_dark_and_light_themes() {
         assert_eq!(state.entries.len(), 2);
         // Verify rune_kit::syntax produced highlights on Rust file.
         assert!(
-            state.new_highlights.iter().any(|l| !l.is_empty()),
+            state.new_highlights.has_any_tokens(),
             "expected rune_kit::syntax tokens for src/pricing.rs"
         );
 
@@ -31241,4 +31241,440 @@ fn mermaid_diagram_zooms_pans_and_leaves_document_scroll_alone() {
         );
         assert!(!rt.state.preview.mermaid_source_is_shown((0, 1)));
     }
+}
+
+#[test]
+fn large_source_and_diff_above_256kib_highlight_incrementally_within_budget() {
+    use crate::syntax::{CHUNK_LINES, MAX_FILE_TOKEN_CACHE_BYTES};
+
+    let fx = create_fixture();
+    let repo = fx.config.repo_path.clone();
+    // ~320 KiB Rust file (> 256 KiB old cap, <= 2 MiB auto-load) with ~5,500 lines.
+    let mut base_src = String::with_capacity(340 * 1024);
+    for i in 0..5_500 {
+        base_src.push_str(&format!(
+            "pub fn compute_row_{i:05}(v: usize) -> usize {{ v + {i} }} // row {i}\n"
+        ));
+    }
+    assert!(base_src.len() > glintdiff_core::MAX_SYNTAX_HIGHLIGHT_BYTES);
+    assert!(base_src.len() < glintdiff_core::MAX_FILE_BYTES);
+
+    let big_path = repo.join("src/large_module.rs");
+    std::fs::write(&big_path, &base_src).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["add", "src/large_module.rs"]);
+    run_git(&["commit", "-m", "add large module"]);
+
+    // Modify one line near the bottom so the UncommittedOnly diff has both old and new ~320 KiB
+    // sides with a hunk at the tail.
+    let mut edited = base_src.clone();
+    edited.push_str("pub fn compute_tail(v: usize) -> usize { v * 2 }\n");
+    std::fs::write(&big_path, &edited).unwrap();
+
+    let mut cfg = fx.config.clone();
+    cfg.target = DiffTarget::UncommittedOnly;
+    let state = AppState::from_config(cfg, false).load_in_background();
+    let mut rt = runtime(state, true);
+    rt.poll = Some(crate::poll_state);
+
+    // 1. Diff view: open the large file asynchronously and settle worker load + syntax.
+    rt.update(|s, _| s.select_file("src/large_module.rs"));
+    rt.update(|s, _| s.settle());
+    assert_eq!(rt.state.shown_path(), Some("src/large_module.rs"));
+    rt.frame(1.0 / 60.0);
+
+    // Wait for background syntax highlighting to finish via poll_state frames.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rt.state.is_highlighting() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "diff syntax highlighting did not finish in time"
+        );
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(rt.state.new_highlights.has_any_tokens());
+    assert!(rt.state.old_highlights.has_any_tokens());
+    assert!(
+        !rt.state.new_highlights.line_highlights(5_500).is_empty(),
+        "tail line in diff must be highlighted"
+    );
+    let diff_cache_bytes =
+        rt.state.old_highlights.memory_bytes() + rt.state.new_highlights.memory_bytes();
+    assert!(
+        diff_cache_bytes <= MAX_FILE_TOKEN_CACHE_BYTES,
+        "diff cache {diff_cache_bytes} exceeded budget {MAX_FILE_TOKEN_CACHE_BYTES}"
+    );
+    assert_eq!(rt.state.syntax_cap_notice(), None);
+
+    // 2. Source view: open asynchronously, verify visible chunks and full background finish.
+    rt.update(|s, _| s.open_repo_file("src/large_module.rs", true));
+    rt.update(|s, _| s.settle());
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rt.state.is_highlighting() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "source syntax highlighting did not finish in time"
+        );
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(rt.state.source_highlights.has_chunk(0));
+    assert!(rt.state.source_highlights.has_chunk(5_499 / CHUNK_LINES));
+    assert!(!rt.state.source_highlights.line_highlights(0).is_empty());
+    assert!(!rt.state.source_highlights.line_highlights(5_499).is_empty());
+    assert!(
+        rt.state.source_highlights.memory_bytes() <= MAX_FILE_TOKEN_CACHE_BYTES,
+        "source cache exceeded budget"
+    );
+}
+
+#[test]
+fn switching_files_cancels_in_flight_syntax_highlighting() {
+    let fx = create_fixture();
+    let repo = fx.config.repo_path.clone();
+    // ~1.4 MiB Rust file so background highlighting is in-flight when we switch files.
+    let mut big = String::with_capacity(1500 * 1024);
+    for i in 0..24_000 {
+        big.push_str(&format!(
+            "pub fn large_fn_{i:05}(a: u64, b: u64) -> u64 {{ a + b + {i} }}\n"
+        ));
+    }
+    assert!(big.len() < glintdiff_core::MAX_FILE_BYTES);
+    std::fs::write(repo.join("src/huge.rs"), &big).unwrap();
+
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.select_file("src/huge.rs");
+    state.settle();
+    let huge_seq = state.syntax.seq;
+
+    // Immediately switch to a small file before huge.rs finishes highlighting.
+    state.select_file("src/pricing.rs");
+    assert!(
+        state.syntax.seq > huge_seq,
+        "switching files must advance syntax seq and cancel the old job"
+    );
+    state.settle();
+    state.settle_syntax();
+
+    assert_eq!(state.shown_path(), Some("src/pricing.rs"));
+    assert!(!state.is_highlighting());
+    assert!(state.new_highlights.has_any_tokens());
+    // src/pricing.rs is tiny (< 128 lines): no distant chunk from src/huge.rs may leak in.
+    assert!(
+        !state.new_highlights.has_chunk(100),
+        "stale chunks from cancelled file must never land in the replacement file"
+    );
+}
+
+#[test]
+fn file_above_8_mib_falls_back_to_plain_with_status_sentence() {
+    use crate::syntax::{CAP_FALLBACK_SENTENCE, MAX_HIGHLIGHT_BYTES};
+
+    let fx = create_fixture();
+    let repo = fx.config.repo_path.clone();
+    // 8 MiB + ~8 KiB Rust file (> MAX_HIGHLIGHT_BYTES).
+    let line = "pub fn filler(x: usize) -> usize { x + 1 } // padding line for 8 mib cap\n";
+    let repeat = MAX_HIGHLIGHT_BYTES / line.len() + 128;
+    let huge = line.repeat(repeat);
+    assert!(huge.len() > MAX_HIGHLIGHT_BYTES);
+    std::fs::write(repo.join("src/over_cap.rs"), &huge).unwrap();
+
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = runtime(state, true);
+    rt.poll = Some(crate::poll_state);
+
+    // 1. Source view: initially truncated (> 2 MiB), then explicitly loaded whole -> plain fallback.
+    rt.update(|s, _| s.open_repo_file("src/over_cap.rs", true));
+    assert!(
+        rt.state
+            .source_view
+            .as_ref()
+            .is_some_and(|sv| sv.blob.truncated)
+    );
+    assert_eq!(rt.state.syntax_cap_notice(), None);
+
+    rt.update(|s, _| s.load_whole("src/over_cap.rs", MainViewMode::Source));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.source_highlights.has_any_tokens());
+    assert_eq!(rt.state.source_highlights.memory_bytes(), 0);
+    assert_eq!(rt.state.syntax_cap_notice(), Some(CAP_FALLBACK_SENTENCE));
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(CAP_FALLBACK_SENTENCE)
+    );
+    assert!(
+        rt.find("syntax-cap-notice").is_some(),
+        "source view should render syntax-cap-notice banner above > 8 MiB file"
+    );
+
+    // 2. Diff view: load whole -> plain fallback with notice too.
+    rt.update(|s, _| s.select_file("src/over_cap.rs"));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.new_highlights.has_any_tokens());
+    assert_eq!(rt.state.syntax_cap_notice(), Some(CAP_FALLBACK_SENTENCE));
+    assert!(
+        rt.find("syntax-cap-notice").is_some(),
+        "diff view should render syntax-cap-notice banner above > 8 MiB file"
+    );
+
+    // 3. Switching back to a normal file clears the notice and highlights normally.
+    rt.update(|s, _| s.select_file("src/pricing.rs"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.syntax_cap_notice(), None);
+    assert!(rt.find("syntax-cap-notice").is_none());
+    assert!(rt.state.new_highlights.has_any_tokens());
+}
+
+#[test]
+fn syntax_cap_scene_renders_notice_in_dark_and_light_themes() {
+    use crate::syntax::CAP_FALLBACK_SENTENCE;
+
+    let fx = create_fixture();
+    let (_, setup) = SCENES
+        .iter()
+        .find(|(name, _)| *name == "syntax-cap")
+        .expect("syntax-cap scene");
+    for dark in [true, false] {
+        let state = AppState::from_config(fx.config.clone(), false);
+        let mut rt = runtime(state, dark);
+        rt.update(|s, _| setup(s));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.syntax_cap_notice(), Some(CAP_FALLBACK_SENTENCE));
+        assert!(!rt.state.source_highlights.has_any_tokens());
+        assert!(
+            rt.find("syntax-cap-notice").is_some(),
+            "dark={dark} missing syntax-cap-notice"
+        );
+    }
+}
+
+#[test]
+fn scrolling_back_to_evicted_chunk_rehighlights_viewport() {
+    use crate::syntax::{CHUNK_LINES, FileHighlights};
+
+    let fx = create_fixture();
+    let repo = fx.config.repo_path.clone();
+    let mut src = String::with_capacity(120 * 1024);
+    for i in 0..2_048 {
+        src.push_str(&format!(
+            "pub fn row_{i:04}(n: usize) -> usize {{ n + {i} }}\n"
+        ));
+    }
+    std::fs::write(repo.join("src/evict_test.rs"), &src).unwrap();
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("src/evict_test.rs", true);
+    assert!(state.source_highlights.has_chunk(0));
+
+    // Simulate a tight cache budget that retained only chunks near the bottom and evicted chunk 0.
+    let mut small = FileHighlights::with_budget(8 * 1024);
+    let bottom_vp = crate::syntax::ChunkViewport::from_chunks([15]);
+    for chunk_idx in [12usize, 13, 14, 15, 0] {
+        // Insert chunk 0 while anchored at chunk 15 so chunk 0 is skipped/evicted and
+        // `evicted_any()` becomes true.
+        let mut lines = Vec::with_capacity(CHUNK_LINES);
+        for line in 0..CHUNK_LINES {
+            lines.push(
+                state
+                    .source_highlights
+                    .line_highlights(chunk_idx * CHUNK_LINES + line),
+            );
+        }
+        small.insert_chunk(
+            chunk_idx,
+            crate::syntax::PackedChunk::from_lines(&lines),
+            &bottom_vp,
+        );
+    }
+    assert!(small.evicted_any());
+    assert!(!small.has_chunk(0));
+    state.source_highlights = small;
+
+    // Scroll back to line 0: `sync_syntax_viewport` sees an evicted visible chunk and restarts
+    // highlighting centered on line 0 (synchronously settled in wait mode).
+    state.set_main_rows_in_view(0..40);
+    state.sync_syntax_viewport();
+    assert!(
+        state.source_highlights.has_chunk(0),
+        "scrolling back to an evicted chunk must re-highlight it"
+    );
+    assert!(!state.source_highlights.line_highlights(0).is_empty());
+}
+
+#[test]
+fn marking_hunk_reviewed_keeps_syntax_highlights_with_no_plain_frame() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = runtime(state, true);
+    rt.poll = Some(crate::poll_state);
+    rt.on_key = Some(crate::handle_key);
+
+    // Ensure initial file is fully highlighted in live async mode.
+    rt.update(|s, _| s.settle_syntax());
+    rt.frame(1.0 / 60.0);
+    let cursor_line = rt
+        .state
+        .active_diff_cursor
+        .map(|(_, line, _)| line.saturating_sub(1) as usize)
+        .unwrap_or(0);
+    assert!(rt.state.new_highlights.has_line(cursor_line));
+    let seq_before = rt.state.syntax.seq;
+
+    // Mark the hunk reviewed (`x`) — triggers a same-file reload. Highlights must stay resident
+    // on the very next frame with zero plain flicker and no redundant re-lex.
+    rt.update(|s, _| {
+        s.focus = FocusPane::Diff;
+    });
+    window_key(&mut rt, Key::Text("x".into()), plain());
+    rt.update(|s, _| s.settle());
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        rt.state.new_highlights.has_line(cursor_line),
+        "same-file reload after `x` must keep line {cursor_line} highlighted on the next frame"
+    );
+    assert_eq!(
+        rt.state.syntax.seq, seq_before,
+        "unchanged file text on same-file reload should reuse cached highlights without restarting"
+    );
+}
+
+#[test]
+fn two_far_apart_hunks_stay_colored_under_tight_budget_without_restart_loop() {
+    use crate::syntax::{CHUNK_LINES, ChunkViewport, FileHighlights};
+
+    let fx = create_fixture();
+    let repo = fx.config.repo_path.clone();
+    // ~50,000-line Rust file (~2.2 MiB loaded explicitly) with two modified hunks ~50,000 lines
+    // apart so both hunks sit on screen together in the collapsed Diff view.
+    let total_lines = 50_000usize;
+    let mut base_lines: Vec<String> = (0..total_lines)
+        .map(|i| format!("pub fn item_{i:05}(x: usize) -> usize {{ x + {i} }}\n"))
+        .collect();
+    let base_src: String = base_lines.concat();
+    let path = repo.join("src/two_hunks.rs");
+    std::fs::write(&path, &base_src).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "{:?}", args);
+    };
+    run_git(&["add", "src/two_hunks.rs"]);
+    run_git(&["commit", "-m", "add two-hunk file"]);
+
+    // Edit line 100 and line 49,900.
+    base_lines[99] = "pub fn item_00099(x: usize) -> usize { x + 999 }\n".to_string();
+    base_lines[49_899] = "pub fn item_49899(x: usize) -> usize { x + 999 }\n".to_string();
+    let edited: String = base_lines.concat();
+    std::fs::write(&path, &edited).unwrap();
+
+    let mut cfg = fx.config.clone();
+    cfg.target = DiffTarget::UncommittedOnly;
+    let mut state = AppState::from_config(cfg, false);
+    state.load_whole("src/two_hunks.rs", MainViewMode::Diff);
+    assert_eq!(state.shown_path(), Some("src/two_hunks.rs"));
+
+    // Both hunks are on screen (rows 0..total_diff_rows).
+    let diff_row_count = state.diff_rows().len();
+    state.set_main_rows_in_view(0..diff_row_count);
+
+    let chunk_first = 99 / CHUNK_LINES;
+    let chunk_second = 49_899 / CHUNK_LINES;
+    let vp = ChunkViewport::from_chunks([chunk_first, chunk_second]);
+
+    // Exercise tight-budget eviction on both Diff sides with both disjoint visible chunks present.
+    for side_cache in [&mut state.old_highlights, &mut state.new_highlights] {
+        let mut tight = FileHighlights::with_budget(32 * 1024);
+        for c in [chunk_first, 10, 20, 30, 40, chunk_second, 100, 200] {
+            let mut lines = Vec::with_capacity(CHUNK_LINES);
+            for l in 0..CHUNK_LINES {
+                lines.push(side_cache.line_highlights(c * CHUNK_LINES + l));
+            }
+            tight.insert_chunk(c, crate::syntax::PackedChunk::from_lines(&lines), &vp);
+        }
+        assert!(tight.evicted_any());
+        assert!(
+            tight.has_chunk(chunk_first) && tight.has_chunk(chunk_second),
+            "both disjoint visible hunk chunks ({chunk_first}, {chunk_second}) must stay resident"
+        );
+        assert!(tight.memory_bytes() <= 32 * 1024);
+        *side_cache = tight;
+    }
+
+    // Calling sync_syntax_viewport repeatedly must NOT enter a restart loop since both visible
+    // chunks are resident on both sides.
+    let seq_before = state.syntax.seq;
+    for _ in 0..5 {
+        state.sync_syntax_viewport();
+    }
+    assert_eq!(
+        state.syntax.seq, seq_before,
+        "sync_syntax_viewport must not restart when disjoint visible chunks are resident"
+    );
+}
+
+#[test]
+fn cursor_jump_with_stale_visible_rows_still_prioritizes_and_repaints() {
+    use crate::syntax::CHUNK_LINES;
+
+    let fx = create_fixture();
+    let repo = fx.config.repo_path.clone();
+    let mut src = String::with_capacity(240 * 1024);
+    for i in 0..4_096 {
+        src.push_str(&format!(
+            "pub fn line_{i:04}(v: usize) -> usize {{ v + {i} }}\n"
+        ));
+    }
+    std::fs::write(repo.join("src/jump_test.rs"), &src).unwrap();
+
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.open_repo_file("src/jump_test.rs", true);
+    state.settle();
+
+    // Simulate a programmatic jump to line 3,500 while `main_rows_in_view` stays stale at 0..40.
+    state.set_main_rows_in_view(0..40);
+    state.active_diff_cursor = Some((DiffSide::New, 3_500, None));
+    state.sync_syntax_viewport();
+
+    let target_chunk = 3_499 / CHUNK_LINES;
+    let mut repainted_for_cursor = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.is_highlighting() {
+        assert!(std::time::Instant::now() < deadline);
+        let had_target = state.source_highlights.has_chunk(target_chunk);
+        let changed = state.poll_syntax();
+        if !had_target && state.source_highlights.has_chunk(target_chunk) && changed {
+            repainted_for_cursor = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        repainted_for_cursor,
+        "poll_syntax must return true when the jumped-to cursor chunk arrives even with stale main_rows_in_view"
+    );
 }

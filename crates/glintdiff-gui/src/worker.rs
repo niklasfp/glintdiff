@@ -27,7 +27,6 @@ use glintdiff_core::whole_files::WholeFiles;
 use glintdiff_core::worker::{self, WorkerFrontend, WorkerNotify, WorkerRecvError, WorkerTask};
 use glintdiff_core::workspace_view::WorkspaceView;
 use rune::Tx;
-use rune_kit::syntax::Highlight;
 
 use crate::syntax::highlight_document;
 use crate::{
@@ -43,16 +42,16 @@ pub enum Gui {}
 pub enum NoJob {}
 
 impl WorkerFrontend for Gui {
-    type Syntax = Vec<Vec<Highlight>>;
+    /// GUI syntax highlighting runs incrementally on its own dedicated background thread
+    /// (`syntax_run::HighlightRun`) rather than blocking file loads on the shared worker.
+    type Syntax = ();
     type Job = NoJob;
     type JobDone = NoJob;
 
     const THREAD_NAME: &'static str = "glintdiff-gui-worker";
     const PEEK_CONTEXT: (u32, u32) = (5, 16);
 
-    fn highlight(path: &str, text: &str) -> Self::Syntax {
-        highlight_document(path, text)
-    }
+    fn highlight(_path: &str, _text: &str) -> Self::Syntax {}
 
     fn run(job: NoJob) -> NoJob {
         match job {}
@@ -281,6 +280,7 @@ impl AppState {
         if let Some(worker) = &self.background.worker {
             worker.set_notify(waker.clone());
         }
+        self.set_syntax_waker(waker.clone());
         self.set_start_waker(waker.clone());
         self.set_queue_waker(waker.clone());
         self.set_crash_waker(waker.clone());
@@ -316,6 +316,7 @@ impl AppState {
         self.selected_path = None;
         self.focused = None;
         self.source_view = None;
+        self.clear_syntax();
         self.background.first_list = true;
         self.nav_rows_changed();
         self.main_file_changed();
@@ -741,6 +742,12 @@ impl AppState {
     /// is read past the load limit: only one the reviewer asked for whole
     /// ([`Self::load_whole`]), whatever the load is for.
     fn request_load(&mut self, mut load: PendingLoad) {
+        // Switching to another file or view immediately cancels any in-flight background
+        // highlighting for the file being left while keeping its already-cached colors visible
+        // until the replacement arrives.
+        if self.shown_path() != Some(load.path.as_str()) || self.main_view_mode != load.view {
+            self.cancel_syntax();
+        }
         let b = &mut self.background;
         b.file_seq += 1;
         // A definition that was being looked up belongs to the file the reviewer just left.
@@ -1672,8 +1679,8 @@ impl AppState {
             WorkerResp::FileLoaded {
                 seq,
                 focused,
-                old_syntax,
-                new_syntax,
+                old_syntax: _,
+                new_syntax: _,
             } => {
                 let Some(load) = self.take_load(seq) else {
                     return;
@@ -1681,8 +1688,6 @@ impl AppState {
                 // A diff is the checked-out file or the commit the review shows, never an
                 // older version a blame peeled back to.
                 self.source_rev = None;
-                self.old_highlights = old_syntax;
-                self.new_highlights = new_syntax;
                 self.old_identifiers.clear();
                 self.new_identifiers.clear();
                 // Another file, or the diff of the file whose source was shown, starts at
@@ -1707,12 +1712,13 @@ impl AppState {
                 self.sync_symbol_list();
                 self.sync_preview_after_load(load.preview_kept);
                 self.continue_jump_after_load(&load.path);
+                self.start_syntax_for_focused(same_file);
                 self.request_dossier_if_wanted();
             }
             WorkerResp::SourceLoaded {
                 seq,
                 source,
-                syntax,
+                syntax: _,
                 gutter,
             } => {
                 let Some(load) = self.take_load(seq) else {
@@ -1721,7 +1727,6 @@ impl AppState {
                 // The version is the one this answer carries, not the one asked for: a failed
                 // load leaves the pane on the version it showed.
                 self.source_rev = load.rev.clone();
-                self.source_highlights = syntax;
                 self.source_gutter = gutter.map(|gutter| *gutter);
                 // Parsed lazily, only while `⌘` is held or the code's menu opens.
                 self.source_identifiers = Vec::new();
@@ -1753,6 +1758,7 @@ impl AppState {
                 self.sync_symbol_list();
                 self.sync_preview_after_load(load.preview_kept);
                 self.continue_jump_after_load(&load.path);
+                self.start_syntax_for_source(same_file);
                 self.request_dossier_if_wanted();
                 self.blame_after_source_loaded();
             }
@@ -1942,6 +1948,7 @@ impl AppState {
                 // The pane is in Diff view with what was loaded before: the list follows it.
                 self.main_view_mode = MainViewMode::Diff;
                 self.sync_symbol_list();
+                self.resume_syntax_if_interrupted();
             }
             WorkerTask::Source => {
                 let Some(load) = self.take_load(seq) else {
@@ -1949,6 +1956,7 @@ impl AppState {
                 };
                 self.background.jump = None;
                 self.status_message = Some(format!("Failed to read {}: {message}", load.path));
+                self.resume_syntax_if_interrupted();
             }
             WorkerTask::RepoFiles => {
                 if seq != self.repo_files_seq {
@@ -2016,6 +2024,7 @@ impl AppState {
             self.main_view_mode = MainViewMode::Diff;
             self.focused = None;
             self.source_view = None;
+            self.clear_syntax();
             self.main_file_changed();
             self.jump_history = Default::default();
             self.comment_cursor = None;
@@ -2116,6 +2125,7 @@ impl AppState {
                 Some(first) => self.select_file(&first),
                 None => {
                     self.focused = None;
+                    self.clear_syntax();
                     self.main_file_changed();
                     self.selected_path = None;
                 }
