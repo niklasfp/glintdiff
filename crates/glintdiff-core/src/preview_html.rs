@@ -329,6 +329,7 @@ struct HtmlBuilder {
     inline: Vec<InlineEntry>,
     block_count: usize,
     text_bytes: usize,
+    finishing: bool,
     truncated_blocks: bool,
     truncated_text: bool,
     truncated_table_rows: bool,
@@ -342,10 +343,20 @@ impl HtmlBuilder {
             inline: Vec::new(),
             block_count: 0,
             text_bytes: 0,
+            finishing: false,
             truncated_blocks: false,
             truncated_text: false,
             truncated_table_rows: false,
             truncated_table_cols: false,
+        }
+    }
+
+    fn push_inline(&mut self, tag: &str, kind: InlineKind) {
+        if self.inline.len() < MAX_HTML_DEPTH {
+            self.inline.push(InlineEntry {
+                tag: tag.to_string(),
+                kind,
+            });
         }
     }
 
@@ -354,6 +365,7 @@ impl HtmlBuilder {
         let mut i = 0usize;
         let mut line: u32 = 1;
         let mut drop_stack: Vec<String> = Vec::new();
+        let mut drop_overflow: usize = 0;
 
         while i < bytes.len() {
             if self.truncated_blocks || self.truncated_text {
@@ -465,11 +477,15 @@ impl HtmlBuilder {
                 if !closing && !self_closing && is_paired_dropped_container(&name) {
                     if drop_stack.len() < MAX_HTML_DEPTH {
                         drop_stack.push(name);
+                    } else {
+                        drop_overflow = drop_overflow.saturating_add(1);
                     }
-                } else if closing
-                    && let Some(pos) = drop_stack.iter().rposition(|open| open == &name)
-                {
-                    drop_stack.truncate(pos);
+                } else if closing && is_paired_dropped_container(&name) {
+                    if drop_overflow > 0 {
+                        drop_overflow -= 1;
+                    } else if let Some(pos) = drop_stack.iter().rposition(|open| open == &name) {
+                        drop_stack.truncate(pos);
+                    }
                 }
                 continue;
             }
@@ -494,6 +510,7 @@ impl HtmlBuilder {
     }
 
     fn finish(mut self) -> MarkdownDoc {
+        self.finishing = true;
         while self.stack.len() > 1 {
             let popped = self.stack.pop().unwrap();
             self.fold_container(popped);
@@ -591,10 +608,7 @@ impl HtmlBuilder {
                             ..MdSpan::default()
                         }],
                     });
-                    self.inline.push(InlineEntry {
-                        tag: "summary".to_string(),
-                        kind: InlineKind::Bold,
-                    });
+                    self.push_inline("summary", InlineKind::Bold);
                 }
             }
             "blockquote" => {
@@ -641,10 +655,7 @@ impl HtmlBuilder {
                 if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
                     self.stack.push(Container::ListItem { blocks: Vec::new() });
                     if name == "dt" {
-                        self.inline.push(InlineEntry {
-                            tag: "dt".to_string(),
-                            kind: InlineKind::Bold,
-                        });
+                        self.push_inline("dt", InlineKind::Bold);
                     }
                 }
             }
@@ -713,35 +724,20 @@ impl HtmlBuilder {
             }
             // Inline formatting
             "strong" | "b" if !self_closing => {
-                self.inline.push(InlineEntry {
-                    tag: name.to_string(),
-                    kind: InlineKind::Bold,
-                });
+                self.push_inline(name, InlineKind::Bold);
             }
             "em" | "i" | "cite" | "dfn" | "var" if !self_closing => {
-                self.inline.push(InlineEntry {
-                    tag: name.to_string(),
-                    kind: InlineKind::Italic,
-                });
+                self.push_inline(name, InlineKind::Italic);
             }
             "s" | "del" | "strike" if !self_closing => {
-                self.inline.push(InlineEntry {
-                    tag: name.to_string(),
-                    kind: InlineKind::Strike,
-                });
+                self.push_inline(name, InlineKind::Strike);
             }
             "code" | "kbd" | "samp" if !self_closing => {
-                self.inline.push(InlineEntry {
-                    tag: name.to_string(),
-                    kind: InlineKind::Code,
-                });
+                self.push_inline(name, InlineKind::Code);
             }
             "a" if !self_closing => {
                 let href = extract_attr(attr_slice, "href").and_then(|raw| sanitize_href(&raw));
-                self.inline.push(InlineEntry {
-                    tag: "a".to_string(),
-                    kind: InlineKind::Link(href),
-                });
+                self.push_inline("a", InlineKind::Link(href));
             }
             // Allowed phrasing elements with no special styling, plus unknown elements (text-only fallback).
             _ => {}
@@ -1010,7 +1006,11 @@ impl HtmlBuilder {
     }
 
     fn push_block(&mut self, block: MdBlock) {
-        if self.block_count >= MAX_HTML_BLOCKS {
+        let is_wrapper = matches!(
+            block.kind,
+            MdBlockKind::List { .. } | MdBlockKind::Quote { .. } | MdBlockKind::Table { .. }
+        );
+        if self.block_count >= MAX_HTML_BLOCKS && !(self.finishing && is_wrapper) {
             self.truncated_blocks = true;
             return;
         }
@@ -1499,7 +1499,11 @@ pub fn sanitize_href(raw: &str) -> Option<String> {
                 || trimmed[..colon].eq_ignore_ascii_case("https"))
             && trimmed[colon..].starts_with("://")
         {
-            return Some(trimmed.to_string());
+            return Some(format!(
+                "{}{}",
+                trimmed[..colon].to_ascii_lowercase(),
+                &trimmed[colon..]
+            ));
         }
         return None;
     }
@@ -1507,7 +1511,7 @@ pub fn sanitize_href(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Decodes numeric and common named HTML character references.
+/// Decodes numeric and common named HTML character references in O(N) total work.
 fn decode_entities(raw: &str) -> Cow<'_, str> {
     if !raw.contains('&') {
         return Cow::Borrowed(raw);
@@ -1536,40 +1540,45 @@ fn decode_entities(raw: &str) -> Cow<'_, str> {
 }
 
 fn decode_entity_at(after_amp: &str) -> Option<(char, usize)> {
-    if let Some(semi_rel) = after_amp.find(';')
-        && semi_rel <= 12
-        && let Some(ch) = decode_one_entity(&after_amp[..semi_rel])
-    {
-        return Some((ch, semi_rel + 1));
-    }
-    // Semicolon-less numeric HTML5 character references (e.g. `&#106avascript:`).
-    let (rest, prefix_len, radix, is_digit): (&str, usize, u32, fn(&u8) -> bool) = if let Some(r) =
-        after_amp
-            .strip_prefix("#x")
-            .or_else(|| after_amp.strip_prefix("#X"))
-    {
-        (r, 2, 16, u8::is_ascii_hexdigit)
-    } else {
-        (after_amp.strip_prefix('#')?, 1, 10, u8::is_ascii_digit)
-    };
-    let len = rest.bytes().take(8).take_while(is_digit).count();
-    (len > 0)
-        .then(|| {
-            u32::from_str_radix(&rest[..len], radix)
+    let bytes = after_amp.as_bytes();
+    if bytes.first() == Some(&b'#') {
+        // Numeric character reference: skip arbitrary leading zeros in O(1) amortized work across
+        // the string (scanned zero bytes contain no '&' so are never re-visited).
+        let (prefix_len, radix, is_digit): (usize, u32, fn(&u8) -> bool) =
+            if matches!(bytes.get(1), Some(b'x' | b'X')) {
+                (2, 16, u8::is_ascii_hexdigit)
+            } else {
+                (1, 10, u8::is_ascii_digit)
+            };
+        let rest = &bytes[prefix_len..];
+        let total_digits = rest.iter().take_while(|b| is_digit(b)).count();
+        if total_digits == 0 {
+            return None;
+        }
+        let has_semi = rest.get(total_digits) == Some(&b';');
+        let consumed = prefix_len + total_digits + usize::from(has_semi);
+        let digits = &after_amp[prefix_len..prefix_len + total_digits];
+        let trimmed = digits.trim_start_matches('0');
+        let ch = if trimmed.is_empty() {
+            '\0'
+        } else if trimmed.len() <= 7 {
+            u32::from_str_radix(trimmed, radix)
                 .ok()
-                .and_then(char::from_u32)
-        })
-        .flatten()
-        .map(|ch| (ch, prefix_len + len))
+                .and_then(char::from_u32)?
+        } else {
+            return None;
+        };
+        return Some((ch, consumed));
+    }
+
+    // Named character reference: search only a bounded 13-byte prefix so `&`-floods stay O(N).
+    let limit = bytes.len().min(13);
+    let semi_rel = bytes[..limit].iter().position(|&b| b == b';')?;
+    let ch = decode_named_entity(&after_amp[..semi_rel])?;
+    Some((ch, semi_rel + 1))
 }
 
-fn decode_one_entity(body: &str) -> Option<char> {
-    if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
-        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
-    }
-    if let Some(dec) = body.strip_prefix('#') {
-        return dec.parse::<u32>().ok().and_then(char::from_u32);
-    }
+fn decode_named_entity(body: &str) -> Option<char> {
     match body {
         "amp" | "AMP" => Some('&'),
         "lt" | "LT" => Some('<'),
@@ -1610,9 +1619,11 @@ fn decode_one_entity(body: &str) -> Option<char> {
         "laquo" => Some('«'),
         "raquo" => Some('»'),
         "ensp" | "emsp" | "thinsp" => Some(' '),
-        "colon" => Some(':'),
-        "tab" => Some('\t'),
-        "newline" => Some('\n'),
+        "colon" | "Colon" => Some(':'),
+        "tab" | "Tab" => Some('\t'),
+        "newline" | "NewLine" => Some('\n'),
+        "sol" => Some('/'),
+        "bsol" => Some('\\'),
         _ => None,
     }
 }
@@ -1656,7 +1667,7 @@ fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
                 out.push('#');
             }
             out.push(' ');
-            write_spans(text, out, false);
+            write_spans(text, out, true);
         }
         MdBlockKind::Paragraph { text } => {
             out.push_str(indent);
@@ -1750,10 +1761,10 @@ fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
     }
 }
 
-fn write_spans(spans: &[MdSpan], out: &mut String, in_table: bool) {
+fn write_spans(spans: &[MdSpan], out: &mut String, single_line: bool) {
     for span in spans {
         if span.code {
-            let piece = format_inline_code(&span.text, in_table);
+            let piece = format_inline_code(&span.text, single_line);
             emit_span_piece(out, "", &piece, "", span.link.as_deref());
         } else {
             let lead_len = span.text.len() - span.text.trim_start_matches(' ').len();
@@ -1763,12 +1774,8 @@ fn write_spans(spans: &[MdSpan], out: &mut String, in_table: bool) {
             let lead = &span.text[..lead_len];
             let trail = &trimmed_start[core.len()..core.len() + trail_len];
 
-            let escaped = escape_markdown(core);
-            let mut piece = if in_table {
-                escaped.replace('|', "\\|")
-            } else {
-                escaped
-            };
+            // `escape_markdown` already backslash-escapes `|` and all other ASCII punctuation.
+            let mut piece = escape_markdown(core);
             if !piece.is_empty() {
                 if span.strike {
                     piece = format!("~~{piece}~~");
@@ -1784,7 +1791,7 @@ fn write_spans(spans: &[MdSpan], out: &mut String, in_table: bool) {
         }
 
         if span.hard_break {
-            if in_table {
+            if single_line {
                 out.push(' ');
             } else {
                 out.push_str("  \n");
@@ -1843,7 +1850,7 @@ fn longest_backtick_run(text: &str) -> usize {
 }
 
 fn encode_markdown_link_dest(url: &str) -> String {
-    let mut out = String::with_capacity(url.len());
+    let mut out = String::with_capacity(url.len() + 8);
     for ch in url.chars() {
         match ch {
             '<' => out.push_str("%3C"),
@@ -1852,6 +1859,9 @@ fn encode_markdown_link_dest(url: &str) -> String {
             ')' => out.push_str("%29"),
             ' ' => out.push_str("%20"),
             '\\' => out.push_str("%5C"),
+            // Backslash-escape `&` so CommonMark never performs a second entity-decoding pass
+            // inside `[text](<dest>)` while preserving literal `&` in query strings.
+            '&' => out.push_str("\\&"),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -2156,5 +2166,120 @@ mod tests {
         collect_all_text(&preview.doc.blocks, &mut text);
         assert!(text.contains("Visible"));
         assert!(!text.contains("hidden"));
+    }
+
+    #[test]
+    fn prevents_double_entity_decoding_in_lowered_markdown_and_normalises_scheme() {
+        let html = r#"
+<p>
+  <a href="javascript&amp;#58;alert(1)">double-dec</a>
+  <a href="javascript&amp;colon;alert(1)">double-named</a>
+  <a href="&sol;&sol;evil.example/a">sol-proto</a>
+  <a href="javascript&#000000000000058;alert(1)">padded-zero</a>
+  <a href="HTTPS://example.com/search?a=1&amp;b=2">query</a>
+</p>
+"#;
+        let preview = parse_html(html);
+        let reparsed = parse_markdown(&preview.markdown);
+        let mut links = Vec::new();
+        let mut images = Vec::new();
+        collect_links_and_images(&reparsed.blocks, &mut links, &mut images);
+        assert!(images.is_empty());
+        assert!(
+            links
+                .iter()
+                .all(|u| !u.starts_with("javascript:") && !u.starts_with("//")),
+            "unsafe link leaked through Markdown reparse: {links:?}"
+        );
+        assert!(
+            links.contains(&"https://example.com/search?a=1&b=2".to_string()),
+            "expected safe query link, got {links:?}"
+        );
+    }
+
+    #[test]
+    fn table_pipe_cells_and_heading_breaks_round_trip_through_markdown() {
+        let html = r#"
+<h1>Line 1<br>Line 2</h1>
+<table>
+  <thead><tr><th>Expr</th><th>Result</th></tr></thead>
+  <tbody><tr><td>x|y</td><td>ok</td></tr></tbody>
+</table>
+"#;
+        let preview = parse_html(html);
+        let reparsed = parse_markdown(&preview.markdown);
+        assert!(
+            reparsed.blocks.iter().any(|b| matches!(
+                &b.kind,
+                MdBlockKind::Heading { level: 1, text }
+                    if text.iter().map(|s| s.text.as_str()).collect::<String>() == "Line 1 Line 2"
+            )),
+            "heading with <br> split in markdown:\n{}",
+            preview.markdown
+        );
+        let table = reparsed.blocks.iter().find_map(|b| match &b.kind {
+            MdBlockKind::Table { head, rows, .. } => Some((head, rows)),
+            _ => None,
+        });
+        let (head, rows) = table.expect("table in reparsed markdown");
+        assert_eq!(head.len(), 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(
+            rows[0][0]
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>(),
+            "x|y"
+        );
+        assert_eq!(
+            rows[0][1]
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn block_cap_inside_single_large_list_preserves_capped_items() {
+        let html = format!("<ul>{}</ul>", "<li>row</li>".repeat(MAX_HTML_BLOCKS + 5));
+        let preview = parse_html(&html);
+        assert!(
+            !preview.is_empty(),
+            "single large list hitting block cap must not be discarded"
+        );
+        assert!(preview.truncated_notice.is_some());
+        let list_len = preview.doc.blocks.iter().find_map(|b| match &b.kind {
+            MdBlockKind::List { items, .. } => Some(items.len()),
+            _ => None,
+        });
+        assert_eq!(list_len, Some(MAX_HTML_BLOCKS));
+    }
+
+    #[test]
+    fn adversarial_entity_and_inline_tag_floods_run_in_bounded_time() {
+        let start = std::time::Instant::now();
+        let amp_flood = "&".repeat(500_000);
+        let _ = parse_html(&amp_flood);
+
+        let inline_flood = format!("{}{}", "<b>".repeat(100_000), "x<b>".repeat(50_000));
+        let _ = parse_html(&inline_flood);
+
+        let mismatched_inline = format!("{}{}", "<b>".repeat(100_000), "</i>".repeat(100_000));
+        let _ = parse_html(&mismatched_inline);
+
+        let link_flood = format!(
+            "{}{}",
+            "<a href=\"https://example.com/path\">".repeat(20_000),
+            "x".repeat(50_000)
+        );
+        let _ = parse_html(&link_flood);
+
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "adversarial HTML parsing took too long: {:?}",
+            start.elapsed()
+        );
     }
 }

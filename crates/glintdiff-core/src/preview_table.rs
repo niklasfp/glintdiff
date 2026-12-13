@@ -191,6 +191,7 @@ fn scan_table(source: &str, format: TableFormat, collect: bool) -> Result<TableP
         loop {
             let keep_field = collect && col_idx < MAX_TABLE_COLS;
             let mut field = String::new();
+            let mut cell_full = false;
 
             if i < bytes.len() && bytes[i] == b'"' {
                 // Quoted field: `""` is an escaped literal quote, newlines are preserved.
@@ -202,7 +203,7 @@ fn scan_table(source: &str, format: TableFormat, collect: bool) -> Result<TableP
                     if b == b'"' {
                         if bytes.get(i + 1) == Some(&b'"') {
                             if keep_field {
-                                push_capped(&mut field, '"', &mut truncated_cells);
+                                push_capped(&mut field, '"', &mut cell_full, &mut truncated_cells);
                             }
                             i += 2;
                         } else {
@@ -218,19 +219,19 @@ fn scan_table(source: &str, format: TableFormat, collect: bool) -> Result<TableP
                         }
                         line += 1;
                         if keep_field {
-                            push_capped(&mut field, '\n', &mut truncated_cells);
+                            push_capped(&mut field, '\n', &mut cell_full, &mut truncated_cells);
                         }
                     } else if b == b'\n' {
                         i += 1;
                         line += 1;
                         if keep_field {
-                            push_capped(&mut field, '\n', &mut truncated_cells);
+                            push_capped(&mut field, '\n', &mut cell_full, &mut truncated_cells);
                         }
                     } else {
                         let ch = text[i..].chars().next().unwrap_or('\u{fffd}');
                         i += ch.len_utf8();
                         if keep_field {
-                            push_capped(&mut field, ch, &mut truncated_cells);
+                            push_capped(&mut field, ch, &mut cell_full, &mut truncated_cells);
                         }
                     }
                 }
@@ -379,7 +380,7 @@ fn scan_table(source: &str, format: TableFormat, collect: bool) -> Result<TableP
 /// Formats a raw cell value for single-line table display: embedded newlines become ` ↵ ` and
 /// control characters become spaces. Never evaluates formulas.
 pub fn display_cell(raw: &str) -> Cow<'_, str> {
-    if !raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if !raw.chars().any(char::is_control) {
         return Cow::Borrowed(raw);
     }
     let mut out = String::with_capacity(raw.len() + 4);
@@ -433,10 +434,14 @@ pub fn looks_numeric(trimmed: &str) -> bool {
     digits > 0
 }
 
-fn push_capped(buf: &mut String, ch: char, truncated: &mut bool) {
+fn push_capped(buf: &mut String, ch: char, cell_full: &mut bool, truncated: &mut bool) {
+    if *cell_full {
+        return;
+    }
     if buf.len() + ch.len_utf8() <= MAX_CELL_BYTES {
         buf.push(ch);
     } else {
+        *cell_full = true;
         *truncated = true;
     }
 }
@@ -580,5 +585,20 @@ mod tests {
         let huge = "a".repeat(MAX_TABLE_PREVIEW_BYTES + 1);
         let err = parse_table(&huge, TableFormat::Csv).unwrap_err();
         assert!(err.contains("limited to 1.0 MiB"), "err: {err}");
+    }
+
+    #[test]
+    fn strips_c1_controls_and_stops_appending_after_cell_cap() {
+        assert_eq!(display_cell("ok\u{009b}text"), "oktext");
+
+        let mut quoted = String::from("h\n\"");
+        quoted.push_str(&"a".repeat(MAX_CELL_BYTES - 1));
+        quoted.push('é'); // 2-byte UTF-8 char hits MAX_CELL_BYTES
+        quoted.push('Z'); // must not be appended after truncation
+        quoted.push_str("\"\n");
+        let table = parse_table(&quoted, TableFormat::Csv).expect("cell-capped CSV");
+        assert!(table.truncated_cells);
+        assert_eq!(table.rows[0][0].len(), MAX_CELL_BYTES - 1);
+        assert!(!table.rows[0][0].ends_with('Z'));
     }
 }

@@ -31,7 +31,7 @@ use rune::{
     ScrollSpec, TextStyle, Tx, Waker, col, el, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Kit, Markdown, MarkdownStyle, ScrollBar, ScrollBarStyle, Stage, StageZoom};
+use rune_kit::{Kit, Markdown, MarkdownStyle, ScrollBar, Stage, StageZoom};
 
 use crate::compare_ui::{self, CompareUi};
 use crate::front_matter_ui::{self, FrontMatterCard};
@@ -42,8 +42,6 @@ use crate::{AppState, MainViewMode};
 
 /// Scroll viewport of the rendered Markdown / HTML / table preview.
 pub const PREVIEW_SCROLL_KEY: &str = "preview-scroll";
-/// Horizontal scroll viewport of a CSV/TSV table preview.
-pub const PREVIEW_TABLE_SCROLL_X_KEY: &str = "preview-table-scroll-x";
 /// Scroll viewport of the Source view's text.
 pub const SOURCE_SCROLL_KEY: &str = "source-scroll";
 /// Scroll viewport of the diff.
@@ -206,8 +204,6 @@ pub struct PreviewUi {
     table: Option<TablePreviewState>,
     /// Monotonic stamp bumped each time a new table preview loads, for `virtual_rows_version`.
     table_version: u64,
-    /// Horizontal scroll position of the table preview, reported by its `.scroll_x()` viewport.
-    table_scroll_x: Rc<Cell<ScrollPos>>,
     /// Fenced Mermaid diagrams in the active Markdown preview currently showing their source
     /// instead of the rendered diagram, keyed by `(segment_index, block_index)`.
     mermaid_source_shown: HashSet<(usize, usize)>,
@@ -249,7 +245,6 @@ impl PreviewUi {
             html: None,
             table: None,
             table_version: 0,
-            table_scroll_x: Rc::default(),
             mermaid_source_shown: HashSet::new(),
             diagram_views: DiagramViews::default(),
             mermaid_theme_inputs: None,
@@ -305,11 +300,6 @@ impl PreviewUi {
     /// Offset, range and height of the rendered document, as its viewport last reported.
     pub(crate) fn preview_scroll_pos(&self) -> ScrollPos {
         self.preview_scroll.get()
-    }
-
-    /// Horizontal offset and range of the table preview, as its viewport last reported.
-    pub(crate) fn table_scroll_x_pos(&self) -> ScrollPos {
-        self.table_scroll_x.get()
     }
 
     /// Hands over the waker decoder threads use to ask for a frame when an image is ready.
@@ -480,7 +470,6 @@ impl PreviewUi {
         self.mermaid = None;
         self.html = None;
         self.table = None;
-        self.table_scroll_x.set(ScrollPos::default());
         // A reload of the file on screen keeps each diagram's zoom and which fences show
         // their source. Another file starts fitted.
         if !keep_diagram_view {
@@ -1578,37 +1567,24 @@ fn render_table(s: &AppState, format: TableFormat, theme: &GuiTheme, kit: &Kit) 
         .child(header_row)
         .child(col().w(total_w).child(vrows));
 
-    let scroll_x_cell = s.preview.table_scroll_x.clone();
-    let scroll_x = col()
-        .key(PREVIEW_TABLE_SCROLL_X_KEY)
-        .w_full()
-        .scroll_x()
-        .on_scroll_offset(move |pos| scroll_x_cell.set(pos))
-        .child(table_frame);
-    let h_bar = ScrollBarStyle::scroll_view(kit).horizontal();
-    let scroll_x_wrapped = ScrollBar::scroll_bar_styled(scroll_x, h_bar);
-
     let page = col()
         .key("preview-table-page")
-        .w_full()
+        .w(total_w + 32.0)
         .px(16.0)
         .py(12.0)
         .selection_group(true)
-        .child(scroll_x_wrapped);
+        .child(table_frame);
 
     let viewport = col()
         .key(PREVIEW_SCROLL_KEY)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::default())
+        .scroll_xy()
         .child(page);
-    body.child(kit.scroll_bar(track_scroll(
-        viewport,
-        s,
-        s.preview.preview_scroll.clone(),
-        |_| {},
-    )))
+    body.child(
+        track_scroll(viewport, s, s.preview.preview_scroll.clone(), |_| {}).scroll_bars_xy(kit),
+    )
 }
 
 fn render_mermaid_file(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {

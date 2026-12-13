@@ -32621,7 +32621,7 @@ fn html_and_htm_preview_inert_with_no_images_scripts_or_overflows() {
 
 #[test]
 fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_cases() {
-    use crate::preview::{PREVIEW_SCROLL_KEY, PREVIEW_TABLE_SCROLL_X_KEY};
+    use crate::preview::PREVIEW_SCROLL_KEY;
 
     let fx = create_preview_fixture();
     let mut wide_csv = String::from(
@@ -32685,7 +32685,7 @@ fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_ca
     assert!(rt.state.preview.active);
     assert!(rt.find("preview-table-header").is_some());
     assert!(rt.find("preview-table-rows").is_some());
-    assert!(rt.find(PREVIEW_TABLE_SCROLL_X_KEY).is_some());
+    assert!(rt.find(PREVIEW_SCROLL_KEY).is_some());
     assert!(
         rt.overflow_warnings().is_empty(),
         "unexpected overflow warnings: {:?}",
@@ -32718,11 +32718,37 @@ fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_ca
         "scrolling down must mount bottom virtual rows"
     );
 
-    // Horizontal scroll moves independently.
-    rt.update(|_, tx| tx.scroll_to_instant(PREVIEW_TABLE_SCROLL_X_KEY, 300.0, 0.0));
+    // Horizontal scroll via keyboard (`l` / `h`) works even while both the file navigator and
+    // side panel are open, and preserves vertical scroll position.
+    let y_before = rt.state.preview.preview_scroll_pos().offset[1];
+    rt.update(|s, tx| {
+        s.nav_open = true;
+        s.inspector_open = true;
+        s.focus = glintdiff_core::focus::FocusPane::Diff;
+        s.move_in_focused_pane(crate::focus_ui::Move::Right, tx);
+    });
     rt.frame(1.0 / 60.0);
-    let hx = rt.state.preview.table_scroll_x_pos().offset[0];
-    assert!(hx > 0.0, "expected horizontal scroll offset > 0, got {hx}");
+    let pos_after_right = rt.state.preview.preview_scroll_pos();
+    assert_eq!(rt.state.focus, glintdiff_core::focus::FocusPane::Diff);
+    assert!(
+        pos_after_right.offset[0] > 0.0,
+        "expected horizontal scroll offset > 0 after Right, got {}",
+        pos_after_right.offset[0]
+    );
+    assert!(
+        (pos_after_right.offset[1] - y_before).abs() < 1.0,
+        "horizontal scroll must preserve vertical scroll offset"
+    );
+
+    rt.update(|s, tx| {
+        s.move_in_focused_pane(crate::focus_ui::Move::Left, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.focus, glintdiff_core::focus::FocusPane::Diff);
+    assert!(
+        rt.state.preview.preview_scroll_pos().offset[0] < pos_after_right.offset[0],
+        "expected Left to scroll table back toward 0"
+    );
 
     // TSV previews cleanly.
     rt.update(|s, _| s.open_repo_file("items.tsv", true));
