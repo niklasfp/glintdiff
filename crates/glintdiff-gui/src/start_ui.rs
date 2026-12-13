@@ -87,6 +87,40 @@ pub fn recent_remove_key(index: usize) -> String {
     format!("start-recent-remove-{index}")
 }
 
+/// Rune key of the folder name on the recent repository at `index`.
+pub fn recent_name_key(index: usize) -> String {
+    format!("start-recent-name-{index}")
+}
+
+/// Rune key of the branch badge on the recent repository at `index`.
+pub fn recent_branch_key(index: usize) -> String {
+    format!("start-recent-branch-{index}")
+}
+
+/// Folder of the first recent repository in the long-name start page scene.
+pub(crate) const LONG_RECENT_FOLDER: &str =
+    "acme-platform-worktree-feat-proj-1234-quarterly-csv-export";
+
+/// Branch of that repository. Beside the folder, it does not fit in the recent card when
+/// the card stands beside the Review Queue.
+pub(crate) const LONG_RECENT_BRANCH: &str =
+    "feature/proj-1234-export-the-quarterly-platform-report";
+
+/// A second long folder in that scene, on a short branch. The branch stays whole and the
+/// folder name gives way.
+pub(crate) const LONG_RECENT_ON_MAIN: &str = "acme-docs-worktree-feat-proj-1234-notes-and-runbooks";
+
+/// Horizontal padding of a branch badge (`px(6)` on each side), in points.
+const BRANCH_BADGE_PAD_X: f32 = 12.0;
+
+/// The narrowest a branch badge gets, in points. A badge shorter than this keeps its own
+/// width, so the floor never widens it.
+pub(crate) const BRANCH_BADGE_FLOOR: f32 = 72.0;
+
+/// How readily the badge gives up width next to the folder name's shrink of 1. Large
+/// enough that a long badge reaches [`BRANCH_BADGE_FLOOR`] before the name has given up much.
+const BRANCH_BADGE_SHRINK: f32 = 20.0;
+
 /// What the cursor of the start page can rest on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartRow {
@@ -464,6 +498,16 @@ impl AppState {
     /// a list as a few days of reviewing leave it. The repositories are made up for the
     /// picture; no list is read and none is written.
     pub(crate) fn start_page_scene(&mut self, recent: bool) {
+        self.start_page_scene_with(recent, false);
+    }
+
+    /// [`Self::start_page_scene`] with a long folder on a long branch, and a long folder on
+    /// `main`, too wide for the card when Recent repositories stands beside the Review Queue.
+    pub(crate) fn start_page_long_recent_scene(&mut self) {
+        self.start_page_scene_with(true, true);
+    }
+
+    fn start_page_scene_with(&mut self, recent: bool, long_name: bool) {
         self.palette_open = false;
         self.composer_open = false;
         self.publish_open = false;
@@ -505,20 +549,33 @@ impl AppState {
             branch: branch.to_string(),
             review,
         };
-        let demo = [
-            (
-                "example-app",
-                present(
-                    "feature/proj-128-csv-export",
-                    Some(ReviewGlance {
-                        reviewed_files: 4,
-                        flagged_files: 1,
-                        open_comments: 2,
-                        pull_request: Some((128, "Export reports as CSV".to_string())),
-                        ..ReviewGlance::default()
-                    }),
-                ),
+        let first_folder = if long_name {
+            LONG_RECENT_FOLDER
+        } else {
+            "example-app"
+        };
+        let first_branch = if long_name {
+            LONG_RECENT_BRANCH
+        } else {
+            "feature/proj-128-csv-export"
+        };
+        let mut demo = vec![(
+            first_folder,
+            present(
+                first_branch,
+                Some(ReviewGlance {
+                    reviewed_files: 4,
+                    flagged_files: 1,
+                    open_comments: 2,
+                    pull_request: Some((128, "Export reports as CSV".to_string())),
+                    ..ReviewGlance::default()
+                }),
             ),
+        )];
+        if long_name {
+            demo.push((LONG_RECENT_ON_MAIN, present("main", None)));
+        }
+        demo.extend([
             ("platform", present("main", None)),
             (
                 "billing-service",
@@ -534,7 +591,7 @@ impl AppState {
                 ),
             ),
             ("docs-site", RepositoryGlance::Missing),
-        ];
+        ]);
         self.start.list =
             RecentRepositories::from_entries(demo.iter().map(|(name, _)| RecentRepository {
                 path: root.join(name),
@@ -1268,8 +1325,16 @@ fn recent_row(
     let name = recent.name();
     let shown_path = s.config_paths.display(&recent.path);
 
-    let mut title = row().w_full().gap(8.0).center_y().child(
+    // Remove does not shrink. The badge does, but not below its own text, and not below
+    // [`BRANCH_BADGE_FLOOR`] when the branch is longer than that: a short branch stays whole,
+    // and a long one shortens to a chip. Overflow is shared in proportion to shrink factor
+    // times width, so the badge's large factor spends it there until the floor. The folder
+    // name, at shrink 1 from `truncate_middle`, then takes what remains and shortens from
+    // the middle.
+    let mut title = row().w_full().min_w(0.0).gap(8.0).center_y().child(
         text(name.clone())
+            .key(recent_name_key(index))
+            .truncate_middle()
             .font(theme.ui_semibold(kit))
             .color(if problem.is_some() {
                 theme.muted
@@ -1278,10 +1343,13 @@ fn recent_row(
             }),
     );
     if let Some(RepositoryGlance::Present { branch, .. }) = glance {
-        // A long branch name gives way before the Remove button does.
+        let branch_min = (rune::text::advance(branch, theme.mono_small(kit)) + BRANCH_BADGE_PAD_X)
+            .min(BRANCH_BADGE_FLOOR);
         title = title.child(
             row()
-                .min_w(0.0)
+                .key(recent_branch_key(index))
+                .shrink_by(BRANCH_BADGE_SHRINK)
+                .min_w(branch_min)
                 .px(6.0)
                 .py(1.0)
                 .radius(4.0)
@@ -1324,6 +1392,7 @@ fn recent_row(
         .label(format!("Open {name}, {shown_path}"))
         .checked(on)
         .w_full()
+        .min_w(0.0)
         .padding(10.0)
         .gap(3.0)
         .radius(8.0)

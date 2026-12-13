@@ -5408,6 +5408,10 @@ pub const START_PAGE_SCENE: &str = "start-page";
 /// again either.
 pub const START_PAGE_RECENT_SCENE: &str = "start-page-recent";
 
+/// The scene of the start page whose first recent repository has a folder and branch too
+/// long for the card beside the Review Queue. It cannot be left again either.
+pub const START_PAGE_RECENT_LONG_SCENE: &str = "start-page-recent-long";
+
 /// The scene of the start page toggled over a review that stays open, with the way back to
 /// it. Unlike the scenes of a start outside a repository it can be left again.
 pub const HOME_SCENE: &str = "home";
@@ -6529,6 +6533,9 @@ pub const SCENES: &[SceneDef] = &[
     (CRASH_REPORT_SCENE, |s| s.crash_scene(true)),
     (START_PAGE_SCENE, |s| s.start_page_scene(false)),
     (START_PAGE_RECENT_SCENE, |s| s.start_page_scene(true)),
+    (START_PAGE_RECENT_LONG_SCENE, |s| {
+        s.start_page_long_recent_scene()
+    }),
     (HOME_QUEUE_SCENE, |s| {
         review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
     }),
