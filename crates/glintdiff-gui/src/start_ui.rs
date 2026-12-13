@@ -87,6 +87,25 @@ pub fn recent_remove_key(index: usize) -> String {
     format!("start-recent-remove-{index}")
 }
 
+/// Rune key of the folder name on the recent repository at `index`.
+pub fn recent_name_key(index: usize) -> String {
+    format!("start-recent-name-{index}")
+}
+
+/// Rune key of the branch badge on the recent repository at `index`.
+pub fn recent_branch_key(index: usize) -> String {
+    format!("start-recent-branch-{index}")
+}
+
+/// Folder of the first recent repository in the long-name start page scene.
+pub(crate) const LONG_RECENT_FOLDER: &str =
+    "acme-platform-worktree-feat-proj-1234-quarterly-csv-export";
+
+/// Branch of that repository. Beside the folder, it does not fit in the recent card when
+/// the card stands beside the Review Queue.
+pub(crate) const LONG_RECENT_BRANCH: &str =
+    "feature/proj-1234-export-the-quarterly-platform-report";
+
 /// What the cursor of the start page can rest on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartRow {
@@ -464,6 +483,16 @@ impl AppState {
     /// a list as a few days of reviewing leave it. The repositories are made up for the
     /// picture; no list is read and none is written.
     pub(crate) fn start_page_scene(&mut self, recent: bool) {
+        self.start_page_scene_with(recent, false);
+    }
+
+    /// [`Self::start_page_scene`] with the first repository's folder and branch too long for
+    /// the card when Recent repositories stands beside the Review Queue.
+    pub(crate) fn start_page_long_recent_scene(&mut self) {
+        self.start_page_scene_with(true, true);
+    }
+
+    fn start_page_scene_with(&mut self, recent: bool, long_name: bool) {
         self.palette_open = false;
         self.composer_open = false;
         self.publish_open = false;
@@ -505,11 +534,21 @@ impl AppState {
             branch: branch.to_string(),
             review,
         };
+        let first_folder = if long_name {
+            LONG_RECENT_FOLDER
+        } else {
+            "example-app"
+        };
+        let first_branch = if long_name {
+            LONG_RECENT_BRANCH
+        } else {
+            "feature/proj-128-csv-export"
+        };
         let demo = [
             (
-                "example-app",
+                first_folder,
                 present(
-                    "feature/proj-128-csv-export",
+                    first_branch,
                     Some(ReviewGlance {
                         reviewed_files: 4,
                         flagged_files: 1,
@@ -1268,8 +1307,14 @@ fn recent_row(
     let name = recent.name();
     let shown_path = s.config_paths.display(&recent.path);
 
-    let mut title = row().w_full().gap(8.0).center_y().child(
+    // The branch badge gives way before the folder name, and both before Remove. Shrink 1.5
+    // against the name's 1 (from `truncate_middle`) shortens a long branch first and leaves
+    // it a truncated badge; the name then shortens from the middle. A much larger factor
+    // collapses the badge before the name has made room for it.
+    let mut title = row().w_full().min_w(0.0).gap(8.0).center_y().child(
         text(name.clone())
+            .key(recent_name_key(index))
+            .truncate_middle()
             .font(theme.ui_semibold(kit))
             .color(if problem.is_some() {
                 theme.muted
@@ -1278,9 +1323,10 @@ fn recent_row(
             }),
     );
     if let Some(RepositoryGlance::Present { branch, .. }) = glance {
-        // A long branch name gives way before the Remove button does.
         title = title.child(
             row()
+                .key(recent_branch_key(index))
+                .shrink_by(1.5)
                 .min_w(0.0)
                 .px(6.0)
                 .py(1.0)
@@ -1324,6 +1370,7 @@ fn recent_row(
         .label(format!("Open {name}, {shown_path}"))
         .checked(on)
         .w_full()
+        .min_w(0.0)
         .padding(10.0)
         .gap(3.0)
         .radius(8.0)
