@@ -102,7 +102,7 @@ impl AppState {
     /// Opens the prompt, closing whatever other modal is up. Refuses to hide an unsaved
     /// comment or review summary draft.
     pub fn open_pull_request_prompt(&mut self) {
-        if self.switch_awaits_answer() {
+        if self.switch_awaits_answer() || self.quit_awaits_answer() {
             return;
         }
         if self.composer_open && !self.composer_body.text.trim().is_empty() {
@@ -325,6 +325,9 @@ impl AppState {
     /// Picks up the outcome of the background search and of the background fetch. Returns
     /// whether anything changed.
     pub fn poll_open_pull_request(&mut self) -> bool {
+        if self.quit_awaits_answer() {
+            return false;
+        }
         if let Some(found) = self.open_pr.search.as_ref().and_then(|s| s.poll()) {
             if let Some(search) = self.open_pr.search.take() {
                 self.finish_repository_search(search.reference().clone(), found);

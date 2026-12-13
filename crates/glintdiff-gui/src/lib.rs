@@ -31,6 +31,7 @@ pub mod panel_toggle;
 pub mod preview;
 pub mod pull_request_ui;
 pub mod queue_page_ui;
+pub mod quit_ui;
 pub mod renderer;
 pub mod repository_ui;
 pub mod review_queue_ui;
@@ -574,6 +575,9 @@ pub struct AppState {
     /// What opens, replaces and closes the repository in this window: the question asked
     /// before unsaved text is given up, and which repository a frame was last built for.
     pub(crate) repository: repository_ui::RepositoryUi,
+    /// Pending quit or update-restart confirmation while unsaved drafts or active assistant tasks
+    /// exist.
+    pub(crate) quit_confirm: Option<quit_ui::PendingQuit>,
 
     pub entries: Vec<ReviewedFileEntry>,
     pub summary: ReviewProgressSummary,
@@ -1037,6 +1041,7 @@ impl AppState {
             link_card: Default::default(),
             crash: crash_ui::CrashUi::default(),
             repository: repository_ui::RepositoryUi::default(),
+            quit_confirm: None,
             entries: Vec::new(),
             summary: ReviewProgressSummary::default(),
             all_comments: Vec::new(),
@@ -4589,6 +4594,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     };
 
     // The question about unsaved text is answered before any other key does anything.
+    if s.quit_awaits_answer() {
+        s.pending_g = false;
+        return quit_ui::quit_confirm_key(s, e, tx);
+    }
     if s.switch_awaits_answer() {
         s.pending_g = false;
         return repository_ui::switch_confirm_key(s, e);
@@ -5876,6 +5885,44 @@ pub const ABOUT_CREDITS_SCENE: &str = "about-credits";
 
 /// The About dialog on its Diagnostics tab.
 pub const ABOUT_DIAGNOSTICS_SCENE: &str = "about-diagnostics";
+
+/// The quit-confirmation modal listing unsaved drafts and an active assistant task.
+pub const QUIT_CONFIRM_SCENE: &str = "quit-confirm";
+/// The quit-confirmation modal for `QuitReason::Update` ("Discard and restart").
+pub const QUIT_CONFIRM_UPDATE_SCENE: &str = "quit-confirm-update";
+
+/// Opens the quit-confirmation modal with realistic unsaved drafts and an active assistant task
+/// for deterministic headless scenes.
+fn quit_confirm_scene(s: &mut AppState, reason: rune::QuitReason) {
+    s.switch_workspace_view(WorkspaceView::Review, None);
+    s.diff_layout = DiffLayoutMode::SideBySide;
+    s.inspector_open = false;
+    s.palette_open = false;
+    s.search_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.thread_dialog = None;
+    s.open_pr = OpenPullRequestUi::default();
+    s.code_trust = None;
+    s.def_picker = None;
+    s.peek_snippet = None;
+    s.theme_picker_open = false;
+    s.settings.open = false;
+    s.about_open = false;
+    s.close_crash_report();
+    s.worktree_ui.open = false;
+    s.repository.confirm = None;
+    s.queue.page.open = false;
+    s.start_page_open = false;
+    s.open_quit_confirm_scene(
+        reason,
+        vec![
+            "The comment you are writing",
+            "The question to the assistant you have not sent",
+            "The answer the assistant is still writing",
+        ],
+    );
+}
 
 /// Opens the About dialog on `tab`, with the motion at its last frame so a scene is
 /// deterministic.
@@ -7211,10 +7258,18 @@ pub const SCENES: &[SceneDef] = &[
         s.code_assistant = AssistantChat::default();
         s.status_message = None;
     }),
+    // Quit-confirmation modals over the review workspace: normal quit and update restart.
+    (QUIT_CONFIRM_SCENE, |s| {
+        quit_confirm_scene(s, rune::QuitReason::User);
+    }),
+    (QUIT_CONFIRM_UPDATE_SCENE, |s| {
+        quit_confirm_scene(s, rune::QuitReason::Update);
+    }),
     // A file on its way from the worker: the selection has moved to it, and the pane keeps
     // the file it shows and names the one it waits for. Last, because the state is held: the
     // scenes above expect a pane that shows the selected file.
     ("loading", |s| {
+        s.quit_confirm = None;
         s.palette_open = false;
         s.composer_open = false;
         s.publish_open = false;
