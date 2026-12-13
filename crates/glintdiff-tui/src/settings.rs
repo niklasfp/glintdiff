@@ -269,7 +269,7 @@ impl SettingsOverlayState {
             SettingsSection::Appearance => {
                 APPEARANCE_GENERAL_ROWS + glintdiff_core::font_settings::font_row_count()
             }
-            SettingsSection::Diff => 4 + PreviewClass::ALL.len(),
+            SettingsSection::Diff => 5 + PreviewClass::ALL.len(),
             SettingsSection::Comments => labels::row_count(&self.draft.comments),
             SettingsSection::Editor => 1,
             SettingsSection::Providers => self.providers.rows().len(),
@@ -323,11 +323,12 @@ impl SettingsOverlayState {
 
     /// The setting shown at `index` of the active section.
     pub fn setting_at(&self, index: usize) -> Option<SettingId> {
-        const DIFF: [SettingId; 7] = [
+        const DIFF: [SettingId; 8] = [
             SettingId::ContextLines,
             SettingId::IgnoreWhitespace,
             SettingId::SoftWrap,
             SettingId::SideBySideMinCols,
+            SettingId::OverviewRail,
             SettingId::Preview(PreviewClass::Image),
             SettingId::Preview(PreviewClass::Svg),
             SettingId::Preview(PreviewClass::Markdown),
@@ -481,8 +482,11 @@ impl SettingsOverlayState {
                 );
                 self.draft.diff.side_by_side_min_cols = next as u16;
             }
-            (SettingsSection::Diff, row) if row < 4 + PreviewClass::ALL.len() => {
-                let class = PreviewClass::ALL[row - 4];
+            (SettingsSection::Diff, 4) => {
+                self.draft.diff.overview_rail = !self.draft.diff.overview_rail;
+            }
+            (SettingsSection::Diff, row) if row < 5 + PreviewClass::ALL.len() => {
+                let class = PreviewClass::ALL[row - 5];
                 let preview = &mut self.draft.diff.preview;
                 preview.set_mode(class, preview.mode(class).toggle());
             }
@@ -1316,9 +1320,15 @@ fn build_section_lines<'a>(
                 format!("{} cols", draft.diff.side_by_side_min_cols),
                 "60..=400 (auto-collapses narrower)",
             ));
+            lines.push(field_row(
+                4,
+                "Overview rail",
+                bool_badge(draft.diff.overview_rail),
+                "live preview",
+            ));
             for (i, class) in PreviewClass::ALL.into_iter().enumerate() {
                 lines.push(field_row(
-                    4 + i,
+                    5 + i,
                     match class {
                         PreviewClass::Image => "Images open as",
                         PreviewClass::Svg => "SVG opens as",

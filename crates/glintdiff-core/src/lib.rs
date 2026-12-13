@@ -39,6 +39,7 @@ pub mod link_preview;
 pub mod markdown;
 pub mod mcp_client;
 pub mod nav;
+pub mod overview_rail;
 pub mod preview;
 pub mod preview_markdown;
 pub mod provider_setup;

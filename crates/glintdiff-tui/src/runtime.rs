@@ -1089,9 +1089,10 @@ fn next_input(
                 let Some(msg) = crate::mouse::map_mouse_event(mouse) else {
                     continue;
                 };
-                // A move counts only when it takes the pointer onto another link or off one.
+                // A move counts only when it takes the pointer onto another link/rail cell or off one.
                 if let Msg::PointerMoved { column, row } = msg
                     && !crate::link_card::hover_changes(model, column, row)
+                    && !crate::mouse::overview_rail_hover_changes(model, column, row)
                 {
                     continue;
                 }

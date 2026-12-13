@@ -1823,16 +1823,32 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     let pane = pane.child(if s.preview.active {
         crate::preview::render_body(s, theme, kit, syn)
     } else {
-        kit.scroll_bar(crate::preview::track_text_scroll(
+        let show_rail = s.overview_rail_enabled() && !s.diff_rows().is_empty();
+        let viewport = crate::preview::track_text_scroll(
             col()
                 .key("diff-scroll")
-                .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .child(content),
             s,
-        ))
+        );
+        if show_rail {
+            let columns = match s.diff_layout {
+                DiffLayoutMode::Unified => code_wrap_columns(s, theme, (52.0, 9.0, 1.0), 1.0),
+                DiffLayoutMode::SideBySide => code_wrap_columns(s, theme, (35.0, 4.0, 1.0), 2.0),
+            };
+            crate::overview_rail_ui::with_overview_rail(
+                viewport.min_w(0.0).h_full(),
+                crate::preview::DIFF_SCROLL_KEY,
+                columns,
+                s,
+                theme,
+                kit,
+            )
+        } else {
+            kit.scroll_bar(viewport.w_full())
+        }
     });
     pane_region(pane, FocusPane::Diff, "Diff", s, theme)
 }
@@ -2148,16 +2164,42 @@ fn render_source_pane(
     pane = pane.child(if s.preview.active {
         crate::preview::render_body(s, theme, kit, syn)
     } else {
-        kit.scroll_bar(crate::preview::track_text_scroll(
+        let show_rail = s.overview_rail_enabled() && !s.source_lines().is_empty();
+        let viewport = crate::preview::track_text_scroll(
             col()
                 .key("source-scroll")
-                .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .child(content),
             s,
-        ))
+        );
+        if show_rail {
+            let columns = code_wrap_columns(
+                s,
+                theme,
+                (
+                    46.0 + if s.blame.shown {
+                        blame_column_width(s, theme)
+                    } else {
+                        0.0
+                    },
+                    5.0,
+                    0.0,
+                ),
+                1.0,
+            );
+            crate::overview_rail_ui::with_overview_rail(
+                viewport.min_w(0.0).h_full(),
+                crate::preview::SOURCE_SCROLL_KEY,
+                columns,
+                s,
+                theme,
+                kit,
+            )
+        } else {
+            kit.scroll_bar(viewport.w_full())
+        }
     });
     if let Some(strip) = blame_strip_el(s, theme, kit) {
         pane = pane.child(strip);
@@ -2208,6 +2250,21 @@ const HUNK_CARD_RADIUS: f32 = 6.0;
 /// height rows are taken to have before they are laid out depends on it.
 const MONO_ADVANCE: f32 = 0.6;
 
+/// How many monospace characters fit on one line before wrapping, or `0` before layout has
+/// measured the viewport.
+fn code_wrap_columns(s: &AppState, theme: &GuiTheme, gutter: (f32, f32, f32), sides: f32) -> usize {
+    let fonts = &theme.fonts;
+    let pane = s.preview.text_viewport_width();
+    if pane > 0.0 {
+        let code_char = MONO_ADVANCE * fonts.mono.size + fonts.code_letter_spacing;
+        let small_char = MONO_ADVANCE * fonts.mono_small.size + fonts.code_letter_spacing;
+        let text = pane / sides - gutter.0 - gutter.1 * small_char - gutter.2 * code_char;
+        (text / code_char.max(1.0)).floor().max(8.0) as usize
+    } else {
+        0
+    }
+}
+
 /// The height a row of code is taken to have until it has been laid out, measured and
 /// placed: the average over the rows of the file, from how long its lines are and how many
 /// characters fit the pane before a line wraps. `gutter` is what a row spends on padding,
@@ -2217,12 +2274,8 @@ const MONO_ADVANCE: f32 = 0.6;
 /// Before the pane has been laid out its width is not known, and a row is one line.
 fn code_row_height(s: &AppState, theme: &GuiTheme, gutter: (f32, f32, f32), sides: f32) -> f32 {
     let fonts = &theme.fonts;
-    let pane = s.preview.text_viewport_width();
-    let lines = if pane > 0.0 {
-        let code_char = MONO_ADVANCE * fonts.mono.size + fonts.code_letter_spacing;
-        let small_char = MONO_ADVANCE * fonts.mono_small.size + fonts.code_letter_spacing;
-        let text = pane / sides - gutter.0 - gutter.1 * small_char - gutter.2 * code_char;
-        let columns = (text / code_char.max(1.0)).floor().max(8.0) as usize;
+    let columns = code_wrap_columns(s, theme, gutter, sides);
+    let lines = if columns > 0 {
         s.average_lines_per_row(columns)
     } else {
         1.0

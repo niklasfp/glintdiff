@@ -31244,6 +31244,549 @@ fn mermaid_diagram_zooms_pans_and_leaves_document_scroll_alone() {
 }
 
 #[test]
+fn overview_rail_press_drag_hover_cover_top_middle_and_bottom() {
+    use crate::overview_rail_ui::{OVERVIEW_RAIL_KEY, OVERVIEW_RAIL_TOOLTIP_KEY};
+    use glintdiff_core::overview_rail::DESKTOP_RAIL_WIDTH;
+
+    let fx = create_preview_fixture();
+    let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+    let comment_line = sample.comment_line;
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.diff_layout = DiffLayoutMode::Unified;
+    state.inspector_open = false;
+    state.nav_open = false;
+    state.selected_path = Some(sample.focused.stat.path.clone());
+    state.all_comments = sample.focused.comments.clone();
+    state.focused = Some(sample.focused);
+    state.set_external(sample.external);
+    state.main_file_changed();
+
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+
+    // The rail sits on the right edge at 12pt wide and has an accessible name and description.
+    let rail_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(OVERVIEW_RAIL_KEY))
+        .expect("overview rail element");
+    assert!((rail_el.rect[2] - DESKTOP_RAIL_WIDTH).abs() < 1.0);
+    assert_eq!(rail_el.label.as_deref(), Some("Diff overview rail"));
+    assert!(
+        rt.state
+            .overview_rail
+            .accessible_summary()
+            .contains("comment"),
+        "expected accessible summary to mention comments"
+    );
+
+    let rail = rail_el.rect;
+    let cx = rail[0] + rail[2] * 0.5;
+    let top_y = rail[1] + 2.0;
+    let mid_y = rail[1] + rail[3] * 0.5;
+    let bot_y = rail[1] + rail[3] - 2.0;
+
+    let max_scroll = rt.state.preview.text_scroll_pos().max[1];
+    assert!(
+        max_scroll > 200.0,
+        "sample diff should overflow the viewport (max={max_scroll})"
+    );
+
+    // Press at bottom -> jumps near bottom WITHOUT stealing focus from the diff pane, and
+    // keeps the off-screen cursor guard armed so `x` refuses to mark an off-screen hunk.
+    let focused_key = |rt: &Runtime<AppState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+    };
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    settle_frames(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some(MAIN_PANE_KEY));
+    // Place cursor on hunk 0 at the top of the file.
+    rt.update(|s, _| {
+        let rows = s.diff_rows();
+        if let Some(focused) = &s.focused
+            && let Some(first) = rows.first_line_of_hunk(0)
+            && let Some((side, line)) = rows.line_at(first, focused)
+        {
+            s.active_diff_cursor = Some((side, line, None));
+        }
+    });
+    settle_frames(&mut rt);
+
+    rt.pointer_down(cx, bot_y);
+    rt.pointer_up(cx, bot_y);
+    settle_frames(&mut rt);
+    let bot_offset = rt.state.preview.text_scroll_offset();
+    assert!(
+        bot_offset > max_scroll * 0.75,
+        "bottom press should jump near end: offset={bot_offset}, max={max_scroll}"
+    );
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(MAIN_PANE_KEY),
+        "clicking the overview rail must not steal keyboard focus from the main pane"
+    );
+    assert!(
+        rt.state.preview.text_moved_by_hand(),
+        "a rail jump must keep the manual-scroll cursor guard armed"
+    );
+    // Pressing `x` while hunk 0's cursor is off-screen must trigger the guard, not mark hunk 0.
+    window_key(&mut rt, Key::Text("x".into()), plain());
+    settle_frames(&mut rt);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("The cursor line was out of view. Press the key again."),
+        "x after a rail jump away from the cursor must fire the off-screen guard"
+    );
+    assert_eq!(
+        rt.state.focused.as_ref().unwrap().hunk_statuses[0],
+        glintdiff_core::store::DerivedStatus::Unreviewed,
+        "off-screen hunk 0 must remain unreviewed on the guarded press"
+    );
+
+    // Press at middle -> jumps near middle.
+    rt.pointer_down(cx, mid_y);
+    rt.pointer_up(cx, mid_y);
+    settle_frames(&mut rt);
+    let mid_offset = rt.state.preview.text_scroll_offset();
+    assert!(
+        mid_offset > 10.0 && mid_offset < bot_offset - 10.0,
+        "middle press should land between top and bottom: mid={mid_offset}, bot={bot_offset}"
+    );
+
+    // Press at top -> jumps back to top.
+    rt.pointer_down(cx, top_y);
+    rt.pointer_up(cx, top_y);
+    settle_frames(&mut rt);
+    let top_offset = rt.state.preview.text_scroll_offset();
+    assert!(
+        top_offset < 5.0,
+        "top press should return to top: top={top_offset}"
+    );
+
+    // Dragging from top to middle to bottom moves the view continuously.
+    rt.pointer_down(cx, top_y);
+    settle_frames(&mut rt);
+    rt.pointer_move(cx, mid_y);
+    settle_frames(&mut rt);
+    let dragged_mid = rt.state.preview.text_scroll_offset();
+    assert!(
+        dragged_mid > 10.0,
+        "dragging to middle should move the view: {dragged_mid}"
+    );
+    rt.pointer_move(cx, bot_y);
+    settle_frames(&mut rt);
+    let dragged_bot = rt.state.preview.text_scroll_offset();
+    assert!(
+        dragged_bot > dragged_mid,
+        "dragging further down should scroll further: mid={dragged_mid}, bot={dragged_bot}"
+    );
+    rt.pointer_up(cx, bot_y);
+    settle_frames(&mut rt);
+
+    // Hovering over the comment tick shows its tooltip, and leaving clears it.
+    let marks = rt.state.overview_rail.marks_snapshot();
+    let comment_tick = marks
+        .ticks
+        .iter()
+        .find(|t| t.kind == glintdiff_core::overview_rail::TickKind::Comment)
+        .expect("comment tick");
+    let frac = comment_tick.pos as f32 / marks.total_units.max(1) as f32;
+    let tick_y = rail[1] + frac * rail[3];
+    rt.pointer_move(cx, tick_y);
+    settle_frames(&mut rt);
+
+    let tip = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(OVERVIEW_RAIL_TOOLTIP_KEY))
+        .expect("hover tooltip element");
+    assert!(
+        tip.rect[0] + tip.rect[2] <= rail[0],
+        "tooltip must anchor to the left of the rail: tip={:?}, rail={:?}",
+        tip.rect,
+        rail
+    );
+    let expected_line = glintdiff_core::overview_rail::format_line(comment_line);
+    let label = tip.label.as_deref().unwrap_or("");
+    assert!(
+        label.to_ascii_lowercase().contains("comment") && label.contains(&expected_line),
+        "tooltip must name comment and line {expected_line}, got: {label:?}"
+    );
+
+    // Pressing directly on the comment tick brings that comment row into view.
+    rt.pointer_down(cx, top_y);
+    rt.pointer_up(cx, top_y);
+    settle_frames(&mut rt);
+    rt.pointer_down(cx, tick_y);
+    rt.pointer_up(cx, tick_y);
+    settle_frames(&mut rt);
+    let in_view = rt.state.main_rows_in_view();
+    assert!(
+        in_view.contains(&comment_tick.target_row),
+        "pressing the comment tick must land row {} in view (in_view={in_view:?})",
+        comment_tick.target_row
+    );
+
+    // Moving pointer away clears the tooltip.
+    rt.pointer_move(10.0, 10.0);
+    settle_frames(&mut rt);
+    assert!(
+        rt.find(OVERVIEW_RAIL_TOOLTIP_KEY).is_none(),
+        "tooltip should disappear when pointer leaves rail"
+    );
+}
+
+#[test]
+fn overview_rail_updates_on_review_state_comments_threads_and_find_in_source() {
+    use crate::overview_rail_ui::OVERVIEW_RAIL_KEY;
+    use glintdiff_core::overview_rail::TickKind;
+
+    let fx = create_preview_fixture();
+    let long_src: String = (1..=120)
+        .map(|i| format!("pub const ITEM_{i}: u32 = {i};\n"))
+        .collect();
+    std::fs::write(fx.config.repo_path.join("src_items.rs"), &long_src).unwrap();
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = false;
+    state.nav_open = false;
+    state.open_repo_file("src_items.rs", true);
+
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+
+    let rail_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(OVERVIEW_RAIL_KEY))
+        .expect("source overview rail");
+    assert_eq!(rail_el.label.as_deref(), Some("Source overview rail"));
+    assert!(
+        !rt.state
+            .overview_rail
+            .marks_snapshot()
+            .ticks
+            .iter()
+            .any(|t| t.kind == TickKind::FindMatch),
+        "no find ticks before opening find bar"
+    );
+
+    // Opening find and typing a query adds FindMatch ticks.
+    rt.update(|s, _| {
+        s.open_find_in_file();
+        s.find_input = rune::TextEdit::new("ITEM_5");
+        s.sync_find_input();
+    });
+    settle_frames(&mut rt);
+    assert!(
+        rt.state
+            .overview_rail
+            .marks_snapshot()
+            .ticks
+            .iter()
+            .any(|t| t.kind == TickKind::FindMatch),
+        "expected FindMatch ticks while find bar is open"
+    );
+
+    // Viewing an older revision (`source_rev = Some(...)`) drops review diff/comment marks while
+    // keeping find matches for the displayed text.
+    let sample_rev = glintdiff_core::overview_rail::sample::overview_rail_scene();
+    rt.update(move |s, _| {
+        let path = sample_rev.focused.stat.path.clone();
+        let text = sample_rev.focused.blobs.new_text.clone();
+        let comments = sample_rev.focused.comments.clone();
+        s.selected_path = Some(path.clone());
+        s.focused = Some(sample_rev.focused);
+        s.source_view = Some(glintdiff_core::SourceFileView {
+            path: path.clone(),
+            blob: glintdiff_core::git::SourceFileBlob {
+                path,
+                bytes: Some(text.as_bytes().to_vec()),
+                size: text.len() as u64,
+                text,
+                is_binary: false,
+                truncated: false,
+            },
+            symbols: Vec::new(),
+            comments,
+            preview: None,
+        });
+        s.source_rev = None;
+        s.main_file_changed();
+    });
+    settle_frames(&mut rt);
+    assert!(
+        !rt.state.overview_rail.marks_snapshot().hunks.is_empty(),
+        "head Source view should show diff hunk marks"
+    );
+    rt.update(|s, _| {
+        s.source_rev = Some("deadbeef".to_string());
+        s.main_rows_changed();
+    });
+    settle_frames(&mut rt);
+    assert!(
+        rt.state.overview_rail.marks_snapshot().hunks.is_empty(),
+        "historical source_rev must not overlay head diff hunk marks"
+    );
+    assert!(
+        !rt.state
+            .overview_rail
+            .marks_snapshot()
+            .ticks
+            .iter()
+            .any(|t| t.kind == TickKind::Comment),
+        "historical source_rev must not overlay head review comments"
+    );
+    rt.update(|s, _| {
+        s.source_rev = None;
+        s.main_rows_changed();
+    });
+    settle_frames(&mut rt);
+
+    // Closing find removes all FindMatch ticks.
+    rt.update(|s, _| s.close_find());
+    settle_frames(&mut rt);
+    assert!(
+        !rt.state
+            .overview_rail
+            .marks_snapshot()
+            .ticks
+            .iter()
+            .any(|t| t.kind == TickKind::FindMatch),
+        "find ticks must clear when find bar closes"
+    );
+
+    // Verify Diff view updates live when review state, comments, and threads change.
+    let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+    rt.update(move |s, _| {
+        s.main_view_mode = MainViewMode::Diff;
+        s.selected_path = Some(sample.focused.stat.path.clone());
+        let mut focused = sample.focused;
+        focused.comments.clear();
+        focused
+            .hunk_statuses
+            .fill(glintdiff_core::store::DerivedStatus::Unreviewed);
+        s.focused = Some(focused);
+        s.main_file_changed();
+    });
+    settle_frames(&mut rt);
+    assert!(
+        rt.state
+            .overview_rail
+            .marks_snapshot()
+            .hunks
+            .iter()
+            .all(|h| !h.reviewed)
+    );
+    assert!(rt.state.overview_rail.marks_snapshot().ticks.is_empty());
+
+    // Mark hunk 0 reviewed and add a comment + GitHub thread -> rail updates immediately.
+    let sample2 = glintdiff_core::overview_rail::sample::overview_rail_scene();
+    rt.update(move |s, _| {
+        if let Some(focused) = &mut s.focused {
+            focused.hunk_statuses[0] = glintdiff_core::store::DerivedStatus::Reviewed;
+            focused.comments = sample2.focused.comments;
+        }
+        s.set_external(sample2.external);
+        s.main_rows_changed();
+    });
+    settle_frames(&mut rt);
+    let marks = rt.state.overview_rail.marks_snapshot();
+    assert!(marks.hunks.iter().any(|h| h.reviewed));
+    assert!(marks.ticks.iter().any(|t| t.kind == TickKind::Comment));
+    assert!(marks.ticks.iter().any(|t| t.kind == TickKind::GitHubThread));
+}
+
+#[test]
+fn overview_rail_accessibility_keyboard_and_setting_off() {
+    use crate::overview_rail_ui::OVERVIEW_RAIL_KEY;
+
+    let fx = create_preview_fixture();
+    let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = false;
+    state.nav_open = false;
+    state.selected_path = Some(sample.focused.stat.path.clone());
+    state.focused = Some(sample.focused);
+    state.set_external(sample.external);
+    state.main_file_changed();
+
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+
+    let focused_key = |rt: &Runtime<AppState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+    };
+
+    // Focus the overview rail via the documented Command Palette action.
+    rt.update(|s, tx| {
+        s.execute_palette_action(crate::PaletteAction::FocusOverviewRail);
+        if let Some(key) = s.pending_focus.take() {
+            tx.focus_when_shown(key, false);
+        }
+    });
+    settle_frames(&mut rt);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(OVERVIEW_RAIL_KEY),
+        "Focus Overview Rail command must focus the rail"
+    );
+
+    // Step marks via keyboard -> moves keyboard_row and emits a real screen-reader announcement.
+    window_key(&mut rt, Key::Down, plain());
+    settle_frames(&mut rt);
+    assert!(
+        rt.state.overview_rail.keyboard_row.is_some(),
+        "Down key on focused overview rail should step to a mark"
+    );
+    let tree = format!("{:?}", rt.accessibility_tree());
+    assert!(
+        tree.contains("Added hunk") || tree.contains("Changed hunk") || tree.contains("Comment"),
+        "expected screen-reader announcement in accessibility tree, got: {tree}"
+    );
+
+    // Modified shortcuts like Cmd+K must bubble out of the focused rail to open the palette.
+    window_key(&mut rt, Key::Text("k".into()), cmd());
+    settle_frames(&mut rt);
+    assert!(
+        rt.state.palette_open,
+        "Cmd+K while overview rail is focused must still open the command palette"
+    );
+    window_key(&mut rt, Key::Escape, plain());
+    settle_frames(&mut rt);
+    assert!(!rt.state.palette_open);
+
+    // Pressing Esc on the focused overview rail returns keyboard focus to the main pane.
+    rt.update(|_, tx| tx.focus(OVERVIEW_RAIL_KEY, true));
+    settle_frames(&mut rt);
+    window_key(&mut rt, Key::Escape, plain());
+    settle_frames(&mut rt);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(MAIN_PANE_KEY),
+        "Esc on focused overview rail must return focus to the main pane"
+    );
+
+    // Turning `[diff] overview_rail = false` hides the rail completely.
+    rt.update(|s, _| s.app_config.diff.overview_rail = false);
+    settle_frames(&mut rt);
+    assert!(
+        rt.find(OVERVIEW_RAIL_KEY).is_none(),
+        "overview_rail = false must hide the overview rail"
+    );
+}
+
+#[test]
+fn overview_rail_stays_bounded_on_twenty_thousand_line_diff() {
+    use crate::overview_rail_ui::OVERVIEW_RAIL_KEY;
+    use glintdiff_core::FocusedFileView;
+    use glintdiff_core::diff::{DiffOptions, compute_file_diff};
+    use glintdiff_core::git::{FileBlobs, FileChangeKind, FileChangeStat};
+    use glintdiff_core::preview::DiffPreview;
+    use glintdiff_core::store::{DerivedStatus, FileHunkProgress};
+
+    let fx = create_preview_fixture();
+    let mut old_text = String::with_capacity(20_000 * 24);
+    let mut new_text = String::with_capacity(20_000 * 24);
+    for i in 0..20_000usize {
+        if i % 50 == 0 {
+            old_text.push_str(&format!("let old_val_{i} = {i};\n"));
+            new_text.push_str(&format!("let new_val_{i} = {};\n", i + 1));
+        } else {
+            let line = format!("let keep_{i} = {i};\n");
+            old_text.push_str(&line);
+            new_text.push_str(&line);
+        }
+    }
+    let diff = compute_file_diff(
+        "src/big.rs",
+        None,
+        &old_text,
+        &new_text,
+        &DiffOptions::default(),
+    );
+    let total_hunks = diff.hunks.len();
+    assert!(total_hunks >= 300);
+
+    let focused = FocusedFileView {
+        stat: FileChangeStat {
+            path: "src/big.rs".to_string(),
+            old_path: None,
+            kind: FileChangeKind::Modified,
+            old_oid: None,
+            new_oid: None,
+            additions: diff.additions,
+            deletions: diff.deletions,
+            old_size: old_text.len() as u64,
+            new_size: new_text.len() as u64,
+            is_binary: false,
+            truncated: false,
+            is_untracked: false,
+            net_diff_hash: "big-hash".to_string(),
+            submodule: None,
+            stats_pending: false,
+        },
+        blobs: FileBlobs {
+            old_text: old_text.clone(),
+            new_text: new_text.clone(),
+            old_bytes: Some(old_text.into_bytes()),
+            new_bytes: Some(new_text.into_bytes()),
+            is_binary: false,
+            truncated: false,
+            old_size: 0,
+            new_size: 0,
+        },
+        diff,
+        hunk_statuses: vec![DerivedStatus::Unreviewed; total_hunks],
+        hunk_progress: FileHunkProgress {
+            total_hunks,
+            reviewed_hunks: 0,
+            stale_hunks: 0,
+            flagged_hunks: 0,
+            question_hunks: 0,
+        },
+        changed_symbols: Vec::new(),
+        file_status: DerivedStatus::Unreviewed,
+        comments: Vec::new(),
+        preview: DiffPreview::default(),
+    };
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = false;
+    state.nav_open = false;
+    state.selected_path = Some("src/big.rs".to_string());
+    state.focused = Some(focused);
+    state.main_file_changed();
+
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+
+    assert!(rt.find(OVERVIEW_RAIL_KEY).is_some());
+    // No per-row elements inside the overview rail: only the 3 canvas layers exist.
+    let rail_elements = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            !e.exiting
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("overview-rail"))
+        })
+        .count();
+    assert!(
+        rail_elements <= 5,
+        "rail must have O(1) elements regardless of diff size, found {rail_elements}"
+    );
+}
+
+#[test]
 fn large_source_and_diff_above_256kib_highlight_incrementally_within_budget() {
     use crate::syntax::{CHUNK_LINES, MAX_FILE_TOKEN_CACHE_BYTES};
 

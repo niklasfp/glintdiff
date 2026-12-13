@@ -77,6 +77,7 @@ context_lines = 3
 ignore_whitespace = false
 soft_wrap = false
 side_by_side_min_cols = 120
+overview_rail = true
 
 # How each kind of previewable file opens: "source" or "preview". `M` switches per file and
 # is remembered for the rest of the session; these are the defaults a session starts with.

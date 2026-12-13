@@ -406,6 +406,15 @@ pub struct TuiTheme {
     /// The outline of the card of a review thread from GitHub.
     pub github_border: Color,
     pub cursor_bg: Color,
+    /// Overview rail colours: added/deleted hunks (bright and dimmed-reviewed) and foreground
+    /// ticks (our comments, GitHub threads, find matches).
+    pub overview_add: Color,
+    pub overview_del: Color,
+    pub overview_add_reviewed: Color,
+    pub overview_del_reviewed: Color,
+    pub overview_comment: Color,
+    pub overview_thread: Color,
+    pub overview_find: Color,
     /// The blame gutter's age bars, in the order of [`BlameAge::all`], and the one a line
     /// that is not committed yet draws.
     blame_colors: [Color; 5],
@@ -497,6 +506,13 @@ impl TuiTheme {
             comment_border: c(theme.diff.comment_border),
             github_border: c(theme.diff.github_border),
             cursor_bg: c(legible_cursor_bg(theme, support)),
+            overview_add: c(theme.diff.add_sign),
+            overview_del: c(theme.diff.del_sign),
+            overview_add_reviewed: c(theme.diff.add_sign.mix(theme.chrome.bg, 0.58)),
+            overview_del_reviewed: c(theme.diff.del_sign.mix(theme.chrome.bg, 0.58)),
+            overview_comment: c(theme.chrome.accent_secondary),
+            overview_thread: c(theme.diff.github_border),
+            overview_find: c(theme.chrome.warn),
             blame_colors: glintdiff_core::blame::BlameAge::all()
                 .map(|age| c(theme.blame_color(age))),
             blame_uncommitted: c(theme.blame.uncommitted),

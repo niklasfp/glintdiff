@@ -596,6 +596,7 @@ impl AppState {
     /// of the pane, with what is above the first line and below the last, for the steps
     /// that go there, and otherwise just far enough to show the row.
     fn reveal_cursor(&self, step: Move, row: String, tx: &mut Tx) {
+        self.preview.clear_manual_scroll();
         match step {
             Move::Top => tx.scroll_to_y(self.main_scroll_key(), 0.0),
             Move::Bottom => tx.scroll_to_bottom_instant(self.main_scroll_key()),
@@ -662,6 +663,7 @@ impl AppState {
         let readable = in_view.contains(&header)
             && in_view.contains(&rows.step_lines(first, HUNK_LINES_IN_VIEW as isize - 1));
         self.active_diff_cursor = Some((side, line, None));
+        self.preview.clear_manual_scroll();
         if readable {
             tx.scroll_into_view(self.diff_line_key(side, line));
         } else {

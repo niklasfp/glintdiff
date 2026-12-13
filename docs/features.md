@@ -84,6 +84,14 @@ Switch freely between **Side-by-Side (`Split`)** and **Unified** diff views (aut
 
 The terminal colours 26 languages: Rust, TypeScript, TSX, JavaScript, Python, Go, C, C++, Java, C#, Ruby and Bash, plus YAML, HTML, JSON, TOML, CSS, SQL, XML and SVG, Markdown, Dockerfile, Make, PHP, HCL, Protocol Buffers and diff files. The last fourteen have no symbol outline (the `AST Symbols` tab lists code only). The desktop app colours files with `rune_kit::syntax` (80 languages) and resolves the same names and extensions, including `.svg`, `Dockerfile.*`, `Containerfile`, `GNUmakefile` and shell dotfiles. Both apps colour the code blocks of rendered Markdown in the language a fence names.
 
+### Overview rail
+
+An overview rail beside the Diff and Source panes shows the shape of the file at a glance: added, deleted and changed hunks in the theme's diff colours (reviewed hunks dimmed), reviewer comments, GitHub review threads, and in-file find matches while the find bar is open. Marks are merged per pixel or terminal cell so rail cost stays bounded on long diffs.
+
+- **Desktop app:** a 12px rail at the right edge of the main pane replaces the resting scrollbar, draws foreground ticks in front of hunk bars with a translucent viewport band, jumps on press (without stealing keyboard focus), scrolls smoothly while dragging, shows a hover tooltip (listing every mark merged into a pixel), and supports keyboard stepping via **Focus Overview Rail** in the command palette (`↑`/`↓`/`j`/`k`/`n`/`p`, `Home`/`End`, `Esc`) with accessible announcements.
+- **Terminal app:** a one-column rail on the far right of the diff and source panes beside the scroll thumb. Clicking a cell jumps to that place, and hovering or clicking a cell that holds multiple marks names the winning mark and the rest on the status line.
+- **Setting:** `[diff] overview_rail = true` (default on), toggled under **Settings → Diff → Overview rail** in both apps. Turning it off hides the rail and restores the plain scrollbar.
+
 ### What the outline lists
 
 The outline of a whole file (Source view) and the changed symbols (Diff view) list a type's members under it, indented one step for each symbol around them (up to four). A member that is not listed right under its type (in Diff view a removed member is placed by its old line, which can fall among another type's members) is not indented and has its type named before it instead (`Invoice.Total`, `Invoice::send` in Rust, C and C++), and so does every member while a filter narrows the list. A property is one entry from its first accessor to its last, so a change to its setter alone changes it. Kind labels, which also work as filter prefixes (`ctor:`, `prop:Total`): `fn`, `method`, `ctor`, `dtor`, `prop`, `field`, `struct`, `class`, `iface`, `trait`, `impl`, `enum`, `variant`, `mod`, `const`, `type`, `macro`, `test`.

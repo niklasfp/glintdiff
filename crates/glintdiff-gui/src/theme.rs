@@ -75,6 +75,17 @@ pub struct GuiTheme {
     pub comment_border: Color,
     /// The outline of the card of a review thread from GitHub.
     pub github_border: Color,
+    /// Overview rail semantic colours: added/deleted hunks (bright and dimmed-reviewed),
+    /// foreground ticks (comments, GitHub threads, find matches), and viewport band.
+    pub overview_add: Color,
+    pub overview_del: Color,
+    pub overview_add_reviewed: Color,
+    pub overview_del_reviewed: Color,
+    pub overview_comment: Color,
+    pub overview_thread: Color,
+    pub overview_find: Color,
+    pub overview_viewport_fill: Color,
+    pub overview_viewport_border: Color,
     /// The blame gutter's age bars, in the order of [`BlameAge::all`], and the one a line
     /// that is not committed yet draws.
     blame_colors: [Color; 5],
@@ -160,6 +171,23 @@ impl GuiTheme {
             comment_bg: from_rgb(theme.diff.comment_bg),
             comment_border: from_rgb(theme.diff.comment_border),
             github_border: from_rgb(theme.diff.github_border),
+            overview_add: from_rgb(theme.diff.add_sign),
+            overview_del: from_rgb(theme.diff.del_sign),
+            overview_add_reviewed: from_rgb(theme.diff.add_sign.mix(theme.chrome.panel, 0.58)),
+            overview_del_reviewed: from_rgb(theme.diff.del_sign.mix(theme.chrome.panel, 0.58)),
+            overview_comment: from_rgb(theme.chrome.accent_secondary),
+            overview_thread: from_rgb(theme.diff.github_border),
+            overview_find: from_rgb(theme.chrome.warn),
+            overview_viewport_fill: from_rgb(theme.chrome.accent).alpha(if dark {
+                0.20
+            } else {
+                0.16
+            }),
+            overview_viewport_border: from_rgb(theme.chrome.border_focus).alpha(if dark {
+                0.72
+            } else {
+                0.62
+            }),
             blame_colors: glintdiff_core::blame::BlameAge::all()
                 .map(|age| from_rgb(theme.blame_color(age))),
             blame_uncommitted: from_rgb(theme.blame.uncommitted),
