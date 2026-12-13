@@ -101,8 +101,8 @@ pub const DROPPED_ELEMENTS: &[&str] = &[
     "script", "style", "iframe", "noscript", "noframes", "textarea", "title", "xmp",
     // Paired metadata/media/form/embedded containers
     "head", "form", "object", "applet", "template", "svg", "math", "canvas", "audio", "video",
-    "select", "optgroup", "option", "button", "fieldset", "legend", "label", "meter", "progress",
-    "dialog", "frameset", "picture", "map", // Void dropped elements
+    "select", "datalist", "optgroup", "option", "button", "fieldset", "legend", "label", "meter",
+    "progress", "dialog", "frameset", "picture", "map", // Void dropped elements
     "embed", "meta", "base", "link", "input", "source", "track", "param", "area", "frame",
     "portal",
 ];
@@ -116,6 +116,9 @@ pub const MAX_HTML_BLOCKS: usize = 2_000;
 
 /// Most data rows kept per HTML table.
 pub const MAX_HTML_TABLE_ROWS: usize = 5_000;
+
+/// Shared by all tables, including header cells and rectangular padding.
+pub const MAX_HTML_TABLE_CELLS: usize = 50_000;
 
 /// Most columns kept per HTML table.
 pub const MAX_HTML_TABLE_COLS: usize = 100;
@@ -139,7 +142,6 @@ pub const SAMPLE_HTML_PREVIEW: &str = r#"<!DOCTYPE html>
   <link rel="stylesheet" href="https://assets.example.com/report.css">
   <style>body { font-family: sans-serif; }</style>
   <script>console.log("inert preview must drop scripts");</script>
-</head>
 <body>
   <h1>Release 2.4 — acme/platform</h1>
   <p>Inert preview of <code>docs/release-report.html</code>. Active tags, remote styles, and scripts are omitted while structure stays readable.</p>
@@ -159,7 +161,7 @@ pub const SAMPLE_HTML_PREVIEW: &str = r#"<!DOCTYPE html>
       <tr><th>Service</th><th>Version</th><th>Status</th><th>P99 Latency</th></tr>
     </thead>
     <tbody>
-      <tr><td>gateway</td><td>2.4.0</td><td>Healthy</td><td>14 ms</td></tr>
+      <tr><td><p>gateway</p></td><td>2.4.0</td><td>Healthy</td><td>14 ms</td></tr>
       <tr><td>ingest-worker</td><td>2.4.0</td><td>Healthy</td><td>38 ms</td></tr>
       <tr><td>billing-sync</td><td>2.3.9</td><td>Pinned</td><td>62 ms</td></tr>
     </tbody>
@@ -209,13 +211,7 @@ pub fn parse_html(source: &str) -> HtmlPreview {
     let mut parser = HtmlBuilder::new();
     parser.parse(&clean);
     let doc = parser.finish();
-    let truncated_notice = build_truncation_notice(
-        truncated_bytes,
-        parser.truncated_blocks,
-        parser.truncated_text,
-        parser.truncated_table_rows,
-        parser.truncated_table_cols,
-    );
+    let truncated_notice = build_truncation_notice(truncated_bytes, &parser);
     let markdown = lower_doc_to_markdown(&doc);
     HtmlPreview {
         doc,
@@ -224,13 +220,7 @@ pub fn parse_html(source: &str) -> HtmlPreview {
     }
 }
 
-fn build_truncation_notice(
-    bytes: bool,
-    blocks: bool,
-    text: bool,
-    table_rows: bool,
-    table_cols: bool,
-) -> Option<String> {
+fn build_truncation_notice(bytes: bool, parser: &HtmlBuilder) -> Option<String> {
     let mut parts = Vec::new();
     if bytes {
         parts.push(format!(
@@ -238,20 +228,28 @@ fn build_truncation_notice(
             format_byte_size(MAX_HTML_PREVIEW_BYTES as u64)
         ));
     }
-    if blocks {
+    if parser.truncated_blocks {
         parts.push(format!("first {MAX_HTML_BLOCKS} blocks"));
     }
-    if text {
+    if parser.truncated_text {
         parts.push(format!(
             "first {} of text and link destinations",
             format_byte_size(MAX_HTML_TEXT_BYTES as u64)
         ));
     }
-    if table_rows {
+    if parser.truncated_table_rows {
         parts.push(format!("first {MAX_HTML_TABLE_ROWS} table rows"));
     }
-    if table_cols {
+    if parser.truncated_table_cols {
         parts.push(format!("first {MAX_HTML_TABLE_COLS} table columns"));
+    }
+    if parser.truncated_cells {
+        parts.push(format!(
+            "up to {MAX_HTML_TABLE_CELLS} table cells including padding"
+        ));
+    }
+    if parser.truncated_depth {
+        parts.push(format!("{MAX_HTML_DEPTH} nesting levels"));
     }
     if parts.is_empty() {
         return None;
@@ -337,6 +335,9 @@ struct HtmlBuilder {
     truncated_text: bool,
     truncated_table_rows: bool,
     truncated_table_cols: bool,
+    table_cells: usize,
+    truncated_cells: bool,
+    truncated_depth: bool,
 }
 
 impl HtmlBuilder {
@@ -350,6 +351,9 @@ impl HtmlBuilder {
             truncated_text: false,
             truncated_table_rows: false,
             truncated_table_cols: false,
+            table_cells: 0,
+            truncated_cells: false,
+            truncated_depth: false,
         }
     }
 
@@ -359,6 +363,8 @@ impl HtmlBuilder {
                 tag: tag.to_string(),
                 kind,
             });
+        } else {
+            self.truncated_depth = true;
         }
     }
 
@@ -368,6 +374,7 @@ impl HtmlBuilder {
         let mut line: u32 = 1;
         let mut drop_stack: Vec<String> = Vec::new();
         let mut drop_overflow: usize = 0;
+        let mut nested_tables = 0usize;
 
         while i < bytes.len() {
             if self.truncated_blocks || self.truncated_text {
@@ -381,8 +388,12 @@ impl HtmlBuilder {
                     }
                     i += 1;
                 }
+                let raw = &html[start..i];
+                if matches!(drop_stack.as_slice(), [tag] if tag == "head") && !raw.trim().is_empty()
+                {
+                    drop_stack.clear();
+                }
                 if drop_stack.is_empty() {
-                    let raw = &html[start..i];
                     self.push_text_raw(raw, line);
                 }
                 continue;
@@ -477,11 +488,32 @@ impl HtmlBuilder {
                 continue;
             }
 
+            // A body start tag is optional, as is the closing tag of head.
+            // Never unwind an enclosing dropped subtree on a body-like tag.
+            if !closing
+                && matches!(drop_stack.as_slice(), [tag] if tag == "head")
+                && !matches!(
+                    name.as_str(),
+                    "html"
+                        | "head"
+                        | "base"
+                        | "basefont"
+                        | "bgsound"
+                        | "link"
+                        | "meta"
+                        | "template"
+                )
+            {
+                drop_stack.clear();
+            }
+
             // Paired dropped containers (`head`, `form`, `svg`, `video`, ...): track nesting.
             if !drop_stack.is_empty() {
-                // Optional end tags inside a select must not consume nesting slots.
+                // Optional end tags inside a select or datalist must not consume nesting slots.
                 if matches!(name.as_str(), "option" | "optgroup")
-                    && drop_stack.iter().any(|tag| tag == "select")
+                    && drop_stack
+                        .iter()
+                        .any(|tag| matches!(tag.as_str(), "select" | "datalist"))
                 {
                     continue;
                 }
@@ -512,6 +544,62 @@ impl HtmlBuilder {
                 continue;
             }
 
+            // Cells contain inline spans. Flatten block boundaries here so a
+            // paragraph or list never becomes a sibling of its enclosing table.
+            let in_cell = matches!(
+                self.stack.last(),
+                Some(Container::TableCell { .. } | Container::Caption { .. })
+            );
+            if in_cell && name == "table" && (!closing || nested_tables > 0) {
+                if closing {
+                    nested_tables -= 1;
+                } else if !self_closing {
+                    nested_tables += 1;
+                }
+                self.push_inline_text(" ", tag_line, true);
+                continue;
+            }
+            if (nested_tables > 0
+                && matches!(
+                    name.as_str(),
+                    "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "caption"
+                ))
+                || (in_cell
+                    && matches!(
+                        name.as_str(),
+                        "p" | "div"
+                            | "section"
+                            | "article"
+                            | "main"
+                            | "header"
+                            | "footer"
+                            | "nav"
+                            | "aside"
+                            | "figure"
+                            | "figcaption"
+                            | "details"
+                            | "address"
+                            | "summary"
+                            | "blockquote"
+                            | "pre"
+                            | "ul"
+                            | "ol"
+                            | "dl"
+                            | "li"
+                            | "dt"
+                            | "dd"
+                            | "hr"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                    ))
+            {
+                self.push_inline_text(" ", tag_line, true);
+                continue;
+            }
             if closing {
                 self.close_tag(&name);
             } else {
@@ -541,8 +629,10 @@ impl HtmlBuilder {
             .any(|c| matches!(c, Container::Pre { .. }))
     }
 
-    fn container_depth(&self) -> usize {
-        self.stack.len()
+    fn can_nest(&mut self) -> bool {
+        let fits = self.stack.len() < MAX_HTML_DEPTH;
+        self.truncated_depth |= !fits;
+        fits
     }
 
     fn open_tag(&mut self, name: &str, attr_slice: &str, self_closing: bool, line: u32) {
@@ -584,7 +674,7 @@ impl HtmlBuilder {
                 let level = name.as_bytes()[1] - b'0';
                 self.close_open_paragraph();
                 self.close_if_top(|c| matches!(c, Container::Heading { .. }));
-                if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
+                if !self_closing && self.can_nest() {
                     self.stack.push(Container::Heading {
                         line,
                         level,
@@ -594,7 +684,7 @@ impl HtmlBuilder {
             }
             "p" => {
                 self.close_open_paragraph();
-                if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
+                if !self_closing && self.can_nest() {
                     self.stack.push(Container::Paragraph {
                         line,
                         spans: Vec::new(),
@@ -609,7 +699,7 @@ impl HtmlBuilder {
             }
             "summary" => {
                 self.close_open_paragraph();
-                if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
+                if !self_closing && self.can_nest() {
                     self.stack.push(Container::Paragraph {
                         line,
                         spans: vec![MdSpan {
@@ -623,7 +713,7 @@ impl HtmlBuilder {
             }
             "blockquote" => {
                 self.close_open_paragraph();
-                if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
+                if !self_closing && self.can_nest() {
                     self.stack.push(Container::Blockquote {
                         line,
                         blocks: Vec::new(),
@@ -632,7 +722,7 @@ impl HtmlBuilder {
             }
             "pre" => {
                 self.close_open_paragraph();
-                if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
+                if !self_closing && self.can_nest() {
                     self.stack.push(Container::Pre {
                         line,
                         text: String::new(),
@@ -641,7 +731,18 @@ impl HtmlBuilder {
             }
             "ul" | "ol" | "dl" => {
                 self.close_open_paragraph();
-                if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
+                if !self_closing && self.can_nest() {
+                    // A nested list without an explicit parent item still
+                    // belongs under the outer list, in source order.
+                    if matches!(self.stack.last(), Some(Container::List { .. })) {
+                        self.stack.push(Container::ListItem {
+                            blocks: Vec::new(),
+                            term_depth: None,
+                        });
+                        if !self.can_nest() {
+                            return;
+                        }
+                    }
                     self.stack.push(Container::List {
                         line,
                         ordered: name == "ol",
@@ -653,16 +754,14 @@ impl HtmlBuilder {
                 self.close_open_paragraph();
                 // Auto-close a sibling list item inside the same list.
                 self.close_if_top(|c| matches!(c, Container::ListItem { .. }));
-                if !matches!(self.stack.last(), Some(Container::List { .. }))
-                    && self.container_depth() < MAX_HTML_DEPTH
-                {
+                if !matches!(self.stack.last(), Some(Container::List { .. })) && self.can_nest() {
                     self.stack.push(Container::List {
                         line,
                         ordered: false,
                         items: Vec::new(),
                     });
                 }
-                if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
+                if !self_closing && self.can_nest() {
                     self.stack.push(Container::ListItem {
                         blocks: Vec::new(),
                         term_depth: (name == "dt").then_some(self.inline.len()),
@@ -674,7 +773,7 @@ impl HtmlBuilder {
             }
             "table" => {
                 self.close_open_paragraph();
-                if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
+                if !self_closing && self.can_nest() {
                     self.stack.push(Container::Table {
                         line,
                         caption: None,
@@ -697,7 +796,7 @@ impl HtmlBuilder {
             "caption" => {
                 if matches!(self.stack.last(), Some(Container::Table { .. }))
                     && !self_closing
-                    && self.container_depth() < MAX_HTML_DEPTH
+                    && self.can_nest()
                 {
                     self.stack.push(Container::Caption { spans: Vec::new() });
                 }
@@ -707,7 +806,7 @@ impl HtmlBuilder {
                 self.close_if_top(|c| matches!(c, Container::TableRow { .. }));
                 if matches!(self.stack.last(), Some(Container::Table { .. }))
                     && !self_closing
-                    && self.container_depth() < MAX_HTML_DEPTH
+                    && self.can_nest()
                 {
                     self.stack.push(Container::TableRow {
                         cells: Vec::new(),
@@ -717,9 +816,7 @@ impl HtmlBuilder {
             }
             "th" | "td" => {
                 self.close_if_top(|c| matches!(c, Container::TableCell { .. }));
-                if matches!(self.stack.last(), Some(Container::Table { .. }))
-                    && self.container_depth() < MAX_HTML_DEPTH
-                {
+                if matches!(self.stack.last(), Some(Container::Table { .. })) && self.can_nest() {
                     self.stack.push(Container::TableRow {
                         cells: Vec::new(),
                         all_header: true,
@@ -727,7 +824,7 @@ impl HtmlBuilder {
                 }
                 if matches!(self.stack.last(), Some(Container::TableRow { .. }))
                     && !self_closing
-                    && self.container_depth() < MAX_HTML_DEPTH
+                    && self.can_nest()
                 {
                     self.stack.push(Container::TableCell {
                         spans: Vec::new(),
@@ -1004,6 +1101,16 @@ impl HtmlBuilder {
                 if cols == 0 {
                     return;
                 }
+                // Charge the final rectangle before allocating any padding.
+                let available = (MAX_HTML_TABLE_CELLS - self.table_cells) / cols;
+                if rows.len() + 1 > available {
+                    self.truncated_cells = true;
+                    if available == 0 {
+                        return;
+                    }
+                    rows.truncate(available - 1);
+                }
+                self.table_cells += (rows.len() + 1) * cols;
                 head.resize(cols, Vec::new());
                 for row in &mut rows {
                     row.resize(cols, Vec::new());
@@ -1314,6 +1421,7 @@ fn is_paired_dropped_container(name: &str) -> bool {
             | "audio"
             | "video"
             | "select"
+            | "datalist"
             | "optgroup"
             | "option"
             | "button"
@@ -1674,15 +1782,18 @@ fn lower_doc_to_markdown(doc: &MarkdownDoc) -> String {
 }
 
 fn write_blocks(blocks: &[MdBlock], indent: &str, out: &mut String) {
+    let mut standard_marker = false;
     for (idx, block) in blocks.iter().enumerate() {
         if idx > 0 {
             out.push_str("\n\n");
         }
-        write_block(block, indent, out);
+        // Change markers between adjacent lists so CommonMark starts a new list.
+        standard_marker = !standard_marker && matches!(block.kind, MdBlockKind::List { .. });
+        write_block(block, indent, out, !standard_marker);
     }
 }
 
-fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
+fn write_block(block: &MdBlock, indent: &str, out: &mut String, alternate: bool) {
     match &block.kind {
         MdBlockKind::Heading { level, text } => {
             out.push_str(indent);
@@ -1716,7 +1827,12 @@ fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
                     out.push('\n');
                 }
                 let marker = match start {
-                    Some(n) => format!("{}. ", n.saturating_add(i as u64)),
+                    Some(n) => format!(
+                        "{}{} ",
+                        n.saturating_add(i as u64),
+                        if alternate { ")" } else { "." }
+                    ),
+                    None if alternate => "+ ".to_string(),
                     None => "- ".to_string(),
                 };
                 let cont_indent = format!("{indent}{}", " ".repeat(marker.len()));
@@ -1775,7 +1891,7 @@ fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
         }
         MdBlockKind::Rule => {
             out.push_str(indent);
-            out.push_str("---");
+            out.push_str("***");
         }
         MdBlockKind::Html { text } => {
             out.push_str(indent);
@@ -1792,64 +1908,52 @@ enum SpanContext {
 
 fn write_spans(spans: &[MdSpan], out: &mut String, context: SpanContext) {
     for (index, span) in spans.iter().enumerate() {
-        if span.code {
-            let piece = format_inline_code(&span.text, matches!(context, SpanContext::Cell));
-            emit_span_piece(out, "", &piece, "", span.link.as_deref());
+        let (lead, core, trail) = if span.code {
+            ("", span.text.as_str(), "")
         } else {
-            let lead_len = span.text.len() - span.text.trim_start_matches(' ').len();
+            let lead_len = span.text.len() - span.text.trim_start().len();
             let trimmed_start = &span.text[lead_len..];
-            let core = trimmed_start.trim_end_matches(' ');
-            let trail_len = trimmed_start.len() - core.len();
-            let lead = &span.text[..lead_len];
-            let trail = &trimmed_start[core.len()..core.len() + trail_len];
+            let core = trimmed_start.trim_end();
+            (&span.text[..lead_len], core, &trimmed_start[core.len()..])
+        };
+        let prev = index.checked_sub(1).and_then(|i| spans.get(i));
+        let next = spans.get(index + 1);
+        // CommonMark treats punctuation next to a word as part of the word.
+        // A character reference gives the delimiter a punctuation boundary
+        // without inserting a space into the displayed text.
+        let mut piece = if span.code {
+            format_inline_code(core, matches!(context, SpanContext::Cell))
+        } else {
+            escape_markdown(core)
+        };
+        if !span.code && !span.bold && !span.italic && !span.strike && span.link.is_none() {
+            let left = lead.is_empty() && prev.is_some_and(|s| s.bold || s.italic || s.strike);
+            let right = trail.is_empty() && next.is_some_and(|s| s.bold || s.italic || s.strike);
+            // Replace the last character first so the first byte offset is stable.
 
-            // `escape_markdown` already backslash-escapes `|` and all other ASCII punctuation.
-            let prev = index.checked_sub(1).and_then(|i| spans.get(i));
-            let next = spans.get(index + 1);
-            // CommonMark treats punctuation next to a word as part of the word.
-            // A character reference gives the delimiter a punctuation boundary
-            // without inserting a space into the displayed text.
-            let mut piece = escape_markdown(core);
-            if !span.bold && !span.italic && !span.strike && span.link.is_none() {
-                let left = lead.is_empty()
-                    && prev.is_some_and(|s| {
-                        (s.bold || s.italic || s.strike)
-                            && s.text.ends_with(|c: char| c.is_ascii_punctuation())
-                    });
-                let right = trail.is_empty()
-                    && next.is_some_and(|s| {
-                        (s.bold || s.italic || s.strike)
-                            && s.text.starts_with(|c: char| c.is_ascii_punctuation())
-                    });
-                // Replace the last character first so the first byte offset is stable.
-                let first = piece.chars().next();
-                if right && let Some(ch) = piece.chars().next_back().filter(|c| c.is_alphanumeric())
-                {
-                    piece.truncate(piece.len() - ch.len_utf8());
-                    piece.push_str(&format!("&#{};", ch as u32));
-                }
-                if left
-                    && let Some(ch) = first.filter(|c| c.is_alphanumeric() && piece.starts_with(*c))
-                {
-                    piece.replace_range(..ch.len_utf8(), &format!("&#{};", ch as u32));
-                }
+            if right && let Some(ch) = piece.chars().next_back().filter(|c| c.is_alphanumeric()) {
+                piece.truncate(piece.len() - ch.len_utf8());
+                piece.push_str(&format!("&#{};", ch as u32));
             }
-            if !piece.is_empty() {
-                if span.strike {
-                    piece = format!("~~{piece}~~");
-                }
-                if span.italic {
-                    // Keep adjacent strong and emphasis delimiters distinct.
-                    let adjacent = prev.is_some_and(|s| s.bold) || next.is_some_and(|s| s.bold);
-                    let delim = if adjacent { "_" } else { "*" };
-                    piece = format!("{delim}{piece}{delim}");
-                }
-                if span.bold {
-                    piece = format!("**{piece}**");
-                }
+            if left && let Some(ch) = piece.chars().next().filter(|c| c.is_alphanumeric()) {
+                piece.replace_range(..ch.len_utf8(), &format!("&#{};", ch as u32));
             }
-            emit_span_piece(out, lead, &piece, trail, span.link.as_deref());
         }
+        if !piece.is_empty() {
+            if span.strike {
+                piece = format!("~~{piece}~~");
+            }
+            if span.italic {
+                // Keep adjacent strong and emphasis delimiters distinct.
+                let adjacent = prev.is_some_and(|s| s.bold) || next.is_some_and(|s| s.bold);
+                let delim = if adjacent { "_" } else { "*" };
+                piece = format!("{delim}{piece}{delim}");
+            }
+            if span.bold {
+                piece = format!("**{piece}**");
+            }
+        }
+        emit_span_piece(out, lead, &piece, trail, span.link.as_deref());
 
         if span.hard_break {
             if !matches!(context, SpanContext::Paragraph) {
@@ -2315,6 +2419,135 @@ mod tests {
         }
         let html = "<p>row</p>".repeat(MAX_HTML_BLOCKS) + "<p>last";
         assert!(parse_html(&html).truncated_notice.is_some());
+    }
+
+    #[test]
+    fn omitted_head_and_option_end_tags_keep_body_text() {
+        for prefix in [
+            "<!doctype html><html><head><meta charset=utf-8><title>T</title><body>",
+            "<head><title>T</title>",
+            "<head><template><p>hidden</p></template>",
+            "<datalist id=d><option value=a><option value=b></datalist>",
+        ] {
+            let preview = parse_html(&format!("{prefix}<h1>Hi</h1><p>Body</p></html>"));
+            assert_eq!(preview.markdown, "# Hi\n\nBody", "{prefix}");
+        }
+        assert_eq!(parse_html("<head><title>T</title>Body").markdown, "Body");
+    }
+
+    #[test]
+    fn cell_blocks_stay_in_their_row_with_or_without_end_tags() {
+        for html in [
+            "<table><tr><td><p>one</p></td><td><p>two</p></td></tr><tr><td>3</td><td><ul><li>4</li><li>5</li></ul></td></tr></table>",
+            "<table><tr><td>one<td>two<tr><td>3<td><table><tr><td>4<td>5</table></table>",
+            "<table><tr><td><p>one<td><p>two<tr><td>3<td><ul><li>4<li>5</table>",
+        ] {
+            let preview = parse_html(html);
+            for doc in [preview.doc, parse_markdown(&preview.markdown)] {
+                assert_eq!(doc.blocks.len(), 1, "{}", preview.markdown);
+                let MdBlockKind::Table { head, rows, .. } = &doc.blocks[0].kind else {
+                    panic!()
+                };
+                assert_eq!(head[0][0].text, "one");
+                assert_eq!(head[1][0].text, "two");
+                assert_eq!(rows[0][0][0].text, "3");
+                assert_eq!(rows[0][1][0].text, "4 5");
+            }
+        }
+    }
+
+    #[test]
+    fn padded_table_cells_share_one_document_budget() {
+        let table = format!(
+            "<table><tr>{}{}</table>",
+            "<td>x".repeat(MAX_HTML_TABLE_COLS),
+            "<tr><td>y".repeat(299)
+        );
+        let preview = parse_html(&table.repeat(3));
+        assert!(
+            preview
+                .truncated_notice
+                .unwrap()
+                .contains("including padding")
+        );
+        let cells = preview
+            .doc
+            .blocks
+            .iter()
+            .map(|block| {
+                let MdBlockKind::Table { head, rows, .. } = &block.kind else {
+                    panic!()
+                };
+                head.len() + rows.iter().map(Vec::len).sum::<usize>()
+            })
+            .sum::<usize>();
+        assert_eq!(cells, MAX_HTML_TABLE_CELLS);
+        assert!(preview.markdown.len() < MAX_HTML_TABLE_CELLS * 5);
+    }
+
+    #[test]
+    fn depth_limit_is_visible_even_when_a_list_item_cannot_fit() {
+        let html = "<ul><li>x".repeat(12) + "<li>DEEP</li>";
+        assert!(
+            parse_html(&html)
+                .truncated_notice
+                .unwrap()
+                .contains("nesting levels")
+        );
+    }
+
+    #[test]
+    fn inline_boundaries_preserve_text_and_emphasis() {
+        for html in [
+            "<b>a </b><i>b</i>c",
+            "<b>a</b><i>b</i>c",
+            "x<i>a</i><b>b</b>",
+            "<b>Name:&nbsp;</b>Bob",
+            "<b>注意：</b>本文",
+            "<code>a</code><b><code>b</code></b>",
+        ] {
+            let preview = parse_html(html);
+            let styles = |doc: &MarkdownDoc| {
+                let MdBlockKind::Paragraph { text } = &doc.blocks[0].kind else {
+                    panic!()
+                };
+                text.iter()
+                    .flat_map(|s| {
+                        s.text.chars().map(move |ch| {
+                            (
+                                ch,
+                                !ch.is_whitespace() && s.bold,
+                                !ch.is_whitespace() && s.italic,
+                                s.code,
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                styles(&preview.doc),
+                styles(&parse_markdown(&preview.markdown)),
+                "{html} -> {}",
+                preview.markdown
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_lists_rules_and_implicit_items_keep_their_order() {
+        let preview = parse_html(
+            "<p>intro</p><ol><li>a<li>b</ol><ol><li>c</ol><ul><li><hr>x</li></ul><ul><li>first</li><ul><li>second</li></ul><li>last</li></ul>",
+        );
+        for doc in [preview.doc, parse_markdown(&preview.markdown)] {
+            assert_eq!(doc.blocks.len(), 5, "{}", preview.markdown);
+            let MdBlockKind::List { items, .. } = &doc.blocks[3].kind else {
+                panic!()
+            };
+            assert!(matches!(items[0].blocks[0].kind, MdBlockKind::Rule));
+            let mut text = String::new();
+            collect_all_text(&doc.blocks[4..], &mut text);
+            assert_eq!(text.trim(), "first\nsecond\nlast");
+        }
     }
 
     #[test]

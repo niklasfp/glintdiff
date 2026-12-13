@@ -203,7 +203,7 @@ A Markdown file that opens with front matter (YAML between `---` lines or TOML b
 - Only structural and inline text elements (headings, paragraphs, lists, tables, quotes, code blocks, emphasis and links) produce formatting; unknown elements fall back to their plain text.
 - Every attribute is ignored except `href` on `<a>` (only `http(s)` URLs and relative repository paths are kept, following the same rule as Markdown links; `javascript:`, `vbscript:` and `data:` links render as plain text) and `alt` on `<img>` (rendered as `[image: alt]`; `src` is never read or loaded).
 - Links with an `href` longer than 4 KiB display as plain text. Each repeated link destination counts toward the 512 KiB preview text budget at its maximum encoded size.
-- Files over 1 MiB stay in Source view. A notice explains when the preview reaches the text budget or cuts content beyond 2,000 content blocks, 5,000 table rows or 100 table columns.
+- Files over 1 MiB stay in Source view. A notice explains when the preview reaches the text budget or cuts content beyond 2,000 content blocks, 5,000 rows per table, 100 columns per table or 24 nesting levels. All tables together can contain up to 50,000 cells, including padding. Paragraphs and lists inside cells appear as inline text.
 
 ### CSV and TSV tables
 
