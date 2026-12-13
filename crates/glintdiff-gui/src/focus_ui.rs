@@ -544,7 +544,19 @@ impl AppState {
                 return;
             }
             // Nothing else in the pane is activated from the keyboard: a line has no action
-            // of its own, and the gap rows are expanded with `E`.
+            // of its own, and the gap rows are expanded with `E`. In a CSV/TSV table preview,
+            // Left and Right scroll the table sideways.
+            Move::Left | Move::Right if self.table_preview_showing() => {
+                let pos = self.preview.table_scroll_x_pos();
+                let delta = if matches!(step, Move::Right) {
+                    120.0
+                } else {
+                    -120.0
+                };
+                let target = (pos.offset[0] + delta).clamp(0.0, pos.max[0].max(0.0));
+                tx.scroll_to_instant(crate::preview::PREVIEW_TABLE_SCROLL_X_KEY, target, 0.0);
+                return;
+            }
             Move::Left | Move::Right | Move::Activate => return,
             _ => {}
         }

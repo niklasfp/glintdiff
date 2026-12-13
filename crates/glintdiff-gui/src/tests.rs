@@ -32519,3 +32519,245 @@ fn difference_image_uses_gpu_only_pixels_and_recovers_on_reload() {
     });
     assert!(!rt.state.preview.compare.holds_difference());
 }
+
+#[test]
+fn html_and_htm_preview_inert_with_no_images_scripts_or_overflows() {
+    let fx = create_preview_fixture();
+    let hostile = r#"<!DOCTYPE html>
+<html>
+<head>
+  <title>Hidden Head</title>
+  <link rel="stylesheet" href="https://evil.example/site.css">
+  <style>body { background: url(https://evil.example/bg.png); }</style>
+  <script>fetch("https://evil.example/ping"); alert("xss");</script>
+</head>
+<body onload="evil()">
+  <h1 onclick="boom()">Platform Status</h1>
+  <p>Safe text for <strong>acme/platform</strong>.</p>
+  <img src="https://evil.example/pixel.png" alt="Architecture overview" onerror="pwn()">
+  <iframe src="https://evil.example/embed">iframe fallback</iframe>
+  <a href="javascript:alert(1)">Unsafe JS</a>
+  <a href="https://example.com/docs">Safe Docs</a>
+  <table>
+    <thead><tr><th>Service</th><th>State</th></tr></thead>
+    <tbody><tr><td>gateway</td><td>Healthy</td></tr></tbody>
+  </table>
+</body>
+</html>
+"#;
+    let repo = &fx.config.repo_path;
+    std::fs::write(repo.join("report.html"), hostile).unwrap();
+    std::fs::write(
+        repo.join("legacy.htm"),
+        "<h2>Legacy HTML</h2><p>Rendered inertly.</p>",
+    )
+    .unwrap();
+    let many_blocks = "<p>Block</p>".repeat(glintdiff_core::preview_html::MAX_HTML_BLOCKS + 5);
+    std::fs::write(repo.join("capped.html"), many_blocks).unwrap();
+
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = runtime(state, true);
+
+    rt.update(|s, _| {
+        s.open_repo_file("report.html", true);
+    });
+    assert!(!rt.state.preview.active, "HTML opens as source by default");
+
+    rt.update(|s, _| s.toggle_preview());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.preview.active);
+    assert_eq!(rt.state.preview.markdown_image_count(), 0);
+    assert!(rt.find("preview-html").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "unexpected overflow warnings: {:?}",
+        rt.overflow_warnings()
+    );
+
+    let md = rt.state.preview.html_markdown().expect("HTML lowered");
+    assert!(md.contains("Platform Status"), "{md}");
+    assert!(
+        md.contains("[image: Architecture overview]")
+            || md.contains("\\[image\\: Architecture overview\\]"),
+        "{md}"
+    );
+    assert!(md.contains("Safe Docs"), "{md}");
+    for forbidden in [
+        "evil.example",
+        "alert(",
+        "fetch(",
+        "javascript:",
+        "iframe fallback",
+        "Hidden Head",
+        "<script",
+    ] {
+        assert!(!md.contains(forbidden), "leaked `{forbidden}` in:\n{md}");
+    }
+
+    // Source stays one toggle away.
+    rt.update(|s, _| s.toggle_preview());
+    assert!(!rt.state.preview.active);
+
+    // `.htm` extension previews cleanly too.
+    rt.update(|s, _| {
+        s.open_repo_file("legacy.htm", true);
+        s.toggle_preview();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.preview.active);
+    assert!(rt.find("preview-html").is_some());
+
+    // Cap notice shows when block cap fires.
+    rt.update(|s, _| {
+        s.open_repo_file("capped.html", true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.preview.active);
+    assert!(
+        rt.find("preview-html-notice").is_some(),
+        "expected HTML cap notice banner"
+    );
+}
+
+#[test]
+fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_cases() {
+    use crate::preview::{PREVIEW_SCROLL_KEY, PREVIEW_TABLE_SCROLL_X_KEY};
+
+    let fx = create_preview_fixture();
+    let mut wide_csv = String::from(
+        "id,service,region,owner,status,rps,p99_ms,formula,notes,extra_a,extra_b,extra_c,extra_d\n",
+    );
+    for i in 0..200 {
+        if i == 0 {
+            wide_csv.push_str(
+                "1,\"gateway,edge\",us-east-1,\"acme \"\"core\"\"\",healthy,14250,14.8,=SUM(F2:F5),\"Line 1\nLine 2\",a,b,c,d\n",
+            );
+        } else if i == 1 {
+            // Ragged row (fewer columns than header).
+            wide_csv.push_str("2,short-row\n");
+        } else {
+            wide_csv.push_str(&format!(
+                "{},svc-{i},eu-west-1,acme/platform,healthy,{},{}.5,literal,ok,a,b,c,d\n",
+                i + 1,
+                1000 + i,
+                10 + (i % 50)
+            ));
+        }
+    }
+    let repo = &fx.config.repo_path;
+    std::fs::write(repo.join("metrics.csv"), &wide_csv).unwrap();
+    std::fs::write(
+        repo.join("items.tsv"),
+        "id\tname\tcount\n1\talpha\t10\n2\tbeta\t20\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("empty.csv"), "").unwrap();
+    std::fs::write(repo.join("broken.csv"), "a,b\n\"unterminated,2\n").unwrap();
+
+    let mut capped_csv = String::from("k,v\n");
+    for i in 0..=glintdiff_core::preview_table::MAX_TABLE_ROWS {
+        capped_csv.push_str(&format!("{i},x\n"));
+    }
+    std::fs::write(repo.join("capped.csv"), capped_csv).unwrap();
+
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = runtime(state, true);
+
+    // Settings → Diff includes HTML and CSV/TSV preview rows.
+    rt.update(|s, _| {
+        s.open_settings();
+        s.settings.section = crate::settings::SettingsSection::Diff;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-preview-html").is_some());
+    assert!(rt.find("settings-preview-table").is_some());
+    rt.update(|s, _| s.cancel_settings());
+
+    // Open wide 200-row CSV and toggle Preview.
+    rt.update(|s, _| {
+        s.open_repo_file("metrics.csv", true);
+    });
+    assert!(!rt.state.preview.active, "CSV opens as source by default");
+    rt.update(|s, _| s.toggle_preview());
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.preview.active);
+    assert!(rt.find("preview-table-header").is_some());
+    assert!(rt.find("preview-table-rows").is_some());
+    assert!(rt.find(PREVIEW_TABLE_SCROLL_X_KEY).is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "unexpected overflow warnings: {:?}",
+        rt.overflow_warnings()
+    );
+
+    let parsed = rt.state.preview.table_preview().expect("table parsed");
+    assert_eq!(parsed.row_count(), 200);
+    assert_eq!(parsed.rows[0][1], "gateway,edge");
+    assert_eq!(parsed.rows[0][3], "acme \"core\"");
+    assert_eq!(parsed.rows[0][7], "=SUM(F2:F5)");
+    assert_eq!(parsed.rows[0][8], "Line 1\nLine 2");
+    // Ragged row padded to full column count.
+    assert_eq!(parsed.rows[1].len(), parsed.column_count());
+    assert_eq!(parsed.rows[1][2], "");
+
+    // Virtualization: first row is mounted, last row (row 199) is not mounted yet.
+    assert!(rt.find("table-row-0").is_some());
+    assert!(
+        rt.find("table-row-199").is_none(),
+        "200-row CSV table must virtualize rows"
+    );
+
+    // Vertical scroll mounts the bottom rows.
+    rt.update(|_, tx| tx.scroll_to_instant(PREVIEW_SCROLL_KEY, 0.0, 100_000.0));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("table-row-199").is_some(),
+        "scrolling down must mount bottom virtual rows"
+    );
+
+    // Horizontal scroll moves independently.
+    rt.update(|_, tx| tx.scroll_to_instant(PREVIEW_TABLE_SCROLL_X_KEY, 300.0, 0.0));
+    rt.frame(1.0 / 60.0);
+    let hx = rt.state.preview.table_scroll_x_pos().offset[0];
+    assert!(hx > 0.0, "expected horizontal scroll offset > 0, got {hx}");
+
+    // TSV previews cleanly.
+    rt.update(|s, _| s.open_repo_file("items.tsv", true));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.preview.active);
+    let tsv = rt.state.preview.table_preview().expect("TSV parsed");
+    assert_eq!(tsv.format, glintdiff_core::preview::TableFormat::Tsv);
+    assert_eq!(tsv.row_count(), 2);
+
+    // Empty CSV shows empty notice.
+    rt.update(|s, _| s.open_repo_file("empty.csv", true));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.preview.active);
+    assert!(rt.find("preview-table-empty").is_some());
+
+    // Row-capped CSV shows truncation notice.
+    rt.update(|s, _| s.open_repo_file("capped.csv", true));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.preview.active);
+    assert!(rt.find("preview-table-notice").is_some());
+
+    // Malformed CSV falls back to source view with a reason sentence.
+    rt.update(|s, _| s.open_repo_file("broken.csv", true));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.preview.active,
+        "malformed CSV must fall back to source view"
+    );
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("unclosed quoted field"),
+        "status: {:?}",
+        rt.state.status_message
+    );
+}

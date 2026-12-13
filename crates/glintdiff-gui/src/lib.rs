@@ -6902,6 +6902,86 @@ pub const SCENES: &[SceneDef] = &[
             }
         }
     }),
+    ("preview-html", |s| {
+        // An inert HTML document rendered in Preview mode using the built-in neutral sample so
+        // headings, lists, links, image alt text, quotes, tables and code blocks are all shown.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        let sample = glintdiff_core::preview_html::SAMPLE_HTML_PREVIEW;
+        let bytes = sample.as_bytes().to_vec();
+        let preview = glintdiff_core::preview::inspect_blob(
+            "docs/release-report.html",
+            Some(&bytes),
+            bytes.len() as u64,
+            false,
+        );
+        s.main_view_mode = MainViewMode::Source;
+        s.selected_path = Some("docs/release-report.html".to_string());
+        s.source_view = Some(glintdiff_core::SourceFileView {
+            path: "docs/release-report.html".to_string(),
+            blob: glintdiff_core::git::SourceFileBlob {
+                path: "docs/release-report.html".to_string(),
+                bytes: Some(bytes),
+                text: sample.to_string(),
+                is_binary: false,
+                truncated: false,
+                size: sample.len() as u64,
+            },
+            symbols: Vec::new(),
+            comments: Vec::new(),
+            preview,
+        });
+        s.main_file_changed();
+        s.sync_preview_after_load(false);
+        if !s.preview.active {
+            s.toggle_preview();
+        }
+    }),
+    ("preview-csv", |s| {
+        // A wide CSV dataset rendered as a virtualized table with horizontal scroll in Preview
+        // mode.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        let sample = glintdiff_core::preview_table::SAMPLE_CSV_PREVIEW;
+        let bytes = sample.as_bytes().to_vec();
+        let preview = glintdiff_core::preview::inspect_blob(
+            "data/service-metrics.csv",
+            Some(&bytes),
+            bytes.len() as u64,
+            false,
+        );
+        s.main_view_mode = MainViewMode::Source;
+        s.selected_path = Some("data/service-metrics.csv".to_string());
+        s.source_view = Some(glintdiff_core::SourceFileView {
+            path: "data/service-metrics.csv".to_string(),
+            blob: glintdiff_core::git::SourceFileBlob {
+                path: "data/service-metrics.csv".to_string(),
+                bytes: Some(bytes),
+                text: sample.to_string(),
+                is_binary: false,
+                truncated: false,
+                size: sample.len() as u64,
+            },
+            symbols: Vec::new(),
+            comments: Vec::new(),
+            preview,
+        });
+        s.main_file_changed();
+        s.sync_preview_after_load(false);
+        if !s.preview.active {
+            s.toggle_preview();
+        }
+    }),
     ("preview-image", |s| {
         // A changed image shows old and new side by side; otherwise the first image file
         // of the repository in the Source view.

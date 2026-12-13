@@ -115,7 +115,7 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 27] = [
+const PLAIN_SETTINGS: [SettingId; 29] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
@@ -137,6 +137,8 @@ const PLAIN_SETTINGS: [SettingId; 27] = [
     SettingId::Preview(PreviewClass::Image),
     SettingId::Preview(PreviewClass::Svg),
     SettingId::Preview(PreviewClass::Markdown),
+    SettingId::Preview(PreviewClass::Html),
+    SettingId::Preview(PreviewClass::Table),
     SettingId::CommentLabels,
     SettingId::EditorCommand,
     SettingId::ReviewQueueViews,

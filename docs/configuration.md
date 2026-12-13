@@ -85,6 +85,8 @@ overview_rail = true
 image = "preview"
 svg = "source"       # rendered in glintdiff-gui only
 markdown = "source"  # a changed Markdown file always opens as its text diff; also applies to .mmd / .mermaid files (rendered in glintdiff-gui only)
+html = "source"      # inert text preview of .html / .htm files (no fetches or scripts)
+table = "source"     # .csv / .tsv table preview
 
 [ui]
 # Built-in presets: "auto", "dark", "black" (Glint Dark on pure black), "light",

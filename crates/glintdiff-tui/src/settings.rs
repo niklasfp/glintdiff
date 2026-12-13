@@ -323,7 +323,7 @@ impl SettingsOverlayState {
 
     /// The setting shown at `index` of the active section.
     pub fn setting_at(&self, index: usize) -> Option<SettingId> {
-        const DIFF: [SettingId; 8] = [
+        const DIFF: [SettingId; 10] = [
             SettingId::ContextLines,
             SettingId::IgnoreWhitespace,
             SettingId::SoftWrap,
@@ -332,6 +332,8 @@ impl SettingsOverlayState {
             SettingId::Preview(PreviewClass::Image),
             SettingId::Preview(PreviewClass::Svg),
             SettingId::Preview(PreviewClass::Markdown),
+            SettingId::Preview(PreviewClass::Html),
+            SettingId::Preview(PreviewClass::Table),
         ];
         match self.section {
             SettingsSection::Appearance => [
@@ -1333,12 +1335,16 @@ fn build_section_lines<'a>(
                         PreviewClass::Image => "Images open as",
                         PreviewClass::Svg => "SVG opens as",
                         PreviewClass::Markdown => "Markdown opens as",
+                        PreviewClass::Html => "HTML opens as",
+                        PreviewClass::Table => "CSV / TSV opens as",
                     },
                     draft.diff.preview.mode(class).label().to_string(),
                     match class {
                         PreviewClass::Image => "preview needs terminal graphics",
                         PreviewClass::Svg => "rendered in glintdiff-gui only",
                         PreviewClass::Markdown => "M toggles per file",
+                        PreviewClass::Html => "inert text preview · M toggles",
+                        PreviewClass::Table => "aligned table · M toggles",
                     },
                 ));
             }

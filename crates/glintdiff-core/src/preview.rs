@@ -27,6 +27,12 @@ pub const MAX_IMAGE_PIXELS: u64 = 24_000_000;
 /// Largest Markdown file rendered as a preview (1 MiB).
 pub const MAX_MARKDOWN_PREVIEW_BYTES: usize = 1024 * 1024;
 
+/// Largest HTML file rendered as an inert preview (1 MiB).
+pub const MAX_HTML_PREVIEW_BYTES: usize = MAX_MARKDOWN_PREVIEW_BYTES;
+
+/// Largest CSV/TSV file rendered as a table preview (1 MiB).
+pub const MAX_TABLE_PREVIEW_BYTES: usize = MAX_MARKDOWN_PREVIEW_BYTES;
+
 /// Largest Mermaid diagram source rendered as a diagram, whether a standalone `.mmd` / `.mermaid`
 /// file or a fenced ```` ```mermaid ```` block in Markdown (64 KiB).
 pub const MAX_MERMAID_SOURCE_BYTES: usize = 64 * 1024;
@@ -108,6 +114,29 @@ impl ImageFormat {
     }
 }
 
+/// Delimited table formats a preview can render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TableFormat {
+    Csv,
+    Tsv,
+}
+
+impl TableFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+        }
+    }
+
+    pub fn delimiter(self) -> u8 {
+        match self {
+            Self::Csv => b',',
+            Self::Tsv => b'\t',
+        }
+    }
+}
+
 /// What a blob can be previewed as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PreviewKind {
@@ -119,6 +148,10 @@ pub enum PreviewKind {
     /// A Mermaid diagram file (`.mmd` / `.mermaid`): text in the terminal, rendered as a diagram
     /// in the desktop app.
     Mermaid,
+    /// An HTML document (`.html` / `.htm`), rendered inert with no fetches or script execution.
+    Html,
+    /// A delimited table file (`.csv` / `.tsv`).
+    Table(TableFormat),
 }
 
 impl PreviewKind {
@@ -128,6 +161,8 @@ impl PreviewKind {
             Self::Image(_) => PreviewClass::Image,
             Self::Svg => PreviewClass::Svg,
             Self::Markdown | Self::Mermaid => PreviewClass::Markdown,
+            Self::Html => PreviewClass::Html,
+            Self::Table(_) => PreviewClass::Table,
         }
     }
 
@@ -137,6 +172,8 @@ impl PreviewKind {
             Self::Svg => "SVG",
             Self::Markdown => "Markdown",
             Self::Mermaid => "Mermaid",
+            Self::Html => "HTML",
+            Self::Table(format) => format.label(),
         }
     }
 
@@ -148,7 +185,10 @@ impl PreviewKind {
     /// Whether the file is text with a useful source form. Such a file is reviewed as a text
     /// diff, so in a diff its preview needs the whole file; a raster image is always whole.
     pub fn has_source_form(self) -> bool {
-        matches!(self, Self::Svg | Self::Markdown | Self::Mermaid)
+        matches!(
+            self,
+            Self::Svg | Self::Markdown | Self::Mermaid | Self::Html | Self::Table(_)
+        )
     }
 }
 
@@ -158,16 +198,26 @@ pub enum PreviewClass {
     Image,
     Svg,
     Markdown,
+    Html,
+    Table,
 }
 
 impl PreviewClass {
-    pub const ALL: [Self; 3] = [Self::Image, Self::Svg, Self::Markdown];
+    pub const ALL: [Self; 5] = [
+        Self::Image,
+        Self::Svg,
+        Self::Markdown,
+        Self::Html,
+        Self::Table,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Image => "Images",
             Self::Svg => "SVG",
             Self::Markdown => "Markdown",
+            Self::Html => "HTML",
+            Self::Table => "CSV / TSV",
         }
     }
 
@@ -177,6 +227,8 @@ impl PreviewClass {
             Self::Image => "image",
             Self::Svg => "svg",
             Self::Markdown => "markdown",
+            Self::Html => "html",
+            Self::Table => "table",
         }
     }
 }
@@ -209,13 +261,15 @@ impl PreviewMode {
 }
 
 /// The mode each preview class opens in (`[diff.preview]`). Images have no useful source form, so
-/// they open as a preview; Markdown and SVG are text first.
+/// they open as a preview; text formats (SVG, Markdown, HTML, CSV/TSV) open as source first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PreviewDefaults {
     pub image: PreviewMode,
     pub svg: PreviewMode,
     pub markdown: PreviewMode,
+    pub html: PreviewMode,
+    pub table: PreviewMode,
 }
 
 impl Default for PreviewDefaults {
@@ -224,6 +278,8 @@ impl Default for PreviewDefaults {
             image: PreviewMode::Preview,
             svg: PreviewMode::Source,
             markdown: PreviewMode::Source,
+            html: PreviewMode::Source,
+            table: PreviewMode::Source,
         }
     }
 }
@@ -234,6 +290,8 @@ impl PreviewDefaults {
             PreviewClass::Image => self.image,
             PreviewClass::Svg => self.svg,
             PreviewClass::Markdown => self.markdown,
+            PreviewClass::Html => self.html,
+            PreviewClass::Table => self.table,
         }
     }
 
@@ -242,6 +300,8 @@ impl PreviewDefaults {
             PreviewClass::Image => self.image = mode,
             PreviewClass::Svg => self.svg = mode,
             PreviewClass::Markdown => self.markdown = mode,
+            PreviewClass::Html => self.html = mode,
+            PreviewClass::Table => self.table = mode,
         }
     }
 }
@@ -278,6 +338,8 @@ impl BlobPreview {
             PreviewKind::Svg => "SVG image".to_string(),
             PreviewKind::Markdown => "Markdown".to_string(),
             PreviewKind::Mermaid => "Mermaid".to_string(),
+            PreviewKind::Html => "HTML".to_string(),
+            PreviewKind::Table(format) => format.label().to_string(),
         };
         match self.image {
             Some(info) => format!(
@@ -387,6 +449,9 @@ pub fn classify(path: &str, bytes: Option<&[u8]>) -> Option<PreviewKind> {
         "svg" => Some(PreviewKind::Svg),
         "md" | "markdown" | "mdown" | "mkd" | "mkdn" => Some(PreviewKind::Markdown),
         "mmd" | "mermaid" => Some(PreviewKind::Mermaid),
+        "html" | "htm" => Some(PreviewKind::Html),
+        "csv" => Some(PreviewKind::Table(TableFormat::Csv)),
+        "tsv" => Some(PreviewKind::Table(TableFormat::Tsv)),
         _ => None,
     }
 }
@@ -424,6 +489,8 @@ pub fn inspect_blob(
             PreviewKind::Svg => ("SVG", MAX_IMAGE_PREVIEW_BYTES),
             PreviewKind::Markdown => ("Markdown", MAX_MARKDOWN_PREVIEW_BYTES),
             PreviewKind::Mermaid => ("Mermaid diagram", MAX_MERMAID_SOURCE_BYTES),
+            PreviewKind::Html => ("HTML", MAX_HTML_PREVIEW_BYTES),
+            PreviewKind::Table(format) => (format.label(), MAX_TABLE_PREVIEW_BYTES),
         };
         preview.unavailable = Some(if size > limit as u64 {
             format!(
@@ -474,6 +541,35 @@ pub fn inspect_blob(
                 ));
             }
         }
+        PreviewKind::Html => {
+            if std::str::from_utf8(bytes).is_err() {
+                preview.unavailable = Some("HTML file is not valid UTF-8 text".to_string());
+            } else if bytes.len() > MAX_HTML_PREVIEW_BYTES {
+                preview.unavailable = Some(format!(
+                    "HTML is {}; previews are limited to {}",
+                    format_byte_size(bytes.len() as u64),
+                    format_byte_size(MAX_HTML_PREVIEW_BYTES as u64)
+                ));
+            }
+        }
+        PreviewKind::Table(format) => match std::str::from_utf8(bytes) {
+            Err(_) => {
+                preview.unavailable =
+                    Some(format!("{} file is not valid UTF-8 text", format.label()));
+            }
+            Ok(text) => {
+                if bytes.len() > MAX_TABLE_PREVIEW_BYTES {
+                    preview.unavailable = Some(format!(
+                        "{} is {}; previews are limited to {}",
+                        format.label(),
+                        format_byte_size(bytes.len() as u64),
+                        format_byte_size(MAX_TABLE_PREVIEW_BYTES as u64)
+                    ));
+                } else if let Err(reason) = crate::preview_table::validate_table(text, format) {
+                    preview.unavailable = Some(reason);
+                }
+            }
+        },
     }
     Some(preview)
 }
@@ -1010,6 +1106,8 @@ mod tests {
         assert_eq!(defaults.mode(PreviewClass::Image), PreviewMode::Preview);
         assert_eq!(defaults.mode(PreviewClass::Markdown), PreviewMode::Source);
         assert_eq!(defaults.mode(PreviewClass::Svg), PreviewMode::Source);
+        assert_eq!(defaults.mode(PreviewClass::Html), PreviewMode::Source);
+        assert_eq!(defaults.mode(PreviewClass::Table), PreviewMode::Source);
 
         let mut changed = defaults;
         changed.set_mode(PreviewClass::Markdown, PreviewMode::Preview);
@@ -1067,6 +1165,82 @@ mod tests {
                 .unavailable
                 .unwrap()
                 .contains("limited to 64.0 KiB")
+        );
+    }
+
+    #[test]
+    fn classifies_and_caps_html_and_table_files() {
+        assert_eq!(
+            classify("docs/report.html", Some(b"<h1>Report</h1>")),
+            Some(PreviewKind::Html)
+        );
+        assert_eq!(
+            classify("docs/INDEX.HTM", Some(b"<p>hi</p>")),
+            Some(PreviewKind::Html)
+        );
+        assert_eq!(classify("docs/page.html", None), Some(PreviewKind::Html));
+        assert_eq!(classify("docs/page.html", Some(b"\0\0\0\0")), None);
+
+        assert_eq!(
+            classify("data/metrics.csv", Some(b"a,b\n1,2\n")),
+            Some(PreviewKind::Table(TableFormat::Csv))
+        );
+        assert_eq!(
+            classify("data/METRICS.TSV", Some(b"a\tb\n1\t2\n")),
+            Some(PreviewKind::Table(TableFormat::Tsv))
+        );
+        assert_eq!(
+            classify("data/big.csv", None),
+            Some(PreviewKind::Table(TableFormat::Csv))
+        );
+
+        assert!(!PreviewKind::Html.is_picture());
+        assert!(PreviewKind::Html.has_source_form());
+        assert_eq!(PreviewKind::Html.class(), PreviewClass::Html);
+        assert_eq!(PreviewKind::Html.label(), "HTML");
+
+        let csv_kind = PreviewKind::Table(TableFormat::Csv);
+        assert!(!csv_kind.is_picture());
+        assert!(csv_kind.has_source_form());
+        assert_eq!(csv_kind.class(), PreviewClass::Table);
+        assert_eq!(csv_kind.label(), "CSV");
+        assert_eq!(PreviewKind::Table(TableFormat::Tsv).label(), "TSV");
+
+        let html_ok = inspect_blob("index.html", Some(b"<h1>Hi</h1>"), 11, false).unwrap();
+        assert!(html_ok.is_available());
+        assert_eq!(html_ok.describe(), "HTML · 11 B");
+
+        let html_big = vec![b'a'; MAX_HTML_PREVIEW_BYTES + 1];
+        let html_capped =
+            inspect_blob("big.html", Some(&html_big), html_big.len() as u64, false).unwrap();
+        assert!(
+            html_capped
+                .unavailable
+                .unwrap()
+                .contains("limited to 1.0 MiB")
+        );
+
+        let csv_ok = inspect_blob("data.csv", Some(b"k,v\n1,2\n"), 8, false).unwrap();
+        assert!(csv_ok.is_available());
+        assert_eq!(csv_ok.describe(), "CSV · 8 B");
+
+        let csv_bad = inspect_blob("bad.csv", Some(b"k,v\n\"unclosed,2\n"), 15, false).unwrap();
+        assert!(!csv_bad.is_available());
+        assert!(
+            csv_bad
+                .unavailable
+                .unwrap()
+                .contains("unclosed quoted field")
+        );
+
+        let csv_big = vec![b'a'; MAX_TABLE_PREVIEW_BYTES + 1];
+        let csv_capped =
+            inspect_blob("big.csv", Some(&csv_big), csv_big.len() as u64, false).unwrap();
+        assert!(
+            csv_capped
+                .unavailable
+                .unwrap()
+                .contains("limited to 1.0 MiB")
         );
     }
 }

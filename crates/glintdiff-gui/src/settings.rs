@@ -362,7 +362,7 @@ const ANIMATION_ROWS: [(SettingId, &str); 6] = [
 ];
 
 /// Diff rows in display order, with their search text.
-const DIFF_ROWS: [(SettingId, &str); 8] = [
+const DIFF_ROWS: [(SettingId, &str); 10] = [
     (
         SettingId::ContextLines,
         "diff navigation default context lines hunk",
@@ -392,11 +392,19 @@ const DIFF_ROWS: [(SettingId, &str); 8] = [
         SettingId::Preview(PreviewClass::Markdown),
         "diff navigation preview markdown rendered readme docs",
     ),
+    (
+        SettingId::Preview(PreviewClass::Html),
+        "diff navigation preview html htm inert rendered document",
+    ),
+    (
+        SettingId::Preview(PreviewClass::Table),
+        "diff navigation preview csv tsv table spreadsheet delimited",
+    ),
 ];
 
 /// The switch of each preview default: its row index in [`DIFF_ROWS`], element key, title and
 /// description.
-const PREVIEW_ROWS: [(usize, PreviewClass, &str, &str, &str); 3] = [
+const PREVIEW_ROWS: [(usize, PreviewClass, &str, &str, &str); 5] = [
     (
         5,
         PreviewClass::Image,
@@ -417,6 +425,20 @@ const PREVIEW_ROWS: [(usize, PreviewClass, &str, &str, &str); 3] = [
         "settings-preview-markdown",
         "Open Markdown as a preview",
         "Show Markdown files rendered instead of as source (a diff always opens as text)",
+    ),
+    (
+        8,
+        PreviewClass::Html,
+        "settings-preview-html",
+        "Open HTML as a preview",
+        "Show HTML files as inert text documents with no fetches or scripts (a diff always opens as text)",
+    ),
+    (
+        9,
+        PreviewClass::Table,
+        "settings-preview-table",
+        "Open CSV and TSV as a preview",
+        "Show CSV and TSV files as tables instead of as source (a diff always opens as text)",
     ),
 ];
 

@@ -158,7 +158,7 @@ A submodule that was added, removed or moved to another commit is a row of the c
 
 ## Preview of images and Markdown
 
-A full-file view (the Source view, or a diff with full-file context) can switch between source and a rendered preview with `M`: Markdown with headings, lists, task lists, tables, quotes, alerts, links, highlighted code blocks, and (in the desktop app) Mermaid diagrams ([what is rendered](#what-markdown-is-rendered)), standalone `.mmd` / `.mermaid` files in the desktop app, and PNG, JPEG, GIF, WebP, BMP and ICO images as pictures. A changed image shows old and new side by side with the change in pixel size and byte size, and can be [compared in other ways](#comparing-a-changed-image). The desktop app draws images (and SVG) on a zoomable stage with a checkerboard behind transparency; the terminal draws them through the Kitty, iTerm2 or Sixel graphics protocol where it has one, and otherwise shows the format, pixel size and byte size. Previews never fetch from the network and never read outside the repository: a Markdown image is shown when its link names a file of the repository at the reviewed revision, and as its alt text otherwise. In the desktop app an image of the repository in a heading, a table cell, emphasis or a link (a row of badges) is drawn on the text's line, at the line's height; a linked one keeps its link, but pressing the picture does not follow it. Oversized and undecodable files keep the placeholder and say why.
+A full-file view (the Source view, or a diff with full-file context) can switch between source and a rendered preview with `M`: Markdown with headings, lists, task lists, tables, quotes, alerts, links, highlighted code blocks, and (in the desktop app) Mermaid diagrams ([what is rendered](#what-markdown-is-rendered)), standalone `.mmd` / `.mermaid` files in the desktop app, inert `.html` / `.htm` documents, `.csv` / `.tsv` tables, and PNG, JPEG, GIF, WebP, BMP and ICO images as pictures. A changed image shows old and new side by side with the change in pixel size and byte size, and can be [compared in other ways](#comparing-a-changed-image). The desktop app draws images (and SVG) on a zoomable stage with a checkerboard behind transparency; the terminal draws them through the Kitty, iTerm2 or Sixel graphics protocol where it has one, and otherwise shows the format, pixel size and byte size. Previews never fetch from the network and never read outside the repository: a Markdown image is shown when its link names a file of the repository at the reviewed revision, and as its alt text otherwise. In the desktop app an image of the repository in a heading, a table cell, emphasis or a link (a row of badges) is drawn on the text's line, at the line's height; a linked one keeps its link, but pressing the picture does not follow it. Oversized and undecodable files keep the placeholder and say why.
 
 ![GlintDiff desktop app showing a Markdown file as a rendered preview](../assets/screenshots/gui-preview-dark.png)
 
@@ -194,6 +194,24 @@ A description or a comment over 256 KiB is shown as plain text with a note, and 
 ### Front matter
 
 A Markdown file that opens with front matter (YAML between `---` lines or TOML between `+++` lines, as agent skills and static-site pages do) shows it in the preview as a block of keys and values above the document instead of a stray rule and heading. Lists and one level of nesting are structured; anything deeper or unreadable is shown as it is written, and web addresses in values are links.
+
+### Inert HTML preview
+
+`.html` and `.htm` files preview as inert documents in both apps (Source stays one `M` press away; changed files still open as a text diff first). Nothing is fetched and nothing runs:
+
+- Active, style, frame, metadata, form and media elements (`<script>`, `<style>`, `<iframe>`, `<link>`, `<meta>`, `<form>`, `<svg>`, `<audio>`, `<video>`, `<object>`, `<embed>`) are omitted whole.
+- Only structural and inline text elements (headings, paragraphs, lists, tables, quotes, code blocks, emphasis and links) produce formatting; unknown elements fall back to their plain text.
+- Every attribute is ignored except `href` on `<a>` (only `http(s)` URLs and relative repository paths are kept, following the same rule as Markdown links; `javascript:`, `vbscript:` and `data:` links render as plain text) and `alt` on `<img>` (rendered as `[image: alt]`; `src` is never read or loaded).
+- Files over 1 MiB stay in Source view; previews over 2,000 blocks, 512 KiB of emitted text, 5,000 table rows or 100 table columns show a notice saying what was cut.
+
+### CSV and TSV tables
+
+`.csv` and `.tsv` files preview as structured tables in both apps (delimiter chosen from the extension, Source one `M` press away).
+
+- Handles quoted fields, escaped quotes (`""`), embedded newlines (shown inline with `↵`), UTF-8 BOMs and ragged rows (padded to a uniform column count). Formulas (`=`, `+`, `-`, `@`) are never evaluated and always appear as literal text.
+- In the desktop app the table keeps a sticky header row, virtualizes rows for large files, and scrolls horizontally (`h` / `l` or `←` / `→` as well as pointer scroll).
+- In the terminal app the table keeps a pinned header row with aligned columns and horizontal scrolling (`h` / `l` or `←` / `→`).
+- Files over 1 MiB or files that fail to parse (for example an unclosed quoted field) stay in Source view with a sentence saying why. Tables over 10,000 data rows or 200 columns stop at the limit and say what was cut.
 
 ### Comparing a changed image
 
