@@ -31,7 +31,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::graphics::{self, CellSize, GraphicsProtocol, Placement, WindowGeometry};
 use crate::markdown_view::{MdLine, layout_markdown};
 use crate::state::{AppModel, DiffVisualRow, FocusPane, MainViewMode, Msg, Overlay};
-use crate::view::{border_track, render_scrollbar};
+use crate::view::{
+    border_track, bottom_border_track, render_horizontal_scrollbar, render_scrollbar,
+};
 
 /// What the focused file can be previewed as in the current view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1147,6 +1149,15 @@ fn render_table(
         table.row_count(),
         visible_rows.max(1),
         preview.scroll,
+    );
+    render_horizontal_scrollbar(
+        frame,
+        &t,
+        bottom_border_track(area, inner),
+        t.border_style(model.focus == FocusPane::Diff),
+        total_data_w,
+        data_viewport_w,
+        scroll_x,
     );
 }
 

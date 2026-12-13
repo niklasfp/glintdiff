@@ -22806,6 +22806,10 @@ gateway,us-east-1,acme/edge,healthy,14250,14.8,=SUM(E2:E3),\"Line 1\nLine 2\",al
     assert!(initial.contains("auth,api"), "{initial}");
     assert!(initial.contains("acme \"id\""), "{initial}");
     assert!(initial.contains("←/→ scroll"), "{initial}");
+    assert!(
+        initial.contains('━'),
+        "wide CSV should render a horizontal scrollbar along the bottom border:\n{initial}"
+    );
     assert!(!initial.contains("TAIL_VISIBLE_1"), "{initial}");
 
     // Horizontal scroll reveals rightmost columns and scrolls back cleanly.
@@ -22827,6 +22831,10 @@ gateway,us-east-1,acme/edge,healthy,14250,14.8,=SUM(E2:E3),\"Line 1\nLine 2\",al
     let tsv_frame = render_to_string(&mut model, 156, 36);
     assert!(tsv_frame.contains("[Preview · TSV]"), "{tsv_frame}");
     assert!(tsv_frame.contains("widget"), "{tsv_frame}");
+    assert!(
+        !tsv_frame.contains('━'),
+        "narrow TSV that fits horizontally should hide the horizontal scrollbar:\n{tsv_frame}"
+    );
 
     // Empty CSV shows an empty message.
     model.load_source_sync(&ws, "empty.csv", false).unwrap();

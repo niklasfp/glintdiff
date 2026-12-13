@@ -3941,6 +3941,51 @@ pub(crate) fn render_scrollbar(
     frame.render_stateful_widget(scrollbar, track, &mut state);
 }
 
+/// Bottom border row inside a pane's outer box, where a horizontal scrollbar track runs.
+pub(crate) fn bottom_border_track(area: Rect, inner: Rect) -> Rect {
+    if area.height == 0 || inner.width == 0 {
+        return Rect::default();
+    }
+    Rect {
+        x: inner.x,
+        y: area.y + area.height - 1,
+        width: inner.width,
+        height: 1,
+    }
+}
+
+/// Renders a horizontal scrollbar along `track` whenever `total > viewport`.
+pub(crate) fn render_horizontal_scrollbar(
+    frame: &mut Frame<'_>,
+    t: &TuiTheme,
+    track: Rect,
+    border: Style,
+    total: usize,
+    viewport: usize,
+    scroll: usize,
+) {
+    if total <= viewport || track.is_empty() {
+        return;
+    }
+    let max_scroll = total - viewport;
+    let mut state = ScrollbarState::new(max_scroll + 1)
+        .position(scroll.min(max_scroll))
+        .viewport_content_length(viewport);
+    let thumb_style = if t.no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(t.border_focus)
+    };
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::HorizontalBottom)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("─"))
+        .thumb_symbol("━")
+        .track_style(border)
+        .thumb_style(thumb_style);
+    frame.render_stateful_widget(scrollbar, track, &mut state);
+}
+
 /// What changed in a navigator row, after its name: the line counts of a file, the short
 /// ids of a submodule pointer (`abc1234..def5678`), or both for a file that shares its path
 /// with one. `room` is the width left for it: where both ids of a moved pointer do not fit,

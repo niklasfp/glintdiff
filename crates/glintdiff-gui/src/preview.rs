@@ -31,7 +31,7 @@ use rune::{
     ScrollSpec, TextStyle, Tx, Waker, col, el, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Kit, Markdown, MarkdownStyle, ScrollBar, Stage, StageZoom};
+use rune_kit::{Kit, Markdown, MarkdownStyle, ScrollBar, ScrollBarStyle, Stage, StageZoom};
 
 use crate::compare_ui::{self, CompareUi};
 use crate::front_matter_ui::{self, FrontMatterCard};
@@ -1571,7 +1571,8 @@ fn render_table(s: &AppState, format: TableFormat, theme: &GuiTheme, kit: &Kit) 
         .key("preview-table-page")
         .w(total_w + 32.0)
         .px(16.0)
-        .py(12.0)
+        .pt(12.0)
+        .pb(20.0)
         .selection_group(true)
         .child(table_frame);
 
@@ -1582,8 +1583,19 @@ fn render_table(s: &AppState, format: TableFormat, theme: &GuiTheme, kit: &Kit) 
         .min_h(0.0)
         .scroll_xy()
         .child(page);
+    let v_bar = ScrollBarStyle::from_kit(kit)
+        .thumb(theme.muted)
+        .thumb_hover(theme.ink_secondary);
+    let h_bar = ScrollBarStyle::from_kit(kit)
+        .horizontal()
+        .always_visible()
+        .track(theme.panel)
+        .track_border(1.0, theme.border_subtle)
+        .thumb(theme.muted)
+        .thumb_hover(theme.ink_secondary);
     body.child(
-        track_scroll(viewport, s, s.preview.preview_scroll.clone(), |_| {}).scroll_bars_xy(kit),
+        track_scroll(viewport, s, s.preview.preview_scroll.clone(), |_| {})
+            .scroll_bars_xy_styled(v_bar, h_bar),
     )
 }
 

@@ -32687,6 +32687,10 @@ fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_ca
     assert!(rt.find("preview-table-rows").is_some());
     assert!(rt.find(PREVIEW_SCROLL_KEY).is_some());
     assert!(
+        rt.find("scroll-bar-x").is_some(),
+        "wide CSV table should mount a horizontal scrollbar"
+    );
+    assert!(
         rt.overflow_warnings().is_empty(),
         "unexpected overflow warnings: {:?}",
         rt.overflow_warnings()
