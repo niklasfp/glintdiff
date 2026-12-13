@@ -40,6 +40,7 @@ pub mod start_ui;
 pub mod submodule_ui;
 pub mod symbols_ui;
 pub mod syntax;
+pub mod syntax_run;
 pub mod theme;
 pub mod thread_actions_ui;
 pub mod views;
@@ -600,8 +601,8 @@ pub struct AppState {
 
     pub selected_path: Option<String>,
     pub focused: Option<FocusedFileView>,
-    pub old_highlights: Vec<Vec<Highlight>>,
-    pub new_highlights: Vec<Vec<Highlight>>,
+    pub old_highlights: syntax::FileHighlights,
+    pub new_highlights: syntax::FileHighlights,
     pub old_identifiers: Vec<Vec<LineIdentifier>>,
     pub new_identifiers: Vec<Vec<LineIdentifier>>,
     /// Which workspace view is shown, and what each view remembers.
@@ -617,7 +618,9 @@ pub struct AppState {
     /// The commit whose version of the source is in the pane, when it is not the one the
     /// review shows (blame peeled back to a parent).
     pub source_rev: Option<String>,
-    pub source_highlights: Vec<Vec<Highlight>>,
+    pub source_highlights: syntax::FileHighlights,
+    /// Incremental background syntax highlighter state for the main pane.
+    pub(crate) syntax: syntax_run::SyntaxUi,
     /// Repo View's blame gutter: whether it shows, its lines and the run on its way.
     pub blame: blame_ui::BlameUi,
     /// Where the source file in the pane changed and where its new-side comments are, while
@@ -1046,8 +1049,8 @@ impl AppState {
             comment_bodies: Default::default(),
             selected_path: None,
             focused: None,
-            old_highlights: Vec::new(),
-            new_highlights: Vec::new(),
+            old_highlights: syntax::FileHighlights::default(),
+            new_highlights: syntax::FileHighlights::default(),
             old_identifiers: Vec::new(),
             new_identifiers: Vec::new(),
             main_view_mode: if opening_view == WorkspaceView::Repo {
@@ -1062,7 +1065,8 @@ impl AppState {
             source_view: None,
             source_rev: None,
             blame: blame_ui::BlameUi::default(),
-            source_highlights: Vec::new(),
+            source_highlights: syntax::FileHighlights::default(),
+            syntax: syntax_run::SyntaxUi::default(),
             source_gutter: None,
             file_info: Vec::new(),
             source_identifiers: Vec::new(),
@@ -1508,6 +1512,7 @@ impl AppState {
             ));
         }
         self.source_view = None;
+        self.clear_syntax();
         self.source_gutter = None;
         self.file_info.clear();
     }
@@ -6669,6 +6674,29 @@ pub const SCENES: &[SceneDef] = &[
             s.open_repo_file(&p, true);
         }
     }),
+    ("syntax-cap", |s| {
+        // A source file with a known language shown plain because it exceeds the 8 MiB
+        // syntax highlighting limit, with its status sentence in the pane and status bar.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        s.inspector_open = false;
+        let target = s
+            .repo_files
+            .iter()
+            .find(|p| p.ends_with(".rs"))
+            .or_else(|| s.repo_files.first())
+            .cloned();
+        if let Some(p) = target {
+            s.open_repo_file(&p, true);
+        }
+        s.clear_syntax();
+        s.syntax.cap_notice = Some(syntax::CAP_FALLBACK_SENTENCE.to_string());
+        s.status_message = Some(syntax::CAP_FALLBACK_SENTENCE.to_string());
+    }),
     ("comment-refused", |s| {
         // A file the review does not change, read in its Source view: a new comment is
         // refused and the status bar says why.
@@ -7102,7 +7130,6 @@ pub const SCENES: &[SceneDef] = &[
         s.focused = Some(sample.focused);
         s.set_external(sample.external);
         s.source_rev = None;
-        s.source_highlights = crate::syntax::highlight_document(&path, &new_text);
         s.source_view = Some(glintdiff_core::SourceFileView {
             path: path.clone(),
             blob: glintdiff_core::git::SourceFileBlob {
@@ -7119,6 +7146,8 @@ pub const SCENES: &[SceneDef] = &[
         });
         s.main_view_mode = MainViewMode::Source;
         s.main_file_changed();
+        s.start_syntax_for_source(false);
+        s.settle_syntax();
         s.open_find_in_file();
         s.find_input = TextEdit::new("saturating_mul");
         if let Some(find) = &mut s.find {
@@ -7779,6 +7808,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let held = s.pane_focus_held();
     // Answers of the worker: the change list, a file for the main pane, a definition.
     changed |= s.poll_worker();
+    // Incremental syntax highlight chunks from the dedicated background syntax thread.
+    changed |= s.poll_syntax();
     // A blame of the Source view read on a thread of its own.
     changed |= s.poll_blame();
     changed |= s.poll_fonts(tx);
@@ -7825,7 +7856,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         tx.focus_when_shown(key, false);
         changed = true;
     }
-    // A scroll can take the cursor or the rows in view out of the lines the gutter holds.
+    // A scroll or cursor jump can move the visible window for syntax highlighting and blame.
+    s.sync_syntax_viewport();
     s.blame_ensure_visible();
     // An answer can make the main pane another element (its first file arrived).
     s.keep_pane_focus(held, tx);

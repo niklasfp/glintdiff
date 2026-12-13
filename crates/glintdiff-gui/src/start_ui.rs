@@ -524,6 +524,7 @@ impl AppState {
         self.selected_path = None;
         self.focused = None;
         self.source_view = None;
+        self.clear_syntax();
         self.main_file_changed();
         self.status_message = None;
         self.no_repository = true;

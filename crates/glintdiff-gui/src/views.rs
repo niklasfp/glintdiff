@@ -1808,45 +1808,48 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         content = content.children(diff_rows_list(s, theme, kit, syn));
     }
 
-    let pane = col()
+    let mut pane = col()
         .key(MAIN_PANE_KEY)
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .fill(theme.bg)
-        .child(wrap_when_enlarged(file_header, theme))
-        .child(if s.preview.active {
-            crate::preview::render_body(s, theme, kit, syn)
-        } else {
-            let show_rail = s.overview_rail_enabled() && !s.diff_rows().is_empty();
-            let viewport = crate::preview::track_text_scroll(
-                col()
-                    .key("diff-scroll")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(content),
+        .child(wrap_when_enlarged(file_header, theme));
+    if !s.preview.active
+        && let Some(notice) = syntax_cap_notice_el(s, theme, kit)
+    {
+        pane = pane.child(notice);
+    }
+    let pane = pane.child(if s.preview.active {
+        crate::preview::render_body(s, theme, kit, syn)
+    } else {
+        let show_rail = s.overview_rail_enabled() && !s.diff_rows().is_empty();
+        let viewport = crate::preview::track_text_scroll(
+            col()
+                .key("diff-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(content),
+            s,
+        );
+        if show_rail {
+            let columns = match s.diff_layout {
+                DiffLayoutMode::Unified => code_wrap_columns(s, theme, (52.0, 9.0, 1.0), 1.0),
+                DiffLayoutMode::SideBySide => code_wrap_columns(s, theme, (35.0, 4.0, 1.0), 2.0),
+            };
+            crate::overview_rail_ui::with_overview_rail(
+                viewport.min_w(0.0).h_full(),
+                crate::preview::DIFF_SCROLL_KEY,
+                columns,
                 s,
-            );
-            if show_rail {
-                let columns = match s.diff_layout {
-                    DiffLayoutMode::Unified => code_wrap_columns(s, theme, (52.0, 9.0, 1.0), 1.0),
-                    DiffLayoutMode::SideBySide => {
-                        code_wrap_columns(s, theme, (35.0, 4.0, 1.0), 2.0)
-                    }
-                };
-                crate::overview_rail_ui::with_overview_rail(
-                    viewport.min_w(0.0).h_full(),
-                    crate::preview::DIFF_SCROLL_KEY,
-                    columns,
-                    s,
-                    theme,
-                    kit,
-                )
-            } else {
-                kit.scroll_bar(viewport.w_full())
-            }
-        });
+                theme,
+                kit,
+            )
+        } else {
+            kit.scroll_bar(viewport.w_full())
+        }
+    });
     pane_region(pane, FocusPane::Diff, "Diff", s, theme)
 }
 
@@ -2152,47 +2155,52 @@ fn render_source_pane(
         .min_w(0.0)
         .h_full()
         .fill(theme.bg)
-        .child(wrap_when_enlarged(header, theme))
-        .child(if s.preview.active {
-            crate::preview::render_body(s, theme, kit, syn)
-        } else {
-            let show_rail = s.overview_rail_enabled() && !s.source_lines().is_empty();
-            let viewport = crate::preview::track_text_scroll(
-                col()
-                    .key("source-scroll")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(content),
+        .child(wrap_when_enlarged(header, theme));
+    if !s.preview.active
+        && let Some(notice) = syntax_cap_notice_el(s, theme, kit)
+    {
+        pane = pane.child(notice);
+    }
+    pane = pane.child(if s.preview.active {
+        crate::preview::render_body(s, theme, kit, syn)
+    } else {
+        let show_rail = s.overview_rail_enabled() && !s.source_lines().is_empty();
+        let viewport = crate::preview::track_text_scroll(
+            col()
+                .key("source-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(content),
+            s,
+        );
+        if show_rail {
+            let columns = code_wrap_columns(
                 s,
+                theme,
+                (
+                    46.0 + if s.blame.shown {
+                        blame_column_width(s, theme)
+                    } else {
+                        0.0
+                    },
+                    5.0,
+                    0.0,
+                ),
+                1.0,
             );
-            if show_rail {
-                let columns = code_wrap_columns(
-                    s,
-                    theme,
-                    (
-                        46.0 + if s.blame.shown {
-                            blame_column_width(s, theme)
-                        } else {
-                            0.0
-                        },
-                        5.0,
-                        0.0,
-                    ),
-                    1.0,
-                );
-                crate::overview_rail_ui::with_overview_rail(
-                    viewport.min_w(0.0).h_full(),
-                    crate::preview::SOURCE_SCROLL_KEY,
-                    columns,
-                    s,
-                    theme,
-                    kit,
-                )
-            } else {
-                kit.scroll_bar(viewport.w_full())
-            }
-        });
+            crate::overview_rail_ui::with_overview_rail(
+                viewport.min_w(0.0).h_full(),
+                crate::preview::SOURCE_SCROLL_KEY,
+                columns,
+                s,
+                theme,
+                kit,
+            )
+        } else {
+            kit.scroll_bar(viewport.w_full())
+        }
+    });
     if let Some(strip) = blame_strip_el(s, theme, kit) {
         pane = pane.child(strip);
     }
@@ -2324,11 +2332,33 @@ fn diff_rows_list(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) 
 }
 
 /// The list of the main pane reports which of its rows are in view: a page of the cursor is
-/// that many rows.
+/// that many rows, and incremental syntax highlighting prioritizes the lines in view.
 fn main_rows_in_view(st: &mut AppState, in_view: std::ops::Range<usize>) -> bool {
     st.set_main_rows_in_view(in_view);
-    // Nothing the view draws depends on it.
+    st.sync_syntax_viewport();
+    // Nothing the view draws depends on the visible range until a chunk arrives.
     false
+}
+
+/// Subtle strip below the file header when syntax highlighting was skipped for a file larger
+/// than [`crate::syntax::MAX_HIGHLIGHT_BYTES`].
+fn syntax_cap_notice_el(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let notice = s.syntax_cap_notice()?;
+    Some(
+        row()
+            .key("syntax-cap-notice")
+            .w_full()
+            .px(12.0)
+            .py(4.0)
+            .fill(theme.panel)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+            .child(
+                text(notice.to_string())
+                    .truncate()
+                    .font(theme.small(kit))
+                    .color(theme.muted),
+            ),
+    )
 }
 
 /// How the cursor marks a line of the main pane.
@@ -2578,11 +2608,7 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
             path == &sv.path && *side == DiffSide::New && *line == line_no
         })
         || find_match == Some(true);
-    let hl = s
-        .source_highlights
-        .get(index)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let hl = s.source_highlights.line_highlights(index);
     let mut line_row = row()
         .key(source_line_element_key(line_no))
         .w_full()
@@ -2685,7 +2711,7 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
             col().grow(1.0).min_w(0.0).child(
                 diff_code_el_interactive(
                     line_text,
-                    hl,
+                    &hl,
                     &[],
                     source_line_identifiers(s, &sv.path, line_no),
                     DiffSide::New,
@@ -2993,11 +3019,11 @@ fn render_unified_line_row(
     // A context or added line is a line of the new file, a deleted one of the old file.
     let (hl, ids) = match side {
         DiffSide::New => (
-            of_line(&s.new_highlights, line.new_line),
+            s.new_highlights.line_highlights_1based(line.new_line),
             of_line(&s.new_identifiers, line.new_line),
         ),
         DiffSide::Old => (
-            of_line(&s.old_highlights, line.old_line),
+            s.old_highlights.line_highlights_1based(line.old_line),
             of_line(&s.old_identifiers, line.old_line),
         ),
     };
@@ -3059,7 +3085,7 @@ fn render_unified_line_row(
         col().grow(1.0).min_w(0.0).child(
             diff_code_el_interactive(
                 &line.content,
-                hl,
+                &hl,
                 &line.inline_spans,
                 ids,
                 side,
@@ -3154,12 +3180,12 @@ fn render_split_cell(
     let (ln, hl, ids) = match side {
         DiffSide::Old => (
             line.old_line,
-            of_line(&s.old_highlights, line.old_line),
+            s.old_highlights.line_highlights_1based(line.old_line),
             of_line(&s.old_identifiers, line.old_line),
         ),
         DiffSide::New => (
             line.new_line,
-            of_line(&s.new_highlights, line.new_line),
+            s.new_highlights.line_highlights_1based(line.new_line),
             of_line(&s.new_identifiers, line.new_line),
         ),
     };
@@ -3218,7 +3244,7 @@ fn render_split_cell(
             .child(other_side_unmarked(
                 diff_code_el_interactive(
                     &line.content,
-                    hl,
+                    &hl,
                     &line.inline_spans,
                     ids,
                     side,
