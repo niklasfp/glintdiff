@@ -32470,6 +32470,44 @@ fn difference_image_uses_gpu_only_pixels_and_recovers_on_reload() {
         "reload must refill the existing Pixels handle in place"
     );
 
+    // An eviction signaled while the Difference canvas is covered or hidden must NOT consume the
+    // reload latch; it defers until the canvas is visible again and then reloads cleanly.
+    for cover in ["start-page", "queue-page", "source-mode"] {
+        assert!(rt.state.preview.compare.trigger_difference_reload());
+        match cover {
+            "start-page" => rt.state.start_page_open = true,
+            "queue-page" => rt.state.queue.page.open = true,
+            "source-mode" => rt.state.main_view_mode = MainViewMode::Source,
+            _ => unreachable!(),
+        }
+        let mut tx = rune::Tx::default();
+        assert!(
+            !crate::poll_state(&mut rt.state, 0.15, &mut tx),
+            "covered ({cover}) must not start reload"
+        );
+        assert!(
+            !rt.state.preview.compare.is_comparing(),
+            "covered ({cover}) must keep reload deferred"
+        );
+        match cover {
+            "start-page" => rt.state.start_page_open = false,
+            "queue-page" => rt.state.queue.page.open = false,
+            "source-mode" => rt.state.main_view_mode = MainViewMode::Diff,
+            _ => unreachable!(),
+        }
+        let mut tx = rune::Tx::default();
+        assert!(
+            crate::poll_state(&mut rt.state, 0.16, &mut tx),
+            "returning from {cover} must consume the deferred reload"
+        );
+        assert!(
+            rt.state.preview.compare.is_comparing(),
+            "returning from {cover} must start recomputation"
+        );
+        settle_comparison(&mut rt);
+        assert!(!rt.state.preview.compare.is_comparing());
+    }
+
     // Leaving Difference mode while a reload is in flight discards it cleanly.
     assert!(rt.state.preview.compare.trigger_difference_reload());
     let mut tx = rune::Tx::default();

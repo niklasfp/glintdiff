@@ -460,11 +460,19 @@ impl AppState {
 
     /// Re-runs the off-thread difference computation if Rune evicted or invalidated the GPU-only
     /// difference texture (`Pixels::on_reload`). Returns whether a reload was started.
+    ///
+    /// Visibility is checked before consuming the reload latch so an eviction while the stage is
+    /// hidden or covered (Source view, Home, or the Review Queue page) is neither lost nor
+    /// eagerly recomputed until the Difference canvas is visible again.
     pub(crate) fn poll_comparison_reload(&mut self) -> bool {
-        if !self.preview.compare.take_reload_requested() {
+        if self.preview.compare.mode != CompareMode::Difference
+            || !self.comparison_showing()
+            || self.start_page_open
+            || self.queue.page.open
+        {
             return false;
         }
-        if self.preview.compare.mode != CompareMode::Difference || !self.comparison_showing() {
+        if !self.preview.compare.take_reload_requested() {
             return false;
         }
         let Some(Difference::Ready {
