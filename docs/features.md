@@ -88,7 +88,7 @@ The terminal colours 26 languages: Rust, TypeScript, TSX, JavaScript, Python, Go
 
 An overview rail beside the Diff and Source panes shows the shape of the file at a glance: added, deleted and changed hunks in the theme's diff colours (reviewed hunks dimmed), reviewer comments, GitHub review threads, and in-file find matches while the find bar is open. Marks are merged per pixel or terminal cell so rail cost stays bounded on long diffs.
 
-- **Desktop app:** a 12px rail at the right edge of the main pane replaces the resting scrollbar, draws foreground ticks in front of hunk bars with a translucent viewport band, jumps on press, scrolls smoothly while dragging, shows a hover tooltip (listing every mark merged into a pixel), and supports keyboard stepping with accessible announcements.
+- **Desktop app:** a 12px rail at the right edge of the main pane replaces the resting scrollbar, draws foreground ticks in front of hunk bars with a translucent viewport band, jumps on press (without stealing keyboard focus), scrolls smoothly while dragging, shows a hover tooltip (listing every mark merged into a pixel), and supports keyboard stepping via **Focus Overview Rail** in the command palette (`↑`/`↓`/`j`/`k`/`n`/`p`, `Home`/`End`, `Esc`) with accessible announcements.
 - **Terminal app:** a one-column rail on the far right of the diff and source panes beside the scroll thumb. Clicking a cell jumps to that place, and hovering or clicking a cell that holds multiple marks names the winning mark and the rest on the status line.
 - **Setting:** `[diff] overview_rail = true` (default on), toggled under **Settings → Diff → Overview rail** in both apps. Turning it off hides the rail and restores the plain scrollbar.
 

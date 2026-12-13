@@ -2,7 +2,7 @@
 //!
 //! Renders hunk bars (added, deleted, changed, and dimmed reviewed hunks), translucent viewport
 //! band, and foreground ticks (our comments, GitHub threads, and find matches while the find bar
-//! is open) using plain revision-stamped Rune vector shapes (`canvas_with_live`), with zero
+//! is open) using plain revision-stamped Rune vector shapes (`shape_with_live`), with zero
 //! per-row elements and zero textures.
 
 use std::cell::{Cell, RefCell};
@@ -11,11 +11,11 @@ use std::rc::Rc;
 
 use glintdiff_core::diff::DiffLineKind;
 use glintdiff_core::overview_rail::{
-    DESKTOP_RAIL_WIDTH, HunkMarkKind, OverviewBuckets, OverviewMarks, OverviewMarksBuilder,
-    TickKind, scroll_offset_for_rail_y, source_line_changes, viewport_band,
+    BucketWinner, DESKTOP_RAIL_WIDTH, HunkMarkKind, OverviewBuckets, OverviewMarks,
+    OverviewMarksBuilder, TickKind, scroll_offset_for_rail_y, source_line_changes, viewport_band,
 };
 use glintdiff_core::review_threads::{self, ThreadPlace};
-use glintdiff_core::store::{DerivedStatus, DiffSide};
+use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide};
 use rune::{
     Color, Cursor, Drag, El, Key, KeyEvent, LiveRegion, LiveRev, Phase, PointerEvent, ScrollPos,
     Tx, el, row, text,
@@ -24,7 +24,7 @@ use rune_kit::Kit;
 
 use crate::rows::{DiffRow, DiffRows, SourceLines, lines_at};
 use crate::theme::GuiTheme;
-use crate::{AppState, DiffLayoutMode, MainViewMode};
+use crate::{AppState, DiffLayoutMode, FocusPane, MainViewMode};
 
 /// Key of the interactive overview rail element.
 pub const OVERVIEW_RAIL_KEY: &str = "overview-rail";
@@ -54,6 +54,9 @@ struct OverviewInputsKey {
 pub struct RailHover {
     pub bucket: usize,
     pub y: f32,
+    /// When set by a headless scene, resolves `y` as `fraction * rail_height` so the tooltip
+    /// stays aligned to its mark at any window height.
+    pub y_fraction: Option<f32>,
     pub tooltip: String,
 }
 
@@ -237,6 +240,7 @@ impl OverviewRailUi {
                     bucket.tooltip().map(|tooltip| RailHover {
                         bucket: hit_idx,
                         y: hit_idx as f32 + 0.5,
+                        y_fraction: None,
                         tooltip,
                     })
                 })
@@ -276,11 +280,50 @@ impl OverviewRailUi {
         )
     }
 
-    /// Seeds a deterministic hover tooltip for headless scenes and visual snapshots.
-    pub fn set_hover_for_scene(&mut self, y: f32, tooltip: impl Into<String>) {
+    /// Returns the exact row index of a foreground tick (comment, GitHub thread, or find match)
+    /// at or near local `y` points so pressing a tick always lands that mark in view.
+    pub fn tick_jump_row_at(&self, local_y: f32, rail_height: f32) -> Option<usize> {
+        let height = if rail_height.is_finite() && rail_height > 0.0 {
+            rail_height
+        } else {
+            self.height.get()
+        };
+        if height <= 0.0 || !local_y.is_finite() {
+            return None;
+        }
+        let bucket_count = height.round().max(1.0) as usize;
+        let idx = (local_y.clamp(0.0, height - 1.0).floor() as usize).min(bucket_count - 1);
+        Self::with_buckets(
+            &self.marks,
+            &self.marks_version,
+            &self.buckets,
+            bucket_count,
+            |buckets| {
+                let (_, bucket) = buckets.hover_bucket(idx)?;
+                match bucket.winner()? {
+                    BucketWinner::Comment
+                    | BucketWinner::GitHubThread
+                    | BucketWinner::FindMatch => bucket.primary_row,
+                    BucketWinner::Hunk(_) => None,
+                }
+            },
+        )
+    }
+
+    /// Seeds a deterministic hover tooltip at `fraction` (`0.0..=1.0`) of the rail's height for
+    /// headless scenes and visual snapshots (`fallback_height` positions frame 1 before layout
+    /// reports the measured height).
+    pub fn set_hover_for_scene_fraction(
+        &mut self,
+        fraction: f32,
+        fallback_height: f32,
+        tooltip: impl Into<String>,
+    ) {
+        let frac = fraction.clamp(0.0, 1.0);
         self.hover = Some(RailHover {
-            bucket: y.max(0.0).floor() as usize,
-            y,
+            bucket: 0,
+            y: frac * fallback_height.max(1.0),
+            y_fraction: Some(frac),
             tooltip: tooltip.into(),
         });
     }
@@ -294,11 +337,6 @@ impl AppState {
         } else {
             self.app_config.diff.overview_rail
         }
-    }
-
-    /// Marks the overview rail as needing recomputation on the next view pass.
-    pub fn overview_rail_changed(&mut self) {
-        self.overview_rail.invalidate();
     }
 
     /// Ensures `self.overview_rail` holds up-to-date [`OverviewMarks`] for the current file,
@@ -339,7 +377,7 @@ impl AppState {
         self.overview_rail.marks_rev.bump();
     }
 
-    fn build_diff_overview_marks(&self, columns: usize) -> OverviewMarks {
+    pub(crate) fn build_diff_overview_marks(&self, columns: usize) -> OverviewMarks {
         let Some(focused) = &self.focused else {
             return OverviewMarks::default();
         };
@@ -351,27 +389,53 @@ impl AppState {
             return OverviewMarks::default();
         }
         let weighted = columns > 0;
-        let find_lines: HashSet<u32> = self
-            .find
-            .as_ref()
-            .map(|f| f.matches.iter().map(|m| m.line).collect())
-            .unwrap_or_default();
+        let card_cols = columns.max(40);
         let threads = self.pr_threads();
+
+        let comment_weight = |comment_idx: usize| -> usize {
+            if !weighted {
+                return 1;
+            }
+            let Some(c) = focused.comments.get(comment_idx) else {
+                return 3;
+            };
+            let folded = c.fold.collapsed == Some(true)
+                || (c.state != CommentState::Open && c.fold.collapsed != Some(false));
+            if folded {
+                2
+            } else {
+                3 + lines_at(c.body.len(), card_cols).min(8)
+                    + c.replies.len().min(4).saturating_mul(2)
+            }
+        };
+        let thread_weight = |thread_idx: usize| -> usize {
+            if !weighted {
+                return 1;
+            }
+            let Some(t) = threads.get(thread_idx) else {
+                return 3;
+            };
+            if t.is_resolved {
+                2
+            } else {
+                3 + t.comments.len().min(6).saturating_mul(2)
+            }
+        };
 
         let mut builder = OverviewMarksBuilder::with_capacity(rows.len(), weighted);
         for row in rows.rows() {
             match *row {
-                DiffRow::FileComment { .. } => {
-                    let idx = builder.push_row(1, None, None);
+                DiffRow::FileComment { comment, .. } => {
+                    let idx = builder.push_row(comment_weight(comment), None, None);
                     builder.push_tick(idx, TickKind::Comment, None);
                 }
-                DiffRow::FileThread { .. } => {
-                    let idx = builder.push_row(1, None, None);
+                DiffRow::FileThread { thread, .. } => {
+                    let idx = builder.push_row(thread_weight(thread), None, None);
                     builder.push_tick(idx, TickKind::GitHubThread, None);
                 }
                 DiffRow::LineComment { comment, .. } => {
                     let line = focused.comments.get(comment).and_then(|c| c.start_line);
-                    let idx = builder.push_row(1, None, line);
+                    let idx = builder.push_row(comment_weight(comment), None, line);
                     builder.push_tick(idx, TickKind::Comment, line);
                 }
                 DiffRow::LineThread { thread, .. } => {
@@ -384,7 +448,7 @@ impl AppState {
                                 .and_then(|t| t.line.or(t.original_line)),
                         })
                         .or_else(|| threads.get(thread).and_then(|t| t.line.or(t.original_line)));
-                    let idx = builder.push_row(1, None, line);
+                    let idx = builder.push_row(thread_weight(thread), None, line);
                     builder.push_tick(idx, TickKind::GitHubThread, line);
                 }
                 DiffRow::Line { hunk, line } => {
@@ -442,14 +506,12 @@ impl AppState {
                             (w, change, line_no)
                         }
                     };
-                    let idx = builder.push_row(weight, change, line_no);
-                    if let Some(n) = line_no
-                        && find_lines.contains(&n)
-                    {
-                        builder.push_tick(idx, TickKind::FindMatch, Some(n));
-                    }
+                    builder.push_row(weight, change, line_no);
                 }
-                DiffRow::Gap { .. } | DiffRow::HunkHeader { .. } => {
+                DiffRow::HunkHeader { .. } => {
+                    builder.push_row(if weighted { 2 } else { 1 }, None, None);
+                }
+                DiffRow::Gap { .. } => {
                     builder.push_row(1, None, None);
                 }
             }
@@ -457,7 +519,7 @@ impl AppState {
         builder.finish()
     }
 
-    fn build_source_overview_marks(&self, columns: usize) -> OverviewMarks {
+    pub(crate) fn build_source_overview_marks(&self, columns: usize) -> OverviewMarks {
         let Some(source) = &self.source_view else {
             return OverviewMarks::default();
         };
@@ -470,25 +532,38 @@ impl AppState {
         }
         let line_count = lines.len();
         let weighted = columns > 0;
-        let focused_match = self.focused.as_ref().filter(|f| f.stat.path == source.path);
-        let changes = source_line_changes(
-            focused_match.map(|f| (&f.diff, f.hunk_statuses.as_slice())),
-            self.source_gutter.as_ref(),
-            line_count,
-        );
+        // Only overlay the review's diff, comments, and PR threads when Source view shows the
+        // review's head revision — never when peeled back to an older commit or browsing a ref.
+        let matches_review_head = self.source_rev.is_none() && !self.is_read_only_browse();
+        let focused_match = if matches_review_head {
+            self.focused.as_ref().filter(|f| f.stat.path == source.path)
+        } else {
+            None
+        };
+        let changes = if matches_review_head {
+            source_line_changes(
+                focused_match.map(|f| (&f.diff, f.hunk_statuses.as_slice())),
+                self.source_gutter.as_ref(),
+                line_count,
+            )
+        } else {
+            Vec::new()
+        };
 
         let mut comment_lines: HashSet<u32> = HashSet::new();
-        for c in &source.comments {
-            if c.side == DiffSide::New
-                && let Some(n) = c.start_line
-            {
-                comment_lines.insert(n);
+        if matches_review_head {
+            for c in &source.comments {
+                if c.side == DiffSide::New
+                    && let Some(n) = c.start_line
+                {
+                    comment_lines.insert(n);
+                }
             }
-        }
-        if let Some(gutter) = &self.source_gutter {
-            for (i, line) in gutter.lines.iter().enumerate() {
-                if line.comments > 0 {
-                    comment_lines.insert((i + 1) as u32);
+            if let Some(gutter) = &self.source_gutter {
+                for (i, line) in gutter.lines.iter().enumerate() {
+                    if line.comments > 0 {
+                        comment_lines.insert((i + 1) as u32);
+                    }
                 }
             }
         }
@@ -545,22 +620,49 @@ impl AppState {
         builder.finish()
     }
 
-    /// Scrolls the main pane to `row_index` (used by keyboard stepping on the overview rail).
-    fn scroll_to_overview_row(&mut self, row_index: usize, scroll_key: &'static str, tx: &mut Tx) {
+    /// Scrolls the main pane to `row_index`. When `move_cursor` is `true` (keyboard stepping),
+    /// moves `active_diff_cursor` to the target line so hunk keys act on it; otherwise marks
+    /// the scroll as reader-driven so the off-screen cursor guard stays armed.
+    fn scroll_to_overview_row(
+        &mut self,
+        row_index: usize,
+        scroll_key: &'static str,
+        move_cursor: bool,
+        tx: &mut Tx,
+    ) {
         match self.main_view_mode {
             MainViewMode::Diff => {
                 let rows = self.diff_rows();
                 if let Some(focused) = &self.focused
                     && row_index < rows.len()
                 {
+                    if move_cursor {
+                        if let Some((side, line)) = rows.line_at(row_index, focused) {
+                            self.active_diff_cursor = Some((side, line, None));
+                            self.preview.clear_manual_scroll();
+                        } else {
+                            self.preview.mark_manual_scroll();
+                        }
+                    } else {
+                        self.preview.mark_manual_scroll();
+                    }
                     let key = self.main_row_key(&rows.key(row_index, focused));
                     tx.scroll_into_view_in(scroll_key, key);
                 }
             }
             MainViewMode::Source => {
-                let line = (row_index + 1) as u32;
-                let key = self.source_line_key(line);
-                tx.scroll_into_view_in(scroll_key, key);
+                let count = self.source_lines().len();
+                if row_index < count {
+                    let line = (row_index + 1) as u32;
+                    if move_cursor {
+                        self.active_diff_cursor = Some((DiffSide::New, line, None));
+                        self.preview.clear_manual_scroll();
+                    } else {
+                        self.preview.mark_manual_scroll();
+                    }
+                    let key = self.source_line_key(line);
+                    tx.scroll_into_view_in(scroll_key, key);
+                }
             }
         }
     }
@@ -747,14 +849,24 @@ pub(crate) fn with_overview_rail(
         .w(DESKTOP_RAIL_WIDTH)
         .h_full()
         .cursor(Cursor::Pointer)
-        .role("slider")
+        .role("group")
         .label(accessible_name)
         .description(description)
         .focusable(true)
+        .keyboard_focus_only()
         .wheel_scrolls(scroll_key)
         .on_layout_tx(|st: &mut AppState, rect, tx: &mut Tx| {
+            let prev = st.overview_rail.height();
             st.overview_rail.set_height(rect[3]);
-            tx.live_only();
+            let needs_tooltip_reposition = st
+                .overview_rail
+                .hover
+                .as_ref()
+                .is_some_and(|h| h.y_fraction.is_some())
+                && (st.overview_rail.height() - prev).abs() > 0.25;
+            if !needs_tooltip_reposition {
+                tx.live_only();
+            }
         })
         .on_drag(move |st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
             st.overview_rail.set_height(d.h);
@@ -762,8 +874,16 @@ pub(crate) fn with_overview_rail(
             match d.phase {
                 Phase::Down => {
                     st.overview_rail.drag_start_offset = pos.offset[1];
-                    let target_y = scroll_offset_for_rail_y(d.y, d.h, pos.max[1], pos.viewport[1]);
-                    tx.scroll_to_y(scroll_key, target_y);
+                    if let Some(row) = st.overview_rail.tick_jump_row_at(d.y, d.h) {
+                        st.scroll_to_overview_row(row, scroll_key, false, tx);
+                    } else {
+                        let target_y =
+                            scroll_offset_for_rail_y(d.y, d.h, pos.max[1], pos.viewport[1]);
+                        if (target_y - pos.offset[1]).abs() > 0.5 {
+                            st.preview.mark_manual_scroll();
+                            tx.scroll_to_y(scroll_key, target_y);
+                        }
+                    }
                     if let Some(tip) = st.overview_rail.tooltip_at(d.y, d.h) {
                         tx.announce(tip, LiveRegion::Polite);
                     }
@@ -771,11 +891,17 @@ pub(crate) fn with_overview_rail(
                 }
                 Phase::Move => {
                     let target_y = scroll_offset_for_rail_y(d.y, d.h, pos.max[1], pos.viewport[1]);
-                    tx.scroll_to_y(scroll_key, target_y);
+                    if (target_y - pos.offset[1]).abs() > 0.5 {
+                        st.preview.mark_manual_scroll();
+                        tx.scroll_to_y(scroll_key, target_y);
+                    }
                     tx.live_only();
                 }
                 Phase::Up => {
-                    if d.cancelled() {
+                    if d.cancelled()
+                        && (st.overview_rail.drag_start_offset - pos.offset[1]).abs() > 0.5
+                    {
+                        st.preview.mark_manual_scroll();
                         tx.scroll_to_y(scroll_key, st.overview_rail.drag_start_offset);
                     }
                     tx.live_only();
@@ -794,13 +920,21 @@ pub(crate) fn with_overview_rail(
         })
         .on_key(
             move |st: &mut AppState, e: &KeyEvent, tx: &mut Tx| -> bool {
+                if e.mods.ctrl || e.mods.cmd || e.mods.alt {
+                    return false;
+                }
                 let forward = match &e.key {
+                    Key::Escape => {
+                        st.focus_pane(FocusPane::Diff, tx);
+                        return true;
+                    }
                     Key::Down => Some(true),
                     Key::Up => Some(false),
                     Key::Text(t) if t == "j" || t == "n" => Some(true),
                     Key::Text(t) if t == "k" || t == "p" => Some(false),
                     Key::Home => {
                         st.overview_rail.keyboard_row = Some(0);
+                        st.preview.mark_manual_scroll();
                         tx.scroll_to_y(scroll_key, 0.0);
                         tx.announce("Top of file", LiveRegion::Polite);
                         return true;
@@ -808,6 +942,7 @@ pub(crate) fn with_overview_rail(
                     Key::End => {
                         let last = st.overview_rail.marks.borrow().total_rows.saturating_sub(1);
                         st.overview_rail.keyboard_row = Some(last);
+                        st.preview.mark_manual_scroll();
                         tx.scroll_to_bottom_instant(scroll_key);
                         tx.announce("Bottom of file", LiveRegion::Polite);
                         return true;
@@ -817,11 +952,15 @@ pub(crate) fn with_overview_rail(
                 let Some(forward) = forward else {
                     return false;
                 };
-                let current = st.overview_rail.keyboard_row.unwrap_or(0);
-                let step = st.overview_rail.marks.borrow().step_mark(current, forward);
+                let current = st.overview_rail.keyboard_row;
+                let step = st
+                    .overview_rail
+                    .marks
+                    .borrow()
+                    .step_mark_from(current, forward);
                 if let Some((target_row, announcement)) = step {
                     st.overview_rail.keyboard_row = Some(target_row);
-                    st.scroll_to_overview_row(target_row, scroll_key, tx);
+                    st.scroll_to_overview_row(target_row, scroll_key, true, tx);
                     tx.announce(announcement, LiveRegion::Polite);
                 } else {
                     tx.announce("No marks", LiveRegion::Polite);
@@ -856,8 +995,16 @@ pub(crate) fn with_overview_rail(
 /// Kept isolated so adopting `HoverCard::boundary(...)` / `PointerEdgePolicy::Flip` in a future
 /// Rune bump is a one-line swap here.
 fn render_rail_tooltip(hover: &RailHover, rail_height: f32, theme: &GuiTheme, kit: &Kit) -> El {
-    let max_y = (rail_height - TOOLTIP_ESTIMATED_HEIGHT - 4.0).max(4.0);
-    let top = (hover.y - TOOLTIP_ESTIMATED_HEIGHT * 0.5).clamp(4.0, max_y);
+    let resolved_y = match hover.y_fraction {
+        Some(fraction) if rail_height > 0.0 => fraction * rail_height,
+        _ => hover.y,
+    };
+    let top = if rail_height > 0.0 {
+        let max_y = (rail_height - TOOLTIP_ESTIMATED_HEIGHT - 4.0).max(4.0);
+        (resolved_y - TOOLTIP_ESTIMATED_HEIGHT * 0.5).clamp(4.0, max_y)
+    } else {
+        (resolved_y - TOOLTIP_ESTIMATED_HEIGHT * 0.5).max(4.0)
+    };
     el().key(OVERVIEW_RAIL_TOOLTIP_KEY)
         .pin(None, Some(top), Some(DESKTOP_RAIL_WIDTH + 6.0), None)
         .px(8.0)

@@ -1701,7 +1701,6 @@ impl AppState {
                 }
                 self.active_diff_cursor = self.diff_cursor_after_load(kept_cursor);
                 self.main_view_mode = MainViewMode::Diff;
-                self.close_find();
                 if self.nav_modifier_held {
                     self.ensure_focused_identifiers();
                 }

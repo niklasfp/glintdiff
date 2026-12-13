@@ -157,6 +157,7 @@ const SCENES: &[&str] = &[
     "find-in-file",
     "tree-filters",
     "overview-rail",
+    "overview-rail-source",
 ];
 
 /// The clock the blame scene's ages are read against, so a render does not change with the
@@ -1022,9 +1023,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "overview-rail" => {
-            // Multi-hunk diff showing every overview rail mark kind beside the blue scroll thumb:
-            // added, deleted (reviewed), changed (reviewed + unreviewed), comment, GitHub thread,
-            // and find matches.
+            // Multi-hunk diff showing overview rail marks beside the blue scroll thumb:
+            // added, deleted (reviewed), changed (reviewed + unreviewed), comment, and GitHub
+            // thread.
             let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
             let old_syn = glintdiff_core::ast::tokenize_lines(
                 &sample.focused.stat.path,
@@ -1040,11 +1041,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.all_comments = sample.focused.comments.clone();
             model.apply_loaded_file(sample.focused, old_syn, new_syn, false);
             model.set_external(sample.external);
-            // Include amber find ticks in the scene without covering the bottom status hints.
-            model.find = Some(sample.find);
-            model.overlay = glintdiff_tui::state::Overlay::FindInFile;
-            model.rebuild_overview_rail();
-            model.overlay = glintdiff_tui::state::Overlay::None;
             // Scroll to the middle hunk where our comment and GitHub thread sit.
             if let Some(at) = model.diff_rows.iter().position(|r| {
                 matches!(
@@ -1056,6 +1052,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model.diff_cursor = at;
                 model.diff_scroll = at.saturating_sub(4);
             }
+            model.status_message = None;
+        }
+        "overview-rail-source" => {
+            // Source view of the same file with the real in-file find bar open so amber find
+            // matches appear alongside diff hunks, reviewer comment, and GitHub thread marks.
+            let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+            let path = sample.focused.stat.path.clone();
+            let new_text = sample.focused.blobs.new_text.clone();
+            let comments = sample.focused.comments.clone();
+            let old_syn =
+                glintdiff_core::ast::tokenize_lines(&path, &sample.focused.blobs.old_text);
+            let new_syn = glintdiff_core::ast::tokenize_lines(&path, &new_text);
+            model.inspector_open = false;
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            model.all_comments = comments.clone();
+            model.apply_loaded_file(sample.focused, old_syn, new_syn.clone(), false);
+            model.set_external(sample.external);
+            model.apply_loaded_source(
+                glintdiff_core::SourceFileView {
+                    path: path.clone(),
+                    blob: glintdiff_core::git::SourceFileBlob {
+                        path,
+                        bytes: Some(new_text.as_bytes().to_vec()),
+                        size: new_text.len() as u64,
+                        text: new_text,
+                        is_binary: false,
+                        truncated: false,
+                    },
+                    symbols: Vec::new(),
+                    comments,
+                    preview: None,
+                },
+                new_syn,
+            );
+            let _ = update(&mut model, Msg::OpenFindInFile);
+            if let Some(find) = &mut model.find {
+                find.query.text = "saturating_mul".to_string();
+            }
+            model.recompute_find(true);
+            model.diff_cursor = sample.comment_line.saturating_sub(1) as usize;
+            model.diff_scroll = model.diff_cursor.saturating_sub(8);
             model.status_message = None;
         }
         "comments-markdown" => {

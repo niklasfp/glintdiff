@@ -2242,13 +2242,6 @@ const HUNK_CARD_RADIUS: f32 = 6.0;
 /// height rows are taken to have before they are laid out depends on it.
 const MONO_ADVANCE: f32 = 0.6;
 
-/// The height a row of code is taken to have until it has been laid out, measured and
-/// placed: the average over the rows of the file, from how long its lines are and how many
-/// characters fit the pane before a line wraps. `gutter` is what a row spends on padding,
-/// line numbers and sign, as `(points, small characters, code characters)`, and `sides` is
-/// how many columns of code share the pane.
-///
-/// Before the pane has been laid out its width is not known, and a row is one line.
 /// How many monospace characters fit on one line before wrapping, or `0` before layout has
 /// measured the viewport.
 fn code_wrap_columns(s: &AppState, theme: &GuiTheme, gutter: (f32, f32, f32), sides: f32) -> usize {
@@ -2264,6 +2257,13 @@ fn code_wrap_columns(s: &AppState, theme: &GuiTheme, gutter: (f32, f32, f32), si
     }
 }
 
+/// The height a row of code is taken to have until it has been laid out, measured and
+/// placed: the average over the rows of the file, from how long its lines are and how many
+/// characters fit the pane before a line wraps. `gutter` is what a row spends on padding,
+/// line numbers and sign, as `(points, small characters, code characters)`, and `sides` is
+/// how many columns of code share the pane.
+///
+/// Before the pane has been laid out its width is not known, and a row is one line.
 fn code_row_height(s: &AppState, theme: &GuiTheme, gutter: (f32, f32, f32), sides: f32) -> f32 {
     let fonts = &theme.fonts;
     let columns = code_wrap_columns(s, theme, gutter, sides);

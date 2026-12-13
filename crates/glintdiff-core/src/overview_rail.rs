@@ -335,9 +335,14 @@ impl OverviewMarks {
     }
 
     /// Steps to the next (`forward == true`) or previous (`forward == false`) mark from
-    /// `current_row`, returning `(target_row, announcement)` for keyboard accessibility.
+    /// `current_row` (`None` picks the first mark when stepping forward or the last when
+    /// stepping backward), returning `(target_row, announcement)` for keyboard accessibility.
     #[must_use]
-    pub fn step_mark(&self, current_row: usize, forward: bool) -> Option<(usize, String)> {
+    pub fn step_mark_from(
+        &self,
+        current_row: Option<usize>,
+        forward: bool,
+    ) -> Option<(usize, String)> {
         // Collect navigable targets in row order: ticks and hunk band starts.
         let mut stops: Vec<(usize, u8, String)> =
             Vec::with_capacity(self.ticks.len() + self.hunks.len());
@@ -361,19 +366,27 @@ impl OverviewMarks {
         stops.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         stops.dedup_by_key(|stop| stop.0);
 
-        let chosen = if forward {
-            stops
+        let chosen = match (current_row, forward) {
+            (None, true) => stops.first(),
+            (None, false) => stops.last(),
+            (Some(row), true) => stops
                 .iter()
-                .find(|stop| stop.0 > current_row)
-                .or_else(|| stops.first())
-        } else {
-            stops
+                .find(|stop| stop.0 > row)
+                .or_else(|| stops.first()),
+            (Some(row), false) => stops
                 .iter()
                 .rev()
-                .find(|stop| stop.0 < current_row)
-                .or_else(|| stops.last())
+                .find(|stop| stop.0 < row)
+                .or_else(|| stops.last()),
         }?;
         Some((chosen.0, chosen.2.clone()))
+    }
+
+    /// Steps to the next (`forward == true`) or previous (`forward == false`) mark from
+    /// `current_row`, returning `(target_row, announcement)` for keyboard accessibility.
+    #[must_use]
+    pub fn step_mark(&self, current_row: usize, forward: bool) -> Option<(usize, String)> {
+        self.step_mark_from(Some(current_row), forward)
     }
 }
 
@@ -434,11 +447,21 @@ impl OverviewMarksBuilder {
         match change {
             Some((kind, reviewed)) => match &mut self.open_band {
                 Some(band) if band.reviewed == reviewed && band.end == start => {
+                    let prev_kind = band.kind;
                     band.end = end;
-                    band.kind = band.kind.merge(kind);
+                    band.kind = prev_kind.merge(kind);
+                    // Keep line ranges on one side: prefer new-side lines whenever a changed
+                    // band includes added/changed rows instead of mixing old and new numbers.
                     if let Some(l) = line {
-                        band.first_line = Some(band.first_line.map_or(l, |prev| prev.min(l)));
-                        band.last_line = Some(band.last_line.map_or(l, |prev| prev.max(l)));
+                        if prev_kind == HunkMarkKind::Deleted && kind != HunkMarkKind::Deleted {
+                            band.first_line = Some(l);
+                            band.last_line = Some(l);
+                        } else if !(prev_kind != HunkMarkKind::Deleted
+                            && kind == HunkMarkKind::Deleted)
+                        {
+                            band.first_line = Some(band.first_line.map_or(l, |prev| prev.min(l)));
+                            band.last_line = Some(band.last_line.map_or(l, |prev| prev.max(l)));
+                        }
                     }
                 }
                 _ => {
@@ -1108,9 +1131,8 @@ fn hunk_phrase(count: u32, hunk: Option<BucketHunk>) -> String {
 }
 
 /// Deterministic multi-hunk sample diff shared by both apps' `overview-rail` headless scenes.
+#[doc(hidden)]
 pub mod sample {
-    use chrono::Utc;
-
     use crate::FocusedFileView;
     use crate::comment_labels::SystemLabel;
     use crate::diff::{DiffOptions, compute_file_diff};
@@ -1402,7 +1424,7 @@ pub mod sample {
                 state: "open".to_string(),
                 base_ref: "main".to_string(),
                 head_ref: "feat/proration".to_string(),
-                fetched_at: Utc::now(),
+                fetched_at: at,
                 threads: vec![PrReviewThread {
                     id: "PRRT_sample_overview_1".to_string(),
                     path: path.clone(),
@@ -1683,5 +1705,19 @@ mod tests {
         let bot = buckets.jump_row(29, &marks);
         assert!(top < mid && mid < bot, "top={top} mid={mid} bot={bot}");
         assert!(bot > 100, "expected bottom click near end, got {bot}");
+    }
+
+    #[test]
+    fn changed_hunk_band_keeps_new_side_lines_without_mixing_old_lines() {
+        let mut b = OverviewMarksBuilder::with_capacity(6, false);
+        b.push_row(1, Some((HunkMarkKind::Deleted, false)), Some(10));
+        b.push_row(1, Some((HunkMarkKind::Deleted, false)), Some(11));
+        b.push_row(1, Some((HunkMarkKind::Added, false)), Some(50));
+        b.push_row(1, Some((HunkMarkKind::Added, false)), Some(51));
+        let marks = b.finish();
+        assert_eq!(marks.hunks.len(), 1);
+        assert_eq!(marks.hunks[0].kind, HunkMarkKind::Changed);
+        assert_eq!(marks.hunks[0].first_line, Some(50));
+        assert_eq!(marks.hunks[0].last_line, Some(51));
     }
 }

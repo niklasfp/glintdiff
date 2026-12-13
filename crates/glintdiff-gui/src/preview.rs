@@ -197,6 +197,9 @@ pub struct PreviewUi {
     preview_scroll: Rc<Cell<ScrollPos>>,
     /// Whether the reader's hand was what last moved the diff or source view.
     text_moved_by_hand: Rc<Cell<bool>>,
+    /// Set right before a user-driven rail scroll (`tx.scroll_to_y` / `scroll_into_view_in`) so
+    /// Rune's `ScrollSource::Programmatic` callback keeps `text_moved_by_hand` armed.
+    manual_programmatic_scroll: Rc<Cell<bool>>,
     /// A viewport to scroll to a fraction of its height once it has been laid out.
     pending_scroll: Option<(&'static str, f32)>,
 }
@@ -223,6 +226,7 @@ impl PreviewUi {
             text_scroll: Rc::default(),
             preview_scroll: Rc::default(),
             text_moved_by_hand: Rc::default(),
+            manual_programmatic_scroll: Rc::default(),
             pending_scroll: None,
         }
     }
@@ -234,9 +238,21 @@ impl PreviewUi {
     }
 
     /// Whether the diff or source view was last moved by the reader (wheel, scroll bar,
-    /// drag) and not by a key, a click or a jump that showed a line.
+    /// overview rail, drag) and not by a key, a click or a jump that showed a line.
     pub(crate) fn text_moved_by_hand(&self) -> bool {
         self.text_moved_by_hand.get()
+    }
+
+    /// Marks the next programmatic scroll on the main pane as reader-driven (e.g. an overview
+    /// rail jump or drag) so the off-screen cursor guard stays armed.
+    pub(crate) fn mark_manual_scroll(&self) {
+        self.manual_programmatic_scroll.set(true);
+        self.text_moved_by_hand.set(true);
+    }
+
+    /// Clears any pending reader-driven scroll flag before a cursor-following scroll.
+    pub(crate) fn clear_manual_scroll(&self) {
+        self.manual_programmatic_scroll.set(false);
     }
 
     /// How wide the diff or source view is, as its viewport last reported: 0 before it has
@@ -1107,14 +1123,24 @@ pub fn placeholder_notes(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
 /// the other view at the same place.
 pub fn track_text_scroll(viewport: El, s: &AppState) -> El {
     let by_hand = s.preview.text_moved_by_hand.clone();
+    let manual_prog = s.preview.manual_programmatic_scroll.clone();
     let notify_rail = s.overview_rail.scroll_notifier();
     track_scroll(viewport, s, s.preview.text_scroll.clone(), move |pos| {
         notify_rail(pos);
         match pos.source {
             // A report of a layout, not of a move.
             ScrollSource::None => {}
-            ScrollSource::Programmatic => by_hand.set(false),
-            _ => by_hand.set(true),
+            ScrollSource::Programmatic => {
+                if manual_prog.replace(false) {
+                    by_hand.set(true);
+                } else {
+                    by_hand.set(false);
+                }
+            }
+            _ => {
+                manual_prog.set(false);
+                by_hand.set(true);
+            }
         }
     })
 }

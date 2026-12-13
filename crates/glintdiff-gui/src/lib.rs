@@ -432,6 +432,8 @@ pub enum PaletteAction {
     ViewBranchCommits,
     /// Leave Browse-at-Ref and show the working tree again.
     ReturnToWorkingTree,
+    /// Move keyboard focus to the diff/source overview rail (`↑`/`↓`/`j`/`k`/`n`/`p` step marks, `Esc` returns).
+    FocusOverviewRail,
 }
 
 /// The commands Repo View's palette lists first, in its own group.
@@ -1600,6 +1602,22 @@ impl AppState {
         self.nav_open = true;
         self.focus = FocusPane::Files;
         self.pending_focus = Some(TREE_FILTER_INPUT_KEY);
+    }
+
+    /// Moves keyboard focus to the diff or source overview rail so arrow / `j`/`k`/`n`/`p` keys
+    /// step through marks and announce them. `Esc` returns focus to the main pane.
+    pub fn focus_overview_rail(&mut self) {
+        if !self.overview_rail_enabled() {
+            self.status_message = Some("Overview rail is disabled in Settings.".to_string());
+            return;
+        }
+        if self.preview.active || self.main_pane_is_empty() {
+            self.status_message =
+                Some("Open a diff or source file to use the overview rail.".to_string());
+            return;
+        }
+        self.focus = FocusPane::Diff;
+        self.pending_focus = Some(crate::overview_rail_ui::OVERVIEW_RAIL_KEY);
     }
 
     /// Shows the whole repository tree again.
@@ -3750,6 +3768,13 @@ impl AppState {
                 ),
                 ("Reload Repository", Some("r"), PaletteAction::Reload),
             ]);
+            if self.overview_rail_enabled() && !self.preview.active {
+                commands.push((
+                    "Focus Overview Rail",
+                    None,
+                    PaletteAction::FocusOverviewRail,
+                ));
+            }
         }
         commands.push((
             "Open Pull Request… (number or URL, no checkout)",
@@ -4029,6 +4054,7 @@ impl AppState {
             PaletteAction::CycleFileLanguage => self.cycle_tree_language(),
             PaletteAction::ToggleGeneratedFiles => self.toggle_hide_generated(),
             PaletteAction::ClearFileFilters => self.clear_tree_filters(),
+            PaletteAction::FocusOverviewRail => self.focus_overview_rail(),
         }
     }
 
@@ -7027,39 +7053,80 @@ pub const SCENES: &[SceneDef] = &[
         s.about_open = false;
         s.peek_snippet = None;
         s.def_picker = None;
+        s.find = None;
         s.focus = FocusPane::Diff;
         s.selected_path = Some(path.clone());
         s.all_comments = sample.focused.comments.clone();
         s.focused = Some(sample.focused);
         s.set_external(sample.external);
-        s.find = Some(sample.find);
         s.main_file_changed();
         s.pending_scroll_top = false;
         // Scroll slightly past the comment & GitHub thread cards so both cards sit cleanly in view
         // while the viewport band frames their ticks on the rail.
         s.pending_scroll_key = Some(s.diff_line_key(DiffSide::New, sample.comment_line + 20));
-        // Compute exact rail Y for the hovered comment tick at the 820px scene height.
-        let approx_rail_h = 720.0_f32;
-        s.overview_rail.set_height(approx_rail_h);
-        let theme = crate::theme::GuiTheme::dark();
-        s.ensure_overview_rail(0, &theme);
-        let marks = s.overview_rail.marks_snapshot();
-        let hover_y = marks
+        // Resolve the comment tick's rail fraction directly from the weighted marks (theme-free).
+        let marks = s.build_diff_overview_marks(120);
+        let hover_fraction = marks
             .ticks
             .iter()
             .find(|t| t.kind == glintdiff_core::overview_rail::TickKind::Comment)
-            .map(|t| {
-                let frac = t.pos as f32 / marks.total_units.max(1) as f32;
-                (frac * approx_rail_h).clamp(16.0, approx_rail_h - 32.0)
-            })
-            .unwrap_or(approx_rail_h * 0.5);
-        s.overview_rail.set_hover_for_scene(
-            hover_y,
+            .map(|t| t.pos as f32 / marks.total_units.max(1) as f32)
+            .unwrap_or(0.5);
+        s.overview_rail.set_hover_for_scene_fraction(
+            hover_fraction,
+            716.0,
             format!(
                 "Comment, line {}",
                 glintdiff_core::overview_rail::format_line(sample.comment_line)
             ),
         );
+        s.status_message = None;
+    }),
+    ("overview-rail-source", |s| {
+        let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+        let path = sample.focused.stat.path.clone();
+        let new_text = sample.focused.blobs.new_text.clone();
+        let comments = sample.focused.comments.clone();
+        s.inspector_open = false;
+        s.nav_open = false;
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.peek_snippet = None;
+        s.def_picker = None;
+        s.focus = FocusPane::Diff;
+        s.selected_path = Some(path.clone());
+        s.all_comments = comments.clone();
+        s.focused = Some(sample.focused);
+        s.set_external(sample.external);
+        s.source_rev = None;
+        s.source_highlights = crate::syntax::highlight_document(&path, &new_text);
+        s.source_view = Some(glintdiff_core::SourceFileView {
+            path: path.clone(),
+            blob: glintdiff_core::git::SourceFileBlob {
+                path,
+                bytes: Some(new_text.as_bytes().to_vec()),
+                size: new_text.len() as u64,
+                text: new_text,
+                is_binary: false,
+                truncated: false,
+            },
+            symbols: Vec::new(),
+            comments,
+            preview: None,
+        });
+        s.main_view_mode = MainViewMode::Source;
+        s.main_file_changed();
+        s.open_find_in_file();
+        s.find_input = TextEdit::new("saturating_mul");
+        if let Some(find) = &mut s.find {
+            find.query.text = "saturating_mul".to_string();
+        }
+        s.recompute_find();
+        s.pending_scroll_top = false;
+        s.pending_scroll_key = Some(s.source_line_key(sample.comment_line + 15));
         s.status_message = None;
     }),
     ("repo-tree-filters", |s| {

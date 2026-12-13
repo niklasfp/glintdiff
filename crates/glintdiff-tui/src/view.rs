@@ -751,10 +751,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
 fn show_overview_rail(model: &AppModel, area: Rect) -> bool {
     model.config.diff.overview_rail
         && !(model.view() == WorkspaceView::Repo && model.history.inspector.is_some())
-        && !model.loading_file
         && !model.preview.active
-        && !model.diff_rows.is_empty()
-        && !model.overview_marks.is_empty()
         && area.width >= 6
 }
 

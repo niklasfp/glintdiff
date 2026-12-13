@@ -22478,7 +22478,6 @@ fn overview_rail_shows_marks_beside_scroll_thumb_and_setting_off_removes_it() {
         }),
         ..Default::default()
     };
-    model.set_external(ext);
     if let Some(focused) = &model.focused.clone() {
         ws.mark_hunk_status(
             &focused.stat,
@@ -22491,6 +22490,7 @@ fn overview_rail_shows_marks_beside_scroll_thumb_and_setting_off_removes_it() {
     }
     model.reload_seq += 1;
     apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+    model.set_external(ext);
 
     let (w, h) = (156u16, 36u16);
     let buf = draw(&mut model, w, h);
@@ -22501,14 +22501,20 @@ fn overview_rail_shows_marks_beside_scroll_thumb_and_setting_off_removes_it() {
         "blue scroll thumb stays to the left of the rail"
     );
 
-    // Inspect rail column for hunk + comment + thread marks.
+    // Inspect rail column for hunk + comment + GitHub thread marks.
     let mut saw_comment = false;
+    let mut saw_thread = false;
     let mut saw_hunk = false;
+    let mut comment_y = None;
     let t = &model.tui_theme;
     for y in 2..(h - 2) {
         let cell = &buf[(rail_col, y)];
         if cell.fg == t.overview_comment && cell.symbol() == "▐" {
             saw_comment = true;
+            comment_y = Some(y);
+        }
+        if cell.fg == t.overview_thread && cell.symbol() == "▐" {
+            saw_thread = true;
         }
         if matches!(cell.symbol(), "▐" | "▌")
             && (cell.fg == t.overview_add
@@ -22520,7 +22526,53 @@ fn overview_rail_shows_marks_beside_scroll_thumb_and_setting_off_removes_it() {
         }
     }
     assert!(saw_comment, "expected purple comment mark on overview rail");
+    assert!(
+        saw_thread,
+        "expected blue GitHub thread mark on overview rail"
+    );
     assert!(saw_hunk, "expected hunk mark on overview rail");
+
+    // Hovering over the comment mark reports the multi-mark status line AND preserves any prior
+    // error/status message when the pointer leaves the rail.
+    let comment_row_y = comment_y.expect("comment rail row");
+    model.status_message = Some("Sync failed: network unreachable".to_string());
+    let rail_height = usize::from(h - 4);
+    model.overview_rail_hover(Some((usize::from(comment_row_y - 2), rail_height)));
+    let hover_status = model.status_message.clone().unwrap_or_default();
+    assert!(
+        hover_status.contains("Comment") && hover_status.contains('+'),
+        "expected multi-mark status line naming winner + rest, got: {hover_status:?}"
+    );
+    model.overview_rail_hover(None);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Sync failed: network unreachable"),
+        "leaving overview rail hover must restore the previous status message"
+    );
+
+    // NO_COLOR renders readable ASCII mark glyphs on the overview rail.
+    let prev_no_color = model.tui_theme.no_color;
+    model.tui_theme.no_color = true;
+    let buf_nc = draw(&mut model, w, h);
+    let nc_glyphs: Vec<String> = (2..(h - 2))
+        .map(|y| buf_nc[(rail_col, y)].symbol().to_string())
+        .collect();
+    assert!(
+        nc_glyphs.iter().any(|g| g == "C"),
+        "NO_COLOR rail should render 'C' for comment: {nc_glyphs:?}"
+    );
+    assert!(
+        nc_glyphs.iter().any(|g| g == "T"),
+        "NO_COLOR rail should render 'T' for GitHub thread: {nc_glyphs:?}"
+    );
+    assert!(
+        nc_glyphs
+            .iter()
+            .any(|g| matches!(g.as_str(), "+" | "-" | "~")),
+        "NO_COLOR rail should render hunk glyphs: {nc_glyphs:?}"
+    );
+    model.tui_theme.no_color = prev_no_color;
+    let _ = draw(&mut model, w, h);
 
     // Clicking top, middle, and bottom of the rail jumps the diff view.
     let rail_top = 2u16;
@@ -22614,4 +22666,16 @@ fn overview_rail_in_source_view_shows_find_matches_only_while_find_is_open() {
     let _ = update(&mut model, Msg::OverlayCancel);
     let buf_closed = draw(&mut model, w, h);
     assert!(!has_find_mark(&buf_closed));
+
+    // Viewing an older revision (`source_rev = Some(...)`) drops head diff marks.
+    assert!(
+        !model.overview_marks.hunks.is_empty(),
+        "head Source view should carry diff hunk marks"
+    );
+    model.source_rev = Some("deadbeef".to_string());
+    model.rebuild_overview_rail();
+    assert!(
+        model.overview_marks.hunks.is_empty(),
+        "historical source_rev must not overlay head diff hunk marks"
+    );
 }

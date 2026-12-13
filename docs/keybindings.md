@@ -115,7 +115,9 @@ Every click does what a key does, and the keys work as before:
 - A click on a file in the navigator selects it and shows its diff; a click on a group or
   directory opens or closes it, as `Enter` does.
 - A click on a line of the diff or the Source view puts the cursor there; a click on a row of
-  hidden lines shows 20 more, as `Enter` does.
+  hidden lines shows 20 more, as `Enter` does. A click on the 1-column overview rail on the far
+  right of the diff or Source pane jumps to that place (snapping to the mark in that cell), and
+  resting the pointer on a cell with marks names the winning mark and the rest on the status line.
 - A click on a row of the side panel (a symbol, a comment, a row of `PR & Jira`, a draft or
   citation of `AI`) puts its cursor there; a click on the selected row of the pane that has the
   keyboard is `Enter` on it. A click on the filter row of the `AST` tab is `/`, and a click on
@@ -210,6 +212,11 @@ the keyboard:
 - `⌘O` (macOS) / `Ctrl+Shift+O` (Linux and Windows, or `⌘⇧O`), `⌘K` / `Ctrl+K` (command palette),
   `⌘,` / `Ctrl+,` (Settings, where `⌘F` / `Ctrl+F` goes to its search field), `⌘F` / `Ctrl+F` (find in the file the Source view shows; with the bar open and its field blurred it asks for the field back), `⇧⌘F` / `Ctrl+Shift+F` (search the repository), `⌘+` / `⌘-` / `⌘0`
   (code font size), `+` (or `=`) / `-` / `0` / `1` while an image preview shows, and `+` (or `=`) / `-` / `0` while the pointer is on a Mermaid diagram card or that diagram has focus.
+- **Overview rail:** open **Focus Overview Rail** from the command palette (`⌘K` / `Ctrl+K`) to
+  step through marks by keyboard (`↓` / `↑`, `j` / `k`, `n` / `p` step marks with accessible
+  announcements, `Home` / `End` jump to the top or bottom of the file, and `Esc` returns keyboard
+  focus to the main pane). Pressing a tick or bar on the rail jumps without moving keyboard focus
+  away from the main pane, and dragging moves the viewport continuously.
 - `Esc` takes down the preview card the pointer opened over an issue or pull request link
   before it does anything else.
 - `I`, `<` and `>` while the preview of a changed image shows, from any pane. Everywhere else

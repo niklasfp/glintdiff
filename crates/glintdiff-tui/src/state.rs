@@ -930,6 +930,8 @@ pub struct AppModel {
     /// Cell of the overview rail currently hovered by the pointer, if any.
     pub overview_hover_cell: Option<usize>,
     overview_hover_status: Option<String>,
+    /// Prior `status_message` saved while hovering over the overview rail so errors survive.
+    overview_hover_saved_status: Option<Option<String>>,
     pub diff_cursor: usize,
     pub diff_scroll: usize,
     /// Rows of the main pane's list that fit in the last frame (fewer under soft wrap).
@@ -1685,6 +1687,7 @@ impl AppModel {
             overview_buckets_cache: RefCell::new((u64::MAX, 0, OverviewBuckets::default())),
             overview_hover_cell: None,
             overview_hover_status: None,
+            overview_hover_saved_status: None,
             diff_cursor: 0,
             diff_scroll: 0,
             loading_file: false,
@@ -3148,18 +3151,9 @@ impl AppModel {
     }
 
     /// Recomputes [`Self::overview_marks`] from the current main-pane rows, review statuses,
-    /// comments, GitHub threads, and (while the find bar is open) in-file find matches.
+    /// comments, GitHub threads, and (while the find bar is open in Source view) in-file find
+    /// matches.
     pub fn rebuild_overview_rail(&mut self) {
-        let find_open = self.overlay == Overlay::FindInFile;
-        let find_lines: HashSet<u32> = if find_open {
-            self.find
-                .as_ref()
-                .map(|f| f.matches.iter().map(|m| m.line).collect())
-                .unwrap_or_default()
-        } else {
-            HashSet::new()
-        };
-
         let mut builder = OverviewMarksBuilder::with_capacity(self.diff_rows.len(), false);
         match self.main_view_mode {
             MainViewMode::Diff => {
@@ -3181,12 +3175,7 @@ impl AppModel {
                                 DiffLineKind::Context => None,
                             };
                             let line_no = line.new_line.or(line.old_line);
-                            let idx = builder.push_row(1, change, line_no);
-                            if let Some(n) = line_no
-                                && find_lines.contains(&n)
-                            {
-                                builder.push_tick(idx, TickKind::FindMatch, Some(n));
-                            }
+                            builder.push_row(1, change, line_no);
                         }
                         DiffVisualRow::SplitRow { hunk_index, row } => {
                             let reviewed = hunk_statuses
@@ -3211,12 +3200,7 @@ impl AppModel {
                                 .as_ref()
                                 .and_then(|l| l.new_line)
                                 .or_else(|| row.left.as_ref().and_then(|l| l.old_line));
-                            let idx = builder.push_row(1, change, line_no);
-                            if let Some(n) = line_no
-                                && find_lines.contains(&n)
-                            {
-                                builder.push_tick(idx, TickKind::FindMatch, Some(n));
-                            }
+                            builder.push_row(1, change, line_no);
                         }
                         DiffVisualRow::InlineComment { comment } => {
                             let idx = builder.push_row(1, None, comment.start_line);
@@ -3236,6 +3220,15 @@ impl AppModel {
                 }
             }
             MainViewMode::Source => {
+                let find_open = self.overlay == Overlay::FindInFile;
+                let find_lines: HashSet<u32> = if find_open {
+                    self.find
+                        .as_ref()
+                        .map(|f| f.matches.iter().map(|m| m.line).collect())
+                        .unwrap_or_default()
+                } else {
+                    HashSet::new()
+                };
                 let source_path = self.source_view.as_ref().map(|sv| sv.path.as_str());
                 let line_count = self
                     .diff_rows
@@ -3246,29 +3239,41 @@ impl AppModel {
                     })
                     .max()
                     .unwrap_or(0);
-                let focused_match = self
-                    .focused
-                    .as_ref()
-                    .filter(|f| source_path.is_some_and(|path| path == f.stat.path));
-                let changes = source_line_changes(
-                    focused_match.map(|f| (&f.diff, f.hunk_statuses.as_slice())),
-                    self.source_gutter.as_ref(),
-                    line_count,
-                );
+                // Only overlay the review's diff, comments, and PR threads when Source view shows
+                // the review's head revision — never on a blame parent or browsed ref.
+                let matches_review_head = self.source_rev.is_none() && !self.is_read_only_browse();
+                let focused_match = if matches_review_head {
+                    self.focused
+                        .as_ref()
+                        .filter(|f| source_path.is_some_and(|path| path == f.stat.path))
+                } else {
+                    None
+                };
+                let changes = if matches_review_head {
+                    source_line_changes(
+                        focused_match.map(|f| (&f.diff, f.hunk_statuses.as_slice())),
+                        self.source_gutter.as_ref(),
+                        line_count,
+                    )
+                } else {
+                    Vec::new()
+                };
                 let mut comment_lines: HashSet<u32> = HashSet::new();
-                if let Some(sv) = &self.source_view {
-                    for c in &sv.comments {
-                        if c.side == DiffSide::New
-                            && let Some(n) = c.start_line
-                        {
-                            comment_lines.insert(n);
+                if matches_review_head {
+                    if let Some(sv) = &self.source_view {
+                        for c in &sv.comments {
+                            if c.side == DiffSide::New
+                                && let Some(n) = c.start_line
+                            {
+                                comment_lines.insert(n);
+                            }
                         }
                     }
-                }
-                if let Some(gutter) = &self.source_gutter {
-                    for (i, line) in gutter.lines.iter().enumerate() {
-                        if line.comments > 0 {
-                            comment_lines.insert((i + 1) as u32);
+                    if let Some(gutter) = &self.source_gutter {
+                        for (i, line) in gutter.lines.iter().enumerate() {
+                            if line.comments > 0 {
+                                comment_lines.insert((i + 1) as u32);
+                            }
                         }
                     }
                 }
@@ -3356,12 +3361,26 @@ impl AppModel {
             .min(max_scroll);
         self.overview_hover_status = None;
         if let Some(msg) = status {
+            self.overview_hover_saved_status = None;
             self.status_message = Some(msg);
+        } else if let Some(saved) = self.overview_hover_saved_status.take() {
+            self.status_message = saved;
         }
     }
 
-    /// Updates status-line feedback while the pointer moves over or leaves the overview rail.
+    /// Updates status-line feedback while the pointer moves over or leaves the overview rail,
+    /// preserving any prior status or error message when hover ends.
     pub fn overview_rail_hover(&mut self, cell: Option<(usize, usize)>) {
+        let restore_saved = |this: &mut Self| {
+            if this.overview_hover_status.is_some() {
+                if this.status_message == this.overview_hover_status {
+                    this.status_message = this.overview_hover_saved_status.take().flatten();
+                } else {
+                    this.overview_hover_saved_status = None;
+                }
+                this.overview_hover_status = None;
+            }
+        };
         match cell {
             Some((bucket_idx, height)) => {
                 self.overview_hover_cell = Some(bucket_idx);
@@ -3370,23 +3389,20 @@ impl AppModel {
                     .get(bucket_idx)
                     .and_then(|b| b.terminal_status());
                 if let Some(msg) = status {
+                    if self.overview_hover_status.is_none()
+                        || self.status_message != self.overview_hover_status
+                    {
+                        self.overview_hover_saved_status = Some(self.status_message.clone());
+                    }
                     self.overview_hover_status = Some(msg.clone());
                     self.status_message = Some(msg);
-                } else if self.overview_hover_status.is_some()
-                    && self.status_message == self.overview_hover_status
-                {
-                    self.status_message = None;
-                    self.overview_hover_status = None;
+                } else {
+                    restore_saved(self);
                 }
             }
             None => {
                 self.overview_hover_cell = None;
-                if self.overview_hover_status.is_some()
-                    && self.status_message == self.overview_hover_status
-                {
-                    self.status_message = None;
-                }
-                self.overview_hover_status = None;
+                restore_saved(self);
             }
         }
     }

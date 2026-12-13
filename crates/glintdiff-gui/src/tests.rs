@@ -31293,7 +31293,29 @@ fn overview_rail_press_drag_hover_cover_top_middle_and_bottom() {
         "sample diff should overflow the viewport (max={max_scroll})"
     );
 
-    // Press at bottom -> jumps near bottom.
+    // Press at bottom -> jumps near bottom WITHOUT stealing focus from the diff pane, and
+    // keeps the off-screen cursor guard armed so `x` refuses to mark an off-screen hunk.
+    let focused_key = |rt: &Runtime<AppState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+    };
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    settle_frames(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some(MAIN_PANE_KEY));
+    // Place cursor on hunk 0 at the top of the file.
+    rt.update(|s, _| {
+        let rows = s.diff_rows();
+        if let Some(focused) = &s.focused
+            && let Some(first) = rows.first_line_of_hunk(0)
+            && let Some((side, line)) = rows.line_at(first, focused)
+        {
+            s.active_diff_cursor = Some((side, line, None));
+        }
+    });
+    settle_frames(&mut rt);
+
     rt.pointer_down(cx, bot_y);
     rt.pointer_up(cx, bot_y);
     settle_frames(&mut rt);
@@ -31301,6 +31323,28 @@ fn overview_rail_press_drag_hover_cover_top_middle_and_bottom() {
     assert!(
         bot_offset > max_scroll * 0.75,
         "bottom press should jump near end: offset={bot_offset}, max={max_scroll}"
+    );
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(MAIN_PANE_KEY),
+        "clicking the overview rail must not steal keyboard focus from the main pane"
+    );
+    assert!(
+        rt.state.preview.text_moved_by_hand(),
+        "a rail jump must keep the manual-scroll cursor guard armed"
+    );
+    // Pressing `x` while hunk 0's cursor is off-screen must trigger the guard, not mark hunk 0.
+    window_key(&mut rt, Key::Text("x".into()), plain());
+    settle_frames(&mut rt);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some("The cursor line was out of view. Press the key again."),
+        "x after a rail jump away from the cursor must fire the off-screen guard"
+    );
+    assert_eq!(
+        rt.state.focused.as_ref().unwrap().hunk_statuses[0],
+        glintdiff_core::store::DerivedStatus::Unreviewed,
+        "off-screen hunk 0 must remain unreviewed on the guarded press"
     );
 
     // Press at middle -> jumps near middle.
@@ -31367,12 +31411,24 @@ fn overview_rail_press_drag_hover_cover_top_middle_and_bottom() {
         rail
     );
     let expected_line = glintdiff_core::overview_rail::format_line(comment_line);
+    let label = tip.label.as_deref().unwrap_or("");
     assert!(
-        tip.label
-            .as_deref()
-            .is_some_and(|l| l.contains("Comment") || l.contains(&expected_line)),
-        "unexpected tooltip label: {:?}",
-        tip.label
+        label.to_ascii_lowercase().contains("comment") && label.contains(&expected_line),
+        "tooltip must name comment and line {expected_line}, got: {label:?}"
+    );
+
+    // Pressing directly on the comment tick brings that comment row into view.
+    rt.pointer_down(cx, top_y);
+    rt.pointer_up(cx, top_y);
+    settle_frames(&mut rt);
+    rt.pointer_down(cx, tick_y);
+    rt.pointer_up(cx, tick_y);
+    settle_frames(&mut rt);
+    let in_view = rt.state.main_rows_in_view();
+    assert!(
+        in_view.contains(&comment_tick.target_row),
+        "pressing the comment tick must land row {} in view (in_view={in_view:?})",
+        comment_tick.target_row
     );
 
     // Moving pointer away clears the tooltip.
@@ -31435,6 +31491,61 @@ fn overview_rail_updates_on_review_state_comments_threads_and_find_in_source() {
             .any(|t| t.kind == TickKind::FindMatch),
         "expected FindMatch ticks while find bar is open"
     );
+
+    // Viewing an older revision (`source_rev = Some(...)`) drops review diff/comment marks while
+    // keeping find matches for the displayed text.
+    let sample_rev = glintdiff_core::overview_rail::sample::overview_rail_scene();
+    rt.update(move |s, _| {
+        let path = sample_rev.focused.stat.path.clone();
+        let text = sample_rev.focused.blobs.new_text.clone();
+        let comments = sample_rev.focused.comments.clone();
+        s.selected_path = Some(path.clone());
+        s.focused = Some(sample_rev.focused);
+        s.source_view = Some(glintdiff_core::SourceFileView {
+            path: path.clone(),
+            blob: glintdiff_core::git::SourceFileBlob {
+                path,
+                bytes: Some(text.as_bytes().to_vec()),
+                size: text.len() as u64,
+                text,
+                is_binary: false,
+                truncated: false,
+            },
+            symbols: Vec::new(),
+            comments,
+            preview: None,
+        });
+        s.source_rev = None;
+        s.main_file_changed();
+    });
+    settle_frames(&mut rt);
+    assert!(
+        !rt.state.overview_rail.marks_snapshot().hunks.is_empty(),
+        "head Source view should show diff hunk marks"
+    );
+    rt.update(|s, _| {
+        s.source_rev = Some("deadbeef".to_string());
+        s.main_rows_changed();
+    });
+    settle_frames(&mut rt);
+    assert!(
+        rt.state.overview_rail.marks_snapshot().hunks.is_empty(),
+        "historical source_rev must not overlay head diff hunk marks"
+    );
+    assert!(
+        !rt.state
+            .overview_rail
+            .marks_snapshot()
+            .ticks
+            .iter()
+            .any(|t| t.kind == TickKind::Comment),
+        "historical source_rev must not overlay head review comments"
+    );
+    rt.update(|s, _| {
+        s.source_rev = None;
+        s.main_rows_changed();
+    });
+    settle_frames(&mut rt);
 
     // Closing find removes all FindMatch ticks.
     rt.update(|s, _| s.close_find());
@@ -31507,14 +31618,60 @@ fn overview_rail_accessibility_keyboard_and_setting_off() {
     let mut rt = window_runtime(state);
     settle_frames(&mut rt);
 
-    // Focus the rail and step marks via keyboard -> emits accessible announcements.
-    rt.update(|_, tx| tx.focus(OVERVIEW_RAIL_KEY, true));
+    let focused_key = |rt: &Runtime<AppState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+    };
+
+    // Focus the overview rail via the documented Command Palette action.
+    rt.update(|s, tx| {
+        s.execute_palette_action(crate::PaletteAction::FocusOverviewRail);
+        if let Some(key) = s.pending_focus.take() {
+            tx.focus_when_shown(key, false);
+        }
+    });
     settle_frames(&mut rt);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(OVERVIEW_RAIL_KEY),
+        "Focus Overview Rail command must focus the rail"
+    );
+
+    // Step marks via keyboard -> moves keyboard_row and emits a real screen-reader announcement.
     window_key(&mut rt, Key::Down, plain());
     settle_frames(&mut rt);
     assert!(
         rt.state.overview_rail.keyboard_row.is_some(),
         "Down key on focused overview rail should step to a mark"
+    );
+    let tree = format!("{:?}", rt.accessibility_tree());
+    assert!(
+        tree.contains("Added hunk") || tree.contains("Changed hunk") || tree.contains("Comment"),
+        "expected screen-reader announcement in accessibility tree, got: {tree}"
+    );
+
+    // Modified shortcuts like Cmd+K must bubble out of the focused rail to open the palette.
+    window_key(&mut rt, Key::Text("k".into()), cmd());
+    settle_frames(&mut rt);
+    assert!(
+        rt.state.palette_open,
+        "Cmd+K while overview rail is focused must still open the command palette"
+    );
+    window_key(&mut rt, Key::Escape, plain());
+    settle_frames(&mut rt);
+    assert!(!rt.state.palette_open);
+
+    // Pressing Esc on the focused overview rail returns keyboard focus to the main pane.
+    rt.update(|_, tx| tx.focus(OVERVIEW_RAIL_KEY, true));
+    settle_frames(&mut rt);
+    window_key(&mut rt, Key::Escape, plain());
+    settle_frames(&mut rt);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some(MAIN_PANE_KEY),
+        "Esc on focused overview rail must return focus to the main pane"
     );
 
     // Turning `[diff] overview_rail = false` hides the rail completely.
