@@ -3976,11 +3976,18 @@ pub(crate) fn render_horizontal_scrollbar(
     } else {
         Style::default().fg(t.border_focus)
     };
+    // Keep the track length stable as the available directions change.
     let scrollbar = Scrollbar::new(ScrollbarOrientation::HorizontalBottom)
-        .begin_symbol(None)
-        .end_symbol(None)
+        .begin_symbol(Some(if scroll > 0 { "◀" } else { "─" }))
+        .end_symbol(Some(if scroll < max_scroll { "▶" } else { "─" }))
+        .begin_style(if scroll > 0 { thumb_style } else { border })
+        .end_style(if scroll < max_scroll {
+            thumb_style
+        } else {
+            border
+        })
         .track_symbol(Some("─"))
-        .thumb_symbol("━")
+        .thumb_symbol("▄")
         .track_style(border)
         .thumb_style(thumb_style);
     frame.render_stateful_widget(scrollbar, track, &mut state);

@@ -22807,10 +22807,14 @@ gateway,us-east-1,acme/edge,healthy,14250,14.8,=SUM(E2:E3),\"Line 1\nLine 2\",al
     assert!(initial.contains("acme \"id\""), "{initial}");
     assert!(initial.contains("←/→ scroll"), "{initial}");
     assert!(
-        initial.contains('━'),
+        initial.contains("▄▄") && initial.contains('▶') && !initial.contains('◀'),
         "wide CSV should render a horizontal scrollbar along the bottom border:\n{initial}"
     );
     assert!(!initial.contains("TAIL_VISIBLE_1"), "{initial}");
+
+    let _ = update(&mut model, Msg::MoveRight);
+    let middle = render_to_string(&mut model, 156, 36);
+    assert!(middle.contains('◀') && middle.contains('▶'), "{middle}");
 
     // Horizontal scroll reveals rightmost columns and scrolls back cleanly.
     for _ in 0..20 {
@@ -22818,6 +22822,10 @@ gateway,us-east-1,acme/edge,healthy,14250,14.8,=SUM(E2:E3),\"Line 1\nLine 2\",al
     }
     assert!(model.preview.table_scroll_x > 0);
     let scrolled = render_to_string(&mut model, 156, 36);
+    assert!(
+        scrolled.contains('◀') && !scrolled.contains('▶'),
+        "{scrolled}"
+    );
     assert!(scrolled.contains("TAIL_VISIBLE_1"), "{scrolled}");
 
     for _ in 0..20 {
@@ -22832,7 +22840,7 @@ gateway,us-east-1,acme/edge,healthy,14250,14.8,=SUM(E2:E3),\"Line 1\nLine 2\",al
     assert!(tsv_frame.contains("[Preview · TSV]"), "{tsv_frame}");
     assert!(tsv_frame.contains("widget"), "{tsv_frame}");
     assert!(
-        !tsv_frame.contains('━'),
+        !tsv_frame.contains(['◀', '▶']) && !tsv_frame.contains("▄▄"),
         "narrow TSV that fits horizontally should hide the horizontal scrollbar:\n{tsv_frame}"
     );
 
