@@ -166,8 +166,7 @@ pub struct PreviewUi {
     pub active: bool,
 
     waker: Option<Waker>,
-    /// Shared with the thread that compares two pictures, which hands its result to it.
-    cache: Option<Arc<ImageCache>>,
+    cache: Option<ImageCache>,
     pub old: Option<Picture>,
     pub new: Option<Picture>,
     pub old_zoom: StageZoom,
@@ -278,22 +277,16 @@ impl PreviewUi {
 
     /// Hands over the waker decoder threads use to ask for a frame when an image is ready.
     pub fn set_waker(&mut self, waker: Waker) {
-        self.waker = Some(waker);
+        self.waker = Some(waker.clone());
         // A cache made before the window existed cannot wake it.
         self.cache = None;
+        self.compare.set_waker(Some(waker));
     }
 
     fn cache(&mut self) -> &ImageCache {
         let waker = self.waker.clone();
-        self.cache.get_or_insert_with(|| {
-            Arc::new(ImageCache::new(waker.unwrap_or_else(|| Arc::new(|| {}))))
-        })
-    }
-
-    /// The image cache, for a thread that makes an image of its own.
-    pub(crate) fn shared_cache(&mut self) -> Arc<ImageCache> {
-        self.cache();
-        self.cache.clone().expect("the cache was just made")
+        self.cache
+            .get_or_insert_with(|| ImageCache::new(waker.unwrap_or_else(|| Arc::new(|| {}))))
     }
 
     /// The waker a background thread asks for a frame with, once the window has handed it over.
@@ -306,14 +299,13 @@ impl PreviewUi {
             .iter()
             .chain(self.new.iter())
             .map(|p| &p.image)
-            .chain(self.compare.image())
             .chain(self.markdown.iter().flat_map(|m| m.images.values()))
     }
 
     /// Whether an image finished decoding since the last call, so the view shows it.
     pub fn poll(&mut self) -> bool {
         // A comparison of two pictures answers from its own thread.
-        let compared = self.compare.poll();
+        let compared = self.compare.poll(self.waker.clone());
         let ready = self.images().filter(|i| i.is_ready()).count();
         let changed = ready != self.ready_seen;
         self.ready_seen = ready;
@@ -323,9 +315,17 @@ impl PreviewUi {
     /// Blocks until every image of the preview is decoded. For headless frames and tests,
     /// where no window is there to be woken.
     pub fn wait_for_images(&mut self) {
-        self.compare.wait();
+        self.compare.wait(self.waker.clone());
         for image in self.images() {
-            let _ = image.wait();
+            if image.wait().is_ok() {
+                // Without a live GPU uploader, `Image::wait` can return as soon as the decode
+                // slot is set and just before the worker flips `is_ready()`. Yield until that
+                // flag lands so headless frames and tests never observe a half-published image.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !image.is_ready() && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            }
         }
         self.ready_seen = self.images().filter(|i| i.is_ready()).count();
     }

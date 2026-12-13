@@ -9,7 +9,6 @@ use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
 use glintdiff_core::comment_labels::display_name;
 use glintdiff_core::config::SecretStatus;
 use glintdiff_core::store::DiffSide;
-use glintdiff_core::workspace_view::WorkspaceView;
 use rune::{Cursor, El, Tx, col, el, row, text};
 use rune_kit::{Kit, SegmentedControl, Switch, TextInput};
 
@@ -30,7 +29,7 @@ pub const ASSISTANT_SEARCH_TERMS: &str = "assistant ai review llm backend claude
 
 /// The most segments a choice has room for beside its title. One with more gets a line of its
 /// own.
-const MAX_SEGMENTS_BESIDE_TITLE: usize = 6;
+const MAX_SEGMENTS_BESIDE_TITLE: usize = 4;
 
 fn pill_button<F>(
     key: String,
@@ -68,6 +67,7 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             text(glintdiff_core::refs::BROWSE_AI_NOTE)
                 .key("assistant-browse-note")
                 .w_full()
+                .wrap()
                 .font(theme.small(kit))
                 .color(theme.warn),
         );
@@ -83,15 +83,11 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         stack = stack.child(note);
     }
 
-    // Quick actions of this view and mode for what is currently focused, two per row so they
-    // fit a narrow drawer. Repo View's labels are longer: a line takes as many as fit.
-    let repo = s.view() == WorkspaceView::Repo;
+    // Quick actions of this view and mode for what is currently focused, grouped two per row and
+    // wrapped when a narrow drawer has no room for both on one line.
     let mut actions = col().key("assistant-quick-actions").w_full().gap(6.0);
     for pair in s.quick_actions().chunks(2) {
-        let mut line = row().w_full().gap(6.0);
-        if repo {
-            line = line.flex_wrap();
-        }
+        let mut line = row().w_full().gap(6.0).flex_wrap();
         for &action in pair {
             let available = enabled && !chat.busy && action.prompt(&ctx).is_some();
             line = line.child(pill_button(
