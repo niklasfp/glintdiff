@@ -32687,7 +32687,7 @@ fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_ca
     assert!(rt.find("preview-table-rows").is_some());
     assert!(rt.find(PREVIEW_SCROLL_KEY).is_some());
     assert!(
-        rt.find("scroll-bar-x").is_some(),
+        element_rect(&rt, "scroll-bar-x")[2] > 0.0,
         "wide CSV table should mount a horizontal scrollbar"
     );
     assert!(
@@ -32758,6 +32758,12 @@ fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_ca
     rt.update(|s, _| s.open_repo_file("items.tsv", true));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.preview.active);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_rect(&rt, "scroll-bar-x")[2],
+        0.0,
+        "a fitting table hides the horizontal track"
+    );
     let tsv = rt.state.preview.table_preview().expect("TSV parsed");
     assert_eq!(tsv.format, glintdiff_core::preview::TableFormat::Tsv);
     assert_eq!(tsv.row_count(), 2);

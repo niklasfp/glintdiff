@@ -378,7 +378,7 @@ fn scan_table(source: &str, format: TableFormat, collect: bool) -> Result<TableP
 }
 
 /// Formats a raw cell value for single-line table display: embedded newlines become ` ↵ ` and
-/// control characters become spaces. Never evaluates formulas.
+/// tabs become spaces. Other control characters are removed. Never evaluates formulas.
 pub fn display_cell(raw: &str) -> Cow<'_, str> {
     if !raw.chars().any(char::is_control) {
         return Cow::Borrowed(raw);

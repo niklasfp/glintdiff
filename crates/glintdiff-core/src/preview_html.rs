@@ -111,7 +111,7 @@ pub const DROPPED_ELEMENTS: &[&str] = &[
 /// open container so hostile nesting cannot exhaust memory or the stack.
 pub const MAX_HTML_DEPTH: usize = 24;
 
-/// Most blocks emitted by an HTML preview.
+/// Most content blocks, excluding the lists and quotes wrapping them.
 pub const MAX_HTML_BLOCKS: usize = 2_000;
 
 /// Most data rows kept per HTML table.
@@ -120,8 +120,11 @@ pub const MAX_HTML_TABLE_ROWS: usize = 5_000;
 /// Most columns kept per HTML table.
 pub const MAX_HTML_TABLE_COLS: usize = 100;
 
-/// Most emitted text bytes accumulated for one HTML preview.
+/// Budget for text and encoded link destinations in one HTML preview.
 pub const MAX_HTML_TEXT_BYTES: usize = 512 * 1024;
+
+/// Maximum raw destination size before a link becomes plain text.
+const MAX_HTML_HREF_BYTES: usize = 4096;
 
 /// Most characters kept from an `<img>`'s `alt` attribute.
 const MAX_IMG_ALT_CHARS: usize = 160;
@@ -205,6 +208,7 @@ pub fn parse_html(source: &str) -> HtmlPreview {
 
     let mut parser = HtmlBuilder::new();
     parser.parse(&clean);
+    let doc = parser.finish();
     let truncated_notice = build_truncation_notice(
         truncated_bytes,
         parser.truncated_blocks,
@@ -212,7 +216,6 @@ pub fn parse_html(source: &str) -> HtmlPreview {
         parser.truncated_table_rows,
         parser.truncated_table_cols,
     );
-    let doc = parser.finish();
     let markdown = lower_doc_to_markdown(&doc);
     HtmlPreview {
         doc,
@@ -240,7 +243,7 @@ fn build_truncation_notice(
     }
     if text {
         parts.push(format!(
-            "first {} of text",
+            "first {} of text and link destinations",
             format_byte_size(MAX_HTML_TEXT_BYTES as u64)
         ));
     }
@@ -274,6 +277,7 @@ enum Container {
         items: Vec<MdListItem>,
     },
     ListItem {
+        term_depth: Option<usize>,
         blocks: Vec<MdBlock>,
     },
     Table {
@@ -329,7 +333,6 @@ struct HtmlBuilder {
     inline: Vec<InlineEntry>,
     block_count: usize,
     text_bytes: usize,
-    finishing: bool,
     truncated_blocks: bool,
     truncated_text: bool,
     truncated_table_rows: bool,
@@ -343,7 +346,6 @@ impl HtmlBuilder {
             inline: Vec::new(),
             block_count: 0,
             text_bytes: 0,
-            finishing: false,
             truncated_blocks: false,
             truncated_text: false,
             truncated_table_rows: false,
@@ -398,7 +400,10 @@ impl HtmlBuilder {
             }
 
             // CDATA: `<![CDATA[...]]>` -> emit inner text when not in dropped container.
-            if html[i..].len() >= 9 && html[i..i + 9].eq_ignore_ascii_case("<![CDATA[") {
+            if bytes
+                .get(i..i + 9)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case(b"<![CDATA["))
+            {
                 let body_start = i + 9;
                 let (body_end, next) = match html[body_start..].find("]]>") {
                     Some(end) => (body_start + end, body_start + end + 3),
@@ -474,6 +479,12 @@ impl HtmlBuilder {
 
             // Paired dropped containers (`head`, `form`, `svg`, `video`, ...): track nesting.
             if !drop_stack.is_empty() {
+                // Optional end tags inside a select must not consume nesting slots.
+                if matches!(name.as_str(), "option" | "optgroup")
+                    && drop_stack.iter().any(|tag| tag == "select")
+                {
+                    continue;
+                }
                 if !closing && !self_closing && is_paired_dropped_container(&name) {
                     if drop_stack.len() < MAX_HTML_DEPTH {
                         drop_stack.push(name);
@@ -509,8 +520,7 @@ impl HtmlBuilder {
         }
     }
 
-    fn finish(mut self) -> MarkdownDoc {
-        self.finishing = true;
+    fn finish(&mut self) -> MarkdownDoc {
         while self.stack.len() > 1 {
             let popped = self.stack.pop().unwrap();
             self.fold_container(popped);
@@ -653,7 +663,10 @@ impl HtmlBuilder {
                     });
                 }
                 if !self_closing && self.container_depth() < MAX_HTML_DEPTH {
-                    self.stack.push(Container::ListItem { blocks: Vec::new() });
+                    self.stack.push(Container::ListItem {
+                        blocks: Vec::new(),
+                        term_depth: (name == "dt").then_some(self.inline.len()),
+                    });
                     if name == "dt" {
                         self.push_inline("dt", InlineKind::Bold);
                     }
@@ -769,7 +782,6 @@ impl HtmlBuilder {
                 | "kbd"
                 | "samp"
                 | "a"
-                | "dt"
                 | "summary"
         ) && let Some(pos) = self.inline.iter().rposition(|entry| entry.tag == name)
         {
@@ -912,7 +924,10 @@ impl HtmlBuilder {
                     });
                 }
             }
-            Container::ListItem { blocks } => {
+            Container::ListItem { blocks, term_depth } => {
+                if let Some(depth) = term_depth {
+                    self.inline.truncate(depth);
+                }
                 if !blocks.is_empty()
                     && let Some(Container::List { items, .. }) = self.stack.last_mut()
                 {
@@ -1008,13 +1023,15 @@ impl HtmlBuilder {
     fn push_block(&mut self, block: MdBlock) {
         let is_wrapper = matches!(
             block.kind,
-            MdBlockKind::List { .. } | MdBlockKind::Quote { .. } | MdBlockKind::Table { .. }
+            MdBlockKind::List { .. } | MdBlockKind::Quote { .. }
         );
-        if self.block_count >= MAX_HTML_BLOCKS && !(self.finishing && is_wrapper) {
-            self.truncated_blocks = true;
-            return;
+        if !is_wrapper {
+            if self.block_count >= MAX_HTML_BLOCKS {
+                self.truncated_blocks = true;
+                return;
+            }
+            self.block_count += 1;
         }
-        self.block_count += 1;
         for container in self.stack.iter_mut().rev() {
             match container {
                 Container::Root { blocks }
@@ -1099,7 +1116,7 @@ impl HtmlBuilder {
         let style = self.current_span_style();
         let remain = MAX_HTML_TEXT_BYTES - self.text_bytes;
         let mut hit_text_cap = false;
-        let added_len;
+        let mut added_len;
         {
             let Some(spans) = self.ensure_span_target(line) else {
                 return;
@@ -1144,6 +1161,15 @@ impl HtmlBuilder {
             {
                 last.text.push_str(text_to_add);
             } else {
+                // Each new linked run stores and emits its own destination. Charge
+                // the worst-case percent-encoded size before retaining that run.
+                if let Some(url) = &style.link {
+                    added_len += 3 * url.len();
+                    if added_len > remain {
+                        self.truncated_text = true;
+                        return;
+                    }
+                }
                 let mut span = style;
                 span.text.push_str(text_to_add);
                 spans.push(span);
@@ -1201,17 +1227,14 @@ impl HtmlBuilder {
 
     fn current_span_style(&self) -> MdSpan {
         let mut span = MdSpan::default();
-        for entry in &self.inline {
+        for entry in self.inline.iter().rev() {
             match &entry.kind {
                 InlineKind::Bold => span.bold = true,
                 InlineKind::Italic => span.italic = true,
                 InlineKind::Strike => span.strike = true,
                 InlineKind::Code => span.code = true,
-                InlineKind::Link(url) => {
-                    if let Some(url) = url {
-                        span.link = Some(url.clone());
-                    }
-                }
+                InlineKind::Link(Some(url)) if span.link.is_none() => span.link = Some(url.clone()),
+                InlineKind::Link(_) => {}
             }
         }
         span
@@ -1471,6 +1494,10 @@ fn extract_attr(attrs: &str, wanted: &str) -> Option<String> {
 /// protocol-relative `//...`). Everything else (`javascript:`, `vbscript:`, `data:`, `file:`,
 /// etc., including entity/whitespace-obfuscated variants) is rejected (`None`).
 pub fn sanitize_href(raw: &str) -> Option<String> {
+    // Oversized destinations become plain labels, like disallowed schemes.
+    if raw.len() > MAX_HTML_HREF_BYTES {
+        return None;
+    }
     let decoded = decode_entities(raw);
     // Strip control characters and trim whitespace to defeat obfuscation like `java\tscript:`.
     let cleaned: String = decoded
@@ -1642,18 +1669,14 @@ fn floor_char_boundary(s: &str, mut index: usize) -> usize {
 
 fn lower_doc_to_markdown(doc: &MarkdownDoc) -> String {
     let mut out = String::new();
-    write_blocks(&doc.blocks, "", &mut out, false);
+    write_blocks(&doc.blocks, "", &mut out);
     out.trim_end().to_string()
 }
 
-fn write_blocks(blocks: &[MdBlock], indent: &str, out: &mut String, tight: bool) {
+fn write_blocks(blocks: &[MdBlock], indent: &str, out: &mut String) {
     for (idx, block) in blocks.iter().enumerate() {
         if idx > 0 {
-            if tight {
-                out.push('\n');
-            } else {
-                out.push_str("\n\n");
-            }
+            out.push_str("\n\n");
         }
         write_block(block, indent, out);
     }
@@ -1667,11 +1690,11 @@ fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
                 out.push('#');
             }
             out.push(' ');
-            write_spans(text, out, true);
+            write_spans(text, out, SpanContext::Heading);
         }
         MdBlockKind::Paragraph { text } => {
             out.push_str(indent);
-            write_spans(text, out, false);
+            write_spans(text, out, SpanContext::Paragraph);
         }
         MdBlockKind::CodeBlock { code, .. } => {
             let ticks = longest_backtick_run(code).max(2) + 1;
@@ -1698,7 +1721,7 @@ fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
                 };
                 let cont_indent = format!("{indent}{}", " ".repeat(marker.len()));
                 let mut item_buf = String::new();
-                write_blocks(&item.blocks, "", &mut item_buf, true);
+                write_blocks(&item.blocks, "", &mut item_buf);
                 for (line_idx, line) in item_buf.lines().enumerate() {
                     if line_idx > 0 {
                         out.push('\n');
@@ -1715,7 +1738,7 @@ fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
         }
         MdBlockKind::Quote { blocks, .. } => {
             let mut inner = String::new();
-            write_blocks(blocks, "", &mut inner, false);
+            write_blocks(blocks, "", &mut inner);
             for (line_idx, line) in inner.lines().enumerate() {
                 if line_idx > 0 {
                     out.push('\n');
@@ -1734,7 +1757,7 @@ fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
                 out.push('|');
                 for cell in cells {
                     out.push(' ');
-                    write_spans(cell, out, true);
+                    write_spans(cell, out, SpanContext::Cell);
                     out.push_str(" |");
                 }
             };
@@ -1761,10 +1784,16 @@ fn write_block(block: &MdBlock, indent: &str, out: &mut String) {
     }
 }
 
-fn write_spans(spans: &[MdSpan], out: &mut String, single_line: bool) {
-    for span in spans {
+enum SpanContext {
+    Paragraph,
+    Heading,
+    Cell,
+}
+
+fn write_spans(spans: &[MdSpan], out: &mut String, context: SpanContext) {
+    for (index, span) in spans.iter().enumerate() {
         if span.code {
-            let piece = format_inline_code(&span.text, single_line);
+            let piece = format_inline_code(&span.text, matches!(context, SpanContext::Cell));
             emit_span_piece(out, "", &piece, "", span.link.as_deref());
         } else {
             let lead_len = span.text.len() - span.text.trim_start_matches(' ').len();
@@ -1775,13 +1804,45 @@ fn write_spans(spans: &[MdSpan], out: &mut String, single_line: bool) {
             let trail = &trimmed_start[core.len()..core.len() + trail_len];
 
             // `escape_markdown` already backslash-escapes `|` and all other ASCII punctuation.
+            let prev = index.checked_sub(1).and_then(|i| spans.get(i));
+            let next = spans.get(index + 1);
+            // CommonMark treats punctuation next to a word as part of the word.
+            // A character reference gives the delimiter a punctuation boundary
+            // without inserting a space into the displayed text.
             let mut piece = escape_markdown(core);
+            if !span.bold && !span.italic && !span.strike && span.link.is_none() {
+                let left = lead.is_empty()
+                    && prev.is_some_and(|s| {
+                        (s.bold || s.italic || s.strike)
+                            && s.text.ends_with(|c: char| c.is_ascii_punctuation())
+                    });
+                let right = trail.is_empty()
+                    && next.is_some_and(|s| {
+                        (s.bold || s.italic || s.strike)
+                            && s.text.starts_with(|c: char| c.is_ascii_punctuation())
+                    });
+                // Replace the last character first so the first byte offset is stable.
+                let first = piece.chars().next();
+                if right && let Some(ch) = piece.chars().next_back().filter(|c| c.is_alphanumeric())
+                {
+                    piece.truncate(piece.len() - ch.len_utf8());
+                    piece.push_str(&format!("&#{};", ch as u32));
+                }
+                if left
+                    && let Some(ch) = first.filter(|c| c.is_alphanumeric() && piece.starts_with(*c))
+                {
+                    piece.replace_range(..ch.len_utf8(), &format!("&#{};", ch as u32));
+                }
+            }
             if !piece.is_empty() {
                 if span.strike {
                     piece = format!("~~{piece}~~");
                 }
                 if span.italic {
-                    piece = format!("*{piece}*");
+                    // Keep adjacent strong and emphasis delimiters distinct.
+                    let adjacent = prev.is_some_and(|s| s.bold) || next.is_some_and(|s| s.bold);
+                    let delim = if adjacent { "_" } else { "*" };
+                    piece = format!("{delim}{piece}{delim}");
                 }
                 if span.bold {
                     piece = format!("**{piece}**");
@@ -1791,7 +1852,7 @@ fn write_spans(spans: &[MdSpan], out: &mut String, single_line: bool) {
         }
 
         if span.hard_break {
-            if single_line {
+            if !matches!(context, SpanContext::Paragraph) {
                 out.push(' ');
             } else {
                 out.push_str("  \n");
@@ -2242,19 +2303,90 @@ mod tests {
     }
 
     #[test]
-    fn block_cap_inside_single_large_list_preserves_capped_items() {
-        let html = format!("<ul>{}</ul>", "<li>row</li>".repeat(MAX_HTML_BLOCKS + 5));
-        let preview = parse_html(&html);
-        assert!(
-            !preview.is_empty(),
-            "single large list hitting block cap must not be discarded"
+    fn block_cap_keeps_wrappers_and_reports_loss_during_finish() {
+        for count in [MAX_HTML_BLOCKS - 1, MAX_HTML_BLOCKS, MAX_HTML_BLOCKS + 1] {
+            let html = format!("<ul>{}</ul>", "<li>row</li>".repeat(count));
+            let preview = parse_html(&html);
+            assert_eq!(preview.truncated_notice.is_some(), count > MAX_HTML_BLOCKS);
+            let MdBlockKind::List { items, .. } = &preview.doc.blocks[0].kind else {
+                panic!("missing list")
+            };
+            assert_eq!(items.len(), count.min(MAX_HTML_BLOCKS));
+        }
+        let html = "<p>row</p>".repeat(MAX_HTML_BLOCKS) + "<p>last";
+        assert!(parse_html(&html).truncated_notice.is_some());
+    }
+
+    #[test]
+    fn cdata_probe_accepts_multibyte_text_at_every_offset() {
+        for ch in ['é', '–', '漢', '🙂'] {
+            for n in 0..10 {
+                let body = format!("{}{ch}x", "a".repeat(n));
+                assert_eq!(parse_html(&format!("<p>{body}</p>")).markdown, body);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_link_destinations_are_bounded() {
+        let runs = "x<b>x</b>".repeat(10000);
+        for size in [4000, 90000] {
+            let html = format!(
+                "<a href='https://example.com/{}'>{runs}</a>",
+                "a".repeat(size)
+            );
+            let preview = parse_html(&html);
+            assert!(preview.markdown.len() <= MAX_HTML_TEXT_BYTES);
+            assert_eq!(preview.truncated_notice.is_some(), size == 4000);
+            assert_eq!(preview.markdown.contains("https://"), size == 4000);
+        }
+    }
+
+    #[test]
+    fn optional_end_tags_do_not_leak_into_following_content() {
+        let html = format!(
+            "<select>{}</select><dl>{}</dl><p>plain<a href='guide'>link</a></p>",
+            "<option>hidden".repeat(31),
+            "<dt>A<dd>B".repeat(31)
         );
-        assert!(preview.truncated_notice.is_some());
-        let list_len = preview.doc.blocks.iter().find_map(|b| match &b.kind {
-            MdBlockKind::List { items, .. } => Some(items.len()),
-            _ => None,
-        });
-        assert_eq!(list_len, Some(MAX_HTML_BLOCKS));
+        let preview = parse_html(&html);
+        assert!(!preview.markdown.contains("hidden"));
+        assert!(!preview.markdown.contains("**B**"));
+        assert!(
+            preview.markdown.ends_with("plain[link](<guide>)"),
+            "{}",
+            preview.markdown
+        );
+    }
+
+    #[test]
+    fn lowered_blocks_and_adjacent_emphasis_round_trip() {
+        let html = "<h2><code>a|b</code></h2><ul><li>x<hr>y<ul><li>inner</li></ul><p>after</p><p>end</p></li></ul><p><b>Note:</b>text</p><p><b>a</b><i>b</i></p>";
+        let preview = parse_html(html);
+        let doc = parse_markdown(&preview.markdown);
+        let MdBlockKind::Heading { text, .. } = &doc.blocks[0].kind else {
+            panic!()
+        };
+        assert_eq!(text[0].text, "a|b");
+        let MdBlockKind::List { items, .. } = &doc.blocks[1].kind else {
+            panic!()
+        };
+        assert_eq!(items[0].blocks.len(), 6, "{}", preview.markdown);
+        assert!(matches!(items[0].blocks[1].kind, MdBlockKind::Rule));
+        for (index, expected) in [(2, "Note:text"), (3, "ab")] {
+            let MdBlockKind::Paragraph { text } = &doc.blocks[index].kind else {
+                panic!()
+            };
+            assert_eq!(
+                text.iter().map(|s| s.text.as_str()).collect::<String>(),
+                expected,
+                "{}",
+                preview.markdown
+            );
+            assert!(text[0].bold && !text[0].italic);
+            assert_eq!(text.last().unwrap().italic, index == 3);
+            assert!(!text.last().unwrap().bold);
+        }
     }
 
     #[test]
