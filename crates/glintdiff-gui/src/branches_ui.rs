@@ -517,7 +517,7 @@ impl AppState {
         let browsing = browse.is_some();
         self.views.memory_mut().browse_ref = browse;
         self.source_view = None;
-        self.source_highlights.clear();
+        self.clear_syntax();
         self.source_rev = None;
         self.source_identifiers.clear();
         self.source_gutter = None;
@@ -560,7 +560,7 @@ impl AppState {
         }
         self.views.memory_of_mut(WorkspaceView::Repo).browse_ref = None;
         self.source_view = None;
-        self.source_highlights.clear();
+        self.clear_syntax();
         self.source_rev = None;
         self.source_identifiers.clear();
         self.source_gutter = None;
