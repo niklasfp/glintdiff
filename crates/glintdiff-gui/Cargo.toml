@@ -35,23 +35,31 @@ glintdiff-core = { path = "../glintdiff-core", default-features = false, feature
 glintdiff-mcp = { path = "../glintdiff-mcp" }
 # Rune's default features without the ones the app has no use for: media playback and
 # recording (`media`, `macos-media`), PDF pages (`pdf-preview`) and the web-only `jspi` and
-# `web-video`. Keep this list in step with Rune's `default` when the pin moves.
-rune = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c", default-features = false, features = [
+# `web-video`, plus opt-in `native-file-dialog`. Keep this list in step with Rune's `default`
+# when the pin moves.
+rune = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", default-features = false, features = [
     "accessibility",
+    "bmp",
     "dbus",
     "embedded-fonts",
+    "gif",
     "hunspell",
+    "icc",
+    "ico",
+    "jpeg",
     "metal-backend",
     "native-file-dialog",
     "png",
     "svg",
+    "svg-raster",
     "wayland-csd-frame",
     "wayland-csd-title",
+    "webp",
     "x11",
 ] }
 # `rune-kit-core` under the name `rune-kit`: the `rune-kit` crate is the same components with
 # Rune's studio set (charts, code editor, node graph) always built in, which the app does not use.
-rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c", default-features = false, features = ["syntax", "markdown", "mermaid"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", default-features = false, features = ["syntax", "markdown", "mermaid"] }
 
 [dev-dependencies]
 # Shared fixtures, measurement and result model for `benches/bench_gui.rs`.
@@ -64,11 +72,11 @@ tempfile = "3.20"
 embed-resource = "3.0"
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "925bd78ec0477cb80d4576a43c1636991194544c" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
 
 # Optimised builds for trying the app locally. Incremental compilation and many
 # codegen units keep a one-file change from rebuilding the whole crate. Line
