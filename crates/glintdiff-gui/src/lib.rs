@@ -7840,6 +7840,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     s.sync_menu();
     // Images decode on Rune's decoder threads; a finished one is drawn by the next view.
     changed |= s.preview.poll();
+    changed |= s.poll_comparison_reload();
     changed |= s.refresh_mermaid_theme(s.system_dark.get());
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);

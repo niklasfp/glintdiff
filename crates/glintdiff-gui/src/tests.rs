@@ -11832,7 +11832,11 @@ fn comments_show_above_the_hunks_and_under_their_line_in_both_layouts() {
         );
     }
 
-    // Resolving a comment acts on that comment.
+    // Resolving a comment acts on that comment (bring the card itself into the viewport after
+    // jumping to the line above it).
+    let comment_row = rt.state.main_row_key(&format!("diff-comment-{}", ids[1]));
+    rt.update(|_, tx| tx.scroll_into_view(comment_row));
+    settle_frames(&mut rt);
     click_then_frame(&mut rt, &format!("resolve-btn-{}", ids[1]));
     let state_of = |rt: &Runtime<AppState>, index: usize| {
         let focused = rt.state.focused.as_ref().unwrap();
@@ -13391,7 +13395,6 @@ fn a_comparison_nobody_waits_for_is_not_made() {
     use crate::compare_ui::{Request, compare_off_thread};
     use std::sync::Arc;
 
-    let cache = rune::ImageCache::new(Arc::new(|| {}));
     let request = |old: Vec<u8>| {
         Arc::new(Request {
             old_path: "shot.png".to_string(),
@@ -13403,8 +13406,8 @@ fn a_comparison_nobody_waits_for_is_not_made() {
 
     // The state of the pane owns the two images: while it waits, they are compared.
     let wanted = request(png_with_dots(4, 4, [9, 9, 9, 255], &[]));
-    let (_, stats) = compare_off_thread(&cache, &Arc::downgrade(&wanted)).unwrap();
-    assert_eq!((stats.differing, stats.compared), (1, 16));
+    let diff = compare_off_thread(&Arc::downgrade(&wanted)).unwrap();
+    assert_eq!((diff.stats.differing, diff.stats.compared), (1, 16));
 
     // Once it has gone on to another file the images are gone with it, and the thread whose
     // turn comes then has nothing to decode. Bytes that are no image show that it did not try.
@@ -13412,7 +13415,7 @@ fn a_comparison_nobody_waits_for_is_not_made() {
     let waiting = Arc::downgrade(&gone);
     drop(gone);
     assert_eq!(
-        compare_off_thread(&cache, &waiting).unwrap_err(),
+        compare_off_thread(&waiting).unwrap_err(),
         "the comparison is no longer needed"
     );
 }
@@ -31239,7 +31242,10 @@ fn mermaid_diagram_zooms_pans_and_leaves_document_scroll_alone() {
                 .is_none(),
             "dark={dark} another file starts fitted"
         );
-        assert!(!rt.state.preview.mermaid_source_is_shown((0, 1)));
+        assert!(
+            !rt.state.preview.mermaid_source_is_shown((0, 1)),
+            "dark={dark}"
+        );
     }
 }
 
@@ -32182,6 +32188,188 @@ fn two_far_apart_hunks_stay_colored_under_tight_budget_without_restart_loop() {
 }
 
 #[test]
+fn all_registered_scenes_have_no_overflow_warnings() {
+    let fx = create_fixture();
+    let mut findings = Vec::new();
+    // Diff code cells wrap at whitespace and clip long unbreakable expressions inside split
+    // columns rather than splitting minified lines across dozens of rows.
+    let unexpected = |warnings: Vec<rune::OverflowWarning>| -> Vec<String> {
+        warnings
+            .into_iter()
+            .filter(|w| {
+                !(w.kind == rune::OverflowKind::UnbreakableWord
+                    && (w.path.ends_with("/code-new") || w.path.ends_with("/code-old")))
+            })
+            .map(|w| w.message)
+            .collect()
+    };
+
+    for dark in [true, false] {
+        // Workspace scenes can share one runtime (reset by each scene setup).
+        let state = AppState::from_config(fx.config.clone(), false);
+        assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
+        let mut rt = runtime(state, dark);
+        for &(scene_name, setup) in workspace_scenes() {
+            rt.update(|s, _| setup(s));
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let warnings = unexpected(rt.overflow_warnings());
+            if !warnings.is_empty() {
+                findings.push(format!("{scene_name} (dark={dark}): {warnings:?}"));
+            }
+        }
+
+        // Start-page, starting, and home scenes close or hide the review, so each gets a fresh
+        // runtime (and the narrow home scene runs at its documented 760x1000 viewport).
+        for &(scene_name, setup) in SCENES.iter().filter(|(name, _)| {
+            START_PAGE_SCENES.contains(name)
+                || *name == crate::STARTING_SCENE
+                || *name == crate::HOME_SCENE
+        }) {
+            let size = if scene_name == crate::HOME_QUEUE_NARROW_SCENE {
+                (760.0, 1000.0)
+            } else {
+                (1320.0, 820.0)
+            };
+            let state = AppState::from_config(fx.config.clone(), false);
+            let mut rt = Runtime::new(state, view, size, Env::new(dark, 2.0));
+            rt.frame(0.0);
+            rt.update(|s, _| setup(s));
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let warnings = unexpected(rt.overflow_warnings());
+            if !warnings.is_empty() {
+                findings.push(format!("{scene_name} (dark={dark}): {warnings:?}"));
+            }
+        }
+    }
+
+    assert!(
+        findings.is_empty(),
+        "unexpected layout overflow warnings:\n{}",
+        findings.join("\n")
+    );
+}
+
+fn decode_test_b64(input: &str) -> Vec<u8> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        if let Some(v) = val(b) {
+            buf = (buf << 6) | u32::from(v);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn all_supported_image_formats_and_svg_raster_preview_cleanly() {
+    // Minimal 4x4 fixtures exercising every feature-gated Rune raster codec plus SVG with
+    // `color(srgb ...)` and an embedded bitmap (`svg-raster`).
+    const JPEG_4X4_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAAEAAQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwCjRRRX62fkh//Z";
+    const GIF_4X4_B64: &str = "R0lGODdhBAAEAIEAACiM3AAAAAAAAAAAACwAAAAABAAEAAAICQABCBxIsCCAgAA7";
+    const WEBP_4X4_B64: &str = "UklGRh4AAABXRUJQVlA4TBEAAAAvA8AAAAdQxqKUu/+BiOh/AAA=";
+    const BMP_4X4_B64: &str = "Qk1mAAAAAAAAADYAAAAoAAAABAAAAAQAAAABABgAAAAAADAAAADEDgAAxA4AAAAAAAAAAAAA3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo3Iwo";
+    const ICO_4X4_B64: &str = "AAABAAEABAQAAAAAIABOAAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAEAAAABAgGAAAAqfGefgAAABVJREFUeJxj1Oi5858BCTAhc4gTAACngAKXltx0SAAAAABJRU5ErkJggg==";
+    const EMBED_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAFUlEQVR4nGPU6LnznwEJMCFziBMAAKeAApeW3HRIAAAAAElFTkSuQmCC";
+
+    let fx = create_fixture();
+    let repo = fx.config.repo_path.clone();
+    std::fs::create_dir_all(repo.join("assets")).unwrap();
+
+    let rasters: [(&str, Vec<u8>); 6] = [
+        ("assets/sample.png", png_bytes(4, 4, [40, 140, 220, 255])),
+        ("assets/sample.jpg", decode_test_b64(JPEG_4X4_B64)),
+        ("assets/sample.gif", decode_test_b64(GIF_4X4_B64)),
+        ("assets/sample.webp", decode_test_b64(WEBP_4X4_B64)),
+        ("assets/sample.bmp", decode_test_b64(BMP_4X4_B64)),
+        ("assets/sample.ico", decode_test_b64(ICO_4X4_B64)),
+    ];
+    for (path, bytes) in &rasters {
+        std::fs::write(repo.join(path), bytes).unwrap();
+    }
+    let svg_with_raster = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\">\
+         <rect x=\"0\" y=\"0\" width=\"8\" height=\"16\" fill=\"color(srgb 0.2 0.6 0.9)\"/>\
+         <image href=\"data:image/png;base64,{EMBED_PNG_B64}\" x=\"8\" y=\"0\" width=\"8\" height=\"16\"/>\
+         </svg>\n"
+    );
+    std::fs::write(repo.join("assets/embedded.svg"), svg_with_raster).unwrap();
+
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
+
+    for (path, _) in &rasters {
+        state.open_repo_file(path, true);
+        assert!(state.preview.active, "{path} should open as preview");
+        state.preview.wait_for_images();
+        let picture = state.preview.new.as_ref().expect(path);
+        assert!(
+            picture.image.error().is_none(),
+            "{path} failed to decode: {:?}",
+            picture.image.error()
+        );
+        assert!(picture.image.is_ready(), "{path} not ready");
+        assert_eq!(picture.natural_size(), Some([4.0, 4.0]), "{path}");
+    }
+
+    // SVG opens as source first; toggling preview rasterizes both `color(srgb ...)` and the
+    // embedded PNG bitmap via `svg-raster`.
+    state.open_repo_file("assets/embedded.svg", true);
+    state.toggle_preview();
+    assert!(state.preview.active);
+    state.preview.wait_for_images();
+    let svg_pic = state.preview.new.as_ref().expect("svg picture");
+    assert!(
+        svg_pic.image.error().is_none(),
+        "SVG failed to decode: {:?}",
+        svg_pic.image.error()
+    );
+    assert!(svg_pic.image.is_ready());
+    assert_eq!(svg_pic.natural_size(), Some([16.0, 16.0]));
+    let (w, h, rgba) = svg_pic
+        .image
+        .pixels()
+        .to_rgba()
+        .expect("SVG rasterized pixels");
+    assert!(w > 0 && h > 0);
+    // Sample left half (`color(srgb ...)`) and right half (embedded bitmap via `svg-raster`).
+    let sample = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * w + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+    let left = sample(w / 4, h / 2);
+    let right = sample(w * 3 / 4, h / 2);
+    assert!(
+        left[3] > 200 && left[2] > left[0],
+        "color(srgb ...) rect must render blue, got {left:?}"
+    );
+    assert!(
+        right[3] > 200 && right[2] > right[0],
+        "embedded bitmap in SVG must render via svg-raster, got {right:?}"
+    );
+}
+
+#[test]
 fn cursor_jump_with_stale_visible_rows_still_prioritizes_and_repaints() {
     use crate::syntax::CHUNK_LINES;
 
@@ -32220,4 +32408,76 @@ fn cursor_jump_with_stale_visible_rows_still_prioritizes_and_repaints() {
         repainted_for_cursor,
         "poll_syntax must return true when the jumped-to cursor chunk arrives even with stale main_rows_in_view"
     );
+}
+
+#[test]
+fn difference_image_uses_gpu_only_pixels_and_recovers_on_reload() {
+    use crate::compare_ui::{COMPARE_CANVAS_KEY, COMPARE_DETAIL_KEY};
+
+    let fx = create_compare_fixture();
+    let mut rt = compare_runtime(&fx, SHOT);
+
+    // Switch to Difference mode and let the background comparison settle.
+    click(&mut rt, "compare-modes/segment3");
+    settle_comparison(&mut rt);
+    assert_eq!(compare_mode(&rt), CompareMode::Difference);
+    assert!(rt.find(COMPARE_CANVAS_KEY).is_some());
+    assert_eq!(
+        text_of_key(&rt, COMPARE_DETAIL_KEY),
+        "1 of 1,200 pixels differ (<0.1%), within 1×1 px at 7,5"
+    );
+
+    let initial_pixels = rt
+        .state
+        .preview
+        .compare
+        .difference_pixels()
+        .expect("GPU-only difference pixels")
+        .clone();
+    assert_eq!(initial_pixels.size(), (40, 30));
+    assert!(
+        initial_pixels.with_rgba(|w, h, bytes| (w, h, bytes.len())) == Some((40, 30, 40 * 30 * 4)),
+        "CPU backing retains RGBA bytes for --renderer cpu"
+    );
+    assert!(!initial_pixels.needs_reload());
+
+    // Simulate Rune firing `Pixels::on_reload` after GPU eviction / hide-wake.
+    assert!(rt.state.preview.compare.trigger_difference_reload());
+    let mut tx = rune::Tx::default();
+    assert!(crate::poll_state(&mut rt.state, 0.1, &mut tx));
+    assert!(rt.state.preview.compare.is_comparing());
+    // Stats stay on screen while pixels recompute (no flicker back to "Comparing the pixels…").
+    assert!(rt.state.preview.compare.difference_stats().is_some());
+
+    // Once the recomputation finishes, the same `Pixels` handle is refilled via `set_gpu_only`.
+    settle_comparison(&mut rt);
+    assert!(!rt.state.preview.compare.is_comparing());
+    let reloaded = rt
+        .state
+        .preview
+        .compare
+        .difference_pixels()
+        .expect("reloaded pixels");
+    assert_eq!(reloaded.size(), (40, 30));
+    assert_eq!(
+        reloaded.with_rgba(|w, h, bytes| (w, h, bytes.len())),
+        Some((40, 30, 40 * 30 * 4))
+    );
+    assert!(!reloaded.needs_reload());
+    assert_eq!(
+        initial_pixels.with_rgba(|w, h, bytes| (w, h, bytes.len())),
+        Some((40, 30, 40 * 30 * 4)),
+        "reload must refill the existing Pixels handle in place"
+    );
+
+    // Leaving Difference mode while a reload is in flight discards it cleanly.
+    assert!(rt.state.preview.compare.trigger_difference_reload());
+    let mut tx = rune::Tx::default();
+    assert!(crate::poll_state(&mut rt.state, 0.2, &mut tx));
+    assert!(rt.state.preview.compare.is_comparing());
+    rt.update(|s, _| {
+        s.set_compare_mode(CompareMode::TwoUp);
+        s.preview.wait_for_images();
+    });
+    assert!(!rt.state.preview.compare.holds_difference());
 }

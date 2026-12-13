@@ -555,9 +555,9 @@ fn render_toolbar(
         .gap(8.0)
         .center_y()
         .window_drag()
-        // Controls that do not fit a narrow window are cut off here, not drawn under the
-        // side panel toggle.
-        .clip_rounded(0.0);
+        // Controls that do not fit a narrow window are cut off horizontally here, not drawn
+        // under the side panel toggle.
+        .clip_x();
 
     bar = bar.child(
         row()
@@ -2306,6 +2306,9 @@ fn diff_rows_list(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) 
             .key(DIFF_ROWS_KEY)
             .w_full()
             .growth(rows_land_at_once())
+            // Layout and context switches swap code rows while comment and hunk rows keep
+            // their keys; drop removed rows immediately instead of holding closing space.
+            .instant_changes()
             .virtual_rows(
                 rows.len(),
                 estimate,

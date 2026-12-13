@@ -16,14 +16,15 @@
 //! Swipe, Onion Skin and Difference share one stage, one zoom and one pan, so changing between
 //! them keeps the place; 2-up has a stage per picture, as it had before there were modes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, Weak};
 
-use glintdiff_core::image_diff::{DifferenceStats, compare_images, difference_unavailable};
-use glintdiff_core::preview::BlobPreview;
-use rune::{
-    Color, Cursor, Drag, El, Image, ImageCache, ImageFilter, Phase, Tx, col, el, row, text,
+use glintdiff_core::image_diff::{
+    DifferenceStats, ImageDifference, compare_images, difference_unavailable,
 };
+use glintdiff_core::preview::BlobPreview;
+use rune::{Color, Cursor, Drag, El, ImageFilter, Phase, Pixels, Tx, Waker, col, el, row, text};
 use rune_kit::{Kit, SegmentedControl, Slider, Stage, StageZoom};
 
 use crate::preview::{Picture, checkerboard_tile};
@@ -110,14 +111,18 @@ enum Difference {
     /// Being computed on its own thread. Dropping this drops the request, which tells the
     /// thread that nobody waits.
     Computing {
-        answer: Receiver<Result<(Image, DifferenceStats), String>>,
+        answer: Receiver<Result<ImageDifference, String>>,
         _request: Arc<Request>,
         of: Versions,
+        /// Existing GPU-only handle being refilled in place after Rune evicted or invalidated it.
+        reload_into: Option<(Pixels, Arc<AtomicBool>)>,
     },
     Ready {
-        image: Image,
+        pixels: Pixels,
         stats: DifferenceStats,
         of: Versions,
+        /// Set by `Pixels::on_reload` when Rune needs the CPU pixels back after GPU upload.
+        reload_requested: Arc<AtomicBool>,
     },
     Unavailable(String),
 }
@@ -125,6 +130,17 @@ enum Difference {
 /// One comparison is computed at a time, so that paging through large changed images never
 /// holds the decoded pixels of more than one pair.
 static COMPARING: Mutex<()> = Mutex::new(());
+
+/// Registers the GPU-only reload callback on `pixels` without capturing a strong `Pixels` handle.
+fn attach_reload_hook(pixels: &Pixels, flag: &Arc<AtomicBool>, waker: Option<Waker>) {
+    let flag = Arc::clone(flag);
+    pixels.on_reload(move |_| {
+        flag.store(true, Ordering::Release);
+        if let Some(wake) = &waker {
+            wake();
+        }
+    });
+}
 
 /// Comparison state of the picture preview.
 pub struct CompareUi {
@@ -141,7 +157,7 @@ pub struct CompareUi {
     difference: Option<Difference>,
     /// The difference image of the version of this file that was in the pane before a reload,
     /// which stays on screen until the one of the version now in the pane is computed.
-    until_compared: Option<(Image, DifferenceStats)>,
+    until_compared: Option<(Pixels, DifferenceStats)>,
 }
 
 impl Default for CompareUi {
@@ -194,15 +210,34 @@ impl CompareUi {
 
     /// The difference image the pane shows: the one of the file in it, or until that is
     /// computed the one of the version it showed before.
-    fn shown_difference(&self) -> Option<(&Image, &DifferenceStats)> {
+    fn shown_difference(&self) -> Option<(&Pixels, &DifferenceStats)> {
         match &self.difference {
-            Some(Difference::Ready { image, stats, .. }) => Some((image, stats)),
+            Some(Difference::Ready { pixels, stats, .. }) => Some((pixels, stats)),
             Some(Difference::Unavailable(_)) => None,
             Some(Difference::Computing { .. }) | None => self
                 .until_compared
                 .as_ref()
-                .map(|(image, stats)| (image, stats)),
+                .map(|(pixels, stats)| (pixels, stats)),
         }
+    }
+
+    /// The GPU-only pixel handle of the difference image currently shown, if any.
+    #[cfg(test)]
+    pub(crate) fn difference_pixels(&self) -> Option<&Pixels> {
+        self.shown_difference().map(|(pixels, _)| pixels)
+    }
+
+    /// Simulates Rune firing `Pixels::on_reload` on the ready difference image (tests).
+    #[cfg(test)]
+    pub(crate) fn trigger_difference_reload(&self) -> bool {
+        let Some(Difference::Ready {
+            reload_requested, ..
+        }) = &self.difference
+        else {
+            return false;
+        };
+        reload_requested.store(true, Ordering::Release);
+        true
     }
 
     /// Forgets what belongs to the file that was in the pane. The mode and the positions of
@@ -218,6 +253,38 @@ impl CompareUi {
         self.until_compared = None;
     }
 
+    /// Re-attaches the window waker to any active GPU-only reload callback.
+    pub(crate) fn set_waker(&mut self, waker: Option<Waker>) {
+        match &self.difference {
+            Some(Difference::Ready {
+                pixels,
+                reload_requested,
+                ..
+            }) => attach_reload_hook(pixels, reload_requested, waker),
+            Some(Difference::Computing {
+                reload_into: Some((pixels, reload_requested)),
+                ..
+            }) => attach_reload_hook(pixels, reload_requested, waker),
+            _ => {}
+        }
+    }
+
+    /// Whether Rune evicted or invalidated the GPU-only difference texture and asked for its
+    /// pixels to be recomputed. Clears both the callback flag and Rune's reload latch.
+    pub(crate) fn take_reload_requested(&self) -> bool {
+        let Some(Difference::Ready {
+            pixels,
+            reload_requested,
+            ..
+        }) = &self.difference
+        else {
+            return false;
+        };
+        let fired = reload_requested.swap(false, Ordering::AcqRel);
+        let latched = pixels.take_reload_requested();
+        fired || latched
+    }
+
     /// The file in the pane was loaded again, as `now`. The zoom stays, and so does what the
     /// pane shows: a difference image of the same two blobs is still right, and one of other
     /// content, or of a file on disk that may have changed, is shown until it is computed
@@ -225,11 +292,21 @@ impl CompareUi {
     pub(crate) fn file_reloaded(&mut self, now: &Versions) {
         let same = |of: &Versions| of.0.is_some() && of.1.is_some() && of == now;
         match self.difference.take() {
-            Some(Difference::Ready { image, stats, of }) if same(&of) => {
-                self.difference = Some(Difference::Ready { image, stats, of });
+            Some(Difference::Ready {
+                pixels,
+                stats,
+                of,
+                reload_requested,
+            }) if same(&of) => {
+                self.difference = Some(Difference::Ready {
+                    pixels,
+                    stats,
+                    of,
+                    reload_requested,
+                });
             }
-            Some(Difference::Ready { image, stats, .. }) => {
-                self.until_compared = Some((image, stats));
+            Some(Difference::Ready { pixels, stats, .. }) => {
+                self.until_compared = Some((pixels, stats));
             }
             Some(computing @ Difference::Computing { .. }) => {
                 if let Difference::Computing { of, .. } = &computing
@@ -242,14 +319,9 @@ impl CompareUi {
         }
     }
 
-    /// The images this state draws, for the preview to count and wait for.
-    pub(crate) fn image(&self) -> Option<&Image> {
-        self.shown_difference().map(|(image, _)| image)
-    }
-
     /// Takes the answer of the comparison thread, if it has arrived. Returns whether the
     /// state changed.
-    pub(crate) fn poll(&mut self) -> bool {
+    pub(crate) fn poll(&mut self, waker: Option<Waker>) -> bool {
         let Some(Difference::Computing { answer, .. }) = &self.difference else {
             return false;
         };
@@ -258,30 +330,55 @@ impl CompareUi {
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => Err("the comparison stopped".to_string()),
         };
-        self.settle(result);
+        self.settle(result, waker);
         true
     }
 
     /// Blocks until the comparison thread has answered. For headless frames and tests.
-    pub(crate) fn wait(&mut self) {
+    pub(crate) fn wait(&mut self, waker: Option<Waker>) {
         if let Some(Difference::Computing { answer, .. }) = &self.difference {
             let result = answer
                 .recv()
                 .unwrap_or_else(|_| Err("the comparison stopped".to_string()));
-            self.settle(result);
+            self.settle(result, waker);
         }
     }
 
-    fn settle(&mut self, result: Result<(Image, DifferenceStats), String>) {
-        let of = match self.difference.take() {
-            Some(Difference::Computing { of, .. }) => of,
-            _ => (None, None),
+    fn settle(&mut self, result: Result<ImageDifference, String>, waker: Option<Waker>) {
+        let (of, reload_into) = match self.difference.take() {
+            Some(Difference::Computing {
+                of, reload_into, ..
+            }) => (of, reload_into),
+            _ => ((None, None), None),
         };
         self.until_compared = None;
         // An answer that arrives after the reader left Difference is not kept.
         self.difference = match result {
             _ if self.mode != CompareMode::Difference => None,
-            Ok((image, stats)) => Some(Difference::Ready { image, stats, of }),
+            Ok(diff) => {
+                let stats = diff.stats;
+                let image = diff.image;
+                let (pixels, reload_requested) = match reload_into {
+                    Some((pixels, reload_requested)) => {
+                        reload_requested.store(false, Ordering::Release);
+                        pixels.set_gpu_only(image.width, image.height, image.rgba);
+                        (pixels, reload_requested)
+                    }
+                    None => {
+                        let pixels =
+                            Pixels::from_rgba_gpu_only(image.width, image.height, image.rgba);
+                        let reload_requested = Arc::new(AtomicBool::new(false));
+                        attach_reload_hook(&pixels, &reload_requested, waker);
+                        (pixels, reload_requested)
+                    }
+                };
+                Some(Difference::Ready {
+                    pixels,
+                    stats,
+                    of,
+                    reload_requested,
+                })
+            }
             Err(reason) => Some(Difference::Unavailable(reason)),
         };
     }
@@ -358,10 +455,40 @@ impl AppState {
         {
             return;
         }
+        self.start_comparison(None);
+    }
+
+    /// Re-runs the off-thread difference computation if Rune evicted or invalidated the GPU-only
+    /// difference texture (`Pixels::on_reload`). Returns whether a reload was started.
+    pub(crate) fn poll_comparison_reload(&mut self) -> bool {
+        if !self.preview.compare.take_reload_requested() {
+            return false;
+        }
+        if self.preview.compare.mode != CompareMode::Difference || !self.comparison_showing() {
+            return false;
+        }
+        let Some(Difference::Ready {
+            pixels,
+            stats,
+            reload_requested,
+            ..
+        }) = self.preview.compare.difference.take()
+        else {
+            return false;
+        };
+        // Keep the stats visible while pixels are recomputed into the same `Pixels` handle.
+        self.preview.compare.until_compared = Some((pixels.clone(), stats));
+        self.start_comparison(Some((pixels, reload_requested)));
+        true
+    }
+
+    fn start_comparison(&mut self, reload_into: Option<(Pixels, Arc<AtomicBool>)>) {
         let Some(focused) = &self.focused else {
+            self.preview.compare.until_compared = None;
             return;
         };
         if let Some(reason) = difference_unavailable(&focused.preview) {
+            self.preview.compare.until_compared = None;
             self.preview.compare.difference = Some(Difference::Unavailable(reason));
             return;
         }
@@ -369,6 +496,7 @@ impl AppState {
             focused.blobs.old_bytes.clone(),
             focused.blobs.new_bytes.clone(),
         ) else {
+            self.preview.compare.until_compared = None;
             return;
         };
         let new_path = focused.stat.path.clone();
@@ -384,14 +512,13 @@ impl AppState {
         });
         let of = (focused.stat.old_oid.clone(), focused.stat.new_oid.clone());
 
-        let cache = self.preview.shared_cache();
         let waker = self.preview.waker();
         let waiting = Arc::downgrade(&request);
         let (send, answer) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("glintdiff-image-diff".to_string())
             .spawn(move || {
-                let _ = send.send(compare_off_thread(&cache, &waiting));
+                let _ = send.send(compare_off_thread(&waiting));
                 if let Some(wake) = waker {
                     wake();
                 }
@@ -401,21 +528,22 @@ impl AppState {
                 answer,
                 _request: request,
                 of,
+                reload_into,
             },
-            Err(e) => Difference::Unavailable(format!("could not start the comparison ({e})")),
+            Err(e) => {
+                self.preview.compare.until_compared = None;
+                Difference::Unavailable(format!("could not start the comparison ({e})"))
+            }
         });
     }
 }
 
-/// Compares the two encoded images of `request` and hands the difference image to the image
-/// cache, which builds what the renderer draws from. Runs on the comparison thread.
+/// Compares the two encoded images of `request` and returns the decoded difference image.
+/// Runs on the comparison thread.
 ///
 /// The thread holds the images only while it compares them. A request that was given up
-/// before its turn costs nothing, and one given up meanwhile hands nothing to the cache.
-pub(crate) fn compare_off_thread(
-    cache: &ImageCache,
-    request: &Weak<Request>,
-) -> Result<(Image, DifferenceStats), String> {
+/// before its turn costs nothing, and one given up meanwhile returns nothing.
+pub(crate) fn compare_off_thread(request: &Weak<Request>) -> Result<ImageDifference, String> {
     let given_up = || Err("the comparison is no longer needed".to_string());
     let _one_at_a_time = COMPARING.lock().unwrap_or_else(|e| e.into_inner());
     let difference = {
@@ -433,9 +561,7 @@ pub(crate) fn compare_off_thread(
     if request.strong_count() == 0 {
         return given_up();
     }
-    let stats = difference.stats;
-    let image = difference.image;
-    Ok((cache.rgba(image.width, image.height, image.rgba), stats))
+    Ok(difference)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -611,7 +737,9 @@ fn stage_content(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     let canvas = match compare.mode {
         CompareMode::Difference => match (compare.shown_difference(), &compare.difference) {
-            (Some((image, stats)), _) if image.is_ready() => difference_canvas(image, stats, theme),
+            (Some((pixels, stats)), _) if pixels.size() != (0, 0) => {
+                difference_canvas(pixels, stats, theme)
+            }
             (None, Some(Difference::Unavailable(reason))) => {
                 return stage_note(
                     format!("No difference image: {reason}."),
@@ -851,14 +979,9 @@ fn onion_canvas(pair: &Pair, opacity: f32, theme: &GuiTheme) -> El {
 
 /// Difference: the difference image, which is as large as the canvas, with an outline around
 /// the pixels that differ so that a single one is found at any zoom.
-fn difference_canvas(image: &Image, stats: &DifferenceStats, theme: &GuiTheme) -> El {
+fn difference_canvas(pixels: &Pixels, stats: &DifferenceStats, theme: &GuiTheme) -> El {
     let mut canvas = canvas()
-        .child(
-            el().absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .pixels(image.pixels()),
-        )
+        .child(el().absolute(0.0, 0.0).w_full().h_full().pixels(pixels))
         .child(
             el().key("compare-frame")
                 .absolute(0.0, 0.0)
@@ -869,9 +992,8 @@ fn difference_canvas(image: &Image, stats: &DifferenceStats, theme: &GuiTheme) -
     let Some(bounds) = stats.bounds else {
         return canvas;
     };
-    let [w, h] = image
-        .size()
-        .map_or([1.0, 1.0], |[w, h]| [w.max(1) as f32, h.max(1) as f32]);
+    let (pw, ph) = pixels.size();
+    let [w, h] = [pw.max(1) as f32, ph.max(1) as f32];
     // Rows and columns of fractions place the outline without knowing the zoom.
     canvas = canvas.child(
         col()

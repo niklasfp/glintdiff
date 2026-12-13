@@ -2367,15 +2367,12 @@ pub(crate) fn setting_row_stacked(
         .child(row().w_full().px(8.0).child(control))
 }
 
-/// A row's description line. Once the interface font is larger than the default the dialog
-/// was laid out for, it wraps instead of running under the row's control.
+/// A row's description line, wrapped so long sentences never run into the row's control.
 fn row_description(description: &str, theme: &GuiTheme, kit: &Kit) -> El {
-    let line = text(description).font(theme.small(kit)).color(theme.muted);
-    if theme.fonts.interface_scale > 1.0 {
-        line.wrap()
-    } else {
-        line
-    }
+    text(description)
+        .wrap()
+        .font(theme.small(kit))
+        .color(theme.muted)
 }
 
 fn switch_row<F>(
