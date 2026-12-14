@@ -98,6 +98,8 @@ const SCENES: &[&str] = &[
     "preview-markdown",
     "preview-front-matter",
     "preview-alerts",
+    "preview-html",
+    "preview-csv",
     "preview-image",
     "binary-comments",
     "preview-comments",
@@ -1548,6 +1550,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             if let Some(path) = target {
                 model.load_source_sync(&ws, path, false)?;
+                let _ = update(&mut model, Msg::TogglePreview);
+            }
+        }
+        "preview-html" => {
+            // An inert HTML document rendered in Preview mode using the built-in neutral sample
+            // so headings, lists, links, image alt text, quotes, tables and code blocks are all
+            // visible regardless of what minimal `.html` assets exist in the repository.
+            model.inspector_open = false;
+            model.focus = glintdiff_tui::state::FocusPane::Diff;
+            let sample = glintdiff_core::preview_html::SAMPLE_HTML_PREVIEW;
+            let bytes = sample.as_bytes().to_vec();
+            let preview = glintdiff_core::preview::inspect_blob(
+                "docs/release-report.html",
+                Some(&bytes),
+                bytes.len() as u64,
+                false,
+            );
+            model.apply_loaded_source(
+                glintdiff_core::SourceFileView {
+                    path: "docs/release-report.html".to_string(),
+                    blob: glintdiff_core::git::SourceFileBlob {
+                        path: "docs/release-report.html".to_string(),
+                        bytes: Some(bytes),
+                        text: sample.to_string(),
+                        is_binary: false,
+                        truncated: false,
+                        size: sample.len() as u64,
+                    },
+                    symbols: Vec::new(),
+                    comments: Vec::new(),
+                    preview,
+                },
+                Vec::new(),
+            );
+            if !model.preview.active {
+                let _ = update(&mut model, Msg::TogglePreview);
+            }
+        }
+        "preview-csv" => {
+            // A wide CSV dataset rendered as an aligned table in Preview mode.
+            model.inspector_open = false;
+            model.focus = glintdiff_tui::state::FocusPane::Diff;
+            let sample = glintdiff_core::preview_table::SAMPLE_CSV_PREVIEW;
+            let bytes = sample.as_bytes().to_vec();
+            let preview = glintdiff_core::preview::inspect_blob(
+                "data/service-metrics.csv",
+                Some(&bytes),
+                bytes.len() as u64,
+                false,
+            );
+            model.apply_loaded_source(
+                glintdiff_core::SourceFileView {
+                    path: "data/service-metrics.csv".to_string(),
+                    blob: glintdiff_core::git::SourceFileBlob {
+                        path: "data/service-metrics.csv".to_string(),
+                        bytes: Some(bytes),
+                        text: sample.to_string(),
+                        is_binary: false,
+                        truncated: false,
+                        size: sample.len() as u64,
+                    },
+                    symbols: Vec::new(),
+                    comments: Vec::new(),
+                    preview,
+                },
+                Vec::new(),
+            );
+            if !model.preview.active {
                 let _ = update(&mut model, Msg::TogglePreview);
             }
         }

@@ -522,6 +522,20 @@ impl AppState {
 
     fn move_in_main_pane(&mut self, step: Move, tx: &mut Tx) {
         match step {
+            // In a CSV/TSV table preview, Left and Right scroll the table sideways before pane
+            // switching so horizontal scrolling works even while the navigator or side panel is
+            // open (matching the terminal app).
+            Move::Left | Move::Right if self.table_preview_showing() => {
+                let pos = self.preview.preview_scroll_pos();
+                let delta = if matches!(step, Move::Right) {
+                    120.0
+                } else {
+                    -120.0
+                };
+                let target = (pos.offset[0] + delta).clamp(0.0, pos.max[0].max(0.0));
+                tx.scroll_to_instant(crate::preview::PREVIEW_SCROLL_KEY, target, pos.offset[1]);
+                return;
+            }
             Move::Left if self.nav_open => return self.focus_pane(FocusPane::Files, tx),
             Move::Right if self.inspector_open => {
                 return self.focus_pane(FocusPane::Inspector, tx);

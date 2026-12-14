@@ -22,13 +22,18 @@ use glintdiff_core::image_diff::{ImageDifference, compare_images, difference_una
 use glintdiff_core::markdown::{MarkdownDoc, parse_markdown_file};
 use glintdiff_core::preview::{
     BlobPreview, DecodedImage, DiffPreview, MAX_IMAGE_SIDE, PreviewDefaults, PreviewKind,
-    PreviewMode, decode_image, scale_decoded_image,
+    PreviewMode, TableFormat, decode_image, scale_decoded_image,
 };
+use glintdiff_core::preview_html::parse_html;
+use glintdiff_core::preview_table::{TablePreview, display_cell, parse_table};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::graphics::{self, CellSize, GraphicsProtocol, Placement, WindowGeometry};
 use crate::markdown_view::{MdLine, layout_markdown};
 use crate::state::{AppModel, DiffVisualRow, FocusPane, MainViewMode, Msg, Overlay};
-use crate::view::{border_track, render_scrollbar};
+use crate::view::{
+    border_track, bottom_border_track, render_horizontal_scrollbar, render_scrollbar,
+};
 
 /// What the focused file can be previewed as in the current view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,10 +301,20 @@ pub struct PreviewState {
     pub flip_side: PictureSide,
 
     doc: Option<MarkdownDoc>,
+    html_notice: Option<String>,
     lines: Vec<MdLine>,
     lines_width: u16,
     /// Source line the preview should open at once it is laid out.
     pending_line: Option<u32>,
+
+    /// Parsed CSV/TSV table of the focused file, built once per file load.
+    table: Option<TablePreview>,
+    /// Terminal cell width of each table column, measured once on parse.
+    table_col_widths: Vec<usize>,
+    /// Horizontal scroll offset of the table preview, in terminal cells.
+    pub table_scroll_x: usize,
+    /// Maximum horizontal scroll offset of the table preview at the last rendered width.
+    table_max_scroll_x: usize,
 
     /// Image areas of the frame just rendered.
     pub image_slots: Vec<ImageSlot>,
@@ -469,9 +484,12 @@ pub fn on_file_loaded(model: &mut AppModel, kept: bool) {
 
     let preview = &mut model.preview;
     preview.doc = None;
+    preview.html_notice = None;
     preview.lines.clear();
     preview.lines_width = 0;
     preview.pending_line = None;
+    preview.table = None;
+    preview.table_col_widths.clear();
     if !same_images {
         preview.generation += 1;
         preview.image_fingerprint = fingerprint;
@@ -481,21 +499,40 @@ pub fn on_file_loaded(model: &mut AppModel, kept: bool) {
     }
     if !kept {
         preview.scroll = 0;
+        preview.table_scroll_x = 0;
+        preview.table_max_scroll_x = 0;
         preview.flip_side = PictureSide::New;
     }
 
-    let active = match subject(model) {
+    let (active, fallback_notice) = match subject(model) {
         Some(subject) if subject.unavailable.is_none() => {
-            // A changed Markdown file keeps its text diff as the primary view.
+            // A changed text file keeps its text diff as the primary view.
             let opens_rendered = model.preview.modes.mode(subject.kind.class())
                 == PreviewMode::Preview
                 && (model.main_view_mode == MainViewMode::Source
                     || !subject.kind.has_source_form());
-            kept || opens_rendered
+            (kept || opens_rendered, None)
         }
-        _ => false,
+        Some(subject)
+            if matches!(subject.kind, PreviewKind::Table(_))
+                && (kept
+                    || (model.preview.modes.mode(subject.kind.class())
+                        == PreviewMode::Preview
+                        && model.main_view_mode == MainViewMode::Source)) =>
+        {
+            (
+                false,
+                subject
+                    .unavailable
+                    .map(|reason| format!("Showing source: {reason}.")),
+            )
+        }
+        _ => (false, None),
     };
     model.preview.active = active;
+    if let Some(notice) = fallback_notice {
+        model.status_message = Some(notice);
+    }
 }
 
 /// Toggles between the source and the rendered preview of the focused file, remembering the
@@ -574,6 +611,23 @@ pub fn intercept(model: &mut AppModel, msg: &Msg) -> bool {
     }
     if model.focus != FocusPane::Diff {
         return false;
+    }
+    if matches!(subject(model).map(|s| s.kind), Some(PreviewKind::Table(_))) {
+        match msg {
+            Msg::MoveRight => {
+                model.preview.table_scroll_x = model
+                    .preview
+                    .table_scroll_x
+                    .saturating_add(8)
+                    .min(model.preview.table_max_scroll_x);
+                return true;
+            }
+            Msg::MoveLeft => {
+                model.preview.table_scroll_x = model.preview.table_scroll_x.saturating_sub(8);
+                return true;
+            }
+            _ => {}
+        }
     }
     let scroll = model.preview.scroll;
     let scrolled = match msg {
@@ -720,6 +774,8 @@ pub fn pane_title(model: &AppModel) -> Option<String> {
 pub fn render_preview(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, inner: Rect) {
     match subject(model).map(|s| s.kind) {
         Some(PreviewKind::Markdown) => render_markdown(model, frame, area, inner),
+        Some(PreviewKind::Html) => render_html(model, frame, area, inner),
+        Some(PreviewKind::Table(format)) => render_table(model, format, frame, area, inner),
         Some(PreviewKind::Image(_)) => render_pictures(model, frame, inner),
         _ => {}
     }
@@ -808,6 +864,418 @@ fn render_markdown(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, inne
         height,
         preview.scroll,
     );
+}
+
+fn render_html(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect, inner: Rect) {
+    let t = model.tui_theme.clone();
+    if model.preview.doc.is_none() {
+        let parsed = markdown_source(model).map(parse_html).unwrap_or_default();
+        model.preview.doc = Some(parsed.doc);
+        model.preview.html_notice = parsed.truncated_notice;
+        model.preview.lines_width = 0;
+    }
+    let text_area = Rect {
+        x: inner.x.saturating_add(1),
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    let preview = &mut model.preview;
+    if preview.lines_width != text_area.width {
+        let keep = preview.pending_line.or(preview.top_source_line());
+        if let Some(doc) = &preview.doc {
+            preview.lines = layout_markdown(doc, text_area.width, &t);
+        }
+        preview.lines_width = text_area.width;
+        preview.pending_line = keep;
+    }
+    if let Some(target) = preview.pending_line.take() {
+        preview.scroll = preview
+            .lines
+            .iter()
+            .rposition(|l| l.source_line <= target)
+            .map(|last| {
+                let block_line = preview.lines[last].source_line;
+                preview.lines[..=last]
+                    .iter()
+                    .rposition(|l| l.source_line != block_line)
+                    .map_or(0, |before| before + 1)
+            })
+            .unwrap_or(0);
+    }
+
+    let notice_rows = u16::from(preview.html_notice.is_some() && text_area.height > 2);
+    let body_area = Rect {
+        y: text_area.y.saturating_add(notice_rows),
+        height: text_area.height.saturating_sub(notice_rows),
+        ..text_area
+    };
+    if let Some(notice) = preview.html_notice.as_deref()
+        && notice_rows > 0
+    {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                notice.to_string(),
+                Style::default().fg(t.warn),
+            ))
+            .style(t.surface_style()),
+            Rect {
+                height: 1,
+                ..text_area
+            },
+        );
+    }
+
+    let height = usize::from(body_area.height);
+    let max_scroll = preview.lines.len().saturating_sub(height);
+    preview.scroll = preview.scroll.min(max_scroll);
+    model.links.mark_foreign(body_area);
+
+    if preview.lines.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "This HTML file has no text content to preview.",
+                Style::default().fg(t.muted),
+            ))
+            .style(t.surface_style()),
+            body_area,
+        );
+        return;
+    }
+
+    let end = (preview.scroll + height).min(preview.lines.len());
+    let visible: Vec<Line<'static>> = preview.lines[preview.scroll..end]
+        .iter()
+        .map(|l| l.line.clone())
+        .collect();
+    frame.render_widget(Paragraph::new(visible).style(t.surface_style()), body_area);
+    render_scrollbar(
+        frame,
+        &t,
+        border_track(area, inner),
+        t.border_style(model.focus == FocusPane::Diff),
+        preview.lines.len(),
+        height,
+        preview.scroll,
+    );
+}
+
+/// Widest terminal cell width a single CSV/TSV column takes in the TUI table preview.
+const MAX_TUI_TABLE_COL_WIDTH: usize = 36;
+const MIN_TUI_TABLE_COL_WIDTH: usize = 4;
+
+fn render_table(
+    model: &mut AppModel,
+    format: TableFormat,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    inner: Rect,
+) {
+    let t = model.tui_theme.clone();
+    if model.preview.table.is_none() {
+        let source = markdown_source(model).unwrap_or("");
+        match parse_table(source, format) {
+            Ok(table) => {
+                let col_widths = measure_tui_table_widths(&table);
+                model.preview.table_col_widths = col_widths;
+                model.preview.table = Some(table);
+            }
+            Err(reason) => {
+                let text_area = Rect {
+                    x: inner.x.saturating_add(1),
+                    width: inner.width.saturating_sub(2),
+                    ..inner
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::styled(
+                        format!("Preview unavailable: {reason}."),
+                        Style::default().fg(t.warn),
+                    ))
+                    .style(t.surface_style()),
+                    text_area,
+                );
+                return;
+            }
+        }
+    }
+
+    let text_area = Rect {
+        x: inner.x.saturating_add(1),
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    if text_area.width == 0 || text_area.height == 0 {
+        return;
+    }
+
+    let preview = &mut model.preview;
+    let Some(table) = preview.table.as_ref() else {
+        return;
+    };
+
+    if table.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                format!("This {} file is empty.", format.label()),
+                Style::default().fg(t.muted),
+            ))
+            .style(t.surface_style()),
+            text_area,
+        );
+        return;
+    }
+
+    let col_widths = &preview.table_col_widths;
+    let gutter_digits = table.row_count().max(1).to_string().len().max(2);
+    let gutter_total = gutter_digits + 3; // digits + " │ "
+    let data_viewport_w = usize::from(text_area.width).saturating_sub(gutter_total);
+    let total_data_w: usize =
+        col_widths.iter().sum::<usize>() + col_widths.len().saturating_sub(1) * 3;
+    let max_scroll_x = total_data_w.saturating_sub(data_viewport_w);
+    preview.table_max_scroll_x = max_scroll_x;
+    preview.table_scroll_x = preview.table_scroll_x.min(max_scroll_x);
+    let scroll_x = preview.table_scroll_x;
+
+    let truncation = table.truncation_notice();
+    let header_lines = 1usize // summary bar
+        + usize::from(truncation.is_some())
+        + 2; // pinned column headers + separator rule
+    let visible_rows = usize::from(text_area.height).saturating_sub(header_lines);
+    let max_scroll = table.row_count().saturating_sub(visible_rows);
+    preview.scroll = preview.scroll.min(max_scroll);
+
+    let mut out_lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(text_area.height));
+
+    // Summary line
+    let mut summary_spans = vec![Span::styled(
+        table.summary(),
+        Style::default().fg(t.ink_secondary),
+    )];
+    if max_scroll_x > 0 {
+        summary_spans.push(Span::styled(
+            format!(" · ←/→ scroll ({scroll_x}/{max_scroll_x})"),
+            Style::default().fg(t.muted),
+        ));
+    }
+    out_lines.push(Line::from(summary_spans));
+
+    if let Some(notice) = truncation {
+        out_lines.push(Line::styled(notice, Style::default().fg(t.warn)));
+    }
+
+    let border_style = Style::default().fg(t.border);
+    let muted_style = Style::default().fg(t.muted);
+    let head_style = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let cell_style = Style::default().fg(t.ink);
+
+    // Pinned column header row
+    let mut head_line_spans = vec![
+        Span::styled(
+            format!("{:>width$}", "#", width = gutter_digits),
+            muted_style,
+        ),
+        Span::styled(" │ ", border_style),
+    ];
+    let head_cells = build_table_row_spans(
+        &table.headers,
+        col_widths,
+        &table.col_numeric,
+        head_style,
+        border_style,
+        true,
+    );
+    head_line_spans.extend(slice_spans_horizontally(
+        &head_cells,
+        scroll_x,
+        data_viewport_w,
+    ));
+    out_lines.push(Line::from(head_line_spans));
+
+    // Pinned separator rule
+    let mut rule_spans = vec![
+        Span::styled("─".repeat(gutter_digits), border_style),
+        Span::styled("─┼─", border_style),
+    ];
+    let mut data_rule = String::with_capacity(total_data_w);
+    for (c, &w) in col_widths.iter().enumerate() {
+        if c > 0 {
+            data_rule.push_str("─┼─");
+        }
+        data_rule.push_str(&"─".repeat(w));
+    }
+    let rule_slice = slice_spans_horizontally(
+        &[Span::styled(data_rule, border_style)],
+        scroll_x,
+        data_viewport_w,
+    );
+    rule_spans.extend(rule_slice);
+    out_lines.push(Line::from(rule_spans));
+
+    // Only build the data rows currently in view (`O(viewport)`).
+    let end = (preview.scroll + visible_rows).min(table.row_count());
+    for (idx, row) in table.rows[preview.scroll..end].iter().enumerate() {
+        let row_num = preview.scroll + idx + 1;
+        let mut line_spans = vec![
+            Span::styled(
+                format!("{row_num:>width$}", width = gutter_digits),
+                muted_style,
+            ),
+            Span::styled(" │ ", border_style),
+        ];
+        let row_cells = build_table_row_spans(
+            row,
+            col_widths,
+            &table.col_numeric,
+            cell_style,
+            border_style,
+            false,
+        );
+        line_spans.extend(slice_spans_horizontally(
+            &row_cells,
+            scroll_x,
+            data_viewport_w,
+        ));
+        out_lines.push(Line::from(line_spans));
+    }
+
+    frame.render_widget(
+        Paragraph::new(out_lines).style(t.surface_style()),
+        text_area,
+    );
+    render_scrollbar(
+        frame,
+        &t,
+        border_track(area, inner),
+        t.border_style(model.focus == FocusPane::Diff),
+        table.row_count(),
+        visible_rows.max(1),
+        preview.scroll,
+    );
+    render_horizontal_scrollbar(
+        frame,
+        &t,
+        bottom_border_track(area, inner),
+        t.border_style(model.focus == FocusPane::Diff),
+        total_data_w,
+        data_viewport_w,
+        scroll_x,
+    );
+}
+
+fn measure_tui_table_widths(table: &TablePreview) -> Vec<usize> {
+    let cols = table.column_count();
+    let mut widths = vec![MIN_TUI_TABLE_COL_WIDTH; cols];
+    for (c, head) in table.headers.iter().enumerate() {
+        let w = display_cell(head).width();
+        widths[c] = widths[c].max(w).min(MAX_TUI_TABLE_COL_WIDTH);
+    }
+    // Sample up to the first 1,000 rows so opening a 10,000-row CSV stays instant.
+    for row in table.rows.iter().take(1_000) {
+        for (c, cell) in row.iter().enumerate() {
+            if widths[c] < MAX_TUI_TABLE_COL_WIDTH {
+                let w = display_cell(cell).width();
+                widths[c] = widths[c].max(w).min(MAX_TUI_TABLE_COL_WIDTH);
+            }
+        }
+    }
+    widths
+}
+
+fn build_table_row_spans(
+    cells: &[String],
+    col_widths: &[usize],
+    col_numeric: &[bool],
+    text_style: Style,
+    border_style: Style,
+    is_header: bool,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::with_capacity(col_widths.len() * 2);
+    for (c, &width) in col_widths.iter().enumerate() {
+        if c > 0 {
+            spans.push(Span::styled(" │ ", border_style));
+        }
+        let raw = cells.get(c).map(String::as_str).unwrap_or("");
+        let shown = display_cell(raw);
+        let fitted = fit_cell_to_width(&shown, width);
+        let shown_w = fitted.width();
+        let pad = width.saturating_sub(shown_w);
+        let right_align = !is_header && col_numeric.get(c).copied().unwrap_or(false);
+        let cell_text = if right_align {
+            format!("{}{fitted}", " ".repeat(pad))
+        } else {
+            format!("{fitted}{}", " ".repeat(pad))
+        };
+        spans.push(Span::styled(cell_text, text_style));
+    }
+    spans
+}
+
+fn fit_cell_to_width(text: &str, max_width: usize) -> String {
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let target = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > target {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Slices a horizontal sequence of styled spans to `[offset, offset + viewport)` in terminal
+/// display cells, keeping style boundaries and wide Unicode glyphs aligned.
+fn slice_spans_horizontally(
+    spans: &[Span<'static>],
+    offset: usize,
+    viewport: usize,
+) -> Vec<Span<'static>> {
+    if viewport == 0 {
+        return Vec::new();
+    }
+    let end = offset.saturating_add(viewport);
+    let mut out = Vec::new();
+    let mut col = 0usize;
+    for span in spans {
+        if col >= end {
+            break;
+        }
+        let mut piece = String::new();
+        for ch in span.content.chars() {
+            let cw = ch.width().unwrap_or(0);
+            let next = col + cw;
+            if next <= offset {
+                col = next;
+                continue;
+            }
+            if col >= end {
+                break;
+            }
+            if col < offset && next > offset {
+                // Wide character starts before the left viewport edge: pad with a space.
+                piece.push(' ');
+            } else if next > end {
+                // Wide character would cross the right viewport edge: stop here.
+                col = next;
+                break;
+            } else {
+                piece.push(ch);
+            }
+            col = next;
+        }
+        if !piece.is_empty() {
+            out.push(Span::styled(piece, span.style));
+        }
+    }
+    out
 }
 
 /// The sides of the focused file that exist, oldest first, with a label for each when there

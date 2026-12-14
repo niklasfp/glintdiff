@@ -9,6 +9,7 @@
 //! repository at the reviewed revision through `glintdiff-core`; any other link shows its alt
 //! text.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -19,16 +20,18 @@ use glintdiff_core::markdown::{
     MdBlock, MdBlockKind, MdSpan, alert_segments, parse_markdown_file, resolve_repo_link,
 };
 use glintdiff_core::preview::{
-    BlobPreview, PreviewDefaults, PreviewKind, PreviewMode, inspect_blob,
+    BlobPreview, PreviewDefaults, PreviewKind, PreviewMode, TableFormat, inspect_blob,
 };
+use glintdiff_core::preview_html::parse_html;
 use glintdiff_core::preview_markdown::{self, normalize_mermaid_source};
+use glintdiff_core::preview_table::{TablePreview, display_cell, parse_table};
 use glintdiff_core::store::DiffSide;
 use rune::{
     Color, Cursor, El, Icon, Image, ImageCache, ImageFilter, Pixels, ScrollPos, ScrollSource,
     ScrollSpec, TextStyle, Tx, Waker, col, el, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Kit, Markdown, MarkdownStyle, Stage, StageZoom};
+use rune_kit::{Kit, Markdown, MarkdownStyle, ScrollBar, ScrollBarStyle, Stage, StageZoom};
 
 use crate::compare_ui::{self, CompareUi};
 use crate::front_matter_ui::{self, FrontMatterCard};
@@ -37,7 +40,7 @@ use crate::mermaid_ui::{self, DiagramId, DiagramViews, DiagramZoom, LookKey, Pre
 use crate::theme::GuiTheme;
 use crate::{AppState, MainViewMode};
 
-/// Scroll viewport of the rendered Markdown preview.
+/// Scroll viewport of the rendered Markdown / HTML / table preview.
 pub const PREVIEW_SCROLL_KEY: &str = "preview-scroll";
 /// Scroll viewport of the Source view's text.
 pub const SOURCE_SCROLL_KEY: &str = "source-scroll";
@@ -158,6 +161,21 @@ struct MermaidPreview {
     look: LookKey,
 }
 
+/// What an inert `.html` / `.htm` file preview prepared when it loaded.
+struct HtmlPreviewState {
+    source_len: usize,
+    markdown: String,
+    truncated_notice: Option<String>,
+    is_empty: bool,
+}
+
+/// What a `.csv` / `.tsv` table preview prepared when it loaded.
+struct TablePreviewState {
+    source_len: usize,
+    table: Rc<TablePreview>,
+    version: u64,
+}
+
 /// Preview state of the main pane.
 pub struct PreviewUi {
     /// The mode each class of file opens in, as last chosen this session.
@@ -180,6 +198,12 @@ pub struct PreviewUi {
     markdown: Option<MarkdownPreview>,
     /// The standalone Mermaid file preview (`.mmd` / `.mermaid`), parsed once on load.
     mermaid: Option<MermaidPreview>,
+    /// The inert HTML preview (`.html` / `.htm`), parsed once on load.
+    html: Option<HtmlPreviewState>,
+    /// The CSV/TSV table preview, parsed once on load.
+    table: Option<TablePreviewState>,
+    /// Monotonic stamp bumped each time a new table preview loads, for `virtual_rows_version`.
+    table_version: u64,
     /// Fenced Mermaid diagrams in the active Markdown preview currently showing their source
     /// instead of the rendered diagram, keyed by `(segment_index, block_index)`.
     mermaid_source_shown: HashSet<(usize, usize)>,
@@ -218,6 +242,9 @@ impl PreviewUi {
             compare: CompareUi::default(),
             markdown: None,
             mermaid: None,
+            html: None,
+            table: None,
+            table_version: 0,
             mermaid_source_shown: HashSet::new(),
             diagram_views: DiagramViews::default(),
             mermaid_theme_inputs: None,
@@ -395,6 +422,28 @@ impl PreviewUi {
             .filter(|m| m.source_len == source.len())
     }
 
+    /// What was loaded for the inert HTML preview of `source`. `None` for any other text.
+    fn html_of(&self, source: &str) -> Option<&HtmlPreviewState> {
+        self.html.as_ref().filter(|h| h.source_len == source.len())
+    }
+
+    /// What was loaded for the CSV/TSV table preview of `source`. `None` for any other text.
+    fn table_of(&self, source: &str) -> Option<&TablePreviewState> {
+        self.table.as_ref().filter(|t| t.source_len == source.len())
+    }
+
+    /// The lowered inert Markdown of the active HTML preview (tests).
+    #[cfg(test)]
+    pub(crate) fn html_markdown(&self) -> Option<&str> {
+        self.html.as_ref().map(|h| h.markdown.as_str())
+    }
+
+    /// The parsed table of the active CSV/TSV preview (tests).
+    #[cfg(test)]
+    pub(crate) fn table_preview(&self) -> Option<&TablePreview> {
+        self.table.as_ref().map(|t| t.table.as_ref())
+    }
+
     /// Zooms the diagram under the pointer, or the focused one when the pointer is elsewhere.
     pub(crate) fn zoom_mermaid_at_pointer(&mut self, step: DiagramZoom, tx: &Tx) -> bool {
         let standalone = self.mermaid.is_some();
@@ -419,6 +468,8 @@ impl PreviewUi {
         self.new_zoom = StageZoom::default();
         self.markdown = None;
         self.mermaid = None;
+        self.html = None;
+        self.table = None;
         // A reload of the file on screen keeps each diagram's zoom and which fences show
         // their source. Another file starts fitted.
         if !keep_diagram_view {
@@ -538,18 +589,35 @@ impl AppState {
             None => self.preview.compare.clear_file(),
         }
         self.preview.clear_file(kept);
-        let active = match self.preview_subject() {
+        let (active, fallback_notice) = match self.preview_subject() {
             Some(subject) if subject.unavailable.is_none() => {
-                // A changed Markdown file keeps its text diff as the primary view.
+                // A changed text file keeps its text diff as the primary view.
                 let opens_rendered = self.preview.modes.mode(subject.kind.class())
                     == PreviewMode::Preview
                     && (self.main_view_mode == MainViewMode::Source
                         || !subject.kind.has_source_form());
-                kept || opens_rendered
+                (kept || opens_rendered, None)
             }
-            _ => false,
+            Some(subject)
+                if matches!(subject.kind, PreviewKind::Table(_))
+                    && (kept
+                        || (self.preview.modes.mode(subject.kind.class())
+                            == PreviewMode::Preview
+                            && self.main_view_mode == MainViewMode::Source)) =>
+            {
+                (
+                    false,
+                    subject
+                        .unavailable
+                        .map(|reason| format!("Showing source: {reason}.")),
+                )
+            }
+            _ => (false, None),
         };
         self.preview.active = active;
+        if let Some(notice) = fallback_notice {
+            self.status_message = Some(notice);
+        }
         if active {
             self.load_preview_content();
         }
@@ -606,9 +674,7 @@ impl AppState {
         }
         // Pictures are fitted to the pane, not scrolled.
         self.preview.pending_scroll =
-            (matches!(subject.kind, PreviewKind::Markdown | PreviewKind::Mermaid)
-                && fraction > 0.0)
-                .then_some((target, fraction));
+            (!subject.kind.is_picture() && fraction > 0.0).then_some((target, fraction));
     }
 
     /// Steps the zoom of the image stages: the one both pictures share while they are
@@ -660,13 +726,21 @@ impl AppState {
         ))
     }
 
-    /// Whether a rendered Markdown document is what the main pane shows (so the keys that
-    /// move the line cursor scroll it instead).
+    /// Whether a rendered document or table preview is what the main pane shows (so the keys
+    /// that move the line cursor scroll it instead).
     pub fn markdown_preview_showing(&self) -> bool {
         self.preview.active
             && self
                 .preview_subject()
                 .is_some_and(|s| !s.kind.is_picture() && s.unavailable.is_none())
+    }
+
+    /// Whether a CSV/TSV table preview is what the main pane shows (so `h`/`l` scroll sideways).
+    pub fn table_preview_showing(&self) -> bool {
+        self.preview.active
+            && self
+                .preview_subject()
+                .is_some_and(|s| matches!(s.kind, PreviewKind::Table(_)) && s.unavailable.is_none())
     }
 
     /// Whether the picture preview is what the main pane shows (so zoom keys apply).
@@ -691,6 +765,14 @@ impl AppState {
         } else if subject.kind == PreviewKind::Mermaid {
             if self.preview.mermaid.is_none() {
                 self.load_mermaid_preview();
+            }
+        } else if subject.kind == PreviewKind::Html {
+            if self.preview.html.is_none() {
+                self.load_html_preview();
+            }
+        } else if let PreviewKind::Table(format) = subject.kind {
+            if self.preview.table.is_none() {
+                self.load_table_preview(format);
             }
         } else if self.preview.markdown.is_none() {
             self.load_markdown_preview();
@@ -747,7 +829,10 @@ impl AppState {
                 header_size: None,
                 scalable: true,
             }),
-            PreviewKind::Markdown | PreviewKind::Mermaid => None,
+            PreviewKind::Markdown
+            | PreviewKind::Mermaid
+            | PreviewKind::Html
+            | PreviewKind::Table(_) => None,
         }
     }
 
@@ -890,6 +975,43 @@ impl AppState {
             diagram,
             look,
         });
+    }
+
+    /// Parses an `.html` / `.htm` file into inert Markdown once when its preview loads.
+    fn load_html_preview(&mut self) {
+        let Some((_, source)) = self.preview_markdown_source() else {
+            return;
+        };
+        let source_len = source.len();
+        let parsed = parse_html(source);
+        self.preview.html = Some(HtmlPreviewState {
+            source_len,
+            is_empty: parsed.is_empty(),
+            markdown: parsed.markdown,
+            truncated_notice: parsed.truncated_notice,
+        });
+    }
+
+    /// Parses a `.csv` / `.tsv` file once when its table preview loads.
+    fn load_table_preview(&mut self, format: TableFormat) {
+        let Some((_, source)) = self.preview_markdown_source() else {
+            return;
+        };
+        let source_len = source.len();
+        match parse_table(source, format) {
+            Ok(table) => {
+                self.preview.table_version = self.preview.table_version.wrapping_add(1);
+                self.preview.table = Some(TablePreviewState {
+                    source_len,
+                    table: Rc::new(table),
+                    version: self.preview.table_version,
+                });
+            }
+            Err(reason) => {
+                self.preview.active = false;
+                self.status_message = Some(format!("Preview unavailable: {reason}."));
+            }
+        }
     }
 
     fn mermaid_theme_inputs(&self, system_dark: bool) -> MermaidThemeInputs {
@@ -1172,9 +1294,309 @@ pub fn render_body(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
     match s.preview_subject().map(|subject| subject.kind) {
         Some(PreviewKind::Markdown) => render_markdown(s, theme, kit, syn),
         Some(PreviewKind::Mermaid) => render_mermaid_file(s, theme, kit),
+        Some(PreviewKind::Html) => render_html(s, theme, kit, syn),
+        Some(PreviewKind::Table(format)) => render_table(s, format, theme, kit),
         Some(_) => render_pictures(s, theme, kit),
         None => el().key("preview-body").grow(1.0),
     }
+}
+
+fn render_html(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
+    let (_, source) = s.preview_markdown_source().unwrap_or(("", ""));
+    let loaded = s.preview.html_of(source);
+    let style = markdown_style(theme, kit, syn);
+
+    let mut page = col()
+        .key("preview-html")
+        .w_full()
+        .max_w(920.0)
+        .px(28.0)
+        .py(20.0)
+        .gap(12.0)
+        .selection_group(true);
+
+    if let Some(notice) = loaded.and_then(|h| h.truncated_notice.as_deref()) {
+        page = page.child(
+            row()
+                .key("preview-html-notice")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(theme.panel)
+                .border(1.0, theme.border_subtle)
+                .child(
+                    text(notice.to_string())
+                        .font(theme.small(kit))
+                        .color(theme.warn),
+                ),
+        );
+    }
+
+    let content = match loaded {
+        Some(html) if !html.is_empty => Markdown::new(html.markdown.as_str())
+            .windowed(true)
+            .tasks_read_only()
+            .selectable(true)
+            .images(|_| None)
+            .diagram_renderer(|_, _| None)
+            .on_link_tx(|st: &mut AppState, url, tx| st.open_preview_link(url, tx))
+            .style(style)
+            .build(kit)
+            .selection_group(false),
+        _ => text("This HTML file has no text content to preview.")
+            .key("preview-html-empty")
+            .font(theme.ui(kit))
+            .color(theme.muted),
+    };
+    page = page.child(content);
+
+    let viewport = col()
+        .key(PREVIEW_SCROLL_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(page);
+    kit.scroll_bar(track_scroll(
+        viewport,
+        s,
+        s.preview.preview_scroll.clone(),
+        |_| {},
+    ))
+}
+
+fn render_table(s: &AppState, format: TableFormat, theme: &GuiTheme, kit: &Kit) -> El {
+    let (_, source) = s.preview_markdown_source().unwrap_or(("", ""));
+    let loaded = s.preview.table_of(source);
+
+    let mut body = col()
+        .key("preview-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(theme.bg);
+
+    let Some(state) = loaded else {
+        return body.child(
+            col().padding(24.0).child(
+                text(format!("Loading {} preview…", format.label()))
+                    .font(theme.ui(kit))
+                    .color(theme.muted),
+            ),
+        );
+    };
+
+    let table = Rc::clone(&state.table);
+    let mut bar = row()
+        .key("preview-table-bar")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .child(
+            text(table.summary())
+                .key("preview-table-facts")
+                .font(theme.small(kit))
+                .color(theme.ink_secondary),
+        );
+    if let Some(notice) = table.truncation_notice() {
+        bar = bar.child(
+            col().grow(1.0).min_w(0.0).child(
+                text(notice)
+                    .key("preview-table-notice")
+                    .truncate()
+                    .font(theme.small(kit))
+                    .color(theme.warn),
+            ),
+        );
+    }
+    body = body.child(bar);
+
+    if table.is_empty() {
+        return body.child(
+            col().padding(24.0).child(
+                text(format!("This {} file is empty.", format.label()))
+                    .key("preview-table-empty")
+                    .font(theme.ui(kit))
+                    .color(theme.muted),
+            ),
+        );
+    }
+
+    let cell_font = theme.mono(kit);
+    let mut header_font = cell_font;
+    header_font.weight = 650.0;
+    let char_w = (cell_font.size * 0.62).max(6.5);
+    let cell_pad_x = 10.0;
+    let row_h = (cell_font.line_height + 10.0).round().max(26.0);
+    let header_h = (header_font.line_height + 12.0).round().max(30.0);
+
+    let gutter_digits = table.row_count().max(1).to_string().len().max(2);
+    let gutter_w = ((gutter_digits as f32) * char_w + cell_pad_x * 2.0)
+        .ceil()
+        .max(44.0);
+    let col_px_widths: Rc<Vec<f32>> = Rc::new(
+        table
+            .col_widths
+            .iter()
+            .map(|&chars| {
+                ((chars as f32) * char_w + cell_pad_x * 2.0)
+                    .ceil()
+                    .clamp(72.0, 320.0)
+            })
+            .collect(),
+    );
+    let total_w = gutter_w + col_px_widths.iter().sum::<f32>();
+
+    let sel_color = kit.selection();
+    let ink = theme.ink;
+    let muted = theme.muted;
+    let border_subtle = theme.border_subtle;
+    let panel = theme.panel;
+
+    // Pinned header row (sticks to the top of the vertical viewport while scrolling sideways
+    // with the data columns).
+    let mut header_row = row()
+        .key("preview-table-header")
+        .role("row")
+        .w(total_w)
+        .h(header_h)
+        .fill(panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .sticky_top(0.0)
+        .child(
+            row()
+                .w(gutter_w)
+                .h_full()
+                .px(cell_pad_x)
+                .center_y()
+                .justify_end()
+                .border_sides([0.0, 1.0, 0.0, 0.0], border_subtle)
+                .child(text("#").font(header_font).color(muted).selectable(false)),
+        );
+    for (c, heading) in table.headers.iter().enumerate() {
+        let w = col_px_widths[c];
+        let mut cell = row().w(w).h_full().px(cell_pad_x).center_y().clip_x();
+        if c + 1 < table.headers.len() {
+            cell = cell.border_sides([0.0, 1.0, 0.0, 0.0], border_subtle);
+        }
+        cell = cell.child(
+            text(display_cell(heading).into_owned())
+                .truncate()
+                .font(header_font)
+                .color(ink)
+                .selectable(true)
+                .selection_color(sel_color),
+        );
+        header_row = header_row.child(cell);
+    }
+
+    // Virtualized body rows: `El::virtual_rows` inside `.scroll_x()` binds to the enclosing
+    // vertical viewport (`PREVIEW_SCROLL_KEY`) and mounts only visible rows + overscan.
+    let row_count = table.row_count();
+    let version = state.version;
+    let table_for_rows = Rc::clone(&table);
+    let widths_for_rows = Rc::clone(&col_px_widths);
+    let vrows = col()
+        .key("preview-table-rows")
+        .role("rowgroup")
+        .w(total_w)
+        .growth(rune::GrowthSpec::default())
+        .virtual_rows(
+            row_count,
+            row_h,
+            move |_: &AppState, i| Cow::Owned(format!("table-row-{i}")),
+            move |_: &AppState, i| {
+                let mut r = row()
+                    .role("row")
+                    .w(total_w)
+                    .h(row_h)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], border_subtle)
+                    .child(
+                        row()
+                            .w(gutter_w)
+                            .h_full()
+                            .px(cell_pad_x)
+                            .center_y()
+                            .justify_end()
+                            .border_sides([0.0, 1.0, 0.0, 0.0], border_subtle)
+                            .child(
+                                text((i + 1).to_string())
+                                    .font(cell_font)
+                                    .color(muted)
+                                    .selectable(false),
+                            ),
+                    );
+                if let Some(cells) = table_for_rows.rows.get(i) {
+                    let cols = widths_for_rows.len();
+                    for (c, &w) in widths_for_rows.iter().enumerate() {
+                        let raw = cells.get(c).map(String::as_str).unwrap_or("");
+                        let numeric = table_for_rows.col_numeric.get(c).copied().unwrap_or(false);
+                        let mut cell = row().w(w).h_full().px(cell_pad_x).center_y().clip_x();
+                        if numeric {
+                            cell = cell.justify_end();
+                        }
+                        if c + 1 < cols {
+                            cell = cell.border_sides([0.0, 1.0, 0.0, 0.0], border_subtle);
+                        }
+                        cell = cell.child(
+                            text(display_cell(raw).into_owned())
+                                .truncate()
+                                .font(cell_font)
+                                .color(ink)
+                                .selectable(true)
+                                .selection_color(sel_color),
+                        );
+                        r = r.child(cell);
+                    }
+                }
+                r
+            },
+        )
+        .virtual_rows_version(version);
+
+    let table_frame = col()
+        .key("preview-table-frame")
+        .w(total_w)
+        .radius(6.0)
+        .border(1.0, border_subtle)
+        .fill(theme.bg)
+        .child(header_row)
+        .child(col().w(total_w).child(vrows));
+
+    let page = col()
+        .key("preview-table-page")
+        .w(total_w + 32.0)
+        .px(16.0)
+        .pt(12.0)
+        .pb(20.0)
+        .selection_group(true)
+        .child(table_frame);
+
+    let viewport = col()
+        .key(PREVIEW_SCROLL_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll_xy()
+        .child(page);
+    let v_bar = ScrollBarStyle::from_kit(kit)
+        .thumb(theme.muted)
+        .thumb_hover(theme.ink_secondary);
+    let h_bar = ScrollBarStyle::from_kit(kit)
+        .horizontal()
+        .always_visible()
+        .track(theme.panel)
+        .track_border(1.0, theme.border_subtle)
+        .thumb(theme.muted)
+        .thumb_hover(theme.ink_secondary);
+    body.child(
+        track_scroll(viewport, s, s.preview.preview_scroll.clone(), |_| {})
+            .scroll_bars_xy_styled(v_bar, h_bar),
+    )
 }
 
 fn render_mermaid_file(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
