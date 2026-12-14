@@ -105,13 +105,21 @@ Both `Cargo.lock` and `crates/glintdiff-gui/Cargo.lock` are tracked in Git becau
 
 ## Frontend Parity
 
-User-facing features land in `glintdiff-core` first, then in both the TUI and the GUI. Each frontend gets:
+**Keep core review workflows available in both apps.** A reviewer working over SSH must be able to inspect diffs and hunks, track review progress, comment, sync and publish reviews, manage PR threads, use the Review Queue, and browse files, search, history and blame without opening the desktop app. Keep shared behavior, data and safeguards in `glintdiff-core`. Controls and layout may differ.
+
+When scoping an issue or reviewing a PR, ask whether a terminal reviewer would lose a review action or information needed to complete it.
+
+- If yes, support the workflow in both apps. A keyboard command or a text view can provide the same outcome as a desktop control.
+- If no, **GUI-first, TUI optional** applies to rich previews, image comparison modes, hover cards, animations and other visual enhancements. For example, a new rendered preview can leave the TUI showing readable source. Terminal-specific improvements can ship independently too.
+- Maintain existing TUI features and regression coverage. This policy does not authorize removing features or narrowing an issue that explicitly requests both apps.
+
+Each affected frontend gets:
 
 - a deterministic test (`crates/glintdiff-tui/tests/tui_snapshots.rs` / `crates/glintdiff-gui/src/tests.rs`),
 - a headless scene when the feature is visual (`examples/snap_tui.rs` / `SCENES` in `crates/glintdiff-gui/src/lib.rs`),
 - the documentation entry in its page under `docs/` (see [Documentation](#documentation)).
 
-A feature that ships in only one frontend must say so explicitly in the PR description.
+For a single-frontend change, name the affected app in the PR description and explain how the other app handles the workflow, if applicable. Reviewers should request a second implementation only when the workflow or explicit issue scope requires it.
 
 ## Documentation
 
@@ -255,7 +263,7 @@ tools/bench/large-repos.sh              # the same on rust-lang/rust, llvm/llvm-
 - `glintdiff-bench` must not change the feature set of any crate the desktop workspace already builds. `glintdiff-gui` dev-depends on it, so a new dependency there that switches on a feature of a shared crate (the `nix` crate did that to `libc`) makes the desktop job rebuild every crate above it on top of its restored cache and run out of disk. Before adding or changing a dependency of `glintdiff-bench`, compare `cargo tree --manifest-path crates/glintdiff-gui/Cargo.toml -e features` with `main`: only `glintdiff-bench` itself may differ. No Unix-bindings crate for memory measurement; peak memory comes from `/proc` on Linux and `/usr/bin/time` on macOS.
 - Scripts stay plain shell or Rust: no Python, no Node.
 - Each worktree builds into its own target directories. Never share a `CARGO_TARGET_DIR` between worktrees: cargo can then run an executable built from another worktree's sources, and the measurement says nothing about the change.
-- A new hot path gets a criterion target; a new interaction gets a step in both `bench_tui.rs` and `bench_gui.rs`.
+- A new hot path gets a criterion target. Add a benchmark step for each frontend that gains an interaction (`bench_tui.rs` or `bench_gui.rs`).
 
 ## UI Conventions
 

@@ -1,7 +1,7 @@
 # Development
 
 How the repository is laid out and how to build, package and document GlintDiff. The rules a
-change has to follow (core invariants, frontend parity, commits, labels, the commands CI runs)
+change has to follow (core invariants, [parity for core review workflows](../AGENTS.md#frontend-parity), commits, labels, the commands CI runs)
 live in [AGENTS.md](../AGENTS.md), for people and coding agents alike; this page does not
 repeat them.
 
