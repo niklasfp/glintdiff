@@ -41,6 +41,7 @@ clap = { workspace = true, optional = true }
 dirs.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
+getrandom.workspace = true
 futures-util = { workspace = true, features = ["sink", "std"] }
 gix.workspace = true
 gix-imara-diff.workspace = true

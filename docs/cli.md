@@ -78,6 +78,12 @@ open GlintDiff once in a repository for the queue to find it. `q` or `Esc` leave
 Of the switches it takes only `--theme`; `--repo`, `--pr`, `--base`, `--mode` and `--commit`
 are refused, because the queue picks the repository and the pull request.
 
+`glintdiff update` asks GitHub for the newest signed release and prints its version, its release
+page and how to upgrade; it installs nothing. `--channel <stable|prerelease>` overrides
+`[updates] channel` for this run, and `--json` prints the result as JSON. A manifest that is not
+signed with a key this build trusts, or that is older than one already seen, is an error. See
+[Updates and self-update support](install.md#updates-and-self-update-support).
+
 `glintdiff sync` fetches the pull request and issue context of the branch from the providers
 you have configured, as `S` does in the apps. What the issue commands find and link is
 described in [Features](features.md#issue-links-and-the-reviews-issue), the assistant behind

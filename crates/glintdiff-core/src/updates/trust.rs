@@ -268,23 +268,11 @@ pub fn verify_manifest_all_targets(
     Ok(())
 }
 
-/// Reads 32 random bytes from the OS CSPRNG (`/dev/urandom` on Unix) for ephemeral dry-run keys
-/// and maintainer `keygen`.
+/// Reads 32 random bytes from the OS CSPRNG (`getrandom`) for ephemeral dry-run keys and
+/// maintainer `keygen`.
 pub fn generate_keypair_seed() -> Result<[u8; 32], UpdateError> {
-    #[cfg(unix)]
-    {
-        use std::io::Read as _;
-        let mut seed = [0u8; 32];
-        let mut file = std::fs::File::open("/dev/urandom")
-            .map_err(|e| UpdateError::io(format!("opening /dev/urandom: {e}")))?;
-        file.read_exact(&mut seed)
-            .map_err(|e| UpdateError::io(format!("reading /dev/urandom: {e}")))?;
-        Ok(seed)
-    }
-    #[cfg(not(unix))]
-    {
-        Err(UpdateError::unsupported(
-            "Ed25519 key generation requires a Unix OS CSPRNG (/dev/urandom)",
-        ))
-    }
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed)
+        .map_err(|e| UpdateError::io(format!("reading OS CSPRNG for Ed25519 keygen: {e}")))?;
+    Ok(seed)
 }

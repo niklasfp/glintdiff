@@ -1,6 +1,7 @@
 //! Frontend-neutral update status model, auto-check suppression policy, persisted sequence
 //! high-water mark (`updates.json`), and shared status wording for CLI, TUI, and GUI.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,11 +69,15 @@ pub fn ci_environment_detected() -> bool {
 
 /// Persisted local update verification state stored in `$XDG_STATE_HOME/glintdiff/updates.json`
 /// (or `%LOCALAPPDATA%\glintdiff\updates.json` on Windows).
+///
+/// Monotonic sequence high-water marks are keyed by `(channel, target_key)` so CLI and GUI checks
+/// (which inspect different targets of the same manifest) and `stable` vs `prerelease` checks
+/// never collide as false equivocation or downgrades.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateStateFile {
     pub schema: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_sequence: Option<SequenceState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sequences: BTreeMap<String, SequenceState>,
 }
 
 impl UpdateStateFile {
@@ -97,8 +102,24 @@ impl UpdateStateFile {
     pub fn new() -> Self {
         Self {
             schema: STATE_SCHEMA,
-            last_sequence: None,
+            sequences: BTreeMap::new(),
         }
+    }
+
+    /// Canonical key partitioning monotonic sequence tracking by channel and target key.
+    pub fn sequence_key(channel: &str, target_key: &str) -> String {
+        format!("{channel}:{target_key}")
+    }
+
+    /// Returns the persisted high-water mark for `(channel, target_key)`, if any.
+    pub fn get_sequence(&self, channel: &str, target_key: &str) -> Option<&SequenceState> {
+        self.sequences.get(&Self::sequence_key(channel, target_key))
+    }
+
+    /// Updates the persisted high-water mark for `(channel, target_key)`.
+    pub fn set_sequence(&mut self, channel: &str, target_key: &str, state: SequenceState) {
+        self.sequences
+            .insert(Self::sequence_key(channel, target_key), state);
     }
 
     /// Atomically persists update state with owner-only permissions (`0600` on Unix).
@@ -347,7 +368,7 @@ pub const fn privacy_note(mode: UpdateCheckMode) -> &'static str {
             "Manual only: GlintDiff makes no update network requests until you ask."
         }
         UpdateCheckMode::Auto => {
-            "Checks for signed releases automatically in interactive release builds (disabled in headless, --mcp, CI, and dev builds)."
+            "Checks for signed releases automatically in interactive release builds (and stages updates on supported Linux installs; off in headless, --mcp, CI, and dev builds)."
         }
     }
 }

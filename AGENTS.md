@@ -5,7 +5,7 @@ Instructions for coding agents working in the `glintdiff` repository.
 ## Project Overview
 
 **GlintDiff** is a fast, low-memory Git branch review tool in Rust with two frontends over a shared core:
-- **`glintdiff`** — `ratatui` + `crossterm` TUI (default when run bare) and CLI subcommands (`summary`, `export`, `sync`, `autolink`, `issue`, `ask`, `review`, `queue`, `mcp`).
+- **`glintdiff`** — `ratatui` + `crossterm` TUI (default when run bare) and CLI subcommands (`summary`, `export`, `sync`, `autolink`, `issue`, `ask`, `review`, `queue`, `update`, `mcp`).
 - **`glintdiff-gui`** — Native GPU desktop app built with Anomaly Rune (`rune` + `rune-kit`).
 
 Read [Architecture](docs/development.md#architecture) before making architectural changes.

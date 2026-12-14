@@ -370,7 +370,7 @@ fn dialog_lines(model: &AppModel, width: usize, height: usize) -> Vec<Line<'stat
         rows.push(Line::raw(""));
     }
     if height > 0 {
-        rows.push(keys_line(t));
+        rows.push(keys_line(model, t));
     }
     rows
 }
@@ -452,10 +452,16 @@ fn about_content(model: &AppModel, t: &TuiTheme, width: usize) -> Vec<Line<'stat
         for line in wrap(&up.upgrade_hint, width) {
             lines.push(content_line(line, Style::default().fg(t.ink_secondary)));
         }
-        lines.push(content_line(
-            format!("Release: {}", up.release_url),
-            Style::default().fg(t.muted),
-        ));
+        // The indent is a span of its own, so only the link's text is underlined.
+        lines.push(Line::from(vec![
+            Span::styled("   Release: ", Style::default().fg(t.muted)),
+            crate::links::link_span(
+                model,
+                up.release_url.clone(),
+                &up.release_url,
+                Style::default(),
+            ),
+        ]));
     }
     lines
 }
@@ -528,16 +534,21 @@ fn diagnostics_content(model: &AppModel, t: &TuiTheme, width: usize) -> Vec<Line
     lines
 }
 
-fn keys_line(t: &TuiTheme) -> Line<'static> {
+fn keys_line(model: &AppModel, t: &TuiTheme) -> Line<'static> {
     let key = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
     let label = Style::default().fg(t.ink_secondary);
     let mut spans = vec![Span::raw("  ")];
     let mut first = true;
+    let opens = if model.update_status.release_url().is_some() {
+        "release"
+    } else {
+        "GitHub"
+    };
     for (keys, what) in [
         ("1-3", "tabs"),
         ("u", "updates"),
         ("y", "copy"),
-        ("o", "GitHub"),
+        ("o", opens),
         ("Esc", "close"),
     ] {
         if !first {

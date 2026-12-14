@@ -37,22 +37,43 @@ impl UpdateCheckRun {
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::channel();
-        let handle = std::thread::Builder::new()
+        let spawn_tx = tx.clone();
+        let notify: Option<Arc<dyn Fn() + Send + Sync>> = notify.map(Arc::from);
+        let notify_thread = notify.clone();
+        let handle = match std::thread::Builder::new()
             .name("glintdiff-update-check".to_string())
             .spawn(move || {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                let result = check_for_updates(&request);
+                let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    check_for_updates(&request)
+                })) {
+                    Ok(res) => res,
+                    Err(_) => Err(UpdateError::io("update check worker panicked unexpectedly")),
+                };
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                let _ = tx.send(UpdateCheckEvent { seq, result });
+                let _ = spawn_tx.send(UpdateCheckEvent { seq, result });
+                if let Some(wake) = notify_thread {
+                    wake();
+                }
+            }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                let _ = tx.send(UpdateCheckEvent {
+                    seq,
+                    result: Err(UpdateError::io(format!(
+                        "could not start update check thread: {err}"
+                    ))),
+                });
                 if let Some(wake) = notify {
                     wake();
                 }
-            })
-            .ok();
+                None
+            }
+        };
         Self {
             seq,
             cancelled,

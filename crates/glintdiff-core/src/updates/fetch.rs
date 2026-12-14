@@ -176,7 +176,7 @@ pub fn check_for_updates(req: &UpdateCheckRequest) -> Result<UpdateCheckOutcome,
         .as_deref()
         .map(UpdateStateFile::load)
         .unwrap_or_default();
-    let prev_seq: Option<&SequenceState> = persisted.last_sequence.as_ref();
+    let prev_seq: Option<&SequenceState> = persisted.get_sequence(&manifest.channel, &target_key);
 
     let next_seq = req.trust.verify_target(
         TargetSigningMeta {
@@ -193,10 +193,19 @@ pub fn check_for_updates(req: &UpdateCheckRequest) -> Result<UpdateCheckOutcome,
         prev_seq,
     )?;
 
-    // Persist sequence high-water mark ONLY AFTER cryptographic verification succeeded.
+    // Pin download_url to the expected release asset path for the signed version so an unsigned
+    // `target.url` field can never redirect the user to an arbitrary host or release.
+    let download_url = validate_release_download_url(
+        &req.endpoints.web_base,
+        &manifest.release.version,
+        &target.url,
+    )?;
+
+    // Persist sequence high-water mark ONLY AFTER cryptographic verification succeeded; fail closed
+    // if anti-rollback state cannot be saved to disk.
     if let (Some(seq), Some(path)) = (next_seq, req.state_file.as_deref()) {
-        persisted.last_sequence = Some(seq);
-        let _ = persisted.save(path);
+        persisted.set_sequence(&manifest.channel, &target_key, seq);
+        persisted.save(path)?;
     }
 
     let newer = matches!(
@@ -210,25 +219,48 @@ pub fn check_for_updates(req: &UpdateCheckRequest) -> Result<UpdateCheckOutcome,
         });
     }
 
-    let release_url = manifest
-        .release
-        .notes
-        .as_deref()
-        .filter(|n| n.starts_with("https://") && allowed_update_url(n))
-        .map(str::to_owned)
-        .unwrap_or_else(|| release_page_url(&req.endpoints.web_base, &manifest.release.version));
+    // Always derive the release page URL from the trusted web base and signed version (never from
+    // the unsigned `notes` field).
+    let release_url = release_page_url(&req.endpoints.web_base, &manifest.release.version);
 
     Ok(UpdateCheckOutcome::Available(AvailableUpdate {
         version: manifest.release.version,
         channel: manifest.channel,
         sequence: manifest.sequence,
         target_key,
-        download_url: target.url.clone(),
+        download_url,
         release_url,
         size: target.size,
         sha256: target.sha256.clone(),
         upgrade_hint: upgrade_hint(req.product, &req.os, &req.arch, req.can_self_update),
     }))
+}
+
+/// Verifies that a target's download URL lives under the trusted release download prefix for
+/// `version` (e.g. `https://github.com/niklasfp/glintdiff/releases/download/v0.2.0/<asset>`).
+fn validate_release_download_url(
+    web_base: &str,
+    version: &str,
+    download_url: &str,
+) -> Result<String, UpdateError> {
+    if !allowed_update_url(download_url) {
+        return Err(UpdateError::verification(format!(
+            "refusing disallowed download URL: {download_url}"
+        )));
+    }
+    let base = web_base.trim_end_matches('/');
+    let clean_ver = version.trim().trim_start_matches('v');
+    let expected_v = format!("{base}/releases/download/v{clean_ver}/");
+    let expected_bare = format!("{base}/releases/download/{clean_ver}/");
+    let matches_release = download_url.starts_with(&expected_v)
+        || download_url.starts_with(&expected_bare)
+        || (is_loopback_http(base) && download_url.starts_with(&format!("{base}/")));
+    if !matches_release {
+        return Err(UpdateError::verification(format!(
+            "refusing release download URL outside expected release path ({expected_v}*): {download_url}"
+        )));
+    }
+    Ok(download_url.to_owned())
 }
 
 fn discover_prerelease_manifest_url(
@@ -339,7 +371,7 @@ fn fetch_text_bounded(
                         status.as_u16()
                     ))
                 })?;
-            let next_url = resolve_asset_url(&current_url, location)?;
+            let next_url = resolve_redirect_url(&current_url, location)?;
             if started_https && !next_url.starts_with("https://") {
                 return Err(UpdateError::verification(format!(
                     "refusing redirect from HTTPS to non-HTTPS target: {next_url}"
@@ -378,6 +410,18 @@ fn fetch_text_bounded(
     Err(UpdateError::network(
         "too many redirects while fetching release manifest",
     ))
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, UpdateError> {
+    if location.starts_with('/') && !location.starts_with("//") {
+        let (scheme, rest) = current_url
+            .split_once("://")
+            .ok_or_else(|| UpdateError::format(format!("invalid redirect base: {current_url}")))?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let candidate = format!("{scheme}://{authority}{location}");
+        return resolve_asset_url(current_url, &candidate);
+    }
+    resolve_asset_url(current_url, location)
 }
 
 fn classify_reqwest_error(err: reqwest::Error) -> UpdateError {

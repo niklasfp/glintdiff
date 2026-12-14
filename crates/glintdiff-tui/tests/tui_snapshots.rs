@@ -22921,6 +22921,10 @@ fn about_and_settings_expose_manual_update_checks_with_shared_status_wording() {
         "{checking_frame}"
     );
 
+    // Another press while it is on its way starts nothing.
+    assert!(update(&mut model, Msg::CheckForUpdates).is_empty());
+    assert!(checking_frame.contains("o GitHub"), "{checking_frame}");
+
     // Deliver a verified available update and confirm shared status wording renders cleanly.
     let seq = model.update_check_seq;
     let sample = glintdiff_core::updates::sample::available_update(
@@ -22940,6 +22944,7 @@ fn about_and_settings_expose_manual_update_checks_with_shared_status_wording() {
         avail_frame.contains("Update available: v0.2.0"),
         "{avail_frame}"
     );
+    assert!(avail_frame.contains("o release"), "{avail_frame}");
 
     // Diagnostics tab reports honest privacy note and Updates cadence/channel.
     let _ = update(

@@ -63,7 +63,6 @@ fn sample_build_input(
 
 struct LoopbackServer {
     base_url: String,
-    hits: Arc<AtomicUsize>,
     _handle: thread::JoinHandle<()>,
 }
 
@@ -74,14 +73,11 @@ impl LoopbackServer {
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local_addr");
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_bg = Arc::clone(&hits);
         let handle = thread::spawn(move || {
             for _ in 0..max_requests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                hits_bg.fetch_add(1, AtomicOrdering::SeqCst);
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
@@ -111,13 +107,8 @@ impl LoopbackServer {
         });
         Self {
             base_url: format!("http://127.0.0.1:{}", addr.port()),
-            hits,
             _handle: handle,
         }
-    }
-
-    fn hits(&self) -> usize {
-        self.hits.load(AtomicOrdering::SeqCst)
     }
 }
 
@@ -385,20 +376,48 @@ fn loopback_stable_check_persists_sequence_and_rejects_rollback() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let state_path = tmp.path().join("updates.json");
 
-    let url_base = "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0";
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let url_base = format!("{base_url}/releases/download/v0.2.0");
     let manifest_v2 =
-        build_and_sign_manifest(&sample_build_input("0.2.0", "stable", 20, url_base), &key)
+        build_and_sign_manifest(&sample_build_input("0.2.0", "stable", 20, &url_base), &key)
             .unwrap();
-    let manifest_v1_rollback =
-        build_and_sign_manifest(&sample_build_input("0.1.9", "stable", 19, url_base), &key)
-            .unwrap();
-    let call_num = AtomicUsize::new(0);
-    let server = LoopbackServer::start(2, move |path| {
-        assert_eq!(path, "/releases/latest/download/latest.json");
-        if call_num.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
-            (200, manifest_v2.clone(), Duration::ZERO)
-        } else {
-            (200, manifest_v1_rollback.clone(), Duration::ZERO)
+    let manifest_v1_rollback = build_and_sign_manifest(
+        &sample_build_input(
+            "0.1.9",
+            "stable",
+            19,
+            &format!("{base_url}/releases/download/v0.1.9"),
+        ),
+        &key,
+    )
+    .unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let bg = thread::spawn(move || {
+        for call in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let path = req_str
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            assert_eq!(path, "/releases/latest/download/latest.json");
+            hits_clone.fetch_add(1, AtomicOrdering::SeqCst);
+            let body = if call == 0 {
+                &manifest_v2
+            } else {
+                &manifest_v1_rollback
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
         }
     });
 
@@ -411,8 +430,8 @@ fn loopback_stable_check_persists_sequence_and_rejects_rollback() {
         can_self_update: false,
         trust: UpdateTrustPolicy::with_keys(vec![pub_key]),
         endpoints: UpdateEndpoints {
-            web_base: server.base_url.clone(),
-            api_base: server.base_url.clone(),
+            web_base: base_url.clone(),
+            api_base: base_url.clone(),
             manifest_asset: "latest.json".to_string(),
         },
         state_file: Some(state_path.clone()),
@@ -425,14 +444,18 @@ fn loopback_stable_check_persists_sequence_and_rejects_rollback() {
             assert_eq!(up.version, "0.2.0");
             assert_eq!(up.sequence, 20);
             assert_eq!(up.target_key, "cli-darwin-aarch64");
+            // release_url is always derived from trusted web_base + signed version, never notes.
+            assert_eq!(up.release_url, format!("{base_url}/releases/tag/v0.2.0"));
         }
         other => panic!("expected Available, got {other:?}"),
     }
 
-    // Persisted sequence high-water mark is 20.
+    // Persisted sequence high-water mark is 20 for (stable, cli-darwin-aarch64).
     let saved = UpdateStateFile::load(&state_path);
     assert_eq!(
-        saved.last_sequence.as_ref().map(|s| s.last_sequence),
+        saved
+            .get_sequence("stable", "cli-darwin-aarch64")
+            .map(|s| s.last_sequence),
         Some(20)
     );
 
@@ -445,7 +468,158 @@ fn loopback_stable_check_persists_sequence_and_rejects_rollback() {
             offered: 19
         }
     );
-    assert_eq!(server.hits(), 2);
+    bg.join().unwrap();
+    assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+}
+
+#[test]
+fn sequence_state_is_partitioned_by_channel_and_target_and_pins_download_url() {
+    let key = test_secret(0x56);
+    let pub_key = public_key_from_secret(&key);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_path = tmp.path().join("updates.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // 1. Prerelease manifest at sequence 30, stable manifest at sequence 20, plus an untrusted
+    //    notes URL and an untrusted off-origin download URL test manifest.
+    let mut stable_input = sample_build_input(
+        "0.2.0",
+        "stable",
+        20,
+        &format!("{base}/releases/download/v0.2.0"),
+    );
+    stable_input.notes = Some("https://untrusted.example/fake-notes".to_string());
+    let stable_manifest = build_and_sign_manifest(&stable_input, &key).unwrap();
+
+    let pre_manifest = build_and_sign_manifest(
+        &sample_build_input(
+            "0.2.1-rc.1",
+            "prerelease",
+            30,
+            &format!("{base}/releases/download/v0.2.1-rc.1"),
+        ),
+        &key,
+    )
+    .unwrap();
+
+    let evil_download_manifest = build_and_sign_manifest(
+        &sample_build_input(
+            "0.3.0",
+            "stable",
+            40,
+            "https://evil.example/releases/download/v0.3.0",
+        ),
+        &key,
+    )
+    .unwrap();
+
+    let api_response = serde_json::json!([
+        {
+            "tag_name": "v0.2.1-rc.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": [{ "name": "latest.json", "browser_download_url": format!("{base}/pre/latest.json") }]
+        }
+    ])
+    .to_string();
+
+    let bg = thread::spawn(move || {
+        // Expect 5 requests:
+        // 1: prerelease API list, 2: prerelease latest.json,
+        // 3: stable CLI latest.json, 4: stable GUI latest.json,
+        // 5: evil download URL latest.json
+        let mut stable_hits = 0usize;
+        for _ in 0..5 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let path = req_str
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let body = if path.starts_with("/releases?") {
+                &api_response
+            } else if path == "/pre/latest.json" {
+                &pre_manifest
+            } else if path == "/releases/latest/download/latest.json" {
+                stable_hits += 1;
+                if stable_hits <= 2 {
+                    &stable_manifest
+                } else {
+                    &evil_download_manifest
+                }
+            } else {
+                panic!("unexpected path: {path}");
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let base_req = UpdateCheckRequest {
+        product: UpdateProduct::Cli,
+        current_version: "0.1.0".to_string(),
+        channel: UpdateChannel::Prerelease,
+        os: "macos".to_string(),
+        arch: "aarch64".to_string(),
+        can_self_update: false,
+        trust: UpdateTrustPolicy::with_keys(vec![pub_key]),
+        endpoints: UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base.clone(),
+            manifest_asset: "latest.json".to_string(),
+        },
+        state_file: Some(state_path.clone()),
+        timeout: Duration::from_secs(5),
+    };
+
+    // Prerelease check at sequence 30 succeeds.
+    let pre = check_for_updates(&base_req).expect("prerelease check ok");
+    assert!(matches!(pre, UpdateCheckOutcome::Available(up) if up.version == "0.2.1-rc.1"));
+
+    // Stable CLI check at lower sequence 20 succeeds (distinct channel partition) and ignores
+    // unsigned `notes` URL.
+    let stable_cli_req = UpdateCheckRequest {
+        channel: UpdateChannel::Stable,
+        ..base_req.clone()
+    };
+    let cli = check_for_updates(&stable_cli_req).expect("stable CLI check ok");
+    match cli {
+        UpdateCheckOutcome::Available(up) => {
+            assert_eq!(up.release_url, format!("{base}/releases/tag/v0.2.0"));
+            assert!(!up.release_url.contains("untrusted.example"));
+        }
+        other => panic!("expected Available, got {other:?}"),
+    }
+
+    // Stable GUI check at the SAME sequence 20 (different target_key & digest) succeeds (distinct
+    // target partition, no false equivocation!).
+    let stable_gui_req = UpdateCheckRequest {
+        product: UpdateProduct::Gui,
+        channel: UpdateChannel::Stable,
+        ..base_req
+    };
+    let gui = check_for_updates(&stable_gui_req).expect("stable GUI check ok");
+    assert!(matches!(gui, UpdateCheckOutcome::Available(up) if up.target_key == "darwin-aarch64"));
+
+    // Off-origin unsigned `target.url` must be rejected even with a valid signature.
+    let evil_err = check_for_updates(&stable_cli_req).unwrap_err();
+    assert_eq!(evil_err.kind, UpdateErrorKind::Verification);
+    assert!(
+        evil_err.message.contains("outside expected release path"),
+        "{}",
+        evil_err.message
+    );
+
+    bg.join().unwrap();
 }
 
 #[test]
@@ -485,19 +659,19 @@ fn prerelease_channel_filtering_enforces_stable_vs_prerelease() {
     assert_eq!(err.kind, UpdateErrorKind::Verification);
 
     // 2. Prerelease channel discovers the newest non-draft release attaching latest.json via API.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
     let pre_manifest = build_and_sign_manifest(
         &sample_build_input(
             "0.2.0-beta.2",
             "prerelease",
             31,
-            "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0-beta.2",
+            &format!("{base}/releases/download/v0.2.0-beta.2"),
         ),
         &key,
     )
     .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().unwrap().port();
-    let base = format!("http://127.0.0.1:{port}");
     let api_response = serde_json::json!([
         {
             "tag_name": "v0.3.0-draft.1",
@@ -658,17 +832,29 @@ fn semver_comparison_handles_stable_and_prerelease() {
 fn update_check_run_delivers_answer_and_wakes_caller() {
     let key = test_secret(0x88);
     let pub_key = public_key_from_secret(&key);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
     let json = build_and_sign_manifest(
         &sample_build_input(
             "0.2.0",
             "stable",
             5,
-            "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0",
+            &format!("{base}/releases/download/v0.2.0"),
         ),
         &key,
     )
     .unwrap();
-    let server = LoopbackServer::start(1, move |_| (200, json.clone(), Duration::ZERO));
+    let bg = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
     let woke = Arc::new(AtomicUsize::new(0));
     let woke_cb = Arc::clone(&woke);
     let run = UpdateCheckRun::start(
@@ -682,8 +868,8 @@ fn update_check_run_delivers_answer_and_wakes_caller() {
             can_self_update: false,
             trust: UpdateTrustPolicy::with_keys(vec![pub_key]),
             endpoints: UpdateEndpoints {
-                web_base: server.base_url.clone(),
-                api_base: server.base_url.clone(),
+                web_base: base.clone(),
+                api_base: base,
                 manifest_asset: "latest.json".to_string(),
             },
             state_file: None,
@@ -704,6 +890,7 @@ fn update_check_run_delivers_answer_and_wakes_caller() {
         );
         thread::sleep(Duration::from_millis(10));
     };
+    bg.join().unwrap();
     assert_eq!(event.seq, 7);
     assert_eq!(
         event.result.unwrap(),

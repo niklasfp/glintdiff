@@ -17,7 +17,7 @@
 //! startup until the user explicitly triggers a check.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use glintdiff_core::APP_VERSION;
@@ -31,6 +31,8 @@ use glintdiff_core::updates::{
 use rune::{AppHandle, QuitReason, Waker};
 use rune_update::config::UpdaterConfig;
 #[cfg(any(target_os = "linux", test))]
+use rune_update::feed::StaticJsonFeed;
+#[cfg(any(target_os = "linux", test))]
 use rune_update::hooks::UpdateHooks;
 use rune_update::machine::View as ServiceView;
 use rune_update::model::BuildChannel;
@@ -43,9 +45,41 @@ use crate::{APP_ID, AppState};
 /// macOS `CFBundleIdentifier` matching `packaging/macos/Info.plist`.
 pub const BUNDLE_ID: &str = "dev.niklasfp.glintdiff";
 
+/// Set by `rune-update` when it runs a staged binary with `--version` before installing it.
+const STAGE_PROBE_VARIABLE: &str = "RUNE_STAGE_WARM";
+
+/// The channel this build belongs to, as the updater of an installed build expects to read it.
+fn own_build_channel() -> BuildChannel {
+    if updates::is_prerelease(APP_VERSION) {
+        BuildChannel::Beta
+    } else {
+        BuildChannel::Stable
+    }
+}
+
+/// The answer to the updater's version probe: `glintdiff-gui <version> (<channel>)`, compared
+/// word for word by the installed build. Everyone else who asks for `--version` gets the commit
+/// in the parentheses, from the command line parser.
+fn stage_probe_banner(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    probe: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let asked = args.next()? == "--version" && args.next().is_none();
+    (asked && probe.is_some_and(|value| value == "1"))
+        .then(|| format!("{APP_ID} {APP_VERSION} ({})", own_build_channel().as_str()))
+}
+
 /// Intercepts `--apply-update` and Linux `--install-linux` / `--uninstall-linux` early in `main`
 /// before window, login-shell, or storage initialization.
+/// Also answers the version probe the installed release's updater runs on a staged binary.
 pub fn run_if_asked_early() {
+    if let Some(banner) = stage_probe_banner(
+        std::env::args_os().skip(1),
+        std::env::var_os(STAGE_PROBE_VARIABLE).as_deref(),
+    ) {
+        println!("{banner}");
+        std::process::exit(0);
+    }
     #[cfg(target_os = "linux")]
     {
         let updater_cfg = build_updater_config(
@@ -68,10 +102,12 @@ pub fn build_updater_config(
     auto_check: bool,
     updates_dir: Option<PathBuf>,
 ) -> UpdaterConfig {
-    let build_channel = if updates::is_prerelease(APP_VERSION) {
-        BuildChannel::Beta
-    } else {
-        BuildChannel::Stable
+    // The version probe compares a staged binary with this channel, so it is the channel of the
+    // releases the feed offers and not the one of the running build: a beta build that follows
+    // the stable feed installs a stable build.
+    let build_channel = match channel {
+        UpdateChannel::Stable => BuildChannel::Stable,
+        UpdateChannel::Prerelease => BuildChannel::Beta,
     };
     let mut cfg = UpdaterConfig::new("GlintDiff", APP_VERSION)
         .with_channels(build_channel, channel.key())
@@ -227,10 +263,33 @@ pub fn quit_requester_for_handle(handle: AppHandle<AppState>) -> QuitRequester {
     })
 }
 
+/// The stable release manifest as the in-place updater reads it, pinned to this app, artifact and
+/// channel, so that a manifest signed for anything else is refused.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn stable_feed(manifest_url: impl Into<String>) -> StaticJsonFeed {
+    StaticJsonFeed::new(manifest_url).with_expected_identity(
+        updates::APP_NAME,
+        updates::ARTIFACT_NAME,
+        UpdateChannel::Stable.key(),
+    )
+}
+
+/// Which of the two checkers [`GuiUpdater::status`] shows. The other one never writes to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusSource {
+    /// The check of `glintdiff-core`, which only reports a release.
+    Core,
+    /// `rune-update`, which also downloads, stages and installs stable releases.
+    Service,
+}
+
 /// Desktop updater controller held on [`AppState`].
 pub struct GuiUpdater {
     pub capability: InstallCapability,
     pub status: UpdateStatus,
+    source: StatusSource,
+    /// The channel of the saved settings.
+    channel: UpdateChannel,
     check_seq: u64,
     check_run: Option<UpdateCheckRun>,
     service: Option<UpdaterService>,
@@ -239,7 +298,8 @@ pub struct GuiUpdater {
     active_check_ticket: Option<Ticket>,
     active_install_ticket: Option<Ticket>,
     app_handle: Option<AppHandle<AppState>>,
-    waker: Option<Waker>,
+    /// Shared with a check on its way, which can start before the window has its waker.
+    waker: Arc<Mutex<Option<Waker>>>,
     /// Set to `true` when `UpdaterService` completed handoff and asked the host to exit.
     handoff_quit_requested: bool,
 }
@@ -251,6 +311,8 @@ impl Default for GuiUpdater {
                 reason: "Download updates from GitHub Releases.".to_string(),
             },
             status: UpdateStatus::Idle,
+            source: StatusSource::Core,
+            channel: UpdateChannel::Stable,
             check_seq: 0,
             check_run: None,
             service: None,
@@ -259,7 +321,7 @@ impl Default for GuiUpdater {
             active_check_ticket: None,
             active_install_ticket: None,
             app_handle: None,
-            waker: None,
+            waker: Arc::default(),
             handoff_quit_requested: false,
         }
     }
@@ -284,17 +346,22 @@ impl GuiUpdater {
             false,
         ));
 
-        // On Linux unpacked user installs with embedded keys on the stable channel, start
-        // `rune-update`'s `UpdaterService` for verified in-place download, staging, and swap.
+        self.channel = config.updates.channel;
+
+        // On Linux unpacked user installs with embedded keys, start `rune-update`'s
+        // `UpdaterService` for verified in-place download, staging, and swap. It follows the
+        // stable feed only, and stays idle while the settings name the prerelease channel.
         #[cfg(target_os = "linux")]
         if self.capability.is_in_place()
             && !trusted_public_keys().is_empty()
-            && config.updates.channel == UpdateChannel::Stable
             && let Some(exe_path) = exe
         {
             let updates_dir = paths.updates_dir().map(Path::to_path_buf);
-            let updater_cfg =
-                build_updater_config(config.updates.channel, auto_allowed, updates_dir.clone());
+            let updater_cfg = build_updater_config(
+                UpdateChannel::Stable,
+                auto_allowed && self.channel == UpdateChannel::Stable,
+                updates_dir.clone(),
+            );
             let linux_cfg = build_linux_config(&updater_cfg);
             let store: Arc<dyn rune_update::store::UpdateStore> = updates_dir
                 .as_ref()
@@ -305,9 +372,10 @@ impl GuiUpdater {
                 })
                 .unwrap_or_else(|| Arc::new(rune_update::store::MemoryUpdateStore::default()));
             let hooks: Arc<dyn UpdateHooks> = Arc::new(GlintDiffUpdateHooks);
-            let feed: Arc<dyn rune_update::feed::Feed> = Arc::new(
-                rune_update::feed::GitHubReleasesFeed::latest_download("niklasfp", "glintdiff"),
-            );
+            let feed: Arc<dyn rune_update::feed::Feed> = Arc::new(stable_feed(format!(
+                "{}/releases/latest/download/latest.json",
+                updates::DEFAULT_WEB_BASE
+            )));
             let transport: Arc<dyn rune_update::transport::Transport> =
                 Arc::new(rune_update::transport::UreqTransport::new());
             let make_store = Arc::clone(&store);
@@ -324,10 +392,13 @@ impl GuiUpdater {
                 Some(store),
                 Some(hooks),
                 Some(quit_requester_for_handle(handle)),
-                self.waker.clone(),
+                self.current_waker(),
             );
             self.service = Some(service);
-            return;
+            if self.channel == UpdateChannel::Stable {
+                self.source = StatusSource::Service;
+                return;
+            }
         }
 
         // Download-only fallback path (macOS, Windows, non-unpacked Linux, or prerelease channel):
@@ -347,7 +418,18 @@ impl GuiUpdater {
         if let Some(service) = &self.service {
             service.add_waker(waker.clone());
         }
-        self.waker = Some(waker);
+        // A check that started before the window had a waker may have answered already.
+        if self.check_run.is_some() {
+            waker();
+        }
+        if let Ok(mut slot) = self.waker.lock() {
+            *slot = Some(waker);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_waker(&self) -> Option<Waker> {
+        self.waker.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// Injects a custom [`UpdaterService`] (used by offline loopback integration tests to exercise
@@ -360,6 +442,7 @@ impl GuiUpdater {
     ) {
         self.capability = capability;
         self.service = Some(service);
+        self.source = StatusSource::Service;
         self.service_revision = 0;
         self.service_progress_revision = 0;
         self.active_check_ticket = None;
@@ -378,6 +461,7 @@ impl GuiUpdater {
         {
             let ticket = service.check();
             self.active_check_ticket = Some(ticket);
+            self.source = StatusSource::Service;
             self.status = UpdateStatus::Checking;
             return;
         }
@@ -387,19 +471,23 @@ impl GuiUpdater {
     fn start_core_check(&mut self, channel: UpdateChannel, state_file: Option<PathBuf>) {
         self.check_seq += 1;
         let seq = self.check_seq;
+        self.source = StatusSource::Core;
         self.status = UpdateStatus::Checking;
         let req = UpdateCheckRequest::for_current(
             UpdateProduct::Gui,
             channel,
-            self.capability.is_in_place(),
+            // Only the service installs a release, and it never shows through this check.
+            false,
             state_file,
         );
-        let notify = self.waker.clone().map(|w| {
-            Box::new(move || {
-                w();
-            }) as Box<dyn Fn() + Send + Sync>
+        let waker = Arc::clone(&self.waker);
+        let notify = Box::new(move || {
+            let wake = waker.lock().ok().and_then(|slot| slot.clone());
+            if let Some(wake) = wake {
+                wake();
+            }
         });
-        self.check_run = Some(UpdateCheckRun::start(seq, req, notify));
+        self.check_run = Some(UpdateCheckRun::start(seq, req, Some(notify)));
     }
 
     /// Initiates restart-to-update on a verified staged bundle, routing through
@@ -426,15 +514,29 @@ impl GuiUpdater {
         self.service.as_mut()
     }
 
-    /// Updates auto-check preference on a live [`UpdaterService`] after Settings are saved.
+    /// Follows the saved settings: which channel is looked at, and whether the live
+    /// [`UpdaterService`] checks by itself. A release found on the channel that was left is no
+    /// longer shown.
     pub fn sync_config(&mut self, config: &AppConfig) {
+        let channel = config.updates.channel;
+        if channel != self.channel {
+            self.channel = channel;
+            if !self.status.is_busy() {
+                self.status = UpdateStatus::Idle;
+                self.source = match channel {
+                    UpdateChannel::Stable if self.service.is_some() => StatusSource::Service,
+                    _ => StatusSource::Core,
+                };
+                self.service_revision = u64::MAX;
+            }
+        }
         if let Some(service) = &mut self.service {
             let auto_allowed = should_auto_check(AutoCheckInputs::for_process(
                 config.updates.check,
                 false,
                 false,
             ));
-            service.set_auto_check_enabled(auto_allowed);
+            service.set_auto_check_enabled(auto_allowed && channel == UpdateChannel::Stable);
         }
     }
 
@@ -478,6 +580,9 @@ impl GuiUpdater {
                 && let Some(Answer::Checked(_view)) = service.take_answer(ticket)
             {
                 self.active_check_ticket = None;
+                // The answer can be the state the service was in before the check, under a
+                // revision that was shown already.
+                self.service_revision = u64::MAX;
                 changed = true;
             }
 
@@ -504,7 +609,9 @@ impl GuiUpdater {
 
             let rev = service.revision();
             let prog_rev = service.progress_revision();
-            if rev != self.service_revision || prog_rev != self.service_progress_revision {
+            if self.source == StatusSource::Service
+                && (rev != self.service_revision || prog_rev != self.service_progress_revision)
+            {
                 self.service_revision = rev;
                 self.service_progress_revision = prog_rev;
                 let snap = service.snapshot();

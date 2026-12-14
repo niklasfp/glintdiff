@@ -1437,21 +1437,27 @@ fn append_appearance_groups(
             glintdiff_core::updates::UpdateStatus::Available(up) => {
                 let url = up.release_url.clone();
                 row()
-                    .key("settings-updates-open-btn")
-                    .role("link")
-                    .label("Open release page")
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(6.0)
-                    .fill(theme.accent)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |_st: &mut AppState, tx: &mut Tx| {
-                        let _ = tx.open_url(&url);
-                    })
+                    .gap(8.0)
+                    .center_y()
+                    .child(check_updates_button("Check again", theme, kit))
                     .child(
-                        text("Open release ↗")
-                            .font(theme.ui_semibold(kit))
-                            .color(theme.on_accent),
+                        row()
+                            .key("settings-updates-open-btn")
+                            .role("link")
+                            .label("Open release page")
+                            .px(10.0)
+                            .py(4.0)
+                            .radius(6.0)
+                            .fill(theme.accent)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+                                let _ = tx.open_url(&url);
+                            })
+                            .child(
+                                text("Open release ↗")
+                                    .font(theme.ui_semibold(kit))
+                                    .color(theme.on_accent),
+                            ),
                     )
             }
             status if status.is_busy() => row()
@@ -1462,22 +1468,7 @@ fn append_appearance_groups(
                 .fill(theme.panel)
                 .border(1.0, theme.border_subtle)
                 .child(text("Checking…").font(theme.small(kit)).color(theme.muted)),
-            _ => row()
-                .key("settings-updates-check-btn")
-                .role("button")
-                .label("Check for updates")
-                .px(10.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(theme.panel)
-                .border(1.0, theme.border_subtle)
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut AppState, _: &mut Tx| st.check_for_updates())
-                .child(
-                    text("Check for updates")
-                        .font(theme.small(kit))
-                        .color(theme.ink),
-                ),
+            _ => check_updates_button("Check for updates", theme, kit),
         };
         updates_rows.push(setting_row(
             "settings-updates-now",
@@ -2595,4 +2586,20 @@ where
                 .font(theme.small(kit))
                 .color(theme.ink_secondary),
         )
+}
+
+/// The button of the Updates rows that looks for a release.
+fn check_updates_button(label: &'static str, theme: &GuiTheme, kit: &Kit) -> El {
+    row()
+        .key("settings-updates-check-btn")
+        .role("button")
+        .label(label)
+        .px(10.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(theme.panel)
+        .border(1.0, theme.border_subtle)
+        .cursor(Cursor::Pointer)
+        .on_press(|st: &mut AppState, _: &mut Tx| st.check_for_updates())
+        .child(text(label).font(theme.small(kit)).color(theme.ink))
 }

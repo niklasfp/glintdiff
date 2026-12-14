@@ -1089,6 +1089,22 @@ pub enum PrTabItem {
 }
 
 impl AppModel {
+    /// Starts looking for a release on `channel`, or nothing while a check is on its way.
+    fn begin_update_check(
+        &mut self,
+        channel: glintdiff_core::config::UpdateChannel,
+    ) -> Option<Effect> {
+        if self.update_status.is_busy() {
+            return None;
+        }
+        self.update_check_seq += 1;
+        self.update_status = glintdiff_core::updates::UpdateStatus::Checking;
+        Some(Effect::CheckForUpdates {
+            seq: self.update_check_seq,
+            channel,
+        })
+    }
+
     /// The external work on its way, the one that started first first: the Review Queue's
     /// run, a pull request being opened, a sync, a publish, a thread action and an import of
     /// issue tracker patterns. Worked out from the state that says each is on its way, so an
@@ -5706,12 +5722,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.overlay = Overlay::About;
         }
         Msg::CheckForUpdates => {
-            model.update_check_seq += 1;
-            model.update_status = glintdiff_core::updates::UpdateStatus::Checking;
-            effects.push(Effect::CheckForUpdates {
-                seq: model.update_check_seq,
-                channel: model.config.updates.channel,
-            });
+            effects.extend(model.begin_update_check(model.config.updates.channel));
         }
         Msg::ToggleHelp => model.overlay = Overlay::Help { scroll: 0 },
         Msg::OpenCrashReport => effects.extend(crate::crash_view::open(model)),
@@ -7466,12 +7477,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 effects.push(Effect::OpenUrl(url));
             }
             Msg::CheckForUpdates => {
-                model.update_check_seq += 1;
-                model.update_status = glintdiff_core::updates::UpdateStatus::Checking;
-                effects.push(Effect::CheckForUpdates {
-                    seq: model.update_check_seq,
-                    channel: model.config.updates.channel,
-                });
+                effects.extend(model.begin_update_check(model.config.updates.channel));
             }
             _ => {}
         },
@@ -8292,12 +8298,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         && st.field_index == crate::settings::UPDATES_CHECK_NOW_ROW
                     {
                         let channel = st.draft.updates.channel;
-                        model.update_check_seq += 1;
-                        model.update_status = glintdiff_core::updates::UpdateStatus::Checking;
-                        effects.push(Effect::CheckForUpdates {
-                            seq: model.update_check_seq,
-                            channel,
-                        });
+                        effects.extend(model.begin_update_check(channel));
                     } else {
                         st.activate_field(model);
                         model.apply_settings_preview(&st.draft, &mut effects);

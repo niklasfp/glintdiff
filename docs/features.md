@@ -368,6 +368,10 @@ Both apps have an About dialog with the same three tabs. The terminal opens it w
 - **Diagnostics** lists the build's version and commit, the operating system and architecture, the theme and where `config.toml` lives, with the home folder shown as `~`. The desktop app adds how its window draws (GPU when available, GPU or CPU, and whether `[ui] renderer`, `--renderer` or `RUNE_CPU_FIRST` chose it); the terminal adds `$TERM` with its colour depth and the image protocol it detected.
 - **Copy diagnostics** (the button in the desktop app, `y` in the terminal) puts the Diagnostics tab on the clipboard as plain Markdown, ready to paste into an issue, and says so. Nothing is fetched, and nothing is sent anywhere. The version and commit chips in the desktop app copy those two values on a press.
 
+## Updates
+
+Both apps and `glintdiff update` can look for a newer release on GitHub, and only when you ask unless you turn automatic checks on. What is checked is a signed manifest, and a release older than one already seen is refused. The About dialog, Settings and (in the desktop app) the command palette show the result; a Linux desktop app installed with `--install-linux` can also install the release, and every other install opens its release page. [Updates and self-update support](install.md#updates-and-self-update-support) says what each platform does, and [Configuration](configuration.md) has the settings.
+
 ## Worktrees
 
 GlintDiff lists the main and linked Git worktrees of the repository it has open, in both apps, and switches between them without leaving the app.

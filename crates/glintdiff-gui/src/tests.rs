@@ -33439,7 +33439,7 @@ mod updates_loopback_tests {
     };
     use rune_update::config::UpdaterConfig;
     use rune_update::engine::UpdateEngine;
-    use rune_update::feed::{Feed, FeedCandidate, FeedOutcome, StaticJsonFeed};
+    use rune_update::feed::{Feed, FeedCandidate, FeedOutcome};
     use rune_update::machine::Target;
     use rune_update::model::{
         BuildChannel, InstallKind as RuneInstallKind, LinuxPkgKind, StagePhase, TargetArch,
@@ -33665,11 +33665,22 @@ mod updates_loopback_tests {
         sequence: u64,
         payload: &[u8],
     ) -> Vec<u8> {
+        signed_channel_manifest(secret, "stable", base_url, version, sequence, payload)
+    }
+
+    fn signed_channel_manifest(
+        secret: &[u8; 32],
+        channel: &str,
+        base_url: &str,
+        version: &str,
+        sequence: u64,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let manifest = build_and_sign_manifest(
             &ManifestBuildInput {
                 app: APP_NAME.to_string(),
                 artifact: ARTIFACT_NAME.to_string(),
-                channel: "stable".to_string(),
+                channel: channel.to_string(),
                 sequence,
                 version: version.to_string(),
                 rollout_percent: 100,
@@ -33754,13 +33765,8 @@ mod updates_loopback_tests {
         let handoff_called = Arc::new(AtomicBool::new(false));
         let handoff_flag = Arc::clone(&handoff_called);
         let cfg = test_updater_config(public, tmp.path().to_path_buf());
-        let feed: Arc<dyn Feed> = Arc::new(
-            StaticJsonFeed::new(server.url("/latest.json")).with_expected_identity(
-                APP_NAME,
-                ARTIFACT_NAME,
-                "stable",
-            ),
-        );
+        let feed: Arc<dyn Feed> =
+            Arc::new(crate::updates_ui::stable_feed(server.url("/latest.json")));
         let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new());
         let store: Arc<dyn UpdateStore> = Arc::new(FileUpdateStore::new(store_path.clone()));
         let hooks: Arc<dyn rune_update::hooks::UpdateHooks> =
@@ -33831,6 +33837,31 @@ mod updates_loopback_tests {
             Some(42),
             "monotonic sequence must be persisted after Ed25519 verification"
         );
+
+        // The stable release that is staged is not shown while the settings follow the other
+        // channel, whatever the service reports meanwhile, and is there again after going back.
+        let mut config = rt.state.app_config.clone();
+        config.updates.channel = glintdiff_core::config::UpdateChannel::Prerelease;
+        rt.update(|s, _| {
+            s.updates.sync_config(&config);
+            s.poll_updates();
+        });
+        assert_eq!(rt.state.updates.status, UpdateStatus::Idle);
+        config.updates.channel = glintdiff_core::config::UpdateChannel::Stable;
+        rt.update(|s, _| {
+            s.updates.sync_config(&config);
+            s.poll_updates();
+        });
+        assert!(matches!(
+            rt.state.updates.status,
+            UpdateStatus::ReadyToRestart { .. }
+        ));
+
+        // Checking again answers, also when the service has nothing new to say.
+        rt.update(|s, _| s.check_for_updates());
+        poll_until(&mut rt, |s| {
+            matches!(s.updates.status, UpdateStatus::ReadyToRestart { .. })
+        });
 
         // Open an unsaved comment draft, then request Restart to update.
         rt.update(|s, _| {
@@ -33939,10 +33970,19 @@ mod updates_loopback_tests {
 
         let server = LoopbackServer::start(|base| {
             let manifest_v99 = signed_manifest_json(&secret, base, "99.0.0", 50, &honest_payload);
+            let prerelease_v99 = signed_channel_manifest(
+                &secret,
+                "prerelease",
+                base,
+                "99.1.0-rc.1",
+                60,
+                &honest_payload,
+            );
             let rollback_v98 = signed_manifest_json(&secret, base, "98.0.0", 49, &honest_payload);
             vec![
                 ("/latest.json".to_string(), manifest_v99),
                 ("/rollback.json".to_string(), rollback_v98),
+                ("/prerelease.json".to_string(), prerelease_v99),
                 ("/payload.tar.zst".to_string(), corrupt_payload.clone()),
             ]
         });
@@ -33950,13 +33990,8 @@ mod updates_loopback_tests {
         let handoff_called = Arc::new(AtomicBool::new(false));
         let handoff_flag = Arc::clone(&handoff_called);
         let cfg = test_updater_config(public, tmp.path().to_path_buf());
-        let feed: Arc<dyn Feed> = Arc::new(
-            StaticJsonFeed::new(server.url("/latest.json")).with_expected_identity(
-                APP_NAME,
-                ARTIFACT_NAME,
-                "stable",
-            ),
-        );
+        let feed: Arc<dyn Feed> =
+            Arc::new(crate::updates_ui::stable_feed(server.url("/latest.json")));
         let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new());
         let store: Arc<dyn UpdateStore> = Arc::new(FileUpdateStore::new(store_path));
         let platform_cfg = cfg.clone();
@@ -34001,15 +34036,11 @@ mod updates_loopback_tests {
         rt.update(|s, _| s.quitting_updater());
 
         // Rollback test: persisted sequence is now 50; a manifest with sequence 49 must be rejected.
+        let engine_store = Arc::clone(&store);
+        let engine_cfg = cfg.clone();
         let rollback_engine = UpdateEngine::new(
             cfg,
-            Arc::new(
-                StaticJsonFeed::new(server.url("/rollback.json")).with_expected_identity(
-                    APP_NAME,
-                    ARTIFACT_NAME,
-                    "stable",
-                ),
-            ),
+            Arc::new(crate::updates_ui::stable_feed(server.url("/rollback.json"))),
             Arc::new(UreqTransport::new()),
             store,
         );
@@ -34031,6 +34062,24 @@ mod updates_loopback_tests {
                     .to_ascii_lowercase()
                     .contains("rollback"),
             "unexpected rollback error: {rollback_err}"
+        );
+
+        // A manifest of the other channel is refused by the stable feed, though it is signed with
+        // the trusted key and newer.
+        let channel_engine = UpdateEngine::new(
+            engine_cfg,
+            Arc::new(crate::updates_ui::stable_feed(
+                server.url("/prerelease.json"),
+            )),
+            Arc::new(UreqTransport::new()),
+            engine_store,
+        );
+        let channel_err = channel_engine
+            .check_feed(rollback_platform, &["linux-x86_64-zst"])
+            .expect_err("a prerelease manifest on the stable feed must be refused");
+        assert!(
+            channel_err.to_string().contains("channel"),
+            "unexpected error: {channel_err}"
         );
     }
 
