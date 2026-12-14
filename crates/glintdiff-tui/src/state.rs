@@ -1089,8 +1089,15 @@ pub enum PrTabItem {
 }
 
 impl AppModel {
+    /// Takes over the update check of the review that is left: it is about the app.
+    pub fn keep_updates_of(&mut self, left: &mut AppModel) {
+        self.update_check_seq = left.update_check_seq;
+        self.update_status = std::mem::take(&mut left.update_status);
+        self.update_run = left.update_run.take();
+    }
+
     /// Starts looking for a release on `channel`, or nothing while a check is on its way.
-    fn begin_update_check(
+    pub(crate) fn begin_update_check(
         &mut self,
         channel: glintdiff_core::config::UpdateChannel,
     ) -> Option<Effect> {

@@ -90,7 +90,7 @@ pub fn run_if_asked_early() {
         let linux_cfg = build_linux_config(&updater_cfg);
         rune_update::linux::run_if_asked_with_config(
             || ConfigPaths::resolve().updates_dir().map(Path::to_path_buf),
-            linux_cfg,
+            &linux_cfg,
         );
     }
 }
@@ -288,8 +288,10 @@ pub struct GuiUpdater {
     pub capability: InstallCapability,
     pub status: UpdateStatus,
     source: StatusSource,
-    /// The channel of the saved settings.
+    /// The channel `status` is about: of the saved settings, or of the last check asked for.
     channel: UpdateChannel,
+    /// Where a check that moves from the service to the core keeps its sequence marks.
+    state_file: Option<PathBuf>,
     check_seq: u64,
     check_run: Option<UpdateCheckRun>,
     service: Option<UpdaterService>,
@@ -313,6 +315,7 @@ impl Default for GuiUpdater {
             status: UpdateStatus::Idle,
             source: StatusSource::Core,
             channel: UpdateChannel::Stable,
+            state_file: None,
             check_seq: 0,
             check_run: None,
             service: None,
@@ -456,9 +459,11 @@ impl GuiUpdater {
         if self.status.is_busy() {
             return;
         }
+        self.channel = channel;
         if channel == UpdateChannel::Stable
             && let Some(service) = &mut self.service
         {
+            self.state_file = state_file;
             let ticket = service.check();
             self.active_check_ticket = Some(ticket);
             self.source = StatusSource::Service;
@@ -515,13 +520,14 @@ impl GuiUpdater {
     }
 
     /// Follows the saved settings: which channel is looked at, and whether the live
-    /// [`UpdaterService`] checks by itself. A release found on the channel that was left is no
-    /// longer shown.
+    /// [`UpdaterService`] checks by itself. A release found on another channel is no longer
+    /// shown, and the answer of a check still on its way there is dropped.
     pub fn sync_config(&mut self, config: &AppConfig) {
         let channel = config.updates.channel;
         if channel != self.channel {
             self.channel = channel;
-            if !self.status.is_busy() {
+            if !matches!(self.status, UpdateStatus::Restarting { .. }) {
+                self.check_run = None;
                 self.status = UpdateStatus::Idle;
                 self.source = match channel {
                     UpdateChannel::Stable if self.service.is_some() => StatusSource::Service,
@@ -552,6 +558,7 @@ impl GuiUpdater {
     /// Returns `true` when UI state changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        let mut service_cannot_check = false;
 
         if let Some(ev) = self.check_run.as_ref().and_then(|run| run.try_recv()) {
             self.check_run = None;
@@ -583,6 +590,8 @@ impl GuiUpdater {
                 // The answer can be the state the service was in before the check, under a
                 // revision that was shown already.
                 self.service_revision = u64::MAX;
+                service_cannot_check = self.source == StatusSource::Service
+                    && matches!(service.snapshot().state, ServiceView::Disabled);
                 changed = true;
             }
 
@@ -621,6 +630,13 @@ impl GuiUpdater {
                     changed = true;
                 }
             }
+        }
+
+        // A service that could not start answers a check without looking. The core can still say
+        // whether there is a release.
+        if service_cannot_check {
+            let state_file = self.state_file.clone();
+            self.start_core_check(UpdateChannel::Stable, state_file);
         }
 
         changed

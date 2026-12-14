@@ -107,6 +107,51 @@ impl UpdateTrustPolicy {
     }
 }
 
+// One damaged key would otherwise leave the build without any, and it would refuse every release.
+const _: () = assert!(
+    match option_env!("GLINTDIFF_UPDATE_PUBLIC_KEYS") {
+        Some(raw) => public_keys_well_formed(raw),
+        None => true,
+    },
+    "GLINTDIFF_UPDATE_PUBLIC_KEYS must hold standard-base64 32-byte Ed25519 public keys, separated by commas or whitespace"
+);
+
+/// Whether [`parse_public_keys`] reads every entry of `raw`, answered while compiling: an entry of
+/// 32 bytes is 43 base64 characters, the last one with its two low bits clear, and one `=`.
+pub(super) const fn public_keys_well_formed(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if matches!(bytes[at], b',' | b'\n' | b'\r' | b' ' | b'\t') {
+            at += 1;
+            continue;
+        }
+        if at + 44 > bytes.len() || bytes[at + 43] != b'=' {
+            return false;
+        }
+        let mut digit = 0;
+        while digit < 43 {
+            let value = match bytes[at + digit] {
+                c @ b'A'..=b'Z' => c - b'A',
+                c @ b'a'..=b'z' => c - b'a' + 26,
+                c @ b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return false,
+            };
+            if digit == 42 && value % 4 != 0 {
+                return false;
+            }
+            digit += 1;
+        }
+        at += 44;
+        if at < bytes.len() && !matches!(bytes[at], b',' | b'\n' | b'\r' | b' ' | b'\t') {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns every valid 32-byte Ed25519 public key embedded in this build (combining
 /// [`TRUSTED_PUBLIC_KEYS_BASE64`] and compile-time `GLINTDIFF_UPDATE_PUBLIC_KEYS`, deduplicated).
 pub fn trusted_public_keys() -> Vec<[u8; 32]> {

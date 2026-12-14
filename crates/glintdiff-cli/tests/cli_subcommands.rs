@@ -1939,10 +1939,20 @@ fn update_sign_and_verify_manifest_subcommands_round_trip_and_reject_tampering()
         "verify-manifest must reject tampered archive"
     );
 
-    // 4. `glintdiff update` refuses `--view`.
-    let bad_view = std::process::Command::new(bin)
-        .args(["--view", "repo", "update"])
-        .output()
-        .unwrap();
-    assert!(!bad_view.status.success());
+    // 4. `glintdiff update` opens no review, so it refuses the switches that choose one.
+    for switch in [
+        ["--view", "repo"],
+        ["--repo", "."],
+        ["--base", "main"],
+        ["--mode", "committed"],
+    ] {
+        let refused = std::process::Command::new(bin)
+            .args(switch)
+            .arg("update")
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(2), "{switch:?}");
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(said.contains("it opens no review"), "{said}");
+    }
 }

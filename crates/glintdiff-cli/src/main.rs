@@ -595,11 +595,11 @@ where
         json,
     }) = cli.command
     {
-        if cli.review.view.is_some() {
+        if let Some(switch) = cli.review.review_switch() {
             let mut cmd = <Cli as clap::CommandFactory>::command();
             return Err(cmd.error(
                 clap::error::ErrorKind::ArgumentConflict,
-                "'--view <VIEW>' can only be used when the terminal app opens: this command is not one",
+                format!("'update' cannot be used with {switch}: it opens no review"),
             ));
         }
         return Ok(Launch::Update {

@@ -33857,6 +33857,19 @@ mod updates_loopback_tests {
             UpdateStatus::ReadyToRestart { .. }
         ));
 
+        // A channel that is left while its check is on its way leaves nothing behind either.
+        rt.update(|s, _| s.check_for_updates());
+        assert_eq!(rt.state.updates.status, UpdateStatus::Checking);
+        config.updates.channel = glintdiff_core::config::UpdateChannel::Prerelease;
+        rt.update(|s, _| s.updates.sync_config(&config));
+        std::thread::sleep(Duration::from_millis(100));
+        rt.update(|s, _| {
+            s.poll_updates();
+        });
+        assert_eq!(rt.state.updates.status, UpdateStatus::Idle);
+        config.updates.channel = glintdiff_core::config::UpdateChannel::Stable;
+        rt.update(|s, _| s.updates.sync_config(&config));
+
         // Checking again answers, also when the service has nothing new to say.
         rt.update(|s, _| s.check_for_updates());
         poll_until(&mut rt, |s| {

@@ -4201,6 +4201,8 @@ impl AppState {
             return;
         }
         self.settings.open = false;
+        // A check of the draft's channel is not about the channel that stays.
+        self.updates.sync_config(&self.app_config);
         self.theme_spec = self.settings.original_theme_spec.clone();
         self.refresh_mermaid_theme(self.system_dark.get());
         self.inspector_open = self.settings.original_inspector_open;

@@ -302,7 +302,10 @@ fn discover_prerelease_manifest_url(
         else {
             continue;
         };
-        let resolved = resolve_asset_url(&api_url, raw_url)?;
+        // A release whose link cannot be used must not hide the others.
+        let Ok(resolved) = resolve_asset_url(&api_url, raw_url) else {
+            continue;
+        };
         let take = match &best {
             None => true,
             Some((best_ver, _)) => compare_semver(version, best_ver) == Some(Ordering::Greater),

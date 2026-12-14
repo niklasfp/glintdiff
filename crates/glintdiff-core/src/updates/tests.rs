@@ -170,6 +170,32 @@ fn default_config_is_manual_and_suppresses_startup_network_checks() {
 }
 
 #[test]
+fn the_compile_time_key_check_agrees_with_the_parser() {
+    let one = encode_base64(&public_key_from_secret(&test_secret(0x11)));
+    let two = encode_base64(&public_key_from_secret(&test_secret(0x22)));
+    let cases = [
+        String::new(),
+        one.clone(),
+        format!("{one},{two}"),
+        format!(" {one}\n{two}\n"),
+        format!("{one}{two}"),
+        format!("{one},{}", &two[1..]),
+        format!("{one},{two}="),
+        format!("{one},{}", two.replacen(&two[..1], "*", 1)),
+        format!("{}B=", "A".repeat(42)),
+        format!("{}E=", "A".repeat(42)),
+        "not a key".to_string(),
+    ];
+    for raw in cases {
+        assert_eq!(
+            super::trust::public_keys_well_formed(&raw),
+            parse_public_keys(&raw).is_ok(),
+            "{raw:?}"
+        );
+    }
+}
+
+#[test]
 fn valid_signature_and_rotated_public_key_verify_strictly() {
     let key1 = test_secret(0x11);
     let key2 = test_secret(0x22);
@@ -678,6 +704,12 @@ fn prerelease_channel_filtering_enforces_stable_vs_prerelease() {
             "draft": true,
             "prerelease": true,
             "assets": [{ "name": "latest.json", "browser_download_url": format!("{base}/draft/latest.json") }]
+        },
+        {
+            "tag_name": "v0.2.0-rc.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": [{ "name": "latest.json", "browser_download_url": "ftp://example.com/latest.json" }]
         },
         {
             "tag_name": "v0.2.0-beta.2",

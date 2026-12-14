@@ -22923,6 +22923,16 @@ fn about_and_settings_expose_manual_update_checks_with_shared_status_wording() {
 
     // Another press while it is on its way starts nothing.
     assert!(update(&mut model, Msg::CheckForUpdates).is_empty());
+
+    // Another review opened meanwhile goes on with the same check.
+    let mut next = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    next.keep_updates_of(&mut model);
+    assert_eq!(
+        next.update_status,
+        glintdiff_core::updates::UpdateStatus::Checking
+    );
+    assert_eq!(next.update_check_seq, model.update_check_seq);
+    model.keep_updates_of(&mut next);
     assert!(checking_frame.contains("o GitHub"), "{checking_frame}");
 
     // Deliver a verified available update and confirm shared status wording renders cleanly.

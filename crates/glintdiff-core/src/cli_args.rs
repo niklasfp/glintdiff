@@ -296,10 +296,10 @@ pub struct QueueSelection {
 }
 
 impl ReviewArgs {
-    /// The shared switches as `glintdiff queue` reads them: a switch that chooses what to review
-    /// is refused, because the queue chooses it.
-    pub fn queue_selection(&self) -> Result<QueueSelection, SwitchConflict> {
-        let refused = [
+    /// The first switch given that chooses what to review or the view it opens in, as a message
+    /// names it. A subcommand that opens no review refuses these instead of ignoring them.
+    pub fn review_switch(&self) -> Option<&'static str> {
+        let switches = [
             (self.repo.is_some(), "'--repo <PATH>'"),
             (self.pr.is_some(), "'--pr <PR>'"),
             (self.head.is_some(), "'--head <REV>'"),
@@ -311,7 +311,15 @@ impl ReviewArgs {
                 "'--mode <MODE>' or '--commit <REV>'",
             ),
         ];
-        if let Some((_, switch)) = refused.into_iter().find(|(given, _)| *given) {
+        switches
+            .into_iter()
+            .find_map(|(given, switch)| given.then_some(switch))
+    }
+
+    /// The shared switches as `glintdiff queue` reads them: a switch that chooses what to review
+    /// is refused, because the queue chooses it.
+    pub fn queue_selection(&self) -> Result<QueueSelection, SwitchConflict> {
+        if let Some(switch) = self.review_switch() {
             return Err(SwitchConflict(format!(
                 "'queue' cannot be used with {switch}: the queue picks the repository and the \
                  pull request"
