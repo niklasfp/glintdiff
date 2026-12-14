@@ -14,8 +14,8 @@
 //!   pulling `rav1d` or `unsafe` into `glintdiff-core`. `glintdiff-gui` decodes AVIF natively
 //!   through Rune.
 
-// The AVIF container and AV1 header checks and the JPEG XL header and pixel streaming code are
-// adapted from the `rune-image` crate of Anomaly Rune, under this licence:
+// The AVIF container and AV1 header checks, the JPEG XL header and pixel streaming code and the
+// OpenEXR header checks are adapted from the `rune-image` crate of Anomaly Rune, under this licence:
 //
 // MIT License
 //
@@ -110,6 +110,8 @@ const MAX_AVIF_ASSOCIATIONS: usize = 4_096;
 /// Maximum `iloc` extents collected for the primary and the alpha item together. Each extent is
 /// looked up among the `mdat` boxes, so this bounds that work on a hostile file.
 const MAX_AVIF_EXTENTS: usize = 1_024;
+/// Most channels a `pixi` property may describe.
+const MAX_AVIF_CHANNELS: u8 = 16;
 /// Auxiliary type URN identifying an alpha plane in AVIF/HEIF.
 const ALPHA_AUX_URN: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
 
@@ -538,6 +540,14 @@ fn parse_avif_iprp(
                                 return Err("malformed AVIF imir property".to_string());
                             };
                             AvifProperty::Imir(byte & 0x01)
+                        }
+                        // `avif-parse` asserts this limit in a debug build.
+                        b"pixi" => {
+                            let (_, _, mut d) = split_fullbox(p.data)?;
+                            if read_u8_cursor(&mut d)? > MAX_AVIF_CHANNELS {
+                                return Err("AVIF channel count exceeds limit".to_string());
+                            }
+                            AvifProperty::Other
                         }
                         b"auxC" => {
                             let (v, f, d) = split_fullbox(p.data)?;
@@ -1908,8 +1918,8 @@ const EXR_BLOCK_COPIES: u64 = 4;
 /// unpacked too, so without a limit a small file could keep the decoder busy for minutes.
 const MAX_EXR_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Scan lines stored together in one block, by the value of the `compression` attribute. An
-/// unknown method counts as the largest block.
+/// Scan lines stored together in one block, by the value of the `compression` attribute. The
+/// methods [`check_exr_compression`] refuses count as the largest block.
 fn exr_lines_per_block(compression: u8) -> u32 {
     match compression {
         0..=2 => 1,      // none, RLE, ZIPS
@@ -2090,11 +2100,26 @@ fn parse_exr_part(
     Err("header exceeds attribute limit".to_string())
 }
 
+/// Checks the windows of a part as a float buffer, which the desktop app's decoder makes of the
+/// whole picture ([`decode_exr`] does not), so both apps accept the same files.
 fn check_exr_part_caps(part: &ExrPart) -> Option<String> {
     let bpp = part.channels.decoded_bpp();
     check_buffer_caps(part.display_window.0, part.display_window.1, bpp)
         .or_else(|| check_buffer_caps(part.data_window.0, part.data_window.1, bpp))
+        .or_else(|| check_exr_compression(part))
         .or_else(|| check_exr_block_caps(part))
+}
+
+/// Refuses the compression methods whose blocks say themselves how large they unpack. The decoder
+/// allocates what such a block declares, so a damaged file of a few kilobytes can ask for more
+/// memory than there is and end the process. The other methods unpack to the size the header
+/// gives, which [`check_exr_block_caps`] bounds.
+fn check_exr_compression(part: &ExrPart) -> Option<String> {
+    match part.compression {
+        0..=7 => None,
+        8 | 9 => Some("OpenEXR images with DWAA or DWAB compression are not supported".to_string()),
+        _ => Some("the compression of this OpenEXR image is not supported".to_string()),
+    }
 }
 
 /// Checks what decoding a part takes beyond the picture itself. A block holds every channel of
@@ -3221,6 +3246,41 @@ mod tests {
         assert_eq!(
             p.unavailable.as_deref(),
             Some("the channels of this OpenEXR image unpack to more than 2.0 GiB")
+        );
+    }
+
+    #[test]
+    fn exr_blocks_that_declare_their_own_size_are_refused() {
+        use exr::prelude::{Blocks, Compression};
+        let rgb = named(&[("B", 0.0), ("G", 0.5), ("R", 1.0)]);
+        for compression in [Compression::DWAA(None), Compression::DWAB(None)] {
+            let file = exr_file((8, 8), (8, 8), (0, 0), &rgb, compression, Blocks::ScanLines);
+            let p = inspect_blob("dwa.exr", Some(&file), file.len() as u64, false).unwrap();
+            let reason = "OpenEXR images with DWAA or DWAB compression are not supported";
+            assert_eq!(p.unavailable.as_deref(), Some(reason));
+            assert_eq!(p.image.map(|i| (i.width, i.height)), Some((8, 8)));
+            assert_eq!(decode_exr(&file).unwrap_err(), reason);
+        }
+
+        let window = (0, 0, 7, 7);
+        let mut header = build_exr_header(window, window, &[("B", 1), ("G", 1), ("R", 1)], 2);
+        let name = b"compression\0compression\0";
+        let at = header.windows(name.len()).position(|w| w == name).unwrap() + name.len() + 4;
+        header[at] = 200;
+        assert_eq!(
+            probe_exr(&header).unwrap().extra_cap_reason.as_deref(),
+            Some("the compression of this OpenEXR image is not supported")
+        );
+    }
+
+    #[test]
+    fn avif_channel_count_is_capped() {
+        let mut file = sample::AVIF_ALPHA.to_vec();
+        let pixi = file.windows(4).position(|w| w == b"pixi").unwrap();
+        file[pixi + 8] = 17;
+        assert!(
+            probe_avif(&file).unwrap_err().contains("channel count"),
+            "refused before avif-parse reads it"
         );
     }
 
