@@ -5,18 +5,44 @@
 //! - **JPEG XL** (`jxl-oxide`, no rayon, `moxcms` color management): header probing reads bare
 //!   codestreams (`FF 0A`) and ISO-BMFF containers (`JXL `) without decoding frame pixels, and
 //!   decoding renders still images or frame 0 of animated JPEG XL into straight-alpha sRGB RGBA8.
-//! - **OpenEXR** (`image/exr`, no rayon): header probing validates `displayWindow`, `dataWindow`,
-//!   channel lists, and float source allocation budgets without decoding pixel blocks, and
-//!   decoding clamps linear float samples to `[0, 1]` and encodes sRGB RGBA8.
+//! - **OpenEXR** (`exr`, no rayon): header probing validates `displayWindow`, `dataWindow` and the
+//!   channel list, and bounds the memory of the largest block across all channels, without decoding
+//!   pixel blocks. Decoding goes block by block straight into sRGB RGBA8, so no float copy of the
+//!   picture is made: linear samples are unpremultiplied, clamped to `[0, 1]` and encoded.
 //! - **AVIF** (`avif-parse` + bounded container/AV1 OBU/orientation preflight): probes still
 //!   images (with `irot`/`imir` orientation) and rejects animated AVIF (`avis`) cleanly without
 //!   pulling `rav1d` or `unsafe` into `glintdiff-core`. `glintdiff-gui` decodes AVIF natively
 //!   through Rune.
 
+// The AVIF container and AV1 header checks and the JPEG XL header and pixel streaming code are
+// adapted from the `rune-image` crate of Anomaly Rune, under this licence:
+//
+// MIT License
+//
+// Copyright (c) 2026 Anomaly
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 use std::borrow::Cow;
 use std::io::Cursor;
 
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage};
+use image::RgbaImage;
 use jxl_oxide::color::{ColourEncoding, ColourSpace, Primaries, TransferFunction, WhitePoint};
 use jxl_oxide::{
     AllocTracker, EnumColourEncoding, ImageStream, InitializeResult, JxlImage, JxlThreadPool,
@@ -24,8 +50,7 @@ use jxl_oxide::{
 };
 
 use crate::preview::{
-    MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_PREVIEW_BYTES, MAX_IMAGE_SIDE, format_byte_size,
-    image_cap_reason,
+    MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_PREVIEW_BYTES, format_byte_size, image_cap_reason,
 };
 
 /// Result of header-only probing for a raster format.
@@ -35,9 +60,9 @@ pub(crate) struct ProbeOutcome {
     pub width: u32,
     /// Upright display height in pixels.
     pub height: u32,
-    /// Optional format-specific cap violation beyond `(encoded_len, width, height)` (such as an
-    /// EXR `dataWindow` or float source buffer over `MAX_DECODE_ALLOC_BYTES`, or an AVIF bitstream
-    /// / alpha item exceeding the caps despite a smaller `ispe` box).
+    /// Why an image whose `(encoded_len, width, height)` fit is refused all the same: an EXR
+    /// `dataWindow`, float buffer or block over `MAX_DECODE_ALLOC_BYTES`, an AVIF bitstream or
+    /// alpha item over the caps despite a smaller `ispe` box, or a tiled AVIF.
     pub extra_cap_reason: Option<String>,
 }
 
@@ -314,6 +339,8 @@ enum AvifProperty {
 
 struct AvifMeta<'a> {
     primary_item_id: Option<u32>,
+    /// Items stored as a grid of separately coded tiles (`infe` item type `grid`).
+    grid_items: Vec<u32>,
     iloc: Option<&'a [u8]>,
     auxl_refs: Vec<(u32, u32)>,
     properties: Vec<AvifProperty>,
@@ -342,6 +369,7 @@ fn parse_avif_meta<'a>(
     }
     let mut meta = AvifMeta {
         primary_item_id: None,
+        grid_items: Vec::new(),
         iloc: None,
         auxl_refs: Vec::new(),
         properties: Vec::new(),
@@ -380,6 +408,15 @@ fn parse_avif_meta<'a>(
                 if count > d.len() / 12 {
                     return Err("AVIF iinf entry count exceeds box size".to_string());
                 }
+                let mut ipos = 0usize;
+                while let Some(entry) = next_avif_box(d, &mut ipos, 0, budget)? {
+                    if &entry.kind == b"infe"
+                        && let Some((id, kind)) = parse_avif_infe(entry.data)?
+                        && &kind == b"grid"
+                    {
+                        meta.grid_items.push(id);
+                    }
+                }
             }
             b"iloc" => {
                 if meta.iloc.is_some() {
@@ -399,6 +436,18 @@ fn parse_avif_meta<'a>(
         }
     }
     Ok(meta)
+}
+
+/// The id and type of an item from its `infe` entry; `None` for the old versions without a type.
+fn parse_avif_infe(data: &[u8]) -> Result<Option<(u32, [u8; 4])>, String> {
+    let (version, _, mut d) = split_fullbox(data)?;
+    let id = match version {
+        2 => u32::from(read_u16_cursor(&mut d)?),
+        3 => read_u32_cursor(&mut d)?,
+        _ => return Ok(None),
+    };
+    let _protection = read_u16_cursor(&mut d)?;
+    Ok(Some((id, read_u32_cursor(&mut d)?.to_be_bytes())))
 }
 
 fn parse_avif_iref(
@@ -515,8 +564,11 @@ fn parse_avif_iprp(
                 let entry_count = usize::try_from(read_u32_cursor(&mut d)?)
                     .map_err(|_| "AVIF ipma count overflow".to_string())?;
                 let min_entry = if v == 0 { 3usize } else { 5 };
-                if entry_count > d.len() / min_entry || entry_count > budget.assocs_left {
+                if entry_count > d.len() / min_entry {
                     return Err("AVIF ipma entry count exceeds box size".to_string());
+                }
+                if entry_count > budget.assocs_left {
+                    return Err("AVIF property associations exceed limit".to_string());
                 }
                 let assoc_bytes = if (f & 1) != 0 { 2usize } else { 1 };
                 for _ in 0..entry_count {
@@ -530,8 +582,11 @@ fn parse_avif_iprp(
                         read_u32_cursor(&mut d)?
                     };
                     let assoc_count = usize::from(read_u8_cursor(&mut d)?);
-                    if assoc_count > d.len() / assoc_bytes || assoc_count > budget.assocs_left {
+                    if assoc_count > d.len() / assoc_bytes {
                         return Err("AVIF ipma association count exceeds box size".to_string());
+                    }
+                    if assoc_count > budget.assocs_left {
+                        return Err("AVIF property associations exceed limit".to_string());
                     }
                     for _ in 0..assoc_count {
                         budget.assocs_left -= 1;
@@ -1157,7 +1212,10 @@ pub(crate) fn probe_avif(bytes: &[u8]) -> Result<ProbeOutcome, String> {
         return Err("animated AVIF images are not supported".to_string());
     }
     if major != b"avif" {
-        return Err(unreadable("ftyp major brand must be avif"));
+        // Rune's decoder refuses these as well, so accepting them here would only fail later.
+        return Err(
+            "AVIF files that do not name avif as their main brand are not supported".into(),
+        );
     }
 
     let mut meta = None;
@@ -1214,6 +1272,20 @@ pub(crate) fn probe_avif(bytes: &[u8]) -> Result<ProbeOutcome, String> {
             }
             _ => {}
         }
+    }
+
+    // A picture made of separately coded tiles has no bitstream of its own to check, and Rune
+    // does not put tiles together.
+    if let Some((w, h)) = primary_ispe
+        && (meta.grid_items.contains(&primary_id)
+            || alpha_id.is_some_and(|id| meta.grid_items.contains(&id)))
+    {
+        let (width, height) = orientation.upright_dimensions(w, h);
+        return Ok(ProbeOutcome {
+            width,
+            height,
+            extra_cap_reason: Some("tiled AVIF images are not supported".to_string()),
+        });
     }
 
     let iloc = meta.iloc.ok_or_else(|| unreadable("missing iloc box"))?;
@@ -1497,14 +1569,22 @@ fn parse_jxl_raw_size(bytes: &[u8]) -> Result<(u32, u32), String> {
 }
 
 /// Recognises a JPEG XL container (12-byte signature) or bare codestream (`FF 0A`).
-/// Bare `FF 0A` is only trusted without a `.jxl` extension when a valid `SizeHeader` follows.
+/// Two bytes say too little about a file of any other name, so a bare codestream counts only
+/// when the path ends in `.jxl`.
 pub(crate) fn is_jxl_magic(bytes: &[u8], trust_bare: bool) -> bool {
-    if bytes.starts_with(&JXL_CONTAINER_SIG) {
-        true
-    } else if bytes.starts_with(&[0xff, 0x0a]) {
-        trust_bare || parse_jxl_codestream_size(bytes).is_ok()
+    bytes.starts_with(&JXL_CONTAINER_SIG) || (trust_bare && bytes.starts_with(&[0xff, 0x0a]))
+}
+
+/// What to say about an error of `jxl-oxide`: one from its allocation tracker names a byte count
+/// that means nothing to a reader, so it becomes the limit it ran into.
+fn jxl_failure(message: &str) -> String {
+    if message.contains("failed to allocate") {
+        format!(
+            "decoding this JPEG XL image needs more than {} of memory",
+            format_byte_size(MAX_DECODE_ALLOC_BYTES)
+        )
     } else {
-        false
+        format!("could not decode JPEG XL image: {message}")
     }
 }
 
@@ -1696,7 +1776,7 @@ fn stream_jxl_to_rgba8(
 
 /// Decodes a JPEG XL image (or keyframe 0 of an animated JPEG XL) to straight-alpha sRGB RGBA8.
 pub(crate) fn decode_jxl(bytes: &[u8]) -> Result<RgbaImage, String> {
-    let undecodable = |msg: &str| format!("could not decode JPEG XL image: {msg}");
+    let undecodable = jxl_failure;
     let (raw_w, raw_h) = parse_jxl_raw_size(bytes).map_err(|e| undecodable(&e))?;
     if let Some(reason) = image_cap_reason(bytes.len(), raw_w, raw_h) {
         return Err(reason);
@@ -1821,6 +1901,24 @@ fn read_exr_cstr<'a>(bytes: &'a [u8], pos: &mut usize, max_len: usize) -> Result
     Ok(&slice[..rel])
 }
 
+/// Copies of the largest block that are in memory at once while it is decoded: the compressed
+/// bytes, the unpacked bytes and the working buffers of the compression method.
+const EXR_BLOCK_COPIES: u64 = 4;
+/// Most bytes all blocks of the data window may unpack to. Channels that are not drawn are
+/// unpacked too, so without a limit a small file could keep the decoder busy for minutes.
+const MAX_EXR_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Scan lines stored together in one block, by the value of the `compression` attribute. An
+/// unknown method counts as the largest block.
+fn exr_lines_per_block(compression: u8) -> u32 {
+    match compression {
+        0..=2 => 1,      // none, RLE, ZIPS
+        3 | 5 => 16,     // ZIP, PXR24
+        4 | 6..=8 => 32, // PIZ, B44, B44A, DWAA
+        _ => 256,        // DWAB, HTJ2K
+    }
+}
+
 fn parse_exr_box2i(val: &[u8]) -> Result<(u32, u32), String> {
     if val.len() != 16 {
         return Err("invalid box2i attribute length".to_string());
@@ -1845,6 +1943,8 @@ struct ExrChannels {
     has_g: bool,
     has_b: bool,
     has_a: bool,
+    /// Bytes one pixel takes unpacked, over all channels, also the ones that are not drawn.
+    stored_bpp: u64,
 }
 
 impl ExrChannels {
@@ -1865,6 +1965,7 @@ fn parse_exr_chlist(val: &[u8], max_name_len: usize) -> Result<ExrChannels, Stri
         has_g: false,
         has_b: false,
         has_a: false,
+        stored_bpp: 0,
     };
     while pos < val.len() {
         if val[pos] == 0 {
@@ -1887,6 +1988,7 @@ fn parse_exr_chlist(val: &[u8], max_name_len: usize) -> Result<ExrChannels, Stri
         if !matches!(pixel_type, 0..=2) {
             return Err("unsupported channel pixel type".to_string());
         }
+        out.stored_bpp += if pixel_type == 1 { 2 } else { 4 };
         let x_sampling = i32::from_le_bytes(desc[8..12].try_into().unwrap());
         let y_sampling = i32::from_le_bytes(desc[12..16].try_into().unwrap());
         if x_sampling <= 0 || y_sampling <= 0 {
@@ -1909,6 +2011,9 @@ struct ExrPart {
     display_window: (u32, u32),
     data_window: (u32, u32),
     channels: ExrChannels,
+    compression: u8,
+    /// Tile size of the `tiles` attribute.
+    tile: Option<(u32, u32)>,
     is_deep: bool,
 }
 
@@ -1921,6 +2026,8 @@ fn parse_exr_part(
     let mut display_window = None;
     let mut data_window = None;
     let mut channels = None;
+    let mut compression = None;
+    let mut tile = None;
     let mut is_deep = file_deep_flag;
 
     for _ in 0..MAX_EXR_ATTRIBUTES {
@@ -1937,10 +2044,14 @@ fn parse_exr_part(
             let data_window =
                 data_window.ok_or_else(|| "missing dataWindow attribute".to_string())?;
             let channels = channels.ok_or_else(|| "missing channels attribute".to_string())?;
+            let compression =
+                compression.ok_or_else(|| "missing compression attribute".to_string())?;
             return Ok(ExrPart {
                 display_window,
                 data_window,
                 channels,
+                compression,
+                tile,
                 is_deep,
             });
         }
@@ -1958,6 +2069,18 @@ fn parse_exr_part(
             (b"displayWindow", b"box2i") => display_window = Some(parse_exr_box2i(val)?),
             (b"dataWindow", b"box2i") => data_window = Some(parse_exr_box2i(val)?),
             (b"channels", b"chlist") => channels = Some(parse_exr_chlist(val, max_name_len)?),
+            (b"compression", b"compression") => {
+                let &[method] = val else {
+                    return Err("invalid compression attribute length".to_string());
+                };
+                compression = Some(method);
+            }
+            (b"tiles", b"tiledesc") => {
+                let (Some(w), Some(h)) = (bytes_at(val, 0), bytes_at(val, 4)) else {
+                    return Err("invalid tiles attribute length".to_string());
+                };
+                tile = Some((u32::from_le_bytes(w), u32::from_le_bytes(h)));
+            }
             (b"type", b"string") => {
                 is_deep = val == b"deepscanline" || val == b"deeptile";
             }
@@ -1971,6 +2094,34 @@ fn check_exr_part_caps(part: &ExrPart) -> Option<String> {
     let bpp = part.channels.decoded_bpp();
     check_buffer_caps(part.display_window.0, part.display_window.1, bpp)
         .or_else(|| check_buffer_caps(part.data_window.0, part.data_window.1, bpp))
+        .or_else(|| check_exr_block_caps(part))
+}
+
+/// Checks what decoding a part takes beyond the picture itself. A block holds every channel of
+/// its pixels and is unpacked whole, so a file with many channels or one large tile can need far
+/// more memory than its picture.
+fn check_exr_block_caps(part: &ExrPart) -> Option<String> {
+    let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let (w, h) = part.data_window;
+    let lines = area((w, h.min(exr_lines_per_block(part.compression))));
+    let tile = part.tile.map_or(0, |(tw, th)| area((tw.min(w), th.min(h))));
+    let block = lines.max(tile).saturating_mul(part.channels.stored_bpp);
+    let needed = block
+        .saturating_mul(EXR_BLOCK_COPIES)
+        .saturating_add(area(part.display_window).saturating_mul(4));
+    if needed > MAX_DECODE_ALLOC_BYTES {
+        return Some(format!(
+            "decoding this OpenEXR image needs more than {} of memory",
+            format_byte_size(MAX_DECODE_ALLOC_BYTES)
+        ));
+    }
+    if area((w, h)).saturating_mul(part.channels.stored_bpp) > MAX_EXR_UNPACKED_BYTES {
+        return Some(format!(
+            "the channels of this OpenEXR image unpack to more than {}",
+            format_byte_size(MAX_EXR_UNPACKED_BYTES)
+        ));
+    }
+    None
 }
 
 /// Probes an OpenEXR image header without decoding pixel blocks.
@@ -2063,77 +2214,91 @@ fn alpha_f32_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-/// Decodes an OpenEXR still via `image/exr` (single-threaded, `rayon` off), enforcing all caps
-/// before pixel allocation, clamping linear float values to `[0, 1]`, and encoding sRGB RGBA8.
+/// One drawn pixel of an OpenEXR image. Its colours are stored multiplied with alpha, so they are
+/// divided by it before they are encoded; a pixel with no alpha that still has colour (a glow)
+/// keeps its colour.
+fn exr_pixel_to_rgba8((r, g, b, a): (f32, f32, f32, f32)) -> [u8; 4] {
+    let straight = |c: f32| {
+        if a > 0.0 && a < 1.0 { c / a } else { c }
+    };
+    [
+        linear_to_srgb_u8(straight(r)),
+        linear_to_srgb_u8(straight(g)),
+        linear_to_srgb_u8(straight(b)),
+        alpha_f32_to_u8(a),
+    ]
+}
+
+/// Decodes the first RGB layer of an OpenEXR still into sRGB RGBA8 the size of its display window,
+/// single-threaded and one block at a time, after all caps were checked on its header. Where the
+/// data window does not reach, the picture is transparent, or black in a file without alpha.
 pub(crate) fn decode_exr(bytes: &[u8]) -> Result<RgbaImage, String> {
+    use exr::prelude::{ReadChannels, ReadLayers};
+
     let probe = probe_exr(bytes)?;
     if let Some(reason) =
         image_cap_reason(bytes.len(), probe.width, probe.height).or(probe.extra_cap_reason)
     {
         return Err(reason);
     }
+    let (width, height) = (probe.width, probe.height);
 
-    let undecodable = |e: image::ImageError| format!("could not decode OpenEXR image: {e}");
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::OpenExr);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_SIDE);
-    limits.max_image_height = Some(MAX_IMAGE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().map_err(undecodable)?;
-    let (w, h) = decoder.dimensions();
-    if let Some(reason) = image_cap_reason(bytes.len(), w, h) {
-        return Err(reason);
+    let undecodable = |e: exr::error::Error| format!("could not decode OpenEXR image: {e}");
+    let chunks = exr::block::read(Cursor::new(bytes), false).map_err(undecodable)?;
+    let is_rgb = |header: &&exr::meta::header::Header| {
+        let has = |name: &str| header.channels.list.iter().any(|c| c.name.eq(name));
+        !header.deep && has("R") && has("G") && has("B")
+    };
+    let header = chunks
+        .headers()
+        .iter()
+        .find(is_rgb)
+        .ok_or_else(|| "OpenEXR image has no RGB channels".to_string())?;
+    let display = header.shared_attributes.display_window;
+    if (display.size.0, display.size.1) != (width as usize, height as usize) {
+        return Err("OpenEXR display window does not match its header".to_string());
     }
-    let total_bytes = decoder.total_bytes();
-    if total_bytes > MAX_DECODE_ALLOC_BYTES {
-        return Err(format!(
-            "image is {w}×{h} px; decoded buffer exceeds {}",
-            format_byte_size(MAX_DECODE_ALLOC_BYTES)
-        ));
-    }
-    limits.reserve(total_bytes).map_err(undecodable)?;
-    decoder.set_limits(limits).map_err(undecodable)?;
-    let decoded = DynamicImage::from_decoder(decoder).map_err(undecodable)?;
+    let layer = header.own_attributes.layer_position;
+    let offset = (
+        i64::from(layer.0) - i64::from(display.position.0),
+        i64::from(layer.1) - i64::from(display.position.1),
+    );
 
-    let (w, h) = (decoded.width(), decoded.height());
-    let out_len = usize::try_from(u64::from(w) * u64::from(h) * 4)
+    let out_len = usize::try_from(u64::from(width) * u64::from(height) * 4)
         .map_err(|_| "OpenEXR image exceeds allocation limit".to_string())?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(out_len)
-        .map_err(|_| "OpenEXR image exceeds memory budget".to_string())?;
+    let image = exr::prelude::read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .rgba_channels(
+            move |_size, channels| {
+                if channels.3.is_some() {
+                    vec![0u8; out_len]
+                } else {
+                    [0, 0, 0, 255].repeat(out_len / 4)
+                }
+            },
+            move |out: &mut Vec<u8>, at, pixel: (f32, f32, f32, f32)| {
+                let x = at.0 as i64 + offset.0;
+                let y = at.1 as i64 + offset.1;
+                if (0..i64::from(width)).contains(&x) && (0..i64::from(height)).contains(&y) {
+                    let start = (y as usize * width as usize + x as usize) * 4;
+                    out[start..start + 4].copy_from_slice(&exr_pixel_to_rgba8(pixel));
+                }
+            },
+        )
+        .first_valid_layer()
+        .all_attributes()
+        .non_parallel()
+        .from_chunks(chunks)
+        .map_err(undecodable)?;
 
-    match decoded {
-        DynamicImage::ImageRgb32F(rgb) => {
-            for px in rgb.as_raw().as_chunks::<3>().0 {
-                out.extend_from_slice(&[
-                    linear_to_srgb_u8(px[0]),
-                    linear_to_srgb_u8(px[1]),
-                    linear_to_srgb_u8(px[2]),
-                    255,
-                ]);
-            }
-        }
-        DynamicImage::ImageRgba32F(rgba) => {
-            for px in rgba.as_raw().as_chunks::<4>().0 {
-                out.extend_from_slice(&[
-                    linear_to_srgb_u8(px[0]),
-                    linear_to_srgb_u8(px[1]),
-                    linear_to_srgb_u8(px[2]),
-                    alpha_f32_to_u8(px[3]),
-                ]);
-            }
-        }
-        other => {
-            return Ok(other.into_rgba8());
-        }
-    }
-
-    RgbaImage::from_raw(w, h, out).ok_or_else(|| "OpenEXR pixel buffer size mismatch".to_string())
+    RgbaImage::from_raw(width, height, image.layer_data.channel_data.pixels)
+        .ok_or_else(|| "OpenEXR pixel buffer size mismatch".to_string())
 }
 
 /// Small deterministic sample images for headless scenes and frontend tests (AVIF, JPEG XL,
 /// OpenEXR). All samples are neutral geometric test patterns with no personal or external data.
+#[doc(hidden)]
 pub mod sample {
     use std::io::Cursor;
 
@@ -2279,6 +2444,48 @@ pub mod sample {
         0x49, 0x08, 0xa8, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xfe, 0xff, 0xff, 0x9f, 0x7b, 0x5f, 0x77,
         0x77, 0x77, 0xf7, 0x05, 0x84, 0x00, 0xe0, 0x09, 0x79, 0x77, 0x79, 0x1c, 0x9f, 0x35, 0x9e,
         0xfe, 0xcf, 0x4c, 0x9e, 0x7d, 0x0f, 0xce, 0x53, 0x2c, 0xb8, 0x01,
+    ];
+
+    /// 64×64 AVIF still with an alpha item: the left half is red, the right half transparent.
+    pub const AVIF_ALPHA: &[u8] = &[
+        0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00,
+        0x00, 0x4d, 0x69, 0x50, 0x72, 0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x61, 0x66, 0x6d, 0x69,
+        0x66, 0x31, 0x00, 0x00, 0x01, 0xb8, 0x6d, 0x65, 0x74, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x21, 0x68, 0x64, 0x6c, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x70, 0x69, 0x63, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x64, 0x69, 0x6e, 0x66, 0x00, 0x00, 0x00, 0x1c, 0x64,
+        0x72, 0x65, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0c,
+        0x75, 0x72, 0x6c, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0e, 0x70, 0x69, 0x74,
+        0x6d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x38, 0x69, 0x69, 0x6e, 0x66,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x15, 0x69, 0x6e, 0x66, 0x65, 0x02,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x61, 0x76, 0x30, 0x31, 0x00, 0x00, 0x00, 0x00,
+        0x15, 0x69, 0x6e, 0x66, 0x65, 0x02, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x61, 0x76,
+        0x30, 0x31, 0x00, 0x00, 0x00, 0x00, 0x1a, 0x69, 0x72, 0x65, 0x66, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x0e, 0x61, 0x75, 0x78, 0x6c, 0x00, 0x02, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0xdb, 0x69, 0x70, 0x72, 0x70, 0x00, 0x00, 0x00, 0xb2, 0x69, 0x70, 0x63, 0x6f,
+        0x00, 0x00, 0x00, 0x13, 0x63, 0x6f, 0x6c, 0x72, 0x6e, 0x63, 0x6c, 0x78, 0x00, 0x02, 0x00,
+        0x02, 0x00, 0x06, 0x80, 0x00, 0x00, 0x00, 0x0c, 0x63, 0x6c, 0x6c, 0x69, 0x00, 0xcb, 0x00,
+        0x40, 0x00, 0x00, 0x00, 0x14, 0x69, 0x73, 0x70, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x09, 0x69, 0x72, 0x6f, 0x74, 0x00,
+        0x00, 0x00, 0x00, 0x10, 0x70, 0x69, 0x78, 0x69, 0x00, 0x00, 0x00, 0x00, 0x03, 0x08, 0x08,
+        0x08, 0x00, 0x00, 0x00, 0x0e, 0x70, 0x69, 0x78, 0x69, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08,
+        0x00, 0x00, 0x00, 0x38, 0x61, 0x75, 0x78, 0x43, 0x00, 0x00, 0x00, 0x00, 0x75, 0x72, 0x6e,
+        0x3a, 0x6d, 0x70, 0x65, 0x67, 0x3a, 0x6d, 0x70, 0x65, 0x67, 0x42, 0x3a, 0x63, 0x69, 0x63,
+        0x70, 0x3a, 0x73, 0x79, 0x73, 0x74, 0x65, 0x6d, 0x73, 0x3a, 0x61, 0x75, 0x78, 0x69, 0x6c,
+        0x69, 0x61, 0x72, 0x79, 0x3a, 0x61, 0x6c, 0x70, 0x68, 0x61, 0x00, 0x00, 0x00, 0x00, 0x0c,
+        0x61, 0x76, 0x31, 0x43, 0x81, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x61, 0x76, 0x31,
+        0x43, 0x81, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x21, 0x69, 0x70, 0x6d, 0x61, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x06, 0x81, 0x02, 0x03, 0x05, 0x88, 0x84,
+        0x00, 0x02, 0x05, 0x03, 0x06, 0x87, 0x89, 0x84, 0x00, 0x00, 0x00, 0x2c, 0x69, 0x6c, 0x6f,
+        0x63, 0x00, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x01, 0xe8, 0x00, 0x00, 0x00, 0x29, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x02, 0x11, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x01, 0x6d, 0x64, 0x61, 0x74,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5a, 0x12, 0x00, 0x0a, 0x0d, 0x00, 0x00, 0x00,
+        0x02, 0xaf, 0xff, 0x9f, 0xff, 0x02, 0x04, 0x04, 0x0d, 0x08, 0x32, 0x16, 0x10, 0x01, 0x92,
+        0x00, 0x08, 0x20, 0x82, 0x20, 0xb4, 0x55, 0x56, 0xb0, 0x42, 0x25, 0x59, 0xd3, 0xf4, 0xdc,
+        0xde, 0x5a, 0x8b, 0x05, 0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x02, 0xaf, 0xff, 0x9f,
+        0xff, 0x05, 0x40, 0x32, 0x11, 0x10, 0x01, 0x8e, 0x00, 0x20, 0x88, 0xb4, 0x72, 0x2d, 0x9a,
+        0x11, 0xe2, 0x73, 0xb9, 0x05, 0x50, 0x50,
     ];
 
     /// Builds a pair of 128×96 linear-float RGBA OpenEXR images: an HDR gradient checkerboard
@@ -2609,7 +2816,7 @@ mod tests {
             Some(PreviewKind::Image(ImageFormat::Avif))
         );
         assert_eq!(
-            classify("misnamed.png", Some(sample::JXL_RGB_3X2)),
+            classify("palette.jxl", Some(sample::JXL_RGB_3X2)),
             Some(PreviewKind::Image(ImageFormat::Jxl))
         );
         assert_eq!(
@@ -2635,11 +2842,12 @@ mod tests {
             Some(PreviewKind::Image(ImageFormat::Exr))
         );
 
-        // Non-AVIF ISO-BMFF (HEIC) and truncated bare 2-byte `FF 0A` under other extensions
-        // are not misclassified.
+        // Non-AVIF ISO-BMFF (HEIC) is not AVIF, and the two bytes a bare JPEG XL codestream
+        // starts with are not enough to call a file of another name one.
         let heic_ftyp = bmff_box(b"ftyp", b"heic\0\0\0\0mif1heic");
         assert_eq!(classify("photo.bin", Some(&heic_ftyp)), None);
         assert_eq!(classify("raw.bin", Some(&[0xff, 0x0a])), None);
+        assert_eq!(classify("raw.bin", Some(sample::JXL_RGB_3X2)), None);
     }
 
     #[test]
@@ -2744,7 +2952,8 @@ mod tests {
             .unwrap();
         let decoded = decode_image("hdr.exr", raw_exr.get_ref(), 64, 64).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 1));
-        assert_eq!(&decoded.rgba[0..4], &[0, 188, 255, 128]);
+        // The stored colours are multiplied with alpha: 0.5 at alpha 0.5 is full green.
+        assert_eq!(&decoded.rgba[0..4], &[0, 255, 255, 128]);
         assert_eq!(&decoded.rgba[4..8], &[0, 255, 137, 255]);
         assert_eq!(&decoded.rgba[8..12], &[0, 0, 0, 0]);
         assert_eq!(&decoded.rgba[12..16], &[7, 0, 255, 0]);
@@ -2818,6 +3027,9 @@ mod tests {
         );
         assert!(preview.describe().starts_with("AVIF image · 128×96 · "));
 
+        let alpha = probe_image(sample::AVIF_ALPHA, ImageFormat::Avif).unwrap();
+        assert_eq!((alpha.width, alpha.height), (64, 64));
+
         // Core `decode_image` declines AVIF cleanly (GUI decodes AVIF via Rune).
         let err = decode_image("banner.avif", sample::AVIF_OLD, 64, 64).unwrap_err();
         assert!(err.contains("AVIF"), "{err}");
@@ -2827,6 +3039,29 @@ mod tests {
         let rotated = build_synthetic_avif(b"avif\0\0\0\0mif1avif", (12, 6), &seq, &[(b"irot", 1)]);
         let info = probe_image(&rotated, ImageFormat::Avif).unwrap();
         assert_eq!((info.width, info.height), (6, 12));
+
+        let mirrored =
+            build_synthetic_avif(b"avif\0\0\0\0mif1avif", (12, 6), &seq, &[(b"imir", 1)]);
+        let info = probe_image(&mirrored, ImageFormat::Avif).unwrap();
+        assert_eq!((info.width, info.height), (12, 6));
+
+        // A picture stored as a grid of tiles keeps its size and says why it is not drawn.
+        let mut tiled = sample::AVIF_OLD.to_vec();
+        let infe = tiled.windows(4).position(|w| w == b"infe").unwrap();
+        let kind = infe + tiled[infe..].windows(4).position(|w| w == b"av01").unwrap();
+        tiled[kind..kind + 4].copy_from_slice(b"grid");
+        let p = inspect_blob("photo.avif", Some(&tiled), tiled.len() as u64, false).unwrap();
+        assert_eq!(
+            p.unavailable.as_deref(),
+            Some("tiled AVIF images are not supported")
+        );
+        assert_eq!(p.image.map(|i| (i.width, i.height)), Some((128, 96)));
+
+        let other_brand = build_synthetic_avif(b"mif1\0\0\0\0mif1avif", (12, 6), &seq, &[]);
+        assert_eq!(
+            probe_image(&other_brand, ImageFormat::Avif).unwrap_err(),
+            "AVIF files that do not name avif as their main brand are not supported"
+        );
 
         // Animated AVIF (`avis` major or compatible brand) is rejected cleanly.
         let avis_major = build_synthetic_avif(b"avis\0\0\0\0mif1avis", (12, 6), &seq, &[]);
@@ -2861,6 +3096,144 @@ mod tests {
         // Malformed / truncated AVIF fails cleanly without panicking.
         assert!(probe_image(b"", ImageFormat::Avif).is_err());
         assert!(probe_image(b"\0\0\0\x10ftypavif", ImageFormat::Avif).is_err());
+    }
+
+    /// Encodes an OpenEXR file whose channels each hold one value, at `position` in a display
+    /// window of `display` pixels.
+    fn exr_file(
+        size: (usize, usize),
+        display: (usize, usize),
+        position: (i32, i32),
+        channels: &[(String, f32)],
+        compression: exr::prelude::Compression,
+        blocks: exr::prelude::Blocks,
+    ) -> Vec<u8> {
+        use exr::prelude::*;
+        let channels = channels
+            .iter()
+            .map(|(name, value)| {
+                let samples = FlatSamples::F32(vec![*value; size.0 * size.1]);
+                AnyChannel::new(name.as_str(), samples)
+            })
+            .collect();
+        let layer = Layer::new(
+            size,
+            LayerAttributes::named("main").with_position(Vec2(position.0, position.1)),
+            Encoding {
+                compression,
+                blocks,
+                line_order: LineOrder::Increasing,
+            },
+            AnyChannels::sort(channels),
+        );
+        let attributes = ImageAttributes::new(IntegerBounds::new((0, 0), display));
+        let mut out = Cursor::new(Vec::new());
+        Image::new(attributes, layer)
+            .write()
+            .non_parallel()
+            .to_buffered(&mut out)
+            .unwrap();
+        out.into_inner()
+    }
+
+    fn named(channels: &[(&str, f32)]) -> Vec<(String, f32)> {
+        channels.iter().map(|&(n, v)| (n.to_string(), v)).collect()
+    }
+
+    #[test]
+    fn exr_data_window_is_placed_in_the_display_window() {
+        use exr::prelude::{Blocks, Compression};
+        // 2×2 pixels at 3,1 of a 4×3 picture: one column lies outside it.
+        let rgb = named(&[("B", 0.0), ("G", 1.0), ("R", 0.0)]);
+        let file = exr_file(
+            (2, 2),
+            (4, 3),
+            (3, 1),
+            &rgb,
+            Compression::ZIP16,
+            Blocks::ScanLines,
+        );
+        let decoded = decode_exr(&file).unwrap();
+        assert_eq!(decoded.dimensions(), (4, 3));
+        for (x, y, px) in decoded.enumerate_pixels() {
+            let inside = x == 3 && y >= 1;
+            let want = if inside {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 0, 255]
+            };
+            assert_eq!(px.0, want, "{x},{y}");
+        }
+
+        // With an alpha channel the rest is transparent; a negative offset cuts the other side.
+        let rgba = named(&[("A", 0.5), ("B", 0.0), ("G", 0.0), ("R", 0.25)]);
+        let tiles = Blocks::Tiles(exr::prelude::Vec2(2, 2));
+        let file = exr_file((3, 3), (4, 3), (-1, 0), &rgba, Compression::RLE, tiles);
+        let decoded = decode_exr(&file).unwrap();
+        assert_eq!(decoded.get_pixel(0, 0).0, [188, 0, 0, 128]);
+        assert_eq!(decoded.get_pixel(1, 2).0, [188, 0, 0, 128]);
+        assert_eq!(decoded.get_pixel(2, 0).0, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn exr_memory_counts_every_channel_of_a_block() {
+        use exr::prelude::{Blocks, Compression, Vec2};
+        let mut channels = named(&[("B", 0.0), ("G", 0.5), ("R", 1.0)]);
+        channels.extend((0..61).map(|i| (format!("extra{i:02}"), 0.0)));
+
+        // The drawn channels alone are 3 MiB as floats; one tile of all 64 is 64 MiB.
+        let one_tile = Blocks::Tiles(Vec2(512, 512));
+        let small = exr_file(
+            (512, 512),
+            (512, 512),
+            (0, 0),
+            &channels,
+            Compression::ZIP16,
+            one_tile,
+        );
+        let refused = "decoding this OpenEXR image needs more than 256.0 MiB of memory";
+        let p = inspect_blob("passes.exr", Some(&small), small.len() as u64, false).unwrap();
+        assert_eq!(p.unavailable.as_deref(), Some(refused));
+        assert_eq!(decode_exr(&small).unwrap_err(), refused);
+
+        // The same channels in small blocks fit.
+        let blocks = Blocks::Tiles(Vec2(64, 64));
+        let file = exr_file(
+            (512, 512),
+            (512, 512),
+            (0, 0),
+            &channels,
+            Compression::ZIP16,
+            blocks,
+        );
+        assert_eq!(
+            decode_exr(&file).unwrap().get_pixel(9, 9).0,
+            [255, 188, 0, 255]
+        );
+
+        // Small blocks of very many pixels and channels are a limit of their own.
+        let names: Vec<String> = (0..200).map(|i| format!("extra{i:03}")).collect();
+        let mut list = vec![("B", 2), ("G", 2), ("R", 2)];
+        list.extend(names.iter().map(|n| (n.as_str(), 2)));
+        let window = (0, 0, 2047, 2047);
+        let header = build_exr_header(window, window, &list, 2);
+        let p = inspect_blob("many.exr", Some(&header), header.len() as u64, false).unwrap();
+        assert_eq!(
+            p.unavailable.as_deref(),
+            Some("the channels of this OpenEXR image unpack to more than 2.0 GiB")
+        );
+    }
+
+    #[test]
+    fn jxl_memory_limit_is_named_instead_of_a_byte_count() {
+        assert_eq!(
+            jxl_failure("failed to allocate 100663296 byte(s)"),
+            "decoding this JPEG XL image needs more than 256.0 MiB of memory"
+        );
+        assert_eq!(
+            jxl_failure("no complete frame decoded"),
+            "could not decode JPEG XL image: no complete frame decoded"
+        );
     }
 
     #[test]

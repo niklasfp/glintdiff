@@ -7112,6 +7112,7 @@ fn jxl_and_exr_preview_and_diff_while_avif_degrades_cleanly_in_tui() {
     std::fs::write(repo.join("assets/palette.jxl"), sample::JXL_RGB_3X2).unwrap();
     std::fs::write(repo.join("assets/lighting.exr"), &exr_old).unwrap();
     std::fs::write(repo.join("assets/banner.avif"), sample::AVIF_OLD).unwrap();
+    std::fs::write(repo.join("assets/converted.jxl"), sample::JXL_SPLIT_8X8).unwrap();
     git(repo, &["add", "."]);
     git(repo, &["commit", "-m", "initial raster assets"]);
 
@@ -7119,6 +7120,7 @@ fn jxl_and_exr_preview_and_diff_while_avif_degrades_cleanly_in_tui() {
     std::fs::write(repo.join("assets/palette.jxl"), sample::JXL_SPLIT_8X8).unwrap();
     std::fs::write(repo.join("assets/lighting.exr"), &exr_new).unwrap();
     std::fs::write(repo.join("assets/banner.avif"), sample::AVIF_NEW).unwrap();
+    std::fs::write(repo.join("assets/converted.jxl"), sample::AVIF_NEW).unwrap();
     git(repo, &["add", "."]);
     git(repo, &["commit", "-m", "update raster assets"]);
 
@@ -7203,6 +7205,17 @@ fn jxl_and_exr_preview_and_diff_while_avif_degrades_cleanly_in_tui() {
     assert_eq!(
         model.status_message.as_deref(),
         Some("Preview unavailable: the terminal does not decode AVIF; glintdiff-gui renders it.")
+    );
+
+    // A picture that became an AVIF still shows its old side; the new one says why it is empty.
+    focus_changed_file(&mut model, &mut ws, "assets/converted.jxl");
+    model.preview.compare = CompareMode::SideBySide;
+    assert!(model.preview.active, "the old side can be drawn");
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("JPEG XL image · 8×8"), "{screen}");
+    assert!(
+        screen.contains("No preview: the terminal does not decode AVIF"),
+        "{screen}"
     );
 }
 

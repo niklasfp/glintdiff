@@ -45,6 +45,7 @@ gix.workspace = true
 gix-imara-diff.workspace = true
 globset.workspace = true
 hex.workspace = true
+exr.workspace = true
 image.workspace = true
 jxl-oxide.workspace = true
 notify.workspace = true

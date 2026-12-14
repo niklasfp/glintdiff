@@ -21,8 +21,8 @@ use ratatui::widgets::{Paragraph, Wrap};
 use glintdiff_core::image_diff::{ImageDifference, compare_images, difference_unavailable};
 use glintdiff_core::markdown::{MarkdownDoc, parse_markdown_file};
 use glintdiff_core::preview::{
-    BlobPreview, DecodedImage, DiffPreview, MAX_IMAGE_SIDE, PreviewDefaults, PreviewKind,
-    PreviewMode, TableFormat, decode_image, scale_decoded_image,
+    BlobPreview, DecodedImage, DiffPreview, ImageFormat, MAX_IMAGE_SIDE, PreviewDefaults,
+    PreviewKind, PreviewMode, TableFormat, decode_image, scale_decoded_image,
 };
 use glintdiff_core::preview_html::parse_html;
 use glintdiff_core::preview_table::{TablePreview, display_cell, parse_table};
@@ -425,6 +425,20 @@ pub fn lookup_prepared_key(model: &AppModel, picture: Picture, area: Rect) -> Op
     None
 }
 
+/// Whether the terminal can draw a picture of the file in the pane. In a diff one side is
+/// enough: the side it cannot draw says so in its own panel.
+fn draws_a_side(model: &AppModel, format: ImageFormat) -> bool {
+    let drawable = |side: &Option<BlobPreview>| {
+        side.as_ref().is_some_and(|p| {
+            p.is_available() && matches!(p.kind, PreviewKind::Image(f) if f.supports_pixel_decode())
+        })
+    };
+    match (model.main_view_mode, &model.focused) {
+        (MainViewMode::Diff, Some(f)) => drawable(&f.preview.old) || drawable(&f.preview.new),
+        _ => format.supports_pixel_decode(),
+    }
+}
+
 /// What the focused file can be previewed as in the current view, if anything.
 pub fn subject(model: &AppModel) -> Option<PreviewSubject> {
     let (kind, mut unavailable) = match model.main_view_mode {
@@ -464,7 +478,7 @@ pub fn subject(model: &AppModel) -> Option<PreviewSubject> {
             PreviewKind::Mermaid => {
                 Some("the terminal shows Mermaid as source; glintdiff-gui renders it".to_string())
             }
-            PreviewKind::Image(format) if !format.supports_pixel_decode() => Some(format!(
+            PreviewKind::Image(format) if !draws_a_side(model, format) => Some(format!(
                 "the terminal does not decode {}; glintdiff-gui renders it",
                 format.label()
             )),

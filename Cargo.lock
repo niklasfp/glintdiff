@@ -2181,6 +2181,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "exr",
  "flate2",
  "futures-util",
  "gix",

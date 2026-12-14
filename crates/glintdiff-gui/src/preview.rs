@@ -362,6 +362,12 @@ impl PreviewUi {
         self.markdown.as_ref().map_or(0, |m| m.images.len())
     }
 
+    /// The repository images of the Markdown preview by their link as written (tests).
+    #[cfg(test)]
+    pub(crate) fn markdown_images(&self) -> Option<&HashMap<String, Image>> {
+        self.markdown.as_ref().map(|m| m.images.as_ref())
+    }
+
     /// The document as the Markdown component draws it, once the preview was read (tests).
     #[cfg(test)]
     pub(crate) fn markdown_body(&self) -> Option<&str> {

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::MAX_FILE_BYTES;
 use crate::git::is_binary_bytes;
 use crate::preview_codecs;
+#[doc(hidden)]
 pub use crate::preview_codecs::sample;
 
 /// Largest encoded image a preview decodes, even after an explicit "Load anyway" (16 MiB).
@@ -760,7 +761,7 @@ pub fn decode_image(
 
     let decoded = match format {
         ImageFormat::Avif => {
-            return Err("AVIF pixel decoding is not available in the core engine".to_string());
+            return Err("AVIF images are drawn only by glintdiff-gui".to_string());
         }
         ImageFormat::Jxl => image::DynamicImage::ImageRgba8(preview_codecs::decode_jxl(bytes)?),
         ImageFormat::Exr => image::DynamicImage::ImageRgba8(preview_codecs::decode_exr(bytes)?),

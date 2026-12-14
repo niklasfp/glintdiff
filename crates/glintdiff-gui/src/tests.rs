@@ -4329,9 +4329,10 @@ fn avif_jxl_and_exr_preview_compare_and_markdown_images_in_gui() {
     std::fs::write(repo.join("assets/palette.jxl"), sample::JXL_SPLIT_8X8).unwrap();
     std::fs::write(repo.join("assets/lighting.exr"), &exr_new).unwrap();
     std::fs::write(repo.join("assets/anim.avif"), &avis).unwrap();
+    std::fs::write(repo.join("assets/alpha.avif"), sample::AVIF_ALPHA).unwrap();
     std::fs::write(
         repo.join("GALLERY.md"),
-        "# Gallery\n\n![avif](assets/banner.avif)\n\n![jxl](assets/palette.jxl)\n\n![exr](assets/lighting.exr)\n",
+        "# Gallery\n\n![avif](assets/banner.avif)\n\n![jxl](assets/palette.jxl)\n\n![exr](assets/lighting.exr)\n\n![alpha](assets/alpha.avif)\n",
     )
     .unwrap();
 
@@ -4430,7 +4431,16 @@ fn avif_jxl_and_exr_preview_compare_and_markdown_images_in_gui() {
     });
     rt.frame(11.0 / 60.0);
     assert!(rt.state.preview.active);
-    assert_eq!(rt.state.preview.markdown_image_count(), 3);
+    let images = rt
+        .state
+        .preview
+        .markdown_images()
+        .expect("Markdown preview");
+    assert_eq!(images.len(), 4);
+    for (link, image) in images {
+        assert!(image.error().is_none(), "{link}: {:?}", image.error());
+        assert!(image.is_ready(), "{link} should decode");
+    }
 }
 
 #[test]
