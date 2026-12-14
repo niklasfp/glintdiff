@@ -148,7 +148,7 @@ pub const SAMPLE_HTML_PREVIEW: &str = r#"<!DOCTYPE html>
   <img src="https://assets.example.com/arch.png" alt="Service topology diagram">
   <h2>Highlights</h2>
   <ul>
-    <li><strong>Worker pool</strong>: bounded queue with graceful drain (<code>PROJ-1234</code>).</li>
+    <li><strong>Worker pool <code>drain</code>:</strong> bounded queue with graceful shutdown (<code>PROJ-1234</code>).</li>
     <li><em>Streaming export</em>: zero-copy framing for large audit logs.</li>
     <li>See the <a href="https://example.com/changelog">release checklist</a> or <a href="README.md">README.md</a>.</li>
   </ul>
@@ -1906,7 +1906,27 @@ enum SpanContext {
     Cell,
 }
 
+// Keep the common outer delimiters open across adjacent runs. Closing and
+// reopening a shared style would produce a single ambiguous run of asterisks.
+fn span_marks(spans: &[MdSpan], index: usize) -> [&'static str; 3] {
+    let span = &spans[index];
+    let adjacent_bold = !span.bold
+        && (index > 0 && spans[index - 1].bold || spans.get(index + 1).is_some_and(|s| s.bold));
+    [
+        if span.bold { "**" } else { "" },
+        if !span.italic {
+            ""
+        } else if adjacent_bold {
+            "_"
+        } else {
+            "*"
+        },
+        if span.strike { "~~" } else { "" },
+    ]
+}
+
 fn write_spans(spans: &[MdSpan], out: &mut String, context: SpanContext) {
+    let mut kept = 0;
     for (index, span) in spans.iter().enumerate() {
         let (lead, core, trail) = if span.code {
             ("", span.text.as_str(), "")
@@ -1939,21 +1959,33 @@ fn write_spans(spans: &[MdSpan], out: &mut String, context: SpanContext) {
                 piece.replace_range(..ch.len_utf8(), &format!("&#{};", ch as u32));
             }
         }
+        let marks = span_marks(spans, index);
+        let open = kept;
+        kept = if !piece.is_empty()
+            && trail.is_empty()
+            && !span.hard_break
+            && next.is_some_and(|s| {
+                !s.text.is_empty() && (s.code || !s.text.starts_with(char::is_whitespace))
+            }) {
+            marks
+                .into_iter()
+                .zip(span_marks(spans, index + 1))
+                .take_while(|(a, b)| a == b)
+                .count()
+        } else {
+            0
+        };
+        out.push_str(lead);
         if !piece.is_empty() {
-            if span.strike {
-                piece = format!("~~{piece}~~");
+            for mark in &marks[open..] {
+                out.push_str(mark);
             }
-            if span.italic {
-                // Keep adjacent strong and emphasis delimiters distinct.
-                let adjacent = prev.is_some_and(|s| s.bold) || next.is_some_and(|s| s.bold);
-                let delim = if adjacent { "_" } else { "*" };
-                piece = format!("{delim}{piece}{delim}");
-            }
-            if span.bold {
-                piece = format!("**{piece}**");
+            emit_span_piece(out, &piece, span.link.as_deref());
+            for mark in marks[kept..].iter().rev() {
+                out.push_str(mark);
             }
         }
-        emit_span_piece(out, lead, &piece, trail, span.link.as_deref());
+        out.push_str(trail);
 
         if span.hard_break {
             if !matches!(context, SpanContext::Paragraph) {
@@ -1965,11 +1997,8 @@ fn write_spans(spans: &[MdSpan], out: &mut String, context: SpanContext) {
     }
 }
 
-fn emit_span_piece(out: &mut String, lead: &str, piece: &str, trail: &str, link: Option<&str>) {
-    out.push_str(lead);
-    if let Some(url) = link
-        && !piece.is_empty()
-    {
+fn emit_span_piece(out: &mut String, piece: &str, link: Option<&str>) {
+    if let Some(url) = link {
         let dest = encode_markdown_link_dest(url);
         out.push('[');
         out.push_str(piece);
@@ -1979,7 +2008,6 @@ fn emit_span_piece(out: &mut String, lead: &str, piece: &str, trail: &str, link:
     } else {
         out.push_str(piece);
     }
-    out.push_str(trail);
 }
 
 fn format_inline_code(text: &str, in_table: bool) -> String {
@@ -2499,6 +2527,10 @@ mod tests {
     #[test]
     fn inline_boundaries_preserve_text_and_emphasis() {
         for html in [
+            "<strong>Use <code>x</code>:</strong> now",
+            "<i>use <code>x</code>.</i>",
+            "<b>Name<i>x</i></b>",
+            "<i>a<s>b</s></i>",
             "<b>a </b><i>b</i>c",
             "<b>a</b><i>b</i>c",
             "x<i>a</i><b>b</b>",
@@ -2518,6 +2550,7 @@ mod tests {
                                 ch,
                                 !ch.is_whitespace() && s.bold,
                                 !ch.is_whitespace() && s.italic,
+                                !ch.is_whitespace() && s.strike,
                                 s.code,
                             )
                         })
