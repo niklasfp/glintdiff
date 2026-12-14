@@ -24,7 +24,7 @@ use glintdiff_core::assistant::{
 };
 use glintdiff_core::autolinks::{self, Autolink, Upsert};
 use glintdiff_core::cli_args::{self, QueueSelection, ReviewArgs, ReviewSelection};
-use glintdiff_core::config::AppConfig;
+use glintdiff_core::config::{AppConfig, UpdateChannel};
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::crash;
 use glintdiff_core::export::{ExportFormat, ExportOptions, render_export};
@@ -32,6 +32,10 @@ use glintdiff_core::git::DiffTarget;
 use glintdiff_core::providers::ExternalReviewContext;
 use glintdiff_core::pull_request::{open_pull_request, review_branch, review_phrase, review_title};
 use glintdiff_core::references::IssuePin;
+use glintdiff_core::updates::{
+    self, APP_NAME, ARTIFACT_NAME, ManifestBuildInput, UpdateCheckOutcome, UpdateCheckRequest,
+    UpdateProduct, UpdateStatus,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -115,6 +119,85 @@ enum Commands {
     /// wait for you across repositories, full-screen. Needs no repository; Enter opens the
     /// pull request in its clone among the repositories GlintDiff has opened.
     Queue,
+    /// Check GitHub Releases for a newer Ed25519-signed GlintDiff release.
+    Update {
+        #[command(subcommand)]
+        command: Option<UpdateCommands>,
+
+        /// Release channel to check (overrides `[updates] channel`).
+        #[arg(long, value_enum)]
+        channel: Option<CliUpdateChannel>,
+
+        /// Output machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliUpdateChannel {
+    Stable,
+    Prerelease,
+}
+
+impl From<CliUpdateChannel> for UpdateChannel {
+    fn from(value: CliUpdateChannel) -> Self {
+        match value {
+            CliUpdateChannel::Stable => Self::Stable,
+            CliUpdateChannel::Prerelease => Self::Prerelease,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum UpdateCommands {
+    /// Check GitHub Releases for a newer Ed25519-signed release (default).
+    Check {
+        /// Release channel to check (overrides `[updates] channel`).
+        #[arg(long, value_enum)]
+        channel: Option<CliUpdateChannel>,
+
+        /// Output machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate and Ed25519-sign a canonical schema 1 `latest.json` manifest from release assets.
+    #[command(hide = true)]
+    SignManifest {
+        #[arg(long)]
+        assets_dir: PathBuf,
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        channel: String,
+        #[arg(long)]
+        sequence: u64,
+        #[arg(long)]
+        base_url: String,
+        #[arg(long)]
+        notes_url: Option<String>,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        write_public_key: Option<PathBuf>,
+        #[arg(long)]
+        ephemeral_dry_run: bool,
+    },
+    /// Verify Ed25519 signatures (and optionally local asset sizes and SHA-256 digests) of `latest.json`.
+    #[command(hide = true)]
+    VerifyManifest {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+        #[arg(long)]
+        public_keys_file: Option<PathBuf>,
+    },
+    /// Generate a new Ed25519 release signing keypair (base64 seed + public key).
+    #[command(hide = true)]
+    Keygen,
 }
 
 #[derive(Subcommand, Debug)]
@@ -487,6 +570,11 @@ fn run_assistant(
 /// subcommand) of what the shared switches select.
 enum Launch {
     Queue(QueueSelection),
+    Update {
+        command: Option<UpdateCommands>,
+        channel: Option<CliUpdateChannel>,
+        json: bool,
+    },
     Review(Box<Cli>, Box<ReviewSelection>),
 }
 
@@ -501,8 +589,196 @@ where
     if matches!(cli.command, Some(Commands::Queue)) {
         return cli_args::queue_selection_for::<Cli>(&cli.review).map(Launch::Queue);
     }
+    if let Some(Commands::Update {
+        command,
+        channel,
+        json,
+    }) = cli.command
+    {
+        if let Some(switch) = cli.review.review_switch() {
+            let mut cmd = <Cli as clap::CommandFactory>::command();
+            return Err(cmd.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("'update' cannot be used with {switch}: it opens no review"),
+            ));
+        }
+        return Ok(Launch::Update {
+            command,
+            channel,
+            json,
+        });
+    }
     let selection = cli_args::selection_for::<Cli>(&cli.review)?;
     Ok(Launch::Review(Box::new(cli), Box::new(selection)))
+}
+
+fn run_update(
+    command: Option<UpdateCommands>,
+    top_channel: Option<CliUpdateChannel>,
+    top_json: bool,
+) -> Result<()> {
+    match command {
+        None => run_update_check(top_channel, top_json),
+        Some(UpdateCommands::Check { channel, json }) => {
+            run_update_check(channel.or(top_channel), json || top_json)
+        }
+        Some(UpdateCommands::SignManifest {
+            assets_dir,
+            tag,
+            version,
+            channel,
+            sequence,
+            base_url,
+            notes_url,
+            output,
+            write_public_key,
+            ephemeral_dry_run,
+        }) => {
+            let secret_seed = match std::env::var("GLINTDIFF_UPDATE_SIGNING_KEY") {
+                Ok(raw) if !raw.trim().is_empty() => updates::decode_key_base64(&raw)?,
+                _ if ephemeral_dry_run => updates::generate_keypair_seed()?,
+                _ => bail!(
+                    "GLINTDIFF_UPDATE_SIGNING_KEY environment variable is required to sign a release manifest"
+                ),
+            };
+            let targets = updates::collect_release_targets(&assets_dir, &tag, &base_url)?;
+            let manifest_json = updates::build_and_sign_manifest(
+                &ManifestBuildInput {
+                    app: APP_NAME.to_string(),
+                    artifact: ARTIFACT_NAME.to_string(),
+                    channel,
+                    sequence,
+                    version,
+                    rollout_percent: 100,
+                    required: false,
+                    notes: notes_url,
+                    targets,
+                },
+                &secret_seed,
+            )?;
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &manifest_json)?;
+            let pub_key = updates::public_key_from_secret(&secret_seed);
+            let pub_b64 = updates::encode_base64(&pub_key);
+            if let Some(pub_path) = write_public_key {
+                if let Some(parent) = pub_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&pub_path, format!("{pub_b64}\n"))?;
+            }
+            println!(
+                "Signed {} ({} bytes) with public key {}",
+                output.display(),
+                manifest_json.len(),
+                pub_b64
+            );
+            Ok(())
+        }
+        Some(UpdateCommands::VerifyManifest {
+            manifest,
+            assets_dir,
+            public_keys_file,
+        }) => {
+            let body = std::fs::read_to_string(&manifest)?;
+            let parsed = updates::parse_manifest(
+                &body,
+                "https://github.com/niklasfp/glintdiff/releases/latest/download/latest.json",
+            )?;
+            let keys = match public_keys_file {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path)?;
+                    updates::parse_public_keys(&raw)?
+                }
+                None => updates::trusted_public_keys(),
+            };
+            updates::verify_manifest_all_targets(&parsed, &keys)?;
+            if let Some(dir) = assets_dir {
+                updates::verify_manifest_assets(&parsed, &dir)?;
+            }
+            println!(
+                "Verified {} ({} targets, channel {}, sequence {})",
+                manifest.display(),
+                parsed.release.targets.len(),
+                parsed.channel,
+                parsed.sequence
+            );
+            Ok(())
+        }
+        Some(UpdateCommands::Keygen) => {
+            let seed = updates::generate_keypair_seed()?;
+            let pub_key = updates::public_key_from_secret(&seed);
+            println!(
+                "GLINTDIFF_UPDATE_SIGNING_KEY={}",
+                updates::encode_base64(&seed)
+            );
+            println!(
+                "GLINTDIFF_UPDATE_PUBLIC_KEYS={}",
+                updates::encode_base64(&pub_key)
+            );
+            Ok(())
+        }
+    }
+}
+
+fn run_update_check(channel_override: Option<CliUpdateChannel>, json: bool) -> Result<()> {
+    let config = load_config().unwrap_or_default();
+    let channel = channel_override
+        .map(UpdateChannel::from)
+        .unwrap_or(config.updates.channel);
+    let paths = ConfigPaths::resolve();
+    let req = UpdateCheckRequest::for_current(
+        UpdateProduct::Cli,
+        channel,
+        false,
+        paths.updates_state_file().map(Path::to_path_buf),
+    );
+    match updates::check_for_updates(&req) {
+        Ok(outcome) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                let status = UpdateStatus::from_outcome(outcome.clone());
+                println!("{}", status.status_line());
+                match outcome {
+                    UpdateCheckOutcome::UpToDate { .. } => {
+                        if let Some(detail) = status.detail_line() {
+                            println!("{detail}");
+                        }
+                    }
+                    UpdateCheckOutcome::Available(up) => {
+                        println!("Release: {}", up.release_url);
+                        println!("Download: {}", up.download_url);
+                        println!("{}", up.upgrade_hint);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if json {
+                let payload = serde_json::json!({
+                    "error": err.message,
+                    "kind": format!("{:?}", err.kind),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                eprintln!(
+                    "{}",
+                    UpdateStatus::Error {
+                        message: err.message.clone()
+                    }
+                    .status_line()
+                );
+            }
+            std::process::exit(1);
+        }
+    }
 }
 
 /// `glintdiff queue`: the picker, then the review of the pull request picked.
@@ -523,6 +799,11 @@ fn main() -> Result<()> {
     let (cli, selection) = match parse_launch(std::env::args_os()).unwrap_or_else(|err| err.exit())
     {
         Launch::Queue(selection) => return run_queue(selection),
+        Launch::Update {
+            command,
+            channel,
+            json,
+        } => return run_update(command, channel, json),
         Launch::Review(cli, selection) => (*cli, *selection),
     };
     // Only the terminal UI keeps crash reports: a subcommand's panic is said on stderr, where a
@@ -760,6 +1041,7 @@ fn main() -> Result<()> {
         }
         // Answered before a repository is looked at.
         Some(Commands::Queue) => unreachable!("`queue` is launched on its own"),
+        Some(Commands::Update { .. }) => unreachable!("`update` is launched on its own"),
         Some(Commands::Mcp) => {
             let stdin = io::stdin();
             let stdout = io::stdout();
@@ -789,7 +1071,9 @@ mod tests {
         let argv = std::iter::once("glintdiff").chain(args.iter().copied());
         match parse_launch(argv)? {
             Launch::Review(_, selection) => Ok(*selection),
-            Launch::Queue(_) => panic!("{args:?} selected the queue"),
+            Launch::Queue(_) | Launch::Update { .. } => {
+                panic!("{args:?} selected non-review launch")
+            }
         }
     }
 
@@ -799,7 +1083,9 @@ mod tests {
             let argv = std::iter::once("glintdiff").chain(args.iter().copied());
             match parse_launch(argv)? {
                 Launch::Queue(selection) => Ok(selection),
-                Launch::Review(..) => panic!("{args:?} did not select the queue"),
+                Launch::Review(..) | Launch::Update { .. } => {
+                    panic!("{args:?} did not select the queue")
+                }
             }
         });
     }

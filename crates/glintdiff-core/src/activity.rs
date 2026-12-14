@@ -34,6 +34,10 @@ pub enum ActivityKind {
     ImportPatterns,
     /// Reading the details of a pull request the Review Queue lists, from its host.
     PullRequestDetails,
+    /// Checking GitHub Releases for a newer signed version of GlintDiff.
+    UpdateCheck,
+    /// Downloading and verifying a signed desktop update archive.
+    UpdateDownload,
 }
 
 /// How much of counted work is done.
@@ -158,6 +162,28 @@ impl Activity {
             ActivityKind::ImportPatterns,
             "Importing issue tracker patterns from GitHub",
         )
+    }
+
+    /// Checking for a signed release update.
+    pub fn checking_updates() -> Self {
+        Self::new(ActivityKind::UpdateCheck, "Checking for updates")
+    }
+
+    /// Downloading and verifying a desktop update (`version`), optionally counted in KiB.
+    pub fn downloading_update(version: &str, downloaded: u64, total: Option<u64>) -> Self {
+        let activity = Self::new(
+            ActivityKind::UpdateDownload,
+            format!("Downloading GlintDiff {version}"),
+        );
+        match total.filter(|&t| t > 0) {
+            Some(total) => {
+                // Report in KiB so counts stay legible and within `usize` on 32-bit platforms.
+                let done_kib = (downloaded / 1024).min(usize::MAX as u64) as usize;
+                let total_kib = (total / 1024).max(1).min(usize::MAX as u64) as usize;
+                activity.with_progress(done_kib, total_kib)
+            }
+            None => activity,
+        }
     }
 }
 

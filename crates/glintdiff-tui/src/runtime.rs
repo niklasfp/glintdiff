@@ -197,6 +197,46 @@ impl ReviewUi {
             queue_runs,
         })
     }
+
+    /// The opt-in update check of a start: asked once, for the first review only. Nothing under
+    /// the default `manual`, and nothing in CI or a development build.
+    fn check_for_updates_at_start(&mut self) {
+        if glintdiff_core::updates::should_auto_check(
+            glintdiff_core::updates::AutoCheckInputs::for_process(
+                self.model.config.updates.check,
+                false,
+                false,
+            ),
+        ) && let Some(Effect::CheckForUpdates { seq, channel }) = self
+            .model
+            .begin_update_check(self.model.config.updates.channel)
+        {
+            start_update_check(&mut self.model, &self.queue_runs, seq, channel);
+        }
+    }
+}
+
+/// Looks for a release on a thread of its own; the event loop applies the answer.
+fn start_update_check(
+    model: &mut AppModel,
+    queue_runs: &QueueRuns,
+    seq: u64,
+    channel: glintdiff_core::config::UpdateChannel,
+) {
+    let req = glintdiff_core::updates::UpdateCheckRequest::for_current(
+        glintdiff_core::updates::UpdateProduct::Cli,
+        channel,
+        false,
+        model
+            .config_paths
+            .updates_state_file()
+            .map(Path::to_path_buf),
+    );
+    model.update_run = Some(glintdiff_core::updates::UpdateCheckRun::start(
+        seq,
+        req,
+        Some(queue_runs.wake_cb()),
+    ));
 }
 
 /// What a review that opens has to say in the status line besides its own warnings.
@@ -329,6 +369,8 @@ pub fn run_tui(
         &ui.model.config.review_queue,
     );
 
+    ui.check_for_updates_at_start();
+
     let mut terminal = take_terminal()?;
     let run_result = session_loop(&mut terminal, &mut ui, &paths, path, cli_base);
     restore_terminal(&mut terminal, &ui.model);
@@ -394,6 +436,8 @@ fn session_loop(
                         }
                         // So is the Review Queue, with what it listed.
                         next.model.queue = std::mem::take(&mut ui.model.queue);
+                        // And what is known of a newer release, with a check on its way.
+                        next.model.keep_updates_of(&mut ui.model);
                         if let Some(protocol) = ui.model.preview.graphics {
                             let _ = io::Write::write_all(
                                 terminal.backend_mut(),
@@ -476,6 +520,7 @@ pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
                     restore_terminal(&mut terminal, &ui.model);
                     return Err(e.into());
                 }
+                ui.check_for_updates_at_start();
                 let result = session_loop(&mut terminal, &mut ui, &paths, &clone, None);
                 restore_terminal(&mut terminal, &ui.model);
                 return result;
@@ -948,6 +993,17 @@ fn event_loop(
         // link the pointer rested on long enough to fetch.
         for (url, outcome) in model.link_card.fetches.poll() {
             let _ = update(model, Msg::LinkCardFetched { url, outcome });
+        }
+        // 1e. Background signed release update check (explicit or opt-in auto).
+        if let Some(ev) = model.update_run.as_ref().and_then(|r| r.try_recv()) {
+            model.update_run = None;
+            let _ = update(
+                model,
+                Msg::UpdateCheckFinished {
+                    seq: ev.seq,
+                    result: ev.result,
+                },
+            );
         }
         if !model.link_card.fetches.is_full()
             && let Some(target) = model.link_card.previews.due(Instant::now())
@@ -2321,6 +2377,9 @@ fn execute_effects(
                 worker.send(WorkerReq::ImportPatterns {
                     config: Box::new(model.config.clone()),
                 });
+            }
+            Effect::CheckForUpdates { seq, channel } => {
+                start_update_check(model, queue_runs, seq, channel);
             }
             Effect::SaveConfig(cfg) => model.save_config(&cfg),
         }

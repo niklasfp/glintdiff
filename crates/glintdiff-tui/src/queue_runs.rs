@@ -53,6 +53,12 @@ impl QueueRuns {
         }
     }
 
+    /// Returns a wake callback that sets the event loop's ready flag when background work lands.
+    pub(crate) fn wake_cb(&self) -> Box<dyn Fn() + Send + Sync> {
+        let notify = Arc::clone(&self.notify);
+        Box::new(move || notify())
+    }
+
     /// Asks for the details of one pull request; the answer comes back from [`Self::poll`].
     pub(crate) fn read_detail(&mut self, request: DetailRequest, config: &AppConfig) {
         let config = config.clone();

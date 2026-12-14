@@ -306,6 +306,10 @@ const QUEUE_KEYWORDS: &str =
     "workspace home start page review queue pull requests waiting needs review github on off";
 const QUEUE_REFRESH_KEYWORDS: &str =
     "workspace home start page review queue refresh minutes stale interval github";
+const UPDATES_CHECK_KEYWORDS: &str =
+    "updates update check manual automatic auto startup network privacy signed release";
+const UPDATES_CHANNEL_KEYWORDS: &str =
+    "updates update channel stable prerelease alpha beta rc release";
 
 /// The steps of the Review Queue's refresh interval slider, in minutes.
 const QUEUE_REFRESH_STEPS: [u32; 11] = [1, 2, 5, 10, 15, 30, 60, 120, 240, 480, 1440];
@@ -667,6 +671,8 @@ fn section_match_count(
                     (SettingId::Renderer, RENDERER_KEYWORDS),
                     (SettingId::ReviewQueueEnabled, QUEUE_KEYWORDS),
                     (SettingId::ReviewQueueRefresh, QUEUE_REFRESH_KEYWORDS),
+                    (SettingId::UpdatesCheck, UPDATES_CHECK_KEYWORDS),
+                    (SettingId::UpdatesChannel, UPDATES_CHANNEL_KEYWORDS),
                     (SettingId::Theme, THEME_KEYWORDS),
                 ]) + fonts::match_count(marks, query)
                     + count(&ANIMATION_ROWS)
@@ -1188,6 +1194,9 @@ fn append_appearance_groups(
     let show_queue = marks.shows(SettingId::ReviewQueueEnabled, query, QUEUE_KEYWORDS);
     let show_queue_refresh =
         marks.shows(SettingId::ReviewQueueRefresh, query, QUEUE_REFRESH_KEYWORDS);
+    let show_updates_check = marks.shows(SettingId::UpdatesCheck, query, UPDATES_CHECK_KEYWORDS);
+    let show_updates_channel =
+        marks.shows(SettingId::UpdatesChannel, query, UPDATES_CHANNEL_KEYWORDS);
     let show_themes = marks.shows(SettingId::Theme, query, THEME_KEYWORDS);
 
     let mut theme_window_groups = Vec::new();
@@ -1339,6 +1348,139 @@ fn append_appearance_groups(
     }
     if !queue_rows.is_empty() {
         theme_window_groups.push(settings_group("Review Queue", queue_rows, theme, kit));
+    }
+
+    let mut updates_rows = Vec::new();
+    if show_updates_check {
+        let current = s.settings.draft.updates.check;
+        let selected = match current {
+            glintdiff_core::config::UpdateCheckMode::Manual => 0,
+            glintdiff_core::config::UpdateCheckMode::Auto => 1,
+        };
+        let seg = SegmentedControl::new(&["Manual", "Automatic"], Some(selected))
+            .label("Update checks")
+            .fit()
+            .on_pick(|st: &mut AppState, idx, _tx: &mut Tx| {
+                st.settings.draft.updates.check = if idx == 1 {
+                    glintdiff_core::config::UpdateCheckMode::Auto
+                } else {
+                    glintdiff_core::config::UpdateCheckMode::Manual
+                };
+            })
+            .build(kit)
+            .key("settings-updates-check-choice");
+        updates_rows.push(marks.wrap(
+            SettingId::UpdatesCheck,
+            "settings-updates-check",
+            theme,
+            kit,
+            setting_row(
+                "settings-updates-check",
+                "Update checks",
+                glintdiff_core::updates::privacy_note(current),
+                seg,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if show_updates_channel {
+        let current = s.settings.draft.updates.channel;
+        let selected = match current {
+            glintdiff_core::config::UpdateChannel::Stable => 0,
+            glintdiff_core::config::UpdateChannel::Prerelease => 1,
+        };
+        let seg = SegmentedControl::new(&["Stable", "Prerelease"], Some(selected))
+            .label("Release channel")
+            .fit()
+            .on_pick(|st: &mut AppState, idx, _tx: &mut Tx| {
+                st.settings.draft.updates.channel = if idx == 1 {
+                    glintdiff_core::config::UpdateChannel::Prerelease
+                } else {
+                    glintdiff_core::config::UpdateChannel::Stable
+                };
+            })
+            .build(kit)
+            .key("settings-updates-channel-choice");
+        updates_rows.push(marks.wrap(
+            SettingId::UpdatesChannel,
+            "settings-updates-channel",
+            theme,
+            kit,
+            setting_row(
+                "settings-updates-channel",
+                "Release channel",
+                "Follow stable releases only, or include alpha/beta/rc prereleases",
+                seg,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if show_updates_check || show_updates_channel {
+        let action_btn = match &s.updates.status {
+            glintdiff_core::updates::UpdateStatus::ReadyToRestart { .. } => row()
+                .key("settings-updates-restart-btn")
+                .role("button")
+                .label("Restart to update")
+                .px(10.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(theme.accent)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState, _: &mut Tx| st.restart_to_update())
+                .child(
+                    text("Restart to update")
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.on_accent),
+                ),
+            glintdiff_core::updates::UpdateStatus::Available(up) => {
+                let url = up.release_url.clone();
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(check_updates_button("Check again", theme, kit))
+                    .child(
+                        row()
+                            .key("settings-updates-open-btn")
+                            .role("link")
+                            .label("Open release page")
+                            .px(10.0)
+                            .py(4.0)
+                            .radius(6.0)
+                            .fill(theme.accent)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+                                let _ = tx.open_url(&url);
+                            })
+                            .child(
+                                text("Open release ↗")
+                                    .font(theme.ui_semibold(kit))
+                                    .color(theme.on_accent),
+                            ),
+                    )
+            }
+            status if status.is_busy() => row()
+                .key("settings-updates-busy-btn")
+                .px(10.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(theme.panel)
+                .border(1.0, theme.border_subtle)
+                .child(text("Checking…").font(theme.small(kit)).color(theme.muted)),
+            _ => check_updates_button("Check for updates", theme, kit),
+        };
+        updates_rows.push(setting_row(
+            "settings-updates-now",
+            "Check for updates",
+            &s.updates.status.status_line(),
+            action_btn,
+            theme,
+            kit,
+        ));
+    }
+    if !updates_rows.is_empty() {
+        theme_window_groups.push(settings_group("Updates", updates_rows, theme, kit));
     }
 
     if show_themes {
@@ -2444,4 +2586,20 @@ where
                 .font(theme.small(kit))
                 .color(theme.ink_secondary),
         )
+}
+
+/// The button of the Updates rows that looks for a release.
+fn check_updates_button(label: &'static str, theme: &GuiTheme, kit: &Kit) -> El {
+    row()
+        .key("settings-updates-check-btn")
+        .role("button")
+        .label(label)
+        .px(10.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(theme.panel)
+        .border(1.0, theme.border_subtle)
+        .cursor(Cursor::Pointer)
+        .on_press(|st: &mut AppState, _: &mut Tx| st.check_for_updates())
+        .child(text(label).font(theme.small(kit)).color(theme.ink))
 }

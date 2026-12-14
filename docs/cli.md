@@ -55,6 +55,10 @@ glintdiff issue pin PROJ-1234                # choose it by hand; `clear` for no
 # Pick a pull request from the Review Queue and review it; needs no repository
 glintdiff queue
 
+# Check GitHub Releases for a newer Ed25519-signed release; needs no repository
+glintdiff update
+glintdiff update --channel prerelease --json
+
 # Start the stdio MCP server for coding-agent review handoff
 glintdiff mcp
 
@@ -73,6 +77,12 @@ desktop app and the terminal UI add to whenever they open a repository while
 open GlintDiff once in a repository for the queue to find it. `q` or `Esc` leaves, with status 0.
 Of the switches it takes only `--theme`; `--repo`, `--pr`, `--base`, `--mode` and `--commit`
 are refused, because the queue picks the repository and the pull request.
+
+`glintdiff update` asks GitHub for the newest signed release and prints its version, its release
+page and how to upgrade; it installs nothing. `--channel <stable|prerelease>` overrides
+`[updates] channel` for this run, and `--json` prints the result as JSON. A manifest that is not
+signed with a key this build trusts, or that is older than one already seen, is an error. See
+[Updates and self-update support](install.md#updates-and-self-update-support).
 
 `glintdiff sync` fetches the pull request and issue context of the branch from the providers
 you have configured, as `S` does in the apps. What the issue commands find and link is
@@ -93,6 +103,6 @@ Both apps take the same switches to choose what to review, with the same values,
 | `--theme <THEME>` | Color theme for this run: `auto`, a built-in preset, or a custom theme name (see [Configuration](configuration.md)) |
 | `--view <VIEW>` | Which view the interactive app opens in: `review` (default) or `repo` (the read-only repository browser). The subcommands do not take it |
 
-An unknown `--mode` value, a switch without its value, and `--commit` without `--mode commit` (or the reverse) are errors in both apps. So is `--pr` with `--commit` or with `--mode commit`, `uncommitted` or `since-last-review`: a pull request is reviewed as a whole and without the working tree. `--view` opens a view of the interactive app and is refused by every subcommand, including `queue`.
+An unknown `--mode` value, a switch without its value, and `--commit` without `--mode commit` (or the reverse) are errors in both apps. So is `--pr` with `--commit` or with `--mode commit`, `uncommitted` or `since-last-review`: a pull request is reviewed as a whole and without the working tree. `--view` opens a view of the interactive app and is refused by every subcommand, including `queue`. `update` opens no review and refuses every switch that chooses one.
 
 Each app also has switches of its own: `glintdiff` has its subcommands, and `glintdiff-gui` has `--mcp` (serve the review tools over stdio instead of opening a window) and `--renderer <auto|gpu|cpu>` (how the window draws for this run, before the `[ui] renderer` setting and after the `RUNE_CPU_FIRST` variable: see [How the desktop app draws](configuration.md#how-the-desktop-app-draws); refused with `--mcp`), and passes anything it does not know, such as `--snap` and `--scene`, on to Rune. `--help` lists them.

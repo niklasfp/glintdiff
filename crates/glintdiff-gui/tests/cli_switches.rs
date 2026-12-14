@@ -146,6 +146,56 @@ fn help_lists_the_shared_switches_and_version_names_the_app() {
     );
 }
 
+/// What an installed build asks a staged one before it replaces itself. The answer is compared
+/// word for word, and it names the channel where `--version` otherwise names the commit.
+#[test]
+fn the_updaters_version_probe_is_answered_with_the_channel() {
+    let out = Command::new(BIN)
+        .arg("--version")
+        .env("RUNE_STAGE_WARM", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let version = glintdiff_core::APP_VERSION;
+    let channel = if glintdiff_core::updates::is_prerelease(version) {
+        "beta"
+    } else {
+        "stable"
+    };
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("glintdiff-gui {version} ({channel})\n")
+    );
+}
+
+/// The same probe as the Linux updater runs it, held to the exact answer a release build needs.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_updater_accepts_this_binary_as_a_staged_release() {
+    use glintdiff_core::config::UpdateChannel;
+    use glintdiff_gui::updates_ui::{build_linux_config, build_updater_config};
+
+    let version = glintdiff_core::APP_VERSION;
+    let channel = if glintdiff_core::updates::is_prerelease(version) {
+        UpdateChannel::Prerelease
+    } else {
+        UpdateChannel::Stable
+    };
+    let config = build_linux_config(&build_updater_config(channel, false, None));
+    let dir = tempfile::tempdir().unwrap();
+    let probe = |version: &str| {
+        rune_update::linux::appimage::probe_binary_version(
+            Path::new(BIN),
+            dir.path(),
+            &config,
+            version,
+            false,
+        )
+    };
+    probe(version).unwrap();
+    assert!(probe("99.0.0").is_err());
+}
+
 /// Writes `body` to `dir/name` as an executable program, and returns its path.
 ///
 /// The body goes to a temporary file that is never run, and a child process copies it into

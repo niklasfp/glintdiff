@@ -57,6 +57,19 @@ impl AppState {
         if self.importing_patterns() {
             out.push(Activity::importing_patterns());
         }
+        match &self.updates.status {
+            glintdiff_core::updates::UpdateStatus::Checking => {
+                out.push(Activity::checking_updates());
+            }
+            glintdiff_core::updates::UpdateStatus::Downloading {
+                version,
+                downloaded,
+                total,
+            } => {
+                out.push(Activity::downloading_update(version, *downloaded, *total));
+            }
+            _ => {}
+        }
         out
     }
 }

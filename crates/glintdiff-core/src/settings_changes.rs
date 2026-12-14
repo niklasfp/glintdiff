@@ -77,6 +77,10 @@ pub enum SettingId {
     /// Minutes before the Review Queue is refreshed again (`[review_queue]
     /// refresh_after_minutes`).
     ReviewQueueRefresh,
+    /// When GlintDiff checks for signed releases (`[updates] check`).
+    UpdatesCheck,
+    /// Which release channel update checks follow (`[updates] channel`).
+    UpdatesChannel,
     /// How the desktop app draws (`[ui] renderer`), which only the desktop app shows.
     Renderer,
     Font(FontRole, FontField),
@@ -115,13 +119,15 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 29] = [
+const PLAIN_SETTINGS: [SettingId; 31] = [
     SettingId::Theme,
     SettingId::InspectorOpen,
     SettingId::RememberRecent,
     SettingId::TerminalMouse,
     SettingId::ReviewQueueEnabled,
     SettingId::ReviewQueueRefresh,
+    SettingId::UpdatesCheck,
+    SettingId::UpdatesChannel,
     SettingId::Renderer,
     SettingId::AnimationMode,
     SettingId::AnimationSpeed,
@@ -156,6 +162,8 @@ impl SettingId {
             | Self::TerminalMouse
             | Self::ReviewQueueEnabled
             | Self::ReviewQueueRefresh
+            | Self::UpdatesCheck
+            | Self::UpdatesChannel
             | Self::Renderer
             | Self::Font(..)
             | Self::AnimationMode
@@ -235,6 +243,8 @@ impl fmt::Display for SettingId {
             Self::TerminalMouse => "ui.terminal_mouse",
             Self::ReviewQueueEnabled => "review_queue.enabled",
             Self::ReviewQueueRefresh => "review_queue.refresh_after_minutes",
+            Self::UpdatesCheck => "updates.check",
+            Self::UpdatesChannel => "updates.channel",
             Self::Renderer => "ui.renderer",
             Self::Font(role, field) => {
                 return write!(
@@ -796,6 +806,8 @@ impl ChangeTracker {
                 self.reset_to_default(draft, providers, SettingId::TerminalMouse);
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueEnabled);
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueRefresh);
+                self.reset_to_default(draft, providers, SettingId::UpdatesCheck);
+                self.reset_to_default(draft, providers, SettingId::UpdatesChannel);
                 self.reset_to_default(draft, providers, SettingId::Renderer);
                 draft.ui.theme_overrides = None;
                 draft.themes.clear();
@@ -900,6 +912,8 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         SettingId::ReviewQueueRefresh => {
             a.review_queue.refresh_after_minutes == b.review_queue.refresh_after_minutes
         }
+        SettingId::UpdatesCheck => a.updates.check == b.updates.check,
+        SettingId::UpdatesChannel => a.updates.channel == b.updates.channel,
         SettingId::Renderer => {
             a.ui.renderer
                 .trim()
@@ -1041,6 +1055,8 @@ fn copy_setting(
         SettingId::ReviewQueueRefresh => {
             draft.review_queue.refresh_after_minutes = from.review_queue.refresh_after_minutes;
         }
+        SettingId::UpdatesCheck => draft.updates.check = from.updates.check,
+        SettingId::UpdatesChannel => draft.updates.channel = from.updates.channel,
         SettingId::Renderer => draft.ui.renderer = from.ui.renderer.clone(),
         SettingId::Font(role, field) => {
             copy_font_field(&from.ui.fonts, &mut draft.ui.fonts, role, field);
@@ -1149,6 +1165,8 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
         SettingId::ReviewQueueRefresh => {
             format!("{} min", config.review_queue.refresh_after_minutes)
         }
+        SettingId::UpdatesCheck => config.updates.check.label().to_string(),
+        SettingId::UpdatesChannel => config.updates.channel.label().to_string(),
         SettingId::Renderer => match Renderer::parse(&config.ui.renderer) {
             Some(renderer) => renderer.label().to_string(),
             None => config.ui.renderer.trim().to_string(),

@@ -415,6 +415,14 @@ gh workflow run release.yml --ref <branch>
 gh workflow run release.yml --ref <branch> -f version=0.1.0-rc.1
 ```
 
+### Signed release manifests (`latest.json`)
+
+The `assets` job in `.github/workflows/release.yml` builds and strictly verifies an Ed25519-signed canonical `schema: 1` `latest.json` manifest (wire-compatible with `rune-update` and `glintdiff-core::updates`):
+
+- **Key generation:** run `glintdiff update keygen` to print a fresh base64 32-byte seed (`GLINTDIFF_UPDATE_SIGNING_KEY`, stored as a GitHub Actions repository secret) and verifying key (`GLINTDIFF_UPDATE_PUBLIC_KEYS`, stored as a GitHub Actions repository variable and/or embedded in `crates/glintdiff-core/src/updates/trust.rs`).
+- **Key rotation:** list both the retiring and new base64 public keys in `GLINTDIFF_UPDATE_PUBLIC_KEYS` (comma-separated) for at least one release cycle before switching `GLINTDIFF_UPDATE_SIGNING_KEY` and retiring the old key.
+- **Dry runs:** `workflow_dispatch` runs without `GLINTDIFF_UPDATE_SIGNING_KEY` configured automatically use an ephemeral Ed25519 key (`--ephemeral-dry-run`) so manifest generation, Ed25519 signature verification, and asset checksum verification are exercised on every dry run. Tagged releases (`v*`) fail closed if `GLINTDIFF_UPDATE_SIGNING_KEY` is missing.
+
 ## Benchmarks
 
 Benchmarks are opt-in. [benchmarks/README.md](benchmarks/README.md) explains how to
