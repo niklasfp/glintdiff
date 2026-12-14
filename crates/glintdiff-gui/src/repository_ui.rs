@@ -874,6 +874,8 @@ impl AppState {
         // The notice about an earlier crash is about the app, not the review: it stays, and so
         // does a check that has not answered yet.
         next.crash = std::mem::take(&mut self.crash);
+        // So is the updater: a check on its way, a staged release and the window's waker.
+        next.updates = std::mem::take(&mut self.updates);
         next.repository = std::mem::take(&mut self.repository);
         next.repository.epoch += 1;
         next.repository.confirm = None;

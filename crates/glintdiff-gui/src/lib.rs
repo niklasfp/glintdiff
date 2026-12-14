@@ -44,6 +44,7 @@ pub mod syntax;
 pub mod syntax_run;
 pub mod theme;
 pub mod thread_actions_ui;
+pub mod updates_ui;
 pub mod views;
 pub mod worker;
 pub mod worktree_ui;
@@ -382,6 +383,10 @@ pub enum PaletteAction {
     SelectTheme(String),
     OpenSettings,
     OpenAbout,
+    /// Explicitly check GitHub Releases for a newer signed version of GlintDiff.
+    CheckForUpdates,
+    /// Restart into a verified staged update (chained through `QuitReason::Update` consent).
+    RestartToUpdate,
     OpenCommentComposer,
     SyncExternal,
     OpenPublishModal,
@@ -762,6 +767,8 @@ pub struct AppState {
     /// motion.
     pub about_tab: glintdiff_core::about::AboutTab,
     pub(crate) about_motion_seconds: f64,
+    /// Signed update checker and desktop self-updater (`rune-update`).
+    pub updates: updates_ui::GuiUpdater,
     /// When the motion began on the window's clock; `None` until the first poll after the
     /// dialog opened, and in a state whose motion a scene settled.
     pub(crate) about_motion_started: Option<f64>,
@@ -1144,6 +1151,7 @@ impl AppState {
             about_open: false,
             about_tab: glintdiff_core::about::AboutTab::About,
             about_motion_seconds: glintdiff_core::about::MOTION_SECONDS,
+            updates: updates_ui::GuiUpdater::default(),
             about_motion_started: None,
             system_dark: std::cell::Cell::new(true),
             system_reduced_motion: std::cell::Cell::new(false),
@@ -3722,7 +3730,14 @@ impl AppState {
                 PaletteAction::OpenSettings,
             ),
             ("About GlintDiff", None, PaletteAction::OpenAbout),
+            ("Check for Updates", None, PaletteAction::CheckForUpdates),
         ]);
+        if matches!(
+            self.updates.status,
+            glintdiff_core::updates::UpdateStatus::ReadyToRestart { .. }
+        ) {
+            commands.push(("Restart to Update", None, PaletteAction::RestartToUpdate));
+        }
         if has_repo {
             commands.extend([
                 (
@@ -3954,6 +3969,8 @@ impl AppState {
                 | PaletteAction::OpenPullRequest
                 | PaletteAction::OpenSettings
                 | PaletteAction::OpenAbout
+                | PaletteAction::CheckForUpdates
+                | PaletteAction::RestartToUpdate
                 | PaletteAction::CycleTheme
                 | PaletteAction::OpenThemePicker
                 | PaletteAction::SelectTheme(_)
@@ -3991,6 +4008,8 @@ impl AppState {
             PaletteAction::SelectTheme(spec) => self.set_theme(spec, true),
             PaletteAction::OpenSettings => self.open_settings(),
             PaletteAction::OpenAbout => self.open_about_modal(),
+            PaletteAction::CheckForUpdates => self.check_for_updates(),
+            PaletteAction::RestartToUpdate => self.restart_to_update(),
             PaletteAction::OpenCommentComposer => self.open_composer(None, None),
             PaletteAction::SyncExternal => self.sync_external(),
             PaletteAction::OpenPublishModal => self.open_publish_modal(),
@@ -4182,6 +4201,8 @@ impl AppState {
             return;
         }
         self.settings.open = false;
+        // A check of the draft's channel is not about the channel that stays.
+        self.updates.sync_config(&self.app_config);
         self.theme_spec = self.settings.original_theme_spec.clone();
         self.refresh_mermaid_theme(self.system_dark.get());
         self.inspector_open = self.settings.original_inspector_open;
@@ -4348,6 +4369,7 @@ impl AppState {
                 let queue_was = self.app_config.review_queue.clone();
                 let queue_changed = queue_was != to_save.review_queue;
                 self.app_config = to_save;
+                self.updates.sync_config(&self.app_config);
                 self.comment_labels = self.app_config.comments.labels();
                 // A sign-in or another backend can answer what could not be fetched.
                 self.link_card.previews.clear_cache();
@@ -6567,11 +6589,29 @@ pub const SCENES: &[SceneDef] = &[
     (ABOUT_SCENE, |s| {
         about_scene(s, glintdiff_core::about::AboutTab::About)
     }),
+    ("about-update", |s| {
+        s.updates.status = glintdiff_core::updates::sample::available_status(
+            glintdiff_core::updates::UpdateProduct::Gui,
+        );
+        about_scene(s, glintdiff_core::about::AboutTab::About);
+    }),
+    ("about-update-ready", |s| {
+        s.updates.status = glintdiff_core::updates::sample::ready_to_restart_status();
+        about_scene(s, glintdiff_core::about::AboutTab::About);
+    }),
     (ABOUT_CREDITS_SCENE, |s| {
         about_scene(s, glintdiff_core::about::AboutTab::Credits)
     }),
     (ABOUT_DIAGNOSTICS_SCENE, |s| {
         about_scene(s, glintdiff_core::about::AboutTab::Diagnostics)
+    }),
+    ("settings-updates", |s| {
+        s.updates.status = glintdiff_core::updates::sample::available_status(
+            glintdiff_core::updates::UpdateProduct::Gui,
+        );
+        s.open_settings();
+        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
+        s.pending_scroll_key = Some("settings-updates-now".to_string());
     }),
     ("settings", |s| {
         s.open_settings();
@@ -8087,6 +8127,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_link_cards(tx);
     // The About dialog's opening motion, and how long its copy confirmation stays.
     changed |= s.poll_about(now, tx);
+    // Background signed release checks and `rune-update` staging / restart handoff.
+    changed |= s.poll_updates();
     // A host either of them found signed out or out of reach holds the other back too.
     changed |= s.share_host_holds();
     // Open Repository was asked for: the folder picker is shown from here.
@@ -8160,7 +8202,8 @@ pub fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
         poll: Some(poll_state),
         setup: Some(|s, waker| {
             s.set_worker_waker(waker.clone());
-            s.preview.set_waker(waker);
+            s.preview.set_waker(waker.clone());
+            s.set_updater_waker(waker);
         }),
         on_key: Some(handle_key),
         ..AppSpec::new("glintdiff-gui", (1320.0, 820.0), init, view)

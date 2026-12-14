@@ -18390,6 +18390,105 @@ fn the_crash_scenes_show_the_notice_and_the_report_in_both_themes() {
     }
 }
 
+/// An update check that fails at once, without leaving this machine.
+fn refused_update_check(
+    channel: glintdiff_core::config::UpdateChannel,
+) -> glintdiff_core::updates::UpdateCheckRequest {
+    use glintdiff_core::updates::{UpdateCheckRequest, UpdateEndpoints, UpdateProduct};
+    let mut req = UpdateCheckRequest::for_current(UpdateProduct::Gui, channel, false, None);
+    req.endpoints = UpdateEndpoints {
+        web_base: "http://127.0.0.1:1".to_string(),
+        api_base: "http://127.0.0.1:1".to_string(),
+        ..UpdateEndpoints::default()
+    };
+    req
+}
+
+fn update_check_answer(state: &mut AppState) -> glintdiff_core::updates::UpdateStatus {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.updates.status.is_busy() && std::time::Instant::now() < deadline {
+        state.poll_updates();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    state.updates.status.clone()
+}
+
+#[test]
+fn an_update_check_goes_on_through_a_switch_of_repository() {
+    use glintdiff_core::config::UpdateChannel;
+    use glintdiff_core::updates::{InstallCapability, UpdateStatus};
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&woken);
+    state.set_updater_waker(std::sync::Arc::new(move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst)
+    }));
+    state.updates.capability = InstallCapability::InPlace;
+    state.close_repository();
+    state
+        .updates
+        .run_core_check(refused_update_check(UpdateChannel::Stable));
+    state.open_repository(fx.config.repo_path.clone());
+    assert!(!state.shows_start_page());
+    assert!(state.updates.capability.is_in_place());
+    assert_eq!(state.updates.status, UpdateStatus::Checking);
+    assert!(matches!(
+        update_check_answer(&mut state),
+        UpdateStatus::Error { .. }
+    ));
+    assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn leaving_an_update_channel_drops_what_its_check_said() {
+    use glintdiff_core::config::UpdateChannel;
+    use glintdiff_core::updates::UpdateStatus;
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+
+    // Checked for the channel of the draft, which Cancel takes back: while on its way, and
+    // after it answered.
+    for answered in [false, true] {
+        state.open_settings();
+        state.settings.draft.updates.channel = UpdateChannel::Prerelease;
+        state
+            .updates
+            .run_core_check(refused_update_check(UpdateChannel::Prerelease));
+        if answered {
+            assert!(matches!(
+                update_check_answer(&mut state),
+                UpdateStatus::Error { .. }
+            ));
+        }
+        state.cancel_settings();
+        assert_eq!(state.updates.status, UpdateStatus::Idle);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        state.poll_updates();
+        assert_eq!(state.updates.status, UpdateStatus::Idle);
+    }
+
+    // A restart under way keeps its status. Called off, its release is not shown under the
+    // channel saved meanwhile.
+    state.updates.status = UpdateStatus::Restarting {
+        version: "99.0.0".to_string(),
+    };
+    let mut config = state.app_config.clone();
+    config.updates.channel = UpdateChannel::Prerelease;
+    state.updates.sync_config(&config);
+    state.poll_updates();
+    assert!(matches!(
+        state.updates.status,
+        UpdateStatus::Restarting { .. }
+    ));
+    state.updates.status = UpdateStatus::ReadyToRestart {
+        version: "99.0.0".to_string(),
+        release_url: String::new(),
+    };
+    state.poll_updates();
+    assert_eq!(state.updates.status, UpdateStatus::Idle);
+}
+
 #[test]
 fn the_crash_notice_stays_through_a_switch_of_repository() {
     use crate::crash_ui::*;
@@ -33578,4 +33677,770 @@ fn quit_confirm_discard_clears_all_unsaved_draft_kinds_for_handoff_reconsultatio
     );
     assert!(rt.quitted());
     assert_eq!(rt.quit_reason(), Some(rune::QuitReason::Update));
+}
+
+mod updates_loopback_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use crate::PaletteAction;
+    use glintdiff_core::about::{AboutTab, DIAGNOSTICS_NOTE};
+    use glintdiff_core::config::{UpdateChannel, UpdateCheckMode};
+    use glintdiff_core::updates::{
+        APP_NAME, ARTIFACT_NAME, InstallCapability, ManifestBuildInput, TargetBuildInput,
+        UpdateStatus, build_and_sign_manifest, generate_keypair_seed, hash_file_sha256,
+        public_key_from_secret,
+    };
+    use rune_update::config::UpdaterConfig;
+    use rune_update::engine::UpdateEngine;
+    use rune_update::feed::{Feed, FeedCandidate, FeedOutcome};
+    use rune_update::machine::Target;
+    use rune_update::model::{
+        BuildChannel, InstallKind as RuneInstallKind, LinuxPkgKind, StagePhase, TargetArch,
+        TargetOs, TargetPlatform,
+    };
+    use rune_update::platform::{Platform, Report, StageStep};
+    use rune_update::service::{QuitDecision, QuitRequester, UpdaterService};
+    use rune_update::store::{FileUpdateStore, UpdateStore};
+    use rune_update::transport::{Transport, UreqTransport};
+    use rune_update::trust::{MacTeamPolicy, SignatureMode, TrustPolicy, WindowsPublisherPolicy};
+
+    struct LoopbackServer {
+        base_url: String,
+        requests: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackServer {
+        fn start(build_routes: impl FnOnce(&str) -> Vec<(String, Vec<u8>)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("local addr");
+            let base_url = format!("http://{addr}");
+            let routes = Arc::new(build_routes(&base_url));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let req_clone = Arc::clone(&requests);
+            let stop_clone = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                while !stop_clone.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req_text = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_text
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            req_clone.fetch_add(1, Ordering::AcqRel);
+                            if let Some((_, body)) = routes.iter().find(|(route, _)| route == path)
+                            {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(body);
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                            let _ = stream.flush();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                base_url,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.base_url)
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for LoopbackServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Real `UpdateEngine`-backed loopback platform exercising `rune-update`'s Ed25519 signature
+    /// verification, monotonic `sequence` persistence, streaming exact-size + SHA-256 verification,
+    /// and out-of-process handoff trigger without modifying the host filesystem.
+    struct LoopbackPlatform {
+        version: String,
+        engine: UpdateEngine,
+        stage_dir: PathBuf,
+        last_candidate: Mutex<Option<FeedCandidate>>,
+        staged_path: Mutex<Option<PathBuf>>,
+        handoff_called: Arc<AtomicBool>,
+    }
+
+    impl LoopbackPlatform {
+        fn new(
+            config: UpdaterConfig,
+            feed: Arc<dyn Feed>,
+            transport: Arc<dyn Transport>,
+            store: Arc<dyn UpdateStore>,
+            stage_dir: PathBuf,
+            handoff_called: Arc<AtomicBool>,
+        ) -> Self {
+            let version = config.current_version.clone();
+            let engine = UpdateEngine::new(config, feed, transport, store);
+            Self {
+                version,
+                engine,
+                stage_dir,
+                last_candidate: Mutex::new(None),
+                staged_path: Mutex::new(None),
+                handoff_called,
+            }
+        }
+    }
+
+    impl Platform for LoopbackPlatform {
+        fn version(&self) -> &str {
+            &self.version
+        }
+
+        fn check(&self) -> Result<Option<Target>, String> {
+            let platform = TargetPlatform {
+                os: TargetOs::Linux,
+                arch: TargetArch::X86_64,
+                install: RuneInstallKind::Linux(LinuxPkgKind::Unpacked),
+            };
+            let outcome = self
+                .engine
+                .check_feed(platform, &["linux-x86_64-zst"])
+                .map_err(|e| e.to_string())?;
+            match outcome {
+                FeedOutcome::Available(cand) => {
+                    let version = cand.offer.version.clone();
+                    *self.last_candidate.lock().unwrap() = Some(*cand);
+                    Ok(Some(Target::Restart(version)))
+                }
+                FeedOutcome::UpToDate
+                | FeedOutcome::NotModified
+                | FeedOutcome::NoTarget
+                | FeedOutcome::RolloutDeferred { .. } => Ok(None),
+            }
+        }
+
+        fn stage(&self, report: Report<'_>) -> Result<(), String> {
+            let cand = self
+                .last_candidate
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "no update candidate available".to_string())?;
+            let payload = cand
+                .offer
+                .payload
+                .as_ref()
+                .ok_or_else(|| "candidate has no payload".to_string())?;
+            let dest = self
+                .engine
+                .download_verified_payload(
+                    payload,
+                    &self.stage_dir,
+                    "glintdiff-gui.tar.zst",
+                    |phase| match phase {
+                        StagePhase::Downloading { downloaded, total } => {
+                            report(
+                                StageStep::Downloading { delta: false },
+                                downloaded,
+                                total.unwrap_or(0),
+                            );
+                        }
+                        StagePhase::Verifying => {
+                            report(StageStep::Verifying, payload.size, payload.size);
+                        }
+                        _ => {}
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            *self.staged_path.lock().unwrap() = Some(dest);
+            Ok(())
+        }
+
+        fn install(&self) -> Result<(), String> {
+            let staged = self
+                .staged_path
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "no staged payload ready".to_string())?;
+            if !staged.is_file() {
+                return Err("staged payload missing on disk".to_string());
+            }
+            self.handoff_called.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn relaunches(&self) -> bool {
+            true
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let tmp = tempfile::NamedTempFile::new().expect("temp payload file");
+        std::fs::write(tmp.path(), bytes).expect("write payload");
+        hash_file_sha256(tmp.path()).expect("hash payload").1
+    }
+
+    fn signed_manifest_json(
+        secret: &[u8; 32],
+        base_url: &str,
+        version: &str,
+        sequence: u64,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        signed_channel_manifest(secret, "stable", base_url, version, sequence, payload)
+    }
+
+    fn signed_channel_manifest(
+        secret: &[u8; 32],
+        channel: &str,
+        base_url: &str,
+        version: &str,
+        sequence: u64,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let manifest = build_and_sign_manifest(
+            &ManifestBuildInput {
+                app: APP_NAME.to_string(),
+                artifact: ARTIFACT_NAME.to_string(),
+                channel: channel.to_string(),
+                sequence,
+                version: version.to_string(),
+                rollout_percent: 100,
+                required: false,
+                notes: Some("Verified loopback release".to_string()),
+                targets: vec![TargetBuildInput {
+                    target_key: "linux-x86_64-zst".to_string(),
+                    url: format!("{base_url}/payload.tar.zst"),
+                    size: payload.len() as u64,
+                    sha256: sha256_hex(payload),
+                }],
+            },
+            secret,
+        )
+        .expect("build signed manifest");
+        manifest.into_bytes()
+    }
+
+    fn test_updater_config(public_key: [u8; 32], updates_dir: PathBuf) -> UpdaterConfig {
+        let mut cfg = UpdaterConfig::new("GlintDiff", glintdiff_core::APP_VERSION)
+            .with_channels(BuildChannel::Stable, "stable")
+            .with_trust(TrustPolicy {
+                ed25519_public_keys: vec![public_key],
+                signature_mode: SignatureMode::Required,
+                enforce_monotonic_sequence: true,
+                mac_team: MacTeamPolicy::Disabled,
+                windows_publisher: WindowsPublisherPolicy::Disabled,
+            })
+            .with_updates_dir(updates_dir);
+        cfg.app_slug = crate::APP_ID.to_string();
+        cfg.bundle_id = crate::updates_ui::BUNDLE_ID.to_string();
+        cfg.auto_check = false;
+        cfg.auto_install_on_ready = false;
+        cfg.install_on_quit = false;
+        cfg
+    }
+
+    fn poll_until(rt: &mut Runtime<AppState>, mut pred: impl FnMut(&AppState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            rt.update(|s, _| {
+                s.poll_updates();
+            });
+            frames(rt);
+            if pred(&rt.state) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "timed out waiting for updater condition; status = {:?}",
+            rt.state.updates.status
+        );
+    }
+
+    #[test]
+    fn desktop_updater_loopback_check_download_verify_stage_and_quit_consent_round_trip() {
+        use crate::quit_ui::{QUIT_DIALOG_KEY, QUIT_DISCARD_KEY, QUIT_KEEP_KEY};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stage_dir = tmp.path().join("stage");
+        let store_path = tmp.path().join("store.json");
+        let secret = generate_keypair_seed().expect("generate keypair seed");
+        let public = public_key_from_secret(&secret);
+        let payload = b"glintdiff-verified-desktop-bundle-v99.0.0".to_vec();
+
+        let server = LoopbackServer::start(|base| {
+            let manifest = signed_manifest_json(&secret, base, "99.0.0", 42, &payload);
+            vec![
+                ("/latest.json".to_string(), manifest),
+                ("/payload.tar.zst".to_string(), payload.clone()),
+            ]
+        });
+
+        type QuitReply = Box<dyn FnOnce(QuitDecision) + Send>;
+        let pending_quit_reply: Arc<Mutex<Option<QuitReply>>> = Arc::new(Mutex::new(None));
+        let quit_reply_slot = Arc::clone(&pending_quit_reply);
+        let quit_requester: QuitRequester = Arc::new(move |_attempt, reply| {
+            *quit_reply_slot.lock().unwrap() = Some(reply);
+        });
+
+        let handoff_called = Arc::new(AtomicBool::new(false));
+        let handoff_flag = Arc::clone(&handoff_called);
+        let cfg = test_updater_config(public, tmp.path().to_path_buf());
+        let feed: Arc<dyn Feed> =
+            Arc::new(crate::updates_ui::stable_feed(server.url("/latest.json")));
+        let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new());
+        let store: Arc<dyn UpdateStore> = Arc::new(FileUpdateStore::new(store_path.clone()));
+        let hooks: Arc<dyn rune_update::hooks::UpdateHooks> =
+            Arc::new(crate::updates_ui::GlintDiffUpdateHooks);
+        let platform_cfg = cfg.clone();
+        let platform_store = Arc::clone(&store);
+        let platform_stage = stage_dir.clone();
+        let service = UpdaterService::start(
+            &cfg,
+            Box::new(move || {
+                Some(Arc::new(LoopbackPlatform::new(
+                    platform_cfg,
+                    feed,
+                    transport,
+                    platform_store,
+                    platform_stage,
+                    handoff_flag,
+                )) as Arc<dyn Platform>)
+            }),
+            Some(store),
+            Some(hooks),
+            Some(quit_requester),
+            None,
+        );
+
+        let fx = create_fixture();
+        let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.updates
+                .attach_service(service, InstallCapability::InPlace, None);
+        });
+        frames(&mut rt);
+
+        // Privacy invariant: under default `[updates] check = "manual"` (`auto_check = false`),
+        // startup performs ZERO network requests.
+        std::thread::sleep(Duration::from_millis(60));
+        rt.update(|s, _| {
+            s.poll_updates();
+        });
+        assert_eq!(
+            server.request_count(),
+            0,
+            "manual update mode must make zero startup network requests"
+        );
+
+        // User explicitly triggers Check for updates -> manifest verified -> payload downloaded &
+        // SHA-256 verified -> staged -> ReadyToRestart.
+        rt.update(|s, _| {
+            s.check_for_updates();
+        });
+        poll_until(&mut rt, |s| {
+            matches!(
+                s.updates.status,
+                UpdateStatus::ReadyToRestart { ref version, .. } if version == "99.0.0"
+            )
+        });
+        assert!(
+            server.request_count() >= 2,
+            "expected manifest + payload requests, got {}",
+            server.request_count()
+        );
+        let persisted = FileUpdateStore::new(store_path)
+            .load()
+            .expect("load persisted store");
+        assert_eq!(
+            persisted.last_sequence.as_ref().map(|s| s.last_sequence),
+            Some(42),
+            "monotonic sequence must be persisted after Ed25519 verification"
+        );
+
+        // The stable release that is staged is not shown while the settings follow the other
+        // channel, whatever the service reports meanwhile, and is there again after going back.
+        let mut config = rt.state.app_config.clone();
+        config.updates.channel = glintdiff_core::config::UpdateChannel::Prerelease;
+        rt.update(|s, _| {
+            s.updates.sync_config(&config);
+            s.poll_updates();
+        });
+        assert_eq!(rt.state.updates.status, UpdateStatus::Idle);
+        config.updates.channel = glintdiff_core::config::UpdateChannel::Stable;
+        rt.update(|s, _| {
+            s.updates.sync_config(&config);
+            s.poll_updates();
+        });
+        assert!(matches!(
+            rt.state.updates.status,
+            UpdateStatus::ReadyToRestart { .. }
+        ));
+
+        // A channel that is left while its check is on its way leaves nothing behind either.
+        rt.update(|s, _| s.check_for_updates());
+        assert_eq!(rt.state.updates.status, UpdateStatus::Checking);
+        config.updates.channel = glintdiff_core::config::UpdateChannel::Prerelease;
+        rt.update(|s, _| s.updates.sync_config(&config));
+        std::thread::sleep(Duration::from_millis(100));
+        rt.update(|s, _| {
+            s.poll_updates();
+        });
+        assert_eq!(rt.state.updates.status, UpdateStatus::Idle);
+        config.updates.channel = glintdiff_core::config::UpdateChannel::Stable;
+        rt.update(|s, _| s.updates.sync_config(&config));
+
+        // Checking again answers, also when the service has nothing new to say.
+        rt.update(|s, _| s.check_for_updates());
+        poll_until(&mut rt, |s| {
+            matches!(s.updates.status, UpdateStatus::ReadyToRestart { .. })
+        });
+
+        // Open an unsaved comment draft, then request Restart to update.
+        rt.update(|s, _| {
+            s.open_composer(None, None);
+            s.composer_body = rune::TextEdit::new("Unsaved review draft before update");
+            s.restart_to_update();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pending_quit_reply.lock().unwrap().is_none() && Instant::now() < deadline {
+            rt.update(|s, _| {
+                s.poll_updates();
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            pending_quit_reply.lock().unwrap().is_some(),
+            "restart_to_update must consult QuitRequester before handoff"
+        );
+        assert!(
+            !handoff_called.load(Ordering::Acquire),
+            "handoff must NOT execute before quit consent is granted"
+        );
+
+        // Route AskQuit into `QuitReason::Update` consent on the window: unsaved draft defers quit.
+        assert_eq!(
+            rt.request_quit(rune::QuitReason::Update),
+            rune::QuitResponse::Defer
+        );
+        frames(&mut rt);
+        assert_eq!(
+            accessible(&rt, QUIT_DIALOG_KEY).1,
+            "Restart GlintDiff to update?"
+        );
+        assert_eq!(accessible(&rt, QUIT_DISCARD_KEY).1, "Discard and restart");
+        assert_eq!(accessible(&rt, QUIT_KEEP_KEY).1, "Keep editing");
+
+        // User chooses "Keep editing" -> cancels quit cleanly, keeps draft and ReadyToRestart state.
+        click(&mut rt, QUIT_KEEP_KEY);
+        frames(&mut rt);
+        assert!(!rt.state.quit_awaits_answer());
+        assert_eq!(
+            rt.state.composer_body.text,
+            "Unsaved review draft before update"
+        );
+        let cancel_reply = pending_quit_reply
+            .lock()
+            .unwrap()
+            .take()
+            .expect("reply closure");
+        cancel_reply(QuitDecision::Cancelled);
+        poll_until(&mut rt, |s| {
+            matches!(
+                s.updates.status,
+                UpdateStatus::ReadyToRestart { ref version, .. } if version == "99.0.0"
+            )
+        });
+        assert!(!handoff_called.load(Ordering::Acquire));
+        assert!(!rt.state.updates.handoff_quit_requested());
+
+        // User clicks "Restart to update" again and confirms "Discard and restart".
+        rt.update(|s, _| {
+            s.restart_to_update();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pending_quit_reply.lock().unwrap().is_none() && Instant::now() < deadline {
+            rt.update(|s, _| {
+                s.poll_updates();
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            rt.request_quit(rune::QuitReason::Update),
+            rune::QuitResponse::Defer
+        );
+        frames(&mut rt);
+        click(&mut rt, QUIT_DISCARD_KEY);
+        frames(&mut rt);
+        assert!(rt.state.unsaved_drafts().is_empty());
+        assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+
+        let approve_reply = pending_quit_reply
+            .lock()
+            .unwrap()
+            .take()
+            .expect("approve reply closure");
+        approve_reply(QuitDecision::Approved);
+        poll_until(&mut rt, |s| s.updates.handoff_quit_requested());
+        assert!(
+            handoff_called.load(Ordering::Acquire),
+            "approved quit consent must execute handoff and request exit"
+        );
+
+        rt.update(|s, _| s.quitting_updater());
+    }
+
+    #[test]
+    fn desktop_updater_loopback_rejects_corrupt_payload_and_rollback_sequence() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stage_dir = tmp.path().join("stage");
+        let store_path = tmp.path().join("store.json");
+        let secret = generate_keypair_seed().expect("generate keypair seed");
+        let public = public_key_from_secret(&secret);
+        let honest_payload = b"glintdiff-honest-payload-bytes-for-hash".to_vec();
+        let mut corrupt_payload = honest_payload.clone();
+        corrupt_payload[0] ^= 0xff; // 1-byte tamper, identical Content-Length.
+
+        let server = LoopbackServer::start(|base| {
+            let manifest_v99 = signed_manifest_json(&secret, base, "99.0.0", 50, &honest_payload);
+            let prerelease_v99 = signed_channel_manifest(
+                &secret,
+                "prerelease",
+                base,
+                "99.1.0-rc.1",
+                60,
+                &honest_payload,
+            );
+            let rollback_v98 = signed_manifest_json(&secret, base, "98.0.0", 49, &honest_payload);
+            vec![
+                ("/latest.json".to_string(), manifest_v99),
+                ("/rollback.json".to_string(), rollback_v98),
+                ("/prerelease.json".to_string(), prerelease_v99),
+                ("/payload.tar.zst".to_string(), corrupt_payload.clone()),
+            ]
+        });
+
+        let handoff_called = Arc::new(AtomicBool::new(false));
+        let handoff_flag = Arc::clone(&handoff_called);
+        let cfg = test_updater_config(public, tmp.path().to_path_buf());
+        let feed: Arc<dyn Feed> =
+            Arc::new(crate::updates_ui::stable_feed(server.url("/latest.json")));
+        let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new());
+        let store: Arc<dyn UpdateStore> = Arc::new(FileUpdateStore::new(store_path));
+        let platform_cfg = cfg.clone();
+        let platform_store = Arc::clone(&store);
+        let platform_stage = stage_dir.clone();
+        let service = UpdaterService::start(
+            &cfg,
+            Box::new(move || {
+                Some(Arc::new(LoopbackPlatform::new(
+                    platform_cfg,
+                    feed,
+                    transport,
+                    platform_store,
+                    platform_stage,
+                    handoff_flag,
+                )) as Arc<dyn Platform>)
+            }),
+            Some(Arc::clone(&store)),
+            Some(Arc::new(crate::updates_ui::GlintDiffUpdateHooks)),
+            None,
+            None,
+        );
+
+        let fx = create_fixture();
+        let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.updates
+                .attach_service(service, InstallCapability::InPlace, None);
+            s.check_for_updates();
+        });
+
+        // Bitflipped payload must fail streaming SHA-256 verification and never reach ReadyToRestart.
+        poll_until(&mut rt, |s| {
+            matches!(s.updates.status, UpdateStatus::Error { .. })
+        });
+        assert!(!handoff_called.load(Ordering::Acquire));
+        assert!(
+            !stage_dir.join("glintdiff-gui.tar.zst").exists(),
+            "corrupt partial download must be deleted from stage_dir"
+        );
+        rt.update(|s, _| s.quitting_updater());
+
+        // Rollback test: persisted sequence is now 50; a manifest with sequence 49 must be rejected.
+        let engine_store = Arc::clone(&store);
+        let engine_cfg = cfg.clone();
+        let rollback_engine = UpdateEngine::new(
+            cfg,
+            Arc::new(crate::updates_ui::stable_feed(server.url("/rollback.json"))),
+            Arc::new(UreqTransport::new()),
+            store,
+        );
+        let rollback_platform = TargetPlatform {
+            os: TargetOs::Linux,
+            arch: TargetArch::X86_64,
+            install: RuneInstallKind::Linux(LinuxPkgKind::Unpacked),
+        };
+        let rollback_err = rollback_engine
+            .check_feed(rollback_platform, &["linux-x86_64-zst"])
+            .expect_err("rollback sequence 49 after 50 must be rejected");
+        assert!(
+            rollback_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("sequence")
+                || rollback_err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("rollback"),
+            "unexpected rollback error: {rollback_err}"
+        );
+
+        // A manifest of the other channel is refused by the stable feed, though it is signed with
+        // the trusted key and newer.
+        let channel_engine = UpdateEngine::new(
+            engine_cfg,
+            Arc::new(crate::updates_ui::stable_feed(
+                server.url("/prerelease.json"),
+            )),
+            Arc::new(UreqTransport::new()),
+            engine_store,
+        );
+        let channel_err = channel_engine
+            .check_feed(rollback_platform, &["linux-x86_64-zst"])
+            .expect_err("a prerelease manifest on the stable feed must be refused");
+        assert!(
+            channel_err.to_string().contains("channel"),
+            "unexpected error: {channel_err}"
+        );
+    }
+
+    #[test]
+    fn desktop_about_settings_and_palette_expose_manual_update_ui_and_honest_wording() {
+        let fx = create_fixture();
+        let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+
+        // Palette lists Check for updates (and hides Restart to update until staged).
+        rt.update(|s, _| {
+            s.open_palette();
+        });
+        frames(&mut rt);
+        let cmds = rt.state.filtered_palette_entries();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, PaletteAction::CheckForUpdates)),
+            "palette must offer Check for updates"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c.action, PaletteAction::RestartToUpdate)),
+            "palette must not offer Restart to update before an update is staged"
+        );
+
+        // Once ReadyToRestart is active, Palette exposes Restart to update and About shows it.
+        rt.update(|s, _| {
+            s.palette_open = false;
+            s.updates.status = UpdateStatus::ReadyToRestart {
+                version: "0.2.0".to_string(),
+                release_url: "https://github.com/niklasfp/glintdiff/releases/tag/v0.2.0"
+                    .to_string(),
+            };
+        });
+        let cmds = rt.state.filtered_palette_entries();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, PaletteAction::RestartToUpdate)),
+            "palette must offer Restart to update when staged"
+        );
+
+        // About Diagnostics includes the Updates row and honest privacy wording.
+        rt.update(|s, _| {
+            s.open_about_modal();
+            s.about_tab = AboutTab::Diagnostics;
+        });
+        frames(&mut rt);
+        let diag = rt.state.about_diagnostics("dark");
+        assert!(
+            diag.iter().any(|row| row.label == "Updates"),
+            "Diagnostics tab must include an Updates row: {diag:?}"
+        );
+        assert!(
+            DIAGNOSTICS_NOTE.contains("manual") && !DIAGNOSTICS_NOTE.contains("Never leaves"),
+            "Diagnostics note must be honest about opt-in update checks: {DIAGNOSTICS_NOTE}"
+        );
+
+        // Settings -> Appearance -> Updates exposes manual/auto and stable/prerelease controls
+        // and tracks changes through ChangeTracker.
+        rt.update(|s, _| {
+            s.close_about_modal();
+            s.open_settings();
+            s.settings.draft.updates.check = UpdateCheckMode::Auto;
+            s.settings.draft.updates.channel = UpdateChannel::Prerelease;
+        });
+        frames(&mut rt);
+        assert!(
+            matches!(
+                rt.state.settings.tracker.state(
+                    &rt.state.settings.draft,
+                    &rt.state.settings.providers,
+                    glintdiff_core::settings_changes::SettingId::UpdatesCheck,
+                ),
+                glintdiff_core::settings_changes::SettingState::Unsaved(_)
+            ),
+            "UpdatesCheck should be tracked as Unsaved"
+        );
+        assert!(
+            matches!(
+                rt.state.settings.tracker.state(
+                    &rt.state.settings.draft,
+                    &rt.state.settings.providers,
+                    glintdiff_core::settings_changes::SettingId::UpdatesChannel,
+                ),
+                glintdiff_core::settings_changes::SettingState::Unsaved(_)
+            ),
+            "UpdatesChannel should be tracked as Unsaved"
+        );
+    }
 }

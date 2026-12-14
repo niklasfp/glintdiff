@@ -700,6 +700,11 @@ pub enum Effect {
     /// Copy the GitHub repository's autolink references into the stored patterns, on the
     /// worker thread. Emitted only when the import row is activated.
     ImportPatterns,
+    /// Check GitHub Releases for a newer Ed25519-signed release on a background thread.
+    CheckForUpdates {
+        seq: u64,
+        channel: glintdiff_core::config::UpdateChannel,
+    },
     /// Start answering a reviewer question in the background.
     AssistantSend {
         message: Box<ChatMessage>,
@@ -1008,6 +1013,14 @@ pub struct AppModel {
     /// Settings dialog, so that closing and reopening Settings neither hides a running import
     /// nor lets a second one start.
     pub pattern_import_running: bool,
+    /// Current state of signed release update checks (shared wording from `glintdiff-core`).
+    pub update_status: glintdiff_core::updates::UpdateStatus,
+    /// The channel `update_status` is about, once a check was asked for.
+    pub update_channel: Option<glintdiff_core::config::UpdateChannel>,
+    /// Monotonic sequence number for in-flight background update checks.
+    pub update_check_seq: u64,
+    /// In-flight background update check thread handle (never runs unless requested or opt-in auto).
+    pub update_run: Option<glintdiff_core::updates::UpdateCheckRun>,
     /// The pull request a review is being published to, while the worker publishes it.
     pub publishing_review: Option<u64>,
     /// What the pull request being opened is doing, as the event loop last read it from the
@@ -1078,6 +1091,44 @@ pub enum PrTabItem {
 }
 
 impl AppModel {
+    /// Takes over the update check of the review that is left: it is about the app.
+    pub fn keep_updates_of(&mut self, left: &mut AppModel) {
+        self.update_channel = left.update_channel;
+        self.update_check_seq = left.update_check_seq;
+        self.update_status = std::mem::take(&mut left.update_status);
+        self.update_run = left.update_run.take();
+    }
+
+    /// Drops what a check said, or will say, about another channel than the one in the settings.
+    fn follow_update_channel(&mut self) {
+        if self
+            .update_channel
+            .is_some_and(|channel| channel != self.config.updates.channel)
+        {
+            self.update_channel = None;
+            self.update_check_seq += 1;
+            self.update_run = None;
+            self.update_status = glintdiff_core::updates::UpdateStatus::Idle;
+        }
+    }
+
+    /// Starts looking for a release on `channel`, or nothing while a check is on its way.
+    pub(crate) fn begin_update_check(
+        &mut self,
+        channel: glintdiff_core::config::UpdateChannel,
+    ) -> Option<Effect> {
+        if self.update_status.is_busy() {
+            return None;
+        }
+        self.update_channel = Some(channel);
+        self.update_check_seq += 1;
+        self.update_status = glintdiff_core::updates::UpdateStatus::Checking;
+        Some(Effect::CheckForUpdates {
+            seq: self.update_check_seq,
+            channel,
+        })
+    }
+
     /// The external work on its way, the one that started first first: the Review Queue's
     /// run, a pull request being opened, a sync, a publish, a thread action and an import of
     /// issue tracker patterns. Worked out from the state that says each is on its way, so an
@@ -1114,6 +1165,12 @@ impl AppModel {
         }
         if self.pattern_import_running {
             out.push(Activity::importing_patterns());
+        }
+        if matches!(
+            self.update_status,
+            glintdiff_core::updates::UpdateStatus::Checking
+        ) {
+            out.push(Activity::checking_updates());
         }
         out
     }
@@ -1718,6 +1775,10 @@ impl AppModel {
             stats: StatsProgress::default(),
             counts_missing: false,
             pattern_import_running: false,
+            update_status: glintdiff_core::updates::UpdateStatus::Idle,
+            update_channel: None,
+            update_check_seq: 0,
+            update_run: None,
             publishing_review: None,
             opening_activity: None,
             spin: Spin { millis: 0, animate },
@@ -4363,6 +4424,16 @@ pub enum Msg {
     CopyAboutDiagnostics,
     /// `o` in the About dialog: opens the repository in the browser.
     OpenAboutRepository,
+    /// Explicitly check GitHub Releases for a newer Ed25519-signed GlintDiff release.
+    CheckForUpdates,
+    /// Background update check finished.
+    UpdateCheckFinished {
+        seq: u64,
+        result: Result<
+            glintdiff_core::updates::UpdateCheckOutcome,
+            glintdiff_core::updates::UpdateError,
+        >,
+    },
     /// `!`: shows the report of a crash of an earlier run.
     OpenCrashReport,
     /// `y` in the crash report.
@@ -5285,6 +5356,26 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             return effects;
         }
+        Msg::UpdateCheckFinished { seq, result } => {
+            if seq != model.update_check_seq {
+                return effects;
+            }
+            match result {
+                Ok(outcome) => {
+                    let status = glintdiff_core::updates::UpdateStatus::from_outcome(outcome);
+                    model.status_message = Some(status.status_line());
+                    model.update_status = status;
+                }
+                Err(err) => {
+                    let status = glintdiff_core::updates::UpdateStatus::Error {
+                        message: err.message,
+                    };
+                    model.status_message = Some(status.status_line());
+                    model.update_status = status;
+                }
+            }
+            return effects;
+        }
         Msg::WorkerHistoryError { seq, task, message } => {
             match task {
                 glintdiff_core::worker::WorkerTask::CommitLog if seq == model.history.log_seq => {
@@ -5654,6 +5745,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::OpenAbout => {
             model.about.open();
             model.overlay = Overlay::About;
+        }
+        Msg::CheckForUpdates => {
+            effects.extend(model.begin_update_check(model.config.updates.channel));
         }
         Msg::ToggleHelp => model.overlay = Overlay::Help { scroll: 0 },
         Msg::OpenCrashReport => effects.extend(crate::crash_view::open(model)),
@@ -7400,7 +7494,15 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 ));
             }
             Msg::OpenAboutRepository => {
-                effects.push(Effect::OpenUrl(glintdiff_core::APP_REPO_URL.to_string()));
+                let url = model
+                    .update_status
+                    .release_url()
+                    .unwrap_or(glintdiff_core::APP_REPO_URL)
+                    .to_string();
+                effects.push(Effect::OpenUrl(url));
+            }
+            Msg::CheckForUpdates => {
+                effects.extend(model.begin_update_check(model.config.updates.channel));
             }
             _ => {}
         },
@@ -8095,6 +8197,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     }
                     // Revert all live previews without shifting viewport scroll.
                     model.config = st.original;
+                    model.follow_update_channel();
                     model.comment_labels = model.config.comments.labels();
                     model.apply_theme_spec(&st.original_theme_spec);
                     model.inspector_open = st.original_inspector_open;
@@ -8217,8 +8320,15 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.apply_settings_preview(&st.draft, &mut effects);
                 }
                 Msg::OverlayConfirm | Msg::SelectOrActivate => {
-                    st.activate_field(model);
-                    model.apply_settings_preview(&st.draft, &mut effects);
+                    if st.section == SettingsSection::Appearance
+                        && st.field_index == crate::settings::UPDATES_CHECK_NOW_ROW
+                    {
+                        let channel = st.draft.updates.channel;
+                        effects.extend(model.begin_update_check(channel));
+                    } else {
+                        st.activate_field(model);
+                        model.apply_settings_preview(&st.draft, &mut effects);
+                    }
                 }
                 Msg::SettingsResetField => {
                     if let Some(id) = st.restore_selected_setting(model, false) {
@@ -8267,6 +8377,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         let queue_was_on = model.config.review_queue.enabled;
                         let github_changed = model.config.github != saved.github;
                         model.config = saved.clone();
+                        model.follow_update_channel();
                         model.comment_labels = model.config.comments.labels();
                         // A sign-in or another backend can answer what could not be fetched.
                         model.link_card.previews.clear_cache();

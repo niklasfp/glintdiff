@@ -33,7 +33,7 @@ pub const CREDITS_INTRO: &str = "GlintDiff stands on these open-source projects,
 
 /// The note under the diagnostics.
 pub const DIAGNOSTICS_NOTE: &str =
-    "Paths under your home folder are shown with ~. Nothing here is sent anywhere.";
+    "Paths under home use ~. Diagnostics stay local; update checks are manual unless auto is on.";
 
 /// What Copy diagnostics says once it has copied the tab.
 pub const COPIED: &str = "✓ Copied as Markdown";

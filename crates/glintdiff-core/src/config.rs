@@ -145,8 +145,100 @@ pub struct AppConfig {
     /// Review Queue (`[review_queue]`): saved views, opt-in, and the refresh interval.
     #[serde(skip_serializing_if = "ReviewQueueConfig::is_default")]
     pub review_queue: ReviewQueueConfig,
+    /// Release update checks (`[updates]`): manual by default, plus release channel.
+    #[serde(skip_serializing_if = "UpdatesConfig::is_default")]
+    pub updates: UpdatesConfig,
     /// Inline named custom themes (`[themes.<name>]`) extending built-in presets.
     pub themes: BTreeMap<String, ThemeOverride>,
+}
+
+/// `[updates] check`: when GlintDiff checks for newer signed releases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateCheckMode {
+    /// Never contact the network until the reviewer explicitly asks to check (default).
+    #[default]
+    Manual,
+    /// Opt-in periodic check for interactive release builds (never in headless, `--mcp`, CI,
+    /// or local dev builds).
+    Auto,
+}
+
+impl UpdateCheckMode {
+    pub const ALL: [Self; 2] = [Self::Manual, Self::Auto];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::Auto => "Automatic",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Manual => Self::Auto,
+            Self::Auto => Self::Manual,
+        }
+    }
+}
+
+/// `[updates] channel`: which release stream update checks follow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// Stable releases only (`vX.Y.Z`, default).
+    #[default]
+    Stable,
+    /// Include prereleases (`vX.Y.Z-alpha.N`, `-beta.N`, `-rc.N`) alongside newer stable releases.
+    Prerelease,
+}
+
+impl UpdateChannel {
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Prerelease];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Prerelease => "prerelease",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Prerelease => "Prerelease",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Stable => Self::Prerelease,
+            Self::Prerelease => Self::Stable,
+        }
+    }
+}
+
+/// `[updates]`: opt-in release update checks and channel selection.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// Check cadence (`manual` by default — zero network traffic on startup).
+    pub check: UpdateCheckMode,
+    /// Release stream (`stable` by default).
+    pub channel: UpdateChannel,
+}
+
+impl UpdatesConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// `[comments]`: the custom comment labels, after the five system labels.

@@ -37,10 +37,13 @@ clap = { version = "4.6", features = ["derive", "env"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 crossterm = "0.29"
 dirs = "7"
+# Pure-Rust Ed25519 signature verification and manifest signing for release update checks.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 # Compiles the Windows icon and version resources for `glintdiff.exe`; built on Windows hosts only.
 embed-resource = "3.0"
 futures-util = { version = "0.3", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+getrandom = "0.4"
 gix = { version = "0.91", default-features = false, features = ["sha1", "max-performance", "revision", "blob-diff", "index", "status", "mailmap", "attributes", "blame"] }
 gix-imara-diff = "0.3"
 globset = "0.4"

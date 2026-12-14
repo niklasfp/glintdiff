@@ -147,6 +147,10 @@ fn is_headless_invocation(args: &[String]) -> bool {
 }
 
 fn main() {
+    // Intercept `--apply-update` (and Linux `--install-linux` / `--uninstall-linux`) before any
+    // window, login-shell adoption, or repository state runs.
+    glintdiff_gui::updates_ui::run_if_asked_early();
+
     let Args {
         cfg,
         repo_given,
@@ -256,12 +260,14 @@ fn main() {
         if !repo_given {
             state = state.without_repo_argument();
         }
-        // Only a real window remembers repositories and updates the native menu bar.
+        // Only a real window remembers repositories, wires the desktop updater, and updates the
+        // native menu bar.
         if !headless {
             state = state
                 .with_recent_repositories()
                 .with_review_queue()
-                .with_crash_check();
+                .with_crash_check()
+                .with_desktop_updater(menu_handle.clone());
             let handle = menu_handle.clone();
             state.set_menu_hook(Box::new(move |items| {
                 let _ = handle.set_menu(items);
@@ -276,6 +282,7 @@ fn main() {
     // this run.
     .on_quit(|s: &mut AppState, _| {
         s.assistant_runners.cancel();
+        s.quitting_updater();
         crash::discard_reports_of_this_run();
     })
     .on_modifiers(nav_modifiers)
