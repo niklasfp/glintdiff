@@ -29620,6 +29620,13 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             is_open: |s| s.switch_awaits_answer(),
             closes_outside: false,
         },
+        DialogCase {
+            name: "quit-confirm",
+            card: crate::quit_ui::QUIT_DIALOG_KEY,
+            open: scene(crate::QUIT_CONFIRM_SCENE),
+            is_open: |s| s.quit_awaits_answer(),
+            closes_outside: false,
+        },
     ]
 }
 
@@ -32796,4 +32803,619 @@ fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_ca
         "status: {:?}",
         rt.state.status_message
     );
+}
+
+fn quit_window_runtime(state: AppState) -> Runtime<AppState> {
+    let mut rt = rune::App::new(crate::app_spec(|| unreachable!("the state is given")))
+        .init(move || state)
+        .on_quit_request_with_reason(crate::quit_ui::on_quit_request)
+        .on_quit(|s: &mut AppState, _| {
+            s.assistant_runners.cancel();
+            glintdiff_core::crash::discard_reports_of_this_run();
+        })
+        .headless_runtime((1320.0, 820.0), Env::new(true, 2.0));
+    frames(&mut rt);
+    rt
+}
+
+#[test]
+fn quit_without_unsaved_drafts_allows_immediately_for_user_and_update() {
+    let fx = create_fixture();
+    for reason in [rune::QuitReason::User, rune::QuitReason::Update] {
+        let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        assert!(rt.state.unsaved_drafts().is_empty());
+
+        let decision = rt.request_quit(reason);
+        assert_eq!(decision, rune::QuitResponse::Allow);
+        assert!(rt.quitted());
+        assert_eq!(rt.quit_reason(), Some(reason));
+        assert!(!rt.state.quit_awaits_answer());
+        assert!(rt.find(crate::quit_ui::QUIT_DIALOG_KEY).is_none());
+    }
+}
+
+#[test]
+fn quit_session_end_never_blocks_even_with_drafts_and_active_assistant() {
+    use glintdiff_core::assistant::code_mode::AssistantMode;
+
+    let fx = create_fixture();
+    let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+
+    let mut held_ask = None;
+    let mut held_code = None;
+    rt.update(|s, _| {
+        s.open_composer(None, None);
+        s.composer_body = rune::TextEdit::new("Draft comment before OS logout");
+        s.assistant_input = rune::TextEdit::new("Unsent question");
+        held_ask = Some(
+            s.assistant_runners
+                .runner_mut(AssistantMode::ReviewReadOnly)
+                .hold_busy_for_tests(),
+        );
+        held_code = Some(
+            s.assistant_runners
+                .runner_mut(AssistantMode::Code)
+                .hold_busy_for_tests(),
+        );
+    });
+    let held_ask = held_ask.unwrap();
+    let held_code = held_code.unwrap();
+    frames(&mut rt);
+
+    // First defer an interactive quit so the confirmation dialog is already on screen.
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    assert!(rt.state.quit_awaits_answer());
+    assert!(!rt.quitted());
+    assert!(!held_ask.is_cancelled());
+    assert!(!held_code.is_cancelled());
+
+    // OS logout / shutdown must still proceed immediately and cancel active tasks in `on_quit`.
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::SessionEnd),
+        rune::QuitResponse::Allow
+    );
+    assert!(rt.quitted());
+    assert_eq!(rt.quit_reason(), Some(rune::QuitReason::SessionEnd));
+    assert!(!rt.state.quit_awaits_answer());
+    assert!(held_ask.is_cancelled());
+    assert!(held_code.is_cancelled());
+}
+
+#[test]
+fn quit_defers_for_every_unsaved_draft_kind_and_lists_it_in_the_modal() {
+    use crate::quit_ui::{QUIT_DIALOG_KEY, QUIT_DISCARD_KEY, QUIT_KEEP_KEY};
+    use glintdiff_core::assistant::code_mode::AssistantMode;
+
+    let fx = create_fixture();
+
+    type DraftCase = (&'static str, &'static str, fn(&mut AppState));
+    let cases: [DraftCase; 7] = [
+        ("comment draft", "The comment you are writing", |s| {
+            s.open_composer(None, None);
+            s.composer_body = rune::TextEdit::new("Draft comment");
+        }),
+        (
+            "publish summary",
+            "The review summary you are writing",
+            |s| {
+                s.external.pull_request = Some(sample_pull_request());
+                s.open_publish_modal();
+                s.publish_summary = rune::TextEdit::new("Looks mostly good");
+            },
+        ),
+        (
+            "thread reply text",
+            "The reply to a GitHub thread you are writing",
+            |s| {
+                s.thread_reply = rune::TextEdit::new("Will fix in a follow-up");
+            },
+        ),
+        (
+            "thread reply confirmation",
+            "The reply to a GitHub thread you are writing",
+            |s| {
+                s.thread_dialog = Some(crate::thread_actions_ui::ThreadDialog::confirm(
+                    glintdiff_core::thread_actions::PendingThreadAction {
+                        thread_id: "gh-800".into(),
+                        action: glintdiff_core::thread_actions::ThreadAction::Reply(
+                            "Confirmed reply".into(),
+                        ),
+                    },
+                ));
+            },
+        ),
+        (
+            "unsent assistant question",
+            "The question to the assistant you have not sent",
+            |s| {
+                s.assistant_input = rune::TextEdit::new("Why does this clamp?");
+            },
+        ),
+        (
+            "dirty settings",
+            "The settings you changed and have not saved",
+            |s| {
+                s.open_settings();
+                s.settings.draft.diff.context_lines += 2;
+            },
+        ),
+        (
+            "pattern draft",
+            "The issue tracker pattern you are adding",
+            |s| {
+                s.patterns_ui.form.draft.prefix = "PROJ-".into();
+            },
+        ),
+    ];
+
+    for (label, expected_line, setup) in cases {
+        let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        rt.update(|s, _| setup(s));
+        frames(&mut rt);
+
+        assert_eq!(
+            rt.request_quit(rune::QuitReason::User),
+            rune::QuitResponse::Defer,
+            "{label}: quit should defer"
+        );
+        frames(&mut rt);
+        assert!(rt.state.quit_awaits_answer(), "{label}: dialog should open");
+        assert!(!rt.quitted(), "{label}: must not quit while deferred");
+        assert_eq!(
+            accessible(&rt, QUIT_DIALOG_KEY).1,
+            "Quit GlintDiff?",
+            "{label}"
+        );
+        assert_eq!(
+            accessible(&rt, QUIT_DISCARD_KEY).1,
+            "Discard and quit",
+            "{label}"
+        );
+        assert_eq!(accessible(&rt, QUIT_KEEP_KEY).1, "Keep editing", "{label}");
+        let text = drawn_text(&rt);
+        assert!(
+            text.contains(expected_line),
+            "{label}: expected {expected_line:?} in modal text:\n{text}"
+        );
+    }
+
+    // Active Review assistant and Code Mode runs are each listed and kept intact until confirmed.
+    for (mode, expected_line) in [
+        (
+            AssistantMode::ReviewReadOnly,
+            "The answer the assistant is still writing",
+        ),
+        (
+            AssistantMode::Code,
+            "The change the Code Mode agent is still making",
+        ),
+    ] {
+        let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        let mut held = None;
+        rt.update(|s, _| {
+            held = Some(s.assistant_runners.runner_mut(mode).hold_busy_for_tests());
+        });
+        let held = held.unwrap();
+        frames(&mut rt);
+
+        assert_eq!(
+            rt.request_quit(rune::QuitReason::User),
+            rune::QuitResponse::Defer
+        );
+        frames(&mut rt);
+        let text = drawn_text(&rt);
+        assert!(
+            text.contains(expected_line),
+            "expected {expected_line:?} in modal text:\n{text}"
+        );
+        assert!(rt.state.assistant_runners.is_busy(mode));
+        assert!(!held.is_cancelled());
+
+        // Cancelling with Esc leaves the active task running.
+        window_key(&mut rt, Key::Escape, plain());
+        assert!(!rt.state.quit_awaits_answer());
+        assert!(rt.take_shell_request().is_none());
+        assert!(rt.state.assistant_runners.is_busy(mode));
+        assert!(!held.is_cancelled());
+
+        // Confirming cancels the active task, clears busy state, and emits `Shell::Quit` so a
+        // follow-up Rune Handoff/Relaunch re-consultation allows quitting immediately.
+        assert_eq!(
+            rt.request_quit(rune::QuitReason::User),
+            rune::QuitResponse::Defer
+        );
+        frames(&mut rt);
+        click(&mut rt, QUIT_DISCARD_KEY);
+        frames(&mut rt);
+        assert!(!rt.state.quit_awaits_answer());
+        assert!(held.is_cancelled());
+        assert!(!rt.state.assistant_runners.is_busy(mode));
+        assert!(rt.state.unsaved_drafts().is_empty());
+        assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+        assert_eq!(
+            rt.request_quit(rune::QuitReason::Update),
+            rune::QuitResponse::Allow
+        );
+        assert!(rt.quitted());
+    }
+}
+
+#[test]
+fn quit_confirm_cancel_restores_focus_and_keeps_all_drafts_intact() {
+    use crate::quit_ui::{QUIT_DIALOG_KEY, QUIT_DISCARD_KEY, QUIT_KEEP_KEY};
+
+    let fx = create_fixture();
+    let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+
+    // 1. Composer open with draft: Esc and "Keep editing" both cancel quit and return focus to
+    //    the composer input without losing text.
+    rt.update(|s, _| {
+        s.open_composer(None, None);
+        s.composer_body = rune::TextEdit::new("Keep this comment");
+        s.assistant_input = rune::TextEdit::new("Keep this question");
+    });
+    frames(&mut rt);
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    let text = drawn_text(&rt);
+    assert!(text.contains("The comment you are writing"), "{text}");
+    assert!(
+        text.contains("The question to the assistant you have not sent"),
+        "{text}"
+    );
+
+    // Default Enter presses "Keep editing".
+    window_key(&mut rt, Key::Enter, plain());
+    assert!(!rt.state.quit_awaits_answer());
+    assert!(rt.find(QUIT_DIALOG_KEY).is_none());
+    assert!(rt.take_shell_request().is_none());
+    assert_eq!(rt.state.composer_body.text, "Keep this comment");
+    assert_eq!(rt.state.assistant_input.text, "Keep this question");
+    assert!(
+        focused_element_path(&rt)
+            .as_deref()
+            .is_some_and(|p| p.contains(crate::COMPOSER_INPUT_KEY)),
+        "focus should return to composer input, got {:?}",
+        focused_element_path(&rt)
+    );
+
+    // Clicking "Keep editing" also cancels cleanly and restores focus.
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    click(&mut rt, QUIT_KEEP_KEY);
+    frames(&mut rt);
+    assert!(!rt.state.quit_awaits_answer());
+    assert!(rt.take_shell_request().is_none());
+    assert_eq!(rt.state.composer_body.text, "Keep this comment");
+    assert!(
+        focused_element_path(&rt)
+            .as_deref()
+            .is_some_and(|p| p.contains(crate::COMPOSER_INPUT_KEY)),
+        "focus should return to composer input after click, got {:?}",
+        focused_element_path(&rt)
+    );
+
+    // 2. Keyboard confirmation: Tab moves to "Discard and quit" and Enter quits cleanly without
+    //    persisting the discarded draft.
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    assert!(
+        accessible(&rt, QUIT_KEEP_KEY)
+            .2
+            .iter()
+            .any(|state| state == "checked")
+    );
+    window_key(&mut rt, Key::Tab, plain());
+    assert!(
+        accessible(&rt, QUIT_DISCARD_KEY)
+            .2
+            .iter()
+            .any(|state| state == "checked")
+    );
+    window_key(&mut rt, Key::Enter, plain());
+    assert!(!rt.state.quit_awaits_answer());
+    assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+
+    let reopened = glintdiff_core::ReviewWorkspace::open(
+        &fx.config.repo_path,
+        None,
+        DiffTarget::BranchAndWorkingTree,
+    )
+    .unwrap();
+    assert!(
+        reopened
+            .store
+            .list_comments(reopened.session.id, None)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn quit_confirm_handles_update_reason_cancel_confirm_and_reason_upgrade() {
+    use crate::quit_ui::{QUIT_DIALOG_KEY, QUIT_DISCARD_KEY, QUIT_KEEP_KEY};
+
+    let fx = create_fixture();
+    let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+
+    // Focus the assistant input directly so we also verify modal focus restoration with no other
+    // dialog open underneath.
+    rt.update(|s, tx| {
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Assistant;
+        s.assistant_input = rune::TextEdit::new("Draft before update");
+        tx.focus_when_shown(crate::ASSISTANT_INPUT_KEY, false);
+    });
+    frames(&mut rt);
+
+    // `QuitReason::Update` defers with update-specific heading and "Discard and restart" button.
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::Update),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    assert!(rt.state.quit_awaits_answer());
+    assert_eq!(
+        rt.state.pending_quit_reason(),
+        Some(rune::QuitReason::Update)
+    );
+    assert_eq!(
+        accessible(&rt, QUIT_DIALOG_KEY).1,
+        "Restart GlintDiff to update?"
+    );
+    assert_eq!(accessible(&rt, QUIT_DISCARD_KEY).1, "Discard and restart");
+    assert_eq!(accessible(&rt, QUIT_KEEP_KEY).1, "Keep editing");
+
+    // Dismissing with Esc cancels cleanly and leaves the draft intact.
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.quit_awaits_answer());
+    assert!(rt.take_shell_request().is_none());
+    assert_eq!(rt.state.assistant_input.text, "Draft before update");
+    assert!(
+        focused_element_path(&rt)
+            .as_deref()
+            .is_some_and(|p| p.contains(crate::ASSISTANT_INPUT_KEY)),
+        "focus should return to assistant input, got {:?}",
+        focused_element_path(&rt)
+    );
+
+    // Unknown upgrades to User, and User upgrades to Update when follow-up requests arrive.
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::Unknown),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    assert_eq!(
+        rt.state.pending_quit_reason(),
+        Some(rune::QuitReason::Unknown)
+    );
+    assert_eq!(accessible(&rt, QUIT_DISCARD_KEY).1, "Discard and quit");
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    assert_eq!(rt.state.pending_quit_reason(), Some(rune::QuitReason::User));
+    assert_eq!(accessible(&rt, QUIT_DISCARD_KEY).1, "Discard and quit");
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::Update),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    assert_eq!(
+        rt.state.pending_quit_reason(),
+        Some(rune::QuitReason::Update)
+    );
+    assert_eq!(accessible(&rt, QUIT_DISCARD_KEY).1, "Discard and restart");
+
+    // Confirming "Discard and restart" clears all drafts and emits `tx.quit()`, so Rune's
+    // Handoff/Relaunch re-consultation of `on_quit_request_with_reason` allows immediately.
+    click(&mut rt, QUIT_DISCARD_KEY);
+    frames(&mut rt);
+    assert!(!rt.state.quit_awaits_answer());
+    assert!(rt.state.unsaved_drafts().is_empty());
+    assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::Update),
+        rune::QuitResponse::Allow
+    );
+    assert!(rt.quitted());
+    assert_eq!(rt.quit_reason(), Some(rune::QuitReason::Update));
+}
+
+#[test]
+fn quit_confirm_stacks_above_switch_confirm_and_restores_it_on_cancel() {
+    use crate::quit_ui::QUIT_DIALOG_KEY;
+    use crate::repository_ui::SWITCH_DIALOG_KEY;
+
+    let fx = create_fixture();
+    let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+
+    rt.update(|s, _| {
+        s.open_composer(None, None);
+        s.composer_body = rune::TextEdit::new("Draft while closing repo");
+        s.close_repository();
+    });
+    frames(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    assert!(rt.find(SWITCH_DIALOG_KEY).is_some());
+
+    // Requesting quit while switch-confirm is open stacks quit-confirm on top.
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    assert!(rt.state.quit_awaits_answer());
+    assert!(rt.find(QUIT_DIALOG_KEY).is_some());
+
+    // Esc cancels quit-confirm only and hands focus back to switch-confirm.
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.quit_awaits_answer());
+    assert!(rt.state.switch_awaits_answer());
+    assert!(rt.take_shell_request().is_none());
+    assert!(
+        focused_element_path(&rt)
+            .as_deref()
+            .is_some_and(|p| p.contains(SWITCH_DIALOG_KEY)),
+        "focus should return to switch-confirm dialog, got {:?}",
+        focused_element_path(&rt)
+    );
+}
+
+#[test]
+fn quit_confirm_allows_follow_up_quit_once_active_task_finishes_and_restores_publish_focus() {
+    use glintdiff_core::assistant::code_mode::AssistantMode;
+
+    let fx = create_fixture();
+    let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+
+    // 1. Focus returns to publish summary input when cancelling quit over the publish dialog.
+    rt.update(|s, _| {
+        s.external.pull_request = Some(sample_pull_request());
+        s.open_publish_modal();
+        s.publish_summary = rune::TextEdit::new("Draft review summary");
+    });
+    frames(&mut rt);
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    window_key(&mut rt, Key::Escape, plain());
+    assert!(!rt.state.quit_awaits_answer());
+    assert!(rt.state.publish_open);
+    assert!(
+        focused_element_path(&rt)
+            .as_deref()
+            .is_some_and(|p| p.contains(crate::PUBLISH_INPUT_KEY)),
+        "focus should return to publish summary input, got {:?}",
+        focused_element_path(&rt)
+    );
+
+    // Clear the publish draft, start a busy assistant turn, defer quit, then let the turn finish.
+    rt.update(|s, _| {
+        s.publish_open = false;
+        s.publish_summary = rune::TextEdit::default();
+    });
+    let mut held = None;
+    rt.update(|s, _| {
+        held = Some(
+            s.assistant_runners
+                .runner_mut(AssistantMode::ReviewReadOnly)
+                .hold_busy_for_tests(),
+        );
+    });
+    frames(&mut rt);
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    assert!(rt.state.quit_awaits_answer());
+
+    // Dropping the held sender lets `poll_assistant` observe completion; a follow-up quit request
+    // now sees no unsaved drafts and proceeds immediately.
+    drop(held);
+    frames(&mut rt);
+    assert!(rt.state.unsaved_drafts().is_empty());
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Allow
+    );
+    assert!(rt.quitted());
+    assert!(!rt.state.quit_awaits_answer());
+}
+
+#[test]
+fn quit_confirm_discard_clears_all_unsaved_draft_kinds_for_handoff_reconsultation() {
+    use crate::quit_ui::QUIT_DISCARD_KEY;
+    use glintdiff_core::assistant::code_mode::AssistantMode;
+
+    let fx = create_fixture();
+    let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+
+    let mut held_ask = None;
+    let mut held_code = None;
+    rt.update(|s, _| {
+        s.open_composer(None, None);
+        s.composer_body = rune::TextEdit::new("Comment draft");
+        s.external.pull_request = Some(sample_pull_request());
+        s.open_publish_modal();
+        s.publish_summary = rune::TextEdit::new("Summary draft");
+        s.thread_reply = rune::TextEdit::new("Reply draft");
+        s.thread_dialog = Some(crate::thread_actions_ui::ThreadDialog::confirm(
+            glintdiff_core::thread_actions::PendingThreadAction {
+                thread_id: "gh-800".into(),
+                action: glintdiff_core::thread_actions::ThreadAction::Reply("Reply draft".into()),
+            },
+        ));
+        s.assistant_input = rune::TextEdit::new("Unsent question");
+        held_ask = Some(
+            s.assistant_runners
+                .runner_mut(AssistantMode::ReviewReadOnly)
+                .hold_busy_for_tests(),
+        );
+        held_code = Some(
+            s.assistant_runners
+                .runner_mut(AssistantMode::Code)
+                .hold_busy_for_tests(),
+        );
+        s.open_settings();
+        s.settings.draft.diff.context_lines += 2;
+        s.patterns_ui.form.draft.prefix = "PROJ-".into();
+    });
+    let held_ask = held_ask.unwrap();
+    let held_code = held_code.unwrap();
+    frames(&mut rt);
+
+    assert_eq!(rt.state.unsaved_drafts().len(), 8);
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::Update),
+        rune::QuitResponse::Defer
+    );
+    frames(&mut rt);
+    assert!(rt.state.quit_awaits_answer());
+
+    // Confirming "Discard and restart" must clear every single draft kind and cancel both runners
+    // immediately so Rune's `Deferred { Handoff | Relaunch }` -> `Asking` re-consultation succeeds.
+    click(&mut rt, QUIT_DISCARD_KEY);
+    frames(&mut rt);
+    assert!(!rt.state.quit_awaits_answer());
+    assert!(held_ask.is_cancelled());
+    assert!(held_code.is_cancelled());
+    assert!(
+        rt.state.unsaved_drafts().is_empty(),
+        "remaining drafts: {:?}",
+        rt.state.unsaved_drafts()
+    );
+    assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::Update),
+        rune::QuitResponse::Allow
+    );
+    assert!(rt.quitted());
+    assert_eq!(rt.quit_reason(), Some(rune::QuitReason::Update));
 }

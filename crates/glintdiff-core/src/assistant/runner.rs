@@ -135,6 +135,21 @@ struct ActiveTurn {
     cancel: Arc<AtomicBool>,
 }
 
+/// Keeps a synthetic assistant turn busy until dropped, for deterministic frontend tests without
+/// spawning a worker thread, agent subprocess, or network request.
+#[doc(hidden)]
+pub struct HeldAssistantTurn {
+    _tx: mpsc::Sender<ThreadMessage>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl HeldAssistantTurn {
+    /// Whether [`AssistantRunner::cancel`] (or dropping the runner) cancelled this held turn.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
 /// Owns the conversation history and at most one running turn, of one mode: the read-only
 /// assistant (Ask) or Code Mode. [`AssistantRunners`] holds one of each.
 pub struct AssistantRunner {
@@ -208,6 +223,19 @@ impl AssistantRunner {
 
     pub fn is_busy(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Marks this runner busy with an in-memory channel for deterministic frontend tests, without
+    /// spawning a thread, agent subprocess, or network request.
+    #[doc(hidden)]
+    pub fn hold_busy_for_tests(&mut self) -> HeldAssistantTurn {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active = Some(ActiveTurn {
+            rx,
+            cancel: Arc::clone(&cancel),
+        });
+        HeldAssistantTurn { _tx: tx, cancel }
     }
 
     /// Starts answering `launch.user_message` in the background. A Code Mode runner takes

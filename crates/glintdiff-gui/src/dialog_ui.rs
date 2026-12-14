@@ -90,5 +90,6 @@ impl AppState {
             || self.crash_report_open()
             || self.worktree_ui.open
             || self.switch_awaits_answer()
+            || self.quit_awaits_answer()
     }
 }
